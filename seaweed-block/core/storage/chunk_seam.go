@@ -398,6 +398,10 @@ type chunkLayerConfig struct {
 	// retries), never publishes a partial image or refuses the guest mutation.
 	// 0 defaults to defaultCOWSpillLimit; negative is refused.
 	COWSpillLimit int64
+	// COWSpillUnlimited drops the COWSpillLimit ceiling: each cut's spill
+	// cap is then the free-space probe alone (free/2 - 1 GiB), or no cap
+	// where there is no probe (COWSpillFree nil).
+	COWSpillUnlimited bool
 	// COWSpillFree, optional, returns the free bytes of the filesystem that
 	// holds the side file. When set, it is read at each cut and that cut's
 	// spill cap is min(COWSpillLimit, free/2 - 1 GiB), at least 0; an error
@@ -466,6 +470,10 @@ type chunkCutStats struct {
 	COWSavedChunks     int
 	COWSaveNs          int64
 	COWWaitNs          int64
+	// COWWaitMaxNs is the longest single guest hold of this cut's copy
+	// window: one same-chunk wait, one saver-slot wait, or one local read
+	// and save (COWWaitNs and COWSaveNs are the sums of those segments).
+	COWWaitMaxNs int64
 	// BarrierPauseNs is the guest pause: from the capture barrier's Lock
 	// request to the start of its Unlock (BarrierReleaseNs below is the rest).
 	// LockWaitNs is its first part, the wait for writers already holding the
@@ -557,7 +565,7 @@ type chunkLayerStats struct {
 	CutsFailed        uint64              // every other cut failure
 	CutsRefused       map[string]uint64   // refusals by reason: admission, fenced, detached
 	CutsYielded       uint64              // attempts that gave their host slot to a waiting cut at a staging batch boundary
-	CutsAborted       map[string]uint64   // saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, budget_revoked, upload
+	CutsAborted       map[string]uint64   // saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, local_room, budget_revoked, upload
 	CASConflicts      uint64              // HEAD CAS precondition failures
 	CASUnknown        uint64              // HEAD CAS results still unresolved after the re-read
 	PendingUnresolved bool                // an unresolved HEAD proposal is held now
@@ -585,7 +593,9 @@ type chunkLayerStats struct {
 	// block not local (what HydrateAll would still fetch); 0 = fully local.
 	AbsentChunks int
 	// COWSpillCap is the last cut's side-file cap in bytes, read once per
-	// cut; COWSpillCapReason is why it is 0, when the free space made it so:
+	// cut (-1: none, a named volume, where the check at each growth alone
+	// decides room); COWSpillCapReason is why it is 0, when the free space
+	// made it so:
 	// no_room_to_cut (half the free space is within the 1 GiB reserve) or
 	// free_space_unreadable (the free space could not be read).
 	COWSpillCap       int64
@@ -594,6 +604,45 @@ type chunkLayerStats struct {
 	// whatever requested it; nil after a success. Refusals (admission,
 	// fenced, detached, reconciling) are not failures and leave it alone.
 	LastCutFailure *ChunkCutFailure `json:",omitempty"`
+	// StoreSyncRefused: a cut failed because an upload was refused for the
+	// store's rule not fsyncing (store_not_synced), and no cut has committed
+	// an upload since. Its own state: another failure does not clear it and
+	// a no-op cut does not either.
+	StoreSyncRefused bool `json:",omitempty"`
+	// UnprotectedBytes is the log distance (HeadLSN - RemoteLSN) in bytes:
+	// what was written after the barrier of the last committed cut, where
+	// its content was fixed. Status only: the scheduler does not read it.
+	UnprotectedBytes uint64
+	// UnprotectedSinceNs is the BARRIER time of the last committed cut
+	// (wall clock, Unix ns): what was written after it is unprotected. An
+	// aborted cut does not move it. 0 = unknown: no committed cut since
+	// start, or the last commit was installed later by a settlement (its
+	// reply was lost) until the next committed cut; unprotected data may
+	// exist.
+	UnprotectedSinceNs int64
+	// CutsStarted counts cuts that started, by reason: level, periodic,
+	// pause, snapshot, command.
+	CutsStarted map[string]uint64
+	// CutsAbortedByClass counts aborted cuts by class: save_budget,
+	// saver_slot, budget_revoked, other. CutsFailed is never summed with it.
+	CutsAbortedByClass map[string]uint64
+	// AbortedUploadedBytes is the logical payload uploaded by aborted
+	// cuts; AbortedSavedBytes the bytes their copy windows saved.
+	AbortedUploadedBytes uint64
+	AbortedSavedBytes    uint64
+	// UploadedBytesTotal is the logical payload uploaded by every attempt
+	// since start; WrittenBytesTotal the bytes written since attach
+	// ((HeadLSN now - HeadLSN at attach) x block bytes). UploadedPerWritten
+	// is their ratio, uploaded bytes / written bytes: zero before any write.
+	UploadedBytesTotal uint64
+	WrittenBytesTotal  uint64
+	UploadedPerWritten float64
+	// PutsIssued counts the object PUT calls the cuts issued since start,
+	// and the objects the remote created of its own (ChunkObjectSends:
+	// segments, roots), each counted before its call: a retry and a call
+	// whose reply was lost count. Its growth over an attempt is that
+	// attempt's send evidence.
+	PutsIssued uint64
 }
 
 // ChunkCutFailure names why cuts are failing.
@@ -718,6 +767,9 @@ var (
 	// (SeaweedFS has no writable volume and no free volume slot left). A
 	// retry succeeds only after capacity is added.
 	errChunkRemoteFull = errors.New("storage: chunk store full")
+	// errChunkStoreNotSynced: a named volume's upload refused because the
+	// store's rule for its path does not fsync (no byte was posted).
+	errChunkStoreNotSynced = errors.New("storage: the store's rule does not fsync")
 	// errChunkContentMismatch: a chunk read from the remote does not hash
 	// (or size) to the HEAD ref that names it. Its bytes are never served
 	// or installed.

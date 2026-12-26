@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Agent workspace disks on Seaweed Block 1.2: each microVM on a host has its own volume served over NVMe/TCP from the host's local disk; the platform keeps a sleeping VM's memory image, and the VM wakes from it only if the pairing rule holds, otherwise it cold boots; checkpoints send changed chunks to SeaweedFS; a fork is a detach, a published image, and new volumes started from the image on any host</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <marker id="n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <rect width="1200" height="560" rx="18" fill="#f8fafc"/>
+  <text x="40" y="52" font-size="26" font-weight="700" fill="#0f172a">Agent workspaces on Seaweed Block</text>
+  <text x="40" y="80" font-size="15" fill="#475569">A disk per microVM, at local speed for data on the host; sleep and wake; fork from a published image</text>
+  <rect x="40" y="110" width="470" height="400" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="60" y="138" font-size="15" font-weight="700" fill="#0f172a">Host A</text>
+  <rect x="60" y="150" width="200" height="64" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="160.0" y="172" font-size="14" font-weight="600" text-anchor="middle" fill="#312e81">agent microVM</text>
+  <text x="160.0" y="190" font-size="12" text-anchor="middle" fill="#312e81">its own disk</text>
+  <rect x="60" y="250" width="200" height="64" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="160.0" y="272" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">volume A</text>
+  <text x="160.0" y="290" font-size="12" text-anchor="middle" fill="#164e63">blockvolume, NVMe/TCP</text>
+  <path d="M160,214 L160,248" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <rect x="280" y="150" width="200" height="64" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="380.0" y="172" font-size="14" font-weight="600" text-anchor="middle" fill="#312e81">agent microVM</text>
+  <text x="380.0" y="190" font-size="12" text-anchor="middle" fill="#312e81">its own disk</text>
+  <rect x="280" y="250" width="200" height="64" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="380.0" y="272" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">volume B</text>
+  <text x="380.0" y="290" font-size="12" text-anchor="middle" fill="#164e63">blockvolume, NVMe/TCP</text>
+  <path d="M380,214 L380,248" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <rect x="60" y="350" width="420" height="56" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="270.0" y="372" font-size="13" font-weight="600" text-anchor="middle" fill="#78350f">local disk: the log and the data file of each volume</text>
+  <path d="M160,314 L160,348" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <path d="M380,314 L380,348" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <rect x="60" y="426" width="420" height="64" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="270.0" y="448" font-size="13" font-weight="600" text-anchor="middle" fill="#312e81">sleep and wake</text>
+  <text x="270.0" y="465" font-size="11" text-anchor="middle" fill="#312e81">the memory image is kept by the platform; it is used only if</text>
+  <text x="270.0" y="480" font-size="11" text-anchor="middle" fill="#312e81">the pairing rule holds. Anything else is a cold boot.</text>
+  <rect x="560" y="110" width="250" height="400" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="580" y="138" font-size="15" font-weight="700" fill="#0f172a">SeaweedFS</text>
+  <rect x="580" y="160" width="210" height="90" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="685.0" y="182" font-size="14" font-weight="600" text-anchor="middle" fill="#134e4a">checkpoints</text>
+  <text x="685.0" y="200" font-size="12" text-anchor="middle" fill="#134e4a">changed 4 MiB chunks;</text>
+  <text x="685.0" y="216" font-size="12" text-anchor="middle" fill="#134e4a">unchanged ones shared</text>
+  <rect x="580" y="290" width="210" height="90" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="685.0" y="312" font-size="14" font-weight="600" text-anchor="middle" fill="#134e4a">published image</text>
+  <text x="685.0" y="330" font-size="12" text-anchor="middle" fill="#134e4a">read-only;</text>
+  <text x="685.0" y="346" font-size="12" text-anchor="middle" fill="#134e4a">made from a detached volume</text>
+  <rect x="580" y="410" width="210" height="76" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="685.0" y="432" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">records</text>
+  <text x="685.0" y="449" font-size="11" text-anchor="middle" fill="#4c1d95">one per volume:</text>
+  <text x="685.0" y="464" font-size="11" text-anchor="middle" fill="#4c1d95">who holds it, which image</text>
+  <path d="M480,282 L540,282 L540,205 L578,205" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <text x="536" y="196" font-size="11" text-anchor="end" fill="#134e4a">checkpoint</text>
+  <path d="M685,250 L685,288" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <text x="693" y="274" font-size="11" fill="#134e4a">detach, publish</text>
+  <rect x="860" y="110" width="300" height="400" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="880" y="138" font-size="15" font-weight="700" fill="#0f172a">Any host</text>
+  <rect x="880" y="150" width="260" height="64" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="1010.0" y="172" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">fork 1</text>
+  <text x="1010.0" y="189" font-size="11" text-anchor="middle" fill="#164e63">a new volume started from the image</text>
+  <path d="M790,335 L840,335 L840,182 L878,182" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="880" y="234" width="260" height="64" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="1010.0" y="256" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">fork 2</text>
+  <text x="1010.0" y="273" font-size="11" text-anchor="middle" fill="#164e63">a new volume started from the image</text>
+  <path d="M790,335 L840,335 L840,266 L878,266" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="880" y="318" width="260" height="64" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="1010.0" y="340" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">fork 3</text>
+  <text x="1010.0" y="357" font-size="11" text-anchor="middle" fill="#164e63">a new volume started from the image</text>
+  <path d="M790,335 L840,335 L840,350 L878,350" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="880" y="410" width="260" height="76" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="1010.0" y="432" font-size="11" text-anchor="middle" fill="#334155">each fork has its own id and keeps</text>
+  <text x="1010.0" y="447" font-size="11" text-anchor="middle" fill="#334155">its own changes; missing chunks</text>
+  <text x="1010.0" y="462" font-size="11" text-anchor="middle" fill="#334155">come from the store on first read</text>
+</svg>

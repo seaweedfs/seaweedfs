@@ -123,6 +123,34 @@ step fail "empty notes, release candidate" v9.9.9-rc1 ''
 step pass "placeholder notes, release candidate" v9.9.9-rc1 "$placeholder"
 step fail "placeholder notes, final version" v9.9.9 "$placeholder"
 
+# Which tag moves :alpha: the same step, over a list of tags. :alpha stays on
+# the v1.1 line, so only a final v1.1.N that is the highest of that line
+# moves it, whatever stands above it on another line.
+alpha() { # alpha yes|no NAME TAG TAGS...: publish TAG in a repository whose tags are TAGS
+  local want=$1 name=$2 tag=$3 line; shift 3
+  n=$((n+1)); r="$t/r$n"; rc=0
+  mkdir -p "$r/seaweed-block/.github/scripts" "$r/seaweed-block/docs/releases" "$r/tools"
+  cp "$check" "$r/seaweed-block/.github/scripts/release-notes-check.sh"
+  printf '%s\n' "$real" > "$r/seaweed-block/docs/releases/${tag%%-*}.md"
+  { echo '#!/bin/sh'; for line in "$@"; do echo "echo seaweed-block/$line"; done; } > "$r/tools/git"; chmod +x "$r/tools/git"
+  (cd "$r" && PATH="$r/tools:$PATH" GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_NAME="seaweed-block/$tag" \
+    GITHUB_OUTPUT="$r/output" BLOCK_IMAGE=example.invalid/block CSI_IMAGE=example.invalid/csi \
+    bash --noprofile --norc -eo pipefail "$t/step.sh") > "$r/log" 2>&1 || rc=$?
+  [ $rc -eq 0 ] || { echo "FAIL: :alpha, $name: the step failed"; cat "$r/log"; exit 1; }
+  grep -q "^example.invalid/block:$tag\$" "$r/output" || { echo "FAIL: :alpha, $name: no image tag for $tag"; cat "$r/output"; exit 1; }
+  local moved=no
+  if grep -qx 'example.invalid/block:alpha' "$r/output" && grep -qx 'example.invalid/csi:alpha' "$r/output"; then moved=yes
+  elif grep -q ':alpha$' "$r/output"; then echo "FAIL: :alpha, $name: one image moves and the other does not"; cat "$r/output"; exit 1; fi
+  [ "$moved" = "$want" ] || { echo "FAIL: :alpha, $name: moved=$moved, want $want"; cat "$r/output"; exit 1; }
+  echo "ok: :alpha moves=$moved: $name"
+}
+alpha no  "v1.2.0, the highest tag of all" v1.2.0 v1.1.3 v1.1.4 v1.2.0-rc.1 v1.2.0
+alpha yes "v1.1.5, the highest of the v1.1 line, under a v1.2.0" v1.1.5 v1.1.4 v1.1.5-rc.1 v1.1.5 v1.2.0
+alpha yes "v1.1.5, the highest of the v1.1 line, no other line yet" v1.1.5 v1.1.4 v1.1.5-rc.1 v1.1.5
+alpha no  "v1.1.3, below the highest of its line" v1.1.3 v1.1.3 v1.1.4
+alpha no  "a candidate of the v1.1 line" v1.1.5-rc.1 v1.1.4 v1.1.5-rc.1
+alpha no  "a candidate of v1.2.0" v1.2.0-rc.1 v1.1.4 v1.2.0-rc.1
+
 # Part 3: the step control above has teeth. Each rewrite of the call hides the
 # script's refusal from the shell; the step then passes over placeholder notes
 # and writes image tags, which is what "step fail" refuses. ("local" outside a

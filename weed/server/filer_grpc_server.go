@@ -274,7 +274,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		// owner runs every scope check again before it applies the create.
 		handled, forwardErr := fs.forwardToWriteOwner(ctx, entryRouteKey(fullpath), func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
-			req.IsMoved = true
+			fs.moveCreate(req, owner)
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
@@ -371,7 +371,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			}, nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current) {
-			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed: %v", fullpath, req.Condition)
+			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed", fullpath)
 			return &filer_pb.CreateEntryResponse{
 				Error:     "precondition failed",
 				ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED,
@@ -696,6 +696,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
 				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
+				if e == nil {
+					fs.awaitOwnerEvents(ctx, owner, resp.GetLogTsNs())
+				}
 				return e
 			})
 		})
@@ -1800,7 +1803,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
-			glog.V(3).InfofCtx(ctx, "UpdateEntry %s: precondition failed: %v", fullpath, req.Condition)
+			glog.V(3).InfofCtx(ctx, "UpdateEntry %s: precondition failed", fullpath)
 			refusal = status.Errorf(codes.FailedPrecondition, "precondition failed: %s", fullpath)
 			return nil
 		}

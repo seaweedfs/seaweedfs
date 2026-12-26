@@ -20,37 +20,62 @@ const lrBlocks, lrChunkBlocks = 64, 8
 // and attach() for a local store over a fresh LayoutRemote (as after a
 // process start: no session in memory).
 type layoutHost struct {
-	t   *testing.T
-	cat *BCatalog
-	v   VolumeRef
-	me  layout.HolderID
-	dir string
-	ff  *fakeFiler
+	t     *testing.T
+	cat   *BCatalog
+	v     VolumeRef
+	me    layout.HolderID
+	dir   string
+	ff    *fakeFiler
+	blobs *fakeBlobs
 }
 
 func newLayoutHost(t *testing.T) *layoutHost {
 	t.Helper()
+	return newLayoutHostOf(t, false)
+}
+
+// newNamedLayoutHost is newLayoutHost on a born (object-named, Block 1.2)
+// volume.
+func newNamedLayoutHost(t *testing.T) *layoutHost {
+	t.Helper()
+	return newLayoutHostOf(t, true)
+}
+
+func newLayoutHostOf(t *testing.T, named bool) *layoutHost {
+	t.Helper()
 	ctx := context.Background()
-	ff := newFakeFiler()
-	cat, err := NewBCatalog(ff, newFakeBlobs(), "/blocks")
+	ff, blobs := newFakeFiler(), newFakeBlobs()
+	cat, err := NewBCatalog(ff, blobs, "/blocks")
 	if err != nil {
 		t.Fatal(err)
 	}
+	geo := layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 8 * 4096}
 	v := newRef(t, "v")
-	if _, err := cat.CreateVolume(ctx, v, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 8 * 4096}); err != nil {
+	if named {
+		v = createNamed(t, ctx, cat, "v", geo)
+	} else if _, err := cat.CreateVolume(ctx, v, geo); err != nil {
 		t.Fatal(err)
 	}
 	s, _ := cat.Store(v)
 	me := layout.HolderID{Epoch: 1, Holder: "a", ClaimID: "k-a"}
-	if _, err := layout.Start(ctx, s, okClaimLease{}, layout.HolderID{Epoch: 1, Holder: "a"}, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 8 * 4096}, ClaimID: "k-a", Fresh: true, CanStartFrom: anyStart}); err != nil {
+	if named {
+		claimNamedAt(t, ctx, s, geo) // a born record opens only through StartAt
+	} else if _, err := layout.Start(ctx, s, okClaimLease{}, layout.HolderID{Epoch: 1, Holder: "a"}, layout.LocalRoot{Geometry: geo, ClaimID: "k-a", Fresh: true, CanStartFrom: anyStart}); err != nil {
 		t.Fatal(err)
 	}
-	return &layoutHost{t: t, cat: cat, v: v, me: me, dir: t.TempDir(), ff: ff}
+	return &layoutHost{t: t, cat: cat, v: v, me: me, dir: t.TempDir(), ff: ff, blobs: blobs}
 }
 
 // attach opens (create: a new local store) the store named name over a new
 // LayoutRemote.
 func (lh *layoutHost) attach(name string, create, fresh bool) (*storage.WALStore, storage.ChunkLayer, *LayoutRemote) {
+	lh.t.Helper()
+	return lh.attachLevel(name, create, fresh, 0)
+}
+
+// attachLevel is attach at the cluster format level level (1: the v1.1
+// record, commit by change).
+func (lh *layoutHost) attachLevel(name string, create, fresh bool, level uint8) (*storage.WALStore, storage.ChunkLayer, *LayoutRemote) {
 	t := lh.t
 	t.Helper()
 	p := filepath.Join(lh.dir, name)
@@ -71,7 +96,7 @@ func (lh *layoutHost) attach(name string, create, fresh bool) (*storage.WALStore
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := storage.AttachChunkLayer(s, r, storage.ChunkLayerConfig{ChunkBlocks: lrChunkBlocks, Epoch: lh.me.Epoch, Holder: lh.me.Holder, FreshFromHead: fresh})
+	l, err := storage.AttachChunkLayer(s, r, storage.ChunkLayerConfig{ChunkBlocks: lrChunkBlocks, Epoch: lh.me.Epoch, Holder: lh.me.Holder, FreshFromHead: fresh, FormatLevel: level, CreatedThisStart: create && level > 0})
 	if err != nil {
 		t.Fatal(err)
 	}

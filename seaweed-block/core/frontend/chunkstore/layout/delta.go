@@ -87,6 +87,13 @@ func ChangesByShard(changes map[uint64]*Ref) ([]uint64, map[uint64]map[uint64]*R
 // segment base names for its shard (a segment of another root would rebuild
 // a shard from the wrong image).
 func BuildDelta(base Root, prev map[uint64]Segment, changes map[uint64]*Ref) (Root, map[SegName][]byte, error) {
+	return BuildDeltaAt(base, prev, changes, 0)
+}
+
+// BuildDeltaAt is BuildDelta for the session of g: the changed shards' new
+// segments are named by g (0: unnamed). A previous segment is checked under
+// the name base gives it.
+func BuildDeltaAt(base Root, prev map[uint64]Segment, changes map[uint64]*Ref, gen uint64) (Root, map[SegName][]byte, error) {
 	shards, by := ChangesByShard(changes)
 	for sh := range prev {
 		if _, ok := by[sh]; !ok {
@@ -102,7 +109,7 @@ func BuildDelta(base Root, prev map[uint64]Segment, changes map[uint64]*Ref) (Ro
 			return Root{}, nil, fmt.Errorf("%w: shard %d: previous segment given %v, base names one %v", ErrMalformed, sh, have, named)
 		}
 		if have {
-			n, _, err := NameSegment(p)
+			n, _, err := NameSegmentAt(p, want.SessionGen)
 			if err != nil {
 				return Root{}, nil, err
 			}
@@ -118,7 +125,7 @@ func BuildDelta(base Root, prev map[uint64]Segment, changes map[uint64]*Ref) (Ro
 			names[sh] = nil
 			continue
 		}
-		n, b, err := NameSegment(seg)
+		n, b, err := NameSegmentAt(seg, gen)
 		if err != nil {
 			return Root{}, nil, err
 		}

@@ -334,6 +334,8 @@ func TestWorkspaceForeignHeadClaimChoosesNoRetry(t *testing.T) {
 		{"foreign holder below granted epoch", 1, 2, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.headEpoch < tc.grantEpoch {
+			}
 			testWorkspaceLayoutForeignClaimExit(t, tc.headEpoch, tc.grantEpoch, tc.deferred, tc.wantExit)
 		})
 	}

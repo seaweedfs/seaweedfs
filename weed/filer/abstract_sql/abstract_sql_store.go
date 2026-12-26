@@ -3,6 +3,7 @@ package abstract_sql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -43,9 +44,9 @@ type SqlGenerator interface {
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
 	// GetSqlListExclusive selects name and meta of the entries in dir after
-	// startFileName whose name is LIKE namePattern, in name order.
-	GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
-	GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
+	// startFileName whose name starts with prefix, in name order.
+	GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})
+	GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})
 	// GetSqlScanPage returns the query and arguments selecting dirhash, name,
 	// directory and meta of up to limit rows after the cursor row.
 	GetSqlScanPage(tableName string, after RowKey, limit int) (string, []interface{})
@@ -92,9 +93,12 @@ func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 
-	store.CreateTable(context.Background(), bucket)
+	if err := store.CreateTable(context.Background(), bucket); err != nil {
+		glog.Errorf("create the table of bucket %s: %v", bucket, err)
+		return
+	}
 
-	if store.dbs == nil {
+	if store.dbs == nil || store.SkipDDL { // the first use checks a table made by hand
 		return
 	}
 	store.dbs[bucket] = true
@@ -106,7 +110,9 @@ func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 
-	store.deleteTable(context.Background(), bucket)
+	if err := store.deleteTable(context.Background(), bucket); err != nil {
+		glog.Errorf("drop the table of bucket %s: %v", bucket, err)
+	}
 
 	if store.dbs == nil {
 		return
@@ -320,13 +326,22 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 		}
 
 		if _, found := store.dbs[bucket]; !found {
-			if err = store.CreateTable(ctx, bucket); err == nil {
+			if store.SkipDDL {
+				// No table comes or goes here, so the query does not need the
+				// lock, which a transaction with the last connection may want.
+				store.dbsLock.Unlock()
+				err = store.checkTable(ctx, txOrDB, bucket)
+				store.dbsLock.Lock()
+			} else {
+				err = store.CreateTable(ctx, bucket)
+			}
+			if err == nil {
 				store.dbs[bucket] = true
 			}
 		}
 
 	} else {
-		err = fmt.Errorf("invalid bucket name %s", bucket)
+		err = fmt.Errorf("%w %s", ErrInvalidBucketName, bucket)
 	}
 
 	return
@@ -337,6 +352,14 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 	// define the work to be done
 	var doInsert func() error
 	doInsert = func() error {
+		// Refuse a bucket that could not hold an object. A transaction may hold
+		// the only connection; there the first object finds out.
+		if dir, name := entry.FullPath.DirAndName(); dir == bucketsRoot && entry.IsDirectory() && isValidBucket(name) && ctx.Value("tx") == nil {
+			if err := store.checkTable(ctx, store.DB, name); err != nil {
+				return fmt.Errorf("insert %s: %w", entry.FullPath, err)
+			}
+		}
+
 		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false)
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", entry.FullPath, err)
@@ -487,6 +510,11 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 	var doDeleteFolderChildren func() error
 	doDeleteFolderChildren = func() error {
 		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true)
+		// It never held anything of the bucket. A transaction has ended with
+		// the failed check, so there the caller has to know.
+		if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
@@ -536,8 +564,11 @@ func LikePattern(prefix string) string {
 func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
 	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
+	if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+		return lastFileName, nil // as in DeleteFolderChildren
+	}
 	if err != nil {
-		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
+		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
 		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
@@ -547,7 +578,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	if includeStartFile {
 		getSqlList = store.GetSqlListInclusive
 	}
-	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, LikePattern(prefix), limit+1)
+	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, limit+1)
 
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
@@ -637,6 +668,10 @@ func (store *AbstractSqlStore) Shutdown() {
 	}
 }
 
+// ErrInvalidBucketName refuses a path below a folder of /buckets whose name
+// cannot be a bucket: there is no table for it, so nothing is stored there.
+var ErrInvalidBucketName = errors.New("invalid bucket name")
+
 func isValidBucket(bucket string) bool {
 	if s3bucket.VerifyS3BucketName(bucket) != nil {
 		return false
@@ -652,14 +687,67 @@ func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) e
 	if sql == "" {
 		return nil
 	}
-	_, err := store.DB.ExecContext(ctx, sql)
-	return err
+	// One connection for both: for a second one the caller, who holds the lock,
+	// might wait for a transaction that waits for the lock.
+	conn, err := store.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, sql); err != nil {
+		return err
+	}
+	return store.checkTable(ctx, conn, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	_, err := store.DB.ExecContext(ctx, store.SqlGenerator.GetSqlDropTable(bucket))
+	conn, err := store.DB.Conn(ctx) // one connection, as in CreateTable
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// A table already gone stays so: another filer may make one for a new
+	// bucket of this name before a DROP would run.
+	if err := store.probeTable(ctx, conn, bucket); errors.Is(err, errForeignTable) || err != nil && isMissingTableError(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, store.SqlGenerator.GetSqlDropTable(bucket))
+	return err
+}
+
+var errForeignTable = errors.New("the database has a table of this name that is not the filer's")
+
+// checkTable returns errForeignTable if the table with a bucket's name holds
+// something else, such as the "users" and "policies" of the postgres
+// credential store: it lacks the columns of an entry, all of which a listing
+// names.
+func (store *AbstractSqlStore) checkTable(ctx context.Context, db TxOrDB, bucket string) error {
+	err := store.probeTable(ctx, db, bucket)
+	if err != nil && !errors.Is(err, errForeignTable) && isMissingTableError(err) {
+		return nil
+	}
+	return err
+}
+
+// probeTable is checkTable that also returns the error of a missing table.
+func (store *AbstractSqlStore) probeTable(ctx context.Context, db TxOrDB, bucket string) error {
+	if !store.SupportBucketTable || bucket == DEFAULT_TABLE {
+		return nil
+	}
+	sqlText, args := store.GetSqlListExclusive(bucket, "/", "", "%", 0)
+	rows, err := db.QueryContext(ctx, sqlText, args...)
+	if err == nil {
+		rows.Next()
+		err = rows.Err()
+		rows.Close()
+	}
+	if err != nil && !isMissingTableError(err) && isMissingColumnError(err) {
+		return fmt.Errorf("table %q: %w", bucket, errForeignTable)
+	}
 	return err
 }

@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -446,4 +448,52 @@ func TestAuthorizeIamActionIgnoresAdminOfBuckets(t *testing.T) {
 	}
 	identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{"Admin:a*"}}
 	assert.True(t, identity.CanDo(s3_constants.ACTION_WRITE, "archive", "key"), "the buckets themselves")
+}
+
+// PutUserPolicy stores s3:* on every resource as the Admin action. An inline
+// policy still allows what the same document allows when it is attached.
+func TestAuthorizeIamActionReadsInlinePolicies(t *testing.T) {
+	const s3AndIamPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","iam:*"],"Resource":"*"}]}`
+	tests := []struct {
+		name     string
+		actions  []string // granted after the policy was put, as s3.configure does
+		document string
+		want     s3err.ErrorCode
+	}{
+		{"s3 on any resource", nil, dataPlanePolicy, s3err.ErrAccessDenied},
+		{"s3 on any bucket", nil, strings.ReplaceAll(dataPlanePolicy, `"Resource":"*"`, `"Resource":"arn:aws:s3:::*"`), s3err.ErrAccessDenied},
+		{"s3 on any bucket of a region", nil, strings.ReplaceAll(dataPlanePolicy, `"Resource":"*"`, `"Resource":"arn:aws:s3:us-east-1::*"`), s3err.ErrAccessDenied},
+		{"s3 and iam", nil, s3AndIamPolicy, s3err.ErrNone},
+		{"own Admin action besides a narrower policy", []string{"Admin"}, strings.ReplaceAll(dataPlanePolicy, "s3:*", "s3:GetObject"), s3err.ErrNone},
+	}
+	for _, tt := range tests {
+		for _, integrated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s integrated=%v", tt.name, integrated), func(t *testing.T) {
+				ctx := context.Background()
+				iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "dev"}, {Name: "victim"}}).iam
+				if integrated {
+					iam.SetIAMIntegration(NewS3IAMIntegration(newTestIAMManager(t), ""))
+				}
+				api := NewEmbeddedIamApi(iam.credentialManager, iam, false)
+				_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"PutUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p"}, "PolicyDocument": {tt.document}}, false, "")
+				require.Nil(t, iamErr)
+				if tt.actions != nil {
+					user, err := iam.credentialManager.GetUser(ctx, "dev")
+					require.NoError(t, err)
+					user.Actions = append(user.Actions, tt.actions...)
+					require.NoError(t, iam.credentialManager.UpdateUser(ctx, "dev", user))
+				}
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+
+				dev := iam.lookupByIdentityName("dev")
+				require.NotNil(t, dev)
+				require.True(t, dev.isAdmin())
+				for _, action := range []string{"CreateUser", "CreateAccessKey"} {
+					assert.Equal(t, tt.want, iam.AuthorizeIamAction(iamPostRequest(""), dev, action, "victim"), action)
+				}
+				assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), dev, "CreateAccessKey", "dev"), "own keys")
+				assert.Equal(t, s3err.ErrNone, iam.VerifyActionPermission(httptest.NewRequest(http.MethodPut, "/bucket/key", nil), dev, s3_constants.ACTION_WRITE, "bucket", "key"), "s3")
+			})
+		}
+	}
 }

@@ -301,7 +301,7 @@ func (s *Session) parseCapsule() (*Request, error) {
 	var payload []byte
 	if n := s.wire.Length(); n > 0 {
 		if limit := s.maxInCapsuleData(); n > limit {
-			return nil, fmt.Errorf("%d bytes of in-capsule data exceed the limit of %d", n, limit)
+			return nil, fmt.Errorf("%w: %d bytes of in-capsule data exceed the limit of %d", ErrInCapsuleData, n, limit)
 		}
 		payload = make([]byte, n)
 		if err := s.wire.ReceiveData(payload); err != nil {

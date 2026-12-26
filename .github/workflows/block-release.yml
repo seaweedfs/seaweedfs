@@ -62,8 +62,8 @@ jobs:
         run: |
           set -euo pipefail
           # vX.Y.Z-pre (a release candidate) publishes only its own version tag. A stable vX.Y.Z also
-          # publishes sha-*, and moves :alpha only when it is the highest stable version tag, so a later
-          # patch on an older line never moves :alpha back.
+          # publishes sha-*. Only a stable v1.1.N moves :alpha, and only when it is the highest v1.1
+          # tag, so a later patch on an older v1.1 never moves :alpha back.
           short_sha="${GITHUB_SHA::12}"
           version="${GITHUB_REF_NAME#seaweed-block/}"
           if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
@@ -77,9 +77,12 @@ jobs:
           move_alpha=false
           if [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             stable=true
-            highest="$(git tag -l 'seaweed-block/v*' | sed 's|^seaweed-block/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-            if [[ "${version}" == "${highest}" ]]; then
-              move_alpha=true
+            # :alpha stays on the v1.1 line: the installs that follow it are of v1.1, and 1.2 was not tested on them.
+            if [[ "${version}" =~ ^v1\.1\.[0-9]+$ ]]; then
+              highest="$(git tag -l 'seaweed-block/v*' | sed 's|^seaweed-block/||' | grep -E '^v1\.1\.[0-9]+$' | sort -V | tail -n 1)"
+              if [[ "${version}" == "${highest}" ]]; then
+                move_alpha=true
+              fi
             fi
           fi
           {

@@ -47,6 +47,7 @@ type ObjectAttributesParts struct {
 type ObjectAttributesPart struct {
 	PartNumber int   `xml:"PartNumber"`
 	Size       int64 `xml:"Size"`
+	ChecksumResult
 }
 
 // parseObjectAttributes parses the X-Amz-Object-Attributes header.
@@ -156,7 +157,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		if versionId != "" {
 			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
 			if err != nil {
-				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+				s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 				return
 			}
 			targetVersionId = versionId
@@ -272,6 +273,11 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
+	if errCode := s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Build response with only requested attributes
 	resp := &GetObjectAttributesResponse{}
 
@@ -362,10 +368,12 @@ func (s3a *S3ApiServer) buildObjectAttributesParts(entry *filer_pb.Entry, maxPar
 		}
 
 		parts.NextPartNumberMarker = b.PartNumber
-		parts.Parts = append(parts.Parts, &ObjectAttributesPart{
+		part := &ObjectAttributesPart{
 			PartNumber: b.PartNumber,
 			Size:       partSize,
-		})
+		}
+		part.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), b.Checksum)
+		parts.Parts = append(parts.Parts, part)
 	}
 
 	return parts

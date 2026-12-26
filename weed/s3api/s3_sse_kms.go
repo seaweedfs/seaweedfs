@@ -208,6 +208,11 @@ func MapKMSErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrNone
 	}
 
+	// The request asks for encryption this server cannot do: retrying will not help.
+	if errors.Is(err, s3_sse.ErrEncryptionNotConfigured) {
+		return s3err.ErrEncryptionNotConfigured
+	}
+
 	var kmsErr *kms.KMSError
 	if !errors.As(err, &kmsErr) {
 		return s3err.ErrInternalError

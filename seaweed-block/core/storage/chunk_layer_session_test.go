@@ -84,7 +84,10 @@ func TestSession_BegunBeforeFirstUploadAndClosedByCommit(t *testing.T) {
 	assertNoSessionOpen(t, f)
 }
 
-func TestSession_CutWithoutUploadBeginsNone(t *testing.T) {
+// A cut with no upload still begins before its barrier (every barrier
+// follows a record write that moved the generation) and commits in that
+// session; one begin, no abort.
+func TestSession_CutWithoutUploadBeginsOnce(t *testing.T) {
 	s, _ := newChunkTestStore(t)
 	f := newFakeChunkRemote()
 	layer := mustAttach(t, s, f, ctConfig(1))
@@ -99,8 +102,8 @@ func TestSession_CutWithoutUploadBeginsNone(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := opsSince(f, mark)
-	if countOps(ops, "begin:") != 0 {
-		t.Fatalf("a cut with no upload began a session: ops %q", ops)
+	if countOps(ops, "begin:s") != 1 || countOps(ops, "abort:") != 0 {
+		t.Fatalf("a cut with no upload: ops %q; want one begin and its commit", ops)
 	}
 	if indexOf(ops, func(op string) bool { return op == "cas:ok" }) < 0 {
 		t.Fatalf("the dropping cut did not publish: ops %q", ops)
@@ -134,7 +137,9 @@ func TestSession_FailedBeginUploadsNothing(t *testing.T) {
 	}
 }
 
-func TestSession_FailedUploadKeepsItForTheRetry(t *testing.T) {
+// A failed upload ends the attempt's session; the retry begins a new one
+// and commits there.
+func TestSession_FailedUploadEndsTheSession(t *testing.T) {
 	s, _ := newChunkTestStore(t)
 	f := newFakeChunkRemote()
 	layer := mustAttach(t, s, f, ctConfig(1))
@@ -147,8 +152,8 @@ func TestSession_FailedUploadKeepsItForTheRetry(t *testing.T) {
 	if _, err := layer.Cut(ctTimeout(t)); !errors.Is(err, errChunkRemoteUnavailable) {
 		t.Fatalf("cut with a failed upload: %v; want a remote-unavailable refusal", err)
 	}
-	if ops := opsSince(f, mark); countOps(ops, "abort:") != 0 || f.openSession() != "s1" {
-		t.Fatalf("the failed cut gave up its session: ops %q, open %q", ops, f.openSession())
+	if s := f.openSession(); s != "" {
+		t.Fatalf("the failed cut left session %q open", s)
 	}
 	f.mu.Lock()
 	f.failPut = nil
@@ -159,8 +164,8 @@ func TestSession_FailedUploadKeepsItForTheRetry(t *testing.T) {
 	}
 	ops := opsSince(f, mark)
 	iCAS := indexOf(ops, func(op string) bool { return op == "cas:ok" })
-	if iCAS < 0 || countOps(ops[:iCAS], "begin:s") != 0 || countOps(ops, "abort:") != 0 {
-		t.Fatalf("the retry did not commit in the kept session: ops %q", ops)
+	if iCAS < 0 || countOps(ops[:iCAS], "begin:s") != 1 {
+		t.Fatalf("the retry did not commit in a new session: ops %q", ops)
 	}
 	assertNoSessionOpen(t, f)
 }
@@ -242,9 +247,9 @@ func TestSession_LostCommitReplyConfirmedLeavesNoneOpen(t *testing.T) {
 }
 
 // Admission is refused at the final check right before the CAS: the cut
-// ends without a commit (its session is aborted), its completed uploads
-// stay reusable, and the next cut publishes them without uploading again.
-func TestSession_AdmissionRefusedBeforeCommitKeepsReusableUploads(t *testing.T) {
+// ends without a commit and its session ends with its uploads; the next
+// cut begins anew and uploads the payload again.
+func TestSession_AdmissionRefusedBeforeCommitEndsTheSession(t *testing.T) {
 	s, _ := newChunkTestStore(t)
 	f := newFakeChunkRemote()
 	cfg := ctConfig(1)
@@ -268,24 +273,21 @@ func TestSession_AdmissionRefusedBeforeCommitKeepsReusableUploads(t *testing.T) 
 	if n := f.stats().cas; n != 0 {
 		t.Fatalf("refused cut issued %d CAS", n)
 	}
-	// The refusal keeps the reusable uploads, so it keeps their session:
-	// aborting it would make the retry's commit find them not prepared and
-	// stage everything again (no convergence under sustained writes).
-	if ops := f.stats().ops; countOps(ops, "abort:") != 0 || f.openSession() != "s1" {
-		t.Fatalf("the admission refusal gave up its session: ops %q, open %q", ops, f.openSession())
+	if s := f.openSession(); s != "" {
+		t.Fatalf("the admission refusal left session %q open", s)
 	}
-	// Restored admission reuses the exact payload, in the same session.
+	// Restored admission uploads the payload again, in a new session.
 	layer.(*chunkLayerImpl).cfg.CaptureAllowed = nil
 	before := f.stats().puts
 	mark := len(f.stats().ops)
 	if _, err := layer.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
-	if f.stats().puts != before {
-		t.Fatal("unchanged refused point uploaded again")
+	if f.stats().puts == before {
+		t.Fatal("the retry committed without uploading the payload again")
 	}
-	if ops := opsSince(f, mark); countOps(ops, "begin:s") != 0 || countOps(ops, "abort:") != 0 {
-		t.Fatalf("the retry did not commit in the kept session: ops %q", ops)
+	if ops := opsSince(f, mark); countOps(ops, "begin:s") != 1 {
+		t.Fatalf("the retry did not commit in a new session: ops %q", ops)
 	}
 	assertNoSessionOpen(t, f)
 }

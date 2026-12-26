@@ -19,7 +19,7 @@ func TestMaintenanceVolumePhasesDoNotAlign(t *testing.T) {
 			t.Fatalf("phase outside interval: %s", offset)
 		}
 		seen[offset] = true
-		if _, due := testPolicy().due(s, s.firstDue.Add(-time.Nanosecond), false); due {
+		if _, due := testPolicy().due(s, s.firstDue.Add(-time.Nanosecond), false, false); due {
 			t.Fatal("published before own phase")
 		}
 	}

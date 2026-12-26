@@ -438,7 +438,7 @@ func (km *SSES3KeyManager) encryptKeyWithSuperKey(dek []byte) ([]byte, []byte, e
 	defer km.mu.RUnlock()
 
 	if len(km.superKey) == 0 {
-		return nil, nil, fmt.Errorf("SSE-S3 encryption is not configured — set %s or %s in security.toml", SSES3KEKConfigKey, SSES3KeyConfigKey)
+		return nil, nil, fmt.Errorf("%w: set %s or %s in security.toml to use SSE-S3", ErrEncryptionNotConfigured, SSES3KEKConfigKey, SSES3KeyConfigKey)
 	}
 
 	sealed, err := util.Encrypt(dek, km.superKey) // nonce || ciphertext+tag

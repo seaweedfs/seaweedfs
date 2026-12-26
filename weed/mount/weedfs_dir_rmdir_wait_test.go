@@ -56,7 +56,7 @@ func TestRmdirWaitsForTheSaveOfTheDirectoryTimes(t *testing.T) {
 	startFakeFiler(t, wfs, fake)
 	release := sync.OnceFunc(func() { close(fake.release) })
 	t.Cleanup(release)
-	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, time.Hour)
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, time.Hour)
 	if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0o755}, "dir", &fuse.EntryOut{}); code != fuse.OK {
 		t.Fatalf("Mkdir = %v", code)
 	}

@@ -574,7 +574,7 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 		{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}},
 	}}
 
-	if !setInlineContent(entry, content, contentMd5) {
+	if !SetInlineContent(entry, content, contentMd5) {
 		return nil
 	}
 	err := filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{

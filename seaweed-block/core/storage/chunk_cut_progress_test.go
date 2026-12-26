@@ -33,9 +33,9 @@ func TestChunkStageV3_SpillBudgetTriggersPrecopy(t *testing.T) {
 	assertEveryHeadIsPrefixImage(t, f, w)
 }
 
-// A known-aborted point retains immutable uploaded chunks and their intents.
-// Retrying the current frontier must not send unchanged payloads again.
-func TestChunkStageV3_AbortedPointReusesUploads(t *testing.T) {
+// A known-aborted point ends its session with what it staged: retrying the
+// current frontier stages every chunk again in a new session.
+func TestChunkStageV3_AbortedPointStagesAgain(t *testing.T) {
 	_, f, l, _ := precopyLayer(t, 1, 5)
 	l.cfg.COWSpillLimit = int64(ctChunkBlocks * ctBlockSize)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -54,6 +54,9 @@ func TestChunkStageV3_AbortedPointReusesUploads(t *testing.T) {
 	if sent == 0 {
 		t.Fatal("no uploads before abort")
 	}
+	if s := f.openSession(); s != "" {
+		t.Fatalf("the aborted point left session %q open", s)
+	}
 	l.testBeforeBarrierLockHook = nil
 	r, err := l.Cut(ctTimeout(t))
 	if err != nil {
@@ -62,8 +65,8 @@ func TestChunkStageV3_AbortedPointReusesUploads(t *testing.T) {
 	f.mu.Lock()
 	resent := f.putCalls - sent
 	f.mu.Unlock()
-	if resent != 0 {
-		t.Fatalf("retried unchanged point uploaded %d chunks", resent)
+	if resent < sent {
+		t.Fatalf("the retry uploaded %d chunks; want at least the %d the aborted point staged, again", resent, sent)
 	}
 	if bytes.Equal(f.imageOf(t, r.Head), f.imageOf(t, before)) {
 		t.Fatal("retry did not publish the submitted changes")
@@ -123,7 +126,8 @@ func TestChunkStageV3_FourTimesCapConvergesUnderSteadyWrites(t *testing.T) {
 }
 
 // Each of two deadlines interrupts the third upload, after two immutable chunks
-// completed. The next pass must reuse those chunks rather than restart the set.
+// completed. Each interrupted pass ends its session (abort); the next pass
+// begins a new one and uploads the whole set again: nothing crosses an abort.
 type deadlineProgressRemote struct {
 	successful map[string][]byte
 	*fakeChunkRemote
@@ -152,20 +156,20 @@ func (r *deadlineProgressRemote) Put(ctx context.Context, key string, b []byte) 
 	}
 	return err
 }
-func TestChunkStageV3_MultipleDeadlinesKeepProgress(t *testing.T) {
+func TestChunkStageV3_MultipleDeadlinesStartOver(t *testing.T) {
 	s, f, l, w := precopyLayer(t, 1, 5)
 	l.cfg.COWSpillLimit = ctChunkBytes
 	l.cfg.UploadConcurrency = 1
 	r := &deadlineProgressRemote{fakeChunkRemote: f}
 	l.remote = r
 	base := f.stats().head.Gen
-	previous := 0
 	lastSubmitted := s.NextLSN() - 1
 	expectedImage := w.imageAt(lastSubmitted)
 	var finalHead chunkHead
 	for pass := 0; pass < 3; pass++ {
 		r.completed = 0
 		r.calls = 0
+		r.successful = nil // per pass: keys from an aborted session are never committed
 		// Expire at the third PUT event, not one second after setup. This
 		// witnesses two completed immutable uploads even on a loaded host.
 		ctx, cancel := context.WithCancelCause(context.Background())
@@ -182,20 +186,16 @@ func TestChunkStageV3_MultipleDeadlinesKeepProgress(t *testing.T) {
 			if f.stats().head.Gen != base {
 				t.Fatal("deadline moved HEAD")
 			}
-			l.stMu.Lock()
-			cached := len(l.reusable)
-			l.stMu.Unlock()
-			if cached <= previous {
-				t.Fatalf("pass %d restarted dirty set: cached=%d previous=%d", pass, cached, previous)
+			if s := f.openSession(); s != "" {
+				t.Fatalf("pass %d ended without a commit and left session %q open", pass, s)
 			}
-			previous = cached
 		} else if err != nil || result.Head.Gen != base+1 {
 			t.Fatalf("third pass failed to publish: %+v %v", result, err)
 		} else {
 			finalHead = result.Head
 		}
 	}
-	// Five changed chunks, five successful puts, no retransmission after expiry.
+	// The publishing pass put all five changed chunks itself, once each.
 	if len(r.successful) != 5 {
 		t.Fatalf("successful upload keys=%d want5", len(r.successful))
 	}
@@ -211,8 +211,8 @@ func TestChunkStageV3_MultipleDeadlinesKeepProgress(t *testing.T) {
 		t.Fatalf("final frontier=%d want last submitted=%d", finalHead.RemoteLSN, lastSubmitted)
 	}
 	assertImage(t, "final complete submitted image", f.imageOf(t, finalHead), expectedImage)
-	if previous != 4 {
-		t.Fatalf("reusable chunks=%d", previous)
+	if a := abortCount(f); a != 2 {
+		t.Fatalf("%d sessions aborted; want one per interrupted pass (2)", a)
 	}
 	assertNoSessionOpen(t, f)
 }

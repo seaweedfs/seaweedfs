@@ -65,11 +65,13 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		}
 		ref, had := head.Chunks[c.idx]
 		if !c.zero && !(had && ref.SHA256 == c.sum && !l.owning(c.idx)) {
-			c.key, c.size = l.keyFor(c.idx, c.sum, keys[i]), len(c.data)
+			// The key is made only once the session's begin returned: a
+			// session-named remote's key carries that session.
 			once.Do(func() { _, beginErr = l.remote.Begin(ctx) })
 			if beginErr != nil {
 				return fmt.Errorf("storage: capture session: %w: %w", errChunkRemoteUnavailable, beginErr)
 			}
+			c.key, c.size = l.keyFor(c.idx, c.sum, keys[i]), len(c.data)
 			if err := l.putCapturedWith(ctx, c.key, c.data, func(ctx context.Context) error { return put(ctx, i, c.key, c.data) }); err != nil {
 				return fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
 			}
@@ -85,7 +87,7 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 				work.progressed()
 			}
 		}
-		l.rememberPayload(c, head.Gen, staging)
+		l.countStaged(staging)
 		l.markEqualNow(c, head)
 		if hook := l.testAfterCompareHook; hook != nil {
 			hook(c.idx)
@@ -145,22 +147,15 @@ func (l *chunkLayerImpl) stagePayloadRound(ctx context.Context, batch []uint64, 
 	return chunks, nil
 }
 
-// Only immutable metadata survives an attempt. The intent remains a GC root
-// until this version is superseded or a confirmed HEAD makes it reachable.
-// This cache belongs to one layer/owner lifetime. Generation equality is not
-// a reuse proof across reopen or takeover; those require content-hash matching.
-// A staged chunk is counted in Stats.StagedChunks here, when it is
-// remembered, so an interrupted round counts what it finished.
-func (l *chunkLayerImpl) rememberPayload(c capturedChunk, gen uint64, staged bool) {
-
-	c.data = nil
+// countStaged counts a staged chunk in Stats.StagedChunks when its round
+// finished it, so an interrupted round counts what it finished. Nothing
+// staged outlives its attempt: an attempt that ends without a commit ends
+// its session with it (discardStaged).
+func (l *chunkLayerImpl) countStaged(staged bool) {
+	if !staged {
+		return
+	}
 	l.stMu.Lock()
-	defer l.stMu.Unlock()
-	if staged {
-		l.stats.StagedChunks++
-	}
-	if l.reusable == nil {
-		l.reusable = make(map[uint64]stagedChunk)
-	}
-	l.reusable[c.idx] = stagedChunk{capturedChunk: c, ver: c.version, headGen: gen}
+	l.stats.StagedChunks++
+	l.stMu.Unlock()
 }

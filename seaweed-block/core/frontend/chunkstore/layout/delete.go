@@ -8,12 +8,14 @@ import (
 	"strings"
 )
 
-// HEAD states: a live volume, a cleanly stopped one, one being deleted, one deleted.
+// HEAD states: a live volume, a cleanly stopped one, one being deleted, one
+// deleted, and a published image (named records only; no write leaves it).
 const (
-	StateLive     = ""
-	StateDetached = "detached"
-	StateDeleting = "deleting"
-	StateDeleted  = "deleted"
+	StateLive      = ""
+	StateDetached  = "detached"
+	StateDeleting  = "deleting"
+	StateDeleted   = "deleted"
+	StatePublished = "published"
 )
 
 var (
@@ -61,6 +63,12 @@ func (h Head) MarkDeleting() (next Head, changed bool, err error) {
 	switch h.State {
 	case StateDeleting, StateDeleted:
 		return h, false, nil
+	}
+	if h.State == StateLive && h.Holder != "" && h.CarriesBirth() {
+		// A named volume's live, held record: its holder does not stop when a
+		// lease lapses, so it is deleted from Detached (or before its first
+		// claim). A record without a birth: its holder stops at its lease's end.
+		return Head{}, false, fmt.Errorf("%w: HEAD is live, held by %q at epoch %d: delete it from Detached", ErrHolderActive, h.Holder, h.Epoch)
 	}
 	if h.Activity.Kind != ActIdle {
 		return Head{}, false, fmt.Errorf("%w: %s(%s)", ErrHolderActive, h.Activity.Kind, h.Activity.Session)

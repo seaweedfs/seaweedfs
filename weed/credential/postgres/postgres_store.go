@@ -132,6 +132,8 @@ func (store *PostgresStore) createTables() error {
 			actions JSONB,
 			policy_names JSONB DEFAULT '[]',
 			certificates JSONB DEFAULT '[]',
+			disabled BOOLEAN NOT NULL DEFAULT FALSE,
+			tags JSONB DEFAULT '[]',
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		);
@@ -146,16 +148,29 @@ func (store *PostgresStore) createTables() error {
 		ALTER TABLE users ADD COLUMN IF NOT EXISTS certificates JSONB DEFAULT '[]';
 	`
 
+	addDisabledColumn := `
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE;
+	`
+
+	addTagsColumn := `
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS tags JSONB DEFAULT '[]';
+	`
+
 	credentialsTable := `
 		CREATE TABLE IF NOT EXISTS credentials (
 			id SERIAL PRIMARY KEY,
 			username VARCHAR(255) REFERENCES users(username) ON DELETE CASCADE,
 			access_key VARCHAR(255) UNIQUE NOT NULL,
 			secret_key VARCHAR(255) NOT NULL,
+			status VARCHAR(32) NOT NULL DEFAULT '',
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		);
 		CREATE INDEX IF NOT EXISTS idx_credentials_username ON credentials(username);
 		CREATE INDEX IF NOT EXISTS idx_credentials_access_key ON credentials(access_key);
+	`
+
+	addStatusColumn := `
+		ALTER TABLE credentials ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT '';
 	`
 
 	policiesTable := `
@@ -225,8 +240,20 @@ func (store *PostgresStore) createTables() error {
 		return fmt.Errorf("failed to add certificates column: %w", err)
 	}
 
+	if _, err := store.db.Exec(addDisabledColumn); err != nil {
+		return fmt.Errorf("failed to add disabled column: %w", err)
+	}
+
+	if _, err := store.db.Exec(addTagsColumn); err != nil {
+		return fmt.Errorf("failed to add tags column: %w", err)
+	}
+
 	if _, err := store.db.Exec(credentialsTable); err != nil {
 		return fmt.Errorf("failed to create credentials table: %w", err)
+	}
+
+	if _, err := store.db.Exec(addStatusColumn); err != nil {
+		return fmt.Errorf("failed to add status column: %w", err)
 	}
 
 	if _, err := store.db.Exec(policiesTable); err != nil {

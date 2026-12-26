@@ -193,11 +193,22 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 					// Any other detach_aborted answer (another status, or no id
 					// for this detach) settles nothing, whatever its retryable
 					// flag: the outcome stays unknown.
+				} else if answer.Code == "cut_aborted" && answer.ID == id && id != "" && name != "detach" {
+					// The cut ended: its copy window aborted (a save cause, an
+					// upload failure). A definite answer at once, with its
+					// cause: aborted, retryable. The command does not wait
+					// out its timeout.
+					fmt.Fprintf(stderr, "sw-block ops chunk %s: aborted, retryable: %s\n", name, answer.Message)
+					if err := writeAll(stdout, raw); err != nil {
+						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
+						return chunkExitFailed
+					}
+					return chunkExitFailed
 				} else if answer.Code == "unknown_cut_id" && answer.ID == id && id != "" {
 					return unknown("holder no longer knows this id")
 				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
 					return unknown(name + " publication settlement exhausted its progress window")
-				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || answer.Code == "remote_full" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
+				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || answer.Code == "remote_full" || answer.Code == "store_not_synced" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
 					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
 					if err := writeAll(stdout, raw); err != nil {
 						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)

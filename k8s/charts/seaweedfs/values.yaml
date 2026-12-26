@@ -1491,9 +1491,9 @@ sftp:
   dataCenter: ""  # Prefer to read and write to volumes in this data center
   localSocket: ""  # Default to /tmp/seaweedfs-sftp-<port>.sock
 
-  # User authentication
-  enableAuth: false
-  # Set to the name of an existing kubernetes Secret with the sftp json config file
+  # Users and their credentials. The chart generates a Secret with random
+  # passwords; set this to the name of an existing kubernetes Secret with the
+  # sftp json config file to use your own.
   # Should have a secret key called seaweedfs_sftp_config with an inline json config
   existingConfigSecret: null
   # Set to the name of an existing kubernetes Secret with the list of ssh private keys for sftp
@@ -2120,7 +2120,6 @@ allInOne:
     loginGraceTime: null  # Login grace time (null inherits from sftp.loginGraceTime)
     clientAliveInterval: null  # Client keep-alive interval (null inherits from sftp.clientAliveInterval)
     clientAliveCountMax: null  # Maximum missed keep-alive messages (null inherits from sftp.clientAliveCountMax)
-    enableAuth: false  # Enable SFTP authentication
     # Set to the name of an existing kubernetes Secret with the sftp json config file
     existingConfigSecret: null
     # Set to the name of an existing kubernetes Secret with the SSH keys
@@ -2308,6 +2307,11 @@ cosi:
   bucketClassName: "seaweedfs"
   # Optional parameters to pass to the default BucketClass (e.g., diskType for tiered storage)
   bucketClassParameters: {}
+  # S3 URL handed to bucket consumers. Empty takes https://<s3.ingress.host>
+  # when that ingress is enabled, else the S3 HTTPS listener when it runs
+  # (s3.httpsPort on the s3 Service, or filer.s3.httpsPort on the filer
+  # Service; both need global.seaweedfs.enableSecurity), otherwise the
+  # s3 Service's plain HTTP port.
   endpoint: ""
   region: ""
 

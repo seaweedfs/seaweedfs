@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestPutFileEscapesQueryInjection ensures a filename containing "?" cannot be
@@ -395,6 +396,155 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 	if err := w.(io.Closer).Close(); err == nil {
 		t.Error("close succeeded although the queued attributes were not stored")
 	}
+}
+
+// The mount shows owner and mode to local users, so as with chown(2) and
+// chmod(2) only a superuser gives a file away or makes the file of another
+// user setuid. A write permission on the path is enough for the rest.
+func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
+	const uidGid, permissions = 0x2, 0x4
+	setstat := func(name string, flags uint32, attrs ...uint32) *sftp.Request {
+		r := sftp.NewRequest("Setstat", "/b/"+name)
+		r.Flags = flags
+		for _, a := range attrs {
+			r.Attrs = binary.BigEndian.AppendUint32(r.Attrs, a)
+		}
+		return r
+	}
+	tests := []struct {
+		name    string
+		request *sftp.Request
+		allowed bool // for alice, uid and gid 1000
+	}{
+		{"own file to root", setstat("own", uidGid, 0, 0), false},
+		{"own file to another group", setstat("own", uidGid, 1000, 0), false},
+		{"own file, same owner", setstat("own", uidGid, 1000, 1000), true},
+		{"own file setuid", setstat("own", permissions, 0104755), true},
+		{"file of root taken over", setstat("roots", uidGid, 1000, 1000), false},
+		{"file of root, plain mode", setstat("roots", permissions, 0100600), true},
+		{"file of root setuid", setstat("roots", permissions, 0104755), false},
+		{"file of root setgid", setstat("roots", permissions, 0102755), false},
+		{"file of root stays setuid", setstat("roots-setuid", permissions, 0104700), true},
+		{"own file of root's group setuid", setstat("own-roots-group", permissions, 0104755), true},
+		{"own file of root's group setgid", setstat("own-roots-group", permissions, 0102755), false},
+	}
+	for _, username := range []string{"alice", "root"} {
+		for _, tt := range tests {
+			t.Run(username+" "+tt.name, func(t *testing.T) {
+				fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+					"/buckets/b":                 {Name: "b", IsDirectory: true},
+					"/buckets/b/own":             {Name: "own", Attributes: &filer_pb.FuseAttributes{Uid: 1000, Gid: 1000, FileMode: 0644}},
+					"/buckets/b/roots":           {Name: "roots", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}},
+					"/buckets/b/roots-setuid":    {Name: "roots-setuid", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSetuid | 0755)}},
+					"/buckets/b/own-roots-group": {Name: "own-roots-group", Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
+				})
+				fs.user.Username = username
+				err := fs.dispatchCmd(tt.request)
+				if allowed := tt.allowed || username == "root"; allowed != (err == nil) || allowed != (fake.lastUpdate != nil) {
+					t.Errorf("err %v, stored %v; want allowed %v", err, fake.lastUpdate != nil, allowed)
+				}
+			})
+		}
+	}
+
+	t.Run("open upload", func(t *testing.T) {
+		fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{"/buckets/b": {Name: "b", IsDirectory: true}})
+		open := sftp.NewRequest("Put", "/b/new")
+		open.Flags = 0x1a // write, create, truncate
+		if _, err := fs.newFileWriter(open); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.dispatchCmd(setstat("new", uidGid, 0, 0)); !errors.Is(err, errPermissionDenied) {
+			t.Errorf("chown of an open upload to root: %v", err)
+		}
+		if err := fs.dispatchCmd(setstat("new", uidGid|permissions, 1000, 1000, 0100600)); err != nil {
+			t.Errorf("chown of an open upload to its own user: %v", err)
+		}
+	})
+
+	// overwrite opens a file of uid 1000 to overwrite it, and returns what is
+	// stored once change was done with the handle open.
+	overwrite := func(t *testing.T, username string, change func(rw *rwTest, f *sftp.File)) *filer_pb.FuseAttributes {
+		rw := newRWTest(t, PermAll)
+		rw.fs.user.Username = username
+		stored := rw.fake.entries["/buckets/b/rw.txt"].Attributes
+		stored.Uid, stored.Gid = 1000, 1000
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY|os.O_TRUNC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		change(rw, f)
+		if err := f.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if got := rw.uploads(); len(got) != 1 || got[0] != "new" {
+			t.Fatalf("uploaded %q, want the new content", got)
+		}
+		return rw.fake.lastUpdate.Entry.Attributes
+	}
+	t.Run("the last owner root sets counts", func(t *testing.T) {
+		got := overwrite(t, "root", func(_ *rwTest, f *sftp.File) {
+			for _, id := range []int{0, 1000} {
+				if err := f.Chown(id, id); err != nil {
+					t.Fatalf("chown to %d: %v", id, err)
+				}
+			}
+		})
+		if got.Uid != 1000 || got.Gid != 1000 {
+			t.Errorf("owner %d:%d, want 1000:1000", got.Uid, got.Gid)
+		}
+	})
+	const setID = os.ModeSetuid | os.ModeSetgid
+	for _, tt := range []struct {
+		name     string
+		uid, gid uint32
+		mode     os.FileMode // of the file when it changes hands
+		want     os.FileMode
+	}{
+		{"to another user", 0, 0, 0644, 0755},
+		{"to another user, setuid", 0, 0, setID | 0755, 0755},
+		{"to another group", 1000, 0, 0644, os.ModeSetuid | 0755},
+	} {
+		t.Run("file goes "+tt.name+" while open", func(t *testing.T) {
+			got := overwrite(t, "alice", func(rw *rwTest, f *sftp.File) {
+				if err := f.Chmod(setID | 0755); err != nil {
+					t.Fatalf("setuid on an own file: %v", err)
+				}
+				rw.fake.mu.Lock()
+				defer rw.fake.mu.Unlock()
+				taken := proto.Clone(rw.fake.entries["/buckets/b/rw.txt"]).(*filer_pb.Entry)
+				taken.Attributes.Uid, taken.Attributes.Gid, taken.Attributes.FileMode = tt.uid, tt.gid, uint32(tt.mode)
+				rw.fake.entries["/buckets/b/rw.txt"] = taken
+			})
+			if mode := os.FileMode(got.FileMode); got.Uid != tt.uid || got.Gid != tt.gid || mode != tt.want {
+				t.Errorf("owner %d:%d mode %v, want %d:%d %v", got.Uid, got.Gid, mode, tt.uid, tt.gid, tt.want)
+			}
+		})
+	}
+	t.Run("setuid file of root", func(t *testing.T) {
+		rw := newRWTest(t, PermAll)
+		rw.fs.user.Username = "alice"
+		rw.fake.entries["/buckets/b/rw.txt"].Attributes.FileMode = uint32(os.ModeSetuid | 0755)
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY|os.O_TRUNC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Chmod(os.ModeSetuid | 0700); err != nil {
+			t.Fatalf("chmod that adds nothing: %v", err)
+		}
+		if info, err := rw.client.Stat("/b/rw.txt"); err != nil || info.Mode() != 0700 {
+			t.Errorf("open upload: mode %v, %v, want 0700", info, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if mode := os.FileMode(rw.fake.lastUpdate.Entry.Attributes.FileMode); mode != 0700 {
+			t.Errorf("stored: mode %v, want 0700", mode)
+		}
+	})
 }
 
 // A setstat names only the path, so it can't pick between two uploads open

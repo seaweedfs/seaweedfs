@@ -120,6 +120,18 @@ func newSignedPostRequest(t *testing.T, key string) *http.Request {
 // CheckPostPolicy accepts them.
 func newSignedPostRequestFor(t *testing.T, key, accessKey, secretKey string, extraFields map[string]string) *http.Request {
 	t.Helper()
+	return signedPostRequest(t, key, accessKey, secretKey, []byte("payload"), extraFields)
+}
+
+// newSignedPostRequestWithFile is newSignedPostRequest with the file and the
+// extra fields chosen by the caller.
+func newSignedPostRequestWithFile(t *testing.T, key string, file []byte, extraFields map[string]string) *http.Request {
+	t.Helper()
+	return signedPostRequest(t, key, postAuthzAccessKey, postAuthzSecretKey, file, extraFields)
+}
+
+func signedPostRequest(t *testing.T, key, accessKey, secretKey string, file []byte, extraFields map[string]string) *http.Request {
+	t.Helper()
 
 	now := time.Now().UTC()
 	amzDate := now.Format(iso8601Format)
@@ -164,7 +176,7 @@ func newSignedPostRequestFor(t *testing.T, key, accessKey, secretKey string, ext
 	require.NoError(t, writer.WriteField("x-amz-signature", signature))
 	filePart, err := writer.CreateFormFile("file", "payload.txt")
 	require.NoError(t, err)
-	_, err = filePart.Write([]byte("payload"))
+	_, err = filePart.Write(file)
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 
@@ -496,6 +508,32 @@ func TestPostPolicyBucketHandlerAutoCreatesMissingBucket(t *testing.T) {
 		stored = append(stored, data...)
 	}
 	assert.Contains(t, string(stored), "payload", "the file body must reach the assigned volume")
+}
+
+// A POST the upload refuses does not leave an auto-created bucket behind.
+func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
+	for _, tc := range []struct {
+		fields map[string]string
+		status int
+		code   string
+	}{
+		{map[string]string{"x-amz-write-offset-bytes": "0"}, http.StatusNotImplemented, "NotImplemented"},
+		{map[string]string{"x-amz-storage-class": "BOGUS"}, http.StatusBadRequest, "InvalidStorageClass"},
+	} {
+		fields := tc.fields
+		volume := startFakeVolumeServer(t)
+		filer := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+		s3a := newPostAutoCreateServer(t, filer)
+
+		rec := httptest.NewRecorder()
+		s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, "uploads/pic.png", postAdminAccessKey, postAdminSecretKey, fields))
+
+		assert.Equal(t, tc.status, rec.Code, "fields %v, body: %s", fields, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "<Code>"+tc.code+"</Code>", "fields %v", fields)
+		filer.mu.Lock()
+		assert.Empty(t, filer.entries, "fields %v", fields)
+		filer.mu.Unlock()
+	}
 }
 
 // filenameOnEveryField resends a POST Object form with a filename on each part,

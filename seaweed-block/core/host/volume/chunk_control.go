@@ -41,6 +41,9 @@ type ChunkControl interface {
 	Cut(ctx context.Context, volumeID string, minLSN uint64) (ChunkCutResponse, error)
 	ListSnapshots(ctx context.Context, volumeID string, opts chunkstore.ListOptions) ([]chunkstore.SnapshotInfo, string, error)
 	DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error)
+	// DeleteSnapshotAt deletes the snapshot name only if it is the one
+	// recorded at generation gen (an object-named volume's delete).
+	DeleteSnapshotAt(ctx context.Context, volumeID, name string, gen uint64) (string, error)
 	Detach(ctx context.Context, volumeID string) (ChunkDetachResponse, error)
 	// Usage counts snapshots, dependents, and current own/foreign chunks
 	// (GET /status/chunk).
@@ -89,6 +92,7 @@ type ChunkCutStatsBody struct {
 	COWSavedChunks     int    `json:"cowSavedChunks"`
 	COWSaveNs          int64  `json:"cowSaveNs"`
 	COWWaitNs          int64  `json:"cowWaitNs"`
+	COWWaitMaxNs       int64  `json:"cowWaitMaxNs"`
 	BarrierPauseNs     int64  `json:"barrierPauseNs"`
 	BarrierReleaseNs   int64  `json:"barrierReleaseNs"`
 	LockWaitNs         int64  `json:"lockWaitNs"`
@@ -156,6 +160,7 @@ func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 		COWSavedChunks:        s.COWSavedChunks,
 		COWSaveNs:             s.COWSaveNs,
 		COWWaitNs:             s.COWWaitNs,
+		COWWaitMaxNs:          s.COWWaitMaxNs,
 		CandidateChunks:       s.CandidateChunks,
 		UploadedChunks:        s.UploadedChunks,
 		UploadedBytes:         s.UploadedBytes,
@@ -197,6 +202,10 @@ type ChunkDetachResponse struct {
 	HeadGen        uint64                 `json:"headGen"`
 	HeadEpoch      uint64                 `json:"headEpoch"`
 	LastWrittenLSN uint64                 `json:"lastWrittenLSN"`
+	// Sealed: a named volume only: "<id>,<generation>" of the record this
+	// holder's own final write made Detached (the version a later start
+	// opens); empty when the detach did not seal it.
+	Sealed string `json:"sealed,omitempty"`
 }
 
 type chunkFrozenRefusalBody struct {
@@ -395,6 +404,11 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
 	case errors.Is(err, storage.ErrChunkLayerFenced):
 		return http.StatusConflict, codeFenced, false
+	case errors.Is(err, chunkstore.ErrNotHolder):
+		return http.StatusConflict, "not_holder", false
+	case errors.Is(err, chunkstore.ErrNamedVolume):
+		// A stated limit, not a fault: the operation is not made on a named volume.
+		return http.StatusConflict, "named_volume_unsupported", false
 	case errors.Is(err, storage.ErrCutStalled) && !errors.Is(err, storage.ErrChunkRemoteFull):
 		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
@@ -405,6 +419,11 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusConflict, "precopy_unknown", true
 	case errors.Is(err, storage.ErrPrecopyNotConverged):
 		return http.StatusConflict, "precopy_not_converged", true
+	case errors.Is(err, durable.ErrDetachAborted) && errors.Is(err, storage.ErrChunkStoreNotSynced):
+		// A confirmed abort whose upload was refused for a store rule
+		// that does not fsync: nothing was published, the record stays
+		// Live and serving resumed; the cause is named, with its cure.
+		return http.StatusServiceUnavailable, chunkstore.CodeStoreNotSynced, true
 	case errors.Is(err, durable.ErrDetachAborted):
 		// Before any cause (a catalog error included): nothing was
 		// published and serving resumed here.
@@ -453,6 +472,13 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusBadRequest, codeInvalidFreezeBudget, false
 	case errors.Is(err, storage.ErrFrozenTailTooLarge):
 		return http.StatusConflict, "frozen_tail_too_large", true
+	// A named volume's upload refused for a store rule that does not
+	// fsync: the refused object was not posted, the record did not switch;
+	// once the rule is set, only a cut that commits data clears it (an
+	// explicit cut bypasses the hold; an automatic one waits at least the
+	// cut timer).
+	case errors.Is(err, storage.ErrChunkStoreNotSynced):
+		return http.StatusServiceUnavailable, chunkstore.CodeStoreNotSynced, true
 	// A local window abort cancels its uploads; that cancellation is not
 	// a remote outage. Keep authority and uncertain-publication precedence.
 	case errors.Is(err, storage.ErrCutCOWAborted):
@@ -511,7 +537,7 @@ func catalogStatus(code string) int {
 		return http.StatusBadRequest
 	case chunkstore.CodeSnapshotNotFound:
 		return http.StatusNotFound
-	case chunkstore.CodeDeadlineExceeded, chunkstore.CodeRemoteUnavailable, chunkstore.CodeRemoteFull, chunkstore.CodeOutcomeUnknown:
+	case chunkstore.CodeDeadlineExceeded, chunkstore.CodeRemoteUnavailable, chunkstore.CodeRemoteFull, chunkstore.CodeStoreNotSynced, chunkstore.CodeOutcomeUnknown:
 		return http.StatusServiceUnavailable
 	default: // snapshot_exists, snapshot_deleting, target_exists, geometry_mismatch, fork_incomplete, not_chunk_volume
 		return http.StatusConflict
@@ -546,6 +572,98 @@ func (s *StatusServer) chunkTarget(w http.ResponseWriter, volumeID string) Chunk
 	s.mu.Unlock()
 	if ctl == nil {
 		writeChunkErr(w, http.StatusConflict, chunkstore.CodeNotChunkVolume, false, "volume %q has no chunk layer here", volumeID)
+		return nil
+	}
+	return ctl
+}
+
+// The two refusals of the named entry's gate.
+const (
+	codeNamedRequestUnchecked    = "named_request_unchecked"    // the request names no incarnation
+	codeNamedIncarnationMismatch = "named_incarnation_mismatch" // it names another one
+)
+
+// namedIncarnation is the token a request to a named volume's entry names:
+// the record's id and THE RECORD's EPOCH of this process's accepted claim or
+// restart write. The epoch is persisted in the record; a claim increments it,
+// a restart and a detach keep it. Text: "<id>,<epoch>".
+type namedIncarnation struct {
+	VolumeID layout.VolumeID
+	Epoch    uint64
+}
+
+func (n namedIncarnation) String() string {
+	return n.VolumeID.String() + "," + strconv.FormatUint(n.Epoch, 10)
+}
+
+func parseNamedIncarnation(s string) (namedIncarnation, error) {
+	idText, epochText, ok := strings.Cut(s, ",")
+	if !ok {
+		return namedIncarnation{}, errors.New("want <id>,<epoch>")
+	}
+	id, err := layout.ParseVolumeID(idText)
+	if err != nil {
+		return namedIncarnation{}, err
+	}
+	epoch, err := strconv.ParseUint(epochText, 10, 64)
+	if err != nil || epoch == 0 || strconv.FormatUint(epoch, 10) != epochText {
+		return namedIncarnation{}, fmt.Errorf("epoch %q is not a positive number", epochText)
+	}
+	return namedIncarnation{VolumeID: id, Epoch: epoch}, nil
+}
+
+// chunkMutationTarget is chunkTarget for a request that CHANGES the volume
+// (cut, snapshot, snapshot delete, the schedule's now, detach). The entry
+// matches a request to its volume by NAME, so a stale request (aimed at an
+// earlier holder of the volume, replayed later) would act on the volume this
+// process holds now. A NAMED volume's mutation therefore NAMES THE
+// INCARNATION IT IS AIMED AT: at = (id, the record's epoch of this process's
+// claim or restart write), as its start line prints it. The command line is
+// not the token (it names the version a claim opens, and can be run again).
+// "at" is judged by its PRESENCE: absent is unchecked (409); present but
+// null, empty or not "<id>,<epoch>" is refused (400); another incarnation is
+// refused (409) naming the current one; every refusal has zero effects.
+// Reads are not gated; an unnamed volume refuses any "at", even null or empty,
+// as the unknown field it always was.
+func (s *StatusServer) chunkMutationTarget(ctx context.Context, w http.ResponseWriter, volumeID string, at json.RawMessage) ChunkControl {
+	ctl := s.chunkTarget(w, volumeID)
+	if ctl == nil {
+		return nil
+	}
+	current, known, named := namedIncarnation{}, false, false
+	if inc, ok := ctl.(interface {
+		incarnation(context.Context, string) (namedIncarnation, bool, bool)
+	}); ok {
+		current, known, named = inc.incarnation(ctx, volumeID)
+	}
+	present := at != nil
+	if !named {
+		if present {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, `decode request: json: unknown field "at"`)
+			return nil
+		}
+		return ctl
+	}
+	if !present {
+		writeChunkErr(w, http.StatusConflict, codeNamedRequestUnchecked, false, "volume %q is a named volume: a request that changes it names the incarnation it is aimed at (at: the id and record epoch its start line prints); nothing was done", volumeID)
+		return nil
+	}
+	var text *string
+	if err := json.Unmarshal(at, &text); err != nil || text == nil || *text == "" {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "decode request: at: present but not a non-empty \"<id>,<epoch>\" string; nothing was done")
+		return nil
+	}
+	want, err := parseNamedIncarnation(*text)
+	if err != nil {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "decode request: at: %v", err)
+		return nil
+	}
+	if !known {
+		writeChunkErr(w, http.StatusConflict, codeNamedRequestUnchecked, false, "volume %q is a named volume and this process cannot name its incarnation; nothing was done", volumeID)
+		return nil
+	}
+	if want != current {
+		writeChunkErr(w, http.StatusConflict, codeNamedIncarnationMismatch, false, "the request is aimed at %s; this process serves volume %q in the incarnation %s; nothing was done", want, volumeID, current)
 		return nil
 	}
 	return ctl
@@ -589,11 +707,15 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 		MinLSN     uint64 `json:"minLSN"`
 		TimeoutMs  int64  `json:"timeoutMs"`
 		DeadlineNs *int64 `json:"deadlineNs"`
+
+		// At: a named volume's request names the incarnation it is aimed at:
+		// the record's id and epoch, as its process's start line prints them.
+		At json.RawMessage `json:"at,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
 	}
-	ctl := s.chunkTarget(w, req.VolumeID)
+	ctl := s.chunkMutationTarget(r.Context(), w, req.VolumeID, req.At)
 	if ctl == nil {
 		return
 	}
@@ -652,6 +774,10 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 		ExpiresAtNs int64             `json:"expiresAtNs"`
 		Class       string            `json:"class"`
 		TimeoutMs   int64             `json:"timeoutMs"`
+
+		// At: a named volume's request names the incarnation it is aimed at:
+		// the record's id and epoch, as its process's start line prints them.
+		At json.RawMessage `json:"at,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -660,7 +786,7 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 		writeChunkFailure(w, err)
 		return
 	}
-	ctl := s.chunkTarget(w, req.VolumeID)
+	ctl := s.chunkMutationTarget(r.Context(), w, req.VolumeID, req.At)
 	if ctl == nil {
 		return
 	}
@@ -729,15 +855,40 @@ func (s *StatusServer) handleChunkSnapshotDelete(w http.ResponseWriter, r *http.
 	var req struct {
 		VolumeID string `json:"volumeID"`
 		Name     string `json:"name"`
+		// Gen is the snapshot's generation (an object-named volume requires
+		// it). Only an ABSENT field selects the delete by name; any present
+		// value (0 and null included) takes the generation path.
+		Gen json.RawMessage `json:"gen,omitempty"`
+
+		// At: a named volume's request names the incarnation it is aimed at:
+		// the record's id and epoch, as its process's start line prints them.
+		At json.RawMessage `json:"at,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
 	}
-	ctl := s.chunkTarget(w, req.VolumeID)
+	ctl := s.chunkMutationTarget(r.Context(), w, req.VolumeID, req.At)
 	if ctl == nil {
 		return
 	}
-	state, err := ctl.DeleteSnapshot(r.Context(), req.VolumeID, req.Name)
+	var state string
+	var err error
+	if len(req.Gen) > 0 {
+		var gen uint64
+		if string(req.Gen) != "null" {
+			if uerr := json.Unmarshal(req.Gen, &gen); uerr != nil {
+				writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "decode %s request: gen: %v", r.URL.Path, uerr)
+				return
+			}
+		}
+		state, err = ctl.DeleteSnapshotAt(r.Context(), req.VolumeID, req.Name, gen)
+		if errors.Is(err, errSnapshotGenUnnamed) {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "decode %s request: %v", r.URL.Path, err)
+			return
+		}
+	} else {
+		state, err = ctl.DeleteSnapshot(r.Context(), req.VolumeID, req.Name)
+	}
 	if err != nil {
 		writeChunkFailure(w, err)
 		return
@@ -753,11 +904,15 @@ func (s *StatusServer) handleChunkScheduleNow(w http.ResponseWriter, r *http.Req
 	}
 	var req struct {
 		VolumeID string `json:"volumeID"`
+
+		// At: a named volume's request names the incarnation it is aimed at:
+		// the record's id and epoch, as its process's start line prints them.
+		At json.RawMessage `json:"at,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
 	}
-	ctl := s.chunkTarget(w, req.VolumeID)
+	ctl := s.chunkMutationTarget(r.Context(), w, req.VolumeID, req.At)
 	if ctl == nil {
 		return
 	}
@@ -766,8 +921,16 @@ func (s *StatusServer) handleChunkScheduleNow(w http.ResponseWriter, r *http.Req
 		writeChunkErr(w, http.StatusConflict, "schedule_not_running", false, "volume %q has no running snapshot schedule", req.VolumeID)
 		return
 	}
-	writeChunkJSON(w, http.StatusOK, map[string]string{"volumeID": req.VolumeID, "state": "queued"})
+	// 200 "queued": the request only queues an attempt of the existing
+	// scheduler. Whether a snapshot results is known in the queued job, after
+	// this answer (the worker picks the attempt's time after the dequeue, and
+	// an attempt in the second of an existing scheduled snapshot is that
+	// snapshot's retry and makes nothing): the body says it promises nothing.
+	writeChunkJSON(w, http.StatusOK, map[string]string{"volumeID": req.VolumeID, "state": "queued", "message": scheduleNowMessage})
 }
+
+// scheduleNowMessage is what the schedule's "now" says besides "queued".
+const scheduleNowMessage = "an attempt of the scheduled snapshot is queued; no snapshot is promised by this answer: read the snapshot list for the result"
 
 func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request) {
 	if !s.chunkAdmit(w, r, http.MethodPost) {
@@ -783,6 +946,10 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		// A plain detach answers within timeoutMs, else in_progress with its
 		// handle's id to poll at /chunk/cut?cutID= (CutTime r7).
 		DeadlineNs *int64 `json:"deadlineNs,omitempty"`
+
+		// At: a named volume's request names the incarnation it is aimed at:
+		// the record's id and epoch, as its process's start line prints them.
+		At json.RawMessage `json:"at,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -805,7 +972,7 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		// versioned cut API, as its polls on /chunk/cut do.
 		w = cutAPIResponseWriter{w}
 	}
-	ctl := s.chunkTarget(w, req.VolumeID)
+	ctl := s.chunkMutationTarget(r.Context(), w, req.VolumeID, req.At)
 	if ctl == nil {
 		return
 	}
@@ -842,6 +1009,12 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)
+	if c, ok := ctl.(*chunkControl); ok && c.onSealed != nil {
+		// A named volume's detach runs to its own end when its client
+		// leaves: a seal that lands must still end the process.
+		cancel()
+		ctx, cancel = chunkContext(r.WithContext(context.WithoutCancel(r.Context())), req.TimeoutMs)
+	}
 	defer cancel()
 	var res ChunkDetachResponse
 	var err error
@@ -859,6 +1032,9 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeChunkJSON(w, http.StatusOK, res)
+	if c, ok := ctl.(*chunkControl); ok {
+		c.tellSealed(res) // on the confirmed seal; the answer is written first when a client is still there
+	}
 }
 
 // ---- the control over a durable provider and a catalog ----
@@ -880,6 +1056,11 @@ type ChunkProvider interface {
 var errFrozenDetachUnsupported = errors.New("frozen detach unsupported by provider")
 
 type chunkControl struct {
+	// onSealed: a named volume's process only: called once, after the answer
+	// to a detach that sealed the record by this holder's own write.
+	onSealed   func(sealed string)
+	sealedOnce sync.Once
+
 	p                        ChunkProvider
 	cat                      *chunkstore.BCatalog
 	volume                   chunkstore.VolumeRef
@@ -896,10 +1077,41 @@ type chunkControl struct {
 	opJoined                 chan struct{}
 }
 
+// NewNamedChunkControl is NewChunkControl for a NAMED volume's process. The
+// incarnation every mutation at its entry must name (chunkMutationTarget) is
+// read from the provider's attached holder (the record's epoch), never from
+// the process's command line.
+func NewNamedChunkControl(p ChunkProvider, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef, onSealed func(sealed string)) ChunkControl {
+	c := NewChunkControl(p, cat, volume).(*chunkControl)
+	c.onSealed = onSealed
+	return c
+}
+
 // NewChunkControl binds catalog operations to the master's immutable volume identity.
 func NewChunkControl(p ChunkProvider, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef) ChunkControl {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &chunkControl{p: p, cat: cat, volume: volume, opCtx: ctx, opCancel: cancel, opJobs: map[string]struct{}{}, opJoined: make(chan struct{}), opQueue: make(chan snapshotOperationJob, snapshotOperationQueueLimit)}
+}
+
+// incarnation is a named volume's current token: its record's id and the
+// epoch of this process's accepted claim or restart write, read from the
+// provider's attached holder (known false when it cannot name one), and
+// whether the volume is named.
+func (c *chunkControl) incarnation(ctx context.Context, volumeID string) (namedIncarnation, bool, bool) {
+	if !c.volume.IsNamed() {
+		return namedIncarnation{}, false, false
+	}
+	hp, ok := c.p.(interface {
+		LayoutHolder(context.Context, string) (layout.HolderID, error)
+	})
+	if !ok || c.volume.ID.IsZero() {
+		return namedIncarnation{}, false, true
+	}
+	holder, err := hp.LayoutHolder(ctx, volumeID)
+	if err != nil || holder.Epoch == 0 {
+		return namedIncarnation{}, false, true
+	}
+	return namedIncarnation{VolumeID: c.volume.ID, Epoch: holder.Epoch}, true, true
 }
 
 func (c *chunkControl) catalogVolume(name string) (chunkstore.VolumeRef, error) {
@@ -1153,6 +1365,11 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 	if err != nil {
 		return "", err
 	}
+	if v.IsNamed() {
+		// A named volume's snapshot is deleted by name AND generation
+		// (DeleteSnapshotAt): a name alone could reach a later snapshot.
+		return "", chunkstore.ErrSnapshotNeedsGen
+	}
 	st, err := c.cat.Store(v)
 	if err != nil {
 		return "", err
@@ -1176,6 +1393,40 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 	c.p.KickMaintenance(volumeID)
 	return "deleted", nil
 }
+
+// DeleteSnapshotAt deletes the snapshot name recorded at generation gen. On
+// an object-named volume it is the one conditional record write, sent ONLY
+// through the binding this process holds (chunkstore.HolderStore): before
+// the opening bound the record and after the unbind it is refused
+// (chunkstore.ErrNotHolder) and nothing is sent. The next cleaning removes
+// the snapshot's objects. On another volume the generation is not used:
+// DeleteSnapshot.
+func (c *chunkControl) DeleteSnapshotAt(ctx context.Context, volumeID, name string, gen uint64) (string, error) {
+	v, err := c.catalogVolume(volumeID)
+	if err != nil {
+		return "", err
+	}
+	if !v.IsNamed() {
+		// An unnamed volume's request is as it always was: no "gen" field.
+		return "", errSnapshotGenUnnamed
+	}
+	if gen == 0 {
+		return "", chunkstore.ErrSnapshotNeedsGen
+	}
+	st, err := c.cat.HolderStore(v)
+	if err != nil {
+		return "", err
+	}
+	if _, err := layout.RunDeleteNamedSnapshotAt(layout.WithFormatLevel(ctx, c.formatLevel()), st, name, gen); err != nil {
+		return "", err
+	}
+	c.p.KickMaintenance(volumeID)
+	return "deleted", nil
+}
+
+// errSnapshotGenUnnamed: a "gen" field on an unnamed volume's snapshot delete,
+// refused exactly as the strict decoder refused the unknown field before.
+var errSnapshotGenUnnamed = errors.New(`json: unknown field "gen"`)
 
 // deleteSnapshotOperation admits one delete operation for name and runs it.
 // A run that finds the previous delete's intent not yet consumed (busy) or
@@ -1283,8 +1534,54 @@ func (s *StatusServer) handleStatusChunk(w http.ResponseWriter, r *http.Request)
 }
 
 func (c *chunkControl) Detach(ctx context.Context, volumeID string) (ChunkDetachResponse, error) {
+	holder, named := c.namedHolder(ctx, volumeID)
 	r, last, err := c.p.DetachVolume(ctx, volumeID)
-	return chunkDetachResponse(volumeID, r, last, err)
+	resp, respErr := chunkDetachResponse(volumeID, r, last, err)
+	return c.sealed(holder, named, r, resp, respErr)
+}
+
+// namedHolder is the holder a named volume's detach is sent as, read BEFORE
+// the detach (the provider may drop the attachment once it seals).
+func (c *chunkControl) namedHolder(ctx context.Context, volumeID string) (layout.HolderID, bool) {
+	if !c.volume.IsNamed() {
+		return layout.HolderID{}, false
+	}
+	hp, ok := c.p.(interface {
+		LayoutHolder(context.Context, string) (layout.HolderID, error)
+	})
+	if !ok {
+		return layout.HolderID{}, false
+	}
+	holder, err := hp.LayoutHolder(ctx, volumeID)
+	if err != nil || holder.Epoch == 0 || holder.Holder == "" {
+		return layout.HolderID{}, false
+	}
+	return holder, true
+}
+
+// sealed adds the seal to a named volume's detach answer: only when the
+// detach succeeded and its result is the record Detached BY THIS HOLDER at
+// THIS EPOCH (its own final write; another writer's Detached, or a refused
+// or unsettled write, is no seal).
+func (c *chunkControl) sealed(holder layout.HolderID, named bool, r storage.ChunkCutResult, resp ChunkDetachResponse, respErr error) (ChunkDetachResponse, error) {
+	if respErr != nil || !named || c.volume.ID.IsZero() {
+		return resp, respErr
+	}
+	by := r.Head.DetachedBy
+	if r.Head.State != storage.ChunkHeadDetached || by == nil || by.Holder != holder.Holder || by.Epoch != holder.Epoch || r.Head.Gen == 0 {
+		return resp, respErr
+	}
+	resp.Sealed = c.volume.ID.String() + "," + strconv.FormatUint(r.Head.Gen, 10)
+	return resp, nil
+}
+
+// tellSealed tells a named volume's process, once and only after the answer
+// was written, that its record is sealed: it closes its guests and exits 0.
+func (c *chunkControl) tellSealed(resp ChunkDetachResponse) {
+	if resp.Sealed == "" || c.onSealed == nil {
+		return
+	}
+	c.sealedOnce.Do(func() { c.onSealed(resp.Sealed) })
 }
 
 func (c *chunkControl) DetachFrozen(ctx context.Context, volumeID string, opts storage.FrozenDetachOptions) (ChunkDetachResponse, error) {
@@ -1294,8 +1591,10 @@ func (c *chunkControl) DetachFrozen(ctx context.Context, volumeID string, opts s
 	if !ok {
 		return ChunkDetachResponse{}, errFrozenDetachUnsupported
 	}
+	holder, named := c.namedHolder(ctx, volumeID)
 	r, last, err := p.DetachVolumeFrozen(ctx, volumeID, opts)
-	return chunkDetachResponse(volumeID, r, last, err)
+	resp, respErr := chunkDetachResponse(volumeID, r, last, err)
+	return c.sealed(holder, named, r, resp, respErr)
 }
 
 func (c *chunkControl) DetachPlain(ctx context.Context, volumeID string) (ChunkDetachResponse, error) {
@@ -1305,8 +1604,10 @@ func (c *chunkControl) DetachPlain(ctx context.Context, volumeID string) (ChunkD
 	if !ok {
 		return ChunkDetachResponse{}, fmt.Errorf("plain detach unsupported by provider")
 	}
+	holder, named := c.namedHolder(ctx, volumeID)
 	r, last, err := p.DetachVolumePlain(ctx, volumeID)
-	return chunkDetachResponse(volumeID, r, last, err)
+	resp, respErr := chunkDetachResponse(volumeID, r, last, err)
+	return c.sealed(holder, named, r, resp, respErr)
 }
 
 func chunkDetachResponse(volumeID string, r storage.ChunkCutResult, last uint64, err error) (ChunkDetachResponse, error) {

@@ -166,6 +166,9 @@ func (m *memHead) ReadHead(context.Context) (Head, bool, error) {
 	}
 	b, _ := m.h.Encode()
 	h, err := DecodeHead(b, m.h.Gen, m.h.VolumeID)
+	if m.h.birth != nil { // a named record: read as one of NamedRecordDir
+		h, _, err = DecodeNamedHead(b, m.h.Gen, nil)
+	}
 	if m.afterRead != nil {
 		f := m.afterRead
 		m.afterRead = nil
@@ -320,6 +323,36 @@ func snapHead(session string) Head {
 	return h
 }
 
+// Restart (Block 1.2) is always a change on a HEAD held by me: idle
+// stays idle (its one update only advances the generation); an open session
+// or cleaning of the previous process ends in that same write, nothing else
+// moves; another holder is refused.
+func TestRestart_Closure(t *testing.T) {
+	h := idleHead()
+	next, changed, err := h.Restart(me)
+	if err != nil || !changed || !reflect.DeepEqual(next, h) {
+		t.Fatalf("Restart of an idle HEAD I hold: %+v %t %v; want it unchanged, changed", next, changed, err)
+	}
+	renum := HolderID{Epoch: me.Epoch + 2, Holder: me.Holder, ClaimID: me.ClaimID} // the master re-numbered this copy
+	if next, changed, err := snapHead("s1").Restart(renum); err != nil || !changed || next.Epoch != renum.Epoch || next.Holder != me.Holder || next.Activity != (Activity{Kind: ActIdle}) {
+		t.Fatalf("Restart of this copy at a higher epoch: %+v %t %v; want the epoch carried, activity ended", next, changed, err)
+	}
+	if _, _, err := idleHead().Restart(HolderID{Epoch: me.Epoch + 2, Holder: me.Holder, ClaimID: "k-other"}); !errors.Is(err, ErrNotHolder) {
+		t.Fatalf("Restart of another copy at a higher epoch: %v; want ErrNotHolder", err)
+	}
+	for name, open := range map[string]Head{"snap(s1)": snapHead("s1"), "clean(c1)": cleanHead("c1")} {
+		next, changed, err := open.Restart(me)
+		want := open.clone()
+		want.Activity = Activity{Kind: ActIdle}
+		if err != nil || !changed || !reflect.DeepEqual(next, want) {
+			t.Fatalf("Restart over %s: %+v %t %v; want only the activity ended", name, next, changed, err)
+		}
+	}
+	if _, _, err := h.Restart(HolderID{Epoch: 3, Holder: "srv-a", ClaimID: "k-other"}); !errors.Is(err, ErrNotHolder) {
+		t.Fatalf("Restart by another claim: %v; want ErrNotHolder", err)
+	}
+}
+
 func TestAbort_Closure(t *testing.T) {
 	h := snapHead("s1")
 	next, changed, err := h.Abort(me, "s1")
@@ -393,6 +426,33 @@ func TestAbort_RollBackAfterOwnCrash(t *testing.T) {
 	}
 	if _, err := RunAbort(ctx, &memHead{}, me, "s1", CauseSessionRollback); !errors.Is(err, ErrHeadAbsent) {
 		t.Fatalf("Abort over an absent HEAD: %v", err)
+	}
+}
+
+// A restart killed at its one write (before or after it lands) leaves HEAD
+// held by me and idle. Unlike the replay transitions (interruptHead), every
+// restart ATTEMPT writes: the next attempt makes its own write on the
+// generation it observes, advancing it by one (design rule 2: a lost write
+// is abandoned by a restart write), so a re-run always writes once.
+func TestRunRestart_InterruptAtEveryStep(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		t.Run(fmt.Sprintf("write1/after=%t", after), func(t *testing.T) {
+			h := idleHead()
+			st := &memHead{h: &h, killAt: 1, after: after}
+			if _, err := RunRestart(context.Background(), st, me); !errors.Is(err, errKilled) {
+				t.Fatalf("killed restart: %v", err)
+			}
+			st.restart()
+			landed := map[bool]uint64{false: 7, true: 8}[after]
+			if st.h.Gen != landed || !st.h.heldBy(me) || st.h.Activity != (Activity{Kind: ActIdle}) {
+				t.Fatalf("HEAD after the killed restart: %+v; want held by me, idle, g %d", *st.h, landed)
+			}
+			before := st.updates
+			got, err := RunRestart(context.Background(), st, me)
+			if err != nil || st.updates != before+1 || got.Gen != landed+1 || st.h.Gen != landed+1 {
+				t.Fatalf("next restart: %+v %v (%d writes); want one write, g %d", got, err, st.updates-before, landed+1)
+			}
+		})
 	}
 }
 

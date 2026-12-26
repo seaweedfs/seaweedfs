@@ -3169,3 +3169,29 @@ func TestEmbeddedIamPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing
 		})
 	}
 }
+
+func TestEmbeddedIamRefusesUnusableNames(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}}
+	require.NoError(t, api.credentialManager.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
+	for _, params := range []url.Values{
+		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"CreateGroup"}, "GroupName": {".."}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
+	} {
+		_, iamErr := api.ExecuteAction(context.Background(), params, false, "")
+		require.NotNil(t, iamErr, params.Encode())
+		assert.Equal(t, "ValidationError", iamErr.Code, params.Encode())
+	}
+}
+
+func TestEmbeddedIamUpdateGroupWithARefusedNameChangesNothing(t *testing.T) {
+	s3cfg := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "devs"}, {Name: "ops"}}}
+	for _, newName := range []string{"a/b", "ops"} {
+		_, iamErr := NewEmbeddedIamApiForTest().UpdateGroup(s3cfg, url.Values{"GroupName": {"devs"}, "Disabled": {"true"}, "NewGroupName": {newName}})
+		require.NotNil(t, iamErr, newName)
+		assert.Equal(t, "devs", s3cfg.Groups[0].Name, newName)
+		assert.False(t, s3cfg.Groups[0].Disabled, newName)
+	}
+}

@@ -114,6 +114,16 @@ func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3Ap
 	return e.credentialManager.UpdateUser(ctx, userName, ident)
 }
 
+// persistGroup writes the one group a handler changed in s3cfg through the credential manager.
+func (e *EmbeddedIamApi) persistGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, groupName string) error {
+	for _, g := range s3cfg.Groups {
+		if g.Name == groupName {
+			return e.credentialManager.UpdateGroup(ctx, g)
+		}
+	}
+	return credential.ErrGroupNotFound
+}
+
 // persistRenamedIdentity writes a user renamed from oldName to newName by UpdateUser through the
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. Where the store has RenameUser the handler already moved the record and its inline
@@ -280,7 +290,9 @@ func reloadsAfterTargetedWrite(action string) bool {
 	switch action {
 	case "AttachUserPolicy", "DetachUserPolicy", "CreatePolicy", "CreatePolicyVersion", "DeletePolicy",
 		"CreateUser", "UpdateUser", "DeleteUser", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey",
-		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "CreateGroup", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy":
+		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "TagUser", "UntagUser",
+		"CreateGroup", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy",
+		"AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
 		return true
 	}
 	return false
@@ -672,6 +684,9 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	// No-op if renaming to the same name
 	if newUserName == userName {
 		return resp, nil
+	}
+	if err := credential.ValidateUserOrGroupName(newUserName); err != nil {
+		return resp, &iamError{Code: "ValidationError", Error: err}
 	}
 
 	// Check for name collision before renaming
@@ -1323,18 +1338,9 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
 		}
 		for _, resource := range statement.Resource.Strings() {
-			// AWS IAM treats a bare "*" as "any resource". Normalize it to the
-			// full-wildcard S3 ARN so it flows through the same path as
-			// "arn:aws:s3:::*" instead of being dropped as malformed.
-			var resourcePath string
-			if resource == "*" {
-				resourcePath = "*"
-			} else {
-				res := strings.Split(resource, ":")
-				if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
-					continue
-				}
-				resourcePath = res[5]
+			resourcePath, ok := s3ResourcePath(resource)
+			if !ok {
+				continue
 			}
 			for _, action := range statement.Action.Strings() {
 				act := strings.Split(action, ":")
@@ -1377,6 +1383,49 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 		return nil, fmt.Errorf("no valid actions found in policy document")
 	}
 	return actions, nil
+}
+
+// s3ResourcePath returns the bucket and path an S3 ARN names. AWS IAM treats a
+// bare "*" as "any resource", so that is every bucket too.
+func s3ResourcePath(resource string) (path string, ok bool) {
+	if resource == "*" {
+		return "*", true
+	}
+	res := strings.Split(resource, ":")
+	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
+		return "", false
+	}
+	return res[5], true
+}
+
+// adminFromInlinePolicy reports whether the identity's Admin action is what
+// getActions made of an inline policy with s3:* on every resource. The policy
+// covers S3 only, so what else such an identity may do is up to its policies.
+func (iam *IdentityAccessManagement) adminFromInlinePolicy(identity *Identity) bool {
+	prefix := inlinePolicyRuntimeName(identity.Name, "")
+	for _, name := range identity.PolicyNames {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		stored, err := iam.GetPolicy(name)
+		if err != nil {
+			continue
+		}
+		doc, err := policy_engine.ParsePolicy(stored.Content)
+		if err != nil {
+			continue
+		}
+		for _, statement := range doc.Statement {
+			if statement.Effect == policy_engine.PolicyEffectAllow && slices.Contains(statement.Action.Strings(), "s3:*") &&
+				slices.ContainsFunc(statement.Resource.Strings(), func(resource string) bool {
+					path, _ := s3ResourcePath(resource)
+					return path == "*"
+				}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // recomputeActions aggregates ident.Actions from all stored inline policies
@@ -2460,18 +2509,26 @@ func (e *EmbeddedIamApi) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			if disabled := values.Get("Disabled"); disabled != "" {
-				if disabled != "true" && disabled != "false" {
-					return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
-				}
-				g.Disabled = disabled == "true"
+			disabled := values.Get("Disabled")
+			if disabled != "" && disabled != "true" && disabled != "false" {
+				return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
 			}
-			if newName := values.Get("NewGroupName"); newName != "" && newName != g.Name {
+			newName := values.Get("NewGroupName")
+			rename := newName != "" && newName != g.Name
+			if rename {
+				if err := credential.ValidateUserOrGroupName(newName); err != nil {
+					return resp, &iamError{Code: "ValidationError", Error: err}
+				}
 				for _, other := range s3cfg.Groups {
 					if other.Name == newName {
 						return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", newName)}
 					}
 				}
+			}
+			if disabled != "" {
+				g.Disabled = disabled == "true"
+			}
+			if rename {
 				g.Name = newName
 			}
 			return resp, nil
@@ -2947,8 +3004,22 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		}
 		return s3err.ErrNone
 	}
+	administers := func(admin *Identity) bool {
+		return admin.isAdmin() && !iam.adminFromInlinePolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
+	}
 	if identity.isAdmin() {
-		return s3err.ErrNone
+		if administers(identity) {
+			return s3err.ErrNone
+		}
+		return s3err.ErrAccessDenied
+	}
+	// A session an administrator assumed for itself administers no more than
+	// that user does by now.
+	if selfAssumed, _ := identity.Claims["is_admin"].(bool); selfAssumed {
+		name, _ := identity.Claims["aws:username"].(string)
+		if user := iam.lookupByIdentityName(name); user == nil || user.Disabled || !administers(user) {
+			return s3err.ErrAccessDenied
+		}
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }
@@ -3506,6 +3577,22 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		changed = false
 	default:
 		return nil, &iamError{Code: "InvalidAction", Error: fmt.Errorf("The action %s is not valid for this endpoint", values.Get("Action"))}
+	}
+	if changed && !skipPersist && e.credentialManager != nil {
+		// These change one record. A full save would also write back every other one as it was
+		// loaded, and remove those that another server has added since.
+		var err error
+		switch userName, groupName := values.Get("UserName"), values.Get("GroupName"); action {
+		case "TagUser", "UntagUser":
+			if e.canPersistIdentity(skipPersist, userName) {
+				err, changed = e.persistIdentity(ctx, s3cfg, userName), false
+			}
+		case "UpdateGroup", "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
+			err, changed = e.persistGroup(ctx, s3cfg, groupName), false
+		}
+		if err != nil {
+			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+		}
 	}
 	if changed {
 		if !skipPersist {

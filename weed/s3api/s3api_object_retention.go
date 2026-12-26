@@ -260,7 +260,7 @@ func (s3a *S3ApiServer) getObjectEntryForUpdate(bucket, object, versionId string
 			return nil, "", false, fmt.Errorf("failed to get version %s for object %s/%s: %w", versionId, bucket, object, missAs(err, ErrVersionNotFound))
 		}
 		if isDeleteMarkerEntry(entry) {
-			return nil, "", false, fmt.Errorf("version %s of object %s/%s is a delete marker: %w", versionId, bucket, object, ErrVersionNotFound)
+			return nil, "", false, fmt.Errorf("version %s of object %s/%s is a delete marker: %w: %w", versionId, bucket, object, ErrVersionNotFound, ErrDeleteMarker)
 		}
 		if versionId != "null" {
 			entryPath = object + ".versions/" + s3a.getVersionFileName(versionId)
@@ -308,7 +308,7 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 		return nil, err
 	}
 	if isDeleteMarkerEntry(entry) {
-		return nil, fmt.Errorf("object %s/%s is a delete marker: %w", bucket, object, ErrObjectNotFound)
+		return nil, fmt.Errorf("object %s/%s: %w: %w", bucket, object, ErrObjectNotFound, ErrDeleteMarker)
 	}
 
 	if entry.Extended == nil {
@@ -463,7 +463,7 @@ func (s3a *S3ApiServer) getObjectLegalHold(bucket, object, versionId string) (*O
 		return nil, err
 	}
 	if isDeleteMarkerEntry(entry) {
-		return nil, fmt.Errorf("object %s/%s is a delete marker: %w", bucket, object, ErrObjectNotFound)
+		return nil, fmt.Errorf("object %s/%s: %w: %w", bucket, object, ErrObjectNotFound, ErrDeleteMarker)
 	}
 
 	if entry.Extended == nil {

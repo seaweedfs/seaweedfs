@@ -49,10 +49,10 @@ func (r *revokeAfterRemote) Put(ctx context.Context, key string, b []byte) error
 	return nil
 }
 
-// A cut whose host budget is revoked mid-upload (no progress within its window) keeps the
-// chunks it already uploaded: the next cut uploads only the rest, fewer
-// bytes than the whole dirty set, and retransmits nothing.
-func TestCutRevokedMidUploadKeepsItsUploads(t *testing.T) {
+// A cut whose host budget is revoked mid-upload (no progress within its
+// window) ends its session with what it uploaded: the next cut uploads the
+// whole dirty set again under new keys, retransmitting no completed key.
+func TestCutRevokedMidUploadStartsOver(t *testing.T) {
 	const dirty = 5
 	s, f, l, w := precopyLayer(t, 0, dirty)
 	l.cfg.UploadConcurrency = 1
@@ -72,6 +72,9 @@ func TestCutRevokedMidUploadKeepsItsUploads(t *testing.T) {
 	if first != 2*ctChunkBytes {
 		t.Fatalf("first attempt uploaded %d bytes before the revocation; want %d", first, 2*ctChunkBytes)
 	}
+	if s := f.openSession(); s != "" {
+		t.Fatalf("the revoked cut left session %q open", s)
+	}
 
 	r.after, r.bytes = -1, 0
 	result, err := l.Cut(ctTimeout(t))
@@ -84,9 +87,8 @@ func TestCutRevokedMidUploadKeepsItsUploads(t *testing.T) {
 	if r.dups != 0 {
 		t.Fatalf("%d PUTs re-sent an already completed key", r.dups)
 	}
-	if r.bytes >= dirty*ctChunkBytes || r.bytes != (dirty-2)*ctChunkBytes {
-		t.Fatalf("retry uploaded %d bytes; want only the %d chunks not yet uploaded (%d bytes), less than the dirty set (%d)",
-			r.bytes, dirty-2, (dirty-2)*ctChunkBytes, dirty*ctChunkBytes)
+	if r.bytes != dirty*ctChunkBytes {
+		t.Fatalf("retry uploaded %d bytes; want the whole dirty set again (%d)", r.bytes, dirty*ctChunkBytes)
 	}
 	assertImage(t, "published image", f.imageOf(t, result.Head), w.imageAt(s.NextLSN()-1))
 	assertNoSessionOpen(t, f)

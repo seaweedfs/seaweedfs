@@ -1,4 +1,6 @@
-FROM golang:1.25-bookworm AS build
+# The Go of a published binary: the version of seaweed-block/go.mod's toolchain line, by digest. A Go security
+# update means changing the tag and the digest here, and that line, on purpose.
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 
 WORKDIR /src/seaweed-block
 COPY seaweed-block/go.mod seaweed-block/go.sum ./

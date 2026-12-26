@@ -1,8 +1,11 @@
 package filer
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -162,5 +165,137 @@ func TestSpoolZipReaderRoundTrip(t *testing.T) {
 	data, _ := io.ReadAll(rc)
 	if string(data) != "hello" {
 		t.Fatalf("member content = %q", data)
+	}
+}
+
+func TestCheckTarLimitsMemberCount(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for i := 0; i <= ZipExtractMaxMembers; i++ {
+		if err := tw.WriteHeader(&tar.Header{Name: "f", Typeflag: tar.TypeReg, Format: tar.FormatUSTAR}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckTarLimits(context.Background(), &buf); err == nil || !strings.Contains(err.Error(), "members") {
+		t.Fatalf("CheckTarLimits = %v, want the member cap", err)
+	}
+}
+
+// The holes of a sparse member are not read from the archive.
+func TestCheckTarLimitsStopsInsideAMember(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "f", Typeflag: tar.TypeReg, Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := CheckTarLimits(ctx, &buf); err != context.Canceled {
+		t.Fatalf("CheckTarLimits = %v, want %v", err, context.Canceled)
+	}
+}
+
+// The size of a member does not count its extension records, and a directory
+// has no data for the size it declares.
+func TestCheckTarLimitsCountsExtensionRecords(t *testing.T) {
+	limit := tarMaxOverheadBytes
+	t.Cleanup(func() { tarMaxOverheadBytes = limit })
+
+	archive := func(dirSize int64, size, count int) []byte {
+		var buf bytes.Buffer
+		if dirSize > 0 {
+			header := tarHeaderWithSize(t, tar.TypeDir, "d/", dirSize)
+			buf.Write(header)
+		}
+		tw := tar.NewWriter(&buf)
+		for range count {
+			header := &tar.Header{Name: "f", Typeflag: tar.TypeReg, Size: int64(size), Format: tar.FormatPAX,
+				PAXRecords: map[string]string{"comment": strings.Repeat("x", 200<<10)}}
+			if err := tw.WriteHeader(header); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(make([]byte, size)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	data := archive(0, 3<<20, 1)
+	for _, tt := range []struct {
+		name    string
+		archive []byte
+		limit   int64
+		ok      bool
+	}{
+		{"data", data, 1 << 20, true},
+		{"overhead at the limit", data, int64(len(data)) - 3<<20, true},
+		{"overhead past the limit", data, int64(len(data)) - 3<<20 - 1, false},
+		{"records", archive(0, 0, 10), 1 << 20, false},
+		{"records behind a directory", archive(1<<30, 0, 10), 1 << 20, false},
+	} {
+		tarMaxOverheadBytes = tt.limit
+		if err := CheckTarLimits(context.Background(), bytes.NewReader(tt.archive)); (err == nil) != tt.ok {
+			t.Errorf("%s: CheckTarLimits = %v", tt.name, err)
+		}
+	}
+
+	// The search for the first member stops at the limit too.
+	tarMaxOverheadBytes = 100 << 10
+	if IsTarArchive(context.Background(), bytes.NewReader(data), int64(len(data))) {
+		t.Error("IsTarArchive read past the limit")
+	}
+}
+
+// tarHeaderWithSize returns a header block that declares size, which the
+// writer refuses for a directory.
+func tarHeaderWithSize(t *testing.T, typeflag byte, name string, size int64) []byte {
+	block := make([]byte, 512)
+	copy(block, name)
+	copy(block[100:], "0000755\x000000000\x000000000\x00")
+	copy(block[124:], fmt.Sprintf("%011o\x00%011o\x00", size, 0))
+	copy(block[148:], "        ")
+	block[156] = typeflag
+	copy(block[257:], "ustar\x0000")
+	sum := 0
+	for _, b := range block {
+		sum += int(b)
+	}
+	copy(block[148:], fmt.Sprintf("%06o\x00 ", sum))
+	header, err := tar.NewReader(bytes.NewReader(block)).Next()
+	if err != nil || header.Size != size {
+		t.Fatalf("header %+v, %v", header, err)
+	}
+	return block
+}
+
+func TestIsTarArchive(t *testing.T) {
+	var zipped bytes.Buffer
+	zw := zip.NewWriter(&zipped)
+	if _, err := zw.Create("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, tt := range map[string]struct {
+		archive []byte
+		want    bool
+	}{
+		"empty body":           {nil, false},
+		"empty tar":            {make([]byte, 1024), true},
+		"zip":                  {zipped.Bytes(), false},
+		"zip behind zeros":     {append(make([]byte, 1024), zipped.Bytes()...), false},
+		"something else":       {bytes.Repeat([]byte("text"), 500), false},
+		"gzip, tar or nothing": {[]byte{0x1f, 0x8b, 8, 0}, true},
+	} {
+		if got := IsTarArchive(context.Background(), bytes.NewReader(tt.archive), int64(len(tt.archive))); got != tt.want {
+			t.Errorf("%s: IsTarArchive = %v, want %v", name, got, tt.want)
+		}
 	}
 }
