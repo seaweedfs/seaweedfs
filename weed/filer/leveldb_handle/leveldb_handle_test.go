@@ -711,6 +711,31 @@ func TestWriteRecoversFromCorruptedTable(t *testing.T) {
 	expectValue(t, db, "k1999", value)
 }
 
+func TestRecoveryRepairsADatabaseClosedAsUnused(t *testing.T) {
+	dir, opts, value := damagedTableDB(t)
+	db, err := OpenFile(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, cause := db.Get([]byte("k0000"), nil)
+	if !leveldb_errors.IsCorrupted(cause) {
+		t.Fatalf("get from the damaged block: %v", cause)
+	}
+	failed := db.db
+	db.used.Store(false)
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	if !db.reopen(failed, cause) {
+		t.Fatal("no retry after the recovery")
+	}
+	if _, err := db.Get([]byte("k0000"), nil); leveldb_errors.IsCorrupted(err) {
+		t.Fatalf("damaged block still read after the recovery: %v", err)
+	}
+	expectValue(t, db, "k1999", value)
+}
+
 func TestOpenDropsUnreadableTable(t *testing.T) {
 	dir := t.TempDir()
 	opts := &opt.Options{Filter: filter.NewBloomFilter(8)}

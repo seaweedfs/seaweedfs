@@ -285,7 +285,7 @@ func (d *DB) reopen(failed *leveldb.DB, cause error) bool {
 	d.mu.RLock()
 	current, unused := d.db, d.unused
 	d.mu.RUnlock()
-	if current != failed {
+	if current != failed && !(unused && leveldb_errors.IsCorrupted(cause)) {
 		return current != nil || unused
 	}
 	if d.closed.Load() || time.Now().UnixNano() < d.nextReopen.Load() {
@@ -306,14 +306,17 @@ func (d *DB) reopen(failed *leveldb.DB, cause error) bool {
 	if d.closed.Load() {
 		return false
 	}
-	if d.db != failed { // closed as unused meanwhile
+	// A corrupted table still needs its repair when the database was closed as
+	// unused meanwhile: a plain open can load the damaged table again.
+	if d.db != failed && !(d.unused && leveldb_errors.IsCorrupted(cause)) {
 		return d.db != nil || d.unused
 	}
 	glog.Warningf("leveldb %s: reopening after %v", d.name, cause)
-	if failed != nil {
-		failed.Close()
+	if d.db != nil {
+		d.db.Close()
 	}
 	d.db, d.openErr = open(d.stor, d.opts, cause)
+	d.unused = false
 	if d.openErr != nil {
 		glog.Errorf("leveldb %s: reopen: %v", d.name, d.openErr)
 		return false
