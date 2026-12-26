@@ -391,7 +391,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		if wfs.option.SSES3CSIWrite {
 			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
 		} else {
-			code = wfs.truncateEntry(ctx, entryFullPath, entry)
+			code = wfs.truncateEntry(ctx, entryFullPath, entry, fileHandle)
 		}
 		if code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
@@ -1216,7 +1216,7 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 // change it goes to the entry's write owner and, refused, is replayed on the
 // owner's entry. Written unconditionally to another filer, it dropped chunks
 // that a write already accepted by the owner put back.
-func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, entry *filer_pb.Entry) fuse.Status {
+func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, entry *filer_pb.Entry, fh *FileHandle) fuse.Status {
 	if entry == nil {
 		return fuse.EIO
 	}
@@ -1241,20 +1241,17 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		return code
 	}
 
-	if inode, found := wfs.inodeToPath.GetInode(entryFullPath); found {
-		wfs.invalidateOpenMtimeCache(inode)
-		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
-			fhActiveLock := fh.wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
-			// Another file can have the name by now.
-			number := truncated.GetAttributes().GetInode()
-			if held, _, _ := fh.fileIdentity(); held == 0 || number == 0 || held == number {
-				fh.ResetDirtyPages()
-				fh.SetEntry(truncated)
-				fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
-			}
-			fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-		}
+	// fh, not the handle at the name: the file can have been renamed on, and
+	// another file can have the name by now.
+	wfs.invalidateOpenMtimeCache(fh.inode)
+	fhActiveLock := wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
+	number := truncated.GetAttributes().GetInode()
+	if held, _, _ := fh.fileIdentity(); held == 0 || number == 0 || held == number {
+		fh.ResetDirtyPages()
+		fh.SetEntry(truncated)
+		fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
 	}
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
 	return fuse.OK
 }

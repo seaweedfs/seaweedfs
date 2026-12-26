@@ -407,28 +407,45 @@ func TestCreateOfItsFileRenamedAgainBeforeItOpensIt(t *testing.T) {
 	}
 }
 
-// A truncate is stored for the file, and another file is open at the name here
-// by the time that is answered: its handle keeps what it holds.
-func TestTruncateLeavesAnotherFileOpenAtTheName(t *testing.T) {
+// The file is renamed on here while its truncate is stored, and another file is
+// open at the name by the time that is answered: the truncate resets the
+// handle it was given, and the other file's handle keeps what it holds.
+func TestTruncateOfAFileRenamedMeanwhile(t *testing.T) {
 	r := newLateRename(t, false)
 	truncated := r.fake.stored("tmp.1")
 	r.wfs.mapPbIdFromFilerToLocal(truncated)
-	other := &filer_pb.Entry{Name: "tmp.1", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
-		Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}}
-	inode := r.wfs.inodeToPath.Lookup("/tmp.1", 2, false, false, 43, true)
-	fh, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, inode, other, r.event.TsNs, 0)
+	inode := r.wfs.inodeToPath.Lookup("/tmp.1", truncated.Attributes.Crtime, false, false, 42, true)
+	fh, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, inode, proto.Clone(truncated).(*filer_pb.Entry), r.event.TsNs, 0)
 	fh.RememberPath("/tmp.1")
 	t.Cleanup(func() { r.wfs.ReleaseHandle(fh.fh) })
 	writeUnstored(fh)
-	if code := r.wfs.truncateEntry(context.Background(), "/tmp.1", truncated); code != fuse.OK {
+	other := &filer_pb.Entry{Name: "tmp.1", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}}
+	var otherFh *FileHandle
+	r.fake.beforeUpdate = func() {
+		r.fake.beforeUpdate = nil
+		r.wfs.inodeToPath.MovePath("/tmp.1", "/tmp.2", 0)
+		otherInode := r.wfs.inodeToPath.Lookup("/tmp.1", 2, false, false, 43, true)
+		otherFh, _, _, _ = r.wfs.fhMap.AcquireFileHandle(r.wfs, otherInode, other, r.event.TsNs, 0)
+		otherFh.RememberPath("/tmp.1")
+		writeUnstored(otherFh)
+	}
+	if code := r.wfs.truncateEntry(context.Background(), "/tmp.1", truncated, fh); code != fuse.OK {
 		t.Fatalf("truncate: %v", code)
 	}
-	held := fh.GetEntry().GetEntry()
+	t.Cleanup(func() { r.wfs.ReleaseHandle(otherFh.fh) })
+	if size := fh.GetEntry().GetEntry().GetAttributes().GetFileSize(); size != 0 {
+		t.Errorf("the truncated file's handle holds %d bytes, want 0", size)
+	}
+	if fh.dirtyMetadata.Load() {
+		t.Error("the truncated file's handle still has the write from before")
+	}
+	held := otherFh.GetEntry().GetEntry()
 	if number := held.GetAttributes().GetInode(); number != 43 {
-		t.Errorf("the handle holds file %d, want its own, 43", number)
+		t.Errorf("the other handle holds file %d, want its own, 43", number)
 	}
 	if size := held.GetAttributes().GetFileSize(); size != 200 {
-		t.Errorf("the handle holds %d bytes, want the 200 written", size)
+		t.Errorf("the other handle holds %d bytes, want the 200 written", size)
 	}
 }
 
