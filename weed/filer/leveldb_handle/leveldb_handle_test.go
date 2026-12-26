@@ -882,3 +882,46 @@ func TestClosingUnusedUnderCalls(t *testing.T) {
 		t.Fatal("never closed while in use now and then")
 	}
 }
+
+func TestOpenAfterUnusedIsRetried(t *testing.T) {
+	db, st := openFailing(t)
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	db.CloseIfUnused()
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	st.failOpen.Store(true)
+	if _, err := db.Get([]byte("k"), nil); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("get with a failed open: %v", err)
+	}
+	st.failOpen.Store(false)
+	reopenInterval = time.Hour // the retry is no recovery
+	expectValue(t, db, "k", "v")
+}
+
+func TestReopenLeavesADatabaseOpenedMeanwhile(t *testing.T) {
+	db, st := openFailing(t)
+	st.probeStarted, st.probeRelease = make(chan struct{}), make(chan struct{})
+	failed := db.db
+	reopened := make(chan bool)
+	go func() { reopened <- db.reopen(failed, syscall.EIO) }()
+	<-st.probeStarted
+	db.used.Store(false)
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	current := db.db
+	close(st.probeRelease)
+	if !<-reopened {
+		t.Fatal("no retry though the database is open")
+	}
+	if db.db != current {
+		t.Fatal("reopen replaced a database that was open")
+	}
+	expectValue(t, db, "k", "v")
+}
