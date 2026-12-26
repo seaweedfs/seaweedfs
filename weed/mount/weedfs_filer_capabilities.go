@@ -30,13 +30,24 @@ type filerCapabilities struct {
 // the *_checked field its replies must carry. One without it is read again
 // after filerCapsRecheck. A failed read is not kept and is returned.
 func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, error) {
-	if caps := wfs.filerCaps.Load(); caps != nil {
-		if slices.Contains(caps.names, name) {
-			return true, nil
-		}
-		if time.Since(caps.readAt) < filerCapsRecheck {
-			return false, nil
-		}
+	if caps := wfs.filerCaps.Load(); caps != nil && slices.Contains(caps.names, name) {
+		return true, nil
+	}
+	return wfs.filersHaveCapability(ctx, name)
+}
+
+// everyFilerHasCapability is filerHasCapability for what does its harm before
+// the reply tells of a filer without it. The filers can share an address, and
+// the request can go to another one than the filer that was asked, so all of
+// them must have name. A list that says so is read again after filerCapsRecheck
+// as well: one of them can be replaced by an older one.
+func (wfs *WFS) everyFilerHasCapability(ctx context.Context, name string) (bool, error) {
+	return wfs.filersHaveCapability(ctx, filer_pb.OfEveryFiler(name))
+}
+
+func (wfs *WFS) filersHaveCapability(ctx context.Context, name string) (bool, error) {
+	if caps := wfs.filerCaps.Load(); caps != nil && time.Since(caps.readAt) < filerCapsRecheck {
+		return slices.Contains(caps.names, name), nil
 	}
 	var got []string
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
