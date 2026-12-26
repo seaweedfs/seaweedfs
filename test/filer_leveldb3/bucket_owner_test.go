@@ -3,6 +3,7 @@ package filer_leveldb3
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -165,6 +166,71 @@ func TestCopiesTakeOver(t *testing.T) {
 		for round := range c.filers {
 			require.Len(t, one.list(t, fmt.Sprintf("/buckets/one/round%d", round)), 201, n.name)
 		}
+	}
+}
+
+func (c *cluster) chunkOf(path string) string {
+	c.t.Helper()
+	entry, err := c.lookup(path)
+	require.NoError(c.t, err)
+	require.Len(c.t, entry.Chunks, 1)
+	return entry.Chunks[0].GetFileIdString()
+}
+
+func (c *cluster) hasChunk(fileId string) bool {
+	c.t.Helper()
+	resp, err := http.Get("http://" + c.master + "/" + fileId) // sent on to the volume server
+	require.NoError(c.t, err)
+	resp.Body.Close()
+	require.Contains(c.t, []int{http.StatusOK, http.StatusNotFound}, resp.StatusCode)
+	return resp.StatusCode == http.StatusOK
+}
+
+// The owner dies with changes that no copy has, and the next one can still read
+// all that it lists.
+func TestCopyThatTakesOverHasTheChunks(t *testing.T) {
+	c := startFilers(t, "leveldb3", 3)
+	owner, next, third := c.filers[0], c.filers[1], c.filers[2]
+	first, left := c.only(owner), c.only(next)
+	names := []string{"replaced", "deleted", "known"}
+	for _, name := range names {
+		require.NoError(t, first.tryPut("/buckets/one/"+name, []byte("old "+name)))
+	}
+	c.own("one", owner)
+	c.awaitCopies("one", next, third)
+	known := first.chunkOf("/buckets/one/known")
+	require.NoError(t, first.tryPut("/buckets/one/known", []byte("new known")))
+	require.Eventually(t, func() bool { return !c.hasChunk(known) }, 20*time.Second, 100*time.Millisecond, "every copy knows")
+
+	time.Sleep(time.Second)
+	for _, n := range []*filerNode{next, third} {
+		n.stop(os.Kill)
+	}
+	replaced, deleted := first.chunkOf("/buckets/one/replaced"), first.chunkOf("/buckets/one/deleted")
+	require.NoError(t, first.tryPut("/buckets/one/replaced", []byte("lost")))
+	require.NoError(t, first.remove("/buckets/one/deleted"))
+	time.Sleep(4 * time.Second)
+	owner.stop(os.Kill)
+	require.Len(t, c.shard("one").UpToDate, 2)
+	for _, n := range []*filerNode{next, third} {
+		c.startFiler(n)
+	}
+	c.takeOver("one", next)
+	require.Eventually(t, func() bool { return left.tryPut("/buckets/one/after", []byte("new owner")) == nil }, 20*time.Second, 100*time.Millisecond)
+	require.True(t, c.hasChunk(replaced) && c.hasChunk(deleted), "the new owner lists them")
+	require.Equal(t, "old replaced", left.read(t, "/buckets/one/replaced"))
+	require.Equal(t, "old deleted", left.read(t, "/buckets/one/deleted"))
+	require.Equal(t, "new known", left.read(t, "/buckets/one/known"))
+
+	c.startFiler(owner)
+	c.awaitCopies("one", owner, third)
+	time.Sleep(3 * time.Second)
+	require.True(t, c.hasChunk(replaced) && c.hasChunk(deleted), "the former owner has nothing to delete any more")
+	require.NoError(t, left.tryPut("/buckets/one/replaced", []byte("again")))
+	require.NoError(t, left.remove("/buckets/one/deleted"))
+	require.Eventually(t, func() bool { return !c.hasChunk(replaced) && !c.hasChunk(deleted) }, 20*time.Second, 100*time.Millisecond)
+	for _, n := range c.filers {
+		require.Equal(t, "again", c.only(n).read(t, "/buckets/one/replaced"), n.name)
 	}
 }
 

@@ -27,7 +27,7 @@ jobs:
   filer-leveldb3-integration:
     name: Filer LevelDB3 Integration Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -41,4 +41,4 @@ jobs:
     - name: Run tests
       run: |
         go build -o "$RUNNER_TEMP/weed" ./weed
-        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=10m ./test/filer_leveldb3
+        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=20m ./test/filer_leveldb3
