@@ -465,6 +465,33 @@ func TestLateRenameEventBeforeTheFilerHasAnEagerCreate(t *testing.T) {
 	}
 }
 
+// With writeback the filer has the file by the time another mount renames it
+// twice, before the create opened it: the create cannot tell where it is.
+func TestCreateOfItsPublishedFileRenamedTwiceMeanwhile(t *testing.T) {
+	r := newLateRename(t, false)
+	r.wfs.option.EagerFilerCreate = true
+	r.wfs.option.WritebackCache = true
+	r.deliver()
+	r.whenNamed(func() {
+		for r.wfs.asyncCreates.Load() != 0 {
+			time.Sleep(time.Millisecond)
+		}
+		r.renameAgain("tmp.2")
+		r.fake.mu.Lock()
+		entry := r.fake.resolve("tmp.2")
+		delete(r.fake.records, "tmp.2")
+		r.fake.store(&filer_pb.Entry{Name: "tmp.3", Chunks: entry.Chunks, Attributes: entry.Attributes})
+		r.fake.mu.Unlock()
+	})
+	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
+	if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
+		t.Fatalf("create: %v, want EIO", code)
+	}
+	if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
+		t.Errorf("/tmp leads to inode %d, which nobody refers to", inode)
+	}
+}
+
 // A create that lost the name to the event is over when its caller gave up.
 func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
 	for what, flags := range map[string]uint32{"deferred": syscall.O_TRUNC, "exclusive": syscall.O_EXCL} {

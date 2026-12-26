@@ -236,13 +236,14 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 // the event of that takes the inode along. found is false when the filer has it
 // at neither name: it was renamed again, or removed. An event that took the
 // name off the inode leaves path alone to ask about. With writeback the filer
-// may not have it yet, and no other mount can have renamed it.
+// may not have it yet, and no other mount can have renamed it then.
 func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode uint64, created *filer_pb.Entry) (at util.FullPath, found bool) {
 	now, status := wfs.inodeToPath.GetPath(inode)
 	number := created.Attributes.Inode
 	if now == path || number == 0 {
 		return path, true
 	}
+	pending := wfs.option.WritebackCache && wfs.asyncCreates.Load() > 0
 	names := []util.FullPath{path}
 	if status == fuse.OK {
 		names = []util.FullPath{now, path}
@@ -252,7 +253,7 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 			return at, true
 		}
 	}
-	return path, wfs.option.WritebackCache
+	return path, pending
 }
 
 // installOverHandle has the file created at path take over fh, the handle its
