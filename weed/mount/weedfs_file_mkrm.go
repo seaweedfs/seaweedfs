@@ -1228,9 +1228,13 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		wfs.invalidateOpenMtimeCache(inode)
 		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
 			fhActiveLock := fh.wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
-			fh.ResetDirtyPages()
-			fh.SetEntry(truncated)
-			fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
+			// Another file can have the name by now.
+			number := truncated.GetAttributes().GetInode()
+			if held, _, _ := fh.fileIdentity(); held == 0 || number == 0 || held == number {
+				fh.ResetDirtyPages()
+				fh.SetEntry(truncated)
+				fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
+			}
 			fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		}
 	}

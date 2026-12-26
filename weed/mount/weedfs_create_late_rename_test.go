@@ -389,6 +389,31 @@ func TestCreateOfItsFileRenamedAgainBeforeItOpensIt(t *testing.T) {
 	}
 }
 
+// A truncate is stored for the file, and another file is open at the name here
+// by the time that is answered: its handle keeps what it holds.
+func TestTruncateLeavesAnotherFileOpenAtTheName(t *testing.T) {
+	r := newLateRename(t, false)
+	truncated := r.fake.stored("tmp.1")
+	r.wfs.mapPbIdFromFilerToLocal(truncated)
+	other := &filer_pb.Entry{Name: "tmp.1", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}}
+	inode := r.wfs.inodeToPath.Lookup("/tmp.1", 2, false, false, 43, true)
+	fh, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, inode, other, r.event.TsNs, 0)
+	fh.RememberPath("/tmp.1")
+	t.Cleanup(func() { r.wfs.ReleaseHandle(fh.fh) })
+	writeUnstored(fh)
+	if code := r.wfs.truncateEntry(context.Background(), "/tmp.1", truncated); code != fuse.OK {
+		t.Fatalf("truncate: %v", code)
+	}
+	held := fh.GetEntry().GetEntry()
+	if number := held.GetAttributes().GetInode(); number != 43 {
+		t.Errorf("the handle holds file %d, want its own, 43", number)
+	}
+	if size := held.GetAttributes().GetFileSize(); size != 200 {
+		t.Errorf("the handle holds %d bytes, want the 200 written", size)
+	}
+}
+
 // An eager create with writeback is sent to the filer in the background, and
 // the event can come before the filer has the file: it is not about that file.
 func TestLateRenameEventBeforeTheFilerHasAnEagerCreate(t *testing.T) {
