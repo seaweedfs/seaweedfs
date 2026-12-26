@@ -238,6 +238,7 @@ func TestFilerKilledUnderWrites(t *testing.T) {
 		dir := fmt.Sprintf("/buckets/crash/%d", round)
 		expected := make([]map[string]string, workers)
 		unsure := make([]string, workers)
+		removed := make([][]string, workers)
 		var wg sync.WaitGroup
 		for w := range workers {
 			names := map[string]string{}
@@ -256,6 +257,7 @@ func TestFilerKilledUnderWrites(t *testing.T) {
 						if c.remove(file("a")) != nil {
 							return
 						}
+						removed[w] = append(removed[w], base+"a")
 					} else {
 						names[base+"a"] = data
 					}
@@ -278,6 +280,11 @@ func TestFilerKilledUnderWrites(t *testing.T) {
 			total += len(names)
 			for name := range names {
 				require.Contains(t, listed, name)
+			}
+		}
+		for _, names := range removed {
+			for _, name := range names {
+				require.NotContains(t, listed, name)
 			}
 		}
 		require.Greater(t, total, 50, "too few changes to say anything")
