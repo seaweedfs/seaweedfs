@@ -276,7 +276,6 @@ func (store *LevelDB3Store) closeUnusedBucketsOver(limit int) {
 		}
 	}
 	store.dbsLock.RUnlock()
-	// IsOpen waits for a bucket that is being opened
 	open = slices.DeleteFunc(open, func(db *leveldb_handle.DB) bool { return !db.IsOpen() })
 	left := len(open)
 	for _, db := range open {
