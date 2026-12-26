@@ -253,7 +253,7 @@ func (c *CatchUp) Apply(n *needle.Needle, has func(n *needle.Needle) (bool, erro
 // missed tells whether this replica lacks what n says.
 func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 	v := c.Volume
-	if err := v.checkDeletable(); err != nil {
+	if err := v.CheckDeletable(); err != nil {
 		return false, err
 	}
 	if v.nm == nil || v.DataBackend == nil {

@@ -63,8 +63,8 @@ func TestChunkUploadRetryGateReassignsOnceOnOverload(t *testing.T) {
 }
 
 // A file id can be handed out twice: by a master, and again by the one that
-// takes over from it. The upload that comes second gets another id, and what
-// the first one stored stays.
+// takes over from it. The upload that comes second gets another id. What it may
+// have left at the first is deleted with a cookie check, as the queued mark says.
 func TestChunkUploadLeavesTheChunkOfATakenFileId(t *testing.T) {
 	f := newRenameTestFiler(t, newRenameTestStore())
 	fs, volume := newInlineAppendUploadServer(t, f, 0, 4)
@@ -75,7 +75,7 @@ func TestChunkUploadLeavesTheChunkOfATakenFileId(t *testing.T) {
 	if err != nil || len(chunks) != 1 || chunks[0].GetFileIdString() != "1,00000002" {
 		t.Fatalf("chunks %v, error %v, want one chunk with the second file id", chunks, err)
 	}
-	if queued := queuedDeletions(f); len(queued) != 0 {
+	if queued := queuedDeletions(f); len(queued) != 1 || queued[0] != "?1,00000001" {
 		t.Fatalf("queued for deletion: %v", queued)
 	}
 }

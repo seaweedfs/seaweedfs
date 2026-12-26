@@ -632,6 +632,81 @@ func TestBatchDeleteCancelsAWriteInItsFsyncWindow(t *testing.T) {
 	}
 }
 
+// A batch delete that checks the cookie finds nothing while the write it undoes
+// is in its fsync, yet the write must not land live afterwards.
+func TestBatchDeleteWithCookiesCancelsAWriteInItsFsyncWindow(t *testing.T) {
+	for cookie, takenBack := range map[string]bool{"00001234": true, "00004321": false} {
+		t.Run(cookie, func(t *testing.T) {
+			store, fid, release, written := startHeldWrite(t)
+			resp, err := (&VolumeServer{store: store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+				FileIds: []string{fid[:len(fid)-8] + cookie},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.Results, 1)
+			require.EqualValues(t, http.StatusNotFound, resp.Results[0].Status)
+			release()
+			requireTakenBack(t, store, written, takenBack)
+		})
+	}
+}
+
+// The id of a failed upload can hold another upload's needle by the time it is
+// deleted. That needle stays, and the failed upload, which can still be coming
+// in, is not stored once the needle is gone.
+func TestBatchDeleteCancelsAnUploadWhoseIdAnotherHas(t *testing.T) {
+	const fid = "1,01637037d6"
+	vs := newUploadLimitVolumeServer(10, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	body, answered := startHeldUpload(vs, fid)
+	<-body.entered
+	other := &needle.Needle{Id: 1, Cookie: 0x637037d7, Data: []byte("other")}
+	other.Checksum = needle.NewCRC(other.Data)
+	_, err = vs.store.WriteVolumeNeedle(1, other, true, false)
+	require.NoError(t, err)
+
+	resp, err := (&VolumeServer{store: vs.store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{FileIds: []string{fid}})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+	require.EqualValues(t, http.StatusBadRequest, resp.Results[0].Status)
+	close(body.release)
+	require.Contains(t, (<-answered).Body.String(), storage.ErrorDeleted.Error())
+	stored := &needle.Needle{Id: 1}
+	_, err = vs.store.ReadVolumeNeedle(1, stored, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, other.Data, stored.Data)
+}
+
+// A batch delete that checks the cookie on a volume that refuses deletes
+// answers the refusal, so the filer retries it, and leaves the upload that is
+// still coming in.
+func TestBatchDeleteWithCookiesRefusedLeavesAnUploadComingIn(t *testing.T) {
+	const fid = "1,01637037d6"
+	vs := newUploadLimitVolumeServer(10, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	body, answered := startHeldUpload(vs, fid)
+	<-body.entered
+	require.NoError(t, vs.store.MarkVolumeReadonly(1, false, false))
+
+	resp, err := (&VolumeServer{store: vs.store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{FileIds: []string{fid}})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+	require.EqualValues(t, http.StatusInternalServerError, resp.Results[0].Status)
+	require.Contains(t, resp.Results[0].Error, "is read only")
+	require.NoError(t, vs.store.MarkVolumeWritable(1, false))
+	close(body.release)
+	require.Equal(t, http.StatusCreated, (<-answered).Code)
+	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 1}, nil, nil)
+	require.NoError(t, err)
+}
+
 // A replica rejects a Content-MD5 or CRC32C that does not match the bytes it
 // is sent.
 func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {

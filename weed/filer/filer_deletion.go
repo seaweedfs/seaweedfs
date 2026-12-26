@@ -601,12 +601,19 @@ type deletionOutcome struct {
 	errorMsg string
 }
 
+// failedUploadMark starts the queued id of a chunk that a failed upload may have
+// stored. A master that takes over can hand out ids again that the one before it
+// had handed out in advance, so the same id can be that of a stored file.
+const failedUploadMark = "?"
+
 // deleteFilesAndClassify performs deletion and classifies outcomes for a list of file IDs.
 // Ids in fsyncIds are deleted durably.
 func deleteFilesAndClassify(ctx context.Context, grpcDialOption grpc.DialOption, fileIds []string, fsyncIds map[string]struct{}, lookupFunc func([]string) (map[string]*operation.LookupResult, error)) map[string]deletionOutcome {
-	var plainIds, syncedIds []string
+	var plainIds, syncedIds, failedUploadIds []string
 	for _, fileId := range fileIds {
-		if _, ok := fsyncIds[fileId]; ok {
+		if id, marked := strings.CutPrefix(fileId, failedUploadMark); marked {
+			failedUploadIds = append(failedUploadIds, id)
+		} else if _, ok := fsyncIds[fileId]; ok {
 			syncedIds = append(syncedIds, fileId)
 		} else {
 			plainIds = append(plainIds, fileId)
@@ -618,6 +625,15 @@ func deleteFilesAndClassify(ctx context.Context, grpcDialOption grpc.DialOption,
 	}
 	if len(syncedIds) > 0 {
 		results = append(results, operation.DeleteFileIdsWithLookupVolumeId(ctx, grpcDialOption, syncedIds, true, lookupFunc)...)
+	}
+	if len(failedUploadIds) > 0 {
+		for _, result := range operation.DeleteFileIdsWithCookies(ctx, grpcDialOption, failedUploadIds, lookupFunc) {
+			result.FileId = failedUploadMark + result.FileId
+			if operation.IsOtherCookie(result) {
+				result.Error = storage.ErrorNotFound.Error() // the upload has stored nothing there
+			}
+			results = append(results, result)
+		}
 	}
 
 	// Group results by file ID to handle multiple results for replicated volumes
@@ -849,6 +865,14 @@ func (f *Filer) processRetryBatch(readyItems []*DeletionRetryItem, lookupFunc fu
 	}
 	if permanentErrorCount > 0 {
 		glog.Warningf("retry: %d files failed with permanent errors", permanentErrorCount)
+	}
+}
+
+// DeleteFailedUploads deletes what uploads to the file ids may have stored
+// although they failed, and no other upload's chunk that has the id.
+func (f *Filer) DeleteFailedUploads(fileIds ...string) {
+	for _, fileId := range fileIds {
+		f.queueDeletions(false, failedUploadMark+fileId)
 	}
 }
 

@@ -1275,15 +1275,37 @@ impl VolumeServer for VolumeGrpcService {
             if !req.skip_cookie_check || is_ec_volume {
                 let original_cookie = n.cookie;
                 if !is_ec_volume {
-                    let mut read_option = crate::server::handlers::delete_read_option();
+                    use crate::server::handlers::delete_read_option;
                     let vol = {
                         let store = self.state.store.read().unwrap();
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
-                    match vol
+                    let mut found = vol
+                        .as_ref()
                         .ok_or(crate::storage::volume::VolumeError::NotFound)
-                        .and_then(|vol| vol.read_needle_with_option(&mut n, &mut read_option))
+                        .and_then(|vol| {
+                            vol.read_needle_with_option(&mut n, &mut delete_read_option())
+                        });
+                    if (found.is_err() || n.cookie != original_cookie)
+                        && let Some(vol) = &vol
                     {
+                        // a refused delete must not cancel a write that can still land
+                        if let Err(e) = vol.check_deletable() {
+                            results.push(volume_server_pb::DeleteResult {
+                                file_id: fid_str.clone(),
+                                status: 500,
+                                error: e.to_string(),
+                                size: 0,
+                                version: 0,
+                            });
+                            continue;
+                        }
+                        // the write this delete undoes can still be queued here
+                        vol.cancel_pending_writes(file_id.key, original_cookie);
+                        n.id = file_id.key; // a failed read can have found another needle
+                        found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+                    }
+                    match found {
                         Ok(_) => {}
                         Err(e) => {
                             results.push(volume_server_pb::DeleteResult {
@@ -18727,6 +18749,51 @@ mod tests {
         let (status, error) = batch_delete_1(&service, ID, 0x3344, false).await;
         assert_eq!(status, 304, "{error}");
         assert!(needle_status(&service, ID).await.is_err());
+    }
+
+    /// Go's TestBatchDeleteWithCookiesCancelsAWriteInItsFsyncWindow: a batch
+    /// delete that checks the cookie finds nothing while the write it undoes is
+    /// still queued, yet that write must not land live afterwards.
+    #[tokio::test]
+    async fn batch_delete_with_its_cookie_cancels_a_pending_write() {
+        const ID: u64 = 0x6e7a_0b03;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for (cookie, cancelled) in [(0x3344, true), (0x3345, false)] {
+            let pending = {
+                let store = service.state.store.read().unwrap();
+                let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+                vol.track_pending_write(&Needle {
+                    id: NeedleId(ID),
+                    cookie: Cookie(0x3344),
+                    ..Needle::default()
+                })
+            };
+            let (status, error) = batch_delete_1(&service, ID, cookie, false).await;
+            assert_eq!(status, 404, "{error}");
+            assert_eq!(pending.is_cancelled(), cancelled, "cookie {cookie:x}");
+        }
+    }
+
+    /// Go's TestBatchDeleteWithCookiesRefusedLeavesAnUploadComingIn: a volume
+    /// that refuses deletes answers the refusal and leaves the pending write.
+    #[tokio::test]
+    async fn batch_delete_with_its_cookie_refused_leaves_a_pending_write() {
+        const ID: u64 = 0x6e7a_0b04;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let pending = {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.set_no_write_or_delete(true);
+            vol.track_pending_write(&Needle {
+                id: NeedleId(ID),
+                cookie: Cookie(0x3344),
+                ..Needle::default()
+            })
+        };
+        let (status, error) = batch_delete_1(&service, ID, 0x3344, false).await;
+        assert_eq!(status, 500, "{error}");
+        assert_eq!(error, "volume 1 is read only");
+        assert!(!pending.is_cancelled());
     }
 
     /// Go's TestBatchDelete_WaitsForEveryReplica: a replica the master no
