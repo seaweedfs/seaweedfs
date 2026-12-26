@@ -42,6 +42,7 @@ type catchUpPeer struct {
 	asked            func(needleId uint64) error                                 // called with the answer in hand
 	stat             func()                                                      // the same
 	age              time.Duration                                               // of its .dat
+	collection       string
 }
 
 type catchUpMaster struct {
@@ -53,6 +54,7 @@ func (p *catchUpPeer) ReadVolumeFileStatus(ctx context.Context, req *volume_serv
 	resp, err := p.VolumeServer.ReadVolumeFileStatus(ctx, req)
 	if err == nil {
 		resp.DatFileTimestampSeconds -= uint64(p.age / time.Second)
+		resp.Collection = p.collection
 	}
 	if p.stat != nil {
 		p.stat()
@@ -348,6 +350,19 @@ func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration, again bool)
 	if len(disk.Torn) != 0 {
 		t.Errorf("done, but still torn: %v", disk.Torn)
 	}
+}
+
+// Two volumes with the same id, in different collections, are not replicas.
+func TestReplicaCatchUpOtherCollection(t *testing.T) {
+	vs, peer := newCatchUpServers(t, 12)
+	peer.collection = "other"
+	c, tasks := newReplicaCatchUp(vs)
+	tasks = tryCatchUp(t, c, tasks, 12, `of collection "other"`)
+	if pulls := peer.pulls.Load(); pulls != 0 {
+		t.Errorf("read it %d times", pulls)
+	}
+	peer.collection = ""
+	tryCatchUp(t, c, tasks, 20, "")
 }
 
 // tryCatchUp returns the tasks left, which is to be for that reason, and expects
