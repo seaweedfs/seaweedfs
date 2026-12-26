@@ -2,14 +2,18 @@ package filer_leveldb3
 
 import (
 	"context"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
@@ -63,4 +67,45 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 func TestS3OperationsOnBucketOwners(t *testing.T) {
 	c := startFilers(t, 3)
 	testS3Operations(t, c, func() { c.own("objects", c.filers[1]) })
+}
+
+// A client that was named the owner needs the filer it dialed no more.
+func TestClientsGoToTheOwner(t *testing.T) {
+	c := startFilers(t, 3)
+	ctx, creds := context.Background(), grpc.WithTransportCredentials(insecure.NewCredentials())
+	_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("one")})
+	require.NoError(t, err)
+	c.own("one", c.filers[1])
+	call := func() error {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return pb.WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
+			client := filer_pb.NewSeaweedFilerClient(conn)
+			if err := filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: "/buckets/one", Entry: &filer_pb.Entry{
+				Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}}); err != nil {
+				return err
+			}
+			if _, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/one", Name: "f"}); err != nil {
+				return err
+			}
+			names := 0
+			err := filer_pb.SeaweedList(ctx, client, "/buckets/one", "", func(*filer_pb.Entry, bool) error { names++; return nil }, "", false, 10)
+			require.Equal(t, 1, names)
+			return err
+		}, c.filers[0].grpc, false, creds)
+	}
+	require.NoError(t, call())
+	time.Sleep(time.Second)
+
+	dialed := c.filers[0].cmd.Process
+	require.NoError(t, dialed.Signal(syscall.SIGSTOP))
+	err = call()
+	require.NoError(t, dialed.Signal(syscall.SIGCONT))
+	require.NoError(t, err)
+
+	c.own("one", c.filers[2])
+	require.NoError(t, call())
+	time.Sleep(time.Second)
+	c.filers[1].stop(syscall.SIGTERM)
+	require.Eventually(t, func() bool { return call() == nil }, 10*time.Second, 100*time.Millisecond)
 }
