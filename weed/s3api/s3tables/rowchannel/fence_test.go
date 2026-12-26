@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -448,15 +449,20 @@ func TestDiscardRemovesTrimmedPagesFirst(t *testing.T) {
 	}
 }
 
-// sweepFinds reports whether DeletedChannels lists the harness's channel.
-func (h *harness) sweepFinds(t *testing.T) bool {
-	t.Helper()
-	// the filer makes the parents of the channel entry; MemFiler does not
-	for dir := h.table.Root(); dir != IngestRoot; dir = path.Dir(dir) {
+// putParents makes the parents of tbl's channel entry, as the filer does and
+// MemFiler does not.
+func (h *harness) putParents(tbl Table) {
+	for dir := tbl.Root(); dir != IngestRoot; dir = path.Dir(dir) {
 		if h.fs.Get(path.Dir(dir), path.Base(dir)) == nil {
 			h.fs.Put(path.Dir(dir), path.Base(dir), nil)
 		}
 	}
+}
+
+// sweepFinds reports whether DeletedChannels lists the harness's channel.
+func (h *harness) sweepFinds(t *testing.T) bool {
+	t.Helper()
+	h.putParents(h.table)
 	found, err := DeletedChannels(context.Background(), h.fs.Client)
 	if err != nil {
 		t.Fatalf("deleted channels: %v", err)
@@ -529,6 +535,33 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 				t.Fatalf("sweep again: %v %v", discarded, err)
 			}
 		})
+	}
+}
+
+// A channel the sweep cannot read is reported, and the channels of deleted
+// tables listed after it are still found.
+func TestSweepPassesOverAChannelItCannotRead(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
+	if err := filer_pb.DoRemove(ctx, h.fs.Client, path.Dir(testTablePath), path.Base(testTablePath), true, true, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	// listed first, with no table lock mark
+	broken := Table{Owner: h.table.Owner, TableUUID: "00000000-0000-0000-0000-000000000000", Incarnation: h.table.Incarnation}
+	h.putParents(broken)
+	h.fs.Put(broken.Root(), channelName, nil)
+	h.putParents(h.table)
+	deleted, err := DeletedChannels(ctx, h.fs.Client)
+	if err == nil || !strings.Contains(err.Error(), broken.Root()) {
+		t.Fatalf("the sweep answered %v, want an error naming %s", err, broken.Root())
+	}
+	if !slices.Contains(deleted, h.table) {
+		t.Fatalf("the sweep found %v, want the channel of the deleted table", deleted)
 	}
 }
 
