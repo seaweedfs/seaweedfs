@@ -63,6 +63,10 @@ type DB struct {
 	mu      sync.RWMutex
 	db      *leveldb.DB
 	openErr error
+
+	// a commit checks and writes under commitMu; other writes share it
+	commitMu sync.RWMutex
+	id       int64
 }
 
 func OpenFile(path string, o *opt.Options) (*DB, error) {
@@ -86,7 +90,7 @@ func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1)}, nil
+	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1), id: lastDBId.Add(1)}, nil
 }
 
 // withoutBatchTransactions returns a copy of o that writes large batches
