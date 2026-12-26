@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 
 	"google.golang.org/grpc"
@@ -312,6 +315,10 @@ func isEntryNotFound(err error) bool {
 	return errors.Is(err, filer_pb.ErrNotFound)
 }
 
+// CreateEntry writes entry at key and never deletes. A destination entry that
+// already holds the content keeps its chunks and takes the source's metadata
+// (see catchUpMetadata). A write over an existing entry of the same object
+// version keeps the stronger object lock of the two and the later WORM stamp.
 func (fs *FilerSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
 	return fs.createEntry(key, entry, signatures, true)
 }
@@ -335,7 +342,51 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			Name:      name,
 		}
 		// glog.V(1).Infof("lookup: %v", lookupRequest)
+		var existing *filer_pb.Entry
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
+			existing = resp.Entry
+			// The destination may already hold this content, with metadata the
+			// source changed in place since: an object lock, tags, a version
+			// pointer, or a chunk stored again under a new file id. Bring the
+			// metadata over without copying any data.
+			if checkSourceVersion {
+				updated, holdsContent := catchUpMetadata(resp.Entry, entry, time.Now())
+				if holdsContent && updated != nil {
+					// a replayed event can be older than what the destination
+					// already took: write the source's current version
+					current, gone := fs.catchUpSource(key, entry)
+					switch {
+					case gone:
+						// The source deleted the entry since, so nothing but the
+						// event tells its lock: the copy takes the stronger lock
+						// and the later WORM stamp, and keeps the rest as it is.
+						updated = keepStrongerLockOnly(resp.Entry, entry, time.Now())
+						if updated == nil {
+							glog.Warningf("skip stale entry %s, source superseded before metadata update", key)
+							return nil
+						}
+					case current != entry:
+						entry = current
+						updated, holdsContent = catchUpMetadata(resp.Entry, entry, time.Now())
+					}
+				}
+				if holdsContent {
+					if updated == nil {
+						glog.V(3).Infof("skip overwriting %s", key)
+						return nil
+					}
+					glog.V(2).Infof("update metadata of %s", key)
+					if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+						Directory:          dir,
+						Entry:              updated,
+						IsFromOtherCluster: true,
+						Signatures:         signatures,
+					}); err != nil {
+						return fmt.Errorf("update metadata of %s: %w", key, err)
+					}
+					return nil
+				}
+			}
 			// A resolved-latest write carries the caller's pick of the current
 			// version, which can be older than the destination copy it replaces
 			// (the deleted latest) — only provably identical content skips it.
@@ -379,16 +430,27 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 
 		// glog.V(4).Infof("replicated %s %+v ===> %+v", key, entry.GetChunks(), replicatedChunks)
 
+		// A write over the same object version never weakens its lock or
+		// moves its WORM stamp back. Another version written over the key, as
+		// filer.backup -s3.flattenVersions does, comes with its own lock: the
+		// old version's must not stay on the new content.
+		extended, wormTsNs := entry.Extended, entry.GetWormEnforcedAtTsNs()
+		if existing != nil && sameObjectVersion(existing, entry) {
+			extended = keepStrongerObjectLock(entry.GetExtended(), existing.GetExtended(), time.Now())
+			wormTsNs = max(wormTsNs, existing.GetWormEnforcedAtTsNs())
+		}
 		request := &filer_pb.CreateEntryRequest{
 			Directory: dir,
 			Entry: &filer_pb.Entry{
 				Name:        name,
 				IsDirectory: entry.IsDirectory,
 				Attributes:  entry.Attributes,
-				Extended:    entry.Extended,
+				Extended:    extended,
 				Chunks:      replicatedChunks,
 				Content:     entry.Content,
 				RemoteEntry: entry.RemoteEntry,
+				// decided with the lock above
+				WormEnforcedAtTsNs: wormTsNs,
 			},
 			IsFromOtherCluster: true,
 			Signatures:         signatures,
@@ -497,6 +559,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		existingEntry.Chunks = replicatedChunks
 		existingEntry.Attributes = newEntry.Attributes
 		existingEntry.Extended = newEntry.Extended
+		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
 		existingEntry.HardLinkId = newEntry.HardLinkId
 		existingEntry.HardLinkCounter = newEntry.HardLinkCounter
 		existingEntry.Content = newEntry.Content
@@ -520,6 +583,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = newEntry.Attributes
 		existingEntry.Extended = newEntry.Extended
+		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
 		existingEntry.HardLinkId = newEntry.HardLinkId
 		existingEntry.HardLinkCounter = newEntry.HardLinkCounter
 		existingEntry.Content = newEntry.Content
@@ -691,6 +755,11 @@ func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (li
 		return nil, false
 	}
 	live, lookupErr := fs.sourceEntry(sourcePath)
+	return movedPast(sourcePath, live, lookupErr, entry)
+}
+
+// movedPast is sourceVersion's decision on the source's answer.
+func movedPast(sourcePath util.FullPath, live *filer_pb.Entry, lookupErr error, entry *filer_pb.Entry) (*filer_pb.Entry, bool) {
 	if lookupErr == nil && live != nil && committedBefore(live, entry) {
 		return nil, false
 	}
@@ -711,6 +780,28 @@ func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (li
 		}
 	}
 	return nil, false
+}
+
+// catchUpSource returns the source version a metadata update writes: the
+// replayed entry, or the source's live entry when that is later. filer.sync
+// replays events after a restart or from -a.fromTsMs, and an older event's
+// tags, version pointer or chunk file ids would roll the destination back.
+// Besides the moves sourceVersion sees, a live entry that the source
+// committed after the replayed one is later: a metadata change keeps the
+// mtime and the chunks. gone reports that the source no longer holds it.
+func (fs *FilerSink) catchUpSource(targetPath string, replayed *filer_pb.Entry) (current *filer_pb.Entry, gone bool) {
+	sourcePath, ok := fs.targetPathToSourcePath(targetPath)
+	if !ok {
+		return replayed, false
+	}
+	live, lookupErr := fs.sourceEntry(sourcePath)
+	if lookupErr == nil && live != nil && committedBefore(replayed, live) {
+		return live, false
+	}
+	if live, movedOn := movedPast(sourcePath, live, lookupErr, replayed); movedOn {
+		return live, live == nil
+	}
+	return replayed, false
 }
 
 // committedBefore reports whether the source committed live before replayed.
@@ -961,6 +1052,196 @@ func sameInlineContent(a, b *filer_pb.Entry) bool {
 		return false
 	}
 	return bytes.Equal(a.GetContent(), b.GetContent())
+}
+
+// catchUpMetadata answers a CreateEntry for a path the destination already
+// holds. That write never deletes, so the copy can outlive the source entry,
+// and the source's later in-place changes reach the copy only this way: an
+// object's retention or legal hold, its tags, a .versions directory's latest
+// version pointer, or a chunk the source stored again under a new file id.
+//
+// holdsContent reports that the destination holds the incoming content, chunk
+// for chunk, and is not the newer version. updated is then the destination
+// entry with its own chunks, a copy among them naming the incoming chunk as
+// its source, and with the incoming metadata; nil when the destination stores
+// all of that already. The object lock is the exception: the copy keeps the
+// stronger lock of the two (keepStrongerObjectLock), and its WORM stamp is
+// never cleared or moved back.
+func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated *filer_pb.Entry, holdsContent bool) {
+	if existing == nil || existing.IsDirectory != incoming.IsDirectory {
+		return nil, false
+	}
+	// a newer destination is not rolled back, as in destinationSatisfiesSource
+	if getEntryMtimeNs(existing) > getEntryMtimeNs(incoming) {
+		return nil, false
+	}
+	chunks, rebound, ok := copiedChunks(existing.GetChunks(), incoming.GetChunks())
+	if !ok || !sameInlineContent(existing, incoming) {
+		return nil, false
+	}
+
+	updated = proto.Clone(existing).(*filer_pb.Entry)
+	updated.Chunks = chunks
+	if incoming.Attributes != nil {
+		updated.Attributes = proto.Clone(incoming.Attributes).(*filer_pb.FuseAttributes)
+		if updated.Attributes.TtlSec == 0 {
+			// as in sameWritableMetadata, a TTL-less source keeps the destination's storage-rule TTL
+			updated.Attributes.TtlSec = existing.GetAttributes().GetTtlSec()
+		}
+	}
+	updated.Extended = keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)
+	updated.WormEnforcedAtTsNs = max(existing.GetWormEnforcedAtTsNs(), incoming.GetWormEnforcedAtTsNs())
+
+	if !rebound && updated.WormEnforcedAtTsNs == existing.GetWormEnforcedAtTsNs() && sameWritableMetadata(existing, updated) {
+		return nil, true
+	}
+	return updated, true
+}
+
+// copiedChunks reports whether the destination's chunks hold the incoming
+// entry's content, in the same order and at the same ranges. A destination
+// chunk holds an incoming chunk when it names that chunk as its source, when
+// both store the same bytes the same way (the source wrote them again under a
+// new file id, as a restore from another copy does), or when the incoming
+// chunk names it as its source (two-way sync). A copy matched by its bytes is
+// returned naming the incoming chunk as its source, and rebound reports that.
+// A chunk the destination did not copy, with no source, is never given one.
+func copiedChunks(existing, incoming []*filer_pb.FileChunk) (chunks []*filer_pb.FileChunk, rebound, ok bool) {
+	if len(existing) != len(incoming) {
+		return nil, false, false
+	}
+	chunks = make([]*filer_pb.FileChunk, len(existing))
+	for i, in := range incoming {
+		ex := existing[i]
+		if ex.Offset != in.Offset || ex.Size != in.Size || ex.IsChunkManifest != in.IsChunkManifest {
+			return nil, false, false
+		}
+		chunks[i] = ex
+		inId, exSource := in.GetFileIdString(), ex.GetSourceFileIdString()
+		switch {
+		case exSource != "" && filer.ChunkIdentity(exSource) == filer.ChunkIdentity(inId):
+		case sameStoredBytes(ex, in):
+			if exSource != "" {
+				chunks[i] = proto.Clone(ex).(*filer_pb.FileChunk)
+				chunks[i].SourceFileId, chunks[i].SourceFid = inId, nil
+				rebound = true
+			}
+		case in.GetSourceFileIdString() != "" && filer.ChunkIdentity(in.GetSourceFileIdString()) == filer.ChunkIdentity(ex.GetFileIdString()):
+		default:
+			return nil, false, false
+		}
+	}
+	return chunks, rebound, true
+}
+
+// sameStoredBytes reports whether two chunks hold the same bytes, stored the
+// same way: both have the same ETag, compression and encryption.
+func sameStoredBytes(a, b *filer_pb.FileChunk) bool {
+	return a.ETag != "" && a.ETag == b.ETag &&
+		a.IsCompressed == b.IsCompressed &&
+		bytes.Equal(a.CipherKey, b.CipherKey) &&
+		a.SseType == b.SseType &&
+		bytes.Equal(a.SseMetadata, b.SseMetadata)
+}
+
+// keepStrongerObjectLock returns the source's extended attributes with the
+// destination's object lock kept wherever it protects more. A copy that
+// outlives the source's deletes is protected by its own lock alone, so an
+// update from the source may extend that lock but never weaken it.
+//
+// A retention is a valid mode, COMPLIANCE or GOVERNANCE, with a readable
+// retain-until date. A date without a valid mode protects nothing, so it never
+// joins the other side's mode. When both sides hold a retention, each key is
+// decided on its own: the later date, and the stronger mode while the
+// destination's retention runs. So COMPLIANCE until day 7 on the copy and
+// GOVERNANCE until day 8 on the source give COMPLIANCE until day 8: the
+// smallest lock that weakens neither. When the source holds no retention, the
+// destination keeps its own mode and date. A legal hold that is on stays on,
+// and no lock attribute of the destination is removed. Every other attribute
+// is the source's.
+func keepStrongerObjectLock(source, destination map[string][]byte, now time.Time) map[string][]byte {
+	const modeKey, untilKey = s3_constants.ExtObjectLockModeKey, s3_constants.ExtRetentionUntilDateKey
+	merged := make(map[string][]byte, len(source))
+	for k, v := range source {
+		merged[k] = v
+	}
+	if string(destination[s3_constants.ExtLegalHoldKey]) == s3_constants.LegalHoldOn {
+		merged[s3_constants.ExtLegalHoldKey] = destination[s3_constants.ExtLegalHoldKey]
+	}
+	sourceUntil, sourceRetains := objectRetention(source)
+	destinationUntil, destinationRetains := objectRetention(destination)
+	_, destinationHasMode := destination[modeKey]
+	_, destinationHasUntil := destination[untilKey]
+	switch {
+	case sourceRetains && destinationRetains:
+		if destinationUntil > sourceUntil {
+			merged[untilKey] = destination[untilKey]
+		}
+		// an expired COMPLIANCE retention must not turn a later GOVERNANCE one into COMPLIANCE
+		if lockModeRank(destination[modeKey]) > lockModeRank(source[modeKey]) && time.Unix(destinationUntil, 0).After(now) {
+			merged[modeKey] = destination[modeKey]
+		}
+	case destinationRetains || (!sourceRetains && (destinationHasMode || destinationHasUntil)):
+		// the source holds no retention that could stand in for the destination's
+		for _, k := range []string{modeKey, untilKey} {
+			if v, found := destination[k]; found {
+				merged[k] = v
+			} else {
+				delete(merged, k)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return merged
+}
+
+// keepStrongerLockOnly returns the destination entry with the stronger object
+// lock of the two (keepStrongerObjectLock) and the later WORM stamp, and with
+// nothing else of incoming; nil when the destination holds that already. It
+// serves an event whose entry the source has deleted since: the event's lock
+// still counts, but its other metadata may be older than the destination's.
+func keepStrongerLockOnly(existing, incoming *filer_pb.Entry, now time.Time) *filer_pb.Entry {
+	updated := proto.Clone(existing).(*filer_pb.Entry)
+	updated.Extended = keepStrongerObjectLock(existing.GetExtended(), incoming.GetExtended(), now)
+	updated.WormEnforcedAtTsNs = max(existing.GetWormEnforcedAtTsNs(), incoming.GetWormEnforcedAtTsNs())
+	if updated.WormEnforcedAtTsNs == existing.GetWormEnforcedAtTsNs() && sameWritableMetadata(existing, updated) {
+		return nil
+	}
+	return updated
+}
+
+// sameObjectVersion reports whether two entries hold the same S3 object
+// version: the same Seaweed-X-Amz-Version-Id, or none on either.
+func sameObjectVersion(a, b *filer_pb.Entry) bool {
+	versionA, foundA := a.GetExtended()[s3_constants.ExtVersionIdKey]
+	versionB, foundB := b.GetExtended()[s3_constants.ExtVersionIdKey]
+	return foundA == foundB && bytes.Equal(versionA, versionB)
+}
+
+// lockModeRank orders the retention modes by the protection they give; a
+// value that is neither mode gives none.
+func lockModeRank(mode []byte) int {
+	switch string(mode) {
+	case s3_constants.RetentionModeCompliance:
+		return 2
+	case s3_constants.RetentionModeGovernance:
+		return 1
+	}
+	return 0
+}
+
+// objectRetention returns the retain-until date of an object's extended
+// attributes, in unix seconds as the S3 API stores it, and whether they hold
+// a retention: a valid mode with a readable date.
+func objectRetention(extended map[string][]byte) (until int64, retains bool) {
+	value, found := extended[s3_constants.ExtRetentionUntilDateKey]
+	if !found || lockModeRank(extended[s3_constants.ExtObjectLockModeKey]) == 0 {
+		return 0, false
+	}
+	until, err := strconv.ParseInt(string(value), 10, 64)
+	return until, err == nil
 }
 
 // hasStaleBackupChunk reports whether existing holds a chunk that this backup
