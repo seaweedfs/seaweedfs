@@ -1949,13 +1949,20 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
 ## Appendix A. Build from source
 
-Build in the clone from section 1, step 1. Use the Go version that `go.mod`'s `toolchain` line names (`go1.27.5`);
-its `go` line (`go 1.26.0`) is the oldest Go that builds it. Take that Linux archive from https://go.dev/dl/ and
-check its sha256 against the one that page lists.
+Build in the clone from section 1, step 1. The Go version depends on the release you cloned, so read it from that
+clone's `go.mod`. The `go` line is the oldest Go that builds it. Use the version that the `toolchain` line names; if
+there is no such line, use a release that is not older than the `go` line.
+
+| Release | `go` line | `toolchain` line |
+|---|---|---|
+| 1.2 | `go 1.26.0` | `go1.27.5` |
+| v1.1.2 to v1.1.4 | `go 1.25.0` | none |
+
+Take that Linux archive from https://go.dev/dl/ and check its sha256 against the one that page lists.
 
 ```sh
-grep -E '^(go|toolchain) ' go.mod                    # go 1.26.0 and toolchain go1.27.5
-GOVER=1.27.5                                         # the version of the toolchain line
+grep -E '^(go|toolchain) ' go.mod                    # the table's line for your release
+GOVER=1.27.5                                         # 1.2's; for another release, the version chosen above
 curl -fsSLO https://go.dev/dl/go$GOVER.linux-amd64.tar.gz
 sha256sum go$GOVER.linux-amd64.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
 mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-amd64.tar.gz   # leaves any other Go alone
