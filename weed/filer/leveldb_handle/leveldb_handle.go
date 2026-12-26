@@ -65,6 +65,8 @@ type DB struct {
 	db      *leveldb.DB
 	openErr error
 	unused  bool // db was closed by CloseIfUnused
+
+	openFailedAt time.Time // of an unused db
 }
 
 func OpenFile(path string, o *opt.Options) (*DB, error) {
@@ -205,9 +207,13 @@ func (d *DB) openUnused() error {
 	if !d.unused || d.closed.Load() {
 		return nil
 	}
+	if time.Since(d.openFailedAt) < reopenInterval {
+		return d.openErr
+	}
 	db, err := open(d.stor, d.opts, nil)
 	if err != nil {
 		glog.Errorf("leveldb %s: open: %v", d.name, err)
+		d.openErr, d.openFailedAt = err, time.Now()
 		return err
 	}
 	d.db, d.unused = db, false

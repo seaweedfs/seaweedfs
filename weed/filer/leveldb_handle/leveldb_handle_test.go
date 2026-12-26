@@ -897,7 +897,12 @@ func TestOpenAfterUnusedIsRetried(t *testing.T) {
 		t.Fatalf("get with a failed open: %v", err)
 	}
 	st.failOpen.Store(false)
-	reopenInterval = time.Hour // the retry is no recovery
+	reopenInterval = time.Hour
+	if _, err := db.Get([]byte("k"), nil); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("get right after a failed open: %v", err)
+	}
+	reopenInterval = 0
+	db.holdOffReopen(time.Hour) // the retry is no recovery
 	expectValue(t, db, "k", "v")
 }
 
