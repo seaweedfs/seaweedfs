@@ -103,6 +103,11 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 	case found && !force && next.Owner != current.Owner && !slices.Contains(current.UpToDate, next.Owner):
 		return fmt.Errorf("%s is no up-to-date copy of bucket %s", next.Owner, next.Bucket)
 	}
+	for _, copies := range [][]string{next.Copies, next.UpToDate} {
+		if sorted := slices.Sorted(slices.Values(copies)); len(slices.Compact(sorted)) < len(copies) {
+			return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
+		}
+	}
 	for _, copy := range next.UpToDate {
 		if !slices.Contains(next.Copies, copy) {
 			return fmt.Errorf("%s is no copy of bucket %s", copy, next.Bucket)

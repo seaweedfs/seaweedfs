@@ -122,3 +122,14 @@ func TestSnapshotKeepsTheLeaderTermWithoutShards(t *testing.T) {
 		t.Fatalf("stored %+v", got)
 	}
 }
+
+func TestCopyNamedTwice(t *testing.T) {
+	for _, next := range []BucketShard{
+		{Bucket: "b", Owner: "f1", Copies: []string{"f2", "f3", "f2"}},
+		{Bucket: "b", Owner: "f1", Copies: []string{"f2"}, UpToDate: []string{"f2", "f2"}},
+	} {
+		if _, err := (&BucketShards{}).Check(next, true); err == nil {
+			t.Errorf("accepted %+v", next)
+		}
+	}
+}
