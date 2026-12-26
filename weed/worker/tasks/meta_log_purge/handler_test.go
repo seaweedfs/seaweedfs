@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	pluginworkers "github.com/seaweedfs/seaweedfs/test/plugin_workers"
+	"github.com/seaweedfs/seaweedfs/weed/admin/plugin"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -33,6 +36,8 @@ type fakeFiler struct {
 	address   string
 	// afterLookup runs once, after the next entry read and before its reply.
 	afterLookup func()
+	// failList fails every listing.
+	failList bool
 }
 
 func newFakeFiler(t *testing.T) *fakeFiler {
@@ -118,6 +123,9 @@ func (f *fakeFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Lookup
 }
 
 func (f *fakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if f.failList {
+		return status.Error(codes.Unavailable, "store unavailable")
+	}
 	dir := strings.TrimSuffix(req.Directory, "/")
 	f.mu.Lock()
 	var names []string
@@ -284,6 +292,41 @@ func TestDetectProposesPerStore(t *testing.T) {
 	if want := []string{a.address, b.address}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("proposals for %v, want %v", got, want)
 	}
+}
+
+// The admin dispatches the job of a store whose log days list when another
+// store's do not, and records the failure either way. With no job to
+// dispatch, the detection fails.
+func TestDetectPassesOverAStoreItCannotList(t *testing.T) {
+	good, bad := newFakeFiler(t), newFakeFiler(t)
+	bad.signature = 2
+	bad.failList = true
+	good.logDay(dayName(time.Now().UTC().Add(-20 * day)))
+	h := NewHandler(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	admin := pluginworkers.NewHarness(t, pluginworkers.HarnessConfig{Handlers: []pluginworker.JobHandler{h}}).Plugin()
+	detect := func(addresses ...string) ([]*plugin_pb.JobProposal, error) {
+		return admin.RunDetection(context.Background(), jobType, &plugin_pb.ClusterContext{FilerAddresses: addresses}, 0)
+	}
+
+	t.Run("beside a readable store", func(t *testing.T) {
+		proposals, err := detect(bad.address, good.address)
+		if err != nil {
+			t.Fatalf("the admin drops the readable store's job: %v", err)
+		}
+		if len(proposals) != 1 || proposals[0].Parameters[filerAddressParam].GetStringValue() != good.address {
+			t.Fatalf("proposals %v, want one for %s", proposals, good.address)
+		}
+		if !slices.ContainsFunc(admin.ListActivities(jobType, 0), func(a plugin.JobActivity) bool {
+			return a.Stage == "scan_error" && strings.Contains(a.Message, "store unavailable")
+		}) {
+			t.Fatal("the failed listing is not among the admin's activities")
+		}
+	})
+	t.Run("alone", func(t *testing.T) {
+		if proposals, err := detect(bad.address); err == nil || !strings.Contains(err.Error(), "store unavailable") || len(proposals) != 0 {
+			t.Fatalf("detection on the unreadable store alone proposed %v and answered %v", proposals, err)
+		}
+	})
 }
 
 func TestShellLogPurgeKeepsLifecycleHorizon(t *testing.T) {

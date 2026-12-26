@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -52,6 +54,37 @@ func TestScheduledDetectionDistinguishesSkipFromEmptyScan(t *testing.T) {
 				require.Equal(t, "skipped", p.snapshotSchedulerRun("vacuum").lastRunStatus)
 			}
 		})
+	}
+}
+
+// A scan that succeeds beside an item it could not read keeps that error in
+// the scheduler status, and a clean scan clears it.
+func TestScheduledDetectionKeepsThePartialScanError(t *testing.T) {
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	p.clusterContextProvider = func(context.Context) (*plugin_pb.ClusterContext, error) {
+		return &plugin_pb.ClusterContext{}, nil
+	}
+	session := newDetectorSession(p, "worker-a", "vacuum")
+	for _, scanErr := range []string{"table tb/ns/broken: invalid channel state", ""} {
+		done := make(chan struct{})
+		go func() {
+			p.runJobTypeIteration("vacuum", schedulerPolicy{DetectionTimeout: time.Second, JobTypeMaxRuntime: time.Second})
+			close(done)
+		}()
+		request := awaitDetectionRequest(t, session)
+		p.handleDetectionComplete("worker-a", &plugin_pb.DetectionComplete{
+			RequestId: request.RequestId, JobType: "vacuum", Success: true, ErrorMessage: scanErr,
+		})
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detection did not complete")
+		}
+		info := p.snapshotSchedulerDetection("vacuum")
+		require.False(t, info.lastDetectedAt.IsZero())
+		require.Equal(t, scanErr, info.lastError)
 	}
 }
 
@@ -129,6 +162,44 @@ func TestManualDetectionSkipDoesNotChangeScheduledStatus(t *testing.T) {
 	activities := p.ListActivities("vacuum", 10)
 	require.Len(t, activities, 1)
 	require.Equal(t, "skipped", activities[0].Stage)
+}
+
+// A detection that proposes jobs beside an item it could not read succeeds,
+// and the admin log still names the item.
+func TestDetectionLogsWhatItCouldNotRead(t *testing.T) {
+	const unreadable = "table tb/ns/broken: invalid channel state"
+	for _, tc := range []struct {
+		name     string
+		complete *plugin_pb.DetectionComplete
+		want     string
+	}{
+		{"failed", &plugin_pb.DetectionComplete{ErrorMessage: unreadable}, "Plugin detection failed job_type=vacuum: " + unreadable},
+		{"succeeded with an error", &plugin_pb.DetectionComplete{Success: true, ErrorMessage: unreadable, TotalProposals: 1}, "Plugin detection failed in part job_type=vacuum: " + unreadable},
+		{"succeeded", &plugin_pb.DetectionComplete{Success: true, TotalProposals: 1}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := New(Options{})
+			require.NoError(t, err)
+			defer p.Shutdown()
+			tc.complete.JobType = "vacuum"
+
+			logged, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+			require.NoError(t, err)
+			defer logged.Close()
+			stderr := os.Stderr
+			os.Stderr = logged
+			p.handleDetectionComplete("worker-a", tc.complete)
+			os.Stderr = stderr
+
+			got, err := os.ReadFile(logged.Name())
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Empty(t, string(got))
+			} else {
+				require.Contains(t, string(got), tc.want)
+			}
+		})
+	}
 }
 
 func TestPrefetchRefreshesSavedDescriptorFromReconnectingWorker(t *testing.T) {
