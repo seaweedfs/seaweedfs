@@ -156,6 +156,11 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		return e
 	}
 	own := func(e event) event { e.own = true; return e }
+	folder := func(name string, inode uint64) *filer_pb.Entry {
+		e := entry(name, inode)
+		e.IsDirectory = true
+		return e
+	}
 	move := change("/dir", entry("old", 7), "/dir/sub", entry("new", 7))
 	flush := change("/dir", entry("old", 7), "/dir", entry("old", 7))
 	link, unlink := put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)
@@ -178,6 +183,8 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		{"an unlink that keeps the chunks", []event{put("/dir", "old", 7), remove("/dir", "old", 7, keepChunks)}, ""},
 		{"such an unlink after a rename told in one event", []event{put("/dir", "old", 7), move, remove("/dir/sub", "new", 7, keepChunks)}, ""},
 		{"such an unlink after a rename by this mount", []event{put("/dir", "old", 7), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7))), remove("/dir/sub", "new", 7, keepChunks)}, ""},
+		{"such an unlink in a directory renamed in one event", []event{put("/dir/old", "file", 8), change("/dir", folder("old", 7), "/dir", folder("new", 7)), remove("/dir/new", "file", 8, keepChunks)}, ""},
+		{"such an unlink in a directory renamed by this mount", []event{put("/dir/old", "file", 8), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir", folder("new", 7))), remove("/dir/new", "file", 8, keepChunks)}, ""},
 		{"such an unlink by this mount", []event{put("/dir", "new", 7), own(remove("/dir", "old", 7, keepChunks))}, ""},
 		{"an unlink of another file with the number", []event{put("/dir", "new", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
 		{"removed at the new name already", []event{put("/dir", "new", 7), remove("/dir", "new", 7, deleteChunks), remove("/dir", "old", 7, keepChunks)}, ""},

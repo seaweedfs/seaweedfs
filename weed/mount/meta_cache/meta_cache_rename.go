@@ -163,6 +163,9 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
 			r.Add(inode, to)
 		}
+		if old != nil && from != to && entry.IsDirectory {
+			r.forgetBelow(from)
+		}
 		return ""
 	}
 	switch last, _ := r.Peek(inode); {
@@ -172,4 +175,14 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		return last
 	}
 	return ""
+}
+
+// forgetBelow drops where the events put what is below dir, as a rename told in
+// one event has moved it all.
+func (r renameHalves) forgetBelow(dir util.FullPath) {
+	for _, inode := range r.Keys() {
+		if path, _ := r.Peek(inode); path.IsUnder(dir) {
+			r.Remove(inode)
+		}
+	}
 }
