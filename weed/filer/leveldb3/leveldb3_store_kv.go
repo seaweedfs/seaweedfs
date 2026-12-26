@@ -10,7 +10,10 @@ import (
 
 func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 
-	err = store.dbs[DEFAULT].Put(key, value, nil)
+	if value == nil {
+		value = []byte{}
+	}
+	err = store.write(ctx, store.dbs[DEFAULT], DEFAULT, [][]byte{key}, [][]byte{value})
 
 	if err != nil {
 		return fmt.Errorf("kv put: %w", err)
@@ -21,7 +24,7 @@ func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte)
 
 func (store *LevelDB3Store) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 
-	value, err = store.dbs[DEFAULT].Get(key, nil)
+	value, err = store.get(ctx, store.dbs[DEFAULT], DEFAULT, key)
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer.ErrKvNotFound
@@ -41,7 +44,7 @@ func (store *LevelDB3Store) KvBatchGet(ctx context.Context, keys [][]byte) (map[
 
 func (store *LevelDB3Store) KvDelete(ctx context.Context, key []byte) (err error) {
 
-	err = store.dbs[DEFAULT].Delete(key, nil)
+	err = store.write(ctx, store.dbs[DEFAULT], DEFAULT, [][]byte{key}, [][]byte{nil})
 
 	if err != nil {
 		return fmt.Errorf("kv delete: %w", err)

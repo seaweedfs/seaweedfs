@@ -40,6 +40,9 @@ type LevelDB3Store struct {
 	ReadOnly bool
 	emptyDB  *leveldb_handle.DB
 
+	// a commit checks and writes its buckets under their locks; other writes share them
+	commitLocks [64]sync.RWMutex
+
 	blockCacheSizeMB      int
 	writeBufferSizeMB     int
 	blockSizeKB           int
@@ -249,16 +252,6 @@ func (store *LevelDB3Store) closeDB(bucket string) {
 
 }
 
-func (store *LevelDB3Store) BeginTransaction(ctx context.Context) (context.Context, error) {
-	return ctx, nil
-}
-func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
-	return nil
-}
-func (store *LevelDB3Store) RollbackTransaction(ctx context.Context) error {
-	return nil
-}
-
 var syncWriteOptions = &opt.WriteOptions{Sync: true}
 
 func writeOptions(ctx context.Context) *opt.WriteOptions {
@@ -273,7 +266,7 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, _, shortPath, err := store.findDB(entry.FullPath, false)
+	db, bucket, shortPath, err := store.findDB(entry.FullPath, false)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", entry.FullPath, err)
 	}
@@ -290,7 +283,7 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 		value = weed_util.MaybeGzipData(value)
 	}
 
-	err = db.Put(key, value, writeOptions(ctx))
+	err = store.write(ctx, db, bucket, [][]byte{key}, [][]byte{value})
 
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -308,7 +301,7 @@ func (store *LevelDB3Store) UpdateEntry(ctx context.Context, entry *filer.Entry)
 
 func (store *LevelDB3Store) FindEntry(ctx context.Context, fullpath weed_util.FullPath) (entry *filer.Entry, err error) {
 
-	db, _, shortPath, err := store.findDB(fullpath, false)
+	db, bucket, shortPath, err := store.findDB(fullpath, false)
 	if err != nil {
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -316,7 +309,7 @@ func (store *LevelDB3Store) FindEntry(ctx context.Context, fullpath weed_util.Fu
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	data, err := db.Get(key, nil)
+	data, err := store.get(ctx, db, bucket, key)
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer_pb.ErrNotFound
@@ -343,7 +336,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, _, shortPath, err := store.findDB(fullpath, false)
+	db, bucket, shortPath, err := store.findDB(fullpath, false)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -351,7 +344,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	err = db.Delete(key, writeOptions(ctx))
+	err = store.write(ctx, db, bucket, [][]byte{key}, [][]byte{nil})
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -409,28 +402,20 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 
 	directoryPrefix := genDirectoryKeyPrefix(shortPath, "")
 
-	batch := new(leveldb.Batch)
+	var keys [][]byte
 
 	// Bounded, or the iterator walks deleted keys past the directory up to the next live one.
-	iter := db.NewIterator(leveldb_util.BytesPrefix(directoryPrefix), nil)
-	for iter.Next() {
-		key := iter.Key()
-		if !bytes.HasPrefix(key, directoryPrefix) {
-			break
+	err = store.scan(ctx, db, bucket, leveldb_util.BytesPrefix(directoryPrefix), func(key, value []byte) bool {
+		if getNameFromKey(key) != "" {
+			keys = append(keys, bytes.Clone(key))
 		}
-		fileName := getNameFromKey(key)
-		if fileName == "" {
-			continue
-		}
-		batch.Delete(append(directoryPrefix, []byte(fileName)...))
-	}
-	iterErr := iter.Error()
-	iter.Release()
-	if iterErr != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, iterErr)
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
 
-	err = db.Write(batch, writeOptions(ctx))
+	err = store.write(ctx, db, bucket, keys, make([][]byte, len(keys)))
 
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
@@ -445,7 +430,7 @@ func (store *LevelDB3Store) ListDirectoryEntries(ctx context.Context, dirPath we
 
 func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath weed_util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
-	db, _, shortPath, err := store.findDB(dirPath, true)
+	db, bucket, shortPath, err := store.findDB(dirPath, true)
 	if err != nil {
 		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
@@ -460,50 +445,40 @@ func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, di
 	if end != nil && bytes.Compare(lastFileStart, end) >= 0 {
 		return lastFileName, nil
 	}
-	iter := db.NewIterator(&leveldb_util.Range{Start: lastFileStart, Limit: end}, nil)
 	decode := filer.ListedEntryDecoder(ctx)
-	for iter.Next() {
-		key := iter.Key()
-		if !bytes.HasPrefix(key, directoryPrefix) {
-			break
-		}
+	scanErr := store.scan(ctx, db, bucket, &leveldb_util.Range{Start: lastFileStart, Limit: end}, func(key, value []byte) bool {
 		fileName := getNameFromKey(key)
 		if fileName == "" {
-			continue
+			return true
 		}
 		if fileName == startFileName && !includeStartFile {
-			continue
+			return true
 		}
 		limit--
 		if limit < 0 {
-			break
+			return false
 		}
 		lastFileName = fileName
 		entry := &filer.Entry{
 			FullPath: weed_util.NewFullPath(string(dirPath), fileName),
 		}
 
-		// println("list", entry.FullPath, "chunks", len(entry.GetChunks()))
-		if decodeErr := decode(entry, weed_util.MaybeDecompressData(iter.Value())); decodeErr != nil {
+		if decodeErr := decode(entry, weed_util.MaybeDecompressData(value)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
-			break
+			return false
 		}
 
 		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 		if resEachEntryFuncErr != nil {
 			err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-			break
+			return false
 		}
-
-		if !resEachEntryFunc {
-			break
-		}
-	}
+		return resEachEntryFunc
+	})
 	if err == nil {
-		err = iter.Error()
+		err = scanErr
 	}
-	iter.Release()
 
 	return lastFileName, err
 }
