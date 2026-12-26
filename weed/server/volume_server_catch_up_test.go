@@ -326,6 +326,17 @@ func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration) {
 	peer.knownAt.Store(2)
 	tasks = tryCatchUp(t, c, tasks, 11, "another replica is not up")
 	readOnly(true)
+	// The cut is done, but what it took is not back yet.
+	peer.pulling = func(ctx context.Context, pull int32) time.Duration {
+		if pull == 1 {
+			<-ctx.Done()
+		}
+		return 0
+	}
+	c.stallTimeout = 20 * time.Millisecond
+	tasks = tryCatchUp(t, c, tasks, 11, "sent nothing for 20ms")
+	readOnly(false)
+	c.stallTimeout = time.Second
 	tryCatchUp(t, c, tasks, 20, "")
 	readOnly(false)
 }

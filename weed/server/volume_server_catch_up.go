@@ -48,6 +48,7 @@ type catchUpTask struct {
 	vid  needle.VolumeId
 	disk *storage.DiskToCatchUp
 	err  error
+	lost bool // the check at a load found the ends of its files not to match
 
 	// These start anew when the volume is mounted again.
 	volume   *storage.Volume
@@ -218,7 +219,8 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, peer p
 	}
 	// Older writes are on disk, so an idle volume has lost none, unless an
 	// earlier power loss left the ends of its files not to match.
-	if last < recent && file.DatFileTimestampSeconds < recent/uint64(time.Second) && !t.volume.ReadOnlyByCheck() {
+	t.lost = t.lost || t.volume.ReadOnlyByCheck()
+	if last < recent && file.DatFileTimestampSeconds < recent/uint64(time.Second) && !t.lost {
 		return nil
 	}
 	if err := c.vs.CheckMaintenanceMode(); err != nil {
