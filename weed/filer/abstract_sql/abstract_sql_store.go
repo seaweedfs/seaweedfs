@@ -704,7 +704,9 @@ func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) e
 		return err
 	}
 	defer conn.Close()
-	if err := store.checkTable(ctx, conn, bucket); errors.Is(err, errForeignTable) {
+	// A table already gone stays so: another filer may make one for a new
+	// bucket of this name before a DROP would run.
+	if err := store.probeTable(ctx, conn, bucket); errors.Is(err, errForeignTable) || err != nil && isMissingTableError(err) {
 		return nil
 	} else if err != nil {
 		return err
@@ -720,6 +722,15 @@ var errForeignTable = errors.New("the database has a table of this name that is 
 // credential store: it lacks the columns of an entry, all of which a listing
 // names.
 func (store *AbstractSqlStore) checkTable(ctx context.Context, db TxOrDB, bucket string) error {
+	err := store.probeTable(ctx, db, bucket)
+	if err != nil && !errors.Is(err, errForeignTable) && isMissingTableError(err) {
+		return nil
+	}
+	return err
+}
+
+// probeTable is checkTable that also returns the error of a missing table.
+func (store *AbstractSqlStore) probeTable(ctx context.Context, db TxOrDB, bucket string) error {
 	if !store.SupportBucketTable || bucket == DEFAULT_TABLE {
 		return nil
 	}
@@ -730,12 +741,8 @@ func (store *AbstractSqlStore) checkTable(ctx context.Context, db TxOrDB, bucket
 		err = rows.Err()
 		rows.Close()
 	}
-	switch {
-	case err == nil || isMissingTableError(err):
-		return nil
-	case isMissingColumnError(err):
+	if err != nil && !isMissingTableError(err) && isMissingColumnError(err) {
 		return fmt.Errorf("table %q: %w", bucket, errForeignTable)
-	default:
-		return err
 	}
+	return err
 }

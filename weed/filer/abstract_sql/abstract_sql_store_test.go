@@ -164,7 +164,7 @@ func TestDeleteTableChecksWhatItDrops(t *testing.T) {
 		want  error
 	}{
 		{"own table", nil, true, nil},
-		{"no table", errors.New("no such table: policies"), true, nil},
+		{"no table", errors.New("no such table: policies"), false, nil},
 		{"table of something else", errors.New("no such column: dirhash"), false, nil},
 		{"lost connection", lost, false, lost},
 	} {
