@@ -47,14 +47,15 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		return s
 	}
 
-	newParentPath, code := wfs.inodeToPath.GetPath(in.NodeId)
+	paths, unlock, code := wfs.lockResolved(func(paths []util.FullPath) func() {
+		unlock, _ := filer.ShareEntryPaths(wfs.dirRenameTable(), "Link", paths[0], paths[1].Child(name))
+		return unlock
+	}, in.Oldnodeid, in.NodeId)
 	if code != fuse.OK {
-		return
+		return code
 	}
-	oldEntryPath, code := wfs.inodeToPath.GetPath(in.Oldnodeid)
-	if code != fuse.OK {
-		return
-	}
+	defer unlock()
+	oldEntryPath, newParentPath := paths[0], paths[1]
 	oldParentPath, _ := oldEntryPath.DirAndName()
 	// Taken before the entry is read: a link of the file made meanwhile adds
 	// its name after the entry got its link id.
