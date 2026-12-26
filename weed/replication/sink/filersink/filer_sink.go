@@ -369,8 +369,13 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 							return nil
 						}
 					case current != entry:
-						entry = current
-						updated, holdsContent = catchUpMetadata(resp.Entry, entry, time.Now())
+						// other live content is decided on the replayed event, as
+						// before; the live version's own event brings it
+						if u, h := catchUpMetadata(resp.Entry, current, time.Now()); h {
+							entry, updated = current, u
+						} else {
+							holdsContent = false
+						}
 					}
 				}
 				if holdsContent {

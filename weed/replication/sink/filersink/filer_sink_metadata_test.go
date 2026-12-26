@@ -475,6 +475,11 @@ func TestCreateEntryWritesCurrentSourceVersion(t *testing.T) {
 		e.Chunks[0].ETag = ""
 		return e
 	}
+	otherContent := func(e *filer_pb.Entry) *filer_pb.Entry {
+		e.Attributes.Mtime++
+		e.Chunks[0].ETag = "other"
+		return e
+	}
 	notFound := func(dir, name string) (*filer_pb.Entry, error) { return nil, filer_pb.ErrNotFound }
 	tests := []struct {
 		name                     string
@@ -507,6 +512,9 @@ func TestCreateEntryWritesCurrentSourceVersion(t *testing.T) {
 			nil, true, "2", sourceChunk},
 		{"older latest version pointer", "/buckets/b/o.versions",
 			pointer("v_2", 0), pointer("v_1", 100), pointer("v_2", 200),
+			nil, false, "", ""},
+		{"older event, the source wrote other content since", "/buckets/b/o.versions/v_1",
+			tagged(copiedChunk, sourceChunk, "1", 0), tagged(sourceChunk, "", "2", 100), otherContent(tagged("5,02", "", "3", 300)),
 			nil, false, "", ""},
 		{"the source deleted the entry", "/buckets/b/o.versions/v_1",
 			tagged(copiedChunk, sourceChunk, "2", 0), tagged(sourceChunk, "", "1", 100), nil,
