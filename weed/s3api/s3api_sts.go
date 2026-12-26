@@ -400,7 +400,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
 
-	assumesSelf, callerIsSession := roleArn == "", false
+	assumesSelf, callerIsSession, callerSessionPolicy := roleArn == "", false, ""
 	// trustedPrincipal is the caller a named role's trust policy admitted;
 	// issuance evaluates that trust again on the definition it binds.
 	var trustedPrincipal string
@@ -449,7 +449,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 					h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
 					return
 				}
-				callerIsSession = true
+				callerIsSession, callerSessionPolicy = true, session.SessionPolicy
 			}
 		}
 	}
@@ -459,6 +459,14 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		h.writeSTSErrorResponse(w, r, STSErrMalformedPolicyDocument,
 			fmt.Errorf("invalid Policy document: %w", err))
 		return
+	}
+	if callerSessionPolicy != "" {
+		// The renewed session stays as restricted as the one renewing it.
+		if sessionPolicyJSON != "" && sessionPolicyJSON != callerSessionPolicy {
+			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("a session restricted by a policy cannot renew itself with another one"))
+			return
+		}
+		sessionPolicyJSON = callerSessionPolicy
 	}
 
 	// is_admin lets the session bypass base policy evaluation, so it may only

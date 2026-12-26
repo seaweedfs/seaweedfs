@@ -148,6 +148,7 @@ func TestAssumeRole_SelfAssumptionHasTheUsersPolicies(t *testing.T) {
 		Version:   "2012-10-17",
 		Statement: []policy.Statement{{Effect: "Allow", Action: []string{"s3:GetObject", "sts:AssumeRole"}, Resource: []string{"*"}}},
 	}
+	const assumeOnly = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}`
 	for _, tt := range []struct {
 		name     string
 		identity *iam_pb.Identity
@@ -215,7 +216,7 @@ func TestAssumeRole_SelfAssumptionHasTheUsersPolicies(t *testing.T) {
 
 			// A session that is restricted by its own policy does not get rid of
 			// the restriction by assuming another one.
-			session, status = assume(user, url.Values{"Policy": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}`}})
+			session, status = assume(user, url.Values{"Policy": {assumeOnly}})
 			require.Equal(t, http.StatusOK, status)
 			assert.Equal(t, s3err.ErrAccessDenied, access(session, http.MethodGet, s3_constants.ACTION_READ), "GET of a restricted session")
 			_, status = assume(session, nil)
@@ -227,6 +228,15 @@ func TestAssumeRole_SelfAssumptionHasTheUsersPolicies(t *testing.T) {
 			session, status = assume(session, nil)
 			require.Equal(t, http.StatusOK, status)
 			assert.Equal(t, s3err.ErrNone, access(session, http.MethodPut, s3_constants.ACTION_WRITE), "PUT of a role's session")
+
+			// It keeps the policy that restricts it.
+			session, status = assume(user, url.Values{"RoleArn": {"arn:aws:iam::" + defaultAccountID + ":role/writer"}, "Policy": {assumeOnly}})
+			require.Equal(t, http.StatusOK, status)
+			session, status = assume(session, nil)
+			require.Equal(t, http.StatusOK, status)
+			assert.Equal(t, s3err.ErrAccessDenied, access(session, http.MethodPut, s3_constants.ACTION_WRITE), "PUT of a restricted role's session")
+			_, status = assume(session, url.Values{"Policy": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`}})
+			assert.Equal(t, http.StatusForbidden, status, "restricted role's session with another policy")
 		})
 	}
 }
