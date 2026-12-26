@@ -353,6 +353,33 @@ func TestGenProcessFunctionInPlaceUpdateFallbackDeletesBeforeCreate(t *testing.T
 	}
 }
 
+// A directory missing on the sink is created without a delete: a child copied
+// concurrently may have created it, and a recursive delete would drop that child.
+func TestGenProcessFunctionInPlaceDirUpdateFallbackDoesNotDelete(t *testing.T) {
+	for _, parent := range []string{"/foo", ""} {
+		dataSink := &recordingSyncSink{updateFoundExisting: false}
+		processFn := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, true, false)
+
+		err := processFn(&filer_pb.SubscribeMetadataResponse{
+			Directory: "/foo",
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      &filer_pb.Entry{Name: "dir", IsDirectory: true},
+				NewEntry:      &filer_pb.Entry{Name: "dir", IsDirectory: true},
+				NewParentPath: parent,
+			},
+		})
+		if err != nil {
+			t.Fatalf("parent %q: %v", parent, err)
+		}
+		if got, want := dataSink.ordered, []string{"update", "create"}; !equalSyncStrings(got, want) {
+			t.Fatalf("parent %q: call order = %v, want %v", parent, got, want)
+		}
+		if len(dataSink.createKeys) != 1 || dataSink.createKeys[0] != "/dest/dir" {
+			t.Fatalf("parent %q: creates = %v, want [/dest/dir]", parent, dataSink.createKeys)
+		}
+	}
+}
+
 // With deletes disabled (e.g. incremental backup), a rename creates the new
 // entry only — the old key is left in place.
 func TestGenProcessFunctionRenameCreateOnlyWhenDeletesDisabled(t *testing.T) {

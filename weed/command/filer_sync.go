@@ -847,9 +847,12 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 					if foundExisting {
 						return err
 					}
-					// old entry missing on the destination; fall through to create it
-					if err = dataSink.DeleteEntry(string(oldKey), message.OldEntry.IsDirectory, false, message.Signatures); err != nil {
-						return fmt.Errorf("delete old entry %v: %w", oldKey, err)
+					// old entry missing on the destination; fall through to create it.
+					// Not for a directory: a concurrent child copy may have created it since.
+					if !message.OldEntry.IsDirectory {
+						if err = dataSink.DeleteEntry(string(oldKey), false, false, message.Signatures); err != nil {
+							return fmt.Errorf("delete old entry %v: %w", oldKey, err)
+						}
 					}
 				}
 				newKey := buildKey(dataSink, message, targetPath, sourceNewKey, sourcePath)
