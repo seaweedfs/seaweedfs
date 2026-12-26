@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -511,6 +512,10 @@ type baseMark struct {
 	// flush's own fold is at hand: past maxFailedFolds the mark keeps none.
 	visible   [][sha256.Size]byte
 	bareSends []bareSend
+	// rewrites digests, as visible does, what such flushes sent with the
+	// handle's chunks rewritten. An entry with those chunks has the rewrite,
+	// and no peer's chunk that it could have been made without.
+	rewrites [][sha256.Size]byte
 }
 
 // bareSend is a send without its chunks, and the digest of those a read of
@@ -557,6 +562,11 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], bareSend{entry: withoutChunks(m.sends[1]), visible: m.visible[1]})
 				m.sends = append(m.sends[:1:1], m.sends[2:]...)
 				m.visible = append(m.visible[:1:1], m.visible[2:]...)
+			}
+		}
+		if m.base != nil && m.rewrote {
+			if digest := visibleChunks(sent); !slices.Contains(m.rewrites, digest) {
+				m.rewrites = append(m.rewrites[:len(m.rewrites):len(m.rewrites)], digest)
 			}
 		}
 		if m.sent == nil {
@@ -608,9 +618,7 @@ func (s *sentChunks) holdsAll(chunks []*filer_pb.FileChunk) bool {
 // that local no longer holds: they are the handle's own writes, which it has
 // cut or replaced since, not a peer's.
 func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
-	for _, f := range m.folds {
-		stored = f.unfold(stored)
-	}
+	stored = m.unfold(stored)
 	if m.sent == nil || stored == nil {
 		return stored
 	}
@@ -633,6 +641,23 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 	stored = proto.Clone(stored).(*filer_pb.Entry)
 	stored.Chunks = kept
 	return stored
+}
+
+// storedRewrite reports whether the filer has the handle's rewritten chunks, and
+// no others: those this flush has sent, which only it can have stored, or those
+// of an earlier one that failed over the same base.
+func (m baseMark) storedRewrite(stored, sent *filer_pb.Entry) bool {
+	digest := visibleChunks(m.unfold(stored).GetChunks())
+	return digest == visibleChunks(sent.GetChunks()) || slices.Contains(m.rewrites, digest)
+}
+
+// unfold returns e with the manifests of the handle's failed flushes replaced
+// by the chunks they hold.
+func (m baseMark) unfold(e *filer_pb.Entry) *filer_pb.Entry {
+	for _, f := range m.folds {
+		e = f.unfold(e)
+	}
+	return e
 }
 
 func (fh *FileHandle) markBase(update func(m *baseMark)) {
@@ -675,7 +700,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base, moved.folds, moved.sent = base, nil, nil
+		moved.base, moved.folds, moved.sent, moved.rewrites = base, nil, nil, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }
