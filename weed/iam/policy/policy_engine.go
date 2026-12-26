@@ -846,8 +846,8 @@ func getPrincipalContextKey(principalType string) string {
 		// This is typically populated with the identity provider ARN or URL
 		return "aws:FederatedProvider"
 	case "AWS":
-		// The caller's own ARN; for a role session, the session ARN.
-		return "principal"
+		// For AWS principals (IAM users/roles), use the principal ARN
+		return "aws:PrincipalArn"
 	case "Service":
 		// For AWS service principals
 		return "aws:PrincipalServiceName"

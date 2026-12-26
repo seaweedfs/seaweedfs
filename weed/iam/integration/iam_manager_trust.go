@@ -7,7 +7,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 // ErrTrustPolicyDenied is wrapped when a role's trust policy does not admit
@@ -42,14 +41,17 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		return nil, fmt.Errorf("%w: role has no trust policy", ErrTrustPolicyDenied)
 	}
 
-	// "principal" is what a non-wildcard trust policy principal matches.
+	// Create evaluation context with RequestContext populated so that
+	// principal matching works for specific (non-wildcard) principals.
+	// Without this, evaluatePrincipalValue cannot look up "aws:PrincipalArn"
+	// and always returns false for non-wildcard trust policy principals.
 	evalCtx := &policy.EvaluationContext{
 		Principal: principalArn,
 		Action:    "sts:AssumeRole",
 		Resource:  roleArn,
 		RequestContext: map[string]interface{}{
 			"principal":        principalArn,
-			"aws:PrincipalArn": policy_engine.PrincipalArn(principalArn),
+			"aws:PrincipalArn": principalArn,
 		},
 	}
 

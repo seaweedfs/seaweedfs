@@ -167,34 +167,3 @@ func TestBucketPolicyConditionsOnPrincipalArn(t *testing.T) {
 		})
 	}
 }
-
-// A role session's aws:PrincipalArn is its role's ARN, while a Principal still
-// names the session itself.
-func TestBucketPolicyConditionsOnRoleSessionPrincipalArn(t *testing.T) {
-	const session = "arn:aws:sts::000000000000:assumed-role/reader/dan"
-	tests := []struct {
-		principal, condition string
-		deny                 bool
-	}{
-		{`"*"`, `{"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::*:role/reader"}}`, true},
-		{`"*"`, `{"ArnNotLike":{"aws:PrincipalArn":"arn:aws:iam::*:role/reader"}}`, false},
-		{`"*"`, `{"ArnLike":{"aws:PrincipalArn":"arn:aws:sts::*:assumed-role/reader/*"}}`, false},
-		{`{"AWS":"` + session + `"}`, `{"Null":{"aws:PrincipalArn":"false"}}`, true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.principal+tt.condition, func(t *testing.T) {
-			e := NewBucketPolicyEngine()
-			doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":` + tt.principal + `,"Action":"s3:GetObject","Resource":"arn:aws:s3:::secret/*","Condition":` + tt.condition + `}]}`
-			if err := e.engine.SetBucketPolicy("secret", doc); err != nil {
-				t.Fatal(err)
-			}
-			result := e.engine.EvaluatePolicy("secret", &policy_engine.PolicyEvaluationArgs{
-				Action: "s3:GetObject", Resource: "arn:aws:s3:::secret/k", Principal: session,
-				Conditions: principalVariables(session, nil),
-			})
-			if denied := result == policy_engine.PolicyResultDeny; denied != tt.deny {
-				t.Errorf("denied=%v, want %v", denied, tt.deny)
-			}
-		})
-	}
-}

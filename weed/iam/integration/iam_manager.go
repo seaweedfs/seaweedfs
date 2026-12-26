@@ -1660,8 +1660,10 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	if evalCtx.RequestContext == nil {
 		evalCtx.RequestContext = make(map[string]interface{})
 	}
-	// A statement's Principal matches RequestContext["principal"].
+	// Add principal to context for policy matching
+	// The PolicyEngine checks RequestContext["principal"] or RequestContext["aws:PrincipalArn"]
 	evalCtx.RequestContext["principal"] = request.Principal
+	evalCtx.RequestContext["aws:PrincipalArn"] = request.Principal // AWS standard key
 
 	// Check if this is an admin request - bypass policy evaluation if so
 	// This mirrors the logic in auth_signature_v4.go but applies it at authorization time
@@ -1788,7 +1790,6 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
 // into requestContext. sessionInfo is the principal's validated session, if any.
 func setPrincipalContext(requestContext map[string]interface{}, principal string, sessionInfo *sts.SessionInfo) {
-	requestContext["aws:PrincipalArn"] = policy_engine.PrincipalArn(principal)
 	arnInfo := utils.ParsePrincipalARN(principal)
 	if arnInfo.RoleName != "" && strings.HasPrefix(principal, "arn:aws:sts::") {
 		// An assumed-role ARN ends in the session name the caller chose; the
@@ -1865,6 +1866,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		requestContext = make(map[string]interface{})
 	}
 	requestContext["principal"] = principal
+	requestContext["aws:PrincipalArn"] = principal
 	setPrincipalContext(requestContext, principal, sessionInfo)
 
 	evalCtx := &policy.EvaluationContext{
