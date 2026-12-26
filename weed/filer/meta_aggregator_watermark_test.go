@@ -1,8 +1,12 @@
 package filer
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -344,6 +348,22 @@ func TestLongUnreachablePeerIsReportedOnce(t *testing.T) {
 	ma.peerWatermarksLock.Unlock()
 	if ma.notePeerUnreachable(b, stopB, t0+2*int64(peerUnreachableRemovalAfter)) {
 		t.Fatal("an untracked peer was reported as newly marked")
+	}
+}
+
+// A peer that does not answer may be an older version once it does.
+func TestUnreachablePeerKeepsNoCapabilities(t *testing.T) {
+	ma := newTestAggregator()
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+	ma.TrackPeerForTesting(peer)
+	ma.NotePeerStoreForTesting(peer, true, "one")
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
+		t.Fatalf("subscribed to a peer that does not listen: %v", err)
+	}
+	if ma.PeerHasCapability(peer, "one") || !ma.SharesStore(peer) {
+		t.Fatal("a peer that does not answer must lose its capabilities, and nothing else")
 	}
 }
 

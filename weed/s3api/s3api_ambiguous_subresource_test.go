@@ -123,25 +123,31 @@ func TestRouteQueryKeysAreClassified(t *testing.T) {
 		"Action": true, "id": true, "part": true, "partNumber": true,
 	}
 
-	router := mux.NewRouter()
-	setupRoutingTestServer(t).registerRouter(router)
-	err := router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
-		templates, err := route.GetQueriesTemplates()
-		if err != nil {
-			return nil
-		}
-		for _, q := range templates {
-			key, _, _ := strings.Cut(q, "=")
-			if modifiers[key] {
-				continue
+	root := mux.NewRouter()
+	seen := map[string]bool{}
+	for _, router := range append(setupRoutingTestServer(t).registerRouter(root), root) {
+		err := router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+			templates, err := route.GetQueriesTemplates()
+			if err != nil {
+				return nil
 			}
-			_, resolved := bucketQueryActions[key]
-			assert.True(t, operationSubresources[key] || resolved,
-				"route query key %q selects an operation but is not counted by hasAmbiguousSubresource", key)
-		}
-		return nil
-	})
-	require.NoError(t, err)
+			for _, q := range templates {
+				key, _, _ := strings.Cut(q, "=")
+				seen[key] = true
+				if modifiers[key] {
+					continue
+				}
+				_, resolved := bucketQueryActions[key]
+				assert.True(t, operationSubresources[key] || resolved,
+					"route query key %q selects an operation but is not counted by hasAmbiguousSubresource", key)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	for _, key := range []string{"uploadId", "legal-hold", "versioning"} {
+		assert.True(t, seen[key], "no route with the query key %q was checked", key)
+	}
 }
 
 // mux matches Queries() on the raw query, splitting pairs on ';', before any

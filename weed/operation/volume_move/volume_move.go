@@ -87,7 +87,7 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 	// failure undo the freeze this move added and clean up the target copy.
 	// Installed before the error check: the marking RPC itself can fail after
 	// the server applied the mark (e.g. its master notification failed).
-	var copyStarted, copyCompleted, sourceDeleteStarted bool
+	var copyStarted, copyCompleted, sourceDeleteStarted, targetSyncFailed bool
 	var targetHadVolume, targetStateKnown bool
 	// copyRevision is the source's compaction revision when the copy began,
 	// recorded by a move to a given disk type.
@@ -112,7 +112,8 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 			if copyStarted && !copyCompleted {
 				// The server can finish the copy and mount the target even when
 				// the client loses the stream, so probe rather than assume.
-				exists, known := m.probeVolume(cleanupCtx, volumeId, target)
+				exists, probeErr := m.ProbeVolume(cleanupCtx, volumeId, target)
+				known := probeErr == nil
 				switch {
 				case known && !exists:
 					// nothing mounted on the target; just undo the freeze below
@@ -140,7 +141,7 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 				// Comparing the copies can read both indexes, so it gets its
 				// own deadline, and the steps after it fresh ones.
 				checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), copyCheckTimeout)
-				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType, copyRevision)
+				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType, copyRevision, targetSyncFailed)
 				checkCancel()
 				stepCtx, stepCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer stepCancel()
@@ -188,7 +189,8 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 		fmt.Fprintf(opts.Writer, "volume %d on %s stays readonly across restarts until the move ends; if the move is interrupted and %s has no copy of it, volume.mark -node %s -volumeId %d -writable reopens it, otherwise delete one copy before reopening the other\n", volumeId, source, target, source, volumeId)
 	}
 
-	targetHadVolume, targetStateKnown = m.probeVolume(ctx, volumeId, target)
+	hadVolume, probeErr := m.ProbeVolume(ctx, volumeId, target)
+	targetHadVolume, targetStateKnown = hadVolume, probeErr == nil
 	if !sourceWasWritable {
 		// A readonly source next to an existing copy is the signature of a
 		// previous move whose source delete failed — that copy may be the
@@ -244,8 +246,10 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 		// in-flight writes for the tail to drain — and the stability check
 		// below still proves it. A volume this move froze can have stragglers
 		// admitted just before the freeze that only the tail delivers, so
-		// losing the tail there must abort the move.
-		if sourceWasWritable {
+		// losing the tail there must abort the move. So must DataLoss: the
+		// target could not sync its copy.
+		targetSyncFailed = status.Code(tailErr) == codes.DataLoss
+		if sourceWasWritable || targetSyncFailed {
 			return fmt.Errorf("tail volume %d from %s to %s: %v", volumeId, source, target, tailErr)
 		}
 		tailFailed = true
@@ -382,21 +386,21 @@ func (m *Mover) ensureVolumeReadonly(ctx context.Context, volumeId needle.Volume
 	return
 }
 
-// probeVolume reports whether server currently has the volume, and whether the
-// answer is trustworthy. The Go server answers a missing volume with a plain
-// error (gRPC code Unknown — the only way this RPC fails there); the Rust
-// server answers with codes.NotFound. Both mean the server responded and the
-// volume is absent. A transport-level failure means the state is unknown, and
-// callers deciding to delete must treat unknown as hands-off.
-func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) (exists bool, known bool) {
-	_, err := m.ReadVolumeFileStatus(ctx, volumeId, server)
+// ProbeVolume reports whether server currently has the volume. The Go server
+// answers a missing volume with a plain error (gRPC code Unknown — the only way
+// this RPC fails there); the Rust server answers with codes.NotFound. Both mean
+// the server responded and the volume is absent. A transport-level failure is
+// returned: the state is unknown, and callers deciding to delete must treat
+// unknown as hands-off.
+func (m *Mover) ProbeVolume(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) (exists bool, err error) {
+	_, err = m.ReadVolumeFileStatus(ctx, volumeId, server)
 	if err == nil {
-		return true, true
+		return true, nil
 	}
 	if s, ok := status.FromError(err); ok && (s.Code() == codes.Unknown || s.Code() == codes.NotFound) {
-		return false, true
+		return false, nil
 	}
-	return false, false
+	return false, err
 }
 
 // volumeGone reports whether server answers that it does not have the volume.
@@ -404,8 +408,8 @@ func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, serve
 func (m *Mover) volumeGone(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) bool {
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	exists, known := m.probeVolume(probeCtx, volumeId, server)
-	return known && !exists
+	exists, err := m.ProbeVolume(probeCtx, volumeId, server)
+	return err == nil && !exists
 }
 
 // checkCopyTookNoWrites fails unless the copy on target is shown to hold no
@@ -420,8 +424,10 @@ func (m *Mover) volumeGone(ctx context.Context, volumeId needle.VolumeId, server
 // source takes the delete before the copy goes. A copy is kept when either side
 // has left copyRevision, the source's compaction revision when the copy began,
 // since its needles moved, or when no revision was recorded. diskType is the
-// move's requested disk type, used when a status cannot be read.
-func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string, copyRevision *uint32) error {
+// move's requested disk type, used when a status cannot be read. A copy whose
+// sync failed is compared on any disk type: the move did not reach its end,
+// and the deletes and overwrites the copy took would go with it.
+func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string, copyRevision *uint32, targetSyncFailed bool) error {
 	sourceStatus, sourceErr := m.ReadVolumeFileStatus(ctx, volumeId, source)
 	targetStatus, targetErr := m.ReadVolumeFileStatus(ctx, volumeId, target)
 	sameDiskType := false
@@ -433,7 +439,7 @@ func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.Volum
 	case sourceErr == nil:
 		sameDiskType = types.ToDiskType(sourceStatus.DiskType) == types.ToDiskType(diskType)
 	}
-	if sameDiskType {
+	if sameDiskType && !targetSyncFailed {
 		return nil
 	}
 	if err := m.MarkVolumeWritable(ctx, volumeId, target, false, true); err != nil {

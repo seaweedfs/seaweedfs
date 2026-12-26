@@ -21,6 +21,8 @@ import (
 // Replace only this fixture's WAL descriptor after Recover has read it and
 // before the seed's real os.File.Sync. /dev/full fsync returns EINVAL. Restore
 // the original open-file description before retry; no production fault seam.
+// Dup3 with no flag, not Dup2: linux/arm64 has no dup2 call, and the two do
+// the same here, where the two descriptors always differ.
 func failSeedFD(t *testing.T, root string) func() {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")
@@ -53,14 +55,14 @@ func failSeedFD(t *testing.T, root string) func() {
 		t.Fatal(err)
 	}
 	defer full.Close()
-	if err := syscall.Dup2(int(full.Fd()), fd); err != nil {
+	if err := syscall.Dup3(int(full.Fd()), fd, 0); err != nil {
 		syscall.Close(backup)
 		t.Fatal(err)
 	}
 	var once sync.Once
 	restore := func() {
 		once.Do(func() {
-			if err := syscall.Dup2(backup, fd); err != nil {
+			if err := syscall.Dup3(backup, fd, 0); err != nil {
 				t.Error(err)
 			}
 			_ = syscall.Close(backup)

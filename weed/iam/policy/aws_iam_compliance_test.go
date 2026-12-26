@@ -3,9 +3,12 @@ package policy
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -403,4 +406,57 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 			assert.Equal(t, tt.expected, result.Effect)
 		})
 	}
+}
+
+func TestIfExistsConditions(t *testing.T) {
+	tests := []struct {
+		operator string
+		key      string
+		value    interface{}
+		context  map[string]interface{}
+		expected Effect
+	}{
+		{"BoolIfExists", "aws:SecureTransport", "false", nil, EffectDeny},
+		{"BoolIfExists", "aws:SecureTransport", "false", map[string]interface{}{"aws:SecureTransport": "false"}, EffectDeny},
+		{"BoolIfExists", "aws:SecureTransport", "false", map[string]interface{}{"aws:SecureTransport": "true"}, EffectAllow},
+		{"Bool", "aws:SecureTransport", "false", nil, EffectAllow},
+		{"ForAnyValue:StringEqualsIfExists", "aws:SecureTransport", []string{"false"}, nil, EffectDeny},
+		{"NullIfExists", "aws:SecureTransport", "true", nil, EffectAllow},
+		{"StringLikeIgnoreCaseIfExists", "aws:SecureTransport", "false", nil, EffectAllow},
+		// The tags of an object that was not read are unknown, not missing.
+		{"StringEqualsIfExists", "s3:ExistingObjectTag/team", "a", nil, EffectAllow},
+		{"StringNotEqualsIfExists", "s3:existingobjecttag/team", "a", nil, EffectDeny},
+		{"StringEqualsIfExists", "s3:ExistingObjectTag/team", "a", tagsOf(t, nil), EffectDeny},
+		{"StringEqualsIfExists", "s3:ExistingObjectTag/team", "a", tagsOf(t, map[string][]byte{"X-Amz-Tagging-team": []byte("b")}), EffectAllow},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s %s %v", tt.operator, tt.key, tt.context), func(t *testing.T) {
+			engine := NewPolicyEngine()
+			require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+			require.NoError(t, engine.AddPolicy("", "p", &PolicyDocument{Version: "2012-10-17", Statement: []Statement{
+				{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"*"}},
+				{Effect: "Deny", Action: []string{"s3:GetObject"}, Resource: []string{"*"},
+					Condition: map[string]map[string]interface{}{tt.operator: {tt.key: tt.value}}},
+			}}))
+			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
+				Principal: "arn:aws:iam::000000000000:user/dan", Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: tt.context,
+			}, []string{"p"})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, result.Effect)
+		})
+	}
+}
+
+// tagsOf returns the request context once the object with these extended
+// attributes was read.
+func tagsOf(t *testing.T, extended map[string][]byte) map[string]interface{} {
+	t.Helper()
+	requestContext := map[string]interface{}{}
+	r := httptest.NewRequest(http.MethodGet, "/bucket/key", nil)
+	for key, values := range policy_engine.RequestConditionValues(r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), extended))) {
+		if strings.HasPrefix(key, policy_engine.ExistingObjectTagPrefix) {
+			requestContext[key] = values
+		}
+	}
+	return requestContext
 }

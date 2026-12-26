@@ -89,9 +89,11 @@ func TestVolumeWriterRepositorySites(t *testing.T) {
 		// One exclusive create plus one read-only collision classification;
 		// TestDirectoryCollisionIsOnlyAnExclusiveCreateRefusal pins the latter.
 		"core/frontend/chunkstore/layout_create.go CreateVolumeRecord VolumeName": 2,
-		// Read-only cache discriminator; the distinct-object verifier control
-		// proves VOLUME is observed once while HEAD is confirmed separately.
-		"core/frontend/chunkstore/layout_verify.go VerifyLayout VolumeName": 1,
+		// Read-only cache discriminator, and the one read of VOLUME that
+		// refuses an object-named volume and seeds that cache; the
+		// distinct-object verifier control proves VOLUME is observed once
+		// while HEAD is confirmed separately.
+		"core/frontend/chunkstore/layout_verify.go VerifyLayout VolumeName": 2,
 	}
 	got := map[string]int{}
 	root := filepath.Clean("../../../..")

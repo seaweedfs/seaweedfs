@@ -93,6 +93,9 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 	if err != nil {
 		return res, err
 	}
+	if err := refuseNamed(ctx, s); err != nil { // a named volume is cleaned by CleanNamed
+		return res, err
+	}
 	cleaner := layout.NewCleaner(s, r, s, me, session)
 	// Clean entered with this pass's activity. Release it before enumeration;
 	// each bounded candidate page below acquires its own activity and fresh view.

@@ -3,6 +3,8 @@ package credential
 import (
 	"fmt"
 	"regexp"
+	"strings"
+	"unicode"
 )
 
 var (
@@ -15,6 +17,17 @@ var (
 	// don't fail validation at the persistence layer.
 	ServiceAccountIdPattern = regexp.MustCompile(`^sa:[A-Za-z0-9_+=,.@-]+:[a-z0-9-]+$`)
 )
+
+// ValidateUserOrGroupName refuses names that cannot be used: the filer store keeps
+// a user or group in a file of that name, and never lists one with a '/' in it,
+// "." and ".." are dot segments of a URL, and control characters cannot all be
+// written in an XML response.
+func ValidateUserOrGroupName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("%w %q: it must not be empty, \".\" or \"..\", or contain '/' or control characters", ErrInvalidName, name)
+	}
+	return nil
+}
 
 func ValidatePolicyName(name string) error {
 	if !PolicyNamePattern.MatchString(name) {

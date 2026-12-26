@@ -1,6 +1,9 @@
 package credential
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestValidateServiceAccountId(t *testing.T) {
 	cases := []struct {
@@ -45,5 +48,18 @@ func TestValidateServiceAccountId(t *testing.T) {
 				t.Fatalf("unexpected error for %q: %v", tc.id, err)
 			}
 		})
+	}
+}
+
+func TestValidateUserOrGroupName(t *testing.T) {
+	for _, name := range []string{"alice", "alice@example.com", "John Doe", "a+b=c,d", "..a", `a\b`, "山田"} {
+		if err := ValidateUserOrGroupName(name); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", ".", "..", "a/b", "/a", "a\x00b", "a\nb"} {
+		if err := ValidateUserOrGroupName(name); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("%q: %v, want ErrInvalidName", name, err)
+		}
 	}
 }

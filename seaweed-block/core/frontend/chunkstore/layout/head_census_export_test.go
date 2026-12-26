@@ -31,13 +31,20 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 	if census.SchemaVersion != 1 {
 		t.Fatalf("schema=%d", census.SchemaVersion)
 	}
-	observable := map[string]bool{"list": true, "lists": true, "volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true, "version": true, "current_bytes": true, "ext": true}
+	observable := map[string]bool{"list": true, "lists": true, "volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true, "version": true, "current_bytes": true, "ext": true, "endpoint": true, "history": true}
 	for field := range census.FieldGroups {
 		if !observable[field] {
 			t.Fatalf("unobservable census field %s", field)
 		}
 	}
-	headFields := map[string]bool{"List": true, "Lists": true, "Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true, "Version": true, "CurrentBytes": true, "Ext": true}
+	headFields := map[string]bool{"List": true, "Lists": true, "Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true, "Version": true, "CurrentBytes": true, "Ext": true,
+		// birth (a named record's geometry) is no census group: only the create
+		// writes it and no update may change it (ErrBirthChanged in runTransition,
+		// TestNamedBirthSurvivesTransitionsAndCannotChange); it is not in status.
+		"birth": true,
+		// endpoint and history: named-record fields read through Head.Endpoint
+		// and Head.History, and in the record bytes; census groups of their own.
+		"endpoint": true, "history": true}
 	typ := reflect.TypeOf(Head{})
 	for n := 0; n < typ.NumField(); n++ {
 		if !headFields[typ.Field(n).Name] {
@@ -157,16 +164,27 @@ func checkRealTransitionFieldSets(t *testing.T, reserved bool) {
 	}
 	snap := func() Head { h := base(); h.Activity = Activity{Kind: ActSnap, Session: "s"}; return h }
 	clean := func() Head { h := base(); h.Activity = Activity{Kind: ActClean, Session: "s"}; return h }
+	detached := func() Head { h := base(); h.State = StateDetached; return h } // a claim or a delete starts here
 	rows := []struct {
 		cause  HeadWriteCause
 		before func() Head
 		step   func(Head) (Head, bool, error)
 	}{
-		{CauseClaim, base, func(h Head) (Head, bool, error) {
+		{CauseClaim, detached, func(h Head) (Head, bool, error) {
 			return h.Claim(HolderID{Epoch: 4, Holder: "new", ClaimID: "new-claim"})
 		}},
-		{CauseStartRollbackSnap, snap, func(h Head) (Head, bool, error) { return h.Abort(me, "s") }},
-		{CauseStartRollbackClean, clean, func(h Head) (Head, bool, error) { return h.EndClean(me, "s") }},
+		{CauseStartRestart, snap, func(h Head) (Head, bool, error) { return h.Restart(me) }},
+		{CauseRecover, func() Head { // a restore is of a named record
+			h := snap()
+			nb, err := NamedBirth(h.VolumeID, tableGeometry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.birth, h.Version = nb.birth, HeadVersion1
+			return h
+		}, func(h Head) (Head, bool, error) {
+			return h.Recover(HolderID{Epoch: h.Epoch + 1, Holder: "new", ClaimID: "new-claim", Endpoint: Endpoint{Data: "n:1", Control: "n:2"}})
+		}},
 		{CauseSessionBegin, base, func(h Head) (Head, bool, error) { return h.Begin(me, "s") }},
 		{CauseSessionRollback, snap, func(h Head) (Head, bool, error) { return h.Abort(me, "s") }},
 		{CauseCommit, snap, func(h Head) (Head, bool, error) {
@@ -183,7 +201,7 @@ func checkRealTransitionFieldSets(t *testing.T, reserved bool) {
 		{CauseDependentAdd, base, func(h Head) (Head, bool, error) {
 			return h.AddDependent("daily", Dependent{Target: "target", TargetID: idFor("target"), Root: root}, root)
 		}},
-		{CauseDeleteMarking, base, func(h Head) (Head, bool, error) { return h.MarkDeleting() }},
+		{CauseDeleteMarking, detached, func(h Head) (Head, bool, error) { return h.MarkDeleting() }},
 		{CauseDeleteDone, func() Head { h := base(); h.State = StateDeleting; return h }, func(h Head) (Head, bool, error) { return h.MarkDeleted() }},
 		{CauseDependentRelease, func() Head {
 			h := base()

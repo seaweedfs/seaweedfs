@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"unicode/utf8"
 )
 
@@ -178,6 +180,11 @@ func (m SnapshotMeta) check(name string) error {
 // record's); ClaimID is the id the current holder's claim wrote, which
 // with the epoch identifies the holder's local data (the holder's name
 // repeats across restarts and same-host moves).
+//
+// A named record (read from NamedRecordDir) carries its birth: the geometry
+// the create wrote with its id, changed by no later write. The record's
+// geometry at birth is the size at create; an image or a snapshot with no size
+// means that size. A later format level may add a size to an image.
 type Head struct {
 	// List is the single admitted list continuation. A producer must finish
 	// or settle it before publishing another; HEAD stays bounded.
@@ -211,6 +218,207 @@ type Head struct {
 	// Omitted when empty in Head's own JSON (status and CLI output), so a
 	// HEAD without ext reads back without one, never as the bytes null.
 	Ext json.RawMessage `json:",omitempty"`
+	// birth is a named record's birth as read, written back verbatim; nil on
+	// an unnamed record. Only NamedBirth sets it.
+	birth json.RawMessage
+	// endpoint is a named record's serving addresses (zero: none). Only an
+	// opening write (Claim, Restart) sets it; a detach and a publish clear
+	// it; nothing decides from it (runTransition guards it).
+	endpoint Endpoint
+	// history is a named record's history number h (0 at birth). No
+	// transition changes it (runTransition guards it) but the operator's
+	// restore, its one writer, which adds one (recover_at.go).
+	history uint64
+}
+
+// Endpoint is the holder's addresses in a named record: the data address a
+// guest connects to and the control address a command asks. An address,
+// never authority: a stale one is refused by identity at the target.
+type Endpoint struct {
+	Data    string `json:"data"`
+	Control string `json:"control"`
+}
+
+// Endpoint returns the serving addresses (zero: none).
+func (h Head) Endpoint() Endpoint { return h.endpoint }
+
+// History returns the history number h; a caller recognises a history by
+// (VolumeID, h).
+func (h Head) History() uint64 { return h.history }
+
+// ErrEndpointChanged refuses a write other than an opening one that changes
+// the endpoint (a detach and a publish may clear it).
+var ErrEndpointChanged = fmt.Errorf("%w: a record write changes its endpoint", ErrMalformed)
+
+// ErrHistoryChanged refuses a write that changes the history number.
+var ErrHistoryChanged = fmt.Errorf("%w: a record write changes its history number", ErrMalformed)
+
+func (e Endpoint) check() error {
+	if e == (Endpoint{}) {
+		return nil
+	}
+	for _, a := range []string{e.Data, e.Control} {
+		if _, _, err := net.SplitHostPort(a); err != nil || a == "" {
+			return fmt.Errorf("%w: endpoint address %q", ErrMalformed, a)
+		}
+	}
+	return nil
+}
+
+// birthDoc is a named record's birth: the geometry its create wrote and, for
+// a volume started from a published image, that image's id (absent for a
+// plain create).
+type birthDoc struct {
+	SizeBytes  uint64 `json:"size_bytes"`
+	BlockSize  uint32 `json:"block_size"`
+	ChunkBytes uint64 `json:"chunk_bytes"`
+	Base       string `json:"base,omitempty"`
+}
+
+// NamedIdentity is what opening a named record fixes: its id and its birth.
+// Base is the zero id for a plain create.
+type NamedIdentity struct {
+	ID       VolumeID
+	Geometry Geometry
+	Base     VolumeID
+}
+
+// ErrPublished refuses any change of a published record: nothing leaves
+// Published.
+var ErrPublished = errors.New("layout: the record is published; no write changes it")
+
+// ErrStalePublish refuses a publish of a record that changed since the
+// command read it (a claim and a detach landed in between).
+var ErrStalePublish = errors.New("layout: the record changed since the publish read it")
+
+// ErrBirthChanged refuses a record write that changes, drops or adds the
+// birth: no transition may express a change of it.
+var ErrBirthChanged = fmt.Errorf("%w: a record write changes its birth", ErrMalformed)
+
+// parseBirth decodes a birth strictly: known fields, canonical bytes, a
+// valid geometry.
+func parseBirth(b json.RawMessage) (Geometry, VolumeID, error) {
+	var d birthDoc
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&d); err != nil {
+		return Geometry{}, VolumeID{}, fmt.Errorf("%w: birth: %v", ErrMalformed, err)
+	}
+	g := Geometry{SizeBytes: d.SizeBytes, BlockSize: d.BlockSize, ChunkBytes: d.ChunkBytes}
+	if again, err := json.Marshal(d); err != nil || !bytes.Equal(again, b) {
+		return Geometry{}, VolumeID{}, fmt.Errorf("%w: birth bytes are not canonical", ErrMalformed)
+	}
+	var base VolumeID
+	if d.Base != "" {
+		var err error
+		if base, err = ParseVolumeID(d.Base); err != nil {
+			return Geometry{}, VolumeID{}, fmt.Errorf("birth base: %w", err)
+		}
+	}
+	return g, base, g.Check()
+}
+
+// EmptyRoot is the canonical empty root: the name of the empty image's root
+// bytes, with no object behind it. A named volume's first record names it as
+// its image. Reader.Open derives it, and only there: nothing writes or
+// fetches it. Its content is fixed by its hash, so the derivation is exact.
+var EmptyRoot = func() RootName {
+	b, err := Root{}.Encode()
+	if err != nil {
+		panic(err)
+	}
+	return RootName{Hash: Sum(b)}
+}()
+
+// NamedBirth is a named volume's first record, exactly as the create writes
+// it: unclaimed, Detached with the canonical empty root as its image (so a
+// delete or a first claim needs no earlier write), version 1, with its birth.
+// Nothing else builds a birth, and nothing patches this record afterwards.
+func NamedBirth(id VolumeID, g Geometry) (Head, error) {
+	return NamedBirthFrom(id, g, VolumeID{})
+}
+
+// NamedBirthFrom is NamedBirth for a volume started from the published image
+// base (the zero id: a plain create), on the canonical empty root. The base
+// is written here only and never changes.
+func NamedBirthFrom(id VolumeID, g Geometry, base VolumeID) (Head, error) {
+	// Its manifest size is the encoded empty root's (no segment): the
+	// field is the encoded size (CurrentBytes), so every later delta is
+	// exact. Nothing is stored for it.
+	rb, err := Root{}.Encode()
+	if err != nil {
+		return Head{}, err
+	}
+	return namedBirth(id, g, base, EmptyRoot, 0, uint64(len(rb)))
+}
+
+// NamedBirthOfImage is the first record of a volume STARTED FROM THE
+// PUBLISHED IMAGE base: its birth carries the image's id and geometry, and
+// its image is root, the root the start wrote UNDER THE NEW ID (an object,
+// named by the start's generation), at the image's position; rootBytes is
+// the encoded size of that root and its segments. Everything else is a plain
+// create's record: Detached, idle, unclaimed, version 1.
+func NamedBirthOfImage(id VolumeID, g Geometry, base VolumeID, root RootName, position, rootBytes uint64) (Head, error) {
+	if base.IsZero() {
+		return Head{}, fmt.Errorf("%w: a volume started from an image names the image's id", ErrMalformed)
+	}
+	if root.SessionGen == 0 { // the derived empty root has none: an image's start always names an object
+		return Head{}, fmt.Errorf("%w: a volume started from an image names a root written under its own id, not %s", ErrMalformed, root)
+	}
+	return namedBirth(id, g, base, root, position, rootBytes)
+}
+
+// NamedBirthDoc is a named volume's birth as it is persisted: the geometry
+// and, for a volume started from an image, the image's id (the zero id: a
+// plain create). The one builder of these bytes: a record's birth is compared
+// with what a create asks for by comparing them whole.
+func NamedBirthDoc(g Geometry, base VolumeID) ([]byte, error) {
+	if err := g.Check(); err != nil {
+		return nil, err
+	}
+	d := birthDoc{SizeBytes: g.SizeBytes, BlockSize: g.BlockSize, ChunkBytes: g.ChunkBytes}
+	if !base.IsZero() {
+		d.Base = base.String()
+	}
+	return json.Marshal(d)
+}
+
+// namedBirth builds every named volume's first record. Nothing else builds a
+// birth, and nothing patches this record afterwards.
+func namedBirth(id VolumeID, g Geometry, base VolumeID, root RootName, position, rootBytes uint64) (Head, error) {
+	b, err := NamedBirthDoc(g, base)
+	if err != nil {
+		return Head{}, err
+	}
+	h := Unclaimed(id, &root)
+	h.State, h.Version, h.birth, h.CurrentBytes, h.Position = StateDetached, HeadVersion1, b, &rootBytes, position
+	return h, h.check()
+}
+
+// CarriesBirth reports whether the record carries a birth: the test the
+// decoders make (DecodeHead refuses one outside the named directory,
+// DecodeNamedHead requires one). A record that carries a birth is named; one
+// that does not is a master-leased volume's. Unlike Birth's second result, it
+// is true for a named record whose birth does not parse.
+func (h Head) CarriesBirth() bool { return h.birth != nil }
+
+// Birth returns a named record's birth geometry; false on an unnamed one.
+func (h Head) Birth() (Geometry, bool) {
+	if h.birth == nil {
+		return Geometry{}, false
+	}
+	g, _, err := parseBirth(h.birth)
+	return g, err == nil
+}
+
+// BirthBase returns the published image a named volume was started from;
+// false on an unnamed record or a plain create.
+func (h Head) BirthBase() (VolumeID, bool) {
+	if h.birth == nil {
+		return VolumeID{}, false
+	}
+	_, base, err := parseBirth(h.birth)
+	return base, err == nil && !base.IsZero()
 }
 
 // HeadVersion1 is the v1.1 HEAD format; MaxHeadVersion the newest this
@@ -241,6 +449,9 @@ type headDoc struct {
 	List         *ListCursor        `json:"list,omitempty"`
 	Lists        []ListCursor       `json:"lists,omitempty"`
 	Ext          json.RawMessage    `json:"ext,omitempty"`
+	Birth        json.RawMessage    `json:"birth,omitempty"`
+	Endpoint     *Endpoint          `json:"endpoint,omitempty"`
+	History      uint64             `json:"history,omitempty"`
 }
 
 type snapDoc struct {
@@ -313,6 +524,23 @@ func (h Head) carriesManifestSizes() bool {
 var ErrNoNextPosition = fmt.Errorf("%w: HEAD position leaves no room for a next LSN", ErrMalformed)
 
 func (h Head) check() error {
+	if h.birth != nil {
+		_, base, err := parseBirth(h.birth)
+		if err != nil {
+			return err
+		}
+		if !base.IsZero() && base == h.VolumeID {
+			return fmt.Errorf("%w: a volume's birth names itself as its base", ErrMalformed)
+		}
+		if h.Current == nil { // born on the empty root: a named record always has an image
+			return fmt.Errorf("%w: a record with a birth has no current root", ErrMalformed)
+		}
+		if err := h.endpoint.check(); err != nil {
+			return err
+		}
+	} else if h.endpoint != (Endpoint{}) || h.history != 0 {
+		return fmt.Errorf("%w: an unnamed record carries an endpoint or a history number", ErrMalformed)
+	}
 	if len(h.Lists) > 3 || len(h.Lists) != 0 && h.Version != HeadVersion1 {
 		return fmt.Errorf("%w: reserved lists require version 1 and at most three entries", ErrMalformed)
 	}
@@ -350,6 +578,12 @@ func (h Head) check() error {
 	}
 	switch h.State {
 	case StateLive, StateDetached, StateDeleting, StateDeleted:
+	case StatePublished:
+		// Only a named record is published; it has no holder, remembered or
+		// serving, and an idle, committed image.
+		if h.birth == nil || h.Holder != "" || h.Activity.Kind != ActIdle || h.Current == nil {
+			return fmt.Errorf("%w: a published record needs its birth, no holder and an idle, committed image", ErrMalformed)
+		}
 	default:
 		return fmt.Errorf("%w: HEAD state %q", ErrMalformed, h.State)
 	}
@@ -453,7 +687,11 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{Lists: h.Lists, List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
+	d := headDoc{Lists: h.Lists, List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext, Birth: h.birth, History: h.history}
+	if h.endpoint != (Endpoint{}) {
+		ep := h.endpoint
+		d.Endpoint = &ep
+	}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
@@ -490,6 +728,46 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if volume.IsZero() {
 		return Head{}, errors.New("layout: DecodeHead needs the volume's id from its VOLUME")
 	}
+	h, err := decodeHead(b, gen)
+	if err != nil {
+		return Head{}, err
+	}
+	if h.birth != nil {
+		return Head{}, fmt.Errorf("%w: a record outside %s carries a birth", ErrMalformed, NamedRecordDir)
+	}
+	if h.VolumeID != volume {
+		return Head{}, fmt.Errorf("%w: HEAD carries volume id %s, VOLUME has %s", ErrIdentity, h.VolumeID, volume)
+	}
+	return h, nil
+}
+
+// DecodeNamedHead parses a record read from NamedRecordDir: version 1 or
+// later with its birth, else malformed. It returns the identity the record
+// fixes; with opened set (the identity this opener fixed at its first read),
+// a record of another id or birth is refused (ErrIdentity).
+func DecodeNamedHead(b []byte, gen uint64, opened *NamedIdentity) (Head, NamedIdentity, error) {
+	h, err := decodeHead(b, gen)
+	if err != nil {
+		return Head{}, NamedIdentity{}, err
+	}
+	if h.Version < HeadVersion1 || h.birth == nil {
+		return Head{}, NamedIdentity{}, fmt.Errorf("%w: a record in %s needs version 1 and its birth", ErrMalformed, NamedRecordDir)
+	}
+	g, base, _ := parseBirth(h.birth) // checked by decodeHead's re-encoding
+	for n, sn := range h.Snapshots {
+		if len(sn.Dependents) > 0 { // named volumes never use the dependents list
+			return Head{}, NamedIdentity{}, fmt.Errorf("%w: snapshot %q of a record in %s carries dependents", ErrMalformed, n, NamedRecordDir)
+		}
+	}
+	id := NamedIdentity{ID: h.VolumeID, Geometry: g, Base: base}
+	if opened != nil && *opened != id {
+		return Head{}, NamedIdentity{}, fmt.Errorf("%w: record is %+v, opened as %+v", ErrIdentity, id, *opened)
+	}
+	return h, id, nil
+}
+
+// decodeHead is the strict decoding every reader of a record shares.
+func decodeHead(b []byte, gen uint64) (Head, error) {
 	// The version first, read leniently: a newer version is refused as
 	// newer, never as malformed. Every known version is then decoded
 	// strictly (unknown top-level fields refused; v1.1's later fields live
@@ -519,7 +797,10 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Lists: d.Lists, List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	h := Head{birth: d.Birth, Lists: d.Lists, List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext, history: d.History}
+	if d.Endpoint != nil {
+		h.endpoint = *d.Endpoint
+	}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -562,9 +843,6 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if !bytes.Equal(again, b) {
 		return Head{}, fmt.Errorf("%w: HEAD bytes are not canonical", ErrMalformed)
 	}
-	if h.VolumeID != volume {
-		return Head{}, fmt.Errorf("%w: HEAD carries volume id %s, VOLUME has %s", ErrIdentity, h.VolumeID, volume)
-	}
 	return h, nil
 }
 
@@ -585,6 +863,9 @@ type HolderID struct {
 	Epoch   uint64
 	Holder  string
 	ClaimID string
+	// Endpoint is what this holder's opening write publishes; no identity
+	// check compares it.
+	Endpoint Endpoint
 }
 
 func (h Head) heldBy(me HolderID) bool {
@@ -614,10 +895,40 @@ func (h Head) holderErr(me HolderID) error {
 	return nil
 }
 
+// ErrSessionName: a named record's session is named by the record, never by
+// its caller.
+var ErrSessionName = errors.New("layout: a named volume's session is named for the generation its begin produces, never by its caller")
+
+// SessionName is the name of a named volume's session whose begin produced
+// generation gen.
+func SessionName(gen uint64) string { return "s-" + strconv.FormatUint(gen, 10) }
+
 // Begin is transition 2: activity idle -> snap(session), by the holder at
 // HEAD's epoch. Begin of the session already open is a replay: it returns
 // HEAD unchanged and changed=false. Any other open activity is ErrBusy.
+//
+// A NAMED record names its own session: the generation this begin produces,
+// taken from the very record the step is applied to (the one the conditional
+// write is built on), so a session's number is never below a generation any
+// earlier reader of the record saw. Its caller gives no name (ErrSessionName,
+// the right one included), and any open activity is ErrBusy: there is no
+// replay here (a write whose reply was lost is settled by the binding's
+// resend of that write).
 func (h Head) Begin(me HolderID, session string) (next Head, changed bool, err error) {
+	if h.birth != nil {
+		if err := h.holderErr(me); err != nil {
+			return Head{}, false, err
+		}
+		if session != "" {
+			return Head{}, false, fmt.Errorf("%w: %q given at generation %d", ErrSessionName, session, h.Gen)
+		}
+		if h.Activity.Kind != ActIdle {
+			return Head{}, false, fmt.Errorf("%w: %s(%s)", ErrBusy, h.Activity.Kind, h.Activity.Session)
+		}
+		next = h.clone()
+		next.Activity = Activity{Kind: ActSnap, Session: SessionName(h.Gen + 1)}
+		return next, true, nil
+	}
 	if session == "" {
 		return Head{}, false, errors.New("layout: Begin needs a session id")
 	}
@@ -653,6 +964,9 @@ func (h Head) clone() Head {
 	c.CurrentBytes = cloneSize(h.CurrentBytes)
 	if h.Ext != nil {
 		c.Ext = append(json.RawMessage(nil), h.Ext...)
+	}
+	if h.birth != nil {
+		c.birth = append(json.RawMessage(nil), h.birth...)
 	}
 	if h.Snapshots != nil {
 		c.Snapshots = make(map[string]Snapshot, len(h.Snapshots))
@@ -693,9 +1007,10 @@ type HeadStore interface {
 }
 
 // RunBegin reads HEAD, applies Begin and commits it by one conditional
-// update. A lost reply is resolved by a re-run with the same session: it
-// finds snap(session) and returns without writing. An absent HEAD refuses
-// (no path creates a HEAD here).
+// update; an absent HEAD refuses. NOT named: a lost reply is resolved by a
+// re-run with the same session (it finds snap(session), writes nothing).
+// NAMED: session is empty, the accepted record names the session and its
+// caller uses no other; a re-run finds it busy (no replay, no adoption).
 func RunBegin(ctx context.Context, st HeadStore, me HolderID, session string) (Head, error) {
 	return runTransition(ctx, st, CauseSessionBegin, func(h Head) (Head, bool, error) { return h.Begin(me, session) })
 }
@@ -724,6 +1039,45 @@ func (h Head) Abort(me HolderID, session string) (next Head, changed bool, err e
 	next = h.clone()
 	next.Activity = Activity{Kind: ActIdle}
 	return next, true, nil
+}
+
+// Restart is a same-disk restart of the holder on a HEAD held by me (live
+// at my epoch with my claim id): it ends whatever activity the previous
+// process left open (its session rolled back, its cleaning ended) and is
+// ALWAYS a change, so its one conditional update advances the generation
+// and binds this process: each later write of this process is conditional
+// on the generation this write produced, and any write of the previous
+// process carries an older one and fails.
+//
+// The record naming this host and this very copy (holder and claim id) at
+// a higher epoch the master handed out is the same restart (rule 4): the
+// write carries that epoch, holder and copy unchanged; it is not a claim.
+func (h Head) Restart(me HolderID) (next Head, changed bool, err error) {
+	renumbered := h.State == StateLive && h.Holder == me.Holder && h.ClaimID == me.ClaimID && me.Epoch > h.Epoch
+	if !renumbered {
+		if err := h.holderErr(me); err != nil {
+			return Head{}, false, err
+		}
+	}
+	next = h.clone()
+	next.Epoch = me.Epoch
+	next.Activity = Activity{Kind: ActIdle}
+	next.endpoint = me.Endpoint
+	return next, true, nil
+}
+
+// RunRestart reads HEAD, re-checks it with pre (the local root against the
+// very HEAD it updates), applies Restart and commits it by one conditional
+// update (CauseStartRestart). An absent HEAD refuses.
+func RunRestart(ctx context.Context, st HeadStore, me HolderID, pre ...func(Head) error) (Head, error) {
+	return runTransition(ctx, st, CauseStartRestart, func(h Head) (Head, bool, error) {
+		for _, check := range pre {
+			if err := check(h); err != nil {
+				return Head{}, false, err
+			}
+		}
+		return h.Restart(me)
+	})
 }
 
 // RunAbort reads HEAD, applies Abort and commits it by one conditional
@@ -755,9 +1109,24 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if !found {
 		return Head{}, ErrHeadAbsent
 	}
+	birth := append(json.RawMessage(nil), h.birth...) // by value: t may share h's bytes
+	endpoint, history := h.endpoint, h.history
+	published := h.State == StatePublished
 	next, changed, err := t(h)
 	if err != nil || !changed {
 		return next, err
+	}
+	if published {
+		return Head{}, ErrPublished
+	}
+	if !bytes.Equal(birth, next.birth) {
+		return Head{}, ErrBirthChanged
+	}
+	if next.endpoint != endpoint && cause != CauseClaim && cause != CauseStartRestart && cause != CauseRecover && (next.endpoint != (Endpoint{}) || next.State == StateLive) {
+		return Head{}, ErrEndpointChanged
+	}
+	if next.history != history+historyStep(cause) {
+		return Head{}, ErrHistoryChanged
 	}
 	// The format level guard judges the write first (it refuses only a raise
 	// of HEAD from version 0 to 1 below level 1; stamping never changes the
@@ -768,10 +1137,10 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err := checkFormatLevel(ctx, h, next); err != nil {
 		return Head{}, err
 	}
-	if next, err = next.stampedForWrite(h.Gen); err != nil {
+	if next, err = next.stampedForWriteOver(h); err != nil {
 		return Head{}, err
 	}
-	if err := next.checkWrite(); err != nil {
+	if err := next.checkWriteOver(h); err != nil {
 		return Head{}, err
 	}
 	// Bound snapshots cannot be published or removed by a store that omits

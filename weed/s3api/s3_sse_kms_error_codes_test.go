@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/spf13/viper"
@@ -146,6 +147,7 @@ func TestMapCopyErrorMapsKMSAndSSECErrors(t *testing.T) {
 		{ErrSSECustomerKeyMissing, s3err.ErrSSECustomerKeyMissing},
 		{fmt.Errorf("failed to parse destination SSE-C headers: %w", ErrInvalidEncryptionKey), s3err.ErrInvalidEncryptionKey},
 		{fmt.Errorf("copy chunk: failed"), s3err.ErrInternalError},
+		{fmt.Errorf("copy chunk: %w", s3_sse.ErrEncryptionNotConfigured), s3err.ErrEncryptionNotConfigured},
 		{fmt.Errorf("assign volume: %w", assignVolumeError(status.Error(codes.DeadlineExceeded, "context deadline exceeded"))), s3err.ErrTooManyRequest},
 		{fmt.Errorf("assign volume: %w", assignVolumeError(status.Error(codes.ResourceExhausted, "no writable volumes"))), s3err.ErrTooManyRequest},
 		// the filer's own verdict arrives as text in its response
@@ -158,5 +160,35 @@ func TestMapCopyErrorMapsKMSAndSSECErrors(t *testing.T) {
 		{fmt.Errorf("stream chunk: %w", errors.Join(fmt.Errorf("source GET http://volume:8080/3,01: 503 Service Unavailable: %w", errCopySourceOverloaded))), s3err.ErrTooManyRequest},
 	} {
 		require.Equal(t, tt.want, s3a.mapCopyErrorToS3Error(tt.err), tt.err.Error())
+	}
+}
+
+// A write asking for encryption the server has no key for is not a fault to retry.
+func TestEncryptionWithoutKeysIsNotImplemented(t *testing.T) {
+	kms.SetGlobalKMSProvider(nil)
+	setSSES3SuperKeyForTest(t, nil)
+	util_http.InitGlobalHttpClient()
+	filer := &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	for _, algorithm := range []string{"aws:kms", "AES256"} {
+		s3a.bucketConfigCache.Set(algorithm, &BucketConfig{Name: algorithm,
+			Encryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: algorithm}})
+		explicit := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+		explicit.Header.Set(s3_constants.AmzServerSideEncryption, algorithm)
+
+		for bucket, r := range map[string]*http.Request{
+			"b":       explicit,
+			algorithm: httptest.NewRequest(http.MethodPut, "/b/o", nil),
+		} {
+			r = mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "o"})
+			_, code, _ := s3a.putToFiler(r, "/buckets/"+bucket+"/o", strings.NewReader("data"), bucket, "o", 1, 0, nil, false, "")
+			require.Equal(t, s3err.ErrEncryptionNotConfigured, code, "%s in bucket %s", algorithm, bucket)
+		}
+
+		upload, _ := newMultipartInitiateSSETestServer(t, nil)
+		setSSES3SuperKeyForTest(t, nil) // the helper loads a key
+		rr := initiateMultipartWithHeaders(upload, map[string]string{s3_constants.AmzServerSideEncryption: algorithm})
+		require.Equal(t, http.StatusNotImplemented, rr.Code, rr.Body.String())
 	}
 }

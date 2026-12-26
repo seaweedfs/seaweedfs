@@ -103,6 +103,17 @@ func TestNewMultipartUploadInitiateACL(t *testing.T) {
 		}
 	})
 
+	t.Run("the initiator stays known when the bucket owner owns the object", func(t *testing.T) {
+		s3a, f := setup(t, false)
+		config, _ := s3a.bucketConfigCache.Get(bucket)
+		config.Ownership = s3_constants.OwnershipBucketOwnerEnforced
+		rr := initiate(t, s3a, nil)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		entry := uploadEntry(t, f)
+		require.Equal(t, bucketOwner, string(entry.Extended[s3_constants.ExtAmzOwnerKey]))
+		require.Equal(t, writer, string(entry.Extended[s3_constants.ExtMultipartInitiator]))
+	})
+
 	t.Run("explicit acl requires write acp", func(t *testing.T) {
 		s3a, f := setup(t, false)
 		rr := initiate(t, s3a, map[string]string{s3_constants.AmzCannedAcl: "public-read"})

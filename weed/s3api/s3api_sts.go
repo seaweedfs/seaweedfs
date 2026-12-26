@@ -400,7 +400,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
 
-	assumesSelf := roleArn == ""
+	assumesSelf, callerIsSession, callerSessionPolicy := roleArn == "", false, ""
 	// trustedPrincipal is the caller a named role's trust policy admitted;
 	// issuance evaluates that trust again on the definition it binds.
 	var trustedPrincipal string
@@ -442,6 +442,16 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
 			return
 		}
+		if token := extractSessionToken(r); token != "" {
+			if session, err := h.stsService.ValidateSessionToken(r.Context(), token); err == nil {
+				// The next session would not have this one's session policy.
+				if utils.ExtractUserNameFromPrincipal(session.RoleArn) != "" {
+					h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
+					return
+				}
+				callerIsSession, callerSessionPolicy = true, session.SessionPolicy
+			}
+		}
 	}
 
 	sessionPolicyJSON, err := sts.NormalizeSessionPolicy(r.FormValue("Policy"))
@@ -449,6 +459,14 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		h.writeSTSErrorResponse(w, r, STSErrMalformedPolicyDocument,
 			fmt.Errorf("invalid Policy document: %w", err))
 		return
+	}
+	if callerSessionPolicy != "" {
+		// The renewed session stays as restricted as the one renewing it.
+		if sessionPolicyJSON != "" && sessionPolicyJSON != callerSessionPolicy {
+			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("a session restricted by a policy cannot renew itself with another one"))
+			return
+		}
+		sessionPolicyJSON = callerSessionPolicy
 	}
 
 	// is_admin lets the session bypass base policy evaluation, so it may only
@@ -465,6 +483,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		claims.ExternalUserId = sessionUser
+		if assumesSelf && !callerIsSession {
+			// The user's own, not those of a role that has the user's name.
+			claims.Policies = h.iam.attachedPolicyNames(identity)
+		}
 		if !sessionIsAdmin {
 			return
 		}
@@ -765,10 +787,10 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
 
 	// Embed the caller's effective policies into the token.
-	// Merge identity.PolicyNames (from SigV4 identity) with policies resolved
-	// from the IAM manager (which may include group-attached policies).
+	// Merge the policies of the SigV4 identity and its groups with those the
+	// IAM manager has for the user.
 	policySet := make(map[string]struct{})
-	for _, p := range identity.PolicyNames {
+	for _, p := range h.iam.attachedPolicyNames(identity) {
 		policySet[p] = struct{}{}
 	}
 

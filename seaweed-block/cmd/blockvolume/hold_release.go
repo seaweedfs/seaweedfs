@@ -1,4 +1,4 @@
-//go:build !kzhold
+//go:build !kzhold && !freshmark
 
 package main
 

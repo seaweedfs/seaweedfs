@@ -15,11 +15,11 @@ write_summary() {
 GO_BIN="${SW_BLOCK_GO:-go}"
 GO_VERSION="$("${GO_BIN}" version 2>/dev/null || true)"
 if [[ -z "${GO_VERSION}" ]]; then
-  echo "missing Go toolchain: set SW_BLOCK_GO to a Go 1.25+ binary" >&2
+  echo "missing Go toolchain: set SW_BLOCK_GO to a Go 1.26+ binary" >&2
   exit 1
 fi
-if ! grep -Eq 'go1\.2[5-9]|go1\.[3-9][0-9]' <<<"${GO_VERSION}"; then
-  echo "Go 1.25+ required by go.mod; got ${GO_VERSION}. Set SW_BLOCK_GO to a newer Go binary." >&2
+if ! grep -Eq 'go1\.2[6-9]|go1\.[3-9][0-9]' <<<"${GO_VERSION}"; then
+  echo "Go 1.26+ required by go.mod; got ${GO_VERSION}. Set SW_BLOCK_GO to a newer Go binary." >&2
   exit 1
 fi
 

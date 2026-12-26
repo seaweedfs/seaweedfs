@@ -74,6 +74,8 @@ var tableGeometry = Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 
 func kernelCell(t *testing.T, state, entry string) string {
 	t.Helper()
 	ctx := context.Background()
+	named := strings.HasSuffix(state, kernelNamedSuffix)
+	state = strings.TrimSuffix(state, kernelNamedSuffix)
 	o, h, _, orphans := removeFixture(t)
 	h.Position = 10 // a volume with commits behind it (CommitLower commits below it)
 	switch state {
@@ -95,10 +97,25 @@ func kernelCell(t *testing.T, state, entry string) string {
 		h.Activity, h.State = Activity{Kind: ActIdle}, StateDeleting
 	case "deleted":
 		h.Activity, h.State = Activity{Kind: ActIdle}, StateDeleted
+	case "published": // a named record's state only (not a column of the table): the fixture's HEAD given a birth
+		nb, err := NamedBirth(h.VolumeID, tableGeometry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.birth, h.Version = nb.birth, HeadVersion1
+		h.Activity, h.State = Activity{Kind: ActIdle}, StatePublished
+		h.Epoch, h.Holder, h.ClaimID = 0, "", ""
 	case "maxposition": // an older writer left HEAD at the last position
 		h.Activity, h.Position = Activity{Kind: ActIdle}, ^uint64(0)
 	case "maxposition-deleting":
 		h.Activity, h.State, h.Position = Activity{Kind: ActIdle}, StateDeleting, ^uint64(0)
+	}
+	if named { // the same record carrying a birth: a named volume's
+		nb, err := NamedBirth(h.VolumeID, tableGeometry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.birth, h.Version = nb.birth, HeadVersion1
 	}
 	if entry == "ReleaseDependent" && h.Snapshots != nil {
 		d := h.Snapshots["daily"]
@@ -326,7 +343,7 @@ var kernelExpected = map[string]map[string]string{
 	"StartHigher":                   {"absent": "HeadAbsent", "unclaimed": "write", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"StartHigherCannotStart":        {"absent": "HeadAbsent", "unclaimed": "CannotStartFrom", "idle": "CannotStartFrom", "snap": "CannotStartFrom", "clean": "CannotStartFrom", "detached": "CannotStartFrom", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"StartOwnOtherFreshCannotStart": {"absent": "HeadAbsent", "unclaimed": "CannotStartFrom", "idle": "MissingLocalRoot", "snap": "MissingLocalRoot", "clean": "MissingLocalRoot", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
-	"StartOwn":                      {"absent": "HeadAbsent", "unclaimed": "StaleLocalRoot", "idle": "noop", "snap": "write", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+	"StartOwn":                      {"absent": "HeadAbsent", "unclaimed": "StaleLocalRoot", "idle": "write", "snap": "write", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"StartOwnOtherFresh":            {"absent": "HeadAbsent", "unclaimed": "write", "idle": "MissingLocalRoot", "snap": "MissingLocalRoot", "clean": "MissingLocalRoot", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"StartOwnOtherOld":              {"absent": "HeadAbsent", "unclaimed": "StaleLocalRoot", "idle": "StaleLocalRoot", "snap": "StaleLocalRoot", "clean": "StaleLocalRoot", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"Claim":                         {"absent": "HeadAbsent", "unclaimed": "write", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
@@ -349,9 +366,36 @@ var kernelExpected = map[string]map[string]string{
 	"DeletedHeadCreate":             {"absent": "write", "unclaimed": "TargetLive", "idle": "TargetLive", "snap": "TargetLive", "clean": "TargetLive", "detached": "TargetLive", "deleting": "noop", "deleted": "noop"},
 }
 
-// kernelUnreachable are cells no reachable HEAD gives (a deleting source
-// has no dependents: MarkDeleting refuses one that has, TestDeleteVolume).
+// kernelUnreachable are cells no reachable HEAD gives. ReleaseDependent on
+// a Deleting or Deleted record is a no-op (it finds no dependent and returns
+// the record unchanged); only the FIXTURE with a dependent is unreachable, by
+// (a), (b): (a) a record with a dependent is never marked Deleting (MarkDeleting refuses it,
+// ErrHasDependents) and (b) no dependent is ever added to a Deleted record
+// (AddDependent's state check refuses it, ErrVolumeDeleting); both, and the
+// release itself, are driven by TestAReleaseAgainstADeletedRecordSendsNothing.
 var kernelUnreachable = map[string]map[string]bool{"ReleaseDependent": {"deleting": true, "deleted": true}}
+
+// kernelNamedSuffix marks a state of the same record carrying a birth.
+const kernelNamedSuffix = "+birth"
+
+// kernelNamedLive are the rows whose result depends on the record's kind, on the table's live states, for the same
+// record carrying a birth (a named volume's): only its holder writes a named live record, so a higher epoch does not
+// take it and it is deleted from Detached. On records without a birth these cells are the table's own.
+var kernelNamedLive = map[string]map[string]string{
+	"Claim":        {"idle": "NotHolder", "snap": "NotHolder", "clean": "NotHolder"},
+	"MarkDeleting": {"idle": "HolderActive", "snap": "HolderActive", "clean": "HolderActive"},
+}
+
+// TestKernelTableNamedLiveRecords runs the kind-dependent rows on the live states of a record that carries a birth.
+func TestKernelTableNamedLiveRecords(t *testing.T) {
+	for e, row := range kernelNamedLive {
+		for s, want := range row {
+			if got := kernelCell(t, s+kernelNamedSuffix, e); got != want {
+				t.Errorf("%s on a named %s HEAD: %s; want %s", e, s, got, want)
+			}
+		}
+	}
+}
 
 func TestKernelTable(t *testing.T) {
 	for _, e := range kernelEntries {
@@ -387,13 +431,24 @@ var kernelEntryFuncs = map[string]string{
 	"MarkDeleted": "RunMarkDeleted", "DeletedHeadCreate": "OperatorReleaseDependent",
 }
 
-var kernelComposed = map[string]string{"DeleteVolume": "Reserve, MarkDeleting, ReleaseDependent per source, the objects, MarkDeleted"}
+var kernelComposed = map[string]string{"DeleteVolume": "Reserve, MarkDeleting, ReleaseDependent per source, the objects, MarkDeleted",
+	"RunRestart":                "Start (StartOwn on an idle HEAD)",
+	"RunRecover":                "the operator's restore of a Live record held by another copy: holder, copy id, epoch + 1, history + 1, activity idle, the image unchanged (recover_at_test.go)",
+	"RunDeleteNamedSnapshotAt":  "DeleteSnapshotAt on a named volume, refused busy while a session is open",
+	"RunRetireNamedSnapshotAt":  "RetireSnapshotAt on a named volume, refused busy while a session is open",
+	"RunMarkDeletingDetached":   "MarkDeleting on a named volume, from Detached only",
+	"RunMarkDeletingDetachedAt": "MarkDeleting on a named volume, from the record Detached at exactly the (id, generation) the delete names",
+	"RunMarkDeletedAt":          "MarkDeleted on the Deleting record at its exact generation",
+	"RunPublish":                "a named volume from Detached and idle to Published, at the read id and generation (named_published_test.go)"}
 
 // kernelStateConsts maps every State*/Act* constant to the table's
 // columns it gives.
 var kernelStateConsts = map[string][]string{
 	"StateLive": {"unclaimed", "idle", "snap", "clean"}, "StateDetached": {"detached"}, "StateDeleting": {"deleting"}, "StateDeleted": {"deleted"},
-	"ActIdle": {"unclaimed", "idle", "detached", "deleting", "deleted"}, "ActSnap": {"snap"}, "ActClean": {"clean"},
+	// Published is a named record's state only; this table's records are
+	// unnamed (their check refuses it). TestNothingLeavesPublished walks it.
+	"StatePublished": {},
+	"ActIdle":        {"unclaimed", "idle", "detached", "deleting", "deleted"}, "ActSnap": {"snap"}, "ActClean": {"clean"},
 }
 
 // TestKernelTable_Covers fails when a new entry point (an exported Run*,

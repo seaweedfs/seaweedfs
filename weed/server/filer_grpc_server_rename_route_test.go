@@ -340,6 +340,19 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 			}
 			return err
 		}},
+		{"transaction", func(c *twoFilers, dir, name string) error {
+			p := util.NewFullPath(dir, name)
+			resp, err := c.fsA.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey: string(p), RouteKey: entryRouteKey(p),
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: &filer_pb.Entry{
+					Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644},
+				}}},
+			})
+			if err == nil && resp.GetError() != "" {
+				t.Errorf("transaction: %s", resp.GetError())
+			}
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newTwoFilers(t)
@@ -363,14 +376,21 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 				t.Fatalf("the owner did not apply the %s: %v", tc.name, err)
 			}
 
-			ma.ReportPeerWatermarksForTesting(c.addrB, c.fsB.filer.LocalMetaLogBuffer.LastTsNs.Load(), 0)
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("write via A: %v", err)
+			// a transaction answers with a fence above its last event, which
+			// the owner may draw after this test sees its insert
+			deadline := time.After(ownerEventsCatchUpCap / 2)
+			for answered := false; !answered; {
+				ma.ReportPeerWatermarksForTesting(c.addrB, c.fsB.filer.LogFenceTsNs(), 0)
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("write via A: %v", err)
+					}
+					answered = true
+				case <-time.After(10 * time.Millisecond):
+				case <-deadline:
+					t.Fatal("still waiting after A replayed the owner's events")
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("still waiting after A replayed the owner's events")
 			}
 		})
 	}

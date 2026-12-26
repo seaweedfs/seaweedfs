@@ -21,6 +21,7 @@ import (
 // stored the entry all the same. So may a write owner that went away.
 func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, answerLost *atomic.Bool) (*filer_pb.CreateEntryResponse, error) {
 	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Entry.Name))()
+	wfs.checkDirectoryOn(ctx, req)
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {

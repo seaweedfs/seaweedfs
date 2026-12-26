@@ -3,17 +3,15 @@ package s3api
 import (
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 )
@@ -114,10 +112,12 @@ func TestCompleteMultipartUploadReturnsSSEHeaders(t *testing.T) {
 						}
 						return r
 					}
-					out, code := s3a.createMultipartUpload(withHeaders(objectRequest(http.MethodPost, "mp", "uploads", ""), tc.initiate, tc.perRequest),
-						&s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("mp")})
-					require.Equal(t, s3err.ErrNone, code)
 					w := httptest.NewRecorder()
+					s3a.NewMultipartUploadHandler(w, withHeaders(objectRequest(http.MethodPost, "mp", "uploads", ""), tc.initiate, tc.perRequest))
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					var out InitiateMultipartUploadResult
+					require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &out))
+					w = httptest.NewRecorder()
 					s3a.PutObjectPartHandler(w, withHeaders(objectRequest(http.MethodPut, "mp", "partNumber=1&uploadId="+*out.UploadId, "multipart body"), tc.perRequest))
 					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 					require.Len(t, w.Header()["ETag"], 1)

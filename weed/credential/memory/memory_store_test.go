@@ -457,3 +457,21 @@ func TestMemoryStoreUpdateUserRenameCollision(t *testing.T) {
 		t.Fatalf("bob's access key must still resolve to bob: %v", err)
 	}
 }
+
+func TestCreateAccessKeyKeepsStatus(t *testing.T) {
+	ctx := context.Background()
+	store := &MemoryStore{}
+	if err := store.Initialize(util.GetViper(), "credential."); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAccessKey(ctx, "alice", &iam_pb.Credential{AccessKey: "KEY1", SecretKey: "secret", Status: "Inactive"}); err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.GetUser(ctx, "alice")
+	if err != nil || len(user.Credentials) != 1 || user.Credentials[0].Status != "Inactive" {
+		t.Fatalf("stored keys %v, %v", user.GetCredentials(), err)
+	}
+}

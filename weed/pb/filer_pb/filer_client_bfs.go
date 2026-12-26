@@ -2,6 +2,7 @@ package filer_pb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -18,6 +19,9 @@ func TraverseBfs(ctx context.Context, filerClient FilerClient, parentPath util.F
 	// callers hand in user-typed paths, and every entry is reported relative
 	// to this one, so a trailing slash must not reach the callback
 	parentPath = util.NormalizePath(string(parentPath))
+	if parentPath == "" { // the workers take it for an empty queue and wait forever
+		return errors.New("the path is empty")
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

@@ -52,6 +52,36 @@ func ParseVolumeID(s string) (VolumeID, error) {
 	return id, nil
 }
 
+// An object-named volume (Block 1.2) has no VOLUME record. Its record is the
+// entry <name> under NamedRecordDir, created exclusively, and its objects live
+// under NamedObjectsDir in the directory named by the full volume id. The path
+// is the mark: a record is named if and only if it is read from NamedRecordDir.
+// A name there and the same spelling of an unnamed volume's name are two
+// volumes; neither namespace is searched for the other.
+const (
+	NamedRecordDir  = "names"
+	NamedObjectsDir = "ids"
+)
+
+// NamedRecordEntry is name as the record's entry under NamedRecordDir: one
+// plain path element.
+func NamedRecordEntry(name string) (string, error) {
+	if err := checkOwner(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// NamedObjectVolume is the directory, under NamedObjectsDir, of id's objects:
+// the full id (32 hex), one path element as a Reader takes it, so two ids
+// never share it (VolumeDir keeps only 8 hex digits).
+func NamedObjectVolume(id VolumeID) (string, error) {
+	if id.IsZero() {
+		return "", fmt.Errorf("%w: zero volume id", ErrMalformed)
+	}
+	return id.String(), nil
+}
+
 // VolumeDir is the directory of a volume under the store's base:
 // <name>-<first 8 hex of the volume id>. It is created exclusively and
 // never reused, so a volume created again under a name gets another
@@ -62,6 +92,14 @@ func VolumeDir(name string, id VolumeID) string {
 
 // VolumeFormat is the layout format a VOLUME record declares.
 const VolumeFormat = 1
+
+// VolumeFormatNamed declares an object-named volume (Block 1.2): every object
+// a session writes carries the session's name. Code that does not read that
+// form refuses such a volume.
+const VolumeFormatNamed = 2
+
+// Named reports whether v is an object-named volume.
+func (v Volume) Named() bool { return v.Format == VolumeFormatNamed }
 
 // Volume is the VOLUME record: the volume's id, its name when created, and
 // the layout format.
@@ -93,7 +131,7 @@ func (v Volume) CheckIdentity() error {
 	if err := validName("volume name", v.Name); err != nil {
 		return err
 	}
-	if v.Format != VolumeFormat {
+	if v.Format != VolumeFormat && v.Format != VolumeFormatNamed {
 		return fmt.Errorf("%w: VOLUME format %d, want %d", ErrMalformed, v.Format, VolumeFormat)
 	}
 	return nil

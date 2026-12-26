@@ -100,7 +100,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 	encryptionConfig, err := s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
 	if err != nil {
-		_, errorCode := handleMultipartInternalError("prepare encryption configuration", err)
+		_, errorCode := handleMultipartError("prepare encryption configuration", err, MapKMSErrorToS3Error(err))
 		return nil, errorCode
 	}
 	if encryptionConfig.IsSSEKMS && !hasSSECHeaders(r.Header) {
@@ -127,6 +127,10 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			entry.Attributes.Mime = *input.ContentType
 		}
 		applyPutObjectACL(r, entry)
+		// the ACL may have made the bucket's owner the owner of the object
+		if amzAccountId != "" {
+			entry.Extended[s3_constants.ExtMultipartInitiator] = []byte(amzAccountId)
+		}
 		entry.Extended[s3_constants.ExtMultipartFileMode] = []byte(strconv.FormatUint(uint64(s3a.resolveFileMode(r)), 8))
 		s3a.applyMultipartEncryptionConfig(entry, encryptionConfig)
 
@@ -242,6 +246,8 @@ type multipartPartBoundary struct {
 	// the chunk list is folded into manifest chunks.
 	StartOffset int64 `json:"startOffset,omitempty"`
 	EndOffset   int64 `json:"endOffset,omitempty"` // exclusive
+	// The part's checksum, in the object's checksum algorithm.
+	Checksum string `json:"checksum,omitempty"`
 }
 
 type multipartSSES3Info struct {
@@ -781,6 +787,15 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		checksumValue = value
 	}
 
+	if checksumHeaderName != "" {
+		for i := range partBoundaries {
+			partNumber := partBoundaries[i].PartNumber
+			if raw, _, err := decodePartChecksum(partNumber, partEntries[partNumber], checksumHeaderName); err == nil {
+				partBoundaries[i].Checksum = base64.StdEncoding.EncodeToString(raw)
+			}
+		}
+	}
+
 	// Fold after the boundaries captured byte offsets; finalParts is flat
 	// here, so anything folded out is newly created.
 	finalParts = s3a.manifestizeChunks(dirName+"/"+entryName, *input.Bucket, 0, finalParts)
@@ -808,7 +823,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 
 // isUploadOnlyKey reports whether an upload entry key stays off the completed object.
 func isUploadOnlyKey(k string) bool {
-	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode
+	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator
 }
 
 // resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
@@ -830,8 +845,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 
 	glog.V(2).Infof("completeMultipartUpload input %v", input)
 	if len(parts.Parts) == 0 {
-		stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedNoSuchUpload).Inc()
-		return nil, s3err.ErrNoSuchUpload
+		return nil, s3err.ErrMalformedXML
 	}
 	completedPartNumbers := []int{}
 	completedPartMap := make(map[int][]string)
@@ -1845,18 +1859,25 @@ type ListMultipartUploadsResult struct {
 	XMLName xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListMultipartUploadsResult"`
 
 	// copied from s3.ListMultipartUploadsOutput, the Uploads is not converting to <Upload></Upload>
-	Bucket             *string               `type:"string"`
-	Delimiter          *string               `type:"string"`
-	EncodingType       *string               `type:"string" enum:"EncodingType"`
-	IsTruncated        *bool                 `type:"boolean"`
-	KeyMarker          *string               `type:"string"`
-	MaxUploads         *int64                `type:"integer"`
-	NextKeyMarker      *string               `type:"string"`
-	NextUploadIdMarker *string               `type:"string"`
-	Prefix             *string               `type:"string"`
-	UploadIdMarker     *string               `type:"string"`
-	Upload             []*s3.MultipartUpload `locationName:"Upload" type:"list" flattened:"true"`
-	CommonPrefixes     []PrefixEntry         `xml:"CommonPrefixes,omitempty"`
+	Bucket             *string         `type:"string"`
+	Delimiter          *string         `type:"string"`
+	EncodingType       *string         `type:"string" enum:"EncodingType"`
+	IsTruncated        *bool           `type:"boolean"`
+	KeyMarker          *string         `type:"string"`
+	MaxUploads         *int64          `type:"integer"`
+	NextKeyMarker      *string         `type:"string"`
+	NextUploadIdMarker *string         `type:"string"`
+	Prefix             *string         `type:"string"`
+	UploadIdMarker     *string         `type:"string"`
+	Upload             []*ListedUpload `locationName:"Upload" type:"list" flattened:"true"`
+	CommonPrefixes     []PrefixEntry   `xml:"CommonPrefixes,omitempty"`
+}
+
+// ListedUpload is one upload of a ListMultipartUploads result;
+// s3.MultipartUpload has no ChecksumType.
+type ListedUpload struct {
+	s3.MultipartUpload
+	ChecksumType *string
 }
 
 func (s3a *S3ApiServer) listMultipartUploads(input *s3.ListMultipartUploadsInput) (output *ListMultipartUploadsResult, code s3err.ErrorCode) {
@@ -1868,6 +1889,7 @@ func (s3a *S3ApiServer) listMultipartUploads(input *s3.ListMultipartUploadsInput
 	var page *multipartUploadPage
 	err := listRetry(uploadsFolder, func() error {
 		page = newMultipartUploadPage(input)
+		page.accountName = s3a.iam.GetAccountNameById
 		return filer_pb.List(context.Background(), s3a, uploadsFolder, "", func(entry *filer_pb.Entry, isLastEntry bool) error {
 			page.add(entry)
 			return nil
@@ -1885,6 +1907,33 @@ func (s3a *S3ApiServer) listMultipartUploads(input *s3.ListMultipartUploadsInput
 	}
 
 	return page.result(), s3err.ErrNone
+}
+
+// uploadStorageClass returns the storage class the upload's object will have.
+func uploadStorageClass(upload *filer_pb.Entry) *string {
+	if class := string(upload.Extended[s3_constants.AmzStorageClass]); class != "" {
+		return &class
+	}
+	return aws.String("STANDARD")
+}
+
+// uploadOwner returns the account that will own the upload's object, and the one
+// that started the upload: the upload does not record the user within it.
+func uploadOwner(upload *filer_pb.Entry, accountName func(id string) string) (owner *s3.Owner, initiator *s3.Initiator) {
+	displayName := func(id string) *string {
+		if name := accountName(id); name != "" {
+			return &name
+		}
+		return nil
+	}
+	if id := string(upload.Extended[s3_constants.ExtAmzOwnerKey]); id != "" {
+		owner = &s3.Owner{ID: &id, DisplayName: displayName(id)}
+	}
+	// missing on an upload started before it was recorded; the owner may be another account
+	if id := string(upload.Extended[s3_constants.ExtMultipartInitiator]); id != "" {
+		initiator = &s3.Initiator{ID: &id, DisplayName: displayName(id)}
+	}
+	return owner, initiator
 }
 
 // selectMultipartUploads orders uploads by key, then by upload id, and resumes
@@ -1910,6 +1959,8 @@ type multipartUploadPage struct {
 	top      candidateHeap
 	more     bool
 	prefixes map[string]bool
+
+	accountName func(id string) string
 }
 
 // multipartCandidate is an upload, or with a nil entry a common prefix that
@@ -2013,9 +2064,17 @@ func (p *multipartUploadPage) result() *ListMultipartUploadsResult {
 			output.CommonPrefixes = append(output.CommonPrefixes, PrefixEntry{Prefix: c.key})
 			continue
 		}
-		upload := &s3.MultipartUpload{
-			Key:      aws.String(c.key),
-			UploadId: aws.String(c.entry.Name),
+		upload := &ListedUpload{MultipartUpload: s3.MultipartUpload{
+			Key:          aws.String(c.key),
+			UploadId:     aws.String(c.entry.Name),
+			StorageClass: uploadStorageClass(c.entry),
+		}}
+		upload.Owner, upload.Initiator = uploadOwner(c.entry, p.accountName)
+		if algorithm := checksumAlgorithmNameFromHeaderName(string(c.entry.Extended[s3_constants.ExtChecksumAlgorithm])); algorithm != "" {
+			upload.ChecksumAlgorithm = aws.String(algorithm)
+			if checksumType := string(c.entry.Extended[s3_constants.ExtChecksumType]); checksumType != "" {
+				upload.ChecksumType = aws.String(checksumType)
+			}
 		}
 		if c.entry.Attributes != nil {
 			upload.Initiated = aws.Time(time.Unix(c.entry.Attributes.Crtime, int64(c.entry.Attributes.CrtimeNs)))
@@ -2082,6 +2141,8 @@ type ListPartsResult struct {
 	PartNumberMarker     *int64           `type:"integer"`
 	Part                 []*ListPartsPart `locationName:"Part" type:"list" flattened:"true"`
 	StorageClass         *string          `type:"string" enum:"StorageClass"`
+	Owner                *s3.Owner        `type:"structure"`
+	Initiator            *s3.Initiator    `type:"structure"`
 	UploadId             *string          `type:"string"`
 	ChecksumAlgorithm    string           `xml:"ChecksumAlgorithm,omitempty"`
 	ChecksumType         string           `xml:"ChecksumType,omitempty"`
@@ -2123,8 +2184,9 @@ func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListP
 		UploadId:         input.UploadId,
 		MaxParts:         input.MaxParts,         // the maximum number of parts to return.
 		PartNumberMarker: input.PartNumberMarker, // the part number starts after this, exclusive
-		StorageClass:     aws.String("STANDARD"),
+		StorageClass:     uploadStorageClass(pentry),
 	}
+	output.Owner, output.Initiator = uploadOwner(pentry, s3a.iam.GetAccountNameById)
 	if pentry.Extended != nil {
 		output.ChecksumAlgorithm = checksumAlgorithmNameFromHeaderName(string(pentry.Extended[s3_constants.ExtChecksumAlgorithm]))
 		if output.ChecksumAlgorithm != "" {
@@ -2334,7 +2396,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 		keyData, serErr := SerializeSSES3Metadata(sseS3Key)
 		if serErr != nil {
-			return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for multipart upload: %v", serErr)
+			return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for multipart upload: %w", serErr)
 		}
 
 		config.S3KeyDataEncoded = base64.StdEncoding.EncodeToString(keyData)
@@ -2398,7 +2460,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 				keyData, serErr := SerializeSSES3Metadata(sseS3Key)
 				if serErr != nil {
-					return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for bucket-default multipart upload: %v", serErr)
+					return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for bucket-default multipart upload: %w", serErr)
 				}
 
 				config.S3KeyDataEncoded = base64.StdEncoding.EncodeToString(keyData)

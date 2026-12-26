@@ -324,7 +324,9 @@ impl SourceReadRequest {
             // manifest or to answer a decoded or transformed length.
             return !self.has_image_ops
                 && !n.is_compressed()
-                && !(n.is_chunk_manifest() && !self.bypass_cm);
+                && !(n.is_chunk_manifest() && !self.bypass_cm)
+                // GET transforms a buffered needle by its stored name.
+                && !(self.may_have_image_ops && n.data_size <= STREAMING_THRESHOLD);
         }
         self.direct(n) && (self.has_range || n.data_size > STREAMING_THRESHOLD)
     }
@@ -335,9 +337,8 @@ impl SourceReadRequest {
         if self.has_image_ops {
             return false;
         }
-        // A range that may need a transform reads a small needle whole, like Go.
-        self.is_head
-            || (self.has_range && !self.may_have_image_ops)
+        // A HEAD or range that may need a transform reads a small needle whole, like Go.
+        ((self.is_head || self.has_range) && !self.may_have_image_ops)
             || size.0 > STREAMING_THRESHOLD as i32
     }
 }
@@ -558,6 +559,18 @@ pub(crate) struct NeedlePath<'a> {
     pub filename: Option<&'a str>,
 }
 
+/// The request path percent-decoded once, as Go's r.URL.Path. None for a
+/// malformed escape, which Go answers 400.
+fn decode_path(path: &str) -> Option<String> {
+    let mut parts = path.split('%');
+    let mut decoded = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        decoded.extend(hex::decode(part.get(..2)?).ok()?);
+        decoded.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
 /// Split a needle URL path into volume id, file id, extension and filename.
 ///
 /// Dispatches on the slash count like Go's `parseURLPath`, which is what
@@ -623,6 +636,15 @@ fn split_extension(fid: &str) -> (&str, &str) {
         Some(dot) if dot > 0 => (&fid[..dot], &fid[dot..]),
         _ => (fid, ""),
     }
+}
+
+fn comma_file_id_matches(path: &str, needle_id: NeedleId, cookie: Cookie) -> bool {
+    let Some((_, fid)) = path.rsplit_once(',') else {
+        return false;
+    };
+    let fid = fid.rsplit_once('.').map_or(fid, |(fid, _)| fid);
+    crate::storage::needle::needle::parse_needle_id_cookie(fid)
+        .is_ok_and(|parsed| parsed == (needle_id, cookie))
 }
 
 /// Extract the file_id string (e.g., "3,01637037d6") from a URL path for JWT validation.
@@ -1360,7 +1382,7 @@ fn build_proxy_request_info(
     query_string: &str,
     method: &Method,
 ) -> Option<ProxyRequestInfo> {
-    parse_needle_path(path)?;
+    parse_needle_path(&decode_path(path)?)?;
 
     Some(ProxyRequestInfo {
         method: method.clone(),
@@ -1647,10 +1669,13 @@ async fn get_or_head_handler_inner(
     // monitor runs, not only while it refuses: refusals can start between
     // this check and the one below. read_and_respond checks it again.
     // Mirrors Go's handleGetRequest.
-    if state.memory_pressure.monitored()
-        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), request.uri().path())
-    {
-        return resp;
+    if state.memory_pressure.monitored() {
+        let Some(path) = decode_path(request.uri().path()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), &path) {
+            return resp;
+        }
     }
     if let Some(resp) = refuse_for_memory_pressure(
         &state,
@@ -1685,7 +1710,11 @@ async fn read_and_respond(
     request: Request<Body>,
     reservation: &mut Option<DownloadReservation>,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    // `path` is read here; `raw_path` goes on to another server.
+    let raw_path = request.uri().path().to_string();
+    let Some(path) = decode_path(&raw_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let method = request.method().clone();
 
     if let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), &path) {
@@ -1706,7 +1735,7 @@ async fn read_and_respond(
             &state,
             request.uri(),
             request.headers(),
-            &path,
+            &raw_path,
             vid,
             &method,
         )
@@ -1718,7 +1747,7 @@ async fn read_and_respond(
             &state,
             request.uri(),
             request.headers(),
-            &path,
+            &raw_path,
             vid,
             &method,
             size,
@@ -1741,7 +1770,7 @@ async fn read_and_respond(
             &state,
             request.uri(),
             request.headers(),
-            &path,
+            &raw_path,
             vid,
             &method,
         )
@@ -2171,7 +2200,8 @@ async fn reserve_download(
 /// budget. A missing needle reports false, also a 404; a request it cannot
 /// tell, a malformed path or a volume this server does not hold, reports true.
 async fn read_cookie_matches(state: &Arc<VolumeServerState>, uri: &axum::http::Uri) -> bool {
-    let Some((vid, needle_id, cookie)) = parse_url_path(uri.path()) else {
+    let Some((vid, needle_id, cookie)) = decode_path(uri.path()).and_then(|p| parse_url_path(&p))
+    else {
         return true;
     };
     let Some((_, volume)) = state.store.read().unwrap().find_volume(vid) else {
@@ -3249,10 +3279,11 @@ fn parse_go_bool(value: &str) -> Option<bool> {
 /// Matches Go's `mime.FormatMediaType(dispositionType, map[string]string{"filename": filename})`:
 /// - Simple ASCII names (alphanumeric, hyphen, underscore, dot): `attachment; filename=file.txt`
 /// - ASCII names with spaces/special chars: `attachment; filename="my file.txt"`
-/// - Non-ASCII names: `attachment; filename*=utf-8''percent-encoded-name`
+/// - Names with non-ASCII or control characters:
+///   `attachment; filename*=utf-8''percent-encoded-name`
 fn format_content_disposition(disposition_type: &str, filename: &str) -> String {
-    let is_ascii = filename.bytes().all(|b| b.is_ascii());
-    if is_ascii {
+    let is_printable = filename.bytes().all(|b| matches!(b, b' '..=b'~' | b'\t'));
+    if is_printable {
         // Check if the filename is a simple "token" (no quoting needed).
         // RFC 2616 token chars: any CHAR except CTLs or separators.
         // Go's mime.FormatMediaType uses needsQuoting which checks for non-token chars.
@@ -3287,7 +3318,7 @@ fn format_content_disposition(disposition_type: &str, filename: &str) -> String 
             format!("{}; filename=\"{}\"", disposition_type, escaped)
         }
     } else {
-        // Non-ASCII: use RFC 2231 encoding with filename* parameter
+        // RFC 2231 encoding with filename* parameter
         let encoded = percent_encode_rfc2231(filename);
         format!("{}; filename*=utf-8''{}", disposition_type, encoded)
     }
@@ -3819,7 +3850,7 @@ async fn store_upload(
     request: Request<Body>,
     forward_admitted: &mut bool,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
     let method = request.method().clone();
     let headers = request.headers().clone();
@@ -3846,6 +3877,7 @@ async fn store_upload(
             .iter()
             .find(|(name, _)| name == "src")
             .is_some_and(|(_, value)| value == "client");
+    let path = decode_path(&raw_path).unwrap_or_default();
     let (vid, needle_id, cookie) = match parse_url_path(&path) {
         Some(parsed) => parsed,
         None => {
@@ -3915,6 +3947,17 @@ async fn store_upload(
             hold_unread_body(request);
         }
         return resp;
+    }
+
+    // Go's CreateNeedleFromRequest takes the file id after the last comma, and
+    // its PostHandler refuses one that is not the file id parsed above, so a
+    // vid/fid path is no upload there and a Go replica could not commit it.
+    if !comma_file_id_matches(&path, needle_id, cookie) {
+        return json_error_with_query(
+            StatusCode::BAD_REQUEST,
+            format!("ambiguous file id in path {path}"),
+            Some(&query),
+        );
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
@@ -4260,7 +4303,14 @@ async fn store_upload(
                 Err(e) => return form_error(e.to_string()),
             };
             let field_name = field.name().map(|s| s.to_string());
-            let fname = part_file_name(&field).map(|name| clean_windows_path_base(&name));
+            // A replica keeps the name the primary stored.
+            let fname = part_file_name(&field).map(|name| {
+                if is_replicate {
+                    name
+                } else {
+                    clean_windows_path_base(&name)
+                }
+            });
             let field_headers = field.headers().clone();
             let fct = field_headers
                 .get(header::CONTENT_TYPE)
@@ -4717,7 +4767,7 @@ async fn store_upload(
     // state, so they keep it instead of re-deriving it. The ack waits for both.
     let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
-        let path_clone = path.clone();
+        let path_clone = raw_path.clone();
         let query_clone = match replica_jwt {
             // Replicas read a query jwt before the Authorization header.
             Some(_) => without_query_field(&query, "jwt"),
@@ -5079,7 +5129,8 @@ pub async fn delete_handler(
     State(state): State<Arc<VolumeServerState>>,
     request: Request<Body>,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path().to_string();
+    let path = decode_path(&raw_path).unwrap_or_default();
     let del_query = request.uri().query().unwrap_or("").to_string();
     let del_params: ReadQueryParams = serde_urlencoded::from_str(&del_query).unwrap_or_default();
     let headers = request.headers().clone();
@@ -5334,7 +5385,7 @@ pub async fn delete_handler(
                         &state,
                         vid.0,
                         Method::DELETE,
-                        &path,
+                        &raw_path,
                         &replica_query,
                         &replica_headers,
                         None,
@@ -5431,7 +5482,7 @@ pub async fn delete_handler(
             &state,
             vid.0,
             Method::DELETE,
-            &path,
+            &raw_path,
             &replica_query,
             &replica_headers,
             None,
@@ -6592,8 +6643,8 @@ fn replica_upload_body(
 ) -> (String, bytes::Bytes) {
     let boundary = uuid::Uuid::new_v4().simple().to_string();
     let mut head = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n",
-        filename.replace('\\', "\\\\").replace('"', "\\\"")
+        "--{boundary}\r\nContent-Disposition: {}\r\n",
+        format_content_disposition("form-data; name=\"file\"", filename)
     );
     if !mime.is_empty() {
         head.push_str(&format!("Content-Type: {mime}\r\n"));
@@ -6703,20 +6754,44 @@ fn clean_windows_path_base(value: &str) -> String {
 
 /// Go's multipart Part.FileName(): the RFC 2231 `filename*` that
 /// mime.FormatMediaType writes for a non-ASCII name wins over `filename`,
-/// which is the only one multer reads.
+/// whose quoted form is unescaped as Go's mime.ParseMediaType does.
 fn part_file_name(field: &multer::Field<'_>) -> Option<String> {
-    field
+    let disposition = field
         .headers()
         .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.to_str().ok());
+    disposition
         .and_then(extended_file_name)
+        .or_else(|| {
+            let value = disposition_param(disposition?, "filename")?;
+            match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                Some(quoted) => {
+                    // Go unescapes a backslash only before a tspecial, so
+                    // a Windows path keeps its separators.
+                    let tspecial = |c: char| "()<>@,;:\\\"/[]?=".contains(c);
+                    let mut name = String::with_capacity(quoted.len());
+                    let mut chars = quoted.chars().peekable();
+                    while let Some(c) = chars.next() {
+                        match chars.peek() {
+                            Some(&next) if c == '\\' && tspecial(next) => {
+                                name.push(next);
+                                chars.next();
+                            }
+                            _ => name.push(c),
+                        }
+                    }
+                    Some(name)
+                }
+                None => Some(value.to_string()),
+            }
+        })
+        .filter(|name| !name.is_empty())
         .or_else(|| field.file_name().map(str::to_string))
 }
 
-/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`. A name
-/// with control characters is refused, as it would break the replica's part
-/// header.
-fn extended_file_name(disposition: &str) -> Option<String> {
+/// The raw value of a Content-Disposition parameter, splitting on `;` outside
+/// quoted strings.
+fn disposition_param<'a>(disposition: &'a str, name: &str) -> Option<&'a str> {
     let mut params = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
     for (i, c) in disposition.char_indices() {
@@ -6732,12 +6807,15 @@ fn extended_file_name(disposition: &str) -> Option<String> {
         }
     }
     params.push(&disposition[start..]);
-    let value = params.into_iter().skip(1).find_map(|param| {
+    params.into_iter().skip(1).find_map(|param| {
         let (key, value) = param.split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("filename*")
-            .then(|| value.trim())
-    })?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`.
+fn extended_file_name(disposition: &str) -> Option<String> {
+    let value = disposition_param(disposition, "filename*")?;
     let mut fields = value.splitn(3, '\'');
     let (charset, _language, encoded) = (fields.next()?, fields.next()?, fields.next()?);
     if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("us-ascii") {
@@ -6761,7 +6839,7 @@ fn extended_file_name(disposition: &str) -> Option<String> {
     }
     String::from_utf8(decoded)
         .ok()
-        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+        .filter(|name| !name.is_empty())
 }
 
 fn parse_content_disposition_filename(value: &str) -> Option<String> {
@@ -11659,6 +11737,22 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// An empty file's cookie is checked like any other file's.
+    #[tokio::test]
+    async fn test_delete_of_an_empty_file_needs_its_cookie() {
+        const ID: u64 = 0x6e7a_0a02;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"");
+
+        let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE + 1);
+        assert_eq!(
+            send_delete(&state, &wrong_cookie).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(send_delete(&state, &path).await, StatusCode::ACCEPTED);
+    }
+
     /// A range streams a small needle from the data file, unless it has no
     /// URL extension and asks for a resize or crop the stored name may call
     /// for: then the needle is read whole, like Go.
@@ -11724,6 +11818,65 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let missing = format!("/1,{:x}{:08x}", ID + 1, TEST_COOKIE);
         let (status, _, _) = send_read(&state, Method::GET, &missing, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_empty_file_is_served_like_any_other() {
+        use tower::ServiceExt;
+        const ID: u64 = 0x6e7a_0301;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"");
+
+        for method in [Method::GET, Method::HEAD] {
+            let (status, headers, body) = send_read(&state, method.clone(), &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert!(body.is_empty());
+            assert_eq!(headers[header::CONTENT_LENGTH], "0");
+            assert_eq!(headers[header::ETAG], "\"00000000\"");
+
+            let named = format!("{}/a.txt", path.replace(',', "/"));
+            let (status, headers, _) = send_read(&state, method.clone(), &named, None).await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
+
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(&path)
+                .header(header::IF_NONE_MATCH, "\"00000000\"")
+                .body(Body::empty())
+                .unwrap();
+            let response = super::super::volume_server::build_public_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{method}");
+
+            let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+            let (status, _, _) = send_read(&state, method, &wrong_cookie, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let (status, headers, _) = send_read(&state, Method::GET, &path, Some(b"bytes=0-0")).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes */0");
+
+        state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume_needle(
+                VolumeId(1),
+                &mut Needle {
+                    id: NeedleId(ID),
+                    cookie: Cookie(TEST_COOKIE),
+                    ..Needle::default()
+                },
+                false,
+            )
+            .unwrap();
+        let (status, _, _) = send_read(&state, Method::GET, &path, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
@@ -12395,6 +12548,33 @@ pub(crate) mod tests {
         assert_eq!(headers[header::CONTENT_LENGTH], cropped.len().to_string());
     }
 
+    #[tokio::test]
+    async fn test_head_of_an_image_named_only_in_the_needle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let png = solid_png(8, 8);
+        let stored = put_test_needle_with(&state, 0x6e7a_0a31, &png, |n| {
+            n.name = b"a.png".to_vec();
+            n.name_size = n.name.len() as u8;
+            n.set_has_name();
+        });
+
+        for query in [
+            "width=2&height=2",
+            "crop_x1=0&crop_y1=0&crop_x2=2&crop_y2=2",
+        ] {
+            let url = format!("{stored}?{query}");
+            let (get_status, _, image) = send_read(&state, Method::GET, &url, None).await;
+            assert_eq!(get_status, StatusCode::OK);
+            assert_ne!(image.len(), png.len(), "{query} must change the length");
+
+            let (status, headers, body) = send_read(&state, Method::HEAD, &url, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.is_empty());
+            assert_eq!(headers[header::CONTENT_LENGTH], image.len().to_string());
+        }
+    }
+
     /// Go takes the transform extension from the URL first — including a fid
     /// suffix like /vid,fid.png — before the resolved filename's.
     #[tokio::test]
@@ -12422,6 +12602,120 @@ pub(crate) mod tests {
         assert!(head_body.is_empty());
         assert_eq!(headers[header::CONTENT_LENGTH], body.len().to_string());
         assert_eq!(taken(&reads), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn test_request_path_is_percent_decoded_once() {
+        use tower::ServiceExt;
+        const ID: u64 = 0x6e7a_0401;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let stored = put_test_needle(&state, ID, b"body");
+        let key = &stored[3..];
+
+        for path in [
+            format!("/1%2C{key}"),
+            format!("/1%2c{key}"),
+            format!("/1%2F{key}"),
+            format!("/1,{key}%5F0"),
+        ] {
+            let (status, _, body) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!((status, body), (StatusCode::OK, b"body".to_vec()), "{path}");
+            assert!(build_proxy_request_info(&path, &HeaderMap::new(), "", &Method::GET).is_some());
+        }
+        for (name, disposition) in [
+            ("my%20report.pdf", "inline; filename=\"my report.pdf\""),
+            ("%E4%B8%AD.txt", "inline; filename*=utf-8''%E4%B8%AD.txt"),
+            ("a%2520b.txt", "inline; filename=a%20b.txt"),
+            ("a+b.txt", "inline; filename=a+b.txt"),
+            ("a%0D%0Ab.txt", "inline; filename*=utf-8''a%0D%0Ab.txt"),
+        ] {
+            let path = format!("/1/{key}/{name}");
+            let (status, headers, _) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers[header::CONTENT_DISPOSITION], disposition);
+        }
+
+        let router = super::super::volume_server::build_admin_router(state.clone());
+        for method in [Method::GET, Method::POST, Method::DELETE] {
+            for name in ["%zz", "%2", "%"] {
+                let request = Request::builder()
+                    .method(method.clone())
+                    .uri(format!("/1/{key}/{name}"))
+                    .body(Body::from("x"))
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{method} {name}"
+                );
+            }
+        }
+        for (method, status) in [
+            (Method::POST, StatusCode::CREATED),
+            (Method::DELETE, StatusCode::ACCEPTED),
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(format!("/1%2C{key}"))
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("new body"))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{method}");
+        }
+        // Go's write path reads the file id after the last comma.
+        for path in [
+            format!("/1/{key}"),
+            format!("/1%2F{key}"),
+            format!("/1/{key}/a.txt"),
+            format!("/1/{key}/my,file.txt"),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(&path)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("other body"))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+        let (status, _, _) = send_read(&state, Method::GET, &format!("/1,{key}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// The replicas have to store the name the primary stores. One with line
+    /// breaks must not end the headers of its part, which would put the rest of
+    /// the name in front of the data.
+    #[tokio::test]
+    async fn test_replica_upload_body_round_trips_the_name() {
+        for name in [
+            "a.bin",
+            "a b.bin",
+            "\u{4e2d}.bin",
+            "a\u{85}b.bin",
+            "a\r\n\r\nb.bin",
+            "a\\b.bin",
+            "a\"b.bin",
+        ] {
+            let (content_type, body) = replica_upload_body(name, "", None, None, b"data");
+            let boundary = multer::parse_boundary(content_type).unwrap();
+            let body = futures::stream::iter([Ok::<_, std::convert::Infallible>(body)]);
+            let mut parts = multer::Multipart::new(body, boundary);
+            let part = parts.next_field().await.unwrap().unwrap();
+            assert_eq!(part_file_name(&part).as_deref(), Some(name));
+            assert_eq!(&part.bytes().await.unwrap()[..], b"data", "{name:?}");
+        }
+
+        let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; \
+                    filename=\"C:\\foo\\bar.txt\"\r\n\r\ndata\r\n--b--\r\n";
+        let body = futures::stream::iter([Ok::<_, std::convert::Infallible>(
+            bytes::Bytes::from(body),
+        )]);
+        let mut parts = multer::Multipart::new(body, "b");
+        let part = parts.next_field().await.unwrap().unwrap();
+        assert_eq!(part_file_name(&part).as_deref(), Some("C:\\foo\\bar.txt"));
     }
 
     #[test]
@@ -14443,6 +14737,10 @@ Content-Encoding: gzip\r\n\r\n"
             extended_file_name(r#"form-data; name="a\";b"; filename*=utf-8''x.txt"#),
             Some("x.txt".to_string())
         );
+        assert_eq!(
+            extended_file_name("form-data; filename*=utf-8''a%0D%0Ab.txt"),
+            Some("a\r\nb.txt".to_string())
+        );
         for value in [
             "form-data; filename=\"a.txt\"; name=file",
             "form-data; filename*=iso-8859-1''na%EFve.txt",
@@ -14451,7 +14749,6 @@ Content-Encoding: gzip\r\n\r\n"
             "form-data; filename*=utf-8''%FF",
             "form-data; filename*=na%C3%AFve.txt",
             "form-data; name=\"note; filename*=utf-8''decoy\"",
-            "form-data; filename*=utf-8''a%0D%0A%0D%0Ab.txt",
         ] {
             assert_eq!(extended_file_name(value), None, "{value}");
         }
