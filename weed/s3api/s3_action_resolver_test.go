@@ -265,6 +265,63 @@ func TestResolveS3Action_VersionAttributes(t *testing.T) {
 	}
 }
 
+// A request with several subresources resolves to the handler its route
+// reaches, not to the first subresource the resolver happens to check.
+func TestResolveS3Action_RoutedSubresource(t *testing.T) {
+	tests := []struct {
+		method, object, query string
+		base                  Action
+		want                  string
+	}{
+		{http.MethodGet, "key", "acl&tagging", s3_constants.ACTION_READ, s3_constants.S3_ACTION_GET_OBJECT_TAGGING},
+		{http.MethodPut, "key", "acl&tagging", s3_constants.ACTION_TAGGING, s3_constants.S3_ACTION_PUT_OBJECT_TAGGING},
+		{http.MethodPut, "key", "acl&tagging&versionId=v1", s3_constants.ACTION_TAGGING, s3_constants.S3_ACTION_PUT_OBJECT_VERSION_TAGGING},
+		{http.MethodGet, "key", "attributes&acl", s3_constants.ACTION_READ, s3_constants.S3_ACTION_GET_OBJECT_ATTRIBUTES},
+		{http.MethodGet, "key", "attributes&tagging", s3_constants.ACTION_READ, s3_constants.S3_ACTION_GET_OBJECT_ATTRIBUTES},
+		{http.MethodPut, "key", "renameObject&acl", s3_constants.ACTION_WRITE, s3_constants.S3_ACTION_PUT_OBJECT},
+		{http.MethodPut, "key", "renameObject&retention", s3_constants.ACTION_WRITE, s3_constants.S3_ACTION_PUT_OBJECT},
+		{http.MethodPut, "key", "renameObject&legal-hold", s3_constants.ACTION_WRITE, s3_constants.S3_ACTION_PUT_OBJECT},
+		{http.MethodPut, "key", "renameObject&tagging", s3_constants.ACTION_TAGGING, s3_constants.S3_ACTION_PUT_OBJECT_TAGGING},
+		{http.MethodPut, "key", "acl&retention", s3_constants.ACTION_WRITE_ACP, s3_constants.S3_ACTION_PUT_OBJECT_ACL},
+		{http.MethodGet, "", "acl&tagging", s3_constants.ACTION_READ_ACP, s3_constants.S3_ACTION_GET_BUCKET_ACL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.object+"?"+tt.query, func(t *testing.T) {
+			r, _ := http.NewRequest(tt.method, "http://localhost/bucket/"+tt.object+"?"+tt.query, nil)
+			if got := ResolveS3Action(r, string(tt.base), "bucket", tt.object); got != tt.want {
+				t.Errorf("ResolveS3Action() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// A Deny on the action a handler performs holds when the request also names
+// a subresource whose route comes later.
+func TestRoutedSubresourceDoesNotBypassDeny(t *testing.T) {
+	iam := &IdentityAccessManagement{isAuthEnabled: true}
+	if err := iam.PutPolicy("NoTagsNoWrites", `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::abc/*"},
+		{"Effect":"Deny","Action":["s3:PutObjectTagging","s3:GetObjectTagging","s3:PutObject"],"Resource":"arn:aws:s3:::abc/*"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	identity := &Identity{Name: "acl-only", PolicyNames: []string{"NoTagsNoWrites"}, Account: &Account{Id: "test-account"}}
+	for _, tt := range []struct {
+		method string
+		action Action
+		query  string
+	}{
+		{http.MethodPut, s3_constants.ACTION_TAGGING, "?acl&tagging"},
+		{http.MethodGet, s3_constants.ACTION_READ, "?acl&tagging"},
+		{http.MethodPut, s3_constants.ACTION_WRITE, "?renameObject&acl"},
+		{http.MethodPut, s3_constants.ACTION_WRITE, "?renameObject&retention"},
+	} {
+		r, _ := http.NewRequest(tt.method, "http://localhost/abc/key"+tt.query, nil)
+		if got := iam.VerifyActionPermission(r, identity, tt.action, "abc", "key"); got != s3err.ErrAccessDenied {
+			t.Errorf("%s %s: VerifyActionPermission() = %v, want AccessDenied", tt.method, tt.query, got)
+		}
+	}
+}
+
 // Bucket subresources registered with ACTION_ADMIN must resolve to their own
 // S3 actions so a policy granting one of them does not need s3:*, and so no
 // broader grant sweeps them in.

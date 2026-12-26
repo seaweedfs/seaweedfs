@@ -178,9 +178,28 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 		}
 	}
 
+	// An object request with several subresources reaches the first object
+	// route that matches it, and is authorized as that handler: attributes,
+	// tagging and renameObject come before acl, retention and legal-hold.
+
+	// GetObjectAttributes (object-level only)
+	// Must be checked before versionId, because GET /bucket/key?attributes&versionId=xyz
+	// is a GetObjectAttributes request, not a GetObjectVersion request
+	if hasObject && query.Has("attributes") && method == http.MethodGet {
+		if query.Get("versionId") != "" {
+			return s3_constants.S3_ACTION_GET_OBJECT_VERSION_ATTRIBUTES
+		}
+		return s3_constants.S3_ACTION_GET_OBJECT_ATTRIBUTES
+	}
+
+	// A rename is the PUT of its destination.
+	if hasObject && method == http.MethodPut && query.Has("renameObject") && !query.Has("tagging") {
+		return ""
+	}
+
 	// ACL operations. A versionId retargets the request at a specific
 	// version, so the version ACL action applies, not the current-object one.
-	if query.Has("acl") {
+	if query.Has("acl") && !(hasObject && query.Has("tagging")) {
 		versioned := hasObject && query.Get("versionId") != ""
 		switch method {
 		// HEAD has no acl route; it lands on HeadObjectHandler and should
@@ -236,16 +255,6 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 			}
 			return s3_constants.S3_ACTION_DELETE_BUCKET_TAGGING
 		}
-	}
-
-	// GetObjectAttributes (object-level only)
-	// Must be checked before versionId, because GET /bucket/key?attributes&versionId=xyz
-	// is a GetObjectAttributes request, not a GetObjectVersion request
-	if hasObject && query.Has("attributes") && method == http.MethodGet {
-		if query.Get("versionId") != "" {
-			return s3_constants.S3_ACTION_GET_OBJECT_VERSION_ATTRIBUTES
-		}
-		return s3_constants.S3_ACTION_GET_OBJECT_ATTRIBUTES
 	}
 
 	// Versioning operations - distinguish between versionId (specific version) and versions (list versions)
