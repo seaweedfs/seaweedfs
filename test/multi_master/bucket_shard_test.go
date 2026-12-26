@@ -75,9 +75,10 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 		})
 		return resp, err
 	}
+	// a filer names itself with its gRPC port, and a shard may not
 	lease := func(filer string, known uint64) (resp *master_pb.LeaseBucketShardsResponse) {
 		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) (err error) {
-			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer, TableVersion: known})
+			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer + ".28881", TableVersion: known})
 			if err == nil && resp.LeaseMs <= 1000 {
 				err = fmt.Errorf("lease of %d ms", resp.LeaseMs)
 			}
