@@ -735,11 +735,12 @@ func (s *AdminServer) RunPluginJobTypeAPI(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	proposals, err := s.RunPluginDetection(ctx, jobType, clusterContext, req.MaxResults)
+	report, err := s.RunPluginDetectionWithReport(ctx, jobType, clusterContext, req.MaxResults)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	proposals := report.Proposals
 	detectedCount := len(proposals)
 
 	filteredProposals, skippedActiveCount, err := s.FilterPluginProposalsWithActiveJobs(jobType, proposals)
@@ -757,6 +758,7 @@ func (s *AdminServer) RunPluginJobTypeAPI(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"job_type":               jobType,
 		"detected_count":         detectedCount,
+		"detection_error":        report.Complete.GetErrorMessage(),
 		"ready_to_execute_count": len(filteredProposals),
 		"skipped_active_count":   skippedActiveCount,
 		"executed_count":         successCount + errorCount + canceledCount,

@@ -3113,7 +3113,8 @@ templ Plugin(page string, initialJob string, lane string) {
                         '<div>Skipped (Already Active): <strong>' + escapeHtml(String(data.skipped_active_count || 0)) + '</strong></div>' +
                         '<div>Executed: <strong>' + escapeHtml(String(data.executed_count || 0)) + '</strong></div>' +
                         '<div class="text-success">Success: ' + escapeHtml(String(data.success_count || 0)) + '</div>' +
-                        '<div class="text-danger">Errors: ' + escapeHtml(String(data.error_count || 0)) + '</div>';
+                        '<div class="text-danger">Errors: ' + escapeHtml(String(data.error_count || 0)) + '</div>' +
+                        (data.detection_error ? '<div class="text-warning">Detection errors: ' + escapeHtml(String(data.detection_error)) + '</div>' : '');
                     await loadRunHistory(jobType);
                 } catch (e) {
                     notify('Workflow run failed: ' + e.message, 'error');
