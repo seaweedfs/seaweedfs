@@ -112,6 +112,9 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	require.True(t, resp.Conflict)
 	require.Equal(t, f1, resp.Shard.Owner)
 
+	_, err = update(f3, &master_pb.BucketShard{Bucket: "b", Version: first.Version, Owner: f1, Copies: []string{f2, f3}, UpToDate: []string{f3}})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+
 	leased := lease(f1, 0)
 	require.LessOrEqual(t, leased.LeaseMs, int64(10_000))
 	require.Len(t, leased.Shards, 1)

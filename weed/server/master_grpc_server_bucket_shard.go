@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -140,6 +141,10 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		if left := ms.bucketLeases.left(next.FilerGroup, current.Owner); left > 0 {
 			return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
 		}
+	}
+
+	if found && next.Owner == current.Owner && req.Filer != current.Owner && !req.Force && !slices.Equal(next.UpToDate, current.UpToDate) {
+		return nil, status.Errorf(codes.FailedPrecondition, "only %s knows which copies of bucket %s are up to date", current.Owner, next.Bucket)
 	}
 
 	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")
