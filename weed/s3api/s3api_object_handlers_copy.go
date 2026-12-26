@@ -743,26 +743,26 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	var logTsNs int64
 	applyPutObjectACL(r, dstEntry)
 
-	finalizeStarted := false
+	writeAttempted := false
 	finalizeCode := s3a.withObjectWriteLock(dstBucket, dstObject, func() s3err.ErrorCode {
 		if errCode := s3a.recheckTagConditionedPolicyWithLookup(dstPolicyReq, dstBucket, dstObject, "", string(s3_constants.ACTION_WRITE), "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
 	}, func() s3err.ErrorCode {
-		finalizeStarted = true
 		var finalizeErr error
 		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, dstEntry)
+		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
 		return s3err.ErrNone
 	})
 	if finalizeCode != s3err.ErrNone {
-		// The lock or a precondition refused the write before any entry was
-		// attempted, so nothing holds the copied chunks. A failed write keeps
+		// A lock, precondition or format lookup failure precedes any entry
+		// write, so nothing holds the copied chunks. A failed write keeps
 		// them: it can have committed with its answer lost, or still commit.
-		if !finalizeStarted {
+		if !writeAttempted {
 			s3a.deleteCopiedChunks(copiedChunks)
 		}
 		keepAlive.writeError(finalizeCode)
@@ -883,6 +883,8 @@ func copyEntryToTarget(dst, src *filer_pb.Entry) {
 	dst.WormEnforcedAtTsNs = src.WormEnforcedAtTsNs
 }
 
+var errCopyVersionLookup = errors.New("look up destination version format before copy commit")
+
 // finalizeCopyDestination commits the copy's destination entry and returns
 // the filer's stamp of the commit, 0 when the write path does not return one.
 func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry) (versionId string, etag string, logTsNs int64, err error) {
@@ -903,7 +905,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 	case s3_constants.VersioningEnabled:
 		useInvertedFormat, err := s3a.getVersionIdFormat(dstBucket, normalizedObject)
 		if err != nil {
-			return "", "", 0, err
+			return "", "", 0, fmt.Errorf("%w: %w", errCopyVersionLookup, err)
 		}
 		versionId = generateVersionId(useInvertedFormat)
 		glog.V(2).Infof("CopyObjectHandler: creating version %s for destination %s/%s", versionId, dstBucket, normalizedObject)

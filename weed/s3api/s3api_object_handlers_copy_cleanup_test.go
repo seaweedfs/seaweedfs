@@ -224,6 +224,33 @@ func fidsOf(chunks []*filer_pb.FileChunk) []string {
 	return fids
 }
 
+func TestCopyObjectVersionLookupFailureDeletesCopiedChunks(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	s3a, f, copied := copyLeakServer(t, &ambiguousPutFiler{
+		volume: volume, entries: map[string]*filer_pb.Entry{},
+	})
+	s3a.bucketConfigCache.Set(keepAliveDst, &BucketConfig{
+		Name: keepAliveDst, Ownership: s3_constants.OwnershipObjectWriter, Versioning: s3_constants.VersioningEnabled,
+	})
+	// Fail after the data copy but before the destination entry is attempted.
+	copyData := copyObjectData
+	copyObjectData = func(s *S3ApiServer, e *filer_pb.Entry, r *http.Request, sb, db, so, do string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
+		f.mu.Lock()
+		f.lookupFailKey = "/buckets/" + keepAliveDst + "/" + keepAliveObject + s3_constants.VersionsFolder
+		f.lookupErr = status.Error(codes.Internal, "version directory lookup failed")
+		f.mu.Unlock()
+		return copyData(s, e, r, sb, db, so, do)
+	}
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
+	if rr.Code != http.StatusInternalServerError || len(f.conds) != 0 {
+		t.Fatalf("status = %d, create attempts = %d, want 500 before create", rr.Code, len(f.conds))
+	}
+	if got := volume.deleted(); !slices.Equal(slices.Sorted(slices.Values(got)), fidsOf(copied)) {
+		t.Fatalf("deleted chunks = %v, want only the copied chunks %v", got, fidsOf(copied))
+	}
+}
+
 // CopyObject whose destination write fails keeps the chunks it copied and
 // answers the write's error. The write can have committed with its answer
 // lost, or still commit (a transport failure, or a failover replay refused
