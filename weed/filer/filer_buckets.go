@@ -23,8 +23,15 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 
 }
 
-// followsBucketLog reports whether the store gets the changes in the bucket of
-// path from its owner's log, so that events must not make them.
+// bucketLogHas reports whether the store has a change below dir at tsNs from the
+// log of the bucket, so that an event must not make it once more.
+func (f *Filer) bucketLogHas(dir util.FullPath, tsNs int64) bool {
+	store := f.BucketLogStore()
+	bucket := f.DetectBucket(dir)
+	return store != nil && bucket != "" && store.BucketLogHas(bucket, tsNs)
+}
+
+// followsBucketLog reports whether the bucket of path is a copy of its owner's.
 func (f *Filer) followsBucketLog(path util.FullPath) bool {
 	store := f.BucketLogStore()
 	bucket := f.DetectBucket(path)

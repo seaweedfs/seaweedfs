@@ -98,7 +98,10 @@ func TestCopiesFollowTheOwnerOfABucket(t *testing.T) {
 	}
 	writing.Wait()
 	requireSame(filers[0], filers[1:]...)
-	require.Len(t, bucketContents(t, filers[2]), 4000)
+	require.Len(t, bucketContents(t, filers[2]), 4001, "the files, and when the log began")
+	_, err := filers[0].DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/buckets/b", Name: "while0.0"})
+	require.NoError(t, err)
+	requireSame(filers[0], filers[1:]...)
 
 	// another filer goes on, and the former owner follows it
 	master.move(filers[1].option.Host, filers[0].option.Host, filers[2].option.Host)
@@ -106,13 +109,19 @@ func TestCopiesFollowTheOwnerOfABucket(t *testing.T) {
 		require.NoError(t, fs.renewBucketLease(ctx))
 	}
 	write(filers[1], "after")
+	created := &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "while0.0", Attributes: raceFileAttributes()}, NewParentPath: "/buckets/b"}
+	for _, fs := range filers { // an event of the former owner comes late
+		require.NoError(t, fs.filer.Replay(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: created, TsNs: time.Now().Add(-time.Second).UnixNano()}))
+		_, err := fs.filer.Store.FindEntry(ctx, "/buckets/b/while0.0")
+		require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	}
 	requireSame(filers[1], filers[0], filers[2])
 
 	// a bucket that was deleted and made again is not mixed up with the old one
 	require.NoError(t, filers[1].filer.Store.DeleteFolderChildren(ctx, util.FullPath("/buckets/b")))
 	write(filers[1], "again")
 	requireSame(filers[1], filers[0], filers[2])
-	require.Len(t, bucketContents(t, filers[0]), 1)
+	require.Len(t, bucketContents(t, filers[0]), 2)
 }
 
 func TestCopyThatFallsBehind(t *testing.T) {

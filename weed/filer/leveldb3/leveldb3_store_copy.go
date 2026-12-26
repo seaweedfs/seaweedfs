@@ -80,6 +80,18 @@ func (store *LevelDB3Store) FollowsBucketLog(bucket string) bool {
 	return err == nil && last.Term != 0
 }
 
+func (store *LevelDB3Store) BucketLogHas(bucket string, tsNs int64) bool {
+	if store.FollowsBucketLog(bucket) {
+		return true
+	}
+	db, err := store.BucketLog(bucket)
+	if err != nil {
+		return false
+	}
+	began, err := db.LogBegan()
+	return err == nil && began != 0 && uint64(tsNs) >= began
+}
+
 // CopyBucket hands on all that a bucket has, as leveldb_handle.DB.Copy does.
 func (store *LevelDB3Store) CopyBucket(ctx context.Context, bucket string, each func(changes []byte) error) (leveldb_handle.LogRecord, error) {
 	db, err := store.BucketLog(bucket)

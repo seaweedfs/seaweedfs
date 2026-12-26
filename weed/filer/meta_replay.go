@@ -35,7 +35,7 @@ import (
 // local update or by another peer's replay.
 func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 	inBucket := util.FullPath(resp.Directory)
-	if f.followsBucketLog(inBucket) {
+	if f.bucketLogHas(inBucket, eventMutationTsNs(resp)) {
 		return nil
 	}
 	defer func() {

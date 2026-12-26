@@ -279,7 +279,7 @@ func TestChangeLogAfterAFailedWrite(t *testing.T) {
 			}
 			stored := map[string]bool{}
 			for key := range contents(t, db) {
-				if !strings.HasPrefix(key, string(logPrefix)) {
+				if !strings.HasPrefix(key, string(logPrefix)) && key != string(logBeganKey) {
 					stored[key] = true
 				}
 			}

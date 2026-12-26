@@ -217,6 +217,9 @@ type BucketLogStore interface {
 	// FollowsBucketLog reports whether the bucket is such a copy, and refuses
 	// other changes.
 	FollowsBucketLog(bucket string) bool
+	// BucketLogHas reports whether a change to the bucket at tsNs is in the log
+	// of this filer or of the owner it follows, or was lost with a former owner.
+	BucketLogHas(bucket string, tsNs int64) bool
 }
 
 type kvPathKey struct{}

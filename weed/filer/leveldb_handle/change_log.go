@@ -24,6 +24,8 @@ var (
 
 	// shorter than any key of a store, which starts with a 16-byte hash or id
 	logPrefix = []byte("\x00log")
+	// position of the first record since a change that was not logged
+	logBeganKey = []byte("\x00began")
 )
 
 const (
@@ -196,6 +198,9 @@ func (d *DB) writeNextRecord(wo *opt.WriteOptions, next func(last LogRecord) (Lo
 			}
 		}
 		batch.Put(logKey(record.Position), record.value())
+		if last.Term == 0 && record.Term != 0 {
+			batch.Put(logBeganKey, binary.BigEndian.AppendUint64(nil, record.Position))
+		}
 		if err := db.Write(batch, wo); err != nil {
 			d.log.lastOf = nil // it may be stored all the same
 			return err
@@ -224,6 +229,22 @@ func (d *DB) ApplyLog(record LogRecord, wo *opt.WriteOptions) error {
 		tried = true
 		return record, nil
 	})
+}
+
+// LogBegan returns the time in ns from which on the db, or the one it is a copy
+// of, has logged every change, and 0 if the last one was not logged.
+func (d *DB) LogBegan() (uint64, error) {
+	if last, err := d.LastLog(); err != nil || last.Term == 0 {
+		return 0, err
+	}
+	value, err := d.Get(logBeganKey, nil)
+	if err != nil {
+		return 0, err
+	}
+	if len(value) != 8 {
+		return 0, fmt.Errorf("bad start of the change log %x", value)
+	}
+	return binary.BigEndian.Uint64(value), nil
 }
 
 // ReadLog hands on the records after one that the reader has, until each
