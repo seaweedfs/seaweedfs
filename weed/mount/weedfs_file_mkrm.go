@@ -1034,17 +1034,22 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	go func() {
 		defer wfs.asyncCreates.Add(-1)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
+		inode := requestEntry.GetAttributes().GetInode()
 		// Held against a rename of the directory, as by the call that made the
 		// node, through the retries: they go where the first attempt went.
 		now, unlock, st := wfs.lockCreateDir(dirInode, requestEntry.Name)
 		for st == fuse.EAGAIN { // renamed again and again meanwhile
 			now, unlock, st = wfs.lockCreateDir(dirInode, requestEntry.Name)
 		}
+		exclusive := false
 		if st == fuse.OK {
 			if moved := now.Child(requestEntry.Name); moved != entryPath {
-				// The filer moved the directory without the node: it moves here.
-				wfs.inodeToPath.MovePath(entryPath, moved, requestEntry.GetAttributes().GetInode())
-				dirFullPath, entryPath = now, moved
+				// The filer moved the directory without the node, so a file
+				// at the new name is another's.
+				if held, taken := wfs.inodeToPath.GetInode(moved); !taken || held == inode {
+					wfs.inodeToPath.MovePath(entryPath, moved, inode)
+				}
+				dirFullPath, entryPath, exclusive = now, moved, true
 			}
 		} else { // the kernel forgot it: held by the name it had
 			unlock, _ = filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", entryPath)
@@ -1056,9 +1061,16 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			Entry:                    requestEntry,
 			Signatures:               []int32{wfs.signature},
 			SkipCheckParentDirectory: true,
+			OExcl:                    exclusive,
 		}
-		err := retryMetadataFlush(context.Background(), func() error {
-			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
+		var answerLost atomic.Bool
+		err := retryMetadataFlushIf(context.Background(), func() error {
+			resp, createErr := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+			if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
+				if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, requestEntry); stored != nil {
+					resp, createErr = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirFullPath, stored, tsNs)}, nil
+				}
+			}
 			if createErr != nil {
 				return createErr
 			}
@@ -1071,13 +1083,17 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 				wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 			}
 			return nil
+		}, func(err error) bool {
+			return !errors.Is(err, filer_pb.ErrEntryAlreadyExists)
 		}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 			glog.Warningf("async createFile %s: retrying (attempt %d/%d) after %v: %v",
 				entryPath, nextAttempt, totalAttempts, backoff, err)
 		})
 		if err != nil {
-			glog.Errorf("async createFile %s: failed after retries: %v — removing local entry", entryPath, err)
-			wfs.metaCache.DeleteEntry(context.Background(), entryPath)
+			glog.Errorf("async createFile %s: %v — removing local entry", entryPath, err)
+			if cached, _, findErr := wfs.metaCache.FindEntry(context.Background(), entryPath); findErr == nil && cached.Attr.Inode == inode {
+				wfs.metaCache.DeleteEntry(context.Background(), entryPath)
+			}
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 		}
 	}()

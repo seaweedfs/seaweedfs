@@ -260,3 +260,38 @@ func TestWritebackCreateFollowsItsDirectoryRename(t *testing.T) {
 		t.Errorf("node path = %q, %v; want /checkpoints/run.done/new", path, st)
 	}
 }
+
+// A file that took the name in the renamed directory before the background
+// create got there stays: the create does not replace it, here or at the filer.
+func TestWritebackCreateFollowingARenameKeepsAnotherFile(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	node := wfs.inodeToPath.Lookup("/checkpoints/run/new", 1, false, false, 0, true)
+	arrived, release := fake.holdRename(t)
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	waitFor(t, "the rename reaching the filer", arrived)
+	wfs.asyncCreateEntry("/checkpoints/run", &filer_pb.Entry{
+		Name:       "new",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Crtime: 1, Inode: node},
+	})
+	other := wfs.inodeToPath.Lookup("/checkpoints/run.done/new", 2, false, false, 0, true)
+	fake.mu.Lock()
+	fake.entries["/checkpoints/run.done/new"] = &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}
+	fake.mu.Unlock()
+	release()
+	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	for deadline := time.Now().Add(5 * time.Second); wfs.asyncCreates.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the background create did not finish")
+		}
+	}
+	if stored := fake.stored("/checkpoints/run.done/new"); stored.GetAttributes().GetInode() != other || fake.stored("/checkpoints/run/new") != nil {
+		t.Fatalf("the create replaced the other file (writes %+v)", fake.recorded())
+	}
+	if inode, found := wfs.inodeToPath.GetInode("/checkpoints/run.done/new"); !found || inode != other {
+		t.Errorf("/checkpoints/run.done/new = %d, %v; want the other file %d", inode, found, other)
+	}
+}

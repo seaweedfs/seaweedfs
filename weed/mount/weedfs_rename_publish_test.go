@@ -121,6 +121,9 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	if s.failCreate != nil {
 		return nil, s.failCreate
 	}
+	if r.OExcl && s.entries[p] != nil {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
