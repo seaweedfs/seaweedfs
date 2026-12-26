@@ -327,7 +327,7 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
 			return
 		}
-		if err := fs.completeTusUpload(fs.withHTTPForwardAuthContext(ctx, r), session); err != nil {
+		if err := fs.completeTusUpload(ctx, session); err != nil {
 			fs.deleteTusSession(ctx, uploadID)
 			glog.Errorf("Failed to complete TUS upload: %v", err)
 			writeTusCompleteError(w, err)
@@ -492,7 +492,7 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 		session.Offset += partial.Size
 	}
 
-	if err := fs.completeTusUpload(fs.withHTTPForwardAuthContext(ctx, r), session); err != nil {
+	if err := fs.completeTusUpload(ctx, session); err != nil {
 		fs.deleteTusSession(ctx, uploadID)
 		releaseClaims()
 		glog.Errorf("Failed to complete TUS concatenation: %v", err)
@@ -588,7 +588,7 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 			return
 		}
 
-		if err := fs.completeTusUpload(fs.withHTTPForwardAuthContext(ctx, r), session); err != nil {
+		if err := fs.completeTusUpload(ctx, session); err != nil {
 			glog.Errorf("Failed to complete TUS upload: %v", err)
 			writeTusCompleteError(w, err)
 			return

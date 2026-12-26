@@ -35,6 +35,7 @@ type bucketShardTable struct {
 	version  uint64
 	shards   map[string]*master_pb.BucketShard
 	leaseEnd time.Time
+	refused  bool // the master has shards that this filer may not read
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
@@ -55,6 +56,18 @@ func (t *bucketShardTable) owners() (owners []pb.ServerAddress) {
 		}
 	}
 	return owners
+}
+
+func (t *bucketShardTable) refuse(refused bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.refused = refused
+}
+
+func (t *bucketShardTable) isRefused() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.refused
 }
 
 func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, asked time.Time) {
@@ -93,6 +106,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			Filer:        string(fs.option.Host),
 			TableVersion: version,
 		})
+		t.refuse(status.Code(err) == codes.PermissionDenied)
 		if err != nil {
 			return err
 		}
@@ -107,7 +121,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 func (fs *FilerServer) startBucketLease(ctx context.Context) {
 	for {
 		err := fs.renewBucketLease(ctx)
-		if code := status.Code(err); err == nil || code == codes.Unimplemented || code == codes.FailedPrecondition || code == codes.PermissionDenied {
+		if code := status.Code(err); err == nil || code == codes.Unimplemented || code == codes.FailedPrecondition {
 			break
 		}
 		glog.Warningf("%s cannot read the bucket shards: %v; retrying", fs.option.Host, err)
@@ -145,14 +159,15 @@ func (fs *FilerServer) ownedElsewhere(path util.FullPath) bool {
 	return owner != "" && !owner.Equals(fs.option.Host)
 }
 
-// createEntryAtOwner is CreateEntry on the filer that owns the bucket.
+// createEntryAtOwner is CreateEntry on the filer that owns the bucket. The
+// caller has authorized the entry and its chunks.
 func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entry, maxFilenameLength uint32) error {
 	return fs.atBucketOwner(ctx, entry.FullPath, func() error {
 		return fs.filer.CreateEntry(ctx, entry, nil, false, false, nil, false, maxFilenameLength)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
-			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
+			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
 		})
 	})
 }
@@ -166,7 +181,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 	deadline := time.Now().Add(notWriteOwnerRetryLimit)
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		shard, leased, version := fs.bucketShards.get(bucket)
-		if bucket == "" || shard == nil && !isForwarded {
+		if bucket == "" || shard == nil && !isForwarded && !fs.bucketShards.isRefused() {
 			return here()
 		}
 		owner := pb.ServerAddress(shard.GetOwner())
@@ -178,7 +193,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		if !isOwner && isForwarded && version >= forwarded {
 			return err
 		}
-		if !isOwner && !isForwarded {
+		if shard != nil && !isOwner && !isForwarded {
 			sendCtx := ctx
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
 				sendCtx = withCallerAuthContext(ctx)
@@ -245,13 +260,14 @@ func (fs *FilerServer) requestPath(req any) (common util.FullPath) {
 	return common
 }
 
-// findEntryAtOwner is FindEntry on the filer that owns the bucket.
+// findEntryAtOwner is FindEntry on the filer that owns the bucket. The caller
+// has authorized what it needs the entry for.
 func (fs *FilerServer) findEntryAtOwner(ctx context.Context, path util.FullPath) (entry *filer.Entry, err error) {
 	err = fs.atBucketOwner(ctx, path, func() (err error) {
 		entry, err = fs.filer.FindEntry(ctx, path)
 		return err
 	}, func(ctx context.Context, owner pb.ServerAddress) (err error) {
-		entry, err = fs.lookupEntryAt(ctx, owner, path)
+		entry, err = fs.lookupEntryAt(fs.peerContext(ctx), owner, path)
 		return err
 	})
 	return entry, err
@@ -297,35 +313,63 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 	if _, isForwarded := forwardedShardVersion(ctx); isForwarded && !isHere {
 		return nil, filer.ErrKvNotFound
 	}
-	if !isHere {
-		if value, err := fs.linkRecordElsewhere(ctx, key); err != nil || len(value) > 0 || shard != nil {
+	if isHere {
+		var value []byte
+		err = fs.atBucketOwner(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(bucket), func() (err error) {
+			value, err = fs.filer.Store.KvGet(ctx, key)
+			return err
+		}, func(ctx context.Context, owner pb.ServerAddress) (err error) {
+			value, err = fs.linkRecordElsewhere(ctx, key, []pb.ServerAddress{owner})
 			if err == nil && len(value) == 0 {
 				err = filer.ErrKvNotFound
 			}
-			return value, err
-		}
+			return err
+		})
+		return value, err
 	}
-	return fs.filer.Store.KvGet(ctx, key)
+	if bucket != "" && shard == nil {
+		return fs.filer.Store.KvGet(ctx, key)
+	}
+	owners := fs.bucketShards.owners()
+	if shard != nil {
+		owners = []pb.ServerAddress{pb.ServerAddress(shard.Owner)}
+	}
+	value, err := fs.linkRecordElsewhere(ctx, key, owners)
+	if len(value) > 0 || shard != nil {
+		if err == nil && len(value) == 0 {
+			err = filer.ErrKvNotFound
+		}
+		return value, err
+	}
+	value, localErr := fs.filer.Store.KvGet(ctx, key)
+	if err != nil && errors.Is(localErr, filer.ErrKvNotFound) {
+		return nil, err
+	}
+	return value, localErr
 }
 
-// linkRecordElsewhere asks the other owners of buckets for the record of a hard
-// link, nil when none has it.
-func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte) (value []byte, err error) {
-	for _, owner := range fs.bucketShards.owners() {
+// linkRecordElsewhere asks the owners for the record of a hard link, nil when
+// none has it. A filer that cannot be reached fails the read only if no other
+// one has the record.
+func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte, owners []pb.ServerAddress) (value []byte, err error) {
+	for _, owner := range owners {
 		if owner.Equals(fs.option.Host) {
 			continue
 		}
-		err = pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvGet(withForwardedShardVersion(withCallerAuthContext(ctx), 0), &filer_pb.KvGetRequest{Key: key})
+		askErr := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.KvGet(withForwardedShardVersion(fs.peerContext(ctx), 0), &filer_pb.KvGetRequest{Key: key})
 			value = resp.GetValue()
 			if err == nil && resp.GetError() != "" {
 				err = errors.New(resp.Error)
 			}
 			return err
 		})
-		if err != nil || len(value) > 0 {
-			return value, err
+		if askErr == nil && len(value) > 0 {
+			return value, nil
+		}
+		if err == nil {
+			err = askErr
 		}
 	}
-	return nil, nil
+	return nil, err
 }

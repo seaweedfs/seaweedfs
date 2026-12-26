@@ -10,6 +10,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
@@ -97,5 +99,21 @@ func TestBucketLeases(t *testing.T) {
 	leases.lead(2)
 	if left := leases.left("", "f2"); left < bucketLeaseDuration-time.Second {
 		t.Fatalf("a new leader waits only %v", left)
+	}
+}
+
+func TestRefusedFilerLearnsWhetherThereAreBucketShards(t *testing.T) {
+	r, _ := newInmemRaftLeader(t, "m1")
+	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	topo.HashicorpRaft = r
+	ms := &MasterServer{Topo: topo, guard: security.NewGuard([]string{"10.0.0.1"}, "", 0, "", 0, "", "")}
+	ctx, req := ctxFromHost("10.13.37.66"), &master_pb.LeaseBucketShardsRequest{Filer: "f1"}
+	resp, err := ms.LeaseBucketShards(ctx, req)
+	if err != nil || resp.LeaseMs != 0 || resp.TableVersion != 0 {
+		t.Fatalf("without shards: %v, %v", resp, err)
+	}
+	topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Owner: "f2"}})
+	if _, err = ms.LeaseBucketShards(ctx, req); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("with a shard: %v", err)
 	}
 }

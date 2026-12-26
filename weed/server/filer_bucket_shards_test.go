@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,13 +13,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -29,11 +34,15 @@ type shardMaster struct {
 	version uint64
 	owner   string
 	leaseMs int64
+	refuse  bool
 }
 
 func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.refuse {
+		return nil, status.Error(codes.PermissionDenied, "not on the whitelist")
+	}
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: m.leaseMs, TableVersion: m.version}
 	if m.owner != "" {
 		resp.Shards = []*master_pb.BucketShard{{Bucket: "b", Version: m.version, Owner: m.owner}}
@@ -129,6 +138,21 @@ func TestRequestsFollowTheOwnerOfABucket(t *testing.T) {
 	require.Same(t, b, by, "the bucket has no owner any more")
 }
 
+func TestNoBucketIsServedWhileTheMasterRefuses(t *testing.T) {
+	fs := newShardTestFiler(t, "127.0.0.1:1")
+	served := func(path util.FullPath) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		return fs.atBucketOwner(ctx, path, func() error { return nil }, nil)
+	}
+	require.NoError(t, served("/buckets/b/f"))
+	fs.bucketShards.refuse(true)
+	require.Error(t, served("/buckets/b/f"))
+	require.NoError(t, served("/etc/f"))
+	fs.bucketShards.refuse(false)
+	require.NoError(t, served("/buckets/b/f"))
+}
+
 func TestRequestPath(t *testing.T) {
 	fs := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore())}
 	fs.filer.DirBucketsPath = "/buckets"
@@ -190,4 +214,168 @@ func TestProxyKeepsTheOwnersHeaders(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusTeapot, recorder.Code)
 	require.Equal(t, []string{"*"}, recorder.Header().Values("Access-Control-Allow-Origin"))
+}
+
+func TestReadOnlyPortSendsOnlyReadsToTheOwner(t *testing.T) {
+	var sent []string
+	owner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, r.Method)
+	}))
+	defer owner.Close()
+	fs := &FilerServer{
+		filer:      newRenameTestFiler(t, newRenameTestStore()),
+		filerGuard: security.NewGuard(nil, "", 0, "", 0, "", ""),
+		option:     &FilerOption{Host: "127.0.0.1:1"},
+	}
+	fs.filer.DirBucketsPath = "/buckets"
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{"b": {Bucket: "b", Version: 1, Owner: strings.TrimPrefix(owner.URL, "http://")}}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodGet} {
+		recorder := httptest.NewRecorder()
+		fs.readonlyFilerHandler(recorder, httptest.NewRequest(method, "/buckets/b/f", nil))
+		if method != http.MethodGet {
+			require.Equal(t, http.StatusMethodNotAllowed, recorder.Code, method)
+		}
+	}
+	require.Equal(t, []string{http.MethodGet}, sent)
+}
+
+type linkRecordFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	value  []byte
+	tokens []string
+}
+
+func (f *linkRecordFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.tokens = append(f.tokens, metadata.ValueFromIncomingContext(ctx, "authorization")...)
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}, nil
+}
+
+func (f *linkRecordFiler) CreateEntry(ctx context.Context, _ *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.tokens = append(f.tokens, metadata.ValueFromIncomingContext(ctx, "authorization")...)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *linkRecordFiler) KvGet(ctx context.Context, _ *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	f.tokens = append(f.tokens, metadata.ValueFromIncomingContext(ctx, "authorization")...)
+	return &filer_pb.KvGetResponse{Value: f.value}, nil
+}
+
+func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, &linkRecordFiler{value: []byte("record")})
+	go server.Serve(listener)
+	defer server.Stop()
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadPort := dead.Addr().(*net.TCPAddr).Port
+	dead.Close()
+
+	store := newRenameTestStore()
+	store.kv = map[string][]byte{}
+	fs := &FilerServer{
+		filer:          newRenameTestFiler(t, store),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		option:         &FilerOption{Host: "127.0.0.1:1"},
+	}
+	fs.filer.DirBucketsPath = "/buckets"
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
+		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
+		"c": {Bucket: "c", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:3", deadPort))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for range 32 {
+		value, err := fs.linkRecordAtOwner(ctx, filer.NewHardLinkId())
+		require.NoError(t, err)
+		require.Equal(t, "record", string(value))
+	}
+
+	// a record outside every bucket is read here while an owner is down
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{"c": fs.bucketShards.shards["c"]}
+	local := filer.NewHardLinkId()
+	require.NoError(t, fs.filer.Store.KvPut(ctx, local, []byte("local")))
+	value, err := fs.linkRecordAtOwner(ctx, local)
+	require.NoError(t, err)
+	require.Equal(t, "local", string(value))
+	_, err = fs.linkRecordAtOwner(ctx, filer.NewHardLinkId())
+	require.Error(t, err, "a record no filer has, while one owner cannot be asked")
+}
+
+type metadataFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (metadataFiler) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataRequest, stream filer_pb.SeaweedFiler_TraverseBfsMetadataServer) error {
+	mode := metadata.ValueFromIncomingContext(stream.Context(), filer_pb.TraverseModeHeaderKey)
+	return stream.SendHeader(metadata.MD{filer_pb.TraverseModeHeaderKey: mode})
+}
+
+func (metadataFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, "7"))
+	return nil
+}
+
+func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, metadataFiler{})
+	go server.Serve(listener)
+	defer server.Stop()
+
+	fs := newShardTestFiler(t, "127.0.0.1:1")
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
+		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		traverse, err := client.TraverseBfsMetadata(metadata.AppendToOutgoingContext(ctx, filer_pb.TraverseModeHeaderKey, "asked"), &filer_pb.TraverseBfsMetadataRequest{Directory: "/buckets/b"})
+		require.NoError(t, err)
+		header, err := traverse.Header()
+		require.NoError(t, err)
+		require.Equal(t, []string{"asked"}, header.Get(filer_pb.TraverseModeHeaderKey))
+
+		list, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: "/buckets/b"})
+		require.NoError(t, err)
+		_, err = list.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, []string{"7"}, list.Trailer().Get(filer_pb.ListSnapshotTsNsTrailerKey))
+		return nil
+	}))
+}
+
+// The token of a scoped caller, or of an HTTP one, may not allow these calls.
+func TestOwnerIsAskedAsAFiler(t *testing.T) {
+	owner := &linkRecordFiler{value: []byte("record")}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, owner)
+	go server.Serve(listener)
+	defer server.Stop()
+
+	fs := newShardTestFiler(t, "127.0.0.1:1")
+	fs.filerGuard = security.NewGuard(nil, "filer-key", 10, "", 0, "", "")
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
+		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", "Bearer caller"))
+	_, err = fs.scopeFindEntry(ctx, "/buckets/b")
+	require.NoError(t, err)
+	_, err = fs.scopeKvGet(ctx, filer.NewHardLinkId())
+	require.NoError(t, err)
+	require.NoError(t, fs.createEntryAtOwner(ctx, &filer.Entry{FullPath: "/buckets/b/f"}, 255))
+	require.Len(t, owner.tokens, 3)
+	for _, token := range owner.tokens {
+		require.True(t, strings.HasPrefix(token, "Bearer ") && token != "Bearer caller", token)
+	}
 }
