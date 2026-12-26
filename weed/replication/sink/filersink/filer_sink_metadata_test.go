@@ -456,6 +456,31 @@ func TestCatchUpMetadataKeepsLockMark(t *testing.T) {
 	}
 }
 
+// A destination that refuses this writer's update of a protected copy keeps
+// the copy as it is, and the event is done: retrying would be refused again.
+func TestCreateEntryRefusedMetadataUpdateKeepsCopy(t *testing.T) {
+	now := time.Now().Unix()
+	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+7*day)
+	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+8*day)
+	for _, tt := range []struct {
+		code    codes.Code
+		wantErr bool
+	}{
+		{codes.PermissionDenied, false},
+		{codes.FailedPrecondition, true},
+	} {
+		fs, dst, _ := metadataSink(t, existing, incoming)
+		dst.updateCode.Store(uint32(tt.code))
+		err := fs.CreateEntry("/buckets/b/o.versions/v_1", incoming, nil)
+		if (err != nil) != tt.wantErr {
+			t.Fatalf("%v: CreateEntry error %v, want error %v", tt.code, err, tt.wantErr)
+		}
+		if dst.updates.Load() != 1 || dst.creates.Load() != 0 {
+			t.Fatalf("%v: want one refused update and no copy: creates %d updates %d", tt.code, dst.creates.Load(), dst.updates.Load())
+		}
+	}
+}
+
 // A chunk the source stored again under a new file id, with the same bytes, as
 // a restore from another copy does: the copy keeps its chunk, which now names
 // the new file id as its source, and nothing is copied.

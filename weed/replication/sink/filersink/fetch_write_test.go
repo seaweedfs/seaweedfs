@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -661,6 +663,8 @@ type recordingFilerServer struct {
 	// lastSignatures are the signatures of the last create or update
 	lastSignatures atomic.Pointer[[]int32]
 	lastCondition  atomic.Pointer[filer_pb.WriteCondition]
+	// updateCode, when not OK, is the code UpdateEntry refuses with
+	updateCode atomic.Uint32
 }
 
 func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -682,6 +686,9 @@ func (s *recordingFilerServer) UpdateEntry(ctx context.Context, req *filer_pb.Up
 	s.lastUpdate.Store(req.Entry)
 	s.lastSignatures.Store(&req.Signatures)
 	s.lastCondition.Store(req.Condition)
+	if code := codes.Code(s.updateCode.Load()); code != codes.OK {
+		return nil, status.Error(code, "refused")
+	}
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
