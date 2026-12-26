@@ -295,3 +295,42 @@ func TestWritebackCreateFollowingARenameKeepsAnotherFile(t *testing.T) {
 		t.Errorf("/checkpoints/run.done/new = %d, %v; want the other file %d", inode, found, other)
 	}
 }
+
+// A file another client put at the name in the renamed directory, one the
+// table does not know, refuses the background create there. The node then
+// gives the name up, or a lookup of that file would be answered with it.
+func TestWritebackCreateRefusedAfterARenameGivesTheNameUp(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	node := wfs.inodeToPath.Lookup("/checkpoints/run/new", 1, false, false, 0, true)
+	arrived, release := fake.holdRename(t)
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	waitFor(t, "the rename reaching the filer", arrived)
+	wfs.asyncCreateEntry("/checkpoints/run", &filer_pb.Entry{
+		Name:       "new",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Crtime: 1, Inode: node},
+	})
+	const other = 987654321
+	fake.mu.Lock()
+	fake.entries["/checkpoints/run.done/new"] = &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}
+	fake.mu.Unlock()
+	release()
+	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	for deadline := time.Now().Add(5 * time.Second); wfs.asyncCreates.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the background create did not finish")
+		}
+	}
+	if stored := fake.stored("/checkpoints/run.done/new"); stored.GetAttributes().GetInode() != other {
+		t.Fatalf("the create replaced the other file (writes %+v)", fake.recorded())
+	}
+	if inode, found := wfs.inodeToPath.GetInode("/checkpoints/run.done/new"); found && inode == node {
+		t.Errorf("the refused node still has /checkpoints/run.done/new")
+	}
+	if got := wfs.inodeToPath.Lookup("/checkpoints/run.done/new", 2, false, false, other, true); got == node {
+		t.Errorf("a lookup of the other file is answered with the refused node %d", node)
+	}
+}

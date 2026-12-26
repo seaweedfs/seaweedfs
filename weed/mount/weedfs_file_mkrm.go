@@ -1092,6 +1092,10 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			if cached, _, findErr := wfs.metaCache.FindEntry(context.Background(), entryPath); findErr == nil && cached.Attr.Inode == inode {
 				wfs.metaCache.DeleteEntry(context.Background(), entryPath)
 			}
+			// The file the filer has at the new name is another's.
+			if exclusive && errors.Is(err, filer_pb.ErrEntryAlreadyExists) && wfs.inodeToPath.RemovePathOf(inode, entryPath) {
+				wfs.invalidateKernelEntrySoon(entryPath)
+			}
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 		}
 	}()
