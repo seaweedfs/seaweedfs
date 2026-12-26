@@ -557,6 +557,7 @@ func TestCreateOfAFileSentAndRenamedWhileLookedFor(t *testing.T) {
 
 // A create that lost the name to the event is over when its caller gave up.
 func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
+	endInterrupted(t, 0)
 	for what, flags := range map[string]uint32{"deferred": syscall.O_TRUNC, "exclusive": syscall.O_EXCL} {
 		t.Run(what, func(t *testing.T) {
 			r := newLateRename(t, false)
@@ -580,6 +581,7 @@ func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
 // An SSE-S3 create given up on once an event took its name rolls its placeholder
 // back, so that the name can be created again.
 func TestInterruptedCSISSES3CreateRollsBack(t *testing.T) {
+	endInterrupted(t, 0)
 	wfs, filer, _ := newCSISSES3TestMount(t)
 	const path = util.FullPath("/buckets/b/pvc1/ghost.txt")
 	cancel := make(chan struct{})

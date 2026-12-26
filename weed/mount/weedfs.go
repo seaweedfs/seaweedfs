@@ -852,17 +852,31 @@ func (wfs *WFS) Init(server *fuse.Server) {
 	wfs.lateAttrReplies = serverTakesLateAttrReply(server)
 }
 
-// ctxFromCancel bridges a FUSE request's interrupt channel into a context so
-// metadata lookups can abandon a stalled filer call when the kernel has given
-// up on the operation.
+// interruptGrace is how long an interrupted request may go on, see ctxFromCancel.
+var interruptGrace = 5 * time.Second
+
+// ctxFromCancel bridges a FUSE request's interrupt channel into a context, so
+// that a request stuck in a stalled filer call ends once its program has been
+// interrupted. That can be any signal, also one that the program handles and
+// goes on after: a child has exited, a timer has run out, the terminal has a new
+// size. Most file operations are not documented to fail with EINTR, and few
+// programs try them again. So the request has interruptGrace to finish first.
 func ctxFromCancel(cancel <-chan struct{}) (context.Context, context.CancelFunc) {
 	ctx, cancelFunc := context.WithCancel(context.Background())
 	if cancel == nil {
 		return ctx, cancelFunc
 	}
+	grace := interruptGrace
 	go func() {
 		select {
 		case <-cancel:
+		case <-ctx.Done():
+			return
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
 			cancelFunc()
 		case <-ctx.Done():
 		}
