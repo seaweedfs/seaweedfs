@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -129,6 +131,44 @@ func TestManualDetectionSkipDoesNotChangeScheduledStatus(t *testing.T) {
 	activities := p.ListActivities("vacuum", 10)
 	require.Len(t, activities, 1)
 	require.Equal(t, "skipped", activities[0].Stage)
+}
+
+// A detection that proposes jobs beside an item it could not read succeeds,
+// and the admin log still names the item.
+func TestDetectionLogsWhatItCouldNotRead(t *testing.T) {
+	const unreadable = "table tb/ns/broken: invalid channel state"
+	for _, tc := range []struct {
+		name     string
+		complete *plugin_pb.DetectionComplete
+		want     string
+	}{
+		{"failed", &plugin_pb.DetectionComplete{ErrorMessage: unreadable}, "Plugin detection failed job_type=vacuum: " + unreadable},
+		{"succeeded with an error", &plugin_pb.DetectionComplete{Success: true, ErrorMessage: unreadable, TotalProposals: 1}, "Plugin detection failed in part job_type=vacuum: " + unreadable},
+		{"succeeded", &plugin_pb.DetectionComplete{Success: true, TotalProposals: 1}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := New(Options{})
+			require.NoError(t, err)
+			defer p.Shutdown()
+			tc.complete.JobType = "vacuum"
+
+			logged, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+			require.NoError(t, err)
+			defer logged.Close()
+			stderr := os.Stderr
+			os.Stderr = logged
+			p.handleDetectionComplete("worker-a", tc.complete)
+			os.Stderr = stderr
+
+			got, err := os.ReadFile(logged.Name())
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Empty(t, string(got))
+			} else {
+				require.Contains(t, string(got), tc.want)
+			}
+		})
+	}
 }
 
 func TestPrefetchRefreshesSavedDescriptorFromReconnectingWorker(t *testing.T) {

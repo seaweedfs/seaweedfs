@@ -153,9 +153,10 @@ func (h *TopicTableHandler) Detect(ctx context.Context, request *plugin_pb.RunDe
 	if err := sender.SendProposals(&plugin_pb.DetectionProposals{JobType: topicTableJobType, Proposals: proposals, HasMore: hasMore}); err != nil {
 		return err
 	}
+	// the admin drops the proposals of a failed detection
 	return sender.SendComplete(&plugin_pb.DetectionComplete{
 		JobType:        topicTableJobType,
-		Success:        len(scanErrors) == 0,
+		Success:        len(scanErrors) == 0 || len(proposals) > 0,
 		ErrorMessage:   strings.Join(scanErrors, "; "),
 		TotalProposals: int32(len(proposals)),
 	})

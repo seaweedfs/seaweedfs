@@ -204,9 +204,10 @@ func (h *RowIngestHandler) Detect(ctx context.Context, request *plugin_pb.RunDet
 	if err := sender.SendProposals(&plugin_pb.DetectionProposals{JobType: rowIngestJobType, Proposals: proposals, HasMore: hasMore}); err != nil {
 		return err
 	}
+	// the admin drops the proposals of a failed detection
 	return sender.SendComplete(&plugin_pb.DetectionComplete{
 		JobType:        rowIngestJobType,
-		Success:        len(scanErrors) == 0,
+		Success:        len(scanErrors) == 0 || len(proposals) > 0,
 		ErrorMessage:   strings.Join(scanErrors, "; "),
 		TotalProposals: int32(len(proposals)),
 	})

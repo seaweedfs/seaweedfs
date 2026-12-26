@@ -115,9 +115,13 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 			return err
 		}
 	}
+	for _, readErr := range readErrors {
+		_ = sender.SendActivity(pluginworker.BuildDetectorActivity("scan_error", readErr, nil))
+	}
+	// the admin drops the proposals of a failed detection
 	return sender.SendComplete(&plugin_pb.DetectionComplete{
 		JobType:        jobType,
-		Success:        len(readErrors) == 0,
+		Success:        len(readErrors) == 0 || len(proposals) > 0,
 		ErrorMessage:   strings.Join(readErrors, "; "),
 		TotalProposals: int32(len(proposals)),
 	})
