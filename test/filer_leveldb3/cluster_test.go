@@ -37,7 +37,7 @@ type process struct {
 	done chan struct{}
 }
 
-// cluster is a master, a volume server and filers, each on its own leveldb3
+// cluster is a master, a volume server and filers, each on its own leveldb
 // store. Every request goes to the next filer.
 type cluster struct {
 	t      *testing.T
@@ -57,11 +57,11 @@ type filerNode struct {
 	args                    []string
 }
 
-func startCluster(t *testing.T) *cluster {
-	return startFilers(t, 1)
+func startCluster(t *testing.T, store string) *cluster {
+	return startFilers(t, store, 1)
 }
 
-func startFilers(t *testing.T, filers int) *cluster {
+func startFilers(t *testing.T, store string, filers int) *cluster {
 	weed, err := framework.FindOrBuildWeedBinary()
 	require.NoError(t, err)
 	c := &cluster{t: t, weed: weed, dir: t.TempDir(), next: &atomic.Uint32{}}
@@ -89,10 +89,10 @@ func startFilers(t *testing.T, filers int) *cluster {
 	for i := range filers {
 		n := &filerNode{name: names[2+2*i], address: "127.0.0.1:" + port(2+2*i), s3: "127.0.0.1:" + port(3+2*i),
 			grpc: "127.0.0.1:" + strconv.Itoa(ports[2+2*i]+testutil.GrpcPortOffset)}
-		config, store := filepath.Join(c.dir, n.name+".config"), filepath.Join(c.dir, n.name+".store")
+		config, dir := filepath.Join(c.dir, n.name+".config"), filepath.Join(c.dir, n.name+".store")
 		require.NoError(t, os.MkdirAll(config, 0o755))
-		require.NoError(t, os.MkdirAll(store, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"), []byte(fmt.Sprintf("[leveldb3]\nenabled = true\ndir = %q\n", store)), 0o644))
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"), []byte(fmt.Sprintf("[%s]\nenabled = true\ndir = %q\n", store, dir)), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(config, "security.toml"), nil, 0o644))
 		n.args = []string{"-config_dir=" + config, "filer", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port=" + port(2+2*i), "-master=" + c.master,
 			"-s3", "-s3.port=" + port(3+2*i), "-s3.config=" + s3Config, "-s3.port.iceberg=0", "-s3.port.lance=0"}

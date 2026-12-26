@@ -39,10 +39,10 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 	if err != nil || bucket == DEFAULT {
 		return db, bucket, err
 	}
-	if _, err = store.get(ctx, db, bucket, record); err != leveldb.ErrNotFound {
+	if _, err = store.Get(ctx, db, record); err != leveldb.ErrNotFound {
 		return db, bucket, err
 	}
-	if _, err = store.get(ctx, defaultDB, DEFAULT, record); err == nil {
+	if _, err = store.Get(ctx, defaultDB, record); err == nil {
 		return defaultDB, DEFAULT, nil
 	}
 	if err == leveldb.ErrNotFound {
@@ -56,7 +56,7 @@ func (store *LevelDB3Store) LinkBucket(ctx context.Context, hardLinkId filer.Har
 	if err != nil {
 		return "", err
 	}
-	bucket, err := store.get(ctx, defaultDB, DEFAULT, linkBucketKey(hardLinkId))
+	bucket, err := store.Get(ctx, defaultDB, linkBucketKey(hardLinkId))
 	if err == leveldb.ErrNotFound || err == nil && !weed_util.FolderExists(filepath.Join(store.dir, string(bucket))) {
 		return "", nil
 	}
@@ -77,12 +77,12 @@ func (store *LevelDB3Store) setLinkBucket(ctx context.Context, key []byte, bucke
 	}
 	rowKey, value := linkBucketKey(key), []byte(nil)
 	if bucket != "" {
-		if stored, err := store.get(ctx, defaultDB, DEFAULT, rowKey); err != leveldb.ErrNotFound && (err != nil || string(stored) == bucket) {
+		if stored, err := store.Get(ctx, defaultDB, rowKey); err != leveldb.ErrNotFound && (err != nil || string(stored) == bucket) {
 			return err
 		}
 		value = []byte(bucket)
 	}
-	return store.write(ctx, defaultDB, DEFAULT, [][]byte{rowKey}, [][]byte{value})
+	return store.Write(ctx, defaultDB, [][]byte{rowKey}, [][]byte{value})
 }
 
 func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
@@ -100,7 +100,7 @@ func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte)
 			return fmt.Errorf("kv put: %w", err)
 		}
 	}
-	err = store.write(ctx, db, bucket, [][]byte{key}, [][]byte{value})
+	err = store.Write(ctx, db, [][]byte{key}, [][]byte{value})
 
 	if err != nil {
 		return fmt.Errorf("kv put: %w", err)
@@ -111,12 +111,12 @@ func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte)
 
 func (store *LevelDB3Store) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 
-	db, bucket, err := store.kvDB(ctx, key)
+	db, _, err := store.kvDB(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("kv get: %w", err)
 	}
 
-	value, err = store.get(ctx, db, bucket, key)
+	value, err = store.Get(ctx, db, key)
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer.ErrKvNotFound
@@ -141,7 +141,7 @@ func (store *LevelDB3Store) KvDelete(ctx context.Context, key []byte) (err error
 		return fmt.Errorf("kv delete: %w", err)
 	}
 
-	err = store.write(ctx, db, bucket, [][]byte{key}, [][]byte{nil})
+	err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})
 	if err == nil && bucket != DEFAULT && filer.IsHardLinkId(key) {
 		err = store.setLinkBucket(ctx, key, "")
 	}

@@ -49,7 +49,7 @@ func (c *cluster) own(bucket string, n *filerNode) {
 }
 
 func TestOperationsOnBucketOwners(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	testOperations(t, c, func() {
 		c.own("one", c.filers[1])
 		c.own("two", c.filers[2])
@@ -65,13 +65,13 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 }
 
 func TestS3OperationsOnBucketOwners(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	testS3Operations(t, c, func() { c.own("objects", c.filers[1]) })
 }
 
 // A client that was named the owner needs the filer it dialed no more.
 func TestClientsGoToTheOwner(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	ctx, creds := context.Background(), grpc.WithTransportCredentials(insecure.NewCredentials())
 	_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("one")})
 	require.NoError(t, err)
