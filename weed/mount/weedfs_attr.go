@@ -263,6 +263,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
+		fh.awaitDirSaved()
 	}
 	// A failure from here on can come after the reply's attributes were
 	// recorded: the kernel never gets them and keeps the ones it has. Those
