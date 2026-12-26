@@ -2,6 +2,7 @@ package filer
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -138,6 +139,74 @@ func TestPeerWatermarkRemovalGrace(t *testing.T) {
 	}
 	if _, found := ma.peerFlushWatermarks[b]; found {
 		t.Fatalf("dropped peer resurrected in flush watermark set")
+	}
+}
+
+// Filers before 4.12 register as host:port, later ones as host:port.grpcPort,
+// so one that is upgraded, or rolled back, leaves and joins as two addresses.
+// It is one peer: it resumes where its former subscription ended, and its former
+// address does not pin the low-watermarks until the grace ends.
+func TestPeerBackUnderOtherFormOfItsAddress(t *testing.T) {
+	self, host := pb.ServerAddress("filer-a:8888.18888"), pb.ServerAddress("filer-b:8888")
+	for name, forms := range map[string][2]pb.ServerAddress{
+		"upgraded":    {host, host + ".18888"},
+		"rolled back": {host + ".18888", host},
+	} {
+		for _, joinsFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, joins first: %v", name, joinsFirst), func(t *testing.T) {
+				former, peer := forms[0], forms[1]
+				ma := newTestAggregator()
+				ma.self = self
+				starts := make(chan int64, 3)
+				ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, startFrom time.Time, _ chan struct{}) {
+					starts <- startFrom.UnixNano()
+				}
+				update := func(address pb.ServerAddress, isAdd bool) {
+					ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(address), IsAdd: isAdd}, time.Now())
+				}
+				update(self, true)
+				update(former, true)
+				<-starts
+				<-starts
+				for _, peer := range []pb.ServerAddress{self, former} {
+					ma.advancePeerWatermark(peer, 50)
+					ma.advancePeerFlushWatermark(peer, 50)
+				}
+
+				if joinsFirst {
+					update(peer, true)
+					update(former, false)
+				} else {
+					update(former, false)
+					update(peer, true)
+					if got := <-starts; got != 50 {
+						t.Errorf("resumes at %d, want 50 where its former subscription ended", got)
+					}
+				}
+				for _, peer := range []pb.ServerAddress{self, peer} {
+					ma.advancePeerWatermark(peer, 100)
+					ma.advancePeerFlushWatermark(peer, 100)
+				}
+				if low, flushLow := ma.PeerLowWatermarkTsNs(), ma.PeerLowFlushWatermarkTsNs(); low != 100 || flushLow != 100 {
+					t.Errorf("low watermarks %d and %d, want 100: its former address still counts", low, flushLow)
+				}
+				if len(ma.peerRemovedAtNs) != 0 {
+					t.Errorf("still counted as removed: %v", ma.peerRemovedAtNs)
+				}
+			})
+		}
+	}
+
+	// a filer of its own on the same host does not take the place of one that left
+	ma := newTestAggregator()
+	other := host + ".28888"
+	ma.initPeerWatermark(host)
+	ma.advancePeerWatermark(host, 50)
+	ma.markPeerWatermarkRemoved(host)
+	ma.initPeerWatermark(other)
+	ma.advancePeerWatermark(other, 100)
+	if got := ma.PeerLowWatermarkTsNs(); got != 50 {
+		t.Errorf("low watermark %d, want 50: another filer took the place of the removed one", got)
 	}
 }
 

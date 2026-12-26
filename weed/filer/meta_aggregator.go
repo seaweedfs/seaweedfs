@@ -476,6 +476,11 @@ func (ma *MetaAggregator) readPeerLogDir(ctx context.Context, peer pb.ServerAddr
 func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
+	for former := range ma.peerRemovedAtNs {
+		if former != peer && former.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.movePeerWatermarkLocked(former, peer)
+		}
+	}
 	if _, found := ma.peerWatermarks[peer]; !found {
 		ma.peerWatermarks[peer] = 0
 	}
@@ -486,12 +491,35 @@ func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	ma.noteLowWatermarksLocked()
 }
 
+// movePeerWatermarkLocked makes what is known of a filer under one form of its
+// address known under the other one: filers before 4.12 register as host:port,
+// later ones as host:port.grpcPort. As a removed peer of its own, the former
+// address of an upgraded filer would hold every aggregated subscriber until the
+// grace ends, and the filer would not resume where its subscription ended.
+// Caller must hold peerWatermarksLock.
+func (ma *MetaAggregator) movePeerWatermarkLocked(former, peer pb.ServerAddress) {
+	for _, tsNsOf := range []map[pb.ServerAddress]int64{ma.peerWatermarks, ma.peerFlushWatermarks, ma.peerResumeTsNs} {
+		if tsNs, found := tsNsOf[former]; found {
+			tsNsOf[peer] = max(tsNsOf[peer], tsNs)
+			delete(tsNsOf, former)
+		}
+	}
+	delete(ma.peerRemovedAtNs, former)
+}
+
 // markPeerWatermarkRemoved reports whether it set a new mark.
 func (ma *MetaAggregator) markPeerWatermarkRemoved(peer pb.ServerAddress) bool {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	if _, found := ma.peerWatermarks[peer]; !found {
 		return false
+	}
+	for other := range ma.peerWatermarks {
+		if _, removed := ma.peerRemovedAtNs[other]; !removed && other != peer && other.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.movePeerWatermarkLocked(peer, other)
+			ma.noteLowWatermarksLocked()
+			return false
+		}
 	}
 	// First removal time wins: duplicate removals must not refresh the grace.
 	if _, marked := ma.peerRemovedAtNs[peer]; marked {
