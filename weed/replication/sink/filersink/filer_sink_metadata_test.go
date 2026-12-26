@@ -574,6 +574,8 @@ func TestCreateEntryGoneSourceKeepsStrongerLock(t *testing.T) {
 			true, gov, 30, s3_constants.LegalHoldOn, 9},
 		{"weaker lock", locked(copiedChunk, sourceChunk, comp, 30, s3_constants.LegalHoldOn, 9, "b"), locked(restoredChunk, "", gov, 7, s3_constants.LegalHoldOff, 5, "r"),
 			false, "", 0, "", 0},
+		{"longer governance over an expired compliance", locked(copiedChunk, sourceChunk, comp, -1, "", 5, "b"), locked(restoredChunk, "", gov, 30, "", 5, "r"),
+			true, gov, 30, "", 5},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fs, dst, volumeLookups := metadataSinkWithSource(t, tt.existing, &sourceFilerServer{lookupFn: notFound})

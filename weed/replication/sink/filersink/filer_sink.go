@@ -1212,7 +1212,17 @@ func keepStrongerObjectLock(source, destination map[string][]byte, now time.Time
 // still counts, but its other metadata may be older than the destination's.
 func keepStrongerLockOnly(existing, incoming *filer_pb.Entry, now time.Time) *filer_pb.Entry {
 	updated := proto.Clone(existing).(*filer_pb.Entry)
-	updated.Extended = keepStrongerObjectLock(existing.GetExtended(), incoming.GetExtended(), now)
+	lock := keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)
+	for _, k := range []string{s3_constants.ExtObjectLockModeKey, s3_constants.ExtRetentionUntilDateKey, s3_constants.ExtLegalHoldKey} {
+		if v, found := lock[k]; found {
+			if updated.Extended == nil {
+				updated.Extended = make(map[string][]byte)
+			}
+			updated.Extended[k] = v
+		} else {
+			delete(updated.Extended, k)
+		}
+	}
 	updated.WormEnforcedAtTsNs = max(existing.GetWormEnforcedAtTsNs(), incoming.GetWormEnforcedAtTsNs())
 	if updated.WormEnforcedAtTsNs == existing.GetWormEnforcedAtTsNs() && sameWritableMetadata(existing, updated) {
 		return nil
