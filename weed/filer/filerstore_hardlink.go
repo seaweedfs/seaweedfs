@@ -196,7 +196,7 @@ func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) 
 }
 
 // linkNames is the number of names a filer's own store counts for a
-// hard-linked file, kept next to the file's shared record under linkNamesKey.
+// hard-linked file, kept next to the file's shared record under LinkNamesKey.
 //
 // The count in the record is the clients': each works it out from the entry
 // it last read, one more for the name it is about to make, and its write
@@ -220,11 +220,11 @@ type linkNames struct {
 	recorded int32 // the names recorded now; -1: none
 }
 
-// linkNamesKey does not start with the random link id, which may start as a
+// LinkNamesKey does not start with the random link id, which may start as a
 // directory's entry keys do in a store keyed by path (etcd, leveldb) and be
 // listed there. The prefix is short: the id stays in the first 8 bytes that
 // SQL and Cassandra split off as the key's directory.
-func linkNamesKey(hardLinkId HardLinkId) []byte {
+func LinkNamesKey(hardLinkId HardLinkId) []byte {
 	return append([]byte("names."), hardLinkId...)
 }
 
@@ -240,7 +240,7 @@ func LinkRecordKey(key []byte) []byte {
 // readLinkNames reads the names counted for hardLinkId; known is false where
 // none were counted yet (a record from before the filer counted).
 func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId HardLinkId) (count int32, known bool, err error) {
-	value, err := fsw.KvGet(ctx, linkNamesKey(hardLinkId))
+	value, err := fsw.KvGet(ctx, LinkNamesKey(hardLinkId))
 	if errors.Is(err, ErrKvNotFound) {
 		return 0, false, nil
 	}
@@ -256,7 +256,7 @@ func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId Hard
 func (fsw *FilerStoreWrapper) writeLinkNames(ctx context.Context, hardLinkId HardLinkId, count int32) error {
 	value := make([]byte, 4)
 	util.Uint32toBytes(value, uint32(count))
-	return fsw.KvPut(ctx, linkNamesKey(hardLinkId), value)
+	return fsw.KvPut(ctx, LinkNamesKey(hardLinkId), value)
 }
 
 // countLink raises entry's link count to the names the file has once this
@@ -334,7 +334,7 @@ func (fsw *FilerStoreWrapper) storeCountedName(ctx context.Context, entry *Entry
 			added -= names.recorded
 		}
 		if count -= added; count <= 0 && names.recorded < 0 {
-			return fsw.KvDelete(ctx, linkNamesKey(names.id)) // none were recorded before
+			return fsw.KvDelete(ctx, LinkNamesKey(names.id)) // none were recorded before
 		}
 		if count < 0 {
 			count = 0
@@ -701,7 +701,7 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx context.Context, hardLinkId Har
 		glog.V(4).InfofCtx(ctx, "DeleteHardLink KvDelete HardLinkId %x counter reached %d",
 			key, entry.HardLinkCounter)
 		if counted {
-			if err = fsw.KvDelete(ctx, linkNamesKey(hardLinkId)); err != nil {
+			if err = fsw.KvDelete(ctx, LinkNamesKey(hardLinkId)); err != nil {
 				return err
 			}
 		}
