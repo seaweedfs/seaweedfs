@@ -628,6 +628,29 @@ func TestCreateEntryGoneSourceKeepsStrongerLock(t *testing.T) {
 	}
 }
 
+// A resolved-latest write of content the destination holds still brings a
+// later WORM stamp of the same version.
+func TestCreateEntryLatestTakesLaterWormStamp(t *testing.T) {
+	existing := inlineVersion("same", 1000)
+	incoming := inlineVersion("same", 1000)
+	incoming.WormEnforcedAtTsNs = 77
+	fs, dst, _ := metadataSink(t, existing, incoming)
+	if err := fs.CreateEntryLatest("/buckets/b/o", incoming, nil); err != nil {
+		t.Fatalf("CreateEntryLatest: %v", err)
+	}
+	if created := dst.lastCreate.Load(); dst.creates.Load() != 1 || created.GetWormEnforcedAtTsNs() != 77 {
+		t.Fatalf("want the later WORM stamp written: creates %d entry %+v", dst.creates.Load(), created)
+	}
+	existing.WormEnforcedAtTsNs = 77
+	fs, dst, _ = metadataSink(t, existing, incoming)
+	if err := fs.CreateEntryLatest("/buckets/b/o", incoming, nil); err != nil {
+		t.Fatalf("CreateEntryLatest: %v", err)
+	}
+	if dst.creates.Load() != 0 {
+		t.Fatalf("the destination holds the stamp already, nothing to write: %+v", dst.lastCreate.Load())
+	}
+}
+
 // filer.backup -s3.flattenVersions writes another version over the key. That
 // version comes with its own lock and WORM stamp: a legal hold or a mode of
 // the version it replaces must not stay on the new content. Over the same

@@ -932,6 +932,10 @@ func destinationHoldsContent(existing, reference *filer_pb.Entry) bool {
 	if !sameWritableMetadata(existing, reference) {
 		return false
 	}
+	// a write keeps the later WORM stamp of the same version
+	if reference.GetWormEnforcedAtTsNs() > existing.GetWormEnforcedAtTsNs() {
+		return false
+	}
 	if destinationMatchesReference(existing, reference) {
 		return true
 	}
