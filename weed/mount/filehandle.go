@@ -97,6 +97,9 @@ type FileHandle struct {
 	// openedToWrite is the time of the last open for writing, in Unix
 	// nanoseconds: see awaitTakenName.
 	openedToWrite atomic.Int64
+	// dirSaved is closed once the times are saved that the file's create gave
+	// its directory, when its flushes wait for that: see awaitDirSaved.
+	dirSaved atomic.Value // <-chan struct{}
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64

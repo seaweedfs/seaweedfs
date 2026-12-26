@@ -159,6 +159,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	if !existed {
 		wfs.exportedHandles.AcquireHandle(inode, entryFullPath)
 	}
+	if deferCreate {
+		wfs.touchDirFor(dirFullPath, fileHandle)
+	}
 
 	// Create bypasses AcquireHandle, so attach the lock acquired above.
 	// A surviving handle may already hold one; ours is redundant then.
@@ -566,14 +569,15 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 			glog.Warningf("createFile %s: insert local entry: %v", entryFullPath, insertErr)
 		}
 		wfs.inodeToPath.TouchDirectory(dirFullPath)
-		wfs.touchDirMtimeCtimeBest(dirFullPath)
 
 		if deferFilerCreate {
 			// Fully deferred: the caller (Create) will build a file handle
-			// directly from newEntry. The actual filer entry is created by
-			// flushMetadataToFiler on close.
+			// directly from newEntry, and set the directory's times with it.
+			// The actual filer entry is created by flushMetadataToFiler on
+			// close.
 			glog.V(3).Infof("createFile %s: deferred to flush", entryFullPath)
 		} else {
+			wfs.touchDirMtimeCtimeBest(dirFullPath)
 			// Async create: Mknod with writeback caching. The node is
 			// visible locally; fire the filer RPC in the background.
 			wfs.asyncCreateEntry(dirFullPath, newEntry)

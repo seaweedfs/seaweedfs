@@ -365,6 +365,7 @@ func TestSaveOfDirectoryTimesAndRenameWaitForEachOther(t *testing.T) {
 		wfs, fake, dirInode, _, _ := newRenameCommitWFS(t)
 		addRenameRaceDir(wfs, fake, sub)
 		wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, time.Hour)
+		wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain)}, readAt: time.Now()})
 		wfs.touchDirMtimeCtimeBest(sub)
 		return wfs, fake, dirInode
 	}
