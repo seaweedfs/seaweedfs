@@ -1042,8 +1042,8 @@ func (s3opt *S3Options) vectorsRouter(s3ApiServer *s3api.S3ApiServer, grpcDialOp
 		return nil
 	}
 	backend := s3vectors.NewVectorDiscovery(func() []pb.ServerAddress { return masterAddresses }, grpcDialOption, filerGroup)
-	// In-process describe — the router resolves locations and vended
-	// storage options through the catalog directly, never over HTTP. The
+	// In-process describe — the router resolves locations through the
+	// catalog directly, never over HTTP. The
 	// lookup itself runs under the trusted identity: the caller's vector
 	// permission already authorized the query, and catalog grants must not
 	// gate an internal resolution.

@@ -579,9 +579,9 @@ func TestDescribeTableInternalIgnoresCatalogGrants(t *testing.T) {
 	}
 }
 
-// The options an internal describe vends may write a vector index, whose
-// writer is the engine, but not a table whose writes s3tables grants gate.
-func TestDescribeTableInternalVendsWriteForTheVectorNamespace(t *testing.T) {
+// An internal describe resolves the location without vending, so a vend the
+// trust policy would refuse does not fail it.
+func TestDescribeTableInternalVendsNothing(t *testing.T) {
 	h := newTestHarness(t)
 	h.seedVectorIndex(t, "vec", s3tables.FormatLance)
 	h.createBucket(t, "lnc", s3tables.FormatLance)
@@ -589,22 +589,19 @@ func TestDescribeTableInternalVendsWriteForTheVectorNamespace(t *testing.T) {
 	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/declare", `{}`, http.StatusOK)
 
 	server := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{})
-	server.SetCredentialVendor(recordingVendor{})
+	server.SetCredentialVendor(refusingVendor{})
 	stranger := httptest.NewRequest(http.MethodPost, "/", nil)
 	stranger = stranger.WithContext(s3_constants.SetIdentityNameInContext(stranger.Context(), "stranger"))
-	for _, tc := range []struct {
-		id   []string
-		want string
-	}{
-		{[]string{"vec", "vector", "idx"}, "read-write"},
-		{[]string{"lnc", "ns", "t"}, "read-only"},
-	} {
-		_, options, err := server.DescribeTableInternal(stranger, tc.id)
+	for _, id := range [][]string{{"vec", "vector", "idx"}, {"lnc", "ns", "t"}} {
+		location, options, err := server.DescribeTableInternal(stranger, id)
 		if err != nil {
-			t.Fatalf("%v: %v", tc.id, err)
+			t.Fatalf("%v: %v", id, err)
 		}
-		if got := options["aws_access_key_id"]; got != tc.want {
-			t.Errorf("%v: vended %q, want %q", tc.id, got, tc.want)
+		if want := "s3://" + strings.Join(id, "/"); location != want {
+			t.Errorf("%v: location %q, want %q", id, location, want)
+		}
+		if got, ok := options["aws_access_key_id"]; ok {
+			t.Errorf("%v: vended %q", id, got)
 		}
 	}
 }
