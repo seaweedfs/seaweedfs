@@ -747,7 +747,7 @@ func (ma *MetaAggregator) PeersCaughtUpTo(peers []pb.ServerAddress, tsNs int64) 
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	for _, peer := range peers {
-		if ts, found := ma.peerWatermarks[peer]; found && ts < tsNs {
+		if ts, found := ma.peerWatermarkLocked(peer); found && ts < tsNs {
 			return false
 		}
 	}
@@ -759,8 +759,23 @@ func (ma *MetaAggregator) PeersCaughtUpTo(peers []pb.ServerAddress, tsNs int64) 
 func (ma *MetaAggregator) PeerDeliveredThrough(peer pb.ServerAddress, tsNs int64) bool {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	ts, found := ma.peerWatermarks[peer]
+	ts, found := ma.peerWatermarkLocked(peer)
 	return found && ts >= tsNs
+}
+
+// peerWatermarkLocked finds the watermark of a peer also where the caller still
+// has the former address of it (see movePeerWatermarkLocked). Caller must hold
+// peerWatermarksLock.
+func (ma *MetaAggregator) peerWatermarkLocked(peer pb.ServerAddress) (tsNs int64, found bool) {
+	if tsNs, found = ma.peerWatermarks[peer]; found {
+		return tsNs, true
+	}
+	for known, tsNs := range ma.peerWatermarks {
+		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
+			return tsNs, true
+		}
+	}
+	return 0, false
 }
 
 func (ma *MetaAggregator) HasRemotePeers() bool {
