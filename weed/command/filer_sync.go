@@ -567,7 +567,11 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 		},
 	}
 
-	return pb.FollowMetadata(sourceFiler, sourceGrpcDialOption, metadataFollowOption, processEventFnWithOffset)
+	followErr := pb.FollowMetadata(sourceFiler, sourceGrpcDialOption, metadataFollowOption, processEventFnWithOffset)
+	// Jobs admitted before the stream ended keep running; drain them so the
+	// retry loop's replay cannot race an older write past a newer one.
+	processor.Drain()
+	return followErr
 
 }
 
