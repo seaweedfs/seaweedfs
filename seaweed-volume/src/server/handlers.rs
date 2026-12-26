@@ -1374,7 +1374,10 @@ pub(crate) async fn peer_refusal(url: &str, mut resp: reqwest::Response) -> Stri
     let mut body = Vec::new();
     while body.len() < MAX_REFUSAL_BYTES {
         match resp.chunk().await {
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let room = MAX_REFUSAL_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
             _ => break,
         }
     }
@@ -7248,6 +7251,26 @@ pub(crate) mod tests {
         .await;
         sent.expect("the resend reaches the replica on a new connection");
         assert_eq!(receipts.try_recv(), Ok(body.len()));
+    }
+
+    #[tokio::test]
+    async fn test_peer_refusal_reads_at_most_64_kib() {
+        for (len, reported) in [(64 * 1024, true), (64 * 1024 + 1, false)] {
+            let said = "x".repeat(len - r#"{"error":""}"#.len());
+            let body = format!(r#"{{"error":"{said}"}}"#);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/1,01ab", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let app = axum::Router::new().fallback(move || {
+                    let body = body.clone();
+                    async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+                });
+                axum::serve(listener, app).await.unwrap();
+            });
+            let resp = reqwest::get(&url).await.unwrap();
+            let err = peer_refusal(&url, resp).await;
+            assert_eq!(err.ends_with(&said), reported, "{len}: {}", err.len());
+        }
     }
 
     /// A replica that refuses the write says why, as a Go one does through its
