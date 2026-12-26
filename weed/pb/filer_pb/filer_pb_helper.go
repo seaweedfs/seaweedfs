@@ -310,6 +310,10 @@ func CreateEntryWithResponse(ctx context.Context, client SeaweedFilerClient, req
 	}
 	if resp.Error != "" {
 		glog.V(1).InfofCtx(ctx, "create entry %s/%s %v: %v", request.Directory, request.Entry.Name, request.OExcl, resp.Error)
+		// Filers before the error codes send only the text, "EEXIST: entry <path> already exists".
+		if strings.HasPrefix(resp.Error, "EEXIST: ") {
+			return nil, fmt.Errorf("CreateEntry %s/%s: %w", request.Directory, request.Entry.Name, ErrEntryAlreadyExists)
+		}
 		return nil, fmt.Errorf("CreateEntry: %w", errors.New(resp.Error))
 	}
 	return resp, nil
