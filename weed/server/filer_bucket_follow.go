@@ -94,6 +94,7 @@ func (fs *FilerServer) followBucketOwners(ctx context.Context) {
 // followBucketOwner returns nil once owner has no bucket to copy.
 func (fs *FilerServer) followBucketOwner(ctx context.Context, store bucketLogStore, owner pb.ServerAddress, copies chan struct{}) error {
 	ctx, cancel := context.WithCancel(fs.peerContext(ctx))
+	defer cancel()
 	return pb.WithFilerClient(true, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		var running sync.WaitGroup
 		defer running.Wait()
