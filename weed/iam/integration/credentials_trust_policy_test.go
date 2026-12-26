@@ -138,3 +138,24 @@ func TestCredentialsTrustPolicySeesTheRequestedDuration(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, response)
 }
+
+// The session name given to the typed web identity API reaches its trust policy.
+func TestWebIdentityTrustPolicySeesTheSessionName(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	roleArn := createConditionalRole(t, iamManager, "NamedWebSession", "test-oidc", "sts:AssumeRoleWithWebIdentity",
+		map[string]map[string]interface{}{"StringLike": {"sts:RoleSessionName": "app-*"}})
+	token := createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key")
+	for name, allow := range map[string]bool{"app-1": true, "job-1": false} {
+		response, err := iamManager.AssumeRoleWithWebIdentity(context.Background(), &sts.AssumeRoleWithWebIdentityRequest{
+			RoleArn:          roleArn,
+			WebIdentityToken: token,
+			RoleSessionName:  name,
+		})
+		if allow {
+			require.NoError(t, err, name)
+			assert.NotNil(t, response, name)
+		} else {
+			assert.Error(t, err, name)
+		}
+	}
+}
