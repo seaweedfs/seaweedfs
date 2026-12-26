@@ -350,17 +350,26 @@ type PolicyEvaluationArgs struct {
 	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
 	OriginalGrantConditions map[string][]string
 
-	// ObjectTagUse is set for the caller's own policies, and called for a
-	// statement that applies to the request and has a condition on
-	// s3:ExistingObjectTag.
+	// ObjectTagUse, if set, is called for a statement that applies to the
+	// request and has a condition on s3:ExistingObjectTag.
 	ObjectTagUse func()
+}
+
+// hasObjectTags reports whether the object was read and has tags.
+func (args *PolicyEvaluationArgs) hasObjectTags() bool {
+	for key := range args.ObjectEntry {
+		if strings.HasPrefix(key, s3const.AmzObjectTaggingPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // withoutObjectTags returns the arguments of the same request for an object
 // that has no tags, in conditions and in policy variables.
 func (args *PolicyEvaluationArgs) withoutObjectTags() *PolicyEvaluationArgs {
 	untagged := *args
-	untagged.ObjectEntry, untagged.ObjectTagUse = map[string][]byte{}, nil
+	untagged.ObjectEntry = map[string][]byte{}
 	untagged.Conditions = maps.Clone(args.Conditions)
 	maps.DeleteFunc(untagged.Conditions, func(key string, _ []string) bool {
 		return strings.HasPrefix(key, ExistingObjectTagPrefix)

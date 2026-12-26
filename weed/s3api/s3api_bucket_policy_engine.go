@@ -149,7 +149,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		Resource:     resource,
 		Principal:    principal,
 		ObjectEntry:  objectEntry,
-		ObjectUnread: objectEntry == nil && object != "" && object != "/" && policy_engine.IsExistingObjectTagAction(s3Action),
+		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",

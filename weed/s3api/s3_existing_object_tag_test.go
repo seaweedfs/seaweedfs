@@ -802,9 +802,9 @@ func TestExistingObjectTagAllowDecidedOnObjectTags(t *testing.T) {
 	}
 }
 
-// The tags of an object do not grant replacing it, so an Allow on them holds
-// for s3:PutObject as if the object had none, whatever tags it has.
-func TestExistingObjectTagAllowIgnoresTagsForPutObject(t *testing.T) {
+// The tags of an object do not grant replacing it, but they can keep a caller
+// from that: an Allow on them has to hold with the tags and without them.
+func TestExistingObjectTagsDoNotGrantPutObject(t *testing.T) {
 	const (
 		bucket    = "tag-bucket"
 		accessKey = "LOCALTAGKEY000000001"
@@ -815,7 +815,8 @@ func TestExistingObjectTagAllowIgnoresTagsForPutObject(t *testing.T) {
 		want             s3err.ErrorCode
 	}{
 		{`{"StringEquals":{"s3:ExistingObjectTag/class":"public"}}`, "public", s3err.ErrAccessDenied},
-		{`{"StringNotEquals":{"s3:ExistingObjectTag/class":"secret"}}`, "secret", s3err.ErrNone},
+		{`{"StringNotEquals":{"s3:ExistingObjectTag/class":"secret"}}`, "public", s3err.ErrNone},
+		{`{"StringNotEquals":{"s3:ExistingObjectTag/class":"secret"}}`, "secret", s3err.ErrAccessDenied},
 	} {
 		iam := &IdentityAccessManagement{hashes: make(map[string]*sync.Pool), hashCounters: make(map[string]*int32)}
 		require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
@@ -824,23 +825,22 @@ func TestExistingObjectTagAllowIgnoresTagsForPutObject(t *testing.T) {
 		iam.policyEngine = NewBucketPolicyEngine()
 		require.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{
 			"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::`+bucket+`/*","Condition":`+tt.condition+`}]}`))
-		lookups := 0
-		iam.objectEntryForPolicy = func(*http.Request, string, string) (map[string][]byte, bool) {
-			lookups++
-			return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(tt.class)}, true
+		tags := func(class string) map[string][]byte {
+			return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}
 		}
+		iam.objectEntryForPolicy = func(*http.Request, string, string) (map[string][]byte, bool) { return tags(tt.class), true }
 		s3a := &S3ApiServer{policyEngine: iam.policyEngine, iam: iam}
 		req := mustNewRequest(http.MethodPut, "http://127.0.0.1:9000/"+bucket+"/a.txt", 0, nil, t)
 		require.NoError(t, signRequestV4(req, accessKey, secretKey))
 		req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": "a.txt"})
 		identity, got := iam.authRequest(req, s3_constants.ACTION_WRITE)
-		assert.Equal(t, tt.want, got, tt.condition)
+		assert.Equal(t, tt.want, got, "%s on %s", tt.condition, tt.class)
 		if got == s3err.ErrNone {
 			req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), identity))
-			tags := map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(tt.class)}
-			assert.Equal(t, s3err.ErrNone, s3a.recheckPolicyWithObjectEntry(req, bucket, "a.txt", string(s3_constants.ACTION_WRITE), tags, "test"), "recheck %s", tt.condition)
+			for class, want := range map[string]s3err.ErrorCode{"public": s3err.ErrNone, "secret": s3err.ErrAccessDenied} {
+				assert.Equal(t, want, s3a.recheckPolicyWithObjectEntry(req, bucket, "a.txt", string(s3_constants.ACTION_WRITE), tags(class), "test"), "recheck %s on %s", tt.condition, class)
+			}
 		}
-		assert.Zero(t, lookups, tt.condition)
 	}
 }
 

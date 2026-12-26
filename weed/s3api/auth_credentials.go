@@ -3332,8 +3332,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 		effect = policy_engine.PolicyEffectDeny
 	}
 	if err != nil || allowed || object == "" || object == "/" ||
-		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) ||
-		effect == policy_engine.PolicyEffectAllow && !policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object)) {
+		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) {
 		return r, allowed, evaluated, err
 	}
 	extended, known := servedObjectEntry(r, bucket, object)

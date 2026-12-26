@@ -197,6 +197,11 @@ func TestAllowOnObjectTagsDoesNotGrantPutObject(t *testing.T) {
 			bucket: `{"Effect":"Allow","Principal":"*","Action":"s3:*",` + objects + `,` + public + `}`,
 			want:   map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
 		},
+		"negated Allow of the bucket": {
+			own:    `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::other/*"}`,
+			bucket: `{"Effect":"Allow","Principal":"*","Action":"s3:*",` + objects + `,` + strings.ReplaceAll(private, "StringEquals", "StringNotEquals") + `}`,
+			want:   map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {allowed, denied}, http.MethodDelete: {allowed, denied}},
+		},
 		"own Allow with a Deny on the tags": {
 			own: `{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject"],` + objects + `,` + public + `},
 				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,

@@ -320,9 +320,9 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	}
 
 	// The tags of an object do not grant s3:PutObject and others that
-	// IsExistingObjectTagAction leaves out. They can keep the caller from them,
-	// but an Allow of its own policies does not hold because of a tag.
-	if args.ObjectTagUse != nil && args.ObjectEntry != nil && stmt.Statement.Effect == PolicyEffectAllow && !IsExistingObjectTagAction(args.Action) {
+	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
+	// without tags too. They can keep the caller from any action.
+	if stmt.Statement.Effect == PolicyEffectAllow && !IsExistingObjectTagAction(args.Action) && args.hasObjectTags() {
 		return engine.evaluateStatement(stmt, args.withoutObjectTags())
 	}
 
