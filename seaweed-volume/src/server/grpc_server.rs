@@ -18611,6 +18611,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn batch_delete_of_an_empty_file_needs_its_cookie() {
+        const ID: u64 = 0x6e7a_0b02;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let mut n = Needle {
+            id: NeedleId(ID),
+            cookie: Cookie(0x3344),
+            ..Needle::default()
+        };
+        service
+            .state
+            .store
+            .write()
+            .unwrap()
+            .write_volume_needle(VolumeId(1), &mut n, false)
+            .unwrap();
+
+        let (status, error) = batch_delete_1(&service, ID, 0x3345, false).await;
+        assert_eq!(status, 400, "{error}");
+        assert_eq!(needle_status(&service, ID).await.unwrap().cookie, 0x3344);
+        // Like Go, a delete that frees no bytes answers 304.
+        let (status, error) = batch_delete_1(&service, ID, 0x3344, false).await;
+        assert_eq!(status, 304, "{error}");
+        assert!(needle_status(&service, ID).await.is_err());
+    }
+
     /// Go's TestBatchDelete_WaitsForEveryReplica: a replica the master no
     /// longer lists would miss the delete, so the delete waits for it.
     #[tokio::test]
