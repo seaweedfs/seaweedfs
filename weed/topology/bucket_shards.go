@@ -111,7 +111,7 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 
 // Same reports whether s has what the change next asks for.
 func (s BucketShard) Same(next BucketShard) bool {
-	return s.Owner == next.Owner && slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate)
+	return s.Owner == next.Owner && (next.Owner == "" || slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate))
 }
 
 // Apply stores a change from the raft log, unless another one came first. The
