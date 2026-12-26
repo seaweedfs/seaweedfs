@@ -84,6 +84,7 @@ func TestCutIndexToDat(t *testing.T) {
 		{"no rows for the zeros", 4, 0, 0, 4 * row, 0, 0},
 		{"rows for the zeros", 4, 0, 0, 6 * row, 0, 2},
 		{"rows for the zeros and past the end", 4, 0, -30, 6 * row, 0, 2},
+		{"rows for some of the zeros", 3, 0, 0, 4 * row, 0, 1},
 		{"fewer rows than records before the zeros", 4, 0, 0, 2 * row, 0, 0},
 		{"no rows for the records before the zeros", 4, 0, 0, 0, 0, 0},
 		{"zeros from within a record", 4, 20, 0, 6 * row, 0, 2},
