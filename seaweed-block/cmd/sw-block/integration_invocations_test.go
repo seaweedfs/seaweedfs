@@ -261,6 +261,8 @@ func placeholder(prev []string, at int) string {
 		return "1s"
 	case strings.Contains(flag, "lsn") || strings.Contains(flag, "epoch") || strings.Contains(flag, "gen") || strings.Contains(flag, "count") || strings.Contains(flag, "bytes") || strings.Contains(flag, "size"):
 		return "1"
+	case flag == "at":
+		return "00112233445566778899aabbccddeeff,1" // a named volume's exact version: its id and a generation
 	case strings.Contains(flag, "confirm"):
 		return volumeOf(prev) + "@1" // a forced move's confirmation names its volume and epoch
 	case strings.Contains(flag, "master") || strings.Contains(flag, "addr") || strings.Contains(flag, "filer") || strings.Contains(flag, "data") || strings.Contains(flag, "ctrl") || strings.Contains(flag, "endpoint"):

@@ -146,7 +146,7 @@ func TestProcedureCrashWithIOInFlight(t *testing.T) {
 }
 
 // Gap 1, cell A3.5: kill -9 of a holder serving on a FRESH root (after a
-// clean move) while chunk fills from HEAD are in flight. s1 writes one block
+// clean move): kill requested after three completed reads; sequence incomplete. s1 writes one block
 // in each of the first fillChunks chunks; after the hand-over, s2 starts
 // with no local copy. A reader walks those chunks (each read misses and
 // fills) while a writer streams Flush-acknowledged writes into chunks s1
@@ -189,32 +189,16 @@ func TestProcedureCrashOnAFreshRootWithFillsInFlight(t *testing.T) {
 	moved, _ := h.command(t, env.moveClean(e, "s2", "move-v1-1")...)
 	e2 := mustU(movedEpochTo(moved, e, g, l, "s2"))
 	nw := env.start(t, "blockvolume-s2", "s2")
-	must(checkClaimDoneBy(nw.waitLog(t, 60*time.Second, "durable: HEAD claim for volume=v1 done in"), e2, "s2"))
 	if got := env.adopt(t, nw, "s2"); got != e2 {
 		t.Fatalf("s2 adopted at epoch %d; want %d", got, e2)
 	}
+	// The completed layout claim, read from HEAD: s2 holds it at e2 with
+	// the sealed image and position kept (the claim no longer logs "done").
+	out, _ := h.command(t, env.chunkShow()...)
+	must(checkLayoutHeadReopenedBy(out, e2, g, l, "s2"))
 
-	// The reader: read misses fill each source chunk from HEAD.
-	var rmu sync.Mutex
-	reads, readErr := 0, error(nil)
-	readerDone := make(chan struct{})
-	rc := dialNVMe(t, env.hosts["s2"].nvme, plannedHandoffNQN)
-	go func() {
-		defer close(readerDone)
-		defer rc.close()
-		for c := 0; c < fillChunks; c++ {
-			_, err := rc.tryRead(uint64(c*ladderChunkBlocks), 4096)
-			rmu.Lock()
-			if err != nil {
-				readErr = err
-				rmu.Unlock()
-				return
-			}
-			reads = c + 1
-			rmu.Unlock()
-		}
-	}()
-	// The writer: acknowledged local writes into chunks s1 never wrote.
+	// The writer first: acknowledged local writes into chunks s1 never wrote;
+	// it keeps writing until the kill.
 	var wmu sync.Mutex
 	written, flushed := 0, 0
 	writerDone := make(chan struct{})
@@ -240,16 +224,49 @@ func TestProcedureCrashOnAFreshRootWithFillsInFlight(t *testing.T) {
 			wmu.Unlock()
 		}
 	}()
-	poll(t, 60*time.Second, "s2 never got its first fills and acknowledged writes", func() bool {
-		rmu.Lock()
-		r := reads
-		rmu.Unlock()
+	poll(t, 60*time.Second, "s2 never acknowledged its first flushed writes", func() bool {
 		wmu.Lock()
 		f := flushed
 		wmu.Unlock()
-		return r >= 3 && f >= 8
+		return f >= 8
 	})
-	nw.kill(t) // SIGKILL with fills and writes in flight
+	// The reader, only then: read misses fill each source chunk from HEAD;
+	// its third fill signals the kill.
+	var rmu sync.Mutex
+	reads, readErr := 0, error(nil)
+	readerDone := make(chan struct{})
+	thirdFill := make(chan struct{})
+	rc := dialNVMe(t, env.hosts["s2"].nvme, plannedHandoffNQN)
+	go func() {
+		defer close(readerDone)
+		defer rc.close()
+		for c := 0; c < fillChunks; c++ {
+			_, err := rc.tryRead(uint64(c*ladderChunkBlocks), 4096)
+			rmu.Lock()
+			if err != nil {
+				readErr = err
+				rmu.Unlock()
+				return
+			}
+			reads = c + 1
+			rmu.Unlock()
+			if c == 2 {
+				close(thirdFill)
+			}
+		}
+	}()
+	select {
+	case <-thirdFill:
+	case <-readerDone:
+		select {
+		case <-thirdFill: // past its third fill: the check after the kill judges it
+		default:
+			t.Fatalf("the reader ended before its third fill (error %v)", readErr)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("s2 never got its first three fills")
+	}
+	nw.kill(t) // kill requested after three completed reads; sequence incomplete
 	<-readerDone
 	<-writerDone
 	rmu.Lock()
@@ -259,7 +276,10 @@ func TestProcedureCrashOnAFreshRootWithFillsInFlight(t *testing.T) {
 	writtenAtKill, flushedAtKill := written, flushed
 	wmu.Unlock()
 	if readsAtKill >= fillChunks {
-		t.Fatalf("the reader finished all %d fills before the kill: no fill was in flight", fillChunks)
+		t.Fatalf("the reader finished all %d fills before the kill: want kill requested after three completed reads; sequence incomplete", fillChunks)
+	}
+	if rerr == nil {
+		t.Fatalf("setup not formed: the reader ended without an error after %d of %d fills: want kill requested after three completed reads; sequence incomplete", readsAtKill, fillChunks)
 	}
 	t.Logf("at the kill: %d of %d source chunks read (filled), reader error %v; %d writes completed, %d covered by a Flush", readsAtKill, fillChunks, rerr, writtenAtKill, flushedAtKill)
 
@@ -327,8 +347,10 @@ func (c *nvmeInitiator) tryRead(lba uint64, n int) ([]byte, error) {
 // Gap 2, procedure part (cells P8.7, P9.4, P11.3): kill -9 of the holder
 // during a cut's upload, with real binaries. Image A is cut; every block is
 // rewritten and a second cut starts; the holder is SIGKILLed after a delay.
-// The kill counts as mid-upload only if chunk objects of the second cut
-// reached the filer while HEAD stayed at the first cut's generation; else the
+// The kill counts as mid-upload only if (cutKillOutcome) the HEAD's current
+// root did not move, the HEAD holds this cut's open session, and chunk
+// objects of it (pool files of v1, not segments or roots) reached the filer (a cut's session-begin also writes the HEAD,
+// so its generation is no sign of a commit); else the
 // delay is adapted (shorter if the cut had committed, longer if nothing was
 // uploaded) and the step repeats with a new image, up to cutCrashAttempts
 // times. After the mid-upload kill and a restart: HEAD verifies whole at
@@ -383,14 +405,31 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 	holder := env.start(t, "blockvolume-v1", "s1")
 	e := env.adopt(t, holder, "s1")
 	cut := []string{"ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status}
-	verify := []string{"ops", "chunk", "verify", "--volume", "v1", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--depth", "data", "--timeout", "5m"}
-	headGen := func() uint64 {
+	verify := []string{"ops", "chunk", "verify", "--master", env.h.masterAddr, "--volume", "v1", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--depth", "data", "--timeout", "5m"}
+	head := func() layoutHeadRecord {
 		out, _ := env.h.command(t, env.chunkShow()...)
 		h, err := parseLayoutHead(out)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return h.Gen
+		return h
+	}
+	shown, _ := env.h.command(t, env.chunkShow()...)
+	volDir, err := shownVolumeDir(shown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// chunks is the set of v1's chunk objects in the store: pool/<shard>/<chunk>
+	// files of its own directory only (cutChunkObject).
+	chunks := func() map[string]bool {
+		got := map[string]bool{}
+		f1FilerCount(t, env, func(full string, dir bool) bool {
+			if cutChunkObject(env.chunkPath, volDir, full, dir) {
+				got[full] = true
+			}
+			return false
+		})
+		return got
 	}
 
 	env.writeCutCrashImage(t, 'A')
@@ -401,7 +440,7 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 	for attempt := 1; attempt <= cutCrashAttempts && !landed; attempt++ {
 		img++
 		env.writeCutCrashImage(t, img)
-		gen, entries := headGen(), f1FilerEntries(t, env)
+		before, had := head(), chunks()
 		done := make(chan int, 1)
 		go func() {
 			_, _, code := env.h.run(t, cut...)
@@ -410,18 +449,19 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 		time.Sleep(delay)
 		holder.kill(t)
 		code := <-done
-		uploaded := f1FilerEntries(t, env) - entries
-		after := headGen()
-		switch {
-		case after != gen:
-			t.Logf("attempt %d: the cut committed before the kill at %s (HEAD gen %d -> %d, CLI exit %d); shorter", attempt, delay, gen, after, code)
+		after := head()
+		r := cutKillReading{currentBefore: string(before.Current), currentAfter: string(after.Current),
+			sessionBefore: before.Activity.Session, sessionAfter: after.Activity.Session, newChunks: newIn(chunks(), had)}
+		outcome := cutKillOutcome(r)
+		t.Logf("attempt %d: killed at %s: %s (current %s -> %s, session %q -> %q, %d new chunk objects, HEAD gen %d -> %d, CLI exit %d)",
+			attempt, delay, outcome, r.currentBefore, r.currentAfter, r.sessionBefore, r.sessionAfter, r.newChunks, before.Gen, after.Gen, code)
+		switch outcome {
+		case "committed":
 			delay /= 2
-		case uploaded <= 0:
-			t.Logf("attempt %d: nothing was uploaded before the kill at %s; longer", attempt, delay)
-			delay *= 2
-		default:
+		case "landed":
 			landed = true
-			t.Logf("attempt %d: killed at %s mid-upload: %d new filer entries, HEAD still gen %d (CLI exit %d)", attempt, delay, uploaded, gen, code)
+		default:
+			delay *= 2
 		}
 		if out, errOut, rc := env.h.run(t, verify...); rc != 0 {
 			t.Fatalf("attempt %d: HEAD is not whole after the kill (verify exit %d):\n%s\n%s", attempt, rc, out, errOut)

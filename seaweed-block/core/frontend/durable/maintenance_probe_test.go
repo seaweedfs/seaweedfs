@@ -64,7 +64,7 @@ func TestMaintenanceSnapshotProbeKeepsBusyRetryAndDirtyStartGate(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, nil, start)
+					p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, nil, start, false, time.Time{})
 				}()
 				defer func() { cancel(); <-done }()
 				synctest.Wait()
@@ -130,7 +130,7 @@ func TestMaintenanceNoticesSnapshotDeleteWithoutNotification(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			p.chunkMaintenanceLoop(ctx, "v1", &progressLoopLayer{}, func() bool { return true }, nil, nil)
+			p.chunkMaintenanceLoop(ctx, "v1", &progressLoopLayer{}, func() bool { return true }, nil, nil, false, time.Time{})
 		}()
 		defer func() { cancel(); <-done }()
 		synctest.Wait()

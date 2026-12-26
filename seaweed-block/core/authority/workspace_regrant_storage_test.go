@@ -103,8 +103,10 @@ func testWorkspaceRegrantStorage(t *testing.T) {
 		}
 	}
 	claimed, found, err := fixture.Catalog.ReadHead(ctx, fixture.Ref)
-	if err != nil || !found || claimed.Gen != before.Gen || claimed.Epoch != 1 || claimed.Holder != before.Holder || claimed.ClaimID != before.ClaimID || claimed.Position != before.Position {
-		t.Fatal("same-root return changed the B HEAD before the first cut", claimed, err)
+	// Block 1.2, the same-disk restart row: the holder returning to its own record writes once (g advanced, holder,
+	// claim and position unchanged); I/O only after that write is accepted.
+	if err != nil || !found || claimed.Gen != before.Gen+1 || claimed.Epoch != 1 || claimed.Holder != before.Holder || claimed.ClaimID != before.ClaimID || claimed.Position != before.Position {
+		t.Fatal("same-root return: want one restart write (g+1), holder, claim and position unchanged", claimed, err)
 	}
 	if _, err := second.CaptureVolume(ctx, "v"); err != nil {
 		t.Fatal(err)

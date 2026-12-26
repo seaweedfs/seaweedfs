@@ -71,7 +71,7 @@ func (r *sealProgressRemote) Put(ctx context.Context, key string, b []byte) erro
 
 // The caller's deadline cause is injected at the third PUT, after exactly two
 // completed uploads. No wall-clock race decides whether progress was made.
-func TestPlainSealDeadlineRetryUploadsOnlyRemainingChunks(t *testing.T) {
+func TestPlainSealDeadlineRetryUploadsEveryChunkAgain(t *testing.T) {
 	const chunks = 5
 	const chunkBytes = 4096 * pcChunkBlocks
 	parent, stop := context.WithTimeout(context.Background(), time.Minute)
@@ -122,23 +122,18 @@ func TestPlainSealDeadlineRetryUploadsOnlyRemainingChunks(t *testing.T) {
 		t.Fatalf("first attempt progress: calls=%d successful=%d bytes=%d", remote.calls, len(remote.keys), remote.bytes)
 	}
 	firstKeys := append([]string(nil), remote.keys...)
-	// The retry runs in a new session and commits what the first attempt
-	// uploaded in its ended one: the commit adopts those objects, so only
-	// the remaining chunks are put, and the seal completes in one retry.
+	// The retry runs in a new session; nothing crosses the ended first
+	// attempt, so it puts all five chunks again and the seal completes in
+	// one retry. Named by content, each payload is stored once.
 	r, last, err := p.DetachVolumePlain(parent, "v1")
 	if err != nil || r.Head.State != storage.ChunkHeadDetached || r.H != last || r.Head.RemoteLSN != last {
 		t.Fatalf("plain seal retry failed: %+v last=%d err=%v", r, last, err)
 	}
-	if len(remote.keys) != chunks || remote.bytes != chunks*chunkBytes {
-		t.Fatalf("the retry put %d chunks in all (%d bytes); want %d: the first attempt's 2 adopted, only the rest put", len(remote.keys), remote.bytes, chunks)
+	if len(remote.keys) != 2+chunks || remote.bytes != (2+chunks)*chunkBytes {
+		t.Fatalf("the two attempts put %d chunks in all (%d bytes); want %d: the first attempt's 2, then all %d again", len(remote.keys), remote.bytes, 2+chunks, chunks)
 	}
 	if len(remote.images) != chunks {
 		t.Fatalf("sealed image has %d distinct payloads, want %d", len(remote.images), chunks)
-	}
-	for _, n := range remote.images {
-		if n != 1 {
-			t.Fatalf("a chunk was put %d times; want once", n)
-		}
 	}
 	c.blobs.Lock()
 	physical := map[[32]byte]int{}
@@ -164,8 +159,8 @@ func TestPlainSealDeadlineRetryUploadsOnlyRemainingChunks(t *testing.T) {
 				found = true
 			}
 		}
-		if !found {
-			t.Errorf("completed first-attempt key not reused: %s", key)
+		if !found { // a content name: the retry's put of the same bytes names it again
+			t.Errorf("the committed image does not name the content key %s", key)
 		}
 	}
 	for lba := 0; lba < chunks*pcChunkBlocks; lba++ {

@@ -74,6 +74,11 @@ func (c *BCatalog) SetRetention(ctx context.Context, v VolumeRef, p retain.Polic
 	if err != nil {
 		return err
 	}
+	// A named volume's policy cannot be set (Block 1.2 limit): its
+	// retention pass runs on the default. Refused before any read or write.
+	if err := refuseNamed(ctx, s); err != nil {
+		return err
+	}
 	if _, found, err := s.ReadHead(ctx); err != nil {
 		return err
 	} else if !found {
@@ -120,6 +125,12 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 	if err != nil {
 		return RetainResult{}, err
 	}
+	named := v.named // a named volume's retire waits for no open session (refused busy, kept)
+	if !named {
+		if err := refuseNamed(ctx, s); err != nil { // a volume object of the old named layout
+			return RetainResult{}, err
+		}
+	}
 	h, found, err := s.ReadHead(ctx)
 	if err != nil {
 		return RetainResult{}, err
@@ -127,9 +138,11 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 	if !found {
 		return RetainResult{}, layout.ErrHeadAbsent
 	}
-	p, _, err := s.ReadRetention(ctx)
-	if err != nil {
-		return RetainResult{}, err
+	p := retain.DefaultPolicy() // a named volume's rule: its policy cannot be set, a stray entry is not read
+	if !named {
+		if p, _, err = s.ReadRetention(ctx); err != nil {
+			return RetainResult{}, err
+		}
 	}
 	snaps := make([]retain.Snapshot, 0, len(h.Snapshots))
 	// The plan judges these incarnations: each is retired at the generation
@@ -139,7 +152,19 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 		snaps = append(snaps, retain.Snapshot{Name: n, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresNs: sn.Meta.ExpiresNs, Labels: sn.Meta.Labels})
 		planned[n] = sn.Gen
 	}
+	if named { // unusable metadata refuses the pass before anything is retired
+		if err := retain.CheckNamed(snaps); err != nil {
+			return RetainResult{}, fmt.Errorf("%w: %w", ErrNamedRetentionRefused, err)
+		}
+	}
 	res := RetainResult{Policy: p, Decisions: retain.Plan(p, snaps, now), Deleted: []string{}, DryRun: dryRun}
+	if named {
+		for _, d := range res.Decisions {
+			if !d.Keep && planned[d.Name] == 0 {
+				return RetainResult{Policy: p, Deleted: []string{}, DryRun: dryRun}, fmt.Errorf("%w: retirement target %q has no publishing generation", ErrNamedRetentionRefused, d.Name)
+			}
+		}
+	}
 	ctx = layout.WithMaintenancePhase(ctx, layout.MaintenanceRetention)
 	for i, d := range res.Decisions {
 		report := func() {
@@ -160,14 +185,18 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 		if err != nil {
 			return res, err
 		}
-		_, err = layout.RunRetireSnapshotAt(ctx, s, d.Name, planned[d.Name], now.UnixNano())
+		if named {
+			_, err = layout.RunRetireNamedSnapshotAt(ctx, s, d.Name, planned[d.Name], now.UnixNano())
+		} else {
+			_, err = layout.RunRetireSnapshotAt(ctx, s, d.Name, planned[d.Name], now.UnixNano())
+		}
 		done()
 		if err != nil {
 			if errors.Is(err, layout.ErrSnapshotReplaced) {
 				report() // not the snapshot the plan judged: kept
 				continue
 			}
-			if errors.Is(err, layout.ErrPinned) || errors.Is(err, layout.ErrHasDependents) {
+			if errors.Is(err, layout.ErrPinned) || errors.Is(err, layout.ErrHasDependents) || named && errors.Is(err, layout.ErrBusy) {
 				res.Refused = append(res.Refused, d.Name)
 				report()
 				continue
@@ -179,3 +208,8 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 	}
 	return res, nil
 }
+
+// ErrNamedRetentionRefused: a named volume's retention pass met metadata it
+// cannot use (an invalid explicit keep label, an unstamped retirement
+// target); it retires nothing.
+var ErrNamedRetentionRefused = errors.New("chunkstore: named retention refused: unusable snapshot metadata")

@@ -39,6 +39,13 @@ func (h Head) Claim(me HolderID) (next Head, changed bool, err error) {
 		return Head{}, false, fmt.Errorf("%w: HEAD epoch %d, caller %d", ErrStaleEpoch, h.Epoch, me.Epoch)
 	case h.heldBy(me):
 		return h, false, nil
+	case h.State == StateLive && h.Holder != "" && h.CarriesBirth():
+		// A named record (one that carries a birth) is never taken over
+		// while live: a host out of contact is waited for, whatever the
+		// master says; a new holder claims only an exact Detached version
+		// (or a restore). A record without a birth is a master-leased
+		// volume's: a higher epoch takes it after the old lease's end.
+		return Head{}, false, fmt.Errorf("%w: HEAD is live, held by %q at epoch %d: a live named volume is never taken over", ErrNotHolder, h.Holder, h.Epoch)
 	case me.Epoch == h.Epoch:
 		return Head{}, false, fmt.Errorf("%w: epoch %d is held by %q with claim %q", ErrNotHolder, h.Epoch, h.Holder, h.ClaimID)
 	}
@@ -46,6 +53,7 @@ func (h Head) Claim(me HolderID) (next Head, changed bool, err error) {
 	next.Epoch, next.Holder, next.ClaimID = me.Epoch, me.Holder, me.ClaimID
 	next.Activity = Activity{Kind: ActIdle}
 	next.State = StateLive
+	next.endpoint = me.Endpoint
 	return next, true, nil
 }
 

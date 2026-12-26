@@ -40,7 +40,7 @@ func TestStartLayoutRootReportsTheCleanStop(t *testing.T) {
 	if err := ws.SetLayoutIdentity("k1", true); err != nil {
 		t.Fatal(err)
 	}
-	h, proof, err := startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 1, Holder: "s/r"})
+	h, proof, err := startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 1, Holder: "s/r"}, 1)
 	if err != nil {
 		t.Fatalf("first claim: %v", err)
 	}
@@ -57,13 +57,13 @@ func TestStartLayoutRootReportsTheCleanStop(t *testing.T) {
 	if err := ws.SetLayoutIdentity("k1", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, proof, err = startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 2, Holder: "s/r"}); err != nil {
+	if _, proof, err = startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 2, Holder: "s/r"}, 1); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
 	if proof == nil || *proof != (storage.ChunkCleanStop{Position: det.Position, ClaimID: "k1"}) {
 		t.Fatalf("clean stop %+v, want {%d k1}", proof, det.Position)
 	}
-	if _, proof, err = startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 2, Holder: "s/r"}); err != nil || proof != nil {
+	if _, proof, err = startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 2, Holder: "s/r"}, 1); err != nil || proof != nil {
 		t.Fatalf("a restart continuing its own live claim: %+v %v, want no clean stop", proof, err)
 	}
 }

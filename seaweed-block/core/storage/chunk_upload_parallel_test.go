@@ -94,10 +94,10 @@ func TestChunkUploads_ConfiguredBoundAndCancellation(t *testing.T) {
 			if f.stats().cas != 0 {
 				t.Fatal("cancelled upload published root")
 			}
-			// joined: no publication refers to its keys; its completed
-			// uploads stay reusable, so the session stays for the retry
-			if f.openSession() == "" {
-				t.Fatal("a cancelled cut dropped the session its reusable uploads belong to")
+			// joined: no publication refers to its keys; the attempt's
+			// session ends with it (nothing crosses to the retry)
+			if s := f.openSession(); s != "" {
+				t.Fatalf("a cancelled cut left session %q open", s)
 			}
 		})
 	}

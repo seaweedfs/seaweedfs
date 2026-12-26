@@ -26,6 +26,8 @@ func (r *stalledLayoutUpload) Put(context.Context, string, []byte) error {
 
 // Three actual failed cut attempts must reach guarded discard, the provider's
 // maintenance kick, and the real kernel's conditional removal in one run.
+// Each attempt sent objects (its PUTs time out), so the next waits T
+// (chunkLocalRoomRetry here, T = 0): the three land at 0, 5 and 10 min.
 func TestStalledBackgroundCutsCleanRealLayout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
@@ -94,7 +96,7 @@ func TestStalledBackgroundCutsCleanRealLayout(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(ready)
-		time.Sleep(4 * time.Minute)
+		time.Sleep(11 * time.Minute)
 		synctest.Wait()
 		select {
 		case n := <-cleaned:

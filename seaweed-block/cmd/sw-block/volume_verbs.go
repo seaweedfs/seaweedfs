@@ -574,7 +574,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		res, err := volumeCut(ctx, env, status, o.Volume, o.Timeout, o.Deadline)
 		if err != nil {
 			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host; %s. "+
-				"A cut that timed out keeps what it uploaded: running the same command again continues from it. "+
+				"Running the same command again starts a fresh attempt, which can upload everything again after a failed cut; a cut whose outcome is unknown may settle without uploading again (a cut has no total time limit, only its progress window). "+
 				"Or pass --no-cut to stop without a cut.", err, lastConfirmedCut(ctx, env, status, o.Volume)))
 		}
 		fmt.Fprintf(stdout, "  cut: LSN %d, head generation %d (the time below is the request's start; the cut covers every write before it)\n", *res.CutLSN, *res.HeadGen)

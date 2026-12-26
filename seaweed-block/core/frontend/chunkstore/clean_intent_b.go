@@ -19,6 +19,9 @@ func (c *BCatalog) CleanSnapshotDeletePage(ctx context.Context, v VolumeRef) (pe
 	if err != nil {
 		return false, err
 	}
+	if err := refuseNamed(ctx, s); err != nil { // the intent lists are an unnamed volume's
+		return false, err
+	}
 	h, err := layout.RunConsumeSnapshotDeleteIntent(ctx, s, r)
 	if err != nil {
 		return false, err

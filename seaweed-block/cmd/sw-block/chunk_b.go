@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -40,7 +43,7 @@ var restoreCreateRPC = func(ctx context.Context, master string, req *control.Cre
 // writes first passes the single-filer start check, then runs the chunk
 // condition probe; each runs within timeout. It returns exit -1 on success,
 // else the exit code after reporting.
-func bCatalog(name, filer string, tls link.TLSFiles, base string, writes bool, timeout time.Duration, stdout, stderr io.Writer) (*chunkstore.BCatalog, func() error, int) {
+func bCatalog(name, filer string, tls link.TLSFiles, base string, writes, requireStoreSync bool, timeout time.Duration, stdout, stderr io.Writer) (*chunkstore.BCatalog, func() error, int) {
 	if filer == "" {
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--chunk-filer is required", false)
 	}
@@ -55,6 +58,18 @@ func bCatalog(name, filer string, tls link.TLSFiles, base string, writes bool, t
 		_ = closeFn()
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, msg, false)
 	}
+	// The objects a command writes (a started volume's segments and root, a
+	// delete's intent page) assign under the volumes' path, so the filer's
+	// rules for it (collection, replication, sync) govern them, as they do
+	// the holder's.
+	if p, ok := f.(interface{ SetAssignPath(string) }); ok {
+		p.SetAssignPath(base)
+	}
+	// A named volume's objects (a started volume's segments and root)
+	// refuse a rule that does not fsync (store_not_synced).
+	if p, ok := f.(interface{ SetRequireStoreSync(bool) }); ok && requireStoreSync {
+		p.SetRequireStoreSync(true)
+	}
 	if writes {
 		if exit := refuseUnlessSingleFiler(name, f, timeout, stdout, stderr); exit >= 0 {
 			_ = closeFn()
@@ -66,6 +81,9 @@ func bCatalog(name, filer string, tls link.TLSFiles, base string, writes bool, t
 		return fail("the filer client does not reach the volume servers")
 	}
 	cat, err := chunkstore.NewBCatalog(f, blobs, base)
+	if err == nil {
+		cat.RefuseLiveWritesOfOthers() // Block 1.2: the CLI is never a holder
+	}
 	if err != nil {
 		return fail(err.Error())
 	}
@@ -127,6 +145,9 @@ type bCommand struct {
 	tls                 link.TLSFiles
 	timeout             time.Duration
 	stdout, stderr      io.Writer
+	// requireStoreSync: the command writes a named volume's objects, which
+	// refuse a store rule that does not fsync.
+	requireStoreSync bool
 }
 
 func newBCommand(name string, timeout time.Duration, stdout, stderr io.Writer) *bCommand {
@@ -151,7 +172,7 @@ func (c *bCommand) operationContext() context.Context {
 // run parses args, resolves the refs, opens the catalog and calls do.
 func (c *bCommand) run(args []string, writes bool, refs func() error, do func(context.Context, *chunkstore.BCatalog) (any, error)) int {
 	name := chunkName(c.fs)
-	if err := c.fs.Parse(args); err != nil {
+	if err := parseChunkFlags(c.fs, args); err != nil {
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if err := refs(); err != nil {
@@ -163,7 +184,7 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		}
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
-	cat, closeFn, exit := bCatalog(name, c.filer, c.tls, c.base, writes, c.timeout, c.stdout, c.stderr)
+	cat, closeFn, exit := bCatalog(name, c.filer, c.tls, c.base, writes, c.requireStoreSync, c.timeout, c.stdout, c.stderr)
 	if exit >= 0 {
 		return exit
 	}
@@ -251,6 +272,35 @@ func newSnapshotDeleteRequestID() (string, error) {
 	return "cli-" + hex.EncodeToString(b[:]), nil
 }
 
+// bindSnapshotDelete binds the flags of snapshot-delete's catalog route.
+func bindSnapshotDelete(c *bCommand, vol *volumeFlags, name, requestID *string, pin *uint64, noWait *bool) {
+	c.bindVolume(vol, "volume", "volume")
+	c.fs.StringVar(name, "name", "", "snapshot name")
+	c.fs.StringVar(requestID, "request-id", "", "operation id for snapshot deletion; reuse on retry (made once per invocation when omitted)")
+	c.fs.Uint64Var(pin, "gen", 0, "delete only this incarnation of the name (its publishing generation, shown as name@gen); refused if the name holds another")
+	c.fs.BoolVar(noWait, "no-wait", false, "persist the delete operation without executing it; requires --request-id")
+}
+
+// snapshotDeleteAtHolder reports whether args give --status-addr, read by
+// parsing them with every flag of both routes (so its spelling, one dash or
+// two, with or without '=', does not matter). A parse error leaves the
+// catalog route, which reports it.
+func snapshotDeleteAtHolder(args []string) bool {
+	c := newBCommand("snapshot-delete", 30*time.Second, io.Discard, io.Discard)
+	var vol volumeFlags
+	var name, requestID string
+	var pin uint64
+	var noWait bool
+	bindSnapshotDelete(c, &vol, &name, &requestID, &pin, &noWait)
+	c.fs.String("status-addr", "", "")
+	c.fs.String("at", "", "")
+	c.fs.SetOutput(io.Discard)
+	_ = c.fs.Parse(args)
+	given := false
+	c.fs.Visit(func(fl *flag.Flag) { given = given || fl.Name == "status-addr" })
+	return given
+}
+
 // chunkSnapshotDelete removes a named snapshot; refused while a restore
 // target depends on it. The route follows the HEAD's version at any format
 // level: on a version-0 HEAD it is v1.0's name-only delete, chosen before
@@ -263,16 +313,15 @@ func newSnapshotDeleteRequestID() (string, error) {
 // incarnation; a new invocation resolves the name again. Every HEAD write
 // runs at the cluster's level (layout.WithFormatLevel).
 func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
+	if snapshotDeleteAtHolder(args) {
+		return chunkSnapshotDeleteAtHolder(args, stdout, stderr)
+	}
 	c := newBCommand("snapshot-delete", 30*time.Second, stdout, stderr)
 	var vol volumeFlags
 	var name, requestID, autoID string
 	var noWait bool
 	var pin uint64
-	c.bindVolume(&vol, "volume", "volume")
-	c.fs.StringVar(&name, "name", "", "snapshot name")
-	c.fs.StringVar(&requestID, "request-id", "", "operation id for snapshot deletion; reuse on retry (made once per invocation when omitted)")
-	c.fs.Uint64Var(&pin, "gen", 0, "delete only this incarnation of the name (its publishing generation, shown as name@gen); refused if the name holds another")
-	c.fs.BoolVar(&noWait, "no-wait", false, "persist the delete operation without executing it; requires --request-id")
+	bindSnapshotDelete(c, &vol, &name, &requestID, &pin, &noWait)
 	var ref chunkstore.VolumeRef
 	return c.run(args, true, func() (err error) {
 		if name == "" {
@@ -320,6 +369,55 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 		}
 		return chunkAdmitCatalogSnapshotDelete(ctx, cat, ref, id, name, pin, noWait, stderr)
 	})
+}
+
+// chunkSnapshotDeleteAtHolder sends a named volume's snapshot delete, by name
+// AND generation, to the volume's holder (its status address): the entry an
+// operator's request for a served named volume takes (Block 1.2).
+func chunkSnapshotDeleteAtHolder(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("snapshot-delete", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	volume := fs.String("volume", "", "volume name")
+	name := fs.String("name", "", "snapshot name")
+	gen := fs.Uint64("gen", 0, "the snapshot's publishing generation (required)")
+	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
+	addr := fs.String("status-addr", "", "the holder's status address")
+	timeout := fs.Duration("timeout", 30*time.Second, "bound for the request")
+	if err := parseChunkFlags(fs, args); err != nil {
+		return chunkFail("snapshot-delete", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
+	}
+	if *volume == "" || *name == "" || *addr == "" || *gen == 0 || *timeout <= 0 {
+		return chunkFail("snapshot-delete", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume, --name, --gen (>= 1) and --status-addr are required", false)
+	}
+	// A plain POST: the route takes exactly volumeID, name and gen (the
+	// shared POST helper adds timeoutMs, which this route refuses).
+	data, err := json.Marshal(namedTarget(map[string]any{"volumeID": *volume, "name": *name, "gen": *gen}, *at))
+	if err != nil {
+		return chunkFail("snapshot-delete", stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
+	}
+	base := *addr
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/chunk/snapshot/delete", bytes.NewReader(data))
+	if err != nil {
+		return chunkFail("snapshot-delete", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := answer.DoHTTP(chunkHTTPClient, req, answer.Unsent)
+	if err != nil {
+		return chunkResult("snapshot-delete", nil, err, stdout, stderr)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		fmt.Fprintf(stderr, "sw-block ops chunk snapshot-delete: HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(out)))
+		return chunkExitFailed
+	}
+	stdout.Write(out)
+	return 0
 }
 
 // chunkShow prints a volume's VOLUME record and HEAD.
@@ -381,7 +479,7 @@ func chunkRestore(args []string, stdout, stderr io.Writer) int {
 	c.fs.StringVar(&target, "target", "", "new volume name")
 	c.fs.StringVar(&snapshot, "snapshot", "", "source snapshot name")
 	c.fs.StringVar(&requestID, "request-id", "", "stable identity for retries of this restore")
-	if err := c.fs.Parse(args); err != nil {
+	if err := parseChunkFlags(c.fs, args); err != nil {
 		return chunkFail("restore", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if source == "" || target == "" || snapshot == "" || c.master == "" || source == target {
@@ -449,10 +547,12 @@ func layoutCode(err error) string {
 		{layout.ErrSnapshotDeleteNeedsOperation, "snapshot_delete_requires_operation"},
 		{layout.ErrHasDependents, "snapshot_has_dependents"},
 		{layout.ErrForeignSource, "restore_source_not_own"},
+		{chunkstore.ErrNamedVolume, "named_volume_unsupported"},
 		{layout.ErrHeadAbsent, "volume_not_found"},
 		{layout.ErrExists, "target_exists"},
 		{layout.ErrVolumeDeleting, "volume_deleting"},
 		{layout.ErrHolderActive, "not_admitted"},
+		{layout.ErrNotAtVersion, "not_admitted"}, // a named command aimed at a version the record is not at: final
 		{chunkstore.ErrNotAdmitted, "not_admitted"},
 		{layout.ErrTargetLive, "target_live"},
 		{layout.ErrIdentity, "identity_mismatch"},

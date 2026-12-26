@@ -142,20 +142,15 @@ func checkPublishedVolume(f *fakeChunkRemote, h chunkHead, frontier uint64, kept
 }
 
 // A cut of a 1 TiB volume (262,144 changed chunks) whose attempt runs out
-// of time part way through its uploads leaves the chunks it uploaded: the
-// next attempt uploads only the rest, sends no completed chunk again, and
-// publishes the whole volume, the first attempt's uploads included. The
-// time limit around the operation is judged by progress: work that grows
-// with the volume may take more than one attempt, and no attempt redoes what
-// an earlier one finished.
+// of time part way through its uploads ends its session with them (the
+// abort pair: nothing crosses an attempt): the next attempt uploads every
+// chunk again, sends no completed key again under the same session, and
+// publishes the whole volume. The cost of an attempt that runs out of time
+// is its uploads, redone by the next.
 //
 // The attempt is ended both by its context's deadline passing and by a
-// cancel; the upload and capture path treats the two alike. What the first
-// attempt keeps is kept in this process's memory: a restart between the
-// attempts is another case, not shown here (the cut then uploads again what
-// it cannot prove was uploaded, which costs time and nothing else, since
-// names are by content).
-func TestACutAttemptThatRunsOutOfTimeLeavesUploadsTheNextAttemptKeeps(t *testing.T) {
+// cancel; the upload and capture path treats the two alike.
+func TestACutAttemptThatRunsOutOfTimeIsRedoneByTheNext(t *testing.T) {
 	if testing.Short() {
 		t.Skip("writes 262,144 chunks")
 	}
@@ -259,24 +254,20 @@ func cutAttemptRunsOutOfTime(t *testing.T, end string) {
 	if dups != 0 { // a resend under the same key; a resend under a new key is caught by the count below
 		t.Fatalf("the next attempt sent %d chunks the attempt that ran out of time had uploaded", dups)
 	}
-	if want := oneTiBChunks - kept; completed != want || attempts != want {
-		t.Fatalf("the next attempt uploaded %d chunks (%d attempts); want only the %d not yet uploaded", completed, attempts, want)
+	// Nothing crosses the ended attempt: the next uploads every chunk.
+	if completed != oneTiBChunks || attempts != oneTiBChunks {
+		t.Fatalf("the next attempt uploaded %d chunks (%d attempts); want all %d again", completed, attempts, oneTiBChunks)
 	}
 	head := f.stats().head
-	if err := checkPublishedVolume(f, head, frontier, keptKeys); err != nil {
+	if err := checkPublishedVolume(f, head, frontier, nil); err != nil {
 		t.Fatalf("published HEAD: %v", err)
 	}
-	// Control: the check refuses a HEAD that drops one chunk the first
-	// attempt uploaded, so it measures the kept uploads reaching HEAD.
+	// Control: the check refuses a HEAD that drops one chunk.
 	dropped := copyChunkHead(head)
-	for idx, ref := range dropped.Chunks {
-		if keptKeys[ref.Key] {
-			delete(dropped.Chunks, idx)
-			break
-		}
+	delete(dropped.Chunks, 0)
+	if err := checkPublishedVolume(f, dropped, frontier, nil); err == nil {
+		t.Fatal("control: the check passed a HEAD without chunk 0")
 	}
-	if err := checkPublishedVolume(f, dropped, frontier, keptKeys); err == nil {
-		t.Fatal("control: the check passed a HEAD without one of the first attempt's uploads")
-	}
+	_ = keptKeys
 	assertNoSessionOpen(t, f)
 }

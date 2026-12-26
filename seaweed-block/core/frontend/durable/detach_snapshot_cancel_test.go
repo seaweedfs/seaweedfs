@@ -132,6 +132,9 @@ func testDetachHeldSnapshotHead(t *testing.T, plain, landed bool) {
 	if err != nil || !found || h.State != layout.StateDetached {
 		t.Fatalf("remote seal: %+v found=%v err=%v", h, found, err)
 	}
+	// A volume without a name keeps the public line's writer: the snapshot is
+	// there exactly when its lost write landed (a named record's settler
+	// resends it: the settler tests).
 	if _, named := h.Snapshots["interrupted"]; named != landed {
 		t.Fatalf("snapshot presence=%v, actual applied write=%v", named, landed)
 	}

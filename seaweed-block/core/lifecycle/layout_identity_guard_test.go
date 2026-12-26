@@ -11,10 +11,13 @@ import (
 )
 
 func TestLayoutIdentityWriterAndReaders(t *testing.T) {
-	// Product volume identities still come only from lifecycle create. The
-	// one other mint is an isolated metadata capability probe, never a VOLUME
-	// or a lifecycle record; its RPC containment is tested at catalog startup.
+	// An unnamed volume's identity still comes only from lifecycle create. A
+	// named volume's (Block 1.2) is drawn by its own create against the store
+	// and lives only in its record. The one other mint is an isolated metadata
+	// capability probe, never a VOLUME or a lifecycle record; its RPC
+	// containment is tested at catalog startup.
 	mintSites := map[string]string{
+		"core/frontend/chunkstore/named_create.go <package>":                  "a named volume's id: drawn by CreateNamed (newNamedID) and persisted only by the one exclusive create of its record at names/<name>, which is the only source of the id afterwards; never a VOLUME or a lifecycle record; TestANamedCreateIsOneExclusiveCreateOfTheRecord and TestTwoNamedCreatesOfOneNameOneWins",
 		"core/lifecycle/store.go CreateVolume":                                "durable lifecycle volume identity",
 		"core/lifecycle/store.go RedrawPendingLayoutID":                       "only a rejected unplaced ordinary create; TestRedrawPendingLayoutID and TestCreateVolumeExclusiveCollisionRedraws",
 		"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead": "disposable HEAD only, exclusive create in its random probe namespace; TestCatalogStartupRequiresWrongGenerationHeadRefusal",
@@ -40,8 +43,11 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		// TestHolderLastExitRecordAndFinalLineAgree copies the configured identity only into diagnostics.
 		"cmd/blockvolume/last_exit.go beginExitDiagnosticsUsing": true,
 		// TestHolderInvalidLayoutArgumentsDoNotWriteBaseRoot omits files for unresolved layout arguments.
-		"cmd/blockvolume/main.go parseFlagsForExit":            true,
-		"cmd/blockvolume/main.go parseFlagsWithOutput":         true,
+		"cmd/blockvolume/main.go parseFlagsForExit":    true,
+		"cmd/blockvolume/main.go parseFlagsWithOutput": true,
+		// A named volume (Block 1.2) takes no layout identity from a flag: its id is its record's. This function
+		// reads --layout-id only to REFUSE it beside --named-volume (TestNamedVolumeFlagsRefuseTheMastersFlags).
+		"cmd/blockvolume/main.go namedVolumeFlags":             true,
 		"cmd/blockmaster/layout_create.go layoutVolumeCreator": true,
 		"cmd/blockmaster/layout_create.go layoutVolumeReader":  true,
 		"cmd/blockmaster/layout_create.go layoutHeadReader":    true,

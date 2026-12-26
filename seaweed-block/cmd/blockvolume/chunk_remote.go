@@ -44,6 +44,9 @@ type chunkFlags struct {
 	replication         string
 	tls                 link.TLSFiles // the SeaweedFS cluster's gRPC TLS; zero: plaintext
 	captureInterval     time.Duration
+	captureIntervalSet  bool // --chunk-capture-interval was given (0 included)
+	cowBytesSet         bool // --host-limit-cow-bytes was given
+	cutDistanceBytes    int64
 	maintenanceInterval time.Duration
 	snapshotSchedule    snapshotSchedule
 	automaticGC         bool
@@ -63,12 +66,14 @@ func validateChunkFlags(f flags) error {
 		if err := c.hostLimit.Validate(); err != nil {
 			return err
 		}
-	} else if c.hostLimit != (hostlimit.Config{}) && c.hostLimit != hostlimit.DefaultConfig("") {
+	} else if c.cowBytesSet || (c.hostLimit != (hostlimit.Config{}) && c.hostLimit != hostlimit.DefaultConfig("")) {
+		// An explicit --host-limit-cow-bytes counts even at its default value:
+		// without the dir it would never reach the layer.
 		return errors.New("--host-limit-* settings require --host-limit-dir")
 	}
 	if f.durableImpl != "walstore-chunk" {
 		if c.filer != "" || c.collection != "" || c.replication != "" || c.path != defaultChunkPath || c.tls.Enabled() ||
-			c.captureInterval != defaultChunkCaptureInterval || c.maintenanceInterval != defaultChunkMaintenanceInterval || c.snapshotSchedule != defaultSnapshotSchedule || c.automaticGC != defaultChunkMaintenanceGC ||
+			c.captureInterval != defaultChunkCaptureInterval || c.cutDistanceBytes != 0 || c.maintenanceInterval != defaultChunkMaintenanceInterval || c.snapshotSchedule != defaultSnapshotSchedule || c.automaticGC != defaultChunkMaintenanceGC ||
 			c.uploadConcurrency != 8 || c.hydrationWorkers != 2 || c.hydrationQueueDepth != 64 || c.controlEndpoint || c.detachPrecopy || c.hostLimit.Directory != "" {
 			return errors.New("--chunk-* flags require --durable-impl=walstore-chunk")
 		}
@@ -97,6 +102,9 @@ func validateChunkFlags(f flags) error {
 	}
 	if c.captureInterval > 0 && c.captureInterval < durable.MinCaptureInterval {
 		return fmt.Errorf("--chunk-capture-interval must be 0 or at least %s", durable.MinCaptureInterval)
+	}
+	if c.cutDistanceBytes < 0 {
+		return fmt.Errorf("--chunk-cut-distance-bytes=%d must not be negative", c.cutDistanceBytes)
 	}
 	if c.captureInterval < 0 {
 		return fmt.Errorf("--chunk-capture-interval=%s must not be negative", c.captureInterval)
@@ -168,13 +176,31 @@ type chunkWiring struct {
 // newChunkWiring dials the filer and refuses unless it is the only filer of
 // its group (chunkstore.CheckSingleFiler).
 func newChunkWiring(c chunkFlags, masterTLS grpc.DialOption, master ...string) (chunkWiring, error) {
-	bcat, client, err := chunkstore.DialBCatalog(context.Background(), chunkstore.SWFSConfig{
-		FilerGRPC:   c.filer,
-		Collection:  c.collection,
-		Replication: c.replication,
-		AssignPath:  c.path,
-		TLS:         c.tls,
-	})
+	return dialChunkWiring(storeConfigFor(c, false))
+}
+
+// newNamedChunkWiring is newChunkWiring for a named volume's holder: its
+// uploads require the store's rule for the chunk path to fsync.
+func newNamedChunkWiring(c chunkFlags) (chunkWiring, error) {
+	return dialChunkWiring(storeConfigFor(c, true))
+}
+
+// storeConfigFor is the holder's store client configuration: a named
+// volume's client requires the store's sync (store_not_synced); a legacy
+// volume's uploads as before.
+func storeConfigFor(c chunkFlags, named bool) chunkstore.SWFSConfig {
+	return chunkstore.SWFSConfig{
+		FilerGRPC:        c.filer,
+		Collection:       c.collection,
+		Replication:      c.replication,
+		AssignPath:       c.path,
+		TLS:              c.tls,
+		RequireStoreSync: named,
+	}
+}
+
+func dialChunkWiring(cfg chunkstore.SWFSConfig) (chunkWiring, error) {
+	bcat, client, err := chunkstore.DialBCatalog(context.Background(), cfg)
 	if err != nil {
 		return chunkWiring{}, err
 	}
@@ -206,14 +232,18 @@ func chunkAttachCheck(cat *chunkstore.BCatalog, ref chunkstore.VolumeRef) func(c
 		if v.Geometry != want {
 			return fmt.Errorf("%w: local %+v differs from VOLUME %+v", layout.ErrGeometryMismatch, want, v.Geometry)
 		}
-		_, found, err = cat.ReadHead(ctx, ref)
+		h, found, err := cat.ReadHead(ctx, ref)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return fmt.Errorf("%w: volume %s not created in the store", layout.ErrHeadAbsent, name)
 		}
-		return nil
+		_ = h
+		// Before the claim: a volume object of the old named layout is
+		// refused. A holder process attaches no named volume yet (it would
+		// open the record by name; Block 1.2).
+		return chunkstore.RefuseOldNamedLayout(v)
 	}
 }
 

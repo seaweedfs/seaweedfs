@@ -36,8 +36,10 @@ import (
 // HEAD unmoved); the guest keeps writing with no error and every command
 // answers within storeDownBound; the cut the outage hit fails; after the
 // store returns a later cut moves HEAD and verifies at depth data; no COW
-// side file is left; a snapshot restored into a new volume is the last
-// flushed image (each pass writes new bytes). Recorded for the operator
+// side file is left; the outage cut answers (not success) while the store
+// is still down, inside its own no-progress window; the first later cut
+// that commits is read cold, through a snapshot that publishes that same
+// image, as the last flushed image (each pass writes new bytes). Recorded for the operator
 // guide: the slowest answer, when and how the stalled cut answered, the peak
 // COW side bytes.
 //
@@ -89,6 +91,12 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	boundary.id = id
 	boundary.dir = path.Join(env.chunkPath, layout.VolumeDir("v1", id))
 	cut := []string{"ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status}
+	// The cut the outage hits runs with a no-progress window shorter than
+	// the outage, so it must answer cut_stalled while the store is still
+	// down (its answer comes at most stallWindow + the CLI's 5 s
+	// observation slack after its last progress).
+	const stallWindow = 30 * time.Second
+	stallCut := append(append([]string{}, cut...), "--timeout", stallWindow.String())
 	verify := []string{"ops", "chunk", "verify", "--master", env.h.masterAddr, "--volume", "v1", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--depth", "data", "--timeout", "5m"}
 	headGen := func() uint64 {
 		out, _ := env.h.command(t, env.chunkShow()...)
@@ -158,9 +166,10 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	image := headImage()
 	reached := boundary.arm("OBJECT", "")
 	type cutAnswer struct {
-		rc  int
-		out string
-		at  time.Duration
+		rc   int
+		out  string
+		at   time.Duration
+		when time.Time
 	}
 	answered := make(chan cutAnswer, 1)
 	cutStart := time.Now()
@@ -170,11 +179,11 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	// for it so nothing outlives the test.
 	go func() {
 		defer close(cutDone)
-		out, errOut, rc, err := runCLI(cutCtx, env.h, cut...)
+		out, errOut, rc, err := runCLI(cutCtx, env.h, stallCut...)
 		if err != nil {
 			rc, errOut = -1, errOut+err.Error()
 		}
-		answered <- cutAnswer{rc, out + errOut, time.Since(cutStart)}
+		answered <- cutAnswer{rc, out + errOut, time.Since(cutStart), time.Now()}
 	}()
 	t.Cleanup(func() { boundary.unblock(); cutCancel(); <-cutDone })
 	select {
@@ -281,11 +290,27 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	if written == 0 || errs != 0 || slowest >= storeDownBound {
 		t.Fatalf("%s down: the guest was disturbed: %d writes, %d errors, slowest answer %s", down, written, errs, slowest)
 	}
-	if cutWhileDown != nil {
-		t.Logf("%s down: the cut answered while it was down, after %s, exit %d: %s", down, cutWhileDown.at.Round(time.Millisecond), cutWhileDown.rc, firstLine(cutWhileDown.out))
-	} else {
-		t.Logf("%s down: the cut had not answered after %s", down, time.Since(cutStart).Round(time.Second))
+	// The store stays down until the outage cut has answered: its no-progress
+	// window ends inside the outage, so the answer is due by stallWindow +
+	// observation slack + a margin after the store went down.
+	due := downAt.Add(stallWindow + 5*time.Second + 30*time.Second)
+	if cutWhileDown == nil {
+		select {
+		case a := <-answered:
+			cutWhileDown = &a
+		case <-time.After(time.Until(due)):
+			t.Fatalf("%s down: the cut the outage hit had not answered %s after the store went down (its window %s)", down, time.Since(downAt).Round(time.Second), stallWindow)
+		}
 	}
+	// The answer itself, not the channel's readiness, must fall inside the
+	// outage and before the deadline; and it must be the decoded stall.
+	if cutWhileDown.when.After(due) {
+		t.Fatalf("%s down: the cut answered %s after the store went down, past its bound %s", down, cutWhileDown.when.Sub(downAt).Round(time.Millisecond), due.Sub(downAt))
+	}
+	if code, ok := stalledCutFailure(cutWhileDown.rc, cutWhileDown.out); !ok {
+		t.Fatalf("%s down: the cut the outage hit answered exit %d code %q: %s; want exit 1 cut_stalled", down, cutWhileDown.rc, code, firstLine(cutWhileDown.out))
+	}
+	t.Logf("%s down: the cut answered cut_stalled while it was down, %s after it began", down, cutWhileDown.at.Round(time.Millisecond))
 	if cowBytes > 0 && !cowWindow {
 		// A dirty set larger than half the reserve is staged before the cut
 		// point: the cut fails in its upload, with no copy-on-write window
@@ -326,40 +351,43 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 			t.Fatalf("%s back: HEAD not readable within 1m of the restart", down)
 		}
 	}
-	stalled := cutWhileDown
-	if stalled == nil {
-		select {
-		case a := <-answered:
-			stalled = &a
-			t.Logf("%s back: the stalled cut answered %s after the restart, exit %d: %s", down, time.Since(backAt).Round(time.Millisecond), a.rc, firstLine(a.out))
-		case <-time.After(5 * time.Minute):
-			t.Fatalf("%s back: the cut started before the outage never answered", down)
-		}
+	// The NEXT cut commits: HEAD's committed image moves (its generation
+	// alone would also move on a session begin). retried is the image of the
+	// first cut that commits; it is read cold below before any other capture.
+	before, gen := headImage(), headGen()
+	if before != image {
+		t.Fatalf("%s back: HEAD's image moved across the outage (%s -> %s): the cut the outage hit committed", down, image, before)
 	}
-	// The cut the outage hit must have failed; HEAD is read again after its
-	// answer, so only a later cut can satisfy the check below.
-	if stalled.rc == 0 {
-		t.Fatalf("%s: the cut the outage hit reported success: %s", down, firstLine(stalled.out))
-	}
-	gen := headGen()
-	var g uint64
+	var retried string
 	for end := time.Now().Add(2 * time.Minute); ; time.Sleep(2 * time.Second) {
 		_, _, rc := env.h.run(t, cut...)
-		if g = headGen(); rc == 0 && g > gen {
+		retried = headImage()
+		if retried != before {
+			if rc != 0 {
+				// An image moved under a failed answer: which cut wrote it is
+				// not known, so the cold check below would prove nothing.
+				t.Fatalf("%s back: inconclusive: HEAD's image moved (%s -> %s) on a cut that answered exit %d", down, before, retried, rc)
+			}
 			break
 		}
 		if time.Now().After(end) {
-			t.Fatalf("%s back: no cut committed within 2m (HEAD gen %d, was %d)", down, g, gen)
+			t.Fatalf("%s back: no cut committed within 2m (HEAD image %s, was %s)", down, retried, before)
 		}
 	}
-	t.Logf("%s back: a cut committed %s after the restart (HEAD gen %d -> %d)", down, time.Since(backAt).Round(time.Millisecond), gen, g)
+	t.Logf("%s back: a cut committed %s after the restart (HEAD image %s -> %s, gen %d -> %d)", down, time.Since(backAt).Round(time.Millisecond), before, retried, gen, headGen())
 	if out, errOut, rc := env.h.run(t, verify...); rc != 0 {
 		t.Fatalf("%s back: HEAD does not verify (exit %d):\n%s\n%s", down, rc, out, errOut)
 	}
 	if s := sideBytes(); s != 0 {
 		t.Fatalf("%s back: %d COW side bytes left on the local root after a committed cut", down, s)
 	}
+	// The snapshot read cold below must be the retried image itself: no
+	// guest write since, so the snapshot publishes HEAD's current image and
+	// moves no root. A capture here would mask a hole in the retried image.
 	env.snapshot(t, "s1", "v1", "after-"+down+"-down")
+	if got := headImage(); got != retried {
+		t.Fatalf("%s back: the snapshot moved HEAD's image %s -> %s: the cold read would not be of the retried cut", down, retried, got)
+	}
 	env.restoreInto(t, "v1", "after-"+down+"-down", "v2")
 	for _, host := range []string{"s1", "n-v2"} {
 		c := dialNVMe(t, env.hosts[host].nvme, plannedHandoffNQN)

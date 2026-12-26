@@ -30,6 +30,10 @@ type Fetch func(ctx context.Context, p string) (data []byte, found bool, err err
 type Reader struct {
 	base, vol string
 	fetch     Fetch
+	// named: a reader of a named volume (NewNamedReader). base is then the
+	// directory of NamedObjectsDir and every owner's objects are under its
+	// full id.
+	named bool
 
 	// mu guards ids: a Reader is shared by concurrent reads (a cut's
 	// parallel uploads). It is a leaf lock, held only around the map's read
@@ -107,6 +111,13 @@ func (r *Reader) ReadRef(ctx context.Context, ref Ref) ([]byte, error) {
 	if err := checkOwner(ref.Owner); err != nil {
 		return nil, err
 	}
+	if r.named { // the path is the identity: no VOLUME is read
+		dir, err := NamedObjectVolume(ref.OwnerID)
+		if err != nil {
+			return nil, err
+		}
+		return r.get(ctx, dir, ref.Chunk.Path(), ref.Chunk.Hash)
+	}
 	dir := VolumeDir(ref.Owner, ref.OwnerID)
 	id, err := r.VolumeID(ctx, dir)
 	if err != nil {
@@ -168,6 +179,13 @@ func (r *Reader) EachRef(ctx context.Context, rn RootName, shard uint64, fn func
 
 // Open reads and checks the root rn.
 func (r *Reader) Open(ctx context.Context, rn RootName) (*Image, error) {
+	// A NAMED volume is born on the empty root and no object backs it:
+	// derived, never fetched. An unnamed volume's empty root is a stored
+	// object of the same name: fetched and checked like any other root, so a
+	// missing or corrupt one is an error.
+	if r.named && rn == EmptyRoot {
+		return &Image{r: r, root: Root{}}, nil
+	}
 	b, err := r.get(ctx, r.vol, rn.Path(), rn.Hash)
 	if err != nil {
 		return nil, err
