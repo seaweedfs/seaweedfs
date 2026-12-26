@@ -287,6 +287,12 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 			}
 			c.failCopy()
 		}, false},
+		"marked read-only, then its .idx moved": {tornRecord, func(c *catchUpTest) {
+			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
+			if err := errors.Join(store.MarkVolumeReadonly(1, false, false), c.ours.RelocateIndexTo(c.TempDir())); err != nil {
+				c.Fatal(err)
+			}
+		}, false},
 		"quarantined after I/O errors, then a copy failed": {tornRecord, func(c *catchUpTest) {
 			c.ours.markIoQuarantined()
 			c.failCopy()
@@ -371,6 +377,18 @@ func TestCutIndexToDatAfterAFailedCopy(t *testing.T) {
 	c.expectCut(1, false)
 }
 
+// A move of its .idx loads the volume again.
+func TestCutIndexToDatAfterItsIndexMoved(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	c.write(2, "some data", c.ours)
+	c.tear(tornRecord)
+	if err := c.ours.RelocateIndexTo(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	c.expectCut(1, false)
+}
+
 // The check at the load can fail for an I/O error in its own repair, too.
 func TestTornEndsAfterAFailedRepair(t *testing.T) {
 	for rows := range int64(2) {
@@ -424,12 +442,16 @@ func (f faultyClose) Close() error {
 func TestCutIndexToDatOnAFaultyDisk(t *testing.T) {
 	for name, fail := range map[string]func(v *Volume) error{
 		"found by a heartbeat": func(v *Volume) error { v.markIoQuarantined(); return nil },
-		"found by the close":   func(*Volume) error { return errFaultyDisk },
+		"found by the close": func(v *Volume) error {
+			tornRecord(v.FileName(".dat"), "") // and more is gone
+			return errFaultyDisk
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newCatchUpTest(t, NeedleMapInMemory, "")
 			c.write(1, "some data", c.ours)
 			c.write(2, "some data", c.ours)
+			c.write(3, "some data", c.ours)
 			c.tear(tornRecord)
 			c.ours.DataBackend = faultyClose{c.ours.DataBackend, func() error { return fail(c.ours) }}
 			c.expectCut(1, true)
