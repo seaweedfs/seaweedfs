@@ -192,13 +192,14 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool)
 // flush for as long as a commit may take. The file is stored by then, so the
 // flush succeeds all the same.
 func (fh *FileHandle) awaitDirSaved() {
-	saved, waits := fh.dirSaved.Load().(<-chan struct{})
-	if !waits {
+	saved, _ := fh.dirSaved.Load().(<-chan struct{})
+	if saved == nil {
 		return
 	}
 	select {
 	case <-saved:
 	case <-time.After(metadataFlushTimeout):
+		fh.dirSaved.CompareAndSwap(saved, (<-chan struct{})(nil)) // the next flush is not held again
 	}
 }
 

@@ -594,3 +594,23 @@ func TestWritebackCacheKeepsDirectoryTimesLocal(t *testing.T) {
 		t.Fatalf("the mount shows mtime %d, want the change's", shown.Mtime)
 	}
 }
+
+// A save that outlasts the wait holds one flush only: a truncate's two flushes
+// share the wait, as do the file's later closes.
+func TestAwaitDirSavedWaitsOnceForASaveThatDoesNotEnd(t *testing.T) {
+	saved := metadataFlushTimeout
+	metadataFlushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { metadataFlushTimeout = saved })
+	fh := &FileHandle{}
+	fh.dirSaved.Store((<-chan struct{})(make(chan struct{})))
+	start := time.Now()
+	fh.awaitDirSaved()
+	if waited := time.Since(start); waited < metadataFlushTimeout {
+		t.Fatalf("the first wait took %v", waited)
+	}
+	start = time.Now()
+	fh.awaitDirSaved()
+	if waited := time.Since(start); waited >= metadataFlushTimeout {
+		t.Fatalf("the second wait took %v", waited)
+	}
+}
