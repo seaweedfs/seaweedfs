@@ -1046,9 +1046,7 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			if moved := now.Child(requestEntry.Name); moved != entryPath {
 				// The filer moved the directory without the node, so a file
 				// at the new name is another's.
-				if held, taken := wfs.inodeToPath.GetInode(moved); !taken || held == inode {
-					wfs.inodeToPath.MovePath(entryPath, moved, inode)
-				}
+				wfs.inodeToPath.MovePathOf(inode, entryPath, moved)
 				dirFullPath, entryPath, exclusive = now, moved, true
 			}
 		} else { // the kernel forgot it: held by the name it had
