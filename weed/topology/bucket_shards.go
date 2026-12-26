@@ -65,6 +65,12 @@ func (t *BucketShards) Version() uint64 {
 	return t.version
 }
 
+func (t *BucketShards) IsEmpty() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.shards) == 0
+}
+
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

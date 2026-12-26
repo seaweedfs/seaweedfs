@@ -116,4 +116,8 @@ func TestRefusedFilerLearnsWhetherThereAreBucketShards(t *testing.T) {
 	if _, err = ms.LeaseBucketShards(ctx, req); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("with a shard: %v", err)
 	}
+	topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Version: 1}, BucketShardsVersion: 1})
+	if resp, err = ms.LeaseBucketShards(ctx, req); err != nil || resp.LeaseMs != 0 {
+		t.Fatalf("after the last shard is gone: %v, %v", resp, err)
+	}
 }
