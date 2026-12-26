@@ -22,10 +22,26 @@ func (store *LevelDB3Store) KeepsLinksInBucket() bool {
 // names in several buckets may share it.
 func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_handle.DB, string, error) {
 	defaultDB, _, _, err := store.findDB("", false)
-	if err != nil || store.linksInDefaultDB {
+	if err != nil {
 		return defaultDB, DEFAULT, err
 	}
 	record, path := filer.LinkRecordKey(key), filer.KvPath(ctx)
+	if store.linksInDefaultDB {
+		// records a filer with the default buckets_folder kept in a bucket
+		if filer.IsHardLinkId(record) {
+			bucket, err := store.Get(ctx, defaultDB, linkBucketKey(record))
+			if err != nil && err != leveldb.ErrNotFound {
+				return nil, "", err
+			}
+			if held, err := store.bucketHolds(ctx, string(bucket), record); err != nil {
+				return nil, "", err
+			} else if held {
+				db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+string(bucket)+"/"), false)
+				return db, name, err
+			}
+		}
+		return defaultDB, DEFAULT, nil
+	}
 	if path == "" && filer.IsHardLinkId(record) {
 		bucket, err := store.Get(ctx, defaultDB, linkBucketKey(record))
 		if err != nil && err != leveldb.ErrNotFound {
@@ -57,7 +73,9 @@ func linkBucketKey(key []byte) []byte {
 	return append([]byte("bucket."), key...)
 }
 
-// setLinkBucket writes, or with an empty bucket deletes, the row of key.
+// setLinkBucket writes, or with an empty bucket deletes, the row of key. It
+// refuses to point the row away from another bucket that still has the record:
+// two records of one file would each count its names and free its chunks.
 func (store *LevelDB3Store) setLinkBucket(ctx context.Context, key []byte, bucket string) error {
 	defaultDB, _, _, err := store.findDB("", false)
 	if err != nil {
@@ -65,12 +83,34 @@ func (store *LevelDB3Store) setLinkBucket(ctx context.Context, key []byte, bucke
 	}
 	rowKey, value := linkBucketKey(key), []byte(nil)
 	if bucket != "" {
-		if stored, err := store.Get(ctx, defaultDB, rowKey); err != leveldb.ErrNotFound && (err != nil || string(stored) == bucket) {
+		stored, err := store.Get(ctx, defaultDB, rowKey)
+		if err != leveldb.ErrNotFound && (err != nil || string(stored) == bucket) {
 			return err
+		}
+		if err == nil {
+			if held, err := store.bucketHolds(ctx, string(stored), key); err != nil {
+				return err
+			} else if held {
+				return fmt.Errorf("hard link %x has its record in bucket %s", key, stored)
+			}
 		}
 		value = []byte(bucket)
 	}
 	return store.Write(ctx, defaultDB, [][]byte{rowKey}, [][]byte{value})
+}
+
+func (store *LevelDB3Store) bucketHolds(ctx context.Context, bucket string, key []byte) (bool, error) {
+	if bucket == "" || !weed_util.FolderExists(filepath.Join(store.dir, bucket)) {
+		return false, nil
+	}
+	db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+bucket+"/"), false)
+	if err != nil || name == DEFAULT {
+		return false, err
+	}
+	if _, err = store.Get(ctx, db, key); err == leveldb.ErrNotFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte) (err error) {

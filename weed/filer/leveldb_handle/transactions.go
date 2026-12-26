@@ -37,18 +37,21 @@ type Transactions struct {
 type txn struct {
 	mu   sync.Mutex
 	dbs  []*dbTxn
+	runs []writeRun // the writes in the order they were made
 	sync bool
 	done bool
+}
 
-	writtenDBs int
+// writeRun holds writes made one after another to one db.
+type writeRun struct {
+	db    *DB
+	batch *leveldb.Batch
 }
 
 type dbTxn struct {
 	db     *DB
 	reads  map[string]readValue
 	writes map[string][]byte // nil deletes the key
-
-	firstWrite int
 }
 
 type readValue struct {
@@ -123,12 +126,12 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 		}
 		t.sync = t.sync || filer.SyncWrite(ctx)
 		b := t.of(db)
-		if len(b.writes) == 0 && len(keys) > 0 {
-			b.firstWrite = t.writtenDBs
-			t.writtenDBs++
+		if len(keys) > 0 && (len(t.runs) == 0 || t.runs[len(t.runs)-1].db != db) {
+			t.runs = append(t.runs, writeRun{db: db, batch: new(leveldb.Batch)})
 		}
 		for i, key := range keys {
 			b.writes[string(key)] = values[i]
+			putOrDelete(t.runs[len(t.runs)-1].batch, key, values[i])
 		}
 		return nil
 	}
@@ -239,9 +242,12 @@ func (s *Transactions) endTxn(ctx context.Context) *txn {
 	return t
 }
 
-// CommitTransaction writes each db's part in one batch. The parts of several
-// dbs are not one write: they go in the order the transaction first wrote to
-// the dbs, so a crash between them leaves no more undone than without one.
+// CommitTransaction writes the transaction's writes in the order it made them,
+// those made one after another to one db in one batch: all of them when they
+// went to one db. Across dbs a commit is not one write, and a stop in between
+// leaves what the filer's writes left before there were transactions: a renamed
+// file under its new name before the old one goes, a name removed before a hard
+// link record counts one name less.
 func (s *Transactions) CommitTransaction(ctx context.Context) error {
 	t := s.endTxn(ctx)
 	if t == nil {
@@ -270,18 +276,13 @@ func (s *Transactions) CommitTransaction(ctx context.Context) error {
 		}
 	}
 
-	slices.SortFunc(written, func(a, b *dbTxn) int { return cmp.Compare(a.firstWrite, b.firstWrite) })
 	options := writeOptions(ctx)
 	if t.sync {
 		options = syncWriteOptions
 	}
-	for _, b := range written {
-		batch := new(leveldb.Batch)
-		for key, value := range b.writes {
-			putOrDelete(batch, []byte(key), value)
-		}
-		if err := b.db.Write(batch, options); err != nil {
-			return fmt.Errorf("commit to %s: %w", b.db.name, err)
+	for _, run := range t.runs {
+		if err := run.db.Write(run.batch, options); err != nil {
+			return fmt.Errorf("commit to %s: %w", run.db.name, err)
 		}
 	}
 	return nil
