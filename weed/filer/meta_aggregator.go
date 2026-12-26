@@ -91,7 +91,8 @@ type MetaAggregator struct {
 	// such as restarted pods' IPs, do not accumulate.
 	peerResumeTsNs map[pb.ServerAddress]int64
 	// newPeerStartTsNs is the newest start of a peer subscription that had no
-	// resume point: the ring holds nothing that peer logged at or before it.
+	// resume point, or started past it: the ring holds nothing that peer
+	// logged at or before it.
 	newPeerStartTsNs int64
 	// waitingEvents holds the received events that are not in MetaLogBuffer
 	// yet, because a peer may still deliver an earlier one; see addPeerEvent.
@@ -476,6 +477,11 @@ func (ma *MetaAggregator) readPeerLogDir(ctx context.Context, peer pb.ServerAddr
 func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
+	for former := range ma.peerRemovedAtNs {
+		if former != peer && former.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.movePeerWatermarkLocked(former, peer)
+		}
+	}
 	if _, found := ma.peerWatermarks[peer]; !found {
 		ma.peerWatermarks[peer] = 0
 	}
@@ -486,12 +492,37 @@ func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	ma.noteLowWatermarksLocked()
 }
 
+// movePeerWatermarkLocked has a filer resume under one form of its address
+// where its subscription under the other one ended: filers before 4.12 register
+// as host:port, later ones as host:port.grpcPort. As a removed peer of its own,
+// the former address would hold every aggregated subscriber until the grace
+// ends. What the former address delivered and flushed is not carried over: the
+// filer there may run on another store, so the new address claims only what
+// its own stream does once its store is checked.
+// Caller must hold peerWatermarksLock.
+func (ma *MetaAggregator) movePeerWatermarkLocked(former, peer pb.ServerAddress) {
+	delete(ma.peerWatermarks, former)
+	delete(ma.peerFlushWatermarks, former)
+	if tsNs, found := ma.peerResumeTsNs[former]; found {
+		ma.peerResumeTsNs[peer] = max(ma.peerResumeTsNs[peer], tsNs)
+		delete(ma.peerResumeTsNs, former)
+	}
+	delete(ma.peerRemovedAtNs, former)
+}
+
 // markPeerWatermarkRemoved reports whether it set a new mark.
 func (ma *MetaAggregator) markPeerWatermarkRemoved(peer pb.ServerAddress) bool {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	if _, found := ma.peerWatermarks[peer]; !found {
 		return false
+	}
+	for other := range ma.peerWatermarks {
+		if _, removed := ma.peerRemovedAtNs[other]; !removed && other != peer && other.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.movePeerWatermarkLocked(peer, other)
+			ma.noteLowWatermarksLocked()
+			return false
+		}
 	}
 	// First removal time wins: duplicate removals must not refresh the grace.
 	if _, marked := ma.peerRemovedAtNs[peer]; marked {
@@ -565,7 +596,14 @@ func (ma *MetaAggregator) advancePeerWatermark(peer pb.ServerAddress, tsNs int64
 func (ma *MetaAggregator) peerResumeStartFrom(peer pb.ServerAddress, startFrom time.Time) time.Time {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	if prev := ma.peerResumeTsNs[peer]; prev > 0 && prev < startFrom.UnixNano() {
+	var prev int64
+	for known, tsNs := range ma.peerResumeTsNs {
+		// also where it is still followed under the other form of its address
+		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
+			prev = max(prev, tsNs)
+		}
+	}
+	if prev > 0 && prev < startFrom.UnixNano() {
 		return time.Unix(0, prev)
 	}
 	if startTsNs := startFrom.UnixNano(); startTsNs > ma.newPeerStartTsNs {
@@ -581,6 +619,14 @@ func (ma *MetaAggregator) NewPeerStartTsNs() int64 {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	return ma.newPeerStartTsNs
+}
+
+// noteNewPeerStart records a subscription that starts past the resume point it
+// was given, so the ring lacks what its peer logged in between.
+func (ma *MetaAggregator) noteNewPeerStart(startTsNs int64) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.newPeerStartTsNs = max(ma.newPeerStartTsNs, startTsNs)
 }
 
 // advancePeerFlushWatermark records the peer's reported flush watermark.
@@ -712,7 +758,7 @@ func (ma *MetaAggregator) PeersCaughtUpTo(peers []pb.ServerAddress, tsNs int64) 
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	for _, peer := range peers {
-		if ts, found := ma.peerWatermarks[peer]; found && ts < tsNs {
+		if ts, found := ma.peerWatermarkLocked(peer); found && ts < tsNs {
 			return false
 		}
 	}
@@ -724,8 +770,23 @@ func (ma *MetaAggregator) PeersCaughtUpTo(peers []pb.ServerAddress, tsNs int64) 
 func (ma *MetaAggregator) PeerDeliveredThrough(peer pb.ServerAddress, tsNs int64) bool {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	ts, found := ma.peerWatermarks[peer]
+	ts, found := ma.peerWatermarkLocked(peer)
 	return found && ts >= tsNs
+}
+
+// peerWatermarkLocked finds the watermark of a peer also where the caller still
+// has the former address of it (see movePeerWatermarkLocked). Caller must hold
+// peerWatermarksLock.
+func (ma *MetaAggregator) peerWatermarkLocked(peer pb.ServerAddress) (tsNs int64, found bool) {
+	if tsNs, found = ma.peerWatermarks[peer]; found {
+		return tsNs, true
+	}
+	for known, tsNs := range ma.peerWatermarks {
+		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
+			return tsNs, true
+		}
+	}
+	return 0, false
 }
 
 func (ma *MetaAggregator) HasRemotePeers() bool {
@@ -951,6 +1012,10 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			glog.V(0).Infof("completed full metadata sync from peer %s, will stream changes from %v", peer, time.Unix(0, lastTsNs))
 		} else {
 			return lastTsNs, fmt.Errorf("read offset for peer %s: %w", peer, err)
+		}
+		// past the start it was given, the ring lacks what the peer logged before
+		if lastTsNs > startFrom {
+			ma.noteNewPeerStart(lastTsNs)
 		}
 		defer func(prevTsNs int64) {
 			saveTsNs := persistableTsNs(lastTsNs)
