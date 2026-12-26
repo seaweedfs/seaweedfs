@@ -80,10 +80,15 @@ func (t *BucketShards) Version() uint64 {
 	return t.version
 }
 
-func (t *BucketShards) IsEmpty() bool {
+func (t *BucketShards) IsEmpty(filerGroup string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return len(t.shards) == 0
+	for _, s := range t.shards {
+		if s.FilerGroup == filerGroup {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *BucketShards) Table() *BucketShardTable {

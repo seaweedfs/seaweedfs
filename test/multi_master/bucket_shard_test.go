@@ -13,7 +13,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 // onLeader runs fn on the leader until it returns no error, for as long as an
@@ -76,9 +79,10 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 		return resp, err
 	}
 	// a filer names itself with its gRPC port, and a shard may not
+	fullName := func(filer string) string { return filer + ".2" + filer[len(filer)-4:] }
 	lease := func(filer string, known uint64) (resp *master_pb.LeaseBucketShardsResponse) {
 		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) (err error) {
-			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer + ".28881", TableVersion: known})
+			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: fullName(filer), TableVersion: known})
 			if err == nil && resp.LeaseMs <= 1000 {
 				err = fmt.Errorf("lease of %d ms", resp.LeaseMs)
 			}
@@ -106,6 +110,18 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	mc.StartNode(down)
 	require.NoError(t, mc.WaitForLeader(leaderElectionTimeout))
 
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		_, err := update(f1, &master_pb.BucketShard{Bucket: "b", Owner: f1})
+		assert.ErrorContains(c, err, "no filers of group")
+	}, 2*waitTimeout, 200*time.Millisecond)
+	masters := make(map[string]pb.ServerAddress)
+	for i := range 3 {
+		masters[mc.NodeAddress(i)] = pb.ServerAddress(mc.NodeAddress(i))
+	}
+	for _, filer := range []string{f1, f2, f3} {
+		filerClient := wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", cluster.FilerType, pb.ServerAddress(fullName(filer)), "", "", *pb.NewServiceDiscoveryFromMap(masters))
+		go filerClient.KeepConnectedToMaster(t.Context())
+	}
 	var first *master_pb.BucketShard
 	onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
 		resp, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: f1,
