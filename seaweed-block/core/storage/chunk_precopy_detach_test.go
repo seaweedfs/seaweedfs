@@ -46,11 +46,13 @@ func TestPrecopyDetachConvergesBeforeStoppingIO(t *testing.T) {
 
 func TestPrecopyDetachUnsettledRoundsKeepDirtyBytes(t *testing.T) {
 	s, f, l, w := precopyLayer(t, 1024, 1)
-	// Fail before publication, after a candidate image has been collected.
+	// The store refuses every begin: each round stops before its barrier
+	// (no barrier without the begin's record write), so no round measures a
+	// cost: not converged, with no attempt, and nothing stopped or detached.
 	f.failBegin = errFakeRemoteDown
 	stopped := 0
 	_, err := l.PrecopyDetach(ctTimeout(t), func() bool { stopped++; return true })
-	if !errors.Is(err, ErrPrecopyUnknown) || stopped != 0 {
+	if !errors.Is(err, ErrPrecopyNotConverged) || stopped != 0 {
 		t.Fatalf("err=%v stopped=%d", err, stopped)
 	}
 	if f.stats().head.State == ChunkHeadDetached {

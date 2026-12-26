@@ -542,7 +542,7 @@ mini uses the commands of the sections below; the steps there remain the way to 
 
 **`sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]`**
 1. **Guests.** It refuses while a guest is connected (`/status/guests`: NVMe/TCP hosts and iSCSI sessions), unless `--force`. This protects a connected guest from I/O errors; it is not a completeness guarantee. A host that vanished (a killed VM, a partitioned host) still counts until its TCP connection closes: when you know nothing uses the volume, `--force` stops it. ublk and NVMe/RDMA guests are not counted.
-2. **Cut.** It takes a cut (walstore-chunk). When the cut fails or its outcome is unknown, it refuses and stops nothing: the local data is safe on this host, and the message gives the age of the object store's recovery point (from the holder's last cut; "age unknown (since restart)" after a restart). A cut that timed out keeps what it uploaded, so running the same command again continues from it. `--no-cut` stops without a cut. The time in the closing line is taken before the cut's request, so the cut covers every write before it.
+2. **Cut.** It takes a cut (walstore-chunk). When the cut fails or its outcome is unknown, it refuses and stops nothing: the local data is safe on this host, and the message gives the age of the object store's recovery point (from the holder's last cut; "age unknown (since restart)" after a restart). Running the same command again starts a fresh attempt, which can upload everything again after a failed cut; a cut whose outcome is unknown may settle without uploading again. A cut has no total time limit, only its progress window. `--no-cut` stops without a cut. The time in the closing line is taken before the cut's request, so the cut covers every write before it.
 3. **Release mode.** It reads the master's bindings and prints the selected mode. If this host has no live binding for the volume, it uses the v1.1.0 path: cut, unit stop, no revoke. With this host's binding, it revokes the running holder's own epoch and waits, bounded by one lease, for the recorded clean release. The ACK retains the binding for the next same-host epoch+1 start; no admin preparation is needed. Only the recorded ACK reads `released`, never the unit's exit status. A moved volume prints `not released`; an unreadable record/status, refused or unanswered revoke, or missing ACK prints `release not confirmed`; either way the unit stops and exits 1. A stopped unit's rerun only reads the record. A revoked bound line without an ACK is refused by start; unknown or elsewhere ownership never receives force advice.
 4. **Unit.** It runs `systemctl stop`. Only an `inactive` or `failed` unit is "nothing to stop". A unit in a transitional state (`activating`, `deactivating`, `reloading`) may still have a live holder, so the guest read and the cut stay; if the holder is down they refuse, and `--force --no-cut` stops the unit. It then disables the unit, including an already inactive unit, so stop persists across reboot. A direct restart of a cleanly released epoch is refused by the holder (exit 79). Use `volume start` with the same flags to obtain the clean epoch+1 grant before starting it again.
 
@@ -596,7 +596,7 @@ device; it only creates local backing files, a topology file and logs under
 [write test (scratch host only)](#write-test-scratch-host-only).
 
 Needs Linux, bash, `nvme-cli`, `ss` (iproute2), `lsblk`, `curl`, `sudo`, and
-the binaries from the [quick start's download](../README.md#quick-start-explained) in the current directory.
+the binaries from the [quick start's download](v1.1/README.md#quick-start-explained) in the current directory.
 Paste the blocks into one bash shell. A failed check returns an error instead
 of exiting your shell.
 
@@ -796,10 +796,10 @@ Perform a clean hand-over in this order:
    what happened, so a seal that runs out still answers within the timeout,
    aborted (nothing published, the volume serves again) or unknown.
    Busy admission refuses the operation. Do not proceed on any failure or
-   unknown outcome. A seal that runs out of time keeps the chunks it uploaded
-   and compared while the volume's process keeps running: rerun the same
-   command, and each rerun reuses the chunks already uploaded and compared,
-   so it advances. Seal a large volume by rerunning, never by a revoke with
+   unknown outcome. A fresh attempt after a failed seal can upload its tail
+   again; an unknown outcome may settle without uploading again. For a large
+   volume, cut first (`sw-block ops chunk cut`: no total time limit, only its
+   progress window), then seal the small tail. Never use a revoke with
    `--without-seal`, which abandons the writes not yet published.
    JSON remains on stdout; a successful command also prints
    `sealed HEAD generation: G` on its own stderr line, taken from the same
@@ -1104,8 +1104,16 @@ curl --fail -H 'Content-Type: application/json' \
   -d '{"volumeID":"v1"}' http://127.0.0.1:9181/chunk/schedule/now
 ```
 
-The reply is `{"volumeID":"v1","state":"queued"}`; it confirms scheduling, not
-snapshot completion. Check scheduled-snapshot status for its result. This runs
+The reply is HTTP 200 with `{"volumeID":"v1","state":"queued","message":"..."}`: it
+confirms that an attempt is queued and promises no snapshot. Read the snapshot
+list (or the scheduled-snapshot status) for the result: a scheduled snapshot is
+named by the second of its attempt, and the scheduler picks that time when it
+takes the queued attempt (possibly a second later than the request), so an
+attempt in the second of an existing scheduled snapshot is that snapshot's
+retry and makes nothing. A caller that needs every
+acknowledged write covered by the record does not get that from this request;
+for a named volume it gets it from a stop whose exit status is 0 (the final cut
+was confirmed) or from a detach whose answer carries the seal. This runs
 the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other

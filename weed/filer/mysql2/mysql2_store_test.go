@@ -122,3 +122,13 @@ func TestKvPutThatGaveUpOnALockFails(t *testing.T) {
 		t.Errorf("KvGet = %q, %v, want %q", stored, err, value)
 	}
 }
+
+func TestForeignTable(t *testing.T) {
+	db := store_test.NewMysqlTestDatabase(t)
+	store := &MysqlStore2{}
+	if err := store.initialize("", "", true, db.User, db.Password, db.Host, db.Port, db.Database, 10, 0, 60, false); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestForeignTable(t, store, store.DB)
+}

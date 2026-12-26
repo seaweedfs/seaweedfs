@@ -31,7 +31,8 @@ import (
 // CHUNKSTORE_WEED_DEGRADED_GROWTH=1 states that the binary's source contains
 // SeaweedFS #13178 (degraded volume growth; decided by git ancestry of the
 // commit the binary was built from, not by a version string). No release up
-// to 4.56 contains it, so leave it unset for a pinned release.
+// to 4.56 contains it: leave it unset for such a release. The release the CI
+// pins, 4.58, contains it, and the workflows set it beside the pin.
 func TestIntegration_FilerContract_Weed(t *testing.T) {
 	c := startWeed(t) // skips without CHUNKSTORE_WEED
 	proxy := startDeadlineProxy(t, c.filerGRPC)

@@ -227,6 +227,50 @@ func testReadAheadMatchesSerialWalk(t *testing.T, tree map[string][]*filer_pb.En
 	}
 }
 
+// slowFolderClient takes long to list one folder, and counts the listings that
+// are not read ahead.
+type slowFolderClient struct {
+	*testFilerClient
+	slow   string
+	serial atomic.Int32
+}
+
+func (c *slowFolderClient) ListEntries(ctx context.Context, in *filer_pb.ListEntriesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[filer_pb.ListEntriesResponse], error) {
+	if in.Limit != listPrefetchWindow {
+		c.serial.Add(1)
+	}
+	if in.Directory == c.slow {
+		time.Sleep(20 * time.Millisecond)
+	} else {
+		time.Sleep(200 * time.Microsecond)
+	}
+	return c.testFilerClient.ListEntries(ctx, in, opts...)
+}
+
+// A page can lie inside one folder of many. What was read ahead for the folders next
+// to it, before its own children were known, must not keep those from being read.
+func TestRecursiveListingReadsAheadInsideAFolder(t *testing.T) {
+	var keys []string
+	for i := range 12 {
+		for j := range 200 {
+			keys = append(keys, fmt.Sprintf("d%02d/s%03d/f", i, j))
+		}
+	}
+	client := &slowFolderClient{testFilerClient: &testFilerClient{entriesByDir: filerTreeOf("/buckets/test", keys, nil)}, slow: "/buckets/test/d00"}
+	s3a := &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}}
+	cursor := &ListingCursor{maxKeys: 200}
+	cursor.prefetch = newListPrefetcher(context.Background(), client, cursor.maxKeys)
+	var seen []string
+	_, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/test", bucket: "test"}, cursor, func(dir string, entry *filer_pb.Entry) {
+		seen = append(seen, strings.TrimPrefix(dir+"/"+entry.Name, "/buckets/test/"))
+		cursor.maxKeys--
+	})
+	cursor.prefetch.close()
+	require.NoError(t, err)
+	assert.Equal(t, keys[:200], seen)
+	assert.Less(t, client.serial.Load(), int32(20), "folders listed one at a time")
+}
+
 // Paging a recursive listing through the S3 response builder, with read-ahead on,
 // returns every key once and in order.
 func TestRecursiveListingPagesWithReadAhead(t *testing.T) {

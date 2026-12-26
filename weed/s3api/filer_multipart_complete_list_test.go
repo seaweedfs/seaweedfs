@@ -65,3 +65,20 @@ func TestCompleteMultipartUploadReadsEveryAttempt(t *testing.T) {
 		t.Fatalf("object = %v, want the chunks of parts 9998 and 9999", entry)
 	}
 }
+
+// A completion must list at least one part; the upload it names is untouched.
+func TestCompleteMultipartUploadWithoutParts(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, f))
+	uploadsDir := s3a.genUploadsFolder("b")
+	f.put(uploadsDir, &filer_pb.Entry{Name: "u1", IsDirectory: true, Extended: map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("a.bin")}})
+	f.put(uploadsDir+"/u1", &filer_pb.Entry{Name: "0001_a.part", Attributes: &filer_pb.FuseAttributes{FileSize: 1}})
+	input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+	_, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil), input, &CompleteMultipartUpload{})
+	if code != s3err.ErrMalformedXML {
+		t.Fatalf("complete = %v, want MalformedXML", s3err.GetAPIError(code).Code)
+	}
+	if f.entries[uploadsDir]["u1"] == nil || f.entries[uploadsDir+"/u1"]["0001_a.part"] == nil || f.entries[s3a.bucketDir("b")]["a.bin"] != nil {
+		t.Fatalf("entries = %v, want the upload and its part kept and no object", f.entries)
+	}
+}

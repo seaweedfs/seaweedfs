@@ -389,6 +389,19 @@ func (ma *MetaAggregator) PeerHasCapability(peer pb.ServerAddress, capability st
 	return slices.Contains(ma.peerCapabilities[peer], capability)
 }
 
+// PeersHaveCapability reports whether every followed peer reported capability.
+// A peer not yet connected counts as one without it.
+func (ma *MetaAggregator) PeersHaveCapability(capability string) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer := range ma.peerChans {
+		if !peer.Equals(ma.self) && !slices.Contains(ma.peerCapabilities[peer], capability) {
+			return false
+		}
+	}
+	return true
+}
+
 // RanOnThisStore is SharesStore that keeps its answer for a removed peer. The
 // master removes a filer that crashed at once, while the lock ring names it as
 // a write owner until its cooling-off window ends.
@@ -880,6 +893,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 
 	peerSignature, peerDigest, capabilities, err := ma.readFilerStoreSignature(ctx, peer)
 	if err != nil {
+		// It may answer as an older version by the time it is back.
+		ma.notePeerStore(peer, stopChan, ma.SharesStore(peer), nil)
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
 	if err := checkPeerDigest(peer, peerDigest, peerSignature == f.Signature); err != nil {

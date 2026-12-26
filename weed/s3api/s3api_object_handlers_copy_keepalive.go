@@ -142,7 +142,7 @@ func requestedEncryptionHeaders(r *http.Request, keptKey *SSEKMSKey) http.Header
 // upload (SSE-KMS, SSE-S3, or SSE-C's algorithm and key MD5), or SSE headers
 // on the request, its copy-source key included.
 func partCopyAnswersSSEHeaders(r *http.Request, uploadEntry *filer_pb.Entry) bool {
-	if uploadEntryHasSSE(uploadEntry) || IsSSECEncrypted(uploadEntry.GetExtended()) {
+	if uploadEntryHasSSE(uploadEntry) {
 		return true
 	}
 	return r.Header.Get(s3_constants.AmzServerSideEncryption) != "" ||

@@ -600,7 +600,11 @@ func TestQueueSendMessageWithFilter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			shouldPublish := newFilter(tt.cfg).shouldPublish(tt.key, tt.notification)
+			target, err := newTarget("", tt.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shouldPublish := target.filter.ShouldPublish(tt.key, tt.notification)
 			if shouldPublish != tt.shouldPublish {
 				t.Errorf("Expected shouldPublish=%v, got %v", tt.shouldPublish, shouldPublish)
 			}

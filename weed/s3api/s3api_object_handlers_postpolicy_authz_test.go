@@ -510,6 +510,32 @@ func TestPostPolicyBucketHandlerAutoCreatesMissingBucket(t *testing.T) {
 	assert.Contains(t, string(stored), "payload", "the file body must reach the assigned volume")
 }
 
+// A POST the upload refuses does not leave an auto-created bucket behind.
+func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
+	for _, tc := range []struct {
+		fields map[string]string
+		status int
+		code   string
+	}{
+		{map[string]string{"x-amz-write-offset-bytes": "0"}, http.StatusNotImplemented, "NotImplemented"},
+		{map[string]string{"x-amz-storage-class": "BOGUS"}, http.StatusBadRequest, "InvalidStorageClass"},
+	} {
+		fields := tc.fields
+		volume := startFakeVolumeServer(t)
+		filer := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+		s3a := newPostAutoCreateServer(t, filer)
+
+		rec := httptest.NewRecorder()
+		s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, "uploads/pic.png", postAdminAccessKey, postAdminSecretKey, fields))
+
+		assert.Equal(t, tc.status, rec.Code, "fields %v, body: %s", fields, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "<Code>"+tc.code+"</Code>", "fields %v", fields)
+		filer.mu.Lock()
+		assert.Empty(t, filer.entries, "fields %v", fields)
+		filer.mu.Unlock()
+	}
+}
+
 // filenameOnEveryField resends a POST Object form with a filename on each part,
 // as HTTP libraries do when the whole form is passed to them as files.
 func filenameOnEveryField(t *testing.T, r *http.Request, extra map[string]string) *http.Request {

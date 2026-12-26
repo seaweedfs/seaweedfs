@@ -26,7 +26,11 @@ type SWFSConfig struct {
 	Collection  string // collection for chunk needles (empty = filer default / storage rule)
 	Replication string // replication for chunk needles (empty = filer default / storage rule)
 	AssignPath  string // path passed to AssignVolume so filer storage rules (fsync, collection) apply
-	HTTPTimeout time.Duration
+	// RequireStoreSync refuses an upload whose assign answer does not fsync
+	// (a named volume's client): read at each write, before any byte is
+	// posted. A legacy volume's client uploads as before.
+	RequireStoreSync bool
+	HTTPTimeout      time.Duration
 	// TLS is the client identity toward a SeaweedFS cluster whose gRPC has
 	// TLS on: the filer link and the masters the single-filer census asks
 	// (link.SeaweedFSCredentials). Zero: plaintext.
@@ -51,6 +55,29 @@ type SWFS struct {
 
 	probeCleanupCancel context.CancelFunc
 	probeCleanupDone   <-chan struct{}
+}
+
+// SetAssignPath sets the path the client's object writes assign under, so
+// the filer's rules for that path (collection, replication, sync) govern
+// them. A caller that dialed with only the filer's address sets it once,
+// before the client's first write.
+func (c *SWFS) SetAssignPath(p string) {
+	c.cfg.AssignPath = p
+}
+
+// SetRequireStoreSync makes the client refuse an upload whose assign answer
+// does not fsync (SWFSConfig.RequireStoreSync). Set once, before the
+// client's first write.
+func (c *SWFS) SetRequireStoreSync(on bool) {
+	c.cfg.RequireStoreSync = on
+}
+
+// storeNotSynced is the refusal of one upload under a rule that does not
+// fsync, with its cure. This object was not posted; objects posted earlier
+// by the same cut or start may remain.
+func storeNotSynced(path string) error {
+	return catErr(CodeStoreNotSynced, true, storage.ErrChunkStoreNotSynced,
+		"the filer's storage rule for %q does not fsync: a committed checkpoint could be lost by a power cut of a store node; this object was not posted; cure: weed shell fs.configure -locationPrefix=%s -fsync=true -apply, then only a cut that commits data clears it (an explicit cut bypasses the hold; an automatic one waits at least the cut timer); a refused named-start-from is run again", path, path)
 }
 
 // filerNotFoundText is the text of seaweed-mono's filer_pb.ErrNotFound
@@ -295,6 +322,9 @@ func (c *SWFS) Put(ctx context.Context, data []byte) (string, error) {
 		}
 		if ar.GetFileId() == "" || ar.GetLocation().GetUrl() == "" {
 			return "", fmt.Errorf("chunkstore: assign returned no fid/location")
+		}
+		if c.cfg.RequireStoreSync && !ar.GetFsync() {
+			return "", storeNotSynced(c.cfg.AssignPath)
 		}
 		if err := c.upload(ctx, ar.Location.Url, ar.FileId, ar.GetAuth(), ar.GetFsync(), data); err != nil {
 			return "", err

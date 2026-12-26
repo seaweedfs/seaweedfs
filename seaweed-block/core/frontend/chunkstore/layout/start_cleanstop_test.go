@@ -2,6 +2,7 @@ package layout
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -74,8 +75,13 @@ func TestStart_ReportsTheCleanStopItClaimedFrom(t *testing.T) {
 func TestStart_NoCleanStopWithoutADetachOfThisLineage(t *testing.T) {
 	live := startHead(3, "s1/r1", "k1")
 	live.Position = 9
-	if proof, _ := startFrom(t, &memHead{h: &live}, LocalRoot{Geometry: seedGeometry, ClaimID: "k1", Position: 9}); proof != nil {
-		t.Fatalf("live HEAD: clean stop %+v", proof)
+	if proof, _, err := startReporting(&memHead{h: &live}, LocalRoot{Geometry: seedGeometry, ClaimID: "k1", Position: 9}); proof != nil || err != nil {
+		t.Fatalf("own live HEAD of an older epoch: clean stop %+v, %v; want no proof, the restart", proof, err)
+	}
+	foreign := startHead(3, "s1/r1", "k-other")
+	foreign.Position = 9
+	if proof, _, err := startReporting(&memHead{h: &foreign}, LocalRoot{Geometry: seedGeometry, ClaimID: "k1", Position: 9}); proof != nil || !errors.Is(err, ErrNotHolder) {
+		t.Fatalf("another copy's live HEAD: clean stop %+v, %v; want no proof, refused (no takeover)", proof, err)
 	}
 	busy := detachedHead(7, 9, "k1")
 	busy.Activity = Activity{Kind: ActSnap, Session: "s"}
@@ -111,7 +117,7 @@ func TestStart_TheCleanStopIsTheClaimsOwnRead(t *testing.T) {
 	live := startHead(3, "s1/r1", "k1")
 	live.Gen, live.Position = 8, 9
 	st = &rereadHead{memHead: &memHead{h: &first}, then: live}
-	if proof, _ := startFrom(t, st, LocalRoot{Geometry: seedGeometry, ClaimID: "k1", Position: 9}); proof != nil {
-		t.Fatalf("detached at Start's read, live at the claim's: clean stop %+v", proof)
+	if proof, _, err := startReporting(st, LocalRoot{Geometry: seedGeometry, ClaimID: "k1", Position: 9}); proof != nil || err != nil {
+		t.Fatalf("detached at Start's read, this copy live at the claim's: clean stop %+v, %v; want no proof, a fresh decision (the restart)", proof, err)
 	}
 }

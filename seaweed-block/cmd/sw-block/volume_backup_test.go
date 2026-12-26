@@ -609,7 +609,7 @@ func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
 			if c == "refuse" {
 				wantCode = 2
 			}
-			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo /usr/local/bin/sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "keeps what it uploaded") {
+			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo /usr/local/bin/sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "can upload everything again") {
 				t.Fatalf("interrupted backup: %d %s", code, errs)
 			}
 			env.Step = nil

@@ -626,6 +626,9 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 				return fmt.Errorf("VolumeEcShardsCopy volume %d: commit copied .ecx %s: %w", req.VolumeId, ecxPath, err)
 			}
 		}
+		if err := syncCopiedDirs(dataBaseFileName, indexBaseFileName); err != nil {
+			return fmt.Errorf("VolumeEcShardsCopy volume %d: sync copied files: %w", req.VolumeId, err)
+		}
 		return nil
 	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceDataNode))
 	if err != nil {

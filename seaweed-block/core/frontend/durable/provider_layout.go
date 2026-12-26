@@ -69,10 +69,66 @@ func canStartFrom(ws startRoot, fresh bool, h layout.Head) (startPath, error) {
 	return startSeed, ws.CanSeedChunkFrontier(h.Position)
 }
 
+// seedTargetCopy seeds a target's fresh copy at position p (a test replaces it
+// to make the seed fail).
+var seedTargetCopy = func(ws *storage.WALStore, p uint64) error { return ws.SeedChunkFrontier(p) }
+
+// startLayoutAt is OpenAt's opening: a fresh copy is seeded at the
+// position P of the record Detached at exactly at, read at that g, BEFORE the
+// claim (a failed seed sends no claim; a copy that already holds P, or a Live
+// record naming this copy, is never reseeded); then layout.StartAt: rule 4
+// first, else the claim at at. An opening sent and refused or unanswered
+// stops the process (ErrOpeningStopped).
+func startLayoutAt(ctx context.Context, ws *storage.WALStore, st layout.StartStore, h *volHandle, holder string, endpoint layout.Endpoint, at layout.At) (layout.Head, error) {
+	id, fresh, ok := ws.LayoutIdentity()
+	if !ok {
+		return layout.Head{}, errors.New("durable: legacy root has no layout identity; recreate it")
+	}
+	position, _, _ := ws.Boundaries()
+	rec, found, err := st.ReadHead(ctx)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	if marked, _ := ws.ChunkStateMarker(); fresh && !marked && found && layout.AtMatches(rec, at) && position < rec.Position {
+		if err := h.backend.seedAndRebase(func() error { return seedTargetCopy(ws, rec.Position) }); err != nil {
+			return layout.Head{}, fmt.Errorf("durable: seed the target's copy at %d before its claim: %w", rec.Position, err)
+		}
+		position, _, _ = ws.Boundaries()
+	}
+	geo := layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}
+	claimed, _ := ws.ChunkStateMarker() // marked at a landed claim's attach
+	hd, err := layout.StartAt(ctx, st, holder, endpoint, layout.LocalRoot{Geometry: geo, ClaimID: id, Fresh: fresh, Claimed: claimed, Position: position}, at)
+	if err != nil && (errors.Is(err, layout.ErrWriteUnknown) || errors.Is(err, layout.ErrPrecondition)) {
+		return layout.Head{}, fmt.Errorf("%w: %w", ErrOpeningStopped, err)
+	}
+	if err != nil && finalLayoutStartRefusal(err) { // every opening here is of a named volume
+		return layout.Head{}, namedRefusal(ctx, st, holder, id, &at, err)
+	}
+	return hd, err
+}
+
+// ErrOpeningStopped: this process's opening write was refused or its answer
+// is unknown; the process serves nothing and sends nothing more. Restart it.
+var ErrOpeningStopped = errors.New("durable: this process's opening write was refused or its answer is unknown: it stops (restart the process; the next one opens by its own write)")
+
+// formatLevelRefusal refuses, before any record write, an opening at the
+// assigned level 0 over a version-0 record of a store already marked v1.1:
+// the attach after it would be refused (storage.ErrFormatLevelBehindStore),
+// so the opening write is not made. A version-1 record gives its own level.
+func formatLevelRefusal(ws *storage.WALStore, h layout.Head, level uint8) error {
+	if h.Version >= layout.HeadVersion1 || level >= 1 {
+		return nil
+	}
+	if marked, _ := ws.ChunkStateMarker(); marked {
+		return storage.ErrFormatLevelBehindStore
+	}
+	return nil
+}
+
 // startLayoutRoot starts the local root on HEAD and returns the claimed HEAD
 // with the clean stop of this root's lineage the claim was built on (nil:
 // none), for the chunk layer's v1.0.x upgrade.
-func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartStore, line layout.HolderID) (layout.Head, *storage.ChunkCleanStop, error) {
+func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartStore, line layout.HolderID, level uint8) (layout.Head, *storage.ChunkCleanStop, error) {
 	id, fresh, ok := ws.LayoutIdentity()
 	if !ok {
 		return layout.Head{}, nil, errors.New("durable: legacy root has no layout identity; recreate it")
@@ -85,7 +141,17 @@ func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartS
 			proof = &storage.ChunkCleanStop{Position: c.Position, ClaimID: c.ClaimID}
 		}
 	}
-	h, err := layout.Start(ctx, st, grantedLayoutLine(line), line, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}, ClaimID: id, Fresh: fresh, Position: position, CanStartFrom: func(h layout.Head) error { _, err := canStartFrom(ws, fresh, h); return err }, ReportCleanStop: report})
+	h, err := layout.Start(ctx, st, grantedLayoutLine(line), line, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}, ClaimID: id, Fresh: fresh, Position: position, CanStartFrom: func(h layout.Head) error {
+		if err := formatLevelRefusal(ws, h, level); err != nil {
+			return err
+		}
+		_, err := canStartFrom(ws, fresh, h)
+		return err
+	}, ReportCleanStop: report})
+	// A volume without a name (this path opens only those; a named one opens
+	// by startLayoutAt) keeps the public line's answers: a refused opening is
+	// a final refusal when another holds the record at or above the granted
+	// epoch, else retryable; it does not stop the process.
 	if err != nil {
 		if errors.Is(err, layout.ErrNotHolder) || errors.Is(err, layout.ErrStaleEpoch) || errors.Is(err, layout.ErrPrecondition) {
 			// A HEAD held by another holder at our granted epoch, or any
@@ -96,6 +162,11 @@ func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartS
 				(observed.Epoch > line.Epoch || observed.Epoch == line.Epoch && observed.Holder != line.Holder) {
 				err = errors.Join(err, storage.ErrChunkLayerFenced, errChunkForeignClaim)
 			}
+		}
+		// The guard's refusal is itself the proof that the volume is named (a
+		// born record has no VOLUME record to read again).
+		if finalLayoutStartRefusal(err) && (errors.Is(err, layout.ErrNamedNeedsStartAt) || namedVolume(ctx, st)) {
+			err = namedRefusal(ctx, st, line.Holder, id, nil, err)
 		}
 		return layout.Head{}, nil, fmt.Errorf("durable: layout Start: %w", err)
 	}
@@ -141,6 +212,20 @@ func (r *layoutBoundRemote) ChunkKey(index uint64, sum [32]byte) string {
 	return r.keyer.ChunkKey(index, sum)
 }
 
+func (r *layoutBoundRemote) SessionsNeedNoYield() bool {
+	if k, ok := r.keyer.(storage.ChunkSessionKeeper); ok {
+		return k.SessionsNeedNoYield()
+	}
+	return false
+}
+
+func (r *layoutBoundRemote) KeyInSession(key string) bool {
+	if k, ok := r.keyer.(storage.ChunkSessionKeyer); ok {
+		return k.KeyInSession(key)
+	}
+	return true
+}
+
 func (r *layoutBoundRemote) Abort() { r.ChunkRemote.Abort() }
 
 type layoutStopRemote interface {
@@ -179,4 +264,57 @@ func settleLayoutStop(ctx context.Context, remote layoutStopRemote, me layout.Ho
 
 func layoutDetachResult(h layout.Head) storage.ChunkCutResult {
 	return storage.ChunkCutResult{H: h.Position, Head: storage.ChunkHead{Gen: h.Gen, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, State: storage.ChunkHeadDetached, DetachedBy: &storage.ChunkDetachedBy{Holder: h.Holder, Epoch: h.Epoch, Gen: h.Gen}}}
+}
+
+// ErrNamedOpeningRefused: a named volume's opening is refused for good.
+var ErrNamedOpeningRefused = errors.New("durable: the named volume's opening is refused for good")
+
+// namedRefusal shows a named volume's final refusal with its cure only where
+// the record read now proves one: published or deleted, it cannot be opened;
+// Live naming another holder or another copy, the operator's recovery; past
+// the start's version, a start with the current version. Otherwise (absent or
+// unread record, or a Live record naming this very copy) the cause only.
+func namedRefusal(ctx context.Context, st layout.StartStore, host, copyID string, at *layout.At, err error) error {
+	rec, found, rerr := st.ReadHead(ctx)
+	read := rerr == nil && found
+	cure := ""
+	switch {
+	case errors.Is(err, layout.ErrPublished) || read &&
+		(rec.State == layout.StatePublished || rec.State == layout.StateDeleting || rec.State == layout.StateDeleted):
+		cure = "it cannot be opened (a published image starts a new volume; a deleted volume is gone)"
+	case read && rec.State == layout.StateLive && rec.ClaimID == copyID && errors.Is(err, layout.ErrRestoreOnRecordsCopy):
+		// THE SAME COPY FIRST: the restore's own refusal already names the
+		// record's host and says what to do; nothing is added to it.
+	case read && rec.State == layout.StateLive && rec.ClaimID == copyID && rec.Holder != host:
+		// The same copy under another host name (the root carried to another
+		// machine, or the host renamed): a host mismatch alone shows no loss.
+		cure = fmt.Sprintf("this root IS the copy the record names (copy id %s, history %d); the record names host %q and this process runs as host %q: start the volume by name as host %q with this root", rec.ClaimID, rec.History(), rec.Holder, host, rec.Holder)
+	case read && rec.State == layout.StateLive && rec.ClaimID != copyID:
+		cure = fmt.Sprintf("the record names host %q, copy id %s, at history %d: this local copy is not that copy. THE OPERATOR RULE: do not start the volume from this root again, on any host; keep the root (1.2 has no command that removes it safely) and use a fresh --durable-root: by name once the volume is paused, or by the operator's recovery (a restore) only when the holder the record names is gone and fenced: another holder alone never justifies one. The product refuses a copy it can tell has served, not every old copy, so the rule is the operator's. Any writes that only this copy holds are given up", rec.Holder, rec.ClaimID, rec.History())
+	case read && rec.State == layout.StateDetached && at != nil && !layout.AtMatches(rec, *at):
+		cure = "the record is past the version this start names: start it again only with the record's current version"
+	}
+	if cure == "" {
+		return fmt.Errorf("%w: %w", ErrNamedOpeningRefused, err)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrNamedOpeningRefused, cure, err)
+}
+
+// namedVolume reports that st holds a named volume: its record carries a
+// birth (the born form), or its VOLUME record names it named (the older
+// object-named form).
+func namedVolume(ctx context.Context, st layout.StartStore) bool {
+	if h, found, err := st.ReadHead(ctx); err == nil && found {
+		if _, born := h.Birth(); born {
+			return true
+		}
+	}
+	vs, ok := st.(interface {
+		ReadVolumeRecord(context.Context) (layout.Volume, bool, error)
+	})
+	if !ok {
+		return false
+	}
+	v, found, err := vs.ReadVolumeRecord(ctx)
+	return err == nil && found && v.Named()
 }

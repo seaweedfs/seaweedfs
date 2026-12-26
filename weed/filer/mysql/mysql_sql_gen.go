@@ -15,6 +15,9 @@ type SqlGenMysql struct {
 	UpsertQueryTemplate    string
 	// Force byte ordering on a non-binary name column; see ConfigureListOrdering.
 	ForceBinaryCollation bool
+	// The name column cannot store every character, so a prefix keeps the
+	// LIKE range; see ConfigureListOrdering.
+	NarrowCharset bool
 }
 
 // DefaultUpsertQuery keeps INSERTs idempotent so the inode-index KvPut
@@ -84,16 +87,34 @@ func (gen *SqlGenMysql) GetSqlScanPage(tableName string, after abstract_sql.RowK
 		[]interface{}{after.DirHash, after.DirHash, after.Name, limit}
 }
 
-func (gen *SqlGenMysql) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
-	name := gen.nameExpr()
-	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s > ? AND `directory` = ? AND %s LIKE ? ESCAPE '!' ORDER BY %s ASC LIMIT ?", tableName, name, name, name),
-		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
+func (gen *SqlGenMysql) GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	return gen.list(tableName, ">", dir, startFileName, prefix, limit)
 }
 
-func (gen *SqlGenMysql) GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
+func (gen *SqlGenMysql) GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	return gen.list(tableName, ">=", dir, startFileName, prefix, limit)
+}
+
+// list bounds a prefix with comparisons: the index range the server makes of
+// LIKE 'p%' ends before the names that continue with a 4-byte character.
+// Under a PAD SPACE collation a name continuing with a control character
+// sorts below the prefix, so the range starts at prefix+NUL, and the prefix
+// itself is asked for by equality. CONCAT keeps LIKE out of the index range.
+func (gen *SqlGenMysql) list(tableName, op, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
-	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s >= ? AND `directory` = ? AND %s LIKE ? ESCAPE '!' ORDER BY %s ASC LIMIT ?", tableName, name, name, name),
-		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
+	match := name + " LIKE ? ESCAPE '!'"
+	args := []interface{}{util.HashStringToLong(dir), startFileName, dir}
+	if prefix != "" && !gen.NarrowCharset {
+		bounds := name + " >= ?"
+		args = append(args, prefix, prefix+"\x00")
+		if end, ok := abstract_sql.PrefixEnd(prefix); ok {
+			bounds += " AND " + name + " < ?"
+			args = append(args, end)
+		}
+		match = fmt.Sprintf("(%s = ? OR %s) AND CONCAT(%s) LIKE ? ESCAPE '!'", name, bounds, name)
+	}
+	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s %s ? AND `directory` = ? AND %s ORDER BY %s ASC LIMIT ?", tableName, name, op, match, name),
+		append(args, abstract_sql.LikePattern(prefix), limit)
 }
 
 func (gen *SqlGenMysql) GetSqlCreateTable(tableName string) string {

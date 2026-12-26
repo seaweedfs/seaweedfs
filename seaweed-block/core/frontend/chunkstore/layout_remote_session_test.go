@@ -154,11 +154,10 @@ func (c *countingRemote) CASHead(ctx context.Context, expected storage.ChunkHead
 	return gen, err
 }
 
-// A cut refused by admission after its uploads keeps them and their
-// session; the retry commits them in that session: no commit is refused as
-// not prepared and nothing is uploaded again (pre-copy converges under
-// sustained writes).
-func TestLayoutRemote_AdmissionRefusalKeepsTheSessionSoTheRetryConverges(t *testing.T) {
+// A cut refused by admission after its uploads ends its session with them
+// (the abort pair: nothing crosses an attempt); the retry begins anew and
+// sends each chunk once more: no commit is refused as not prepared.
+func TestLayoutRemote_AdmissionRefusalEndsTheSessionAndTheRetryUploadsAgain(t *testing.T) {
 	ctx := context.Background()
 	lh := newLayoutHost(t)
 	s, err := storage.CreateWALStoreWithOptions(filepath.Join(lh.dir, "adm"), lrBlocks, 4096, storage.WALStoreOptions{ChunkBlocks: lrChunkBlocks})
@@ -193,15 +192,12 @@ func TestLayoutRemote_AdmissionRefusalKeepsTheSessionSoTheRetryConverges(t *test
 	if uploaded == 0 {
 		t.Fatal("control: the refusal came before any upload")
 	}
-	if act := headActivity(t, lh); act.Kind != layout.ActSnap {
-		t.Fatalf("after the refusal: HEAD %+v, want the cut's session still open", act)
-	}
 	refuse = false
 	if _, err := l.Cut(ctx); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if r.notPrepared != 0 || len(r.again) != 0 {
-		t.Fatalf("retry: %d commits refused as not prepared, uploaded again %q; want 0 and none", r.notPrepared, r.again)
+	if r.notPrepared != 0 || len(r.again) != uploaded {
+		t.Fatalf("retry: %d commits refused as not prepared, uploaded again %q; want 0 and each of the %d chunks once more", r.notPrepared, r.again, uploaded)
 	}
 	if act := headActivity(t, lh); act.Kind != layout.ActIdle {
 		t.Fatalf("after the retry: HEAD %+v, want the commit to end the session", act)

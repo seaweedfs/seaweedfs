@@ -100,7 +100,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 	encryptionConfig, err := s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
 	if err != nil {
-		_, errorCode := handleMultipartInternalError("prepare encryption configuration", err)
+		_, errorCode := handleMultipartError("prepare encryption configuration", err, MapKMSErrorToS3Error(err))
 		return nil, errorCode
 	}
 	if encryptionConfig.IsSSEKMS && !hasSSECHeaders(r.Header) {
@@ -246,6 +246,8 @@ type multipartPartBoundary struct {
 	// the chunk list is folded into manifest chunks.
 	StartOffset int64 `json:"startOffset,omitempty"`
 	EndOffset   int64 `json:"endOffset,omitempty"` // exclusive
+	// The part's checksum, in the object's checksum algorithm.
+	Checksum string `json:"checksum,omitempty"`
 }
 
 type multipartSSES3Info struct {
@@ -785,6 +787,15 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		checksumValue = value
 	}
 
+	if checksumHeaderName != "" {
+		for i := range partBoundaries {
+			partNumber := partBoundaries[i].PartNumber
+			if raw, _, err := decodePartChecksum(partNumber, partEntries[partNumber], checksumHeaderName); err == nil {
+				partBoundaries[i].Checksum = base64.StdEncoding.EncodeToString(raw)
+			}
+		}
+	}
+
 	// Fold after the boundaries captured byte offsets; finalParts is flat
 	// here, so anything folded out is newly created.
 	finalParts = s3a.manifestizeChunks(dirName+"/"+entryName, *input.Bucket, 0, finalParts)
@@ -834,8 +845,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 
 	glog.V(2).Infof("completeMultipartUpload input %v", input)
 	if len(parts.Parts) == 0 {
-		stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedNoSuchUpload).Inc()
-		return nil, s3err.ErrNoSuchUpload
+		return nil, s3err.ErrMalformedXML
 	}
 	completedPartNumbers := []int{}
 	completedPartMap := make(map[int][]string)
@@ -2386,7 +2396,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 		keyData, serErr := SerializeSSES3Metadata(sseS3Key)
 		if serErr != nil {
-			return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for multipart upload: %v", serErr)
+			return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for multipart upload: %w", serErr)
 		}
 
 		config.S3KeyDataEncoded = base64.StdEncoding.EncodeToString(keyData)
@@ -2450,7 +2460,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 				keyData, serErr := SerializeSSES3Metadata(sseS3Key)
 				if serErr != nil {
-					return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for bucket-default multipart upload: %v", serErr)
+					return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for bucket-default multipart upload: %w", serErr)
 				}
 
 				config.S3KeyDataEncoded = base64.StdEncoding.EncodeToString(keyData)

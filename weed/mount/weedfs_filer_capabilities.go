@@ -87,3 +87,16 @@ func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
 func (wfs *WFS) renameRunsAgain() bool {
 	return wfs.filerNowHas(context.Background(), filer_pb.CapabilityRenameRunsAgain)
 }
+
+// checkDirectoryOn has the filer check the directory of a create, unless it
+// does so by itself. The mount has found the directory, but hears up to a
+// quarter of a second late of one that another mount deleted or moved away. A
+// filer with CapabilityCreateChecksDirectory notices. An older one stores the
+// entry where no listing shows it, unless it is asked to check the parents,
+// and then makes the directory again as well. While one of the filers is older,
+// all are asked: the create may go to that one.
+func (wfs *WFS) checkDirectoryOn(ctx context.Context, request *filer_pb.CreateEntryRequest) {
+	if !wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)) {
+		request.SkipCheckParentDirectory = false
+	}
+}

@@ -51,7 +51,8 @@ func ValidateBucketPolicy(policyDoc *PolicyDocument, bucket string) error {
 		}
 
 		for operator := range statement.Condition {
-			if _, err := GetConditionEvaluator(operator); err != nil {
+			base, _ := CutIfExists(operator)
+			if _, err := GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("statement %d: unsupported condition operator %q: %v", i, operator, err)
 			}
 		}

@@ -65,6 +65,41 @@ class ModelTraceTests(unittest.TestCase):
                      "NONE (outside the modules of core/a.go: <function>)"):
             self.assertIn(form, problem)
 
+    def test_block12_none_rows_are_read_apart_and_waive_nothing(self):
+        import tempfile as _tf
+        rows = ["core/a.go\tBlock12.Prepare", "core/a.go\tNONE: outside-model-scope: transport setup only",
+                "core/n.go\tNONE: not-a-safety-bound: the release timer returns control"]
+        with _tf.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.tsv"
+            path.write_text("\n".join(sorted(rows)) + "\n", encoding="utf-8")
+            mapping = checker.read_mapping(path)
+        # The NONE annotation is no action: a mixed path still needs its action cited.
+        self.assertEqual(mapping["core/a.go"], {"Block12.Prepare"})
+        self.assertNotIn("core/n.go", mapping)
+        self.assertEqual(len(checker.check("existing prose", ["core/a.go"], mapping)), 1)
+        self.assertEqual(checker.check("Block12.Prepare", ["core/a.go"], mapping), [])
+
+    def test_block12_none_rows_refuse_unknown_class_and_short_reason(self):
+        import tempfile as _tf
+        for bad in ("core/a.go\tNONE: nope: transport setup only", "core/a.go\tNONE: outside-model-scope: short",
+                    "core/a.go\tNONE: outside-model-scope:", "core/a.go\tNONE: no model row maps this file"):
+            with self.subTest(row=bad), _tf.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.tsv"
+                path.write_text(bad + "\ncore/b.go\tMoveAdmission.Revoke\n", encoding="utf-8")  # sorted: only the NONE row is wrong
+                with self.assertRaises(ValueError):
+                    checker.read_mapping(path)
+
+    def test_not_accepted_rows_are_read_apart(self):
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.tsv"
+            path.write_text("core/a.go\tBlock12.Prepare\ncore/c.go\tNOT ACCEPTED: slice 12: the cap's first round is not accepted\n", encoding="utf-8")
+            mapping = checker.read_mapping(path)
+            self.assertNotIn("core/c.go", mapping)
+            path.write_text("core/a.go\tBlock12.Prepare\ncore/c.go\tNOT ACCEPTED: the cap\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                checker.read_mapping(path)
+
     def test_unmapped_files_keep_existing_policy(self):
         self.assertEqual(checker.check("existing prose", ["docs/a.md", "core/a.go.bak"], self.mapping), [])
 
@@ -82,10 +117,33 @@ class ModelTraceTests(unittest.TestCase):
                 self.assertEqual(mapping.read_bytes(), committed)
 
     def test_repository_map_covers_claimed_head_create(self):
-        mapping = checker.read_mapping(SCRIPT.parent.parent / "model-code-trace.tsv")
-        paths = ["core/frontend/chunkstore/layout/create.go"]
-        self.assertEqual(checker.check("VolumeCreate.Claim", paths, mapping), [])
-        self.assertEqual(len(checker.check("VolumeCreate.Unknown", paths, mapping)), 1)
+        github = SCRIPT.parent.parent
+        mapping_path = github / "model-code-trace.tsv"
+        mapping = checker.read_mapping(mapping_path)
+        path = "core/frontend/chunkstore/layout/create.go"
+        scope = github / "block12-scope.txt"
+        in_scope = scope.exists() and path in scope.read_text(encoding="utf-8").split()
+        if (github / "block12-model.sha256").exists() and in_scope:
+            # The signed Block12 trace is installed and create.go is in its scope: create.go carries its classified rows (a Block12
+            # action, a classified NONE, or both), and whatever action it maps must still be cited.
+            rows = [line.split("\t", 1)[1] for line in mapping_path.read_text(encoding="utf-8").splitlines()
+                    if line.startswith(path + "\t")]
+            self.assertTrue(rows, f"{path} has no row in the installed trace")
+            for row in rows:
+                self.assertTrue(row.startswith("Block12.") or checker.NONE_ROW.fullmatch(row), row)
+            for action in sorted(mapping.get(path, ())):
+                self.assertEqual(checker.check(action, [path], mapping), [])
+            if mapping.get(path):
+                self.assertEqual(len(checker.check("VolumeCreate.Unknown", [path], mapping)), 1)
+        else:
+            self.assertEqual(checker.check("VolumeCreate.Claim", [path], mapping), [])
+            self.assertEqual(len(checker.check("VolumeCreate.Unknown", [path], mapping)), 1)
+
+    def test_a_mapped_create_file_keeps_citation_semantics(self):
+        # The citation rule on a mapped fixture, whichever trace the repository has installed.
+        mapping = {"core/x/create.go": {"VolumeCreate.Claim"}}
+        self.assertEqual(checker.check("VolumeCreate.Claim", ["core/x/create.go"], mapping), [])
+        self.assertEqual(len(checker.check("VolumeCreate.Unknown", ["core/x/create.go"], mapping)), 1)
 
     def test_repository_map_covers_the_replica_receiver(self):
         mapping = checker.read_mapping(SCRIPT.parent.parent / "model-code-trace.tsv")

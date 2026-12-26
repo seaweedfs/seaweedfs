@@ -17,6 +17,7 @@ func ConfigureListOrdering(db *sql.DB, gen *SqlGenMysql) {
 		glog.V(1).Infof("mysql: skip filemeta.name collation check: %v", err)
 		return
 	}
+	gen.NarrowCharset = !holdsAnyCharacter(charset)
 	if isBinaryCollation(collation) {
 		return
 	}
@@ -38,6 +39,13 @@ func nameColumnCollation(db *sql.DB) (collation, charset string, err error) {
 func isBinaryCollation(collation string) bool {
 	c := strings.ToLower(strings.TrimSpace(collation))
 	return c == "" || c == "binary" || strings.HasSuffix(c, "_bin")
+}
+
+// holdsAnyCharacter reports whether a charset stores every character, so a
+// prefix's upper bound converts to it: a NULL charset (BINARY column) or utf8mb4.
+func holdsAnyCharacter(charset string) bool {
+	c := strings.ToLower(strings.TrimSpace(charset))
+	return c == "" || c == "binary" || c == "utf8mb4"
 }
 
 // nameColumnFix returns the ALTER advice for a non-binary name column.

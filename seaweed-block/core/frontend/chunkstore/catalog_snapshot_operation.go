@@ -28,6 +28,9 @@ func (c *BCatalog) RunSnapshotDeleteOperation(ctx context.Context, v VolumeRef, 
 	if err != nil {
 		return SnapshotOperation{}, err
 	}
+	if err := refuseNamed(ctx, st); err != nil {
+		return SnapshotOperation{}, err
+	}
 	st = c.publishingStore(v, st)
 	op, err := st.ReadSnapshotOperationHandle(ctx, expected.ID, expected.Verb, expected.Instance, expected.Sequence)
 	if err != nil {
