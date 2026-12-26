@@ -3529,6 +3529,27 @@ impl VolumeServer for VolumeGrpcService {
                 .map_err(|e| Status::internal(format!("write needle: {}", e)))?;
         }
 
+        // A move deletes the source next. DataLoss has it keep the source, even
+        // one that was readonly before, whose move goes on after any other tail
+        // error.
+        let vol = {
+            let store = state.store.read().unwrap();
+            store.find_volume(vid).map(|(_, v)| v)
+        };
+        let vol = match vol {
+            Some(v) if v.is_instance(&instance) => v,
+            _ => {
+                return Err(Status::internal(format!(
+                    "volume {} was unmounted or replaced during the tail",
+                    vid
+                )));
+            }
+        };
+        tokio::task::spawn_blocking(move || vol.sync_to_disk())
+            .await
+            .map_err(|e| Status::internal(format!("sync tailed volume {}: {}", vid, e)))?
+            .map_err(|e| Status::data_loss(format!("sync tailed volume {}: {}", vid, e)))?;
+
         Ok(Response::new(
             volume_server_pb::VolumeTailReceiverResponse {},
         ))
@@ -7454,6 +7475,12 @@ impl VolumeGrpcService {
                 .await
                 .map_err(|e| Status::internal(format!("commit {}: {}", ecx_path, e)))?;
         }
+        sync_copied_dirs(&[&data_base, &index_base]).map_err(|e| {
+            Status::internal(format!(
+                "VolumeEcShardsCopy volume {}: sync copied files: {}",
+                vid, e
+            ))
+        })?;
         created.iter_mut().for_each(|file| file.committed());
 
         Ok(Response::new(
@@ -7864,6 +7891,9 @@ impl VolumeCopyJob {
             );
         }
 
+        // The .note has to stay on disk until the renames are.
+        sync_copied_dirs(&[&self.dest.data_base_name, &self.dest.idx_base_name])
+            .map_err(|e| Status::internal(format!("sync copied files of volume {}: {}", vid, e)))?;
         // The next start removes files that have a .note, so it stays until
         // the copy is checked. One left behind would remove a good copy, so a
         // removal failure must fail the copy.
@@ -7875,6 +7905,9 @@ impl VolumeCopyJob {
                 vid, e
             )));
         }
+        sync_copied_dirs(&[&self.dest.data_base_name]).map_err(|e| {
+            Status::internal(format!("sync .note removal for volume {}: {}", vid, e))
+        })?;
 
         // Mount and validate the volume under one store lock, so a replica that
         // fails validation is unloaded before the next heartbeat can announce it.
@@ -8233,6 +8266,15 @@ async fn drain_optional_copy_to_file(
 /// On any recv/write/flush error the partially written destination is removed
 /// (matching `receive_file` and the Go volume server), so a failed copy never
 /// leaves a truncated shard or checksum file behind for a later reader to trip on.
+/// Puts the file names of a copy on disk: the source may be deleted as soon as
+/// the copy is reported done.
+fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
+    for base_file_name in base_file_names {
+        crate::storage::volume::fsync_dir(base_file_name)?;
+    }
+    Ok(())
+}
+
 async fn drain_copy_stream_to_file(
     stream: &mut tonic::Streaming<volume_server_pb::CopyFileResponse>,
     file: tokio::fs::File,
@@ -8258,6 +8300,11 @@ async fn drain_copy_stream_to_file(
             .flush()
             .await
             .map_err(|e| Status::internal(format!("flush {}: {}", file_path, e)))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .await
+            .map_err(|e| Status::internal(format!("sync {}: {}", file_path, e)))?;
         Ok::<u64, Status>(written)
     };
     match write_all.await {
@@ -8618,16 +8665,19 @@ where
         }
     }
 
-    // Nothing fsyncs the copy, so the dropper's writeback wait is the only
-    // place a failed write can surface.
-    cache
-        .finish()
-        .map_err(|e| Status::internal(format!("write file {}: {}", dest_path, e)))?;
     // If source file didn't exist (no modifiedTsNs received), remove empty file
     // Go only removes when !isAppend
     if modified_ts_ns == 0 && !is_append {
+        drop(cache);
         let _ = std::fs::remove_file(dest_path);
+        return Ok(modified_ts_ns);
     }
+    // The source may be deleted as soon as the copy is reported done.
+    file.sync_all()
+        .map_err(|e| Status::internal(format!("sync file {}: {}", dest_path, e)))?;
+    cache
+        .finish()
+        .map_err(|e| Status::internal(format!("write file {}: {}", dest_path, e)))?;
 
     Ok(modified_ts_ns)
 }

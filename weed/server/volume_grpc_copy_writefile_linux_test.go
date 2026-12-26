@@ -20,6 +20,10 @@ func TestWriteToFile_FailsOnWritebackError(t *testing.T) {
 	if err := unix.Mkfifo(dst, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// fsync fails on a FIFO too; let the writeback report the failure.
+	syncFile := syncCopiedFile
+	t.Cleanup(func() { syncCopiedFile = syncFile })
+	syncCopiedFile = func(*os.File) error { return nil }
 	go func() {
 		r, err := os.Open(dst)
 		if err != nil {

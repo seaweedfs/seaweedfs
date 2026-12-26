@@ -7761,15 +7761,27 @@ impl Volume {
 
     // ---- Sync / Close ----
 
+    /// Syncs the index and the data; a failure of one does not keep the other
+    /// from being synced.
     pub fn sync_to_disk(&self) -> io::Result<()> {
         let io = self.io.read().unwrap();
-        if let Some(ref dat_file) = io.dat_file {
-            dat_file.sync_all()?;
+        let mut result =
+            if io.nm.is_none() || (io.dat_file.is_none() && io.remote_dat_file.is_none()) {
+                Err(io::Error::other(format!("volume {} is closed", self.id)))
+            } else {
+                Ok(())
+            };
+        if let Some(ref nm) = io.nm
+            && let Err(e) = nm.sync()
+        {
+            result = result.and(Err(e));
         }
-        if let Some(ref nm) = io.nm {
-            nm.sync()?;
+        if let Some(ref dat_file) = io.dat_file
+            && let Err(e) = dat_file.sync_all()
+        {
+            result = result.and(Err(e));
         }
-        Ok(())
+        result
     }
 
     /// Go's `Volume.Close`: the write lease excludes in-flight I/O — with a
@@ -9117,6 +9129,15 @@ mod tests {
         assert_eq!(status.file_count, 0);
         assert!(status.dat_file_size >= SUPER_BLOCK_SIZE as u64);
         assert!(footprint >= status.dat_file_size);
+    }
+
+    #[test]
+    fn test_sync_to_disk_fails_for_a_closed_volume() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        v.sync_to_disk().unwrap();
+        v.close();
+        assert!(v.sync_to_disk().is_err());
     }
 
     /// A closed volume is not reported from what was read before it closed.
