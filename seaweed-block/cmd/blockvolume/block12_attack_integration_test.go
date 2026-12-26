@@ -136,7 +136,7 @@ func TestBlock12Attack_SecondProcessSameHostSameRoot(t *testing.T) {
 	firstServes = firstServes && env.probe(t, "s1", 4, "atk1-first-00002")
 	t.Logf("OBSERVED (1) second exited within 20 s: %v (err %v); second ready: %v; first serves after: %v",
 		!strings.Contains(exitText(exited), "still running"), exited, secondReady, firstServes)
-	logLines(t, first, "fenc", "refused", "restart", "stopp", "exit")
+	logLines(t, first, "fenc", "refused", "restart", "stopped", "stopping", "exit")
 	if secondReady {
 		t.Error("VIOLATION (1): a second process of the same host and root served beside the first")
 	}
@@ -182,10 +182,10 @@ func TestBlock12Attack_TwoIncarnationsOfOneCopy(t *testing.T) {
 	out, errOut, code := env.h.run(t, "ops", "chunk", "detach", "--plain", "--volume", "v1", "--status-addr",
 		env.hosts["s1"].status, "--timeout", "60s")
 	t.Logf("OBSERVED (2) detach by the first (previous) incarnation: stdout %q stderr %q", strings.TrimSpace(out), strings.TrimSpace(errOut))
-	logLines(t, first, "fenc", "refused", "detach", "HEAD", "stopp", "exit")
+	logLines(t, first, "fenc", "refused", "detach", "HEAD", "stopped", "stopping", "exit")
 	secondAfter := env.probe(t, "s1b", 9, "atk2-copy-000003")
 	t.Logf("OBSERVED (2) copy serves after the first's detach: %v", secondAfter)
-	logLines(t, second, "fenc", "refused", "detach", "stopp", "exit")
+	logLines(t, second, "fenc", "refused", "detach", "stopped", "stopping", "exit")
 	_ = firstServes // until its next record write the original may still acknowledge locally (no bound today)
 	if code == 0 {
 		t.Errorf("RED (2) rule 1: the previous incarnation's record write (its detach) after the copy's restart write was not refused: %q %q", out, errOut)
@@ -244,7 +244,7 @@ func TestBlock12Attack_ForcedMoveOverLiveRecord(t *testing.T) {
 	}
 	firstServes := env.writeAcked(t, "s1", 5, "atk3-first-00001")
 	t.Logf("OBSERVED (3) target ready: %v; resumed holder serves: %v", targetReady, firstServes)
-	logLines(t, first, "fenc", "refused", "revok", "stopp", "exit")
+	logLines(t, first, "fenc", "refused", "revok", "stopped", "stopping", "exit")
 	if !targetReady {
 		t.Fatal("RED (3): the forced-move target did not take the record after the old lease (the move stranded)")
 	}
