@@ -246,6 +246,13 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 		}
 	}
 
+	// From here on, peers come from the log and the snapshots of a leader.
+	s.raftServer.AddEventListener(raft.AddPeerEventType, func(e raft.Event) {
+		if name, ok := e.Value().(string); ok {
+			s.keepOneNameOfPeer(name)
+		}
+	})
+
 	if err := s.raftServer.Start(); err != nil {
 		return nil, err
 	}
@@ -273,6 +280,37 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	glog.V(0).Infof("current cluster leader: %v", s.raftServer.Leader())
 
 	return s, nil
+}
+
+// keepOneNameOfPeer has a peer that was just added go by the name this master
+// knows it under. Masters before 4.12 call themselves host:port, later ones
+// host:port.grpcPort, and a leader's log and snapshots name the masters as they
+// called themselves. A peer that is in under both names counts twice, so the
+// others are short of a quorum when it is down, and a master that is a peer of
+// its own steps down as soon as it leads.
+//
+// It runs where raft adds the peer: raft saves its peers after each change, and
+// two changes at the same time get in each other's way there.
+func (s *RaftServer) keepOneNameOfPeer(name string) {
+	address := pb.ServerAddress(name).ToGrpcAddress()
+	for _, known := range s.peers {
+		if string(known) == name || known.ToGrpcAddress() != address {
+			continue
+		}
+		peers := s.raftServer.Peers()
+		added, kept := peers[name], peers[string(known)]
+		if added == nil || added.ConnectionString != address || kept != nil && kept.ConnectionString != address {
+			continue // one of them was admitted with another address than its name says
+		}
+		glog.V(0).Infof("raft peer %s goes by %s here", name, string(known))
+		// a snapshot replaces the peers, so the known name may be gone
+		if err := s.raftServer.AddPeer(string(known), address); err != nil {
+			glog.Warningf("add raft peer %s: %v", string(known), err)
+		}
+		if err := s.raftServer.RemovePeer(name); err != nil {
+			glog.Warningf("remove raft peer %s: %v", name, err)
+		}
+	}
 }
 
 func (s *RaftServer) Peers() (members []string) {

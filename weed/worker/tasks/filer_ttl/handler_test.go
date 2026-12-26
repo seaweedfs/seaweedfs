@@ -7,15 +7,19 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	pluginworkers "github.com/seaweedfs/seaweedfs/test/plugin_workers"
+	"github.com/seaweedfs/seaweedfs/weed/admin/plugin"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
@@ -500,6 +504,40 @@ func TestDetectReadsEachStoresOwnFilerConf(t *testing.T) {
 	if got := sender.proposals[0].Parameters[filerAddressParam].GetStringValue(); got != addresses[1] {
 		t.Fatalf("proposed filer = %s, want %s", got, addresses[1])
 	}
+}
+
+// The admin dispatches the job of a store whose filer.conf reads when
+// another store's does not, and records the failure either way. With no job
+// to dispatch, the detection fails.
+func TestDetectPassesOverAStoreWithoutAReadableFilerConf(t *testing.T) {
+	good, bad := newTTLFiler(1), newTTLFiler(2)
+	good.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/clips/", Ttl: "1d"})
+	bad.conf = []byte("{")
+	goodAddress, badAddress := serveFiler(t, good), serveFiler(t, bad)
+	admin := pluginworkers.NewHarness(t, pluginworkers.HarnessConfig{Handlers: []pluginworker.JobHandler{newTestHandler()}}).Plugin()
+	detect := func(addresses ...string) ([]*plugin_pb.JobProposal, error) {
+		return admin.RunDetection(context.Background(), jobType, &plugin_pb.ClusterContext{FilerAddresses: addresses}, 0)
+	}
+
+	t.Run("beside a readable store", func(t *testing.T) {
+		proposals, err := detect(badAddress, goodAddress)
+		if err != nil {
+			t.Fatalf("the admin drops the readable store's job: %v", err)
+		}
+		if len(proposals) != 1 || proposals[0].Parameters[filerAddressParam].GetStringValue() != goodAddress {
+			t.Fatalf("proposals %v, want one for %s", proposals, goodAddress)
+		}
+		if !slices.ContainsFunc(admin.ListActivities(jobType, 0), func(a plugin.JobActivity) bool {
+			return a.Stage == "scan_error" && strings.Contains(a.Message, filer.FilerConfName)
+		}) {
+			t.Fatal("the unreadable filer.conf is not among the admin's activities")
+		}
+	})
+	t.Run("alone", func(t *testing.T) {
+		if proposals, err := detect(badAddress); err == nil || !strings.Contains(err.Error(), filer.FilerConfName) || len(proposals) != 0 {
+			t.Fatalf("detection on the unreadable store alone proposed %v and answered %v", proposals, err)
+		}
+	})
 }
 
 func TestDetectWithoutTTLRulesProposesNothing(t *testing.T) {

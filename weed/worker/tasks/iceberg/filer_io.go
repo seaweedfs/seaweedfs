@@ -585,11 +585,11 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		}, nil
 	}
 
-	digest, err := filer_pb.ReadFilerDigest(ctx, client)
+	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
-		return nil, fmt.Errorf("read filer digest: %w", err)
+		return nil, fmt.Errorf("read filer configuration: %w", err)
 	}
-	if err := util.CheckDigest(digest); err != nil {
+	if err := util.CheckDigest(conf.Digest); err != nil {
 		return nil, fmt.Errorf("filer digest: %w", err)
 	}
 
@@ -597,7 +597,8 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	result, err := operation.UploadReaderInChunks(ctx, util.NewBytesReader(content), &operation.ChunkedUploadOption{
 		ChunkSize:  filerFileChunkSize,
 		AssignFunc: assignFn,
-		Digest:     digest,
+		Digest:     conf.Digest,
+		Cipher:     conf.Cipher,
 	})
 	if err != nil {
 		// Chunks uploaded before the failure are orphaned: nothing references

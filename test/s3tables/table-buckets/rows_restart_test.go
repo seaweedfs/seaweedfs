@@ -40,6 +40,7 @@ type miniProcess struct {
 	bin   string
 	dir   string
 	ports miniPorts
+	args  []string // beyond miniArgs
 	cmd   *exec.Cmd
 	log   *os.File
 }
@@ -50,7 +51,7 @@ func (m *miniProcess) s3Endpoint() string {
 
 func (m *miniProcess) start(t *testing.T) {
 	t.Helper()
-	m.cmd = exec.Command(m.bin, append([]string{"mini"}, miniArgs(m.dir, m.ports)...)...)
+	m.cmd = exec.Command(m.bin, append(append([]string{"mini"}, miniArgs(m.dir, m.ports)...), m.args...)...)
 	m.cmd.Dir = m.dir
 	m.cmd.Env = append(os.Environ(), "AWS_ACCESS_KEY_ID="+testAccessKey, "AWS_SECRET_ACCESS_KEY="+testSecretKey)
 	m.cmd.Stdout, m.cmd.Stderr = m.log, m.log
@@ -66,7 +67,7 @@ func (m *miniProcess) kill() {
 	}
 }
 
-func startMiniProcess(t *testing.T) *miniProcess {
+func startMiniProcess(t *testing.T, args ...string) *miniProcess {
 	t.Helper()
 	ports, err := testutil.AllocatePorts(9)
 	require.NoError(t, err)
@@ -76,7 +77,7 @@ func startMiniProcess(t *testing.T) *miniProcess {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "security.toml"), []byte("# no security\n"), 0644))
 	log, err := os.Create(filepath.Join(dir, "mini.log"))
 	require.NoError(t, err)
-	m := &miniProcess{bin: weedBinary(t), dir: dir, log: log, ports: miniPorts{
+	m := &miniProcess{bin: weedBinary(t), dir: dir, args: args, log: log, ports: miniPorts{
 		master: ports[0], masterGrpc: ports[1], volume: ports[2], volumeGrpc: ports[3],
 		filer: ports[4], filerGrpc: ports[5], s3: ports[6], s3Grpc: ports[7], iceberg: ports[8], admin: adminPorts[0],
 	}}

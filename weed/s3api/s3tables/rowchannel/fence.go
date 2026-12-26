@@ -232,9 +232,10 @@ func Orphaned(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table) 
 }
 
 // DeletedChannels lists the channels under IngestRoot that Orphaned
-// reports.
+// reports, passing over and reporting those it cannot read.
 func DeletedChannels(ctx context.Context, client filer_pb.SeaweedFilerClient) ([]Table, error) {
 	var found []Table
+	var errs []error
 	owners, err := listDirs(ctx, client, IngestRoot)
 	if err != nil {
 		return nil, err
@@ -242,12 +243,14 @@ func DeletedChannels(ctx context.Context, client filer_pb.SeaweedFilerClient) ([
 	for _, owner := range owners {
 		uuids, err := listDirs(ctx, client, path.Join(IngestRoot, owner))
 		if err != nil {
-			return found, err
+			errs = append(errs, err)
+			continue
 		}
 		for _, uuid := range uuids {
 			incarnations, err := listDirs(ctx, client, path.Join(IngestRoot, owner, uuid))
 			if err != nil {
-				return found, err
+				errs = append(errs, err)
+				continue
 			}
 			for _, incarnation := range incarnations {
 				t := Table{Owner: owner, TableUUID: uuid, Incarnation: incarnation}
@@ -256,7 +259,8 @@ func DeletedChannels(ctx context.Context, client filer_pb.SeaweedFilerClient) ([
 				}
 				orphaned, err := Orphaned(ctx, client, t)
 				if err != nil {
-					return found, fmt.Errorf("channel %s: %w", t.Root(), err)
+					errs = append(errs, fmt.Errorf("channel %s: %w", t.Root(), err))
+					continue
 				}
 				if orphaned {
 					found = append(found, t)
@@ -264,7 +268,7 @@ func DeletedChannels(ctx context.Context, client filer_pb.SeaweedFilerClient) ([
 			}
 		}
 	}
-	return found, nil
+	return found, errors.Join(errs...)
 }
 
 func listDirs(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string) ([]string, error) {

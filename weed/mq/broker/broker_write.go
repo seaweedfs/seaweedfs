@@ -13,7 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
@@ -115,13 +117,17 @@ func retryLogWrite(ctx context.Context, targetFile string, write func() error) e
 // own copy of data, because the caller frees data when it returns.
 func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile string, data []byte) (fileId string, uploadResult *operation.UploadResult, err error) {
 
+	cipher, err := b.filerCipher(ctx)
+	if err != nil {
+		return
+	}
 	uploader, err := operation.NewUploader()
 	if err != nil {
 		return
 	}
 
 	uploadOption := &operation.UploadOption{
-		Cipher: b.option.Cipher,
+		Cipher: cipher,
 	}
 	if b.option.VolumeServerAccess == "filerProxy" {
 		// The current filer can change on failover, so read it per attempt.
@@ -159,5 +165,43 @@ func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile str
 		return u.fileId, u.result, u.err
 	case <-ctx.Done():
 		return "", nil, ctx.Err()
+	}
+}
+
+var filerConfigurationTimeout = 10 * time.Second
+
+// filerCipher tells whether the filer this broker writes to encrypts volume
+// data. An answer read across a filer update is read again.
+func (b *MessageQueueBroker) filerCipher(ctx context.Context) (bool, error) {
+	for {
+		b.filersLock.RLock()
+		filer, updates := b.currentFiler, b.filerUpdates
+		cipher, found := b.filerCiphers[filer]
+		b.filersLock.RUnlock()
+		if found {
+			return cipher, nil
+		}
+		var conf *filer_pb.GetFilerConfigurationResponse
+		err := pb.WithGrpcFilerClient(false, 0, filer, b.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) (err error) {
+			readCtx, cancel := context.WithTimeout(ctx, filerConfigurationTimeout)
+			defer cancel()
+			conf, err = client.GetFilerConfiguration(readCtx, &filer_pb.GetFilerConfigurationRequest{})
+			return err
+		})
+		if err != nil {
+			return false, fmt.Errorf("read filer configuration: %w", err)
+		}
+		b.filersLock.Lock()
+		current := b.filerUpdates == updates
+		if current {
+			if b.filerCiphers == nil {
+				b.filerCiphers = make(map[pb.ServerAddress]bool)
+			}
+			b.filerCiphers[filer] = conf.Cipher
+		}
+		b.filersLock.Unlock()
+		if current {
+			return conf.Cipher, nil
+		}
 	}
 }

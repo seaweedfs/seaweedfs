@@ -1413,6 +1413,8 @@ func (r *Plugin) handleDetectionComplete(workerID string, message *plugin_pb.Det
 	}
 	if !message.Success {
 		glog.Warningf("Plugin detection failed job_type=%s: %s", message.JobType, message.ErrorMessage)
+	} else if message.ErrorMessage != "" {
+		glog.Warningf("Plugin detection failed in part job_type=%s: %s", message.JobType, message.ErrorMessage)
 	}
 	if message.RequestId == "" {
 		return
