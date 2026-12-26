@@ -59,6 +59,7 @@ type bucketCopy struct {
 	end        uint64 // of the log when it was last sent to its end
 	endAt      time.Time
 	caughtUpAt time.Time // when the copy last had all there was
+	caughtUp   bool      // false while caughtUpAt is only when it was first named
 }
 
 // followStream is a filer that has copies of buckets this one owns.
@@ -114,7 +115,7 @@ func (c *bucketCopies) onRecord(bucket string, position uint64) {
 	b := c.bucket(bucket)
 	for _, copied := range b.copies {
 		if copied.reached != 0 && copied.reached >= b.last {
-			copied.caughtUpAt = time.Now()
+			copied.caughtUpAt, copied.caughtUp = time.Now(), true
 		}
 	}
 	if position > b.last {
@@ -134,7 +135,7 @@ func (b *copiedBucket) isUpToDate(filer pb.ServerAddress, was bool) bool {
 	if copied.reached != 0 && copied.reached >= b.last {
 		return true
 	}
-	return (was || copied.reached != 0) && time.Since(copied.caughtUpAt) < bucketCopyMaxDelay
+	return (was || copied.caughtUp) && time.Since(copied.caughtUpAt) < bucketCopyMaxDelay
 }
 
 func (fs *FilerServer) bucketLogStore() bucketLogStore {
@@ -274,7 +275,7 @@ func (c *bucketCopies) report(s *followStream, req *filer_pb.FollowBucketsReques
 		copied.reached = position
 	}
 	if copied.end != 0 && copied.reached >= copied.end {
-		copied.caughtUpAt = copied.endAt
+		copied.caughtUpAt, copied.caughtUp = copied.endAt, true
 	}
 }
 
@@ -288,6 +289,7 @@ func (fs *FilerServer) sendBucketLog(store bucketLogStore, s *followStream, buck
 	if !follows {
 		return nil
 	}
+	var end leveldb_handle.LogRecord
 	resp, size, more, readAt := &filer_pb.FollowBucketsResponse{Bucket: bucket}, 0, false, time.Now()
 	last := sentLog{position: sent.position, term: sent.term}
 	if fs.ownedShardFor(bucket, s.filer) == nil {
@@ -303,6 +305,9 @@ func (fs *FilerServer) sendBucketLog(store bucketLogStore, s *followStream, buck
 				last.position, last.term = record.Position, record.Term
 				return true
 			})
+		}
+		if err == nil {
+			end, err = db.LastLog()
 		}
 		if errors.Is(err, leveldb_handle.ErrLogTrimmed) {
 			resp.CopyFirst, resp.Records = true, nil
@@ -326,8 +331,8 @@ func (fs *FilerServer) sendBucketLog(store bucketLogStore, s *followStream, buck
 	} else {
 		s.sent[bucket] = last
 		b := c.bucket(bucket)
-		if last.position > b.last {
-			b.last = last.position
+		if end.Position > b.last {
+			b.last = end.Position
 		}
 		copied := b.of(s.filer)
 		if sent.isStart {

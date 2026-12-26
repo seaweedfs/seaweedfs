@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -122,6 +124,55 @@ func TestCopiesFollowTheOwnerOfABucket(t *testing.T) {
 	write(filers[1], "again")
 	requireSame(filers[1], filers[0], filers[2])
 	require.Len(t, bucketContents(t, filers[0]), 2)
+}
+
+type sentBucketLogs struct {
+	filer_pb.SeaweedFiler_FollowBucketsServer
+	sent []*filer_pb.FollowBucketsResponse
+}
+
+func (s *sentBucketLogs) Send(resp *filer_pb.FollowBucketsResponse) error {
+	s.sent = append(s.sent, resp)
+	return nil
+}
+
+func TestCopyIsBehindAfterTheOwnerStartsAgain(t *testing.T) {
+	master := &shardMaster{leaseMs: 10_000}
+	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+	copied := pb.ServerAddress("copy:1.2")
+	master.move(fs.option.Host, copied)
+	require.NoError(t, fs.renewBucketLease(t.Context()))
+	store := fs.bucketLogStore()
+	db, err := store.BucketLog("b")
+	require.NoError(t, err)
+	var has leveldb_handle.LogRecord
+	for i := range 40 {
+		_, err := fs.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: &filer_pb.Entry{
+			Name: fmt.Sprint(i), Attributes: raceFileAttributes(), Content: []byte(rand.Text() + strings.Repeat("x", 100_000))}})
+		require.NoError(t, err)
+		if i == 0 {
+			has, err = db.LastLog()
+			require.NoError(t, err)
+		}
+	}
+
+	c := &fs.bucketCopies
+	c.buckets = nil
+	s, stream := &followStream{filer: copied, wake: make(chan struct{}, 1), sent: map[string]sentLog{}, pending: map[string]bool{}}, &sentBucketLogs{}
+	c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Start: true, Last: toBucketLogRecord(has)})
+	require.NoError(t, fs.sendBucketLog(store, s, "b", stream))
+	require.False(t, c.bucket("b").isUpToDate(copied, false), "it said that it is behind")
+	for len(stream.sent) < 100 && s.pending["b"] {
+		sent := stream.sent[len(stream.sent)-1].Records
+		c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Last: sent[len(sent)-1]})
+		require.False(t, c.bucket("b").isUpToDate(copied, false), "there is more")
+		s.pending = map[string]bool{}
+		require.NoError(t, fs.sendBucketLog(store, s, "b", stream))
+	}
+	require.Greater(t, len(stream.sent), 2)
+	sent := stream.sent[len(stream.sent)-1].Records
+	c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Last: sent[len(sent)-1]})
+	require.True(t, c.bucket("b").isUpToDate(copied, false))
 }
 
 func TestCopyThatFallsBehind(t *testing.T) {
