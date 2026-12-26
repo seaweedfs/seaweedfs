@@ -204,12 +204,15 @@ func TestAppendToEntryOnNonOwnerStopsWhenItsLookupFails(t *testing.T) {
 }
 
 // newFollowedFilers is newTwoFilers with A following B, so that A knows that B
-// runs on its store.
-func newFollowedFilers(t *testing.T) *twoFilers {
+// runs on its store. configure runs before A starts following.
+func newFollowedFilers(t *testing.T, configure ...func(*twoFilers)) *twoFilers {
 	c := newTwoFilers(t, func(fs *FilerServer) {
 		fs.filer.Signature = 41
 		fs.option.Masters = pb.NewServiceDiscoveryFromMap(nil)
 	})
+	for _, config := range configure {
+		config(c)
+	}
 	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
 	c.fsA.filer.MetaAggregator = ma
 	t.Cleanup(ma.Shutdown)
@@ -366,8 +369,9 @@ func TestAppendToEntryMovedDuringLockWaitChecksThisCopy(t *testing.T) {
 func TestAppendToEntryWaitsForTheOwnersUpdateOnASharedStore(t *testing.T) {
 	for name, moved := range map[string]bool{"the owner as it was": false, "the owner changed during the append's lock wait": true} {
 		t.Run(name, func(t *testing.T) {
-			c := newFollowedFilers(t)
-			c.fsB.filer.Store = filer.NewFilerStoreWrapper(&racingStore{c.store})
+			c := newFollowedFilers(t, func(c *twoFilers) {
+				c.fsB.filer.Store = filer.NewFilerStoreWrapper(&racingStore{c.store})
+			})
 			both := []pb.ServerAddress{c.addrA, c.addrB}
 			setRing(c.fsA, 0, both)
 			setRing(c.fsB, 0, both)
