@@ -90,7 +90,7 @@ filer's gRPC address: by default the filer's HTTP port plus 10000, unless `weed 
 
 | Operation | Command | What happens | Measured once |
 |---|---|---|---|
-| Create | `sw-block ops chunk named-create --name N --size-bytes BYTES --chunk-filer F` | One exclusive create of the volume's record: detached, no holder, generation 1. The size is fixed from here. | 3.39 s from the create to a device on the host (through the start and the attach; a 2 GiB volume). Most of it is the store's FIRST write after its start: the first create took 3.1 s and 7.2 s in two runs, a later create answered in under 0.1 s, and a start by name served in about 0.3 s |
+| Create | `sw-block ops chunk named-create --name N --size-bytes BYTES --chunk-filer F` | One exclusive create of the volume's record: detached, no holder, generation 1. The size is fixed from here. | 3.39 s from the create to a device on the host (through the start and the attach; a 2 GiB volume). Most of it is the store's FIRST write after its start: the first create took 3.1 s, 7.2 s and about 10 s in three runs, a later create answered in under 0.1 s, and a start by name served in about 0.3 s |
 | Start | `blockvolume --named-volume N --at ID,GEN`, with the flags of the [quick start](#quick-start) | The process claims the record (a first start, or a start after a detach) or restarts on its own local copy, and serves the guest over NVMe/TCP. | a microVM's boot to its first write on the volume: 3.14 s |
 | Checkpoint | `sw-block ops chunk cut --volume N --status-addr HOST:PORT --at ID,EPOCH` | The changed 4 MiB chunks are uploaded; one conditional write switches the record to the new image. | after 100 files: 41,943,040 bytes uploaded (10 chunks); after a small change: 20,971,520 bytes (5 chunks) |
 | Stop | a polite stop (TERM) of the volume's process | Guest admission closes, one final checkpoint runs, and the process exits 0 (`stop_covered`) only when everything it acknowledged is in the store. The final checkpoint has 20 s from the signal: if it does not fit, the process exits 75 and says not committed (`stop_not_committed`) or outcome unknown (`stop_outcome_unknown`). A successful Flush covers prior writes; successful FUA covers that write. If a write or sync of the local store failed or may have, nothing is started for the volume in this host boot ([the manual](docs/operations-manual.md#after-a-local-write-or-sync-error)). With much unpublished data, cut first, then stop; never discard the disk after an exit that is not 0. The record stays live on this host. If the local store did not fail, start it again by name on the same disk. | started again on the same host: 2.85 s from the start line to reading the file back |
@@ -162,9 +162,14 @@ the file read back. This sequence ran once on one volume, typed from this page b
 page. Step 1's `mkdir`, its `fs.configure` sync rule and the notes about that run were added afterwards. Step 1's
 wait line and step 5's two command blocks were added later as well. The whole page then ran once more, steps 1 to
 11, from a script with these lines, in a fresh virtual machine (Linux 6.8, arm64) with a second NVMe disk attached;
-that disk was unchanged at the end. It is a trial, not a deployment:
-nothing here is for data you keep. Run it in a virtual machine you can throw away, with no disk attached that you
-keep.
+that disk was unchanged at the end. A third whole run, in another fresh virtual machine (Linux 6.8, arm64) with a
+second NVMe disk, had each block of the page pasted by a driver program into terminals, one per process. It used
+SeaweedFS 4.59 and programs built from source, not the release tarball. The file read back equal, and the second
+disk was unchanged. The commands of steps 1 to 11 were the ones on this page now. The first `nvme connect` of that
+run, for the second disk, failed for lack of the kernel module named below; after its install the run went on.
+
+It is a trial, not a deployment: nothing here is for data you keep. Run it in a virtual machine you can throw away,
+with no disk attached that you keep.
 
 `N` is a name you choose, `DIR` a directory for the volume's local data (it need not exist), `NQN` an NVMe
 subsystem name you choose, `ID` and `G` what the answers print.
@@ -173,7 +178,10 @@ subsystem name you choose, `ID` and `G` what the answers print.
 starts with `v1.2` on the [Releases page](https://github.com/seaweedfs/seaweedfs/releases), or from your own build
 ([appendix A](docs/operations-manual.md#appendix-a-build-from-source) of the operations manual). `weed` comes from a
 released SeaweedFS 4.57 or later, and `nvme` from your distribution's `nvme-cli` package. All four must be on your
-`PATH`, also as root.
+`PATH`, also as root. Step 4 also needs the kernel module `nvme-tcp`. The Ubuntu 24.04 arm64 cloud image we
+tested (kernel 6.8.0-147) did not have it, and `nvme connect` failed with
+`Failed to write to /dev/nvme-fabrics: Invalid argument`. There, as root, this fixed it:
+`apt-get update && apt-get install linux-modules-extra-$(uname -r)`, then `modprobe nvme-tcp`.
 
 **Before you start.** `blockvolume`, `nvme connect`, making the file system and the mount ran as root. The
 store's three processes and the volume's process stay in the foreground: give each its own terminal, or put them
@@ -231,7 +239,7 @@ sw-block ops chunk named-create --chunk-filer 127.0.0.1:18888 --chunk-path /swbl
 
 It answers `{"outcome":"CREATED","name":N,"id":ID,"state":"detached","gen":1,"size_bytes":2147483648,"block_size":4096,"chunk_bytes":4194304}`,
 one JSON line among its log lines. Keep `ID`. The first create on a store that has just started is slow (it is
-the store's first write): 3.1 s and 7.2 s in two runs.
+the store's first write): 3.1 s, 7.2 s and about 10 s in three runs.
 
 **3. Start it by name.**
 
