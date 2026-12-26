@@ -269,6 +269,9 @@ func TestCreateFollowsItsFileRenamedMeanwhile(t *testing.T) {
 				if got := fh.FullPath(); got != "/tmp.2" {
 					t.Errorf("the handle is at %q, want /tmp.2", got)
 				}
+				if got := util.FullPath(fh.savedDir).Child(fh.savedName); got != "/tmp.2" {
+					t.Errorf("the handle remembers %q, want /tmp.2", got)
+				}
 				if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
 					t.Errorf("/tmp leads to inode %d, want none", inode)
 				}

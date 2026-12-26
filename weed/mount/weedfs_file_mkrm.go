@@ -124,7 +124,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		wfs.mapPbIdFromLocalToFiler(placeholder)
 	}
 
-	fileHandle, openFh, existed := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
+	fileHandle, openFh, existed, entryFullPath := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
 	if fileHandle == nil {
 		if dlmLock != nil {
 			dlmLock.Stop()
@@ -168,14 +168,15 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 // openCreated gives the file Create just made at path an inode, under the
 // number it is stored with if that is free here, and a handle, opened as
-// openFh. It returns none when ctx ends first.
+// openFh, at the name the file has by then. It returns none when ctx ends
+// first.
 //
 // The inode has the name before it has the handle. In between, the late event
 // of another mount's rename, about the file that had the name before, finds
 // nothing open and takes the inode along to that file's new name, where this
 // file would be published over it. Such an inode is given back for another one.
 // If the rename was of this very file, it is opened at its new name.
-func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool) {
+func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath) {
 	for {
 		wfs.releaseDeletedName(path)
 		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
@@ -194,7 +195,7 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		if !again {
 			createHandleVisible(fh)
 			if !existed || wfs.installOverHandle(fh, path, entry, deferred) {
-				return fh, openFh, existed
+				return fh, openFh, existed, path
 			}
 			wfs.ReleaseHandle(openFh)
 		}
@@ -207,7 +208,7 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		}
 		wfs.Forget(inode, 1)
 		if interrupted {
-			return nil, 0, false
+			return nil, 0, false, path
 		}
 	}
 }
