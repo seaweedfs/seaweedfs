@@ -269,6 +269,17 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 				c.Fatal(err)
 			}
 		}, false},
+		"marked read-only until its copy failed":                 {tornRecord, func(c *catchUpTest) { c.ours.RestoreMarks(true, false) }, false},
+		"marked read-only but for deletes until its copy failed": {tornRecord, func(c *catchUpTest) { c.ours.RestoreMarks(false, true) }, false},
+		"marked writable, then a sync failed": {tornRecord, func(c *catchUpTest) {
+			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
+			if err := store.MarkVolumeWritable(1, false); err != nil {
+				c.Fatal(err)
+			}
+			if err := c.ours.syncTakenBack(&countingBackend{syncErr: errFaultyDisk}); err == nil {
+				c.Fatal("synced")
+			}
+		}, false},
 		"marked read-only before":                 {mark(`{"version":3,"readOnly":true}`), nil, false},
 		"marked read-only but for deletes before": {mark(`{"version":3,"readOnly":true,"readOnlyCanDelete":true}`), nil, false},
 		"unavailable":                             {tornRecord, func(c *catchUpTest) { c.ours.ioUnavailable = true }, false},

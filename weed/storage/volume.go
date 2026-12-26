@@ -884,6 +884,7 @@ func (v *Volume) RestoreMarks(noWriteOrDelete, noWriteCanDelete bool) {
 	v.noWriteLock.Lock()
 	v.noWriteOrDelete = v.noWriteOrDelete || noWriteOrDelete
 	v.noWriteCanDelete = v.noWriteCanDelete || noWriteCanDelete
+	v.readOnlyByCheck = v.readOnlyByCheck && !noWriteOrDelete && !noWriteCanDelete
 	v.noWriteLock.Unlock()
 }
 

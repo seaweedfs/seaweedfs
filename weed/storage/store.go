@@ -1237,6 +1237,7 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 		// survive a crash.
 		persistErr = fmt.Errorf("volume %d persist writable: %w", i, persistErr)
 	}
+	v.readOnlyByCheck = false
 	v.noWriteLock.Unlock()
 	// Clear the EIO streak and the sticky quarantine flag so the next
 	// CollectHeartbeat can announce the volume again. If the disk is
