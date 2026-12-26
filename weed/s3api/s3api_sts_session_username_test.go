@@ -148,7 +148,8 @@ func TestAssumeRole_SessionPolicyBoundsBucketPolicyAllow(t *testing.T) {
 	manager, iam := newSharedRoleIAM(t)
 	iam.policyEngine = NewBucketPolicyEngine()
 	require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("home", `{"Version":"2012-10-17","Statement":[
-	  {"Effect":"Allow","Principal":{"AWS":"arn:aws:sts::`+defaultAccountID+`:assumed-role/SharedRole/*"},"Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::home/*"}]}`))
+	  {"Effect":"Allow","Principal":{"AWS":"arn:aws:sts::`+defaultAccountID+`:assumed-role/SharedRole/*"},"Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::home/*"},
+	  {"Effect":"Allow","Principal":{"AWS":"arn:aws:sts::`+defaultAccountID+`:assumed-role/SharedRole/*"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::home"}]}`))
 
 	assume := func(sessionPolicy string) STSCredentials {
 		t.Helper()
@@ -158,21 +159,32 @@ func TestAssumeRole_SessionPolicyBoundsBucketPolicyAllow(t *testing.T) {
 		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
 		return resp.Result.Credentials
 	}
-	do := func(creds STSCredentials, method string, action Action, key string) s3err.ErrorCode {
+	send := func(creds STSCredentials, method, target string, vars map[string]string, action Action) s3err.ErrorCode {
 		t.Helper()
-		r, err := newTestRequest(method, "http://s3.seaweedfs.test/home/"+key, 0, nil)
+		r, err := newTestRequest(method, "http://s3.seaweedfs.test/home"+target, 0, nil)
 		require.NoError(t, err)
 		r.Header.Set("X-Amz-Security-Token", creds.SessionToken)
 		require.NoError(t, signRequestV4(r, creds.AccessKeyId, creds.SecretAccessKey))
-		r = mux.SetURLVars(r, map[string]string{"bucket": "home", "object": key})
+		r = mux.SetURLVars(r, vars)
 		_, errCode := iam.authRequest(r, action)
 		return errCode
 	}
+	do := func(creds STSCredentials, method string, action Action, key string) s3err.ErrorCode {
+		t.Helper()
+		return send(creds, method, "/"+key, map[string]string{"bucket": "home", "object": key}, action)
+	}
+	list := func(creds STSCredentials, prefix string) s3err.ErrorCode {
+		t.Helper()
+		return send(creds, http.MethodGet, "?prefix="+prefix, map[string]string{"bucket": "home"}, s3_constants.ACTION_LIST)
+	}
 
-	scoped := assume(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::home/tenant-a/*"}]}`)
+	scoped := assume(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::home/tenant-a/*"},
+	  {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::home","Condition":{"StringLike":{"s3:prefix":"tenant-a/*"}}}]}`)
 	assert.Equal(t, s3err.ErrNone, do(scoped, http.MethodGet, s3_constants.ACTION_READ, "tenant-a/notes.txt"))
 	assert.Equal(t, s3err.ErrAccessDenied, do(scoped, http.MethodGet, s3_constants.ACTION_READ, "tenant-b/notes.txt"), "read outside the session policy")
 	assert.Equal(t, s3err.ErrAccessDenied, do(scoped, http.MethodPut, s3_constants.ACTION_WRITE, "tenant-a/new.txt"), "write the session policy does not allow")
+	assert.Equal(t, s3err.ErrNone, list(scoped, "tenant-a/"), "listing the prefix the session policy allows")
+	assert.Equal(t, s3err.ErrAccessDenied, list(scoped, "tenant-b/"), "listing outside the session policy")
 
 	unrestricted := assume("")
 	assert.Equal(t, s3err.ErrNone, do(unrestricted, http.MethodGet, s3_constants.ACTION_READ, "tenant-b/notes.txt"), "a session without a session policy keeps the bucket policy grant")
