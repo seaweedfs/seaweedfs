@@ -228,6 +228,15 @@ func linkNamesKey(hardLinkId HardLinkId) []byte {
 	return append([]byte("names."), hardLinkId...)
 }
 
+// LinkRecordKey returns the key of the shared record that the record at key
+// belongs to or is.
+func LinkRecordKey(key []byte) []byte {
+	if IsHardLinkId(key) {
+		return key
+	}
+	return bytes.TrimPrefix(key, []byte("names."))
+}
+
 // readLinkNames reads the names counted for hardLinkId; known is false where
 // none were counted yet (a record from before the filer counted).
 func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId HardLinkId) (count int32, known bool, err error) {
@@ -370,6 +379,9 @@ func (fsw *FilerStoreWrapper) nameStoredAnyway(ctx context.Context, entry *Entry
 // no such guard, nor has a change inside a transaction of a store that does
 // not refuse such commits (the SQL stores).
 func (fsw *FilerStoreWrapper) changeLinkRecord(ctx context.Context, entry *Entry, change, store func(ctx context.Context) error) error {
+	if len(entry.HardLinkId) > 0 {
+		ctx = WithKvPath(ctx, entry.FullPath)
+	}
 	if !fsw.countsLinks || len(entry.HardLinkId) == 0 || entry.IsDirectory() {
 		if err := change(ctx); err != nil || store == nil {
 			return err
@@ -462,7 +474,7 @@ func (fsw *FilerStoreWrapper) dropLink(ctx context.Context, p util.FullPath, har
 		return
 	}
 	glog.V(4).InfofCtx(ctx, "DeleteHardLink %s HardLinkId %x", p, hardLinkId)
-	if err := fsw.DeleteHardLink(ctx, hardLinkId); err != nil {
+	if err := fsw.DeleteHardLink(WithKvPath(ctx, p), hardLinkId); err != nil {
 		glog.ErrorfCtx(ctx, "%s is gone but hard link %x still counts it: %v", p, hardLinkId, err)
 	}
 }
@@ -498,7 +510,7 @@ func (fsw *FilerStoreWrapper) maybeReadHardLink(ctx context.Context, entry *Entr
 
 	glog.V(1).InfofCtx(ctx, "maybeReadHardLink %s HardLinkId %x", entry.FullPath, entry.HardLinkId)
 
-	value, err := fsw.KvGet(ctx, key)
+	value, err := fsw.KvGet(WithKvPath(ctx, entry.FullPath), key)
 	if err != nil {
 		if errors.Is(err, ErrKvNotFound) {
 			glog.V(4).InfofCtx(ctx, "maybeReadHardLink %s HardLinkId %x: not found", entry.FullPath, entry.HardLinkId)
@@ -579,7 +591,7 @@ func (l *hardLinkListing) release() (bool, error) {
 			keys = append(keys, entry.HardLinkId)
 		}
 	}
-	records, batchErr := l.fsw.KvBatchGet(l.ctx, keys)
+	records, batchErr := l.fsw.KvBatchGet(WithKvPath(l.ctx, held[0].FullPath), keys)
 	if batchErr != nil {
 		glog.ErrorfCtx(l.ctx, "read %d hard link records together: %v", len(keys), batchErr)
 	}
