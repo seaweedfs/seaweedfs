@@ -1995,9 +1995,10 @@ Take that Linux archive from https://go.dev/dl/ and check its sha256 against the
 ```sh
 grep -E '^(go|toolchain) ' go.mod                    # the table's line for your release
 GOVER=1.27.5                                         # 1.2's; for another release, the version chosen above
-curl -fsSLO https://go.dev/dl/go$GOVER.linux-amd64.tar.gz
-sha256sum go$GOVER.linux-amd64.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
-mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-amd64.tar.gz   # leaves any other Go alone
+ARCH=amd64                                           # arm64 on an arm64 host
+curl -fsSLO https://go.dev/dl/go$GOVER.linux-$ARCH.tar.gz
+sha256sum go$GOVER.linux-$ARCH.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
+mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-$ARCH.tar.gz   # leaves any other Go alone
 export PATH="$HOME/go$GOVER/go/bin:$PATH"            # this Go first
 go version                                           # must print go$GOVER
 for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done

@@ -176,7 +176,8 @@ subsystem name you choose, `ID` and `G` what the answers print.
 
 **The programs.** `blockvolume` and `sw-block` come from the linux-amd64 tarball of a 1.2 release, one whose version
 starts with `v1.2` on the [Releases page](https://github.com/seaweedfs/seaweedfs/releases), or from your own build
-([appendix A](docs/operations-manual.md#appendix-a-build-from-source) of the operations manual). `weed` comes from a
+([appendix A](docs/operations-manual.md#appendix-a-build-from-source) of the operations manual), which is the only way
+on an arm64 host: the tarball holds amd64 programs. `weed` comes from a
 released SeaweedFS 4.57 or later, and `nvme` from your distribution's `nvme-cli` package. All four must be on your
 `PATH`, also as root. Step 4 also needs the kernel module `nvme-tcp`. The Ubuntu 24.04 arm64 cloud image we
 tested (kernel 6.8.0-147) did not have it, and `nvme connect` failed with
