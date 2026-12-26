@@ -77,8 +77,8 @@ func (l *bucketLeases) left(filerGroup, filer string) time.Duration {
 // leadBucketShards returns an error unless this master leads, keeps the shards
 // over a restart, and has applied what earlier leaders stored.
 func (ms *MasterServer) leadBucketShards() (term uint64, err error) {
-	if ms.forgetsBucketShards {
-		return 0, status.Error(codes.FailedPrecondition, "bucket shards need a master that resumes its state")
+	if ms.forgetsBucketShards || ms.Topo.IsMetaReadOnly() {
+		return 0, status.Error(codes.FailedPrecondition, "bucket shards need a master that keeps its state")
 	}
 	if !ms.Topo.IsLeaderAndCanRead() {
 		return 0, raft.NotLeaderError

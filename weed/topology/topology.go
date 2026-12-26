@@ -960,6 +960,10 @@ func (t *Topology) SetMetaReadOnly(readOnly bool) {
 	t.metaReadOnly.Store(readOnly)
 }
 
+func (t *Topology) IsMetaReadOnly() bool {
+	return t.metaReadOnly.Load()
+}
+
 func (t *Topology) NextVolumeId() (needle.VolumeId, error) {
 	if t.metaReadOnly.Load() {
 		return 0, fmt.Errorf("volume growth disabled: -mdir is on a read-only filesystem")

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	hashicorpRaft "github.com/hashicorp/raft"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
@@ -50,6 +52,14 @@ func TestRepeatedBucketShardChanges(t *testing.T) {
 		if table := topo.BucketShards.Table(); table.Version != 2 || len(table.Shards) != 0 {
 			t.Fatalf("%+v", table)
 		}
+	}
+}
+
+func TestNoBucketShardsOnAReadOnlyMaster(t *testing.T) {
+	ms := &MasterServer{Topo: topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)}
+	ms.Topo.SetMetaReadOnly(true)
+	if _, err := ms.leadBucketShards(); status.Code(err) != codes.FailedPrecondition {
+		t.Fatal(err)
 	}
 }
 
