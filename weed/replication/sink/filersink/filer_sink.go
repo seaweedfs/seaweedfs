@@ -1109,6 +1109,11 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 	if !ok || !sameInlineContent(existing, incoming) {
 		return nil, false
 	}
+	// reads of a copy whose remote rename is pending follow the marker until
+	// the remote copy lands: leave it as a skipped replay did
+	if _, pending := existing.GetExtended()[filer.ExtRemoteRenameSourceKey]; pending {
+		return nil, true
+	}
 
 	updated = proto.Clone(existing).(*filer_pb.Entry)
 	updated.Chunks = chunks

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -453,6 +454,18 @@ func TestCatchUpMetadataKeepsLockMark(t *testing.T) {
 		if string(mark) != tt.want || found != (tt.want != "") {
 			t.Fatalf("%+v: lock mark %q (found %v), want %q", tt, mark, found, tt.want)
 		}
+	}
+}
+
+// A copy whose remote rename is pending is left as it is: its marker steers
+// reads to the old remote key until the remote copy lands.
+func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
+	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, 2000)
+	existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
+	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 3000)
+	updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	if !holds || updated != nil {
+		t.Fatalf("the copy must be left as it is: holds %v updated %v", holds, updated)
 	}
 }
 
