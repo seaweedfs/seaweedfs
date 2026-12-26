@@ -1583,6 +1583,13 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 		return nil, fmt.Errorf("role not found: %s", roleName)
 	}
 
+	// The STS service evaluates the trust policy again and gets only the context.
+	conditions := trustRequestContext(ctx)
+	if request.DurationSeconds != nil {
+		conditions["sts:DurationSeconds"] = *request.DurationSeconds
+	}
+	ctx = WithTrustRequest(ctx, conditions)
+
 	// Validate trust policy
 	if err := m.validateTrustPolicyForCredentials(ctx, roleDef, request); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
@@ -2057,15 +2064,13 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 
 	requestContext := trustRequestContext(ctx)
 	requestContext["aws:FederatedProvider"] = request.ProviderName
-	if request.DurationSeconds != nil {
-		requestContext["sts:DurationSeconds"] = *request.DurationSeconds
-	}
-	result, err := m.policyEngine.EvaluateTrustPolicy(ctx, roleDef.TrustPolicy, &policy.EvaluationContext{
+	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Username,
 		Action:         sts.ActionAssumeRoleWithCredentials,
 		Resource:       roleDef.RoleArn,
 		RequestContext: requestContext,
-	})
+	}
+	result, err := m.policyEngine.EvaluateTrustPolicy(ctx, roleDef.TrustPolicy, evalCtx)
 	if err != nil {
 		return fmt.Errorf("trust policy evaluation failed: %w", err)
 	}
@@ -2082,7 +2087,7 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 				if action == "sts:AssumeRoleWithCredentials" {
 					if principal, ok := statement.Principal.(map[string]interface{}); ok {
 						if federated, ok := principal["Federated"].(string); ok {
-							if federated == request.ProviderName {
+							if federated == request.ProviderName && m.evaluateTrustPolicy(&policy.PolicyDocument{Statement: []policy.Statement{statement}}, evalCtx) {
 								return nil // Allow
 							}
 						}

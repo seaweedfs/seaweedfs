@@ -11,9 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCredentialsTrustPolicyExplicitDeny(t *testing.T) {
+func TestCredentialsTrustPolicy(t *testing.T) {
 	iamManager := setupIntegratedIAMSystem(t)
-	ctx := context.Background()
+	ctx := WithTrustRequest(context.Background(), map[string]interface{}{"aws:SourceIp": "192.0.2.1"})
 
 	statement := func(effect string, principal interface{}, condition map[string]map[string]interface{}) policy.Statement {
 		return policy.Statement{
@@ -31,6 +31,10 @@ func TestCredentialsTrustPolicyExplicitDeny(t *testing.T) {
 		return map[string]map[string]interface{}{"StringEquals": {"aws:FederatedProvider": provider}}
 	}
 	longSession := map[string]map[string]interface{}{"NumericGreaterThan": {"sts:DurationSeconds": 3600}}
+	shortSession := map[string]map[string]interface{}{"NumericLessThanEquals": {"sts:DurationSeconds": 3600}}
+	from := func(addresses string) map[string]map[string]interface{} {
+		return map[string]map[string]interface{}{"IpAddress": {"aws:SourceIp": addresses}}
+	}
 
 	tests := []struct {
 		role       string
@@ -47,6 +51,10 @@ func TestCredentialsTrustPolicyExplicitDeny(t *testing.T) {
 		{"OtherProviderRevoked", []policy.Statement{allowLDAP, statement("Deny", federated("*"), providerIs("other-ldap"))}, 0, true, true},
 		{"LongSessionRevoked", []policy.Statement{allowLDAP, statement("Deny", federated("test-ldap"), longSession)}, 7200, false, true},
 		{"ShortSessionKept", []policy.Statement{allowLDAP, statement("Deny", federated("test-ldap"), longSession)}, 1800, true, true},
+		{"ShortSessionAllowed", []policy.Statement{statement("Allow", federated("test-ldap"), shortSession)}, 1800, true, false},
+		{"LongSessionNotAllowed", []policy.Statement{statement("Allow", federated("test-ldap"), shortSession)}, 7200, false, false},
+		{"OfficeAllowed", []policy.Statement{statement("Allow", federated("test-ldap"), from("192.0.2.0/24"))}, 0, true, true},
+		{"OtherAddressNotAllowed", []policy.Statement{statement("Allow", federated("test-ldap"), from("198.51.100.0/24"))}, 0, false, false},
 		{"OtherProvider", []policy.Statement{statement("Allow", federated("other-ldap"), nil)}, 0, false, false},
 		{"AWSWildcard", []policy.Statement{statement("Allow", map[string]interface{}{"AWS": "*"}, nil)}, 0, false, false},
 		{"EmptyPrincipal", []policy.Statement{statement("Allow", map[string]interface{}{}, nil)}, 0, false, false},
