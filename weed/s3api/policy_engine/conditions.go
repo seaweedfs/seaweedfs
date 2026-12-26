@@ -3,6 +3,7 @@ package policy_engine
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -498,31 +499,71 @@ func (e *NotIpAddressEvaluator) Evaluate(conditionValue interface{}, contextValu
 	return true
 }
 
-// ArnEqualsEvaluator evaluates ArnEquals conditions
-type ArnEqualsEvaluator struct{}
-
-func (e *ArnEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	expectedValues := normalizeToStringSlice(conditionValue)
-	for _, expected := range expectedValues {
-		for _, contextValue := range contextValues {
-			if expected == contextValue {
-				return true
-			}
+// MatchArn compares an ARN with a pattern the way AWS does for ArnLike and
+// ArnEquals: each of the six components by itself, so that no wildcard reaches
+// into the next one. matches compares one component. A pattern that has fewer,
+// such as "*", is compared as a whole. Only the pattern holds policy variables.
+func MatchArn(pattern, arn string, matches func(pattern, value string) bool) bool {
+	patterns, isArn := splitArn(pattern)
+	if !isArn {
+		return matches(pattern, arn)
+	}
+	values := strings.SplitN(arn, ":", 6)
+	if len(values) != 6 {
+		return false
+	}
+	for i := range patterns {
+		if !matches(patterns[i], values[i]) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-// ArnLikeEvaluator evaluates ArnLike conditions
+// splitArn splits an ARN at its first five colons, leaving out those of policy
+// variables such as ${aws:PrincipalAccount}.
+func splitArn(arn string) (components [6]string, ok bool) {
+	n, start, inVariable := 0, 0, false
+	for i := 0; i < len(arn) && n < 5; i++ {
+		switch {
+		case strings.HasPrefix(arn[i:], "${"):
+			inVariable = true
+		case arn[i] == '}':
+			inVariable = false
+		case arn[i] == ':' && !inVariable:
+			components[n] = arn[start:i]
+			n, start = n+1, i+1
+		}
+	}
+	components[n] = arn[start:]
+	return components, n == 5
+}
+
+func matchesArnPattern(conditionValue interface{}, arn string) bool {
+	if lp, ok := conditionValue.(likePatterns); ok {
+		return slices.ContainsFunc(lp.patterns, func(pattern string) bool {
+			return MatchArn(pattern, arn, func(pattern, value string) bool {
+				return wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, lp.expand, value, false)
+			})
+		})
+	}
+	return slices.ContainsFunc(normalizeToStringSlice(conditionValue), func(pattern string) bool {
+		return MatchArn(pattern, arn, wildcard.MatchesWildcard)
+	})
+}
+
+// ArnLikeEvaluator evaluates ArnLike and ArnEquals, which AWS defines alike.
 type ArnLikeEvaluator struct{}
 
 func (e *ArnLikeEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	for _, contextValue := range contextValues {
-		if matchesLikePattern(conditionValue, contextValue) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(contextValues, func(arn string) bool { return matchesArnPattern(conditionValue, arn) })
+}
+
+// ArnNotLikeEvaluator evaluates ArnNotLike and ArnNotEquals.
+type ArnNotLikeEvaluator struct{}
+
+func (e *ArnNotLikeEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
+	return !slices.ContainsFunc(contextValues, func(arn string) bool { return matchesArnPattern(conditionValue, arn) })
 }
 
 // NullEvaluator evaluates Null conditions
@@ -572,6 +613,17 @@ func (e *forAnyValueEvaluator) Evaluate(conditionValue interface{}, contextValue
 		}
 	}
 	return false
+}
+
+// CutIfExists splits an operator such as StringEqualsIfExists into the operator
+// it extends and whether a condition key missing from the request matches. AWS
+// allows the suffix on every operator but Null.
+func CutIfExists(operator string) (base string, ifExists bool) {
+	base, ifExists = strings.CutSuffix(operator, "IfExists")
+	if strings.HasSuffix(base, "Null") {
+		return operator, false
+	}
+	return base, ifExists
 }
 
 // GetConditionEvaluator returns the appropriate evaluator for a condition
@@ -638,10 +690,10 @@ func baseConditionEvaluator(operator string) (ConditionEvaluator, error) {
 		return &IpAddressEvaluator{}, nil
 	case "NotIpAddress":
 		return &NotIpAddressEvaluator{}, nil
-	case "ArnEquals":
-		return &ArnEqualsEvaluator{}, nil
-	case "ArnLike":
+	case "ArnEquals", "ArnLike":
 		return &ArnLikeEvaluator{}, nil
+	case "ArnNotEquals", "ArnNotLike":
+		return &ArnNotLikeEvaluator{}, nil
 	case "Null":
 		return &NullEvaluator{}, nil
 	default:
@@ -698,16 +750,21 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 		return true // No conditions means always true
 	}
 
-	for operator, conditionMap := range conditions {
+	for name, conditionMap := range conditions {
+		operator, ifExists := CutIfExists(name)
 		conditionEvaluator, err := GetConditionEvaluator(operator)
 		if err != nil {
-			glog.Warningf("Unsupported condition operator: %s", operator)
+			glog.Warningf("Unsupported condition operator: %s", name)
 			return false
 		}
 
 		for key, value := range conditionMap {
 			key = CanonicalConditionKey(key)
 			contextVals := getConditionContextValue(key, contextValues, objectEntry)
+			// The tags of an object are not missing before they are read.
+			if ifExists && len(contextVals) == 0 && (objectEntry != nil || !strings.HasPrefix(key, ExistingObjectTagPrefix)) {
+				continue
+			}
 			if original := originalGrants[key]; len(original) != 0 && isGrantConditionKey(key) {
 				// Extra values can only make ForAllValues fail, so it keeps the canonical list.
 				switch strings.TrimPrefix(operator, "ForAnyValue:") {
@@ -719,7 +776,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			// Substitute variables in expected values
 			expectedValues := value.Strings()
 			var conditionValue interface{}
-			if strings.HasSuffix(operator, "Like") {
+			if strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn") {
 				conditionValue = likePatterns{patterns: expectedValues, expand: func(v string) string {
 					return SubstituteVariables(v, contextValues, claims)
 				}}

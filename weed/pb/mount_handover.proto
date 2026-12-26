@@ -112,6 +112,9 @@ message FileHandle {
     // through AppendToEntry. Absent, from an older sender or after any other
     // write, it is not known, and the handle flushes the ordinary way.
     bool appends_only = 22;
+    // the commit stamp of the last rename made through this mount, which the
+    // base does not have
+    int64 renamed_ts_ns = 24;
 }
 
 message StreamEntry {

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The states of a Seaweed Block 1.2 volume's record in the store: created and detached with no holder; live on a host at a generation; detached again by a sealing checkpoint; live on another host after a claim; live elsewhere after an operator's restore; a published image, which is permanent and from which new volumes start; deleted. Each change of a record is decided by conditional writes on it (a delete marks twice), a start from an image creates a new record, a stale holder's write is refused, and a restore also rests on the operator's statement that the old host is fenced</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <marker id="n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <rect width="1200" height="520" rx="18" fill="#f8fafc"/>
+  <text x="40" y="52" font-size="26" font-weight="700" fill="#0f172a">Who holds the volume</text>
+  <text x="40" y="80" font-size="15" fill="#475569">The record in the store is the only owner fact. Its changes are decided by conditional writes; a start from an image creates a NEW record.</text>
+  <rect x="60" y="200" width="170" height="80" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="145.0" y="222" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">created</text>
+  <text x="145.0" y="240" font-size="12" text-anchor="middle" fill="#4c1d95">detached,</text>
+  <text x="145.0" y="256" font-size="12" text-anchor="middle" fill="#4c1d95">no holder</text>
+  <rect x="320" y="200" width="180" height="80" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="410.0" y="222" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">live on host A</text>
+  <text x="410.0" y="240" font-size="12" text-anchor="middle" fill="#164e63">generation g,</text>
+  <text x="410.0" y="256" font-size="12" text-anchor="middle" fill="#164e63">one holder, one copy</text>
+  <rect x="590" y="200" width="170" height="80" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="675.0" y="222" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">detached</text>
+  <text x="675.0" y="240" font-size="12" text-anchor="middle" fill="#4c1d95">sealed at its</text>
+  <text x="675.0" y="256" font-size="12" text-anchor="middle" fill="#4c1d95">last checkpoint</text>
+  <rect x="850" y="200" width="180" height="80" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="940.0" y="222" font-size="14" font-weight="600" text-anchor="middle" fill="#164e63">live on host B</text>
+  <text x="940.0" y="240" font-size="12" text-anchor="middle" fill="#164e63">a new copy;</text>
+  <text x="940.0" y="256" font-size="12" text-anchor="middle" fill="#164e63">the old one is void</text>
+  <rect x="590" y="380" width="170" height="80" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="675.0" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#134e4a">published image</text>
+  <text x="675.0" y="420" font-size="12" text-anchor="middle" fill="#134e4a">read-only,</text>
+  <text x="675.0" y="436" font-size="12" text-anchor="middle" fill="#134e4a">permanent in 1.2</text>
+  <rect x="850" y="380" width="180" height="80" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="940.0" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#334155">deleted</text>
+  <text x="940.0" y="420" font-size="12" text-anchor="middle" fill="#334155">the name</text>
+  <text x="940.0" y="436" font-size="12" text-anchor="middle" fill="#334155">stays taken</text>
+  <rect x="320" y="380" width="180" height="80" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="410.0" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">a new volume</text>
+  <text x="410.0" y="420" font-size="12" text-anchor="middle" fill="#4c1d95">its own id,</text>
+  <text x="410.0" y="436" font-size="12" text-anchor="middle" fill="#4c1d95">shares the chunks</text>
+  <path d="M230,240 L318,240" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="274" y="230" font-size="12" text-anchor="middle" fill="#4c1d95">start: claim</text>
+  <path d="M500,240 L588,240" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="544" y="230" font-size="12" text-anchor="middle" fill="#4c1d95">detach</text>
+  <path d="M760,240 L848,240" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="804" y="230" font-size="12" text-anchor="middle" fill="#4c1d95">start: claim</text>
+  <path d="M410,198 L410,140 L940,140 L940,198" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#r)"/>
+  <text x="675" y="130" font-size="12" text-anchor="middle" fill="#4c1d95">host A lost and fenced: the operator's restore (from the last checkpoint; later writes are lost)</text>
+  <path d="M675,280 L675,378" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="683" y="335" font-size="12" fill="#4c1d95">publish</text>
+  <path d="M735,280 L880,378" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="826" y="322" font-size="12" fill="#4c1d95">delete</text>
+  <path d="M588,420 L502,420" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="545" y="410" font-size="12" text-anchor="middle" fill="#4c1d95">start from</text>
+  <path d="M410,280 L410,316" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="418" y="304" font-size="11" fill="#475569">restart on the same copy,</text>
+  <text x="418" y="318" font-size="11" fill="#475569">checkpoints: still live on A</text>
+  <rect x="1050" y="380" width="120" height="80" rx="10" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="1110.0" y="402" font-size="13" font-weight="600" text-anchor="middle" fill="#991b1b">a stale holder</text>
+  <text x="1110.0" y="419" font-size="11" text-anchor="middle" fill="#991b1b">the old process;</text>
+  <text x="1110.0" y="434" font-size="11" text-anchor="middle" fill="#991b1b">its next record</text>
+  <text x="1110.0" y="449" font-size="11" text-anchor="middle" fill="#991b1b">write is REFUSED</text>
+  <path d="M1110,378 L1110,240 L1032,240" fill="none" stroke="#dc2626" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#n)"/>
+  <text x="40" y="500" font-size="13" fill="#475569">No control process and no clock decide. A restore also rests on the operator's statement that host A is fenced: nothing can check it.</text>
+</svg>

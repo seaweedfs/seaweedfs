@@ -308,3 +308,8 @@ func TestScanFindsEveryBucketTable(t *testing.T) {
 		t.Fatalf("scan found %v, want %v", got, want)
 	}
 }
+
+func TestForeignTable(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	store_test.TestForeignTable(t, store, store.DB)
+}

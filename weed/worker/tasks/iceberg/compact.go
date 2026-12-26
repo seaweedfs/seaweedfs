@@ -56,6 +56,9 @@ func (h *Handler) compactDataFiles(
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
 	meta, dataPath := state.Metadata, state.DataPath
+	if mainIsBehind(meta) {
+		return skippedMainBehind, nil, nil
+	}
 	predicate, err := parsePartitionPredicate(config.Where, meta)
 	if err != nil {
 		return "", nil, err
@@ -604,7 +607,7 @@ func (h *Handler) compactDataFiles(
 
 	// Write new manifest list
 	var manifestListBuf bytes.Buffer
-	seqNum := currentSnap.SequenceNumber + 1
+	seqNum := nextSequenceNumber(meta)
 	addedRows, err := writeManifestList(version, &manifestListBuf, newSnapID, &snapshotID, &seqNum, firstRowID, allManifests)
 	if err != nil {
 		return "", nil, fmt.Errorf("write compact manifest list: %w", err)

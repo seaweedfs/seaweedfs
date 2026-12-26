@@ -1,13 +1,74 @@
 package dash
 
 import (
+	"context"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	_ "github.com/seaweedfs/seaweedfs/weed/credential/filer_etc" // Import to register filer_etc store
+	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
+
+// An edit changes what it names and nothing else of the user.
+func TestUpdateObjectStoreUserKeepsTheRest(t *testing.T) {
+	ctx := context.Background()
+	stored := &iam_pb.Identity{
+		Name:              "alice",
+		Disabled:          true,
+		Tags:              []*iam_pb.UserTag{{Key: "team", Value: "data"}},
+		ServiceAccountIds: []string{"sa:alice:1"},
+		Credentials:       []*iam_pb.Credential{{AccessKey: "AK", SecretKey: "SK", Status: "Inactive"}},
+		Actions:           []string{"Read"},
+		PolicyNames:       []string{"p1"},
+		Certificates:      []*iam_pb.CertificateMatch{{SubjectCn: "alice"}},
+		Account:           &iam_pb.Account{Id: "1", DisplayName: "alice", EmailAddress: "a@example.com"},
+	}
+	for name, tt := range map[string]struct {
+		edit   func(t *testing.T, s *AdminServer) error
+		change func(want *iam_pb.Identity)
+	}{
+		"email": {
+			func(t *testing.T, s *AdminServer) error {
+				_, err := s.UpdateObjectStoreUser("alice", UpdateUserRequest{Email: "b@example.com"})
+				return err
+			},
+			func(want *iam_pb.Identity) { want.Account.EmailAddress = "b@example.com" },
+		},
+		"actions and policies": {
+			func(t *testing.T, s *AdminServer) error {
+				user, err := s.UpdateObjectStoreUser("alice", UpdateUserRequest{Actions: []string{"List"}, PolicyNames: []string{"p2"}})
+				if err == nil {
+					require.Equal(t, "a@example.com", user.Email, "the answer has what is stored")
+				}
+				return err
+			},
+			func(want *iam_pb.Identity) { want.Actions, want.PolicyNames = []string{"List"}, []string{"p2"} },
+		},
+		"permissions page": {
+			func(t *testing.T, s *AdminServer) error { return s.UpdateUserPolicies("alice", []string{"Write"}) },
+			func(want *iam_pb.Identity) { want.Actions = []string{"Write"} },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &memory.MemoryStore{}
+			require.NoError(t, store.Initialize(nil, ""))
+			cm := &credential.CredentialManager{Store: store}
+			require.NoError(t, cm.CreateUser(ctx, stored))
+			require.NoError(t, tt.edit(t, &AdminServer{credentialManager: cm}))
+
+			got, err := cm.GetUser(ctx, "alice")
+			require.NoError(t, err)
+			want := proto.Clone(stored).(*iam_pb.Identity)
+			tt.change(want)
+			require.True(t, proto.Equal(want, got), "want %v\ngot  %v", want, got)
+		})
+	}
+}
 
 // TestFilerAddressFunctionInterface tests that the filer_etc store
 // implements the correct SetFilerAddressFunc interface (issue #7575)

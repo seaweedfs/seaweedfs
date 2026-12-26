@@ -385,6 +385,16 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 	}
 }
 
+// moveCreate marks req as passed on to owner. An owner that is not known to look
+// for the directory of a create is to check the parents, whatever the client
+// asked for: the client goes by what another filer told it.
+func (fs *FilerServer) moveCreate(req *filer_pb.CreateEntryRequest, owner pb.ServerAddress) {
+	req.IsMoved = true
+	if ma := fs.filer.MetaAggregator; ma == nil || !ma.PeerHasCapability(owner, filer_pb.CapabilityCreateChecksDirectory) {
+		req.SkipCheckParentDirectory = false
+	}
+}
+
 var (
 	notWriteOwnerRetryWait  = 50 * time.Millisecond
 	notWriteOwnerRetrySlack = time.Second

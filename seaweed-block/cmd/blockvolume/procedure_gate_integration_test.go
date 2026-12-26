@@ -161,6 +161,8 @@ func TestProcedureReturnAfterALapsedLease(t *testing.T) {
 // returns with its old local root and must not serve; s2 keeps serving.
 func TestProcedureForcedMoveWithTheOldHostReturning(t *testing.T) {
 	env := startHandoffEnv(t, 2)
+	// The first scheduled snapshot is due at the start; its cut would meet this row's own cut.
+	env.volExtra = []string{"--chunk-snapshot-schedule", "off"}
 	must, mustU := fatalOn(t)
 	h := env.h
 

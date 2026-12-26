@@ -132,6 +132,7 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	if status := wfs.flushOpenCSIHandle(ctx, input.NodeId); status != fuse.OK {
 		return status
 	}
+	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK {
 		return status
@@ -245,6 +246,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	if status := wfs.flushOpenCSIHandle(ctx, header.NodeId); status != fuse.OK {
 		return status
 	}
+	defer wfs.lockNode(header.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
 	if status != fuse.OK {
 		return status

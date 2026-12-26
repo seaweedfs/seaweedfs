@@ -120,6 +120,9 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 		c.opAdmissions--
 		c.maybeJoinSnapshotOperationsLocked()
 		c.opMu.Unlock()
+		if err == nil {
+			c.tellSealed(res) // on the worker's confirmed seal, not on a poll: no observer is needed
+		}
 	}()
 	return h, nil
 }

@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use seaweed_common::fips::FipsMode;
 use seaweed_common::jwt_keys;
@@ -28,13 +29,13 @@ pub struct FileIdClaims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
 
-    /// Expiration time (Unix timestamp).
+    /// Expiration time (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub exp: Option<u64>,
+    pub exp: Option<serde_json::Number>,
 
-    /// Not before (Unix timestamp).
+    /// Not before (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nbf: Option<u64>,
+    pub nbf: Option<serde_json::Number>,
 }
 
 /// Signing key wrapper (empty = security disabled).
@@ -69,7 +70,7 @@ pub fn gen_jwt(
     let claims = FileIdClaims {
         fid: Some(file_id.to_string()),
         exp: if expires_after_sec > 0 {
-            Some(now + expires_after_sec as u64)
+            Some((now + expires_after_sec as u64).into())
         } else {
             None
         },
@@ -85,6 +86,37 @@ pub fn gen_jwt(
     Ok(token)
 }
 
+/// Any HMAC algorithm and any audience, as the Go server accepts. The times are
+/// left to `check_times`: the library compares them another way than Go.
+fn hmac_validation() -> Validation {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.algorithms = vec![Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
+    validation.validate_aud = false;
+    validation.validate_exp = false;
+    // Go does not require exp either
+    validation.required_spec_claims.clear();
+    validation
+}
+
+/// Checks exp and nbf when they are present, with no leeway. Like Go, it cuts
+/// them to whole seconds and compares them with the exact time.
+fn check_times(exp: Option<f64>, nbf: Option<f64>, now: f64) -> Result<(), JwtError> {
+    if exp.is_some_and(|exp| now >= exp.floor()) {
+        return Err(JwtError::Jwt(ErrorKind::ExpiredSignature.into()));
+    }
+    if nbf.is_some_and(|nbf| now < nbf.floor()) {
+        return Err(JwtError::Jwt(ErrorKind::ImmatureSignature.into()));
+    }
+    Ok(())
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
 /// Decode and validate a JWT token.
 /// A token whose signature does not match `signing_key` is checked against
 /// each non-empty `previous_keys` entry, like Go's `security.DecodeJwt`.
@@ -97,15 +129,7 @@ pub fn decode_jwt(
         return Err(JwtError::NoSigningKey);
     }
 
-    let mut validation = Validation::new(Algorithm::HS256);
-    // Match Go behavior: tokens without exp are accepted (Go's jwt-go does not require exp)
-    // But if exp IS present, it must be valid (not expired).
-    validation.required_spec_claims.clear();
-    validation.validate_exp = true;
-    // Go's jwt-go/v5 validates nbf when present
-    validation.validate_nbf = true;
-    validation.leeway = 0;
-
+    let validation = hmac_validation();
     let mut result = decode::<FileIdClaims>(
         token,
         &DecodingKey::from_secret(&signing_key.0),
@@ -113,7 +137,7 @@ pub fn decode_jwt(
     );
     for previous in previous_keys {
         let bad_signature = matches!(&result, Err(e)
-            if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::InvalidSignature));
+            if matches!(e.kind(), ErrorKind::InvalidSignature));
         if !bad_signature {
             break;
         }
@@ -123,7 +147,10 @@ pub fn decode_jwt(
         result = decode::<FileIdClaims>(token, &DecodingKey::from_secret(&previous.0), &validation);
     }
 
-    Ok(result?.claims)
+    let claims = result?.claims;
+    let seconds = |time: &Option<serde_json::Number>| time.as_ref().and_then(|t| t.as_f64());
+    check_times(seconds(&claims.exp), seconds(&claims.nbf), unix_now())?;
+    Ok(claims)
 }
 
 /// Reports a signed, fid-bound write token whose only failure is expiry. It
@@ -135,21 +162,17 @@ pub fn is_expired_volume_jwt(
     previous_keys: &[&SigningKey],
 ) -> bool {
     match decode_jwt(signing_key, token, previous_keys) {
-        Err(JwtError::Jwt(e))
-            if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::ExpiredSignature) => {}
+        Err(JwtError::Jwt(e)) if matches!(e.kind(), ErrorKind::ExpiredSignature) => {}
         _ => return false,
     }
 
     #[derive(Deserialize)]
     struct ExpiredClaims {
         fid: Option<String>,
-        iat: Option<u64>,
+        iat: Option<f64>,
+        nbf: Option<f64>,
     }
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.required_spec_claims.clear();
-    validation.validate_exp = false;
-    validation.validate_nbf = true;
-    validation.leeway = 0;
+    let validation = hmac_validation();
     let Some(data) = std::iter::once(signing_key)
         .chain(previous_keys.iter().copied())
         .filter(|key| !key.is_empty())
@@ -159,11 +182,10 @@ pub fn is_expired_volume_jwt(
     else {
         return false;
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    data.claims.fid.as_deref() == Some(expected_fid) && data.claims.iat.is_none_or(|iat| iat <= now)
+    let now = unix_now();
+    data.claims.fid.as_deref() == Some(expected_fid)
+        && check_times(None, data.claims.nbf, now).is_ok()
+        && data.claims.iat.is_none_or(|iat| iat.floor() <= now)
 }
 
 // ============================================================================
@@ -533,6 +555,95 @@ mod tests {
         let key2 = SigningKey::from_string("secret2");
         let token = gen_jwt(&key1, 3600, "1,abc").unwrap();
         assert!(decode_jwt(&key2, &token, &[]).is_err());
+    }
+
+    #[test]
+    fn test_jwt_accepts_what_go_accepts() {
+        use base64::Engine;
+        use serde_json::json;
+        let key = SigningKey::from_string("secret");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (later, earlier) = (now + 600, now - 600);
+        let fid = "3,01637037d6";
+        let sign = |alg: Algorithm, key: &str, claims: serde_json::Value| {
+            let key = EncodingKey::from_secret(key.as_bytes());
+            encode(&Header::new(alg), &claims, &key).unwrap()
+        };
+        let guard = Guard::new(&[], key.clone(), 0, key.clone(), 0);
+
+        for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+            for claims in [
+                json!({"fid": fid}),
+                json!({"fid": fid, "exp": later}),
+                json!({"fid": fid, "exp": later as f64 + 0.5, "nbf": earlier as f64 + 0.5}),
+                json!({"fid": fid, "aud": "app"}),
+                json!({"fid": fid, "aud": ["app", "other"]}),
+            ] {
+                let token = sign(alg, "secret", claims.clone());
+                for write in [false, true] {
+                    let checked = guard.check_jwt_for_file(Some(&token), fid, write);
+                    assert!(checked.is_ok(), "{alg:?} {claims} write={write}");
+                }
+            }
+            for claims in [
+                json!({"fid": fid, "exp": earlier}),
+                json!({"fid": fid, "exp": earlier as f64 + 0.5, "aud": "app"}),
+                json!({"fid": fid, "nbf": later as f64 + 0.5}),
+                json!({"fid": fid, "exp": "soon"}),
+                json!({"fid": "3,02637037d6", "exp": later}),
+            ] {
+                let token = sign(alg, "secret", claims.clone());
+                for write in [false, true] {
+                    let checked = guard.check_jwt_for_file(Some(&token), fid, write);
+                    assert!(checked.is_err(), "{alg:?} {claims} write={write}");
+                }
+            }
+            let token = sign(alg, "other", json!({"fid": fid}));
+            assert!(guard.check_jwt_for_file(Some(&token), fid, true).is_err());
+        }
+
+        // No signature, or a public-key algorithm.
+        let part = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        let signed = sign(Algorithm::HS256, "secret", json!({"fid": fid}));
+        let signature = signed.rsplit('.').next().unwrap();
+        for (alg, signature) in [("none", ""), ("RS256", signature)] {
+            let token = format!(
+                "{}.{}.{signature}",
+                part(json!({"alg": alg, "typ": "JWT"})),
+                part(json!({"fid": fid}))
+            );
+            assert!(decode_jwt(&key, &token, &[]).is_err(), "{alg}");
+        }
+
+        let token = sign(
+            Algorithm::HS512,
+            "secret",
+            json!({"fid": fid, "exp": earlier as f64 + 0.5, "iat": earlier as f64 - 0.5, "aud": "app"}),
+        );
+        assert!(is_expired_volume_jwt(&key, &token, fid, &[]));
+    }
+
+    #[test]
+    fn test_token_times_are_cut_to_seconds_and_compared_exactly() {
+        for (exp, nbf, now, ok) in [
+            (Some(100.0), None, 99.999, true),
+            (Some(100.0), None, 100.0, false),
+            (Some(100.75), None, 99.999, true),
+            (Some(100.75), None, 100.125, false),
+            (None, Some(100.0), 99.999, false),
+            (None, Some(100.0), 100.0, true),
+            (None, Some(100.75), 99.999, false),
+            (None, Some(100.75), 100.125, true),
+            (None, None, 100.0, true),
+        ] {
+            let checked = check_times(exp, nbf, now);
+            assert_eq!(checked.is_ok(), ok, "exp {exp:?} nbf {nbf:?} at {now}");
+        }
     }
 
     #[test]

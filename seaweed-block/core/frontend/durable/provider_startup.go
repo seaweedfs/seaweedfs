@@ -53,6 +53,15 @@ func (p *DurableProvider) ChunkStartupNewerVersion(volumeID string, gen uint64) 
 	return !p.closed && h != nil && gen != 0 && h.recoverGen == gen && h.startupEnded == gen && h.startupNewerVersion
 }
 
+// ChunkStartupOpeningStopped reports that the ended startup gen stopped on
+// this process's opening write refused or unanswered (ErrOpeningStopped).
+func (p *DurableProvider) ChunkStartupOpeningStopped(volumeID string, gen uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.volumes[volumeID]
+	return !p.closed && h != nil && gen != 0 && h.recoverGen == gen && h.startupEnded == gen && h.startupOpeningStopped
+}
+
 func (p *DurableProvider) endChunkStartup(h *volHandle, gen uint64, cause error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -63,6 +72,8 @@ func (p *DurableProvider) endChunkStartup(h *volHandle, gen uint64, cause error)
 	h.startupSuperseded = errors.Is(cause, errChunkForeignClaim)
 	h.startupIdentityRefused = errors.Is(cause, layout.ErrIdentity)
 	h.startupNewerVersion = errors.Is(cause, layout.ErrHeadNewerVersion)
+	h.startupOpeningStopped = errors.Is(cause, ErrOpeningStopped)
+	h.startupNamedRefused = errors.Is(cause, ErrNamedOpeningRefused)
 	h.startupCure = ""
 	switch {
 	case errors.Is(cause, layout.ErrStaleLocalRoot):
@@ -133,11 +144,14 @@ func (p *DurableProvider) watchChunkFence(volumeID string, h *volHandle, layer s
 		}
 		p.mu.Lock()
 		current := !p.closed && p.volumes[volumeID] == h && h.chunk == layer
+		lost := h.bindingLost
 		p.mu.Unlock()
 		if !current {
 			return
 		}
-		if !layer.Fenced() {
+		// A loss only the background settler saw ends the process as a
+		// run-time fence does (its binding is lost; guest admission closed).
+		if !layer.Fenced() && (lost == nil || lost() == nil) {
 			continue
 		}
 		h.backend.SetOperational(false, "chunk layer fenced after startup: HEAD has another publication owner")
@@ -165,4 +179,13 @@ func (p *DurableProvider) ChunkRuntimeFenced(volumeID string) bool {
 	defer p.mu.Unlock()
 	h := p.volumes[volumeID]
 	return !p.closed && h != nil && h.runtimeFenced
+}
+
+// ChunkStartupNamedRefused reports that the ended startup gen met a named
+// volume's final opening refusal (ErrNamedOpeningRefused).
+func (p *DurableProvider) ChunkStartupNamedRefused(volumeID string, gen uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.volumes[volumeID]
+	return !p.closed && h != nil && gen != 0 && h.recoverGen == gen && h.startupEnded == gen && h.startupNamedRefused
 }

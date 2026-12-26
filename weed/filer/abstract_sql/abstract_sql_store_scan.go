@@ -228,7 +228,7 @@ func (store *AbstractSqlStore) listBucketNames(ctx context.Context, tx *sql.Tx, 
 		}
 		var rows []row
 		if err := func() error {
-			sqlText, args := store.GetSqlListExclusive(DEFAULT_TABLE, bucketsRoot, startFrom, "%", page)
+			sqlText, args := store.GetSqlListExclusive(DEFAULT_TABLE, bucketsRoot, startFrom, "", page)
 			res, err := tx.QueryContext(ctx, sqlText, args...)
 			if err != nil {
 				return fmt.Errorf("list %s: %v", bucketsRoot, err)
@@ -359,6 +359,16 @@ func isMissingTableError(err error) bool {
 		strings.Contains(msg, "42s02") ||
 		strings.Contains(msg, "error 1146") ||
 		strings.Contains(msg, "no such table")
+}
+
+// isMissingColumnError recognizes a missing column the same way: PostgreSQL
+// SQLSTATE 42703, MySQL error 1054, SQLite "no such column". Each text has a
+// space, so the name of a bucket that the message quotes cannot match it.
+func isMissingColumnError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "(sqlstate 42703)") ||
+		strings.Contains(msg, "error 1054") ||
+		strings.Contains(msg, "no such column")
 }
 
 // isStrictlyBelow reports whether p is a descendant of dir (not dir itself).

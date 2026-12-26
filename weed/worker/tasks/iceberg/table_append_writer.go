@@ -268,7 +268,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 			attemptArtifacts = append(attemptArtifacts, name)
 			manifests = append([]iceberg.ManifestFile{manifest}, manifests...)
 		}
-		sequenceNumber := current.LastSequenceNumber() + 1
+		sequenceNumber := nextSequenceNumber(current)
 		firstRowID := rowLineageFirstRowID(current)
 		var buf bytes.Buffer
 		addedRows, err := writeManifestList(version, &buf, snapshotID, parentID, &sequenceNumber, firstRowID, manifests)

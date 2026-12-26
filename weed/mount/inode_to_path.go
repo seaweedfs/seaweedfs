@@ -1039,6 +1039,19 @@ func (i *InodeToPath) MoveSeenPath(inode uint64, sourcePath, targetPath util.Ful
 	return targetInode
 }
 
+// MovePathOf moves sourcePath of inode to targetPath unless targetPath names
+// another inode, checked under the same lock as the move. It reports whether
+// targetPath is the inode's now.
+func (i *InodeToPath) MovePathOf(inode uint64, sourcePath, targetPath util.FullPath) bool {
+	i.Lock()
+	defer i.Unlock()
+	if held, taken := i.path2inode[targetPath]; taken && held != inode {
+		return false
+	}
+	i.movePath(sourcePath, targetPath, inode)
+	return i.path2inode[targetPath] == inode
+}
+
 // clockSlack is how far apart the clocks of a filer and a mount may be for the
 // mount to tell a late event.
 const clockSlack = time.Second

@@ -73,10 +73,13 @@ func parseIndex(s string) (uint64, error) {
 // Shard returns the shard of a chunk index.
 func Shard(index uint64) uint64 { return index / ShardSize }
 
-// ChunkName is one chunk of one volume: its index and the hash of its bytes.
+// ChunkName is one chunk of one volume: its index and the hash of its bytes,
+// and on an object-named volume (Block 1.2) the g of the session that wrote
+// it (0: today's unnamed form).
 type ChunkName struct {
-	Index uint64
-	Hash  Hash
+	Index      uint64
+	Hash       Hash
+	SessionGen uint64
 }
 
 // NameChunk names the chunk at index holding data.
@@ -84,14 +87,43 @@ func NameChunk(index uint64, data []byte) ChunkName {
 	return ChunkName{Index: index, Hash: Sum(data)}
 }
 
-// String is the file name of the chunk: <index>-<sha256>.
+// String is the file name of the chunk: <index>-<sha256>, and -g<g> on an
+// object-named volume.
 func (c ChunkName) String() string {
-	return strconv.FormatUint(c.Index, 10) + "-" + c.Hash.String()
+	return strconv.FormatUint(c.Index, 10) + "-" + c.Hash.String() + genSuffix(c.SessionGen)
 }
 
-// ParseChunkName parses <index>-<sha256>.
+// genSuffix is the session part of an object name: -g<g>, or nothing.
+func genSuffix(g uint64) string {
+	if g == 0 {
+		return ""
+	}
+	return "-g" + strconv.FormatUint(g, 10)
+}
+
+// CutSessionGen splits an object name's optional -g<g> session part off.
+func CutSessionGen(name string) (string, uint64, error) { return cutGen(name) }
+
+// cutGen splits an optional canonical -g<g> suffix off s.
+func cutGen(s string) (string, uint64, error) {
+	base, g, ok := strings.Cut(s, "-g")
+	if !ok {
+		return s, 0, nil
+	}
+	gen, err := strconv.ParseUint(g, 10, 64)
+	if err != nil || gen == 0 || strconv.FormatUint(gen, 10) != g {
+		return "", 0, fmt.Errorf("%w: session part %q", ErrMalformed, g)
+	}
+	return base, gen, nil
+}
+
+// ParseChunkName parses <index>-<sha256>[-g<g>].
 func ParseChunkName(s string) (ChunkName, error) {
-	i, h, ok := strings.Cut(s, "-")
+	base, gen, err := cutGen(s)
+	if err != nil {
+		return ChunkName{}, err
+	}
+	i, h, ok := strings.Cut(base, "-")
 	if !ok {
 		return ChunkName{}, fmt.Errorf("%w: chunk name %q", ErrMalformed, s)
 	}
@@ -103,7 +135,7 @@ func ParseChunkName(s string) (ChunkName, error) {
 	if err != nil {
 		return ChunkName{}, err
 	}
-	return ChunkName{Index: idx, Hash: hash}, nil
+	return ChunkName{Index: idx, Hash: hash, SessionGen: gen}, nil
 }
 
 // Dir is the chunk's pool directory relative to the volume root:
@@ -151,6 +183,10 @@ type Segment struct {
 var segMagic = []byte("SWBSEG\x02")
 var rootMagic = []byte("SWBROOT\x01")
 
+// Object-named volumes (Block 1.2): every entry carries its session's g.
+var segMagicNamed = []byte("SWBSEG\x03")
+var rootMagicNamed = []byte("SWBROOT\x02")
+
 // Encode returns the canonical bytes of s: entries in index order. It
 // refuses an empty segment (a shard with no chunk is left out of the root)
 // and an entry outside the shard or keyed by another index than its chunk.
@@ -159,7 +195,14 @@ func (s Segment) Encode() ([]byte, error) {
 		return nil, fmt.Errorf("%w: segment of shard %d is empty", ErrMalformed, s.Shard)
 	}
 	idx := make([]uint64, 0, len(s.Chunks))
+	named := false
+	for _, r := range s.Chunks {
+		named = named || r.Chunk.SessionGen != 0
+	}
 	for i, r := range s.Chunks {
+		if (r.Chunk.SessionGen != 0) != named {
+			return nil, fmt.Errorf("%w: segment of shard %d mixes named and unnamed chunks", ErrMalformed, s.Shard)
+		}
 		if r.Chunk.Index != i {
 			return nil, fmt.Errorf("%w: segment entry %d names chunk %d", ErrMalformed, i, r.Chunk.Index)
 		}
@@ -176,7 +219,11 @@ func (s Segment) Encode() ([]byte, error) {
 	}
 	sort.Slice(idx, func(a, b int) bool { return idx[a] < idx[b] })
 	var b bytes.Buffer
-	b.Write(segMagic)
+	if named {
+		b.Write(segMagicNamed)
+	} else {
+		b.Write(segMagic)
+	}
 	b.Write(binary.AppendUvarint(nil, s.Shard))
 	b.Write(binary.AppendUvarint(nil, uint64(len(idx))))
 	for _, i := range idx {
@@ -186,6 +233,9 @@ func (s Segment) Encode() ([]byte, error) {
 		b.WriteString(r.Owner)
 		b.Write(r.OwnerID[:])
 		b.Write(r.Chunk.Hash[:])
+		if named {
+			b.Write(binary.AppendUvarint(nil, r.Chunk.SessionGen))
+		}
 	}
 	return b.Bytes(), nil
 }
@@ -227,7 +277,8 @@ func (r *reader) bytes(n uint64) []byte {
 // trailing bytes) are refused, so a segment has exactly one encoding and
 // therefore exactly one name.
 func DecodeSegment(b []byte) (Segment, error) {
-	if !bytes.HasPrefix(b, segMagic) {
+	named := bytes.HasPrefix(b, segMagicNamed)
+	if !named && !bytes.HasPrefix(b, segMagic) {
 		return Segment{}, fmt.Errorf("%w: not a segment", ErrMalformed)
 	}
 	r := &reader{b: b[len(segMagic):]}
@@ -243,11 +294,15 @@ func DecodeSegment(b []byte) (Segment, error) {
 		copy(oid[:], r.bytes(uint64(len(oid))))
 		var h Hash
 		copy(h[:], r.bytes(uint64(len(h))))
+		var gen uint64
+		if named {
+			gen = r.uvarint()
+		}
 		if r.err == nil {
 			if _, dup := s.Chunks[i]; dup {
 				return Segment{}, fmt.Errorf("%w: chunk %d twice", ErrMalformed, i)
 			}
-			s.Chunks[i] = Ref{Owner: owner, OwnerID: oid, Chunk: ChunkName{Index: i, Hash: h}}
+			s.Chunks[i] = Ref{Owner: owner, OwnerID: oid, Chunk: ChunkName{Index: i, Hash: h, SessionGen: gen}}
 		}
 	}
 	if r.err != nil {
@@ -265,12 +320,13 @@ func DecodeSegment(b []byte) (Segment, error) {
 
 // SegName names one shard's segment: <shard>-<sha256 of its bytes>.
 type SegName struct {
-	Shard uint64
-	Hash  Hash
+	Shard      uint64
+	Hash       Hash
+	SessionGen uint64 // the writing session's g on an object-named volume
 }
 
 func (n SegName) String() string {
-	return strconv.FormatUint(n.Shard, 10) + "-" + n.Hash.String()
+	return strconv.FormatUint(n.Shard, 10) + "-" + n.Hash.String() + genSuffix(n.SessionGen)
 }
 
 // Path is the segment's path relative to the volume root.
@@ -282,16 +338,19 @@ func ParseSegName(s string) (SegName, error) {
 	if err != nil {
 		return SegName{}, fmt.Errorf("segment name: %w", err)
 	}
-	return SegName{Shard: c.Index, Hash: c.Hash}, nil
+	return SegName{Shard: c.Index, Hash: c.Hash, SessionGen: c.SessionGen}, nil
 }
 
 // NameSegment returns the name and bytes of s.
-func NameSegment(s Segment) (SegName, []byte, error) {
+func NameSegment(s Segment) (SegName, []byte, error) { return NameSegmentAt(s, 0) }
+
+// NameSegmentAt names s as written by the session of g (0: unnamed).
+func NameSegmentAt(s Segment, gen uint64) (SegName, []byte, error) {
 	b, err := s.Encode()
 	if err != nil {
 		return SegName{}, nil, err
 	}
-	return SegName{Shard: s.Shard, Hash: Sum(b)}, b, nil
+	return SegName{Shard: s.Shard, Hash: Sum(b), SessionGen: gen}, b, nil
 }
 
 // Root is the image at one moment: the segment of every shard that holds a
@@ -311,13 +370,27 @@ func (r Root) Encode() ([]byte, error) {
 		shards = append(shards, sh)
 	}
 	sort.Slice(shards, func(a, b int) bool { return shards[a] < shards[b] })
+	named := false
+	for _, n := range r.Segments {
+		named = named || n.SessionGen != 0
+	}
 	var b bytes.Buffer
-	b.Write(rootMagic)
+	if named {
+		b.Write(rootMagicNamed)
+	} else {
+		b.Write(rootMagic)
+	}
 	b.Write(binary.AppendUvarint(nil, uint64(len(shards))))
 	for _, sh := range shards {
+		n := r.Segments[sh]
+		if (n.SessionGen != 0) != named {
+			return nil, fmt.Errorf("%w: root mixes named and unnamed segments", ErrMalformed)
+		}
 		b.Write(binary.AppendUvarint(nil, sh))
-		h := r.Segments[sh].Hash
-		b.Write(h[:])
+		b.Write(n.Hash[:])
+		if named {
+			b.Write(binary.AppendUvarint(nil, n.SessionGen))
+		}
 	}
 	return b.Bytes(), nil
 }
@@ -327,7 +400,8 @@ func maxRootShards(n int) uint64 { return uint64(n / (1 + sha256.Size)) }
 
 // DecodeRoot parses canonical root bytes; non-canonical bytes are refused.
 func DecodeRoot(b []byte) (Root, error) {
-	if !bytes.HasPrefix(b, rootMagic) {
+	named := bytes.HasPrefix(b, rootMagicNamed)
+	if !named && !bytes.HasPrefix(b, rootMagic) {
 		return Root{}, fmt.Errorf("%w: not a root", ErrMalformed)
 	}
 	r := &reader{b: b[len(rootMagic):]}
@@ -340,11 +414,15 @@ func DecodeRoot(b []byte) (Root, error) {
 		sh := r.uvarint()
 		var h Hash
 		copy(h[:], r.bytes(uint64(len(h))))
+		var gen uint64
+		if named {
+			gen = r.uvarint()
+		}
 		if r.err == nil {
 			if _, dup := out.Segments[sh]; dup {
 				return Root{}, fmt.Errorf("%w: shard %d twice", ErrMalformed, sh)
 			}
-			out.Segments[sh] = SegName{Shard: sh, Hash: h}
+			out.Segments[sh] = SegName{Shard: sh, Hash: h, SessionGen: gen}
 		}
 	}
 	if r.err != nil {
@@ -360,36 +438,51 @@ func DecodeRoot(b []byte) (Root, error) {
 	return out, nil
 }
 
-// RootName is the name of a root: the SHA-256 of its bytes.
-type RootName struct{ Hash Hash }
+// RootName is the name of a root: the SHA-256 of its bytes, and on an
+// object-named volume the g of the session that wrote it.
+type RootName struct {
+	Hash       Hash
+	SessionGen uint64
+}
 
-func (n RootName) String() string { return n.Hash.String() }
+func (n RootName) String() string { return n.Hash.String() + genSuffix(n.SessionGen) }
 
 // Path is the root's path relative to the volume root.
 func (n RootName) Path() string { return path.Join(RootDir, n.String()) }
 
 // ParseRootName parses a root file name.
 func ParseRootName(s string) (RootName, error) {
-	h, err := parseHash(s)
+	base, gen, err := cutGen(s)
 	if err != nil {
 		return RootName{}, fmt.Errorf("root name: %w", err)
 	}
-	return RootName{Hash: h}, nil
+	h, err := parseHash(base)
+	if err != nil {
+		return RootName{}, fmt.Errorf("root name: %w", err)
+	}
+	return RootName{Hash: h, SessionGen: gen}, nil
 }
 
 // NameRoot returns the name and bytes of r.
-func NameRoot(r Root) (RootName, []byte, error) {
+func NameRoot(r Root) (RootName, []byte, error) { return NameRootAt(r, 0) }
+
+// NameRootAt names r as written by the session of g (0: unnamed).
+func NameRootAt(r Root, gen uint64) (RootName, []byte, error) {
 	b, err := r.Encode()
 	if err != nil {
 		return RootName{}, nil, err
 	}
-	return RootName{Hash: Sum(b)}, b, nil
+	return RootName{Hash: Sum(b), SessionGen: gen}, b, nil
 }
 
 // Build splits a manifest (chunk index -> ref) into one segment per shard
 // and the root naming them. It returns the root and every segment with its
 // bytes, keyed by name, for the caller to write before the root.
-func Build(manifest map[uint64]Ref) (Root, map[SegName][]byte, error) {
+func Build(manifest map[uint64]Ref) (Root, map[SegName][]byte, error) { return BuildAt(manifest, 0) }
+
+// BuildAt is Build for the session of g: its segments are named by g (0:
+// unnamed, today's form).
+func BuildAt(manifest map[uint64]Ref, gen uint64) (Root, map[SegName][]byte, error) {
 	shards := map[uint64]Segment{}
 	for i, r := range manifest {
 		sh := Shard(i)
@@ -403,7 +496,7 @@ func Build(manifest map[uint64]Ref) (Root, map[SegName][]byte, error) {
 	root := Root{Segments: map[uint64]SegName{}}
 	segs := map[SegName][]byte{}
 	for sh, s := range shards {
-		n, b, err := NameSegment(s)
+		n, b, err := NameSegmentAt(s, gen)
 		if err != nil {
 			return Root{}, nil, err
 		}

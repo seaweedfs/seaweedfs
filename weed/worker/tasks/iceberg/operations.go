@@ -430,6 +430,9 @@ func (h *Handler) rewriteManifests(
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
 	meta, dataPath := state.Metadata, state.DataPath
+	if mainIsBehind(meta) {
+		return skippedMainBehind, nil, nil
+	}
 	predicate, err := parsePartitionPredicate(config.Where, meta)
 	if err != nil {
 		return "", nil, err
@@ -506,7 +509,12 @@ func (h *Handler) rewriteManifests(
 			se = &specEntries{specID: sid, spec: spec}
 			specMap[sid] = se
 		}
-		se.entries = append(se.entries, entries...)
+		for _, entry := range entries {
+			// The file was in the table before, only its manifest changes.
+			snap := entry.SnapshotID()
+			se.entries = append(se.entries, iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &snap,
+				manifestEntrySeqNum(entry), manifestEntryFileSeqNum(entry), entry.DataFile()))
+		}
 		manifestsRewritten++
 	}
 
@@ -521,7 +529,7 @@ func (h *Handler) rewriteManifests(
 	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
 	newSnapshotID := time.Now().UnixMilli()
-	newSeqNum := currentSnap.SequenceNumber + 1
+	newSeqNum := nextSequenceNumber(meta)
 	artifactSuffix := compactRandomSuffix()
 	metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
 
@@ -613,7 +621,7 @@ func (h *Handler) rewriteManifests(
 		newSnapshot := &table.Snapshot{
 			SnapshotID:       newSnapshotID,
 			ParentSnapshotID: &snapshotID,
-			SequenceNumber:   cs.SequenceNumber + 1,
+			SequenceNumber:   newSeqNum,
 			TimestampMs:      time.Now().UnixMilli(),
 			ManifestList:     manifestListLocation,
 			// Merging manifests changes no file, so the totals carry over.
@@ -651,6 +659,25 @@ func (h *Handler) rewriteManifests(
 // ---------------------------------------------------------------------------
 // Commit Protocol with Retry
 // ---------------------------------------------------------------------------
+
+// nextSequenceNumber is the sequence number the table's next snapshot takes. A v1
+// table has none, and Java clients refuse one whose snapshots carry any.
+func nextSequenceNumber(meta table.Metadata) int64 {
+	if meta.FormatVersion() < 2 {
+		return 0
+	}
+	return meta.LastSequenceNumber() + 1
+}
+
+const skippedMainBehind = "skipped: main is behind the table's last commit"
+
+// mainIsBehind reports that the table's last commit is not on main: it went to a
+// branch, is staged, or was rolled back. A rewrite waits for main's next commit
+// then, for clients can publish some of those only while main stays where it is.
+func mainIsBehind(meta table.Metadata) bool {
+	main := meta.CurrentSnapshot()
+	return main != nil && meta.FormatVersion() > 1 && main.SequenceNumber < meta.LastSequenceNumber()
+}
 
 // commitWithRetry implements optimistic concurrency for metadata updates.
 // It reads the current metadata, applies the mutation, writes a new metadata

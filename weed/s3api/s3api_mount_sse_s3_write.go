@@ -136,7 +136,7 @@ func (s3a *S3ApiServer) recheckMountRead(r *http.Request, bucket, object string,
 		return s3err.ErrAccessDenied
 	}
 	get := objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
-	code, checked := s3a.checkPolicyWithEntry(get, bucket, object, string(s3_constants.ACTION_READ), "", entry)
+	code, checked := s3a.checkPolicyWithEntry(get, bucket, object, string(s3_constants.ACTION_READ), "", readObjectEntry(entry))
 	if !checked {
 		return s3err.ErrAccessDenied
 	}

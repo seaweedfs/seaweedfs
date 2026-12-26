@@ -195,8 +195,10 @@ type WFS struct {
 	fuse.RawFileSystem
 	mount_pb.UnimplementedSeaweedMountServer
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
-	// until a read succeeds (see filerHasCapability).
+	// until a read succeeds (see filerHasCapability). filerCapsNow is the same
+	// for what no reply confirms (see filerNowHas).
 	filerCaps             atomic.Pointer[filerCapabilities]
+	filerCapsNow          atomic.Pointer[filerCapabilities]
 	filerStores           sync.Map // filer address -> *knownFilerStore (see filerStore)
 	option                *Option
 	metaCache             *meta_cache.MetaCache
@@ -279,6 +281,7 @@ type WFS struct {
 	openMtimeMu    sync.Mutex
 	openMtimeCache map[uint64][2]int64
 	lookupAnswers  lookupAnswers
+	fileEvents     fileEvents
 	// kernelAttrs maps the inode of a regular file -> what the attribute
 	// replies the kernel may still trust carried, under openMtimeMu. An open
 	// compares it with the entry it serves. At most kernelAttrsMaxSize records.
@@ -1334,6 +1337,7 @@ func (wfs *WFS) SetEntryChangeListener(fn func(meta_cache.EntryInvalidation)) {
 // open here, so a listener sees changes made anywhere in the cluster.
 func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	wfs.lookupAnswers.changed(invalidation.Path)
+	defer wfs.fileEvents.note(invalidation)()
 	wfs.entryChangeMu.RLock()
 	listener := wfs.entryChanged
 	wfs.entryChangeMu.RUnlock()
@@ -1633,6 +1637,16 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// handle keeps its writes and its name. Its flush creates the entry only
 	// if the name is free, so a taken name is reported as a conflict there.
 	if fh.unpublishedCreate() {
+		return
+	}
+
+	// Nor is what had the name before the filer stored the handle's file. An
+	// event about that can come late, for a file created, opened or renamed here
+	// since. Taken for one of another file that has the name now, it would have
+	// the handle marked deleted, and what is written from then on would be
+	// dropped without an error. If the handle's file has no inode number, the
+	// event may be about that very file.
+	if held, _, _ := fh.fileIdentity(); held != 0 && held != invalidation.Inode && fh.storedAfter(invalidation) {
 		return
 	}
 

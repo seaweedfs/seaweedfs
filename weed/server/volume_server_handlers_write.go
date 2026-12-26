@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -95,6 +96,9 @@ func (vs *VolumeServer) checkUploadJwt(w http.ResponseWriter, r *http.Request, v
 
 func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// The body is file data whatever its Content-Type: keep ParseForm, which
+	// would consume a urlencoded one, to the URL's parameters.
+	r.PostForm = url.Values{}
 	if e := r.ParseForm(); e != nil {
 		glog.V(0).InfolnCtx(ctx, "form parse error:", e)
 		writeJsonError(w, r, http.StatusBadRequest, e)

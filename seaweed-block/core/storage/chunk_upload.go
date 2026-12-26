@@ -32,6 +32,9 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 			return errors.Join(keepFull(full, lastErr), err)
 		}
 		callCtx, cancelCall := context.WithTimeout(ctx, CutRequestTimeout)
+		l.stMu.Lock()
+		l.stats.PutsIssued++ // before the call: a lost reply is a send
+		l.stMu.Unlock()
 		err := put(callCtx)
 		cancelCall()
 		if err == nil {
@@ -39,6 +42,12 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 			return nil
 		}
 		lastErr = err
+		if errors.Is(err, errChunkStoreNotSynced) {
+			// Refused before any byte was posted: the store's rule does not
+			// fsync. A retry inside this attempt meets the same rule; the
+			// attempt ends and the next cut asks again.
+			return err
+		}
 		if errors.Is(err, errChunkRemoteFull) {
 			full = err
 		}

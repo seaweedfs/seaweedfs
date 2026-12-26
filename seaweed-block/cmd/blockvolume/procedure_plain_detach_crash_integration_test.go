@@ -3,21 +3,24 @@
 package main_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os/exec"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // P12.6 / INV-WS-SEAL-REPLAY-001: a SIGKILL during plain-seal upload
-// must not strand the hand-over. The kill is witnessed by a new immutable
-// key and an unchanged active HEAD, not by a delay or a successful CLI exit.
+// must not strand the hand-over. The kill is witnessed by a new chunk object
+// of the volume and an active HEAD whose current root, position, state and
+// claim are the baseline's, not by a delay or a successful CLI exit.
 func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	env := startHandoffEnv(t, 2)
 	env.volExtra = []string{"--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off", "--chunk-upload-concurrency", "1"}
@@ -30,10 +33,34 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	if err != nil || before.State != "" || before.ClaimID == "" || before.Epoch != e {
 		t.Fatalf("baseline HEAD: %+v: %v", before, err)
 	}
+	// No session may be open at the baseline: the session seen at the kill
+	// must be the detach's own, not a cut's.
+	if before.Activity.Session != "" {
+		t.Fatalf("setup: baseline HEAD has an open %s session %q", before.Activity.Kind, before.Activity.Session)
+	}
+	// The witness: v1's chunk objects, by the shared walk that fails on any
+	// listing that is not a complete listing of its directory (f1FilerCount,
+	// filerWalkCount), and only files that parse as chunks of v1's own pool
+	// (cutChunkObject). A NEW object is required, never a count.
+	shown, _ := env.h.command(t, env.chunkShow()...)
+	volDir, err := shownVolumeDir(shown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := func() map[string]bool {
+		got := map[string]bool{}
+		f1FilerCount(t, env, func(full string, dir bool) bool {
+			if cutChunkObject(env.chunkPath, volDir, full, dir) {
+				got[full] = true
+			}
+			return false
+		})
+		return got
+	}
 	env.writeCutCrashImage(t, 'B')
-	keys := plainDetachStoredKeys(t, env)
+	baseline := chunks()
 	cli := env.h.start(t, "plain-detach-interrupted", env.h.cli, "ops", "chunk", "detach", "--plain",
-		"--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", "120s")
+		"--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", plainDetachTimeout.String())
 	uploadDeadline := time.Now().Add(60 * time.Second)
 	for {
 		select {
@@ -41,11 +68,11 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 			t.Fatal("detach finished before the mid-upload kill witness")
 		default:
 		}
-		if plainDetachStoredKeys(t, env) > keys {
+		if newIn(chunks(), baseline) > 0 {
 			break
 		}
 		if time.Now().After(uploadDeadline) {
-			t.Fatal("plain detach stored no new immutable chunk")
+			t.Fatal("plain detach stored no new immutable object")
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -56,10 +83,14 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	}
 	out, _ = env.h.command(t, env.chunkShow()...)
 	atKill, err := parseLayoutHead(out)
-	if err != nil || atKill.Gen != before.Gen || atKill.State != "" || atKill.ClaimID != before.ClaimID || atKill.Position != before.Position {
+	// Mid-upload: the detach's session is open (its one HEAD write, before
+	// its first upload) and nothing is published: the position, the state and
+	// the claim are those of the baseline.
+	if err != nil || atKill.Gen != before.Gen+1 || atKill.Activity.Kind != layout.ActSnap || atKill.Activity.Session == "" ||
+		atKill.State != "" || atKill.ClaimID != before.ClaimID || atKill.Position != before.Position || !bytes.Equal(atKill.Current, before.Current) {
 		t.Fatalf("missed mid-upload window: before=%+v stopped=%+v: %v", before, atKill, err)
 	}
-	t.Logf("kill witness: immutable keys %d -> %d, HEAD gen=%d LSN=%d remains active", keys, plainDetachStoredKeys(t, env), atKill.Gen, atKill.Position)
+	t.Logf("kill witness: %d new chunk object(s) of v1 (%d before), HEAD gen=%d LSN=%d and its current root unchanged, session %s open", newIn(chunks(), baseline), len(baseline), atKill.Gen, atKill.Position, atKill.Activity.Session)
 	select {
 	case <-cli.done:
 		t.Fatal("detach completed or aborted before the verified kill window")
@@ -94,7 +125,7 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	if l <= before.Position {
 		t.Fatalf("retry did not publish the acknowledged image: remote LSN %d <= baseline %d", l, before.Position)
 	}
-	if again := env.seal(t, "s1", e); again != g {
+	if again := plainDetachReplay(t, env, "s1", e); again != g {
 		t.Fatalf("plain seal replay changed generation %d -> %d", g, again)
 	}
 	env.revoke(t, e, g)
@@ -111,7 +142,7 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	}
 	// A fresh root on another host cannot satisfy this from the source WAL.
 	env.requireCutCrashImage(t, "s2", 'B')
-	verified, _ := env.h.command(t, "ops", "chunk", "verify", "--volume", "v1",
+	verified, _ := env.h.command(t, "ops", "chunk", "verify", "--master", env.h.masterAddr, "--volume", "v1",
 		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath,
 		"--depth", "data", "--timeout", "60s")
 	var result layout.VerifyResult
@@ -121,31 +152,50 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	}
 }
 
-// This is the real filer's public listing of immutable key bindings, not
-// directory/intent growth. Every non-200, malformed or truncated listing
-// fails instead of supplying a positive crash-stage witness.
-func plainDetachStoredKeys(t *testing.T, env *handoffEnv) int {
+// plainDetachTimeout is the --timeout of the detach and of its replay.
+const plainDetachTimeout = 120 * time.Second
+
+// plainDetachReplay asks the plain seal again and returns the generation it
+// names. The holder keeps an ended detach's slot for its --timeout plus 5 s
+// (its observation slack) and answers cut_busy (detach_in_progress) until
+// then: the replay is asked again every 2 s, for that long plus 60 s; any
+// other answer fails at once.
+func plainDetachReplay(t *testing.T, env *handoffEnv, id string, e uint64) uint64 {
 	t.Helper()
-	c := &http.Client{Timeout: 3 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, "http://"+env.cluster.filerHTTP+env.chunkPath+"/v1/keys/?limit=1000", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), plainDetachTimeout+5*time.Second+60*time.Second)
+	defer cancel()
+	var g uint64
+	try := 0
+	err := waits.Poll(ctx, "the plain seal replay after the detach's slot", 2*time.Second, func(pctx context.Context) (bool, error) {
+		try++
+		stdout, stderr, code, err := env.h.runCtx(pctx, t, "ops", "chunk", "detach", "--plain", "--volume", "v1",
+			"--status-addr", env.hosts[id].status, "--timeout", plainDetachTimeout.String())
+		if err != nil {
+			if pctx.Err() != nil {
+				return false, err // the replay's own cap ended this ask
+			}
+			t.Fatalf("plain seal replay: %v", err)
+		}
+		if code == 0 {
+			var err error
+			if g, err = sealedGen(stdout, stderr, e); err != nil {
+				t.Fatalf("plain seal replay: %v", err)
+			}
+			t.Logf("plain seal replay: generation %d on try %d", g, try)
+			return true, nil
+		}
+		var answer struct {
+			Code      string `json:"code"`
+			Reason    string `json:"reason"`
+			Retryable bool   `json:"retryable"`
+		}
+		if code != 4 || json.Unmarshal([]byte(stdout), &answer) != nil || answer.Code != "cut_busy" || answer.Reason != "detach_in_progress" || !answer.Retryable {
+			t.Fatalf("plain seal replay: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		return false, fmt.Errorf("still busy on try %d: %s", try, stdout)
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("plain seal replay: %v", err)
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var listing struct {
-		Entries               []json.RawMessage
-		ShouldDisplayLoadMore bool
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatal(fmt.Errorf("immutable key listing status %d", resp.StatusCode))
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil || listing.ShouldDisplayLoadMore {
-		t.Fatalf("immutable key listing incomplete: %v, more=%t", err, listing.ShouldDisplayLoadMore)
-	}
-	return len(listing.Entries)
+	return g
 }

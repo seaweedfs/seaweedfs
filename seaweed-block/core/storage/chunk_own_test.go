@@ -173,12 +173,6 @@ func TestOwnBatch_UploadsAChunkRememberedEqualByAFailedCut(t *testing.T) {
 	remote.mu.Lock()
 	remote.failPut = nil
 	remote.mu.Unlock()
-	layer.stMu.Lock()
-	sc, kept := layer.reusable[0]
-	layer.stMu.Unlock()
-	if !kept || sc.key != "" {
-		t.Fatalf("fixture: the failed cut must remember chunk 0 equal and keyless: kept=%v key=%q", kept, sc.key)
-	}
 	p, err := layer.OwnBatch(ownCtx(t), 1, seedForeign)
 	if err != nil || p.Owned != 1 {
 		t.Fatalf("batch after the failed cut: %+v %v, want chunk 0 owned", p, err)

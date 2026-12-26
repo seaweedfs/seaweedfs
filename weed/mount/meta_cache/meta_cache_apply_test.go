@@ -479,11 +479,13 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 
 // TestRenameFragmentsKeepSignatures: a handle fences an invalidation by its
 // timestamp only within the filer clock the signatures name, so the halves a
-// rename is split into keep the event's.
+// rename is split into keep the event's. They keep its commit stamp too: when
+// a listing is complete, the position of what waited for it is raised.
 func TestRenameFragmentsKeepSignatures(t *testing.T) {
 	rename := &filer_pb.SubscribeMetadataResponse{
-		Directory: "/src",
-		TsNs:      78,
+		Directory:    "/src",
+		TsNs:         78,
+		MutationTsNs: 77,
 		EventNotification: &filer_pb.EventNotification{
 			OldEntry:      &filer_pb.Entry{Name: "file.tmp"},
 			NewEntry:      &filer_pb.Entry{Name: "file.txt"},
@@ -501,6 +503,9 @@ func TestRenameFragmentsKeepSignatures(t *testing.T) {
 	for _, invalidation := range got {
 		if len(invalidation.Signatures) != 1 || invalidation.Signatures[0] != 7 {
 			t.Errorf("invalidation of %s carries signatures %v, want [7]", invalidation.Path, invalidation.Signatures)
+		}
+		if invalidation.TsNs != 78 || invalidation.MutationTsNs != 77 {
+			t.Errorf("invalidation of %s is at %d with commit stamp %d, want 78 and 77", invalidation.Path, invalidation.TsNs, invalidation.MutationTsNs)
 		}
 	}
 }

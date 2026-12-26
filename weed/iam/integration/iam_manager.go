@@ -1706,7 +1706,12 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		if len(policies) == 0 {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
-			if roleName == "" {
+			if sessionInfo != nil && utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn) != "" {
+				// A session that a user assumed for itself has the user's name
+				// where its principal has the role's. It has no policies but
+				// those it carries.
+				hasManagedSubject = true
+			} else if roleName == "" {
 				userName := utils.ExtractUserNameFromPrincipal(request.Principal)
 				if userName == "" {
 					return false, fmt.Errorf("could not extract role from principal: %s", request.Principal)

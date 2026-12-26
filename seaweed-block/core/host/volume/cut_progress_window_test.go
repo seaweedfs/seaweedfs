@@ -64,6 +64,69 @@ func TestManualCutProgressingBeyondFiveMinutesFinishesWithOneAdmission(t *testin
 	})
 }
 
+// A volume without a birth: a cut that keeps finishing uploads for longer than its window (16 uploads of 19 s
+// each, past 5 minutes) commits in one attempt, as the row above; then a bare detach (no timeout given, the
+// detach's own 5 minutes) of the small tail written after it passes.
+func TestALongCutThenABareDetachOfTheSmallTailPasses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := testutil.NewLayoutFixture(t, "v1", 256, 16)
+		cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 256, ChunkBlocks: 16, ChunkUploadConcurrency: 1}
+		fixture.Configure(&cfg)
+		p, err := durable.NewDurableProvider(cfg, healthyView{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		st, err := p.EnsureStorage("v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = p.RecoverVolume(context.Background(), "v1"); err != nil {
+			t.Fatal(err)
+		}
+		fixture.Blobs.PutHook = func(ctx context.Context) error {
+			select {
+			case <-time.After(19 * time.Second):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		for i := uint32(0); i < 16; i++ {
+			if _, err = st.Write(i*16, bytes.Repeat([]byte{byte(i + 1)}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
+		began := time.Now()
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, ""))
+		if w.Code != http.StatusOK || time.Since(began) <= 5*time.Minute {
+			t.Fatalf("the long cut: elapsed=%s HTTP=%d answer=%s; want one attempt committed past 5 minutes", time.Since(began), w.Code, w.Body.String())
+		}
+		if _, err = st.Write(0, bytes.Repeat([]byte{0xee}, 4096)); err != nil { // the small tail: one chunk
+			t.Fatal(err)
+		}
+		// The tail's uploads at 1 s each: a bare detach has one freeze budget (20 s by default) shared by the drain,
+		// its final cut (three quarters) and the settlement; uploads that do not fit it abort the detach, retryable,
+		// and the volume keeps serving.
+		fixture.Blobs.PutHook = func(ctx context.Context) error {
+			select {
+			case <-time.After(time.Second):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		w = awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/detach", `{"volumeID":"v1"}`, ""))
+		var answer struct {
+			CutLSN uint64 `json:"cutLSN"`
+		}
+		if err = json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != http.StatusOK || answer.CutLSN != 17 {
+			t.Fatalf("the bare detach of the tail: HTTP=%d answer=%s; want 200 at LSN 17", w.Code, w.Body.String())
+		}
+	})
+}
+
 func TestManualCutCallTimeoutRetriesWithoutEndingTheWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, fixture, st, _ := limitVolume(t)
@@ -111,7 +174,10 @@ func TestManualCutSilenceReturnsTypedStallAtItsWindow(t *testing.T) {
 	})
 }
 
-func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T) {
+// A manual cut that stalls ends its session with its one completed upload
+// (nothing crosses an attempt); the retry uploads both chunks again and
+// reports its own counters, and the next cut inherits nothing.
+func TestManualCutStallRetryRedoesItsUploadsAndReportsAttemptCounters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, fixture, st, _ := limitVolume(t)
 		var calls atomic.Uint64
@@ -158,7 +224,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 		if err := json.Unmarshal(answer.Body.Bytes(), &success); err != nil {
 			t.Fatal(err)
 		}
-		if answer.Code != 200 || success.Stats.UploadedChunks != 1 || success.Stats.StagedChunksUsed != 1 {
+		if answer.Code != 200 || success.Stats.UploadedChunks != 2 || success.Stats.StagedChunksUsed != 0 {
 			t.Fatalf("retry attempt counters: HTTP=%d body=%s", answer.Code, answer.Body.String())
 		}
 		noop := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))

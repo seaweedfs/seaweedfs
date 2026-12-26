@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -19,6 +20,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
+
+// ErrEncryptionNotConfigured marks a write asking for encryption that has no
+// KMS or SSE-S3 key behind it.
+var ErrEncryptionNotConfigured = errors.New("server-side encryption is not configured")
 
 // SSEKMSKey contains the metadata for an SSE-KMS encrypted object
 type SSEKMSKey struct {
@@ -184,7 +189,7 @@ func getBucketDataKey(bucketName, keyID string, encryptionContext map[string]str
 	// Cache miss - generate new data key
 	kmsProvider := kms.GetGlobalKMS()
 	if kmsProvider == nil {
-		return nil, fmt.Errorf("KMS is not configured")
+		return nil, fmt.Errorf("KMS is not configured: %w", ErrEncryptionNotConfigured)
 	}
 
 	dataKeyReq := &kms.GenerateDataKeyRequest{
@@ -233,7 +238,7 @@ func CreateSSEKMSEncryptedReaderForBucket(r io.Reader, bucketName, keyID string,
 		// Generate a per-object data encryption key using KMS
 		kmsProvider := kms.GetGlobalKMS()
 		if kmsProvider == nil {
-			return nil, nil, fmt.Errorf("KMS is not configured")
+			return nil, nil, fmt.Errorf("KMS is not configured: %w", ErrEncryptionNotConfigured)
 		}
 
 		dataKeyReq := &kms.GenerateDataKeyRequest{
@@ -548,7 +553,7 @@ func GenerateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMS
 	// Get KMS provider
 	kmsProvider := kms.GetGlobalKMS()
 	if kmsProvider == nil {
-		return nil, fmt.Errorf("KMS is not configured")
+		return nil, fmt.Errorf("KMS is not configured: %w", ErrEncryptionNotConfigured)
 	}
 
 	// Create data key request

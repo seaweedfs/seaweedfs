@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>A Seaweed Block 1.2 checkpoint: the name's current entry in the volume's record points to one immutable root, which names all populated segments, which name the 4 MiB chunks; holes read as zero; the new image differs from the one before only in the changed chunks and shares the rest; the new image is published by one write that is conditional on the volume's id and generation; there is no parent chain, so deleting an old point never breaks a later one</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <marker id="n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <rect width="1200" height="600" rx="18" fill="#f8fafc"/>
+  <text x="40" y="52" font-size="26" font-weight="700" fill="#0f172a">A checkpoint</text>
+  <text x="40" y="80" font-size="15" fill="#475569">A new image shares the unchanged chunks; every image names all its chunks, so none depends on an older one</text>
+  <rect x="40" y="150" width="230" height="150" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="155.0" y="172" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">the volume's record</text>
+  <text x="155.0" y="190" font-size="12" text-anchor="middle" fill="#4c1d95">names/&lt;name&gt;</text>
+  <text x="155.0" y="206" font-size="12" text-anchor="middle" fill="#4c1d95">id, generation, holder</text>
+  <text x="155.0" y="222" font-size="12" text-anchor="middle" fill="#4c1d95">current image: a root</text>
+  <text x="155.0" y="238" font-size="12" text-anchor="middle" fill="#4c1d95">snapshots: entries here</text>
+  <rect x="340" y="118" width="200" height="64" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="440.0" y="140" font-size="14" font-weight="600" text-anchor="middle" fill="#334155">the root before</text>
+  <text x="440.0" y="157" font-size="11" text-anchor="middle" fill="#334155">immutable; still whole</text>
+  <rect x="340" y="226" width="200" height="74" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="440.0" y="248" font-size="14" font-weight="600" text-anchor="middle" fill="#134e4a">the new root</text>
+  <text x="440.0" y="265" font-size="11" text-anchor="middle" fill="#134e4a">immutable; names ALL</text>
+  <text x="440.0" y="280" font-size="11" text-anchor="middle" fill="#134e4a">populated segments</text>
+  <path d="M270,200 L305,200 L305,150 L338,150" fill="none" stroke="#475569" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#a)"/>
+  <text x="310" y="138" font-size="11" text-anchor="end" fill="#475569">was</text>
+  <path d="M270,250 L338,250" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#r)"/>
+  <text x="304" y="242" font-size="11" text-anchor="middle" fill="#4c1d95">now</text>
+  <rect x="620" y="112" width="160" height="56" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="700.0" y="134" font-size="13" font-weight="600" text-anchor="middle" fill="#334155">segment 0</text>
+  <text x="700.0" y="151" font-size="11" text-anchor="middle" fill="#334155">shared</text>
+  <path d="M540,263 L580,263 L580,140 L618,140" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="850" y="112" width="94" height="56" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="897.0" y="134" font-size="11" text-anchor="middle" fill="#334155">chunk</text>
+  <text x="897.0" y="149" font-size="11" text-anchor="middle" fill="#334155">4 MiB</text>
+  <rect x="954" y="112" width="94" height="56" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="1001.0" y="134" font-size="11" text-anchor="middle" fill="#334155">chunk</text>
+  <text x="1001.0" y="149" font-size="11" text-anchor="middle" fill="#334155">4 MiB</text>
+  <rect x="1058" y="112" width="94" height="56" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1105.0" y="134" font-size="11" text-anchor="middle" fill="#64748b">hole: zero</text>
+  <text x="1105.0" y="149" font-size="11" text-anchor="middle" fill="#64748b">no chunk</text>
+  <path d="M780,140 L848,140" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <rect x="620" y="188" width="160" height="56" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="700.0" y="210" font-size="13" font-weight="600" text-anchor="middle" fill="#134e4a">segment 1, new</text>
+  <text x="700.0" y="227" font-size="11" text-anchor="middle" fill="#134e4a">written now</text>
+  <path d="M540,263 L580,263 L580,216 L618,216" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="850" y="188" width="94" height="56" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="897.0" y="210" font-size="11" text-anchor="middle" fill="#334155">chunk</text>
+  <text x="897.0" y="225" font-size="11" text-anchor="middle" fill="#334155">4 MiB</text>
+  <rect x="954" y="188" width="94" height="56" rx="8" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="1001.0" y="210" font-size="11" text-anchor="middle" fill="#134e4a">chunk, new</text>
+  <text x="1001.0" y="225" font-size="11" text-anchor="middle" fill="#134e4a">4 MiB</text>
+  <rect x="1058" y="188" width="94" height="56" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="1105.0" y="210" font-size="11" text-anchor="middle" fill="#334155">chunk</text>
+  <text x="1105.0" y="225" font-size="11" text-anchor="middle" fill="#334155">4 MiB</text>
+  <path d="M780,216 L848,216" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="620" y="264" width="160" height="56" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="700.0" y="286" font-size="13" font-weight="600" text-anchor="middle" fill="#334155">segment 2</text>
+  <text x="700.0" y="303" font-size="11" text-anchor="middle" fill="#334155">shared</text>
+  <path d="M540,263 L580,263 L580,292 L618,292" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <rect x="850" y="264" width="94" height="56" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="897.0" y="286" font-size="11" text-anchor="middle" fill="#334155">chunk</text>
+  <text x="897.0" y="301" font-size="11" text-anchor="middle" fill="#334155">4 MiB</text>
+  <path d="M780,292 L848,292" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="40" y="348" font-size="12" fill="#475569">Green: written by this checkpoint. Grey: shared with the image before, not uploaded again. The root before still names its own segments.</text>
+  <rect x="40" y="380" width="265" height="120" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="172.5" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">1  begin</text>
+  <text x="172.5" y="420" font-size="12" text-anchor="middle" fill="#4c1d95">one record write opens</text>
+  <text x="172.5" y="436" font-size="12" text-anchor="middle" fill="#4c1d95">the checkpoint</text>
+  <rect x="325" y="380" width="265" height="120" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="457.5" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#134e4a">2  upload</text>
+  <text x="457.5" y="420" font-size="12" text-anchor="middle" fill="#134e4a">the changed 4 MiB chunks,</text>
+  <text x="457.5" y="436" font-size="12" text-anchor="middle" fill="#134e4a">the segments that name</text>
+  <text x="457.5" y="452" font-size="12" text-anchor="middle" fill="#134e4a">them, and the new root</text>
+  <path d="M305,440 L323,440" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <rect x="610" y="380" width="265" height="120" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="742.5" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#4c1d95">3  publish</text>
+  <text x="742.5" y="420" font-size="12" text-anchor="middle" fill="#4c1d95">ONE write, conditional on</text>
+  <text x="742.5" y="436" font-size="12" text-anchor="middle" fill="#4c1d95">the volume's id and</text>
+  <text x="742.5" y="452" font-size="12" text-anchor="middle" fill="#4c1d95">generation: the record</text>
+  <text x="742.5" y="468" font-size="12" text-anchor="middle" fill="#4c1d95">now names the new root</text>
+  <path d="M590,440 L608,440" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <rect x="895" y="380" width="265" height="120" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="1027.5" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#334155">4  clean, later</text>
+  <text x="1027.5" y="420" font-size="12" text-anchor="middle" fill="#334155">a pass deletes objects of</text>
+  <text x="1027.5" y="436" font-size="12" text-anchor="middle" fill="#334155">ENDED checkpoints that no</text>
+  <text x="1027.5" y="452" font-size="12" text-anchor="middle" fill="#334155">root of the record names</text>
+  <path d="M875,440 L893,440" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="40" y="540" font-size="13" font-weight="600" fill="#0f172a">There is no parent chain: a root names every chunk of its image. Deleting an old point never breaks a later one.</text>
+  <text x="40" y="566" font-size="13" fill="#475569">A volume started from an image reads the published image, writes its own root and segments, and shares the chunks.</text>
+</svg>

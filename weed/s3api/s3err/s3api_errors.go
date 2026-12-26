@@ -158,6 +158,7 @@ const (
 	ErrKMSAccessDenied
 	ErrKMSDisabled
 	ErrKMSInvalidCiphertext
+	ErrEncryptionNotConfigured
 
 	// Bucket encryption errors
 	ErrNoSuchBucketEncryptionConfiguration
@@ -769,6 +770,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "AccessDenied",
 		Description:    "Access denied to the specified KMS key.",
 		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrEncryptionNotConfigured: {
+		Code:           "NotImplemented",
+		Description:    "Server side encryption is requested but not configured on this server",
+		HTTPStatusCode: http.StatusNotImplemented,
 	},
 	ErrKMSDisabled: {
 		Code:           "KMS.DisabledException",

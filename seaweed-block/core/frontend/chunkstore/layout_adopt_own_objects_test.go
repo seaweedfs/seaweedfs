@@ -32,7 +32,7 @@ func (r *timeoutOnceRemote) CheckCommit(ctx context.Context, e storage.ChunkHead
 // that request's settlement then aborted, is completed by the next request:
 // it reuses the staged uploads (written in the aborted session) and its
 // commit adopts them into the new session, without sending them again.
-func TestARerunAfterATimedOutRequestCommitsTheUploadsOfItsAbortedSession(t *testing.T) {
+func TestARerunAfterATimedOutRequestUploadsAgainInANewSession(t *testing.T) {
 	ctx := context.Background()
 	lh := newLayoutHost(t)
 	s, err := storage.CreateWALStoreWithOptions(filepath.Join(lh.dir, "a"), lrBlocks, 4096, storage.WALStoreOptions{ChunkBlocks: lrChunkBlocks})
@@ -56,8 +56,8 @@ func TestARerunAfterATimedOutRequestCommitsTheUploadsOfItsAbortedSession(t *test
 	if _, err := l.Cut(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("setup: the first request did not run out of time after its uploads: %v", err)
 	}
-	// The request's settlement aborts its session on HEAD; the engine keeps
-	// what it staged.
+	// The request's settlement aborts its session on HEAD; the engine
+	// dropped what it staged with the failed attempt.
 	if outcome, err := inner.AbortOpenSession(ctx); err != nil || outcome != "aborted" {
 		t.Fatalf("setup: settling the timed-out request: %q, %v", outcome, err)
 	}
@@ -65,23 +65,24 @@ func TestARerunAfterATimedOutRequestCommitsTheUploadsOfItsAbortedSession(t *test
 	putsBefore, _, _ := blobs.counts()
 	res, err := l.Cut(ctx)
 	if err != nil {
-		t.Fatalf("the rerun after a timed-out request: %v; want its commit to adopt the aborted session's uploads", err)
+		t.Fatalf("the rerun after a timed-out request: %v", err)
 	}
 	if res.H == 0 || len(res.Head.Chunks) != 2 {
 		t.Fatalf("the rerun published %+v; want chunks 0 and 1 at the written position", res)
 	}
-	// Nothing unchanged is staged or uploaded again: the rerun commits
-	// the two chunks the timed-out request staged.
-	if st := res.Stats; st.UploadedChunks != 0 || st.StagedChunks != 0 || st.StagedChunksUsed != 2 {
-		t.Fatalf("the rerun uploaded %d and staged %d chunks, used %d staged; want 0, 0 and 2", st.UploadedChunks, st.StagedChunks, st.StagedChunksUsed)
+	// Nothing crosses the aborted attempt: the rerun uploads both chunks
+	// again in its own session.
+	if st := res.Stats; st.UploadedChunks != 2 || st.StagedChunksUsed != 0 {
+		t.Fatalf("the rerun uploaded %d chunks, used %d staged; want 2 and 0", st.UploadedChunks, st.StagedChunksUsed)
 	}
 	h := lh.head()
 	if h.Current == nil || h.Position != res.H {
 		t.Fatalf("HEAD after the rerun: %+v", h)
 	}
-	// The rerun sends its root and segment; chunk 0 is not sent again.
+	// The rerun uploads both chunks again (above); named by content, they
+	// are already stored, so the new blobs are its root and segment.
 	if putsAfter, _, _ := blobs.counts(); putsAfter-putsBefore != 2 {
-		t.Fatalf("the rerun sent %d objects; want 2 (its root and segment), chunks 0 and 1 adopted, not sent again", putsAfter-putsBefore)
+		t.Fatalf("the rerun stored %d new blobs; want 2 (its root and segment)", putsAfter-putsBefore)
 	}
 	lh.readBack("reader", map[uint32][]byte{0: block(7), lrChunkBlocks: block(8)})
 }
@@ -201,11 +202,11 @@ func TestACleaningRacingTheAdoptionKeepsTheObject(t *testing.T) {
 	lh.readBack("reader", map[uint32][]byte{0: block(7)})
 }
 
-// Between two requests of one cut HEAD is idle, and the holder's cleaning
-// could remove an upload no root names yet. While an upload awaits its
-// commit the cleaning is refused busy; once the cut commits it runs, and
-// the committed chunk stays.
-func TestTheCleaningWaitsForAnUploadNotYetCommitted(t *testing.T) {
+// A failed attempt ends its session with its uploads: none awaits a commit,
+// so the holder's cleaning runs (the abandoned upload is no root's); the
+// rerun uploads again and commits, and a later cleaning keeps every
+// committed chunk.
+func TestTheCleaningRunsAfterAFailedAttemptAndKeepsTheRerunsCommit(t *testing.T) {
 	ctx := context.Background()
 	lh := newLayoutHost(t)
 	l, r, st, _, rel := timedOutCut(t, lh)
@@ -218,11 +219,9 @@ func TestTheCleaningWaitsForAnUploadNotYetCommitted(t *testing.T) {
 			return err
 		})
 	}
-	if err := clean(); !errors.Is(err, layout.ErrBusy) {
-		t.Fatalf("a cleaning while an upload awaits its commit: %v; want refused busy", err)
-	}
-	if _, found, err := st.Stat(ctx, rel); err != nil || !found {
-		t.Fatalf("the staged upload after the refused cleaning: found=%t %v", found, err)
+	_, _ = st, rel
+	if err := clean(); err != nil {
+		t.Fatalf("a cleaning after the failed attempt ended its session: %v", err)
 	}
 	if _, err := l.Cut(ctx); err != nil {
 		t.Fatalf("the rerun: %v", err)
@@ -230,7 +229,5 @@ func TestTheCleaningWaitsForAnUploadNotYetCommitted(t *testing.T) {
 	if err := clean(); err != nil {
 		t.Fatalf("a cleaning after the commit: %v", err)
 	}
-	if got, found, err := st.Stat(ctx, rel); err != nil || !found || got.Mark != "" {
-		t.Fatalf("the committed chunk after the cleaning: %+v found=%t %v", got, found, err)
-	}
+	lh.readBack("reader", map[uint32][]byte{0: block(7)})
 }
