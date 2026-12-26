@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/filter"
@@ -27,6 +28,9 @@ import (
 
 const (
 	DEFAULT = "_main"
+
+	unusedBucketInterval = 5 * time.Minute
+	maxUnusedBuckets     = 100 // left open, as opening one takes some 15 ms
 )
 
 func init() {
@@ -34,9 +38,12 @@ func init() {
 }
 
 type LevelDB3Store struct {
-	dir      string
-	dbs      map[string]*leveldb_handle.DB
-	dbsLock  sync.RWMutex
+	dir     string
+	dbs     map[string]*leveldb_handle.DB
+	dbsLock sync.RWMutex
+
+	stopClosing chan struct{} // ends closeUnusedBuckets
+
 	ReadOnly bool
 	emptyDB  *leveldb_handle.DB
 
@@ -88,6 +95,9 @@ func (store *LevelDB3Store) buildOptions(name string) *opt.Options {
 	if name != DEFAULT {
 		opts.BlockCacheCapacity = 16 * 1024 * 1024 // default value is 8MiB
 		opts.WriteBuffer = 8 * 1024 * 1024         // default value is 4MiB
+		if len(store.dbs) > maxUnusedBuckets {
+			opts.WriteBuffer = 1024 * 1024 // allocated in full for each open bucket
+		}
 	}
 	if store.blockCacheSizeMB > 0 {
 		opts.BlockCacheCapacity = store.blockCacheSizeMB * 1024 * 1024
@@ -233,8 +243,44 @@ func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) 
 	}
 
 	store.dbs[bucket] = db
+	if store.stopClosing == nil {
+		store.stopClosing = make(chan struct{})
+		go store.closeUnusedBuckets(store.stopClosing)
+	}
 
 	return db, nil
+}
+
+// closeUnusedBuckets keeps the memory of many buckets low: each open one holds
+// a write buffer.
+func (store *LevelDB3Store) closeUnusedBuckets(stop chan struct{}) {
+	ticker := time.NewTicker(unusedBucketInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			store.closeUnusedBucketsOver(maxUnusedBuckets)
+		}
+	}
+}
+
+func (store *LevelDB3Store) closeUnusedBucketsOver(limit int) {
+	store.dbsLock.RLock()
+	var open []*leveldb_handle.DB
+	for name, db := range store.dbs {
+		if name != DEFAULT && db.IsOpen() {
+			open = append(open, db)
+		}
+	}
+	store.dbsLock.RUnlock()
+	left := len(open)
+	for _, db := range open {
+		if left > limit && db.CloseIfUnused() {
+			left--
+		}
+	}
 }
 
 func (store *LevelDB3Store) closeDB(bucket string) {
@@ -537,6 +583,12 @@ func hashToBytes(dir string) []byte {
 }
 
 func (store *LevelDB3Store) Shutdown() {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
+	if store.stopClosing != nil {
+		close(store.stopClosing)
+		store.stopClosing = nil
+	}
 	for _, db := range store.dbs {
 		db.Close()
 	}
