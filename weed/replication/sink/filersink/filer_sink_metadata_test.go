@@ -467,6 +467,17 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	if !holds || updated != nil {
 		t.Fatalf("the copy must be left as it is: holds %v updated %v", holds, updated)
 	}
+
+	// and a copy without a marker does not take the source's
+	delete(existing.Extended, filer.ExtRemoteRenameSourceKey)
+	incoming.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
+	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	if !holds || updated == nil {
+		t.Fatal("the later retention must be taken")
+	}
+	if _, found := updated.GetExtended()[filer.ExtRemoteRenameSourceKey]; found {
+		t.Fatal("the copy must not take the source's remote rename marker")
+	}
 }
 
 // A destination that refuses this writer's update of a protected copy keeps

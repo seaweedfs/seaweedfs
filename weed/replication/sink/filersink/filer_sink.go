@@ -1133,6 +1133,8 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 	} else {
 		delete(updated.Extended, filer_pb.ExtLockRequiredKey)
 	}
+	// a source's remote rename marker names a key of the source's mount, not one this copy reads
+	delete(updated.Extended, filer.ExtRemoteRenameSourceKey)
 	updated.WormEnforcedAtTsNs = max(existing.GetWormEnforcedAtTsNs(), incoming.GetWormEnforcedAtTsNs())
 
 	if !rebound && updated.WormEnforcedAtTsNs == existing.GetWormEnforcedAtTsNs() && sameWritableMetadata(existing, updated) {
