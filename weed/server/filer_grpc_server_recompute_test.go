@@ -477,8 +477,8 @@ func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
 
 // The displaced version is likewise stamped after the holder releases it, so a
 // stale stamp it carries cannot stand for the new noncurrent period. Once the
-// pointer has moved on, a stamp from before this move is dropped, and a newer
-// one from a later demotion stays.
+// pointer has moved on, a stamp from before this move is dropped. A newer stamp
+// from a later demotion stays either way.
 func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -490,6 +490,7 @@ func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 		{name: "current again", pointerTo: "v_100", wantStamp: ""},
 		{name: "pointer moved on", pointerTo: "v_300", wantStamp: ""},
 		{name: "demoted again", pointerTo: "v_300", laterStamp: "1500", wantStamp: "1500"},
+		{name: "demoted again to the same winner", laterStamp: "1500", wantStamp: "1500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRenameTestStore()
