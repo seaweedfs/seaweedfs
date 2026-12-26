@@ -925,3 +925,31 @@ func TestReopenLeavesADatabaseOpenedMeanwhile(t *testing.T) {
 	}
 	expectValue(t, db, "k", "v")
 }
+
+// A call that found the database closed by CloseIfUnused must not wait for mu
+// while another call that opened it holds it and nests a call.
+func TestOpenUnusedLetsNestedCallsRun(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	db.CloseIfUnused()
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	iter := db.NewIterator(nil, nil)
+	defer iter.Release()
+	late := make(chan error, 1)
+	go func() { late <- db.openUnused() }()
+	time.Sleep(20 * time.Millisecond)
+	if err := returnsWithin(t, func() error { _, err := db.Get([]byte("k"), nil); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-late; err != nil {
+		t.Fatal(err)
+	}
+}

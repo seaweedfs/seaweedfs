@@ -188,10 +188,19 @@ func (d *DB) CloseIfUnused() bool {
 	return true
 }
 
-// openUnused opens the database again after CloseIfUnused. Nobody holds mu
-// for long while there is no database.
+// openUnused opens the database again after CloseIfUnused. It takes mu with
+// TryLock only, as another call may have opened the database already and hold
+// it while it nests a call.
 func (d *DB) openUnused() error {
-	d.mu.Lock()
+	for !d.mu.TryLock() {
+		d.mu.RLock()
+		opened := !d.unused
+		d.mu.RUnlock()
+		if opened {
+			return nil
+		}
+		time.Sleep(time.Millisecond)
+	}
 	defer d.mu.Unlock()
 	if !d.unused || d.closed.Load() {
 		return nil
