@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -325,8 +326,8 @@ func TestCutIndexToDatLeavesTooManyZeros(t *testing.T) {
 
 // A volume that cannot be loaded for writes is loaded for reads again.
 func TestCutIndexToDatFallsBack(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root creates files in any directory")
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("root, and anyone on Windows, creates files in any directory")
 	}
 	c := newCatchUpTest(t, NeedleMapLevelDb, "")
 	for id := types.NeedleId(1); id <= 5; id++ {
