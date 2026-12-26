@@ -198,7 +198,11 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// A rename here moves what is in the directory on the filer before the mount
 	// has the new path. Listed at the old one in between, the directory would
 	// end early, and nothing would tell.
-	defer wfs.lockNode(input.NodeId)()
+	unlock, code := wfs.lockListed(ctx, input.NodeId)
+	if code != fuse.OK {
+		return code
+	}
+	defer unlock()
 
 	// Get the directory handle and lock it for the duration of this operation.
 	// This serializes concurrent readdir calls on the same handle, fixing the

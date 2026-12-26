@@ -1121,9 +1121,8 @@ func (wfs *WFS) lockResolved(lock func(paths []util.FullPath) func(), inodes ...
 	}
 }
 
-// lockNode holds a node whose attributes change, or a directory being listed,
-// and the directories above it, as lockCreateDir does. One without a path here
-// has none to hold.
+// lockNode holds a node whose attributes change, and the directories above it,
+// as lockCreateDir does. One without a path here has none to hold.
 func (wfs *WFS) lockNode(inode uint64) (unlock func()) {
 	for {
 		_, unlock, st := wfs.lockCreateDir(inode, "")
@@ -1134,6 +1133,26 @@ func (wfs *WFS) lockNode(inode uint64) (unlock func()) {
 			return func() {}
 		}
 		// Renamed again each time it waited: it has a path all the same.
+	}
+}
+
+// lockListed is lockNode for a directory being listed. The program can be
+// interrupted while it waits for a rename.
+func (wfs *WFS) lockListed(ctx context.Context, dirInode uint64) (unlock func(), code fuse.Status) {
+	locked := make(chan func())
+	go func() {
+		unlock := wfs.lockNode(dirInode)
+		select {
+		case locked <- unlock:
+		case <-ctx.Done():
+			unlock()
+		}
+	}()
+	select {
+	case unlock = <-locked:
+		return unlock, fuse.OK
+	case <-ctx.Done():
+		return nil, fuse.EINTR
 	}
 }
 

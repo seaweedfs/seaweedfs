@@ -173,16 +173,34 @@ func TestRequestsInADirectoryTheFilerHasMoved(t *testing.T) {
 	}
 }
 
+// awaitRenameOf returns once a rename waits for the directory, or has it.
+func awaitRenameOf(wfs *WFS, dir util.FullPath) {
+	for {
+		lock, free := wfs.dirRenameTable().TryAcquireLock("test", dir, util.SharedLock)
+		if !free {
+			return
+		}
+		wfs.dirRenameTable().ReleaseLock(dir, lock)
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // A rename waits for the listing of the directory a request is about to read
 // from the filer: moved meanwhile, its files would be missing from it.
 func TestRenameWaitsForAListingOfTheDirectory(t *testing.T) {
 	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
-	renamed := make(chan fuse.Status, 1)
+	renamed, moved := make(chan fuse.Status, 1), make(chan bool, 1)
+	fake.moved = func() { moved <- true }
 	var started atomic.Bool
 	fake.listing = func() {
-		if started.CompareAndSwap(false, true) {
-			go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
-			time.Sleep(50 * time.Millisecond)
+		if !started.CompareAndSwap(false, true) {
+			return
+		}
+		go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+		awaitRenameOf(wfs, "/checkpoints/run")
+		select {
+		case <-moved:
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 	dhid, _ := wfs.AcquireDirectoryHandle()
@@ -194,6 +212,49 @@ func TestRenameWaitsForAListingOfTheDirectory(t *testing.T) {
 		t.Errorf("Rename = %v, want OK", st)
 	}
 	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
+}
+
+// A program can be interrupted while its listing waits for a rename of the
+// directory, and leaves no lock behind.
+func TestInterruptedListingOfADirectoryBeingRenamed(t *testing.T) {
+	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
+	dhid, _ := wfs.AcquireDirectoryHandle()
+	fake.moved = func() {
+		fake.moved = nil
+		ctx, interrupt := context.WithCancel(context.Background())
+		answered := make(chan fuse.Status, 1)
+		go func() {
+			answered <- wfs.doReadDirectory(ctx, &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: runInode}, Fh: uint64(dhid), Size: 1 << 20}, &listedPlus{}, true)
+		}()
+		time.Sleep(10 * time.Millisecond)
+		interrupt()
+		select {
+		case st := <-answered:
+			if st != fuse.EINTR {
+				t.Errorf("interrupted listing = %v, want EINTR", st)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the interrupted listing still waits for the rename")
+		}
+	}
+	for _, names := range [][2]string{{"run", "run.done"}, {"run.done", "run.old"}} {
+		renamed := make(chan fuse.Status, 1)
+		go func() { renamed <- renameFile(wfs, dirInode, dirInode, names[0], names[1]) }()
+		select {
+		case st := <-renamed:
+			if st != fuse.OK {
+				t.Fatalf("Rename %s = %v, want OK", names[0], st)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the rename of %s does not end", names[0])
+		}
+		// The lock that the interrupted request was waiting for is granted now.
+		time.Sleep(20 * time.Millisecond)
+	}
+	listed := &listedPlus{}
+	if st := listed.read(wfs, runInode, dhid, true); st != fuse.OK || !slices.Equal(listed.names, []string{"model.bin"}) {
+		t.Errorf("listed %v, %v", listed.names, st)
+	}
 }
 
 // A listing goes on when the directory is renamed between two of its replies.
