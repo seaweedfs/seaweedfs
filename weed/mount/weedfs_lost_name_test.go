@@ -381,15 +381,6 @@ func TestTruncateOfALostNameWhoseAnswerWasLost(t *testing.T) {
 	wantStored(t, r.fake, "final", 0, 0)
 }
 
-// writeUnstored leaves the handle with one more chunk and not flushed.
-func writeUnstored(fh *FileHandle) {
-	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
-		e.Attributes.FileSize = 200
-	})
-	fh.dirtyMetadata.Store(true)
-}
-
 // What a handle still has to store is not lost with the truncate: it goes to
 // the file once the event is here.
 func TestTruncateOfALostNameKeepsAnUnstoredWrite(t *testing.T) {

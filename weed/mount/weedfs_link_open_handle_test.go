@@ -305,6 +305,15 @@ func linkHandleChunk(key uint64, offset int64) *filer_pb.FileChunk {
 	return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: key, Cookie: 1}, Offset: offset, Size: 100, ModifiedTsNs: int64(key)}
 }
 
+// writeUnstored leaves the handle with one more chunk and not flushed.
+func writeUnstored(fh *FileHandle) {
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata.Store(true)
+}
+
 // openLinkTestFile stores "/tmp" as the filer holds a flushed file and opens
 // a clean handle on it, the way a create, write and fsync leave one.
 func openLinkTestFile(t *testing.T) (*WFS, *hardLinkFiler, *FileHandle, uint64) {
