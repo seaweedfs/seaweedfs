@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -354,7 +355,10 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 				if holdsContent && updated != nil {
 					// a replayed event can be older than what the destination
 					// already took: write the source's current version
-					current, gone := fs.catchUpSource(key, entry)
+					current, gone, err := fs.catchUpSource(key, entry)
+					if err != nil {
+						return fmt.Errorf("look up source of %s before metadata update: %w", key, err)
+					}
 					switch {
 					case gone:
 						// The source deleted the entry since, so nothing but the
@@ -788,20 +792,24 @@ func movedPast(sourcePath util.FullPath, live *filer_pb.Entry, lookupErr error, 
 // tags, version pointer or chunk file ids would roll the destination back.
 // Besides the moves sourceVersion sees, a live entry that the source
 // committed after the replayed one is later: a metadata change keeps the
-// mtime and the chunks. gone reports that the source no longer holds it.
-func (fs *FilerSink) catchUpSource(targetPath string, replayed *filer_pb.Entry) (current *filer_pb.Entry, gone bool) {
+// mtime and the chunks. gone reports that the source no longer holds it. A
+// failed lookup proves nothing, so it is returned for the event to be retried.
+func (fs *FilerSink) catchUpSource(targetPath string, replayed *filer_pb.Entry) (current *filer_pb.Entry, gone bool, err error) {
 	sourcePath, ok := fs.targetPathToSourcePath(targetPath)
 	if !ok {
-		return replayed, false
+		return replayed, false, nil
 	}
 	live, lookupErr := fs.sourceEntry(sourcePath)
+	if lookupErr != nil && !isEntryNotFound(lookupErr) && !strings.Contains(lookupErr.Error(), filer_pb.ErrNotFound.Error()) {
+		return nil, false, lookupErr
+	}
 	if lookupErr == nil && live != nil && committedBefore(replayed, live) {
-		return live, false
+		return live, false, nil
 	}
 	if live, movedOn := movedPast(sourcePath, live, lookupErr, replayed); movedOn {
-		return live, live == nil
+		return live, live == nil, nil
 	}
-	return replayed, false
+	return replayed, false, nil
 }
 
 // committedBefore reports whether the source committed live before replayed.

@@ -1,6 +1,7 @@
 package filersink
 
 import (
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -520,6 +521,23 @@ func TestCreateEntryWritesCurrentSourceVersion(t *testing.T) {
 				t.Fatalf("chunk %v, want %s naming %s", c, copiedChunk, tt.wantSource)
 			}
 		})
+	}
+}
+
+// A source that cannot be asked proves nothing about how old the event is, so
+// the event is retried rather than written over the destination's metadata.
+func TestCreateEntryRetriesWhenSourceLookupFails(t *testing.T) {
+	now := time.Now().Unix()
+	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+30*day)
+	replayed := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+7*day)
+	replayed.Extended[s3_constants.AmzObjectTaggingPrefix+"t"] = []byte("1")
+	unavailable := func(dir, name string) (*filer_pb.Entry, error) { return nil, errors.New("source unavailable") }
+	fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{lookupFn: unavailable})
+	if err := fs.CreateEntry("/buckets/b/o.versions/v_1", replayed, nil); err == nil {
+		t.Fatal("want the lookup error, so that the event is retried")
+	}
+	if dst.updates.Load() != 0 || dst.creates.Load() != 0 {
+		t.Fatalf("the destination must be left as it is: updates %d creates %d", dst.updates.Load(), dst.creates.Load())
 	}
 }
 
