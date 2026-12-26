@@ -57,6 +57,37 @@ func TestScheduledDetectionDistinguishesSkipFromEmptyScan(t *testing.T) {
 	}
 }
 
+// A scan that succeeds beside an item it could not read keeps that error in
+// the scheduler status, and a clean scan clears it.
+func TestScheduledDetectionKeepsThePartialScanError(t *testing.T) {
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	p.clusterContextProvider = func(context.Context) (*plugin_pb.ClusterContext, error) {
+		return &plugin_pb.ClusterContext{}, nil
+	}
+	session := newDetectorSession(p, "worker-a", "vacuum")
+	for _, scanErr := range []string{"table tb/ns/broken: invalid channel state", ""} {
+		done := make(chan struct{})
+		go func() {
+			p.runJobTypeIteration("vacuum", schedulerPolicy{DetectionTimeout: time.Second, JobTypeMaxRuntime: time.Second})
+			close(done)
+		}()
+		request := awaitDetectionRequest(t, session)
+		p.handleDetectionComplete("worker-a", &plugin_pb.DetectionComplete{
+			RequestId: request.RequestId, JobType: "vacuum", Success: true, ErrorMessage: scanErr,
+		})
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detection did not complete")
+		}
+		info := p.snapshotSchedulerDetection("vacuum")
+		require.False(t, info.lastDetectedAt.IsZero())
+		require.Equal(t, scanErr, info.lastError)
+	}
+}
+
 func TestScheduledDetectionSkipRedetectsWhenCooldownEnds(t *testing.T) {
 	const interval = 17 * time.Minute
 	for _, tc := range []struct {

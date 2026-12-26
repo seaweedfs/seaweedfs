@@ -407,6 +407,9 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		OccurredAt: timeToPtr(time.Now().UTC()),
 	})
 	r.recordSchedulerDetectionSuccess(jobType, len(proposals))
+	if scanErr := report.Complete.GetErrorMessage(); scanErr != "" {
+		r.recordSchedulerDetectionError(jobType, errors.New(scanErr))
+	}
 
 	detected := len(proposals) > 0
 
