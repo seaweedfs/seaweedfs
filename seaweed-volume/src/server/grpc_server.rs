@@ -1291,6 +1291,7 @@ impl VolumeServer for VolumeGrpcService {
                     {
                         // the write this delete undoes can still be queued here
                         vol.cancel_pending_writes(file_id.key, original_cookie);
+                        n.id = file_id.key; // the failed read can have found another needle
                         found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
                     }
                     match found {
