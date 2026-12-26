@@ -577,6 +577,33 @@ func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
 	}
 }
 
+// An SSE-S3 create given up on once an event took its name rolls its placeholder
+// back, so that the name can be created again.
+func TestInterruptedCSISSES3CreateRollsBack(t *testing.T) {
+	wfs, filer, _ := newCSISSES3TestMount(t)
+	const path = util.FullPath("/buckets/b/pvc1/ghost.txt")
+	cancel := make(chan struct{})
+	var named uint64
+	at(t, &createNamed, func(run func()) func(uint64) {
+		return func(inode uint64) { named = inode; run() }
+	}, func() {
+		wfs.inodeToPath.MovePathOf(named, path, path+".1")
+		close(cancel)
+		time.Sleep(20 * time.Millisecond) // for the context to follow
+	})
+	if code := wfs.Create(cancel, createIn(syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY), "ghost.txt", &fuse.CreateOut{}); code != fuse.EINTR {
+		t.Fatalf("create: %v, want EINTR", code)
+	}
+	if stored := filer.stored(path); stored != nil {
+		t.Fatalf("the placeholder stays on the filer: %+v", stored)
+	}
+	var out fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY), "ghost.txt", &out); code != fuse.OK {
+		t.Fatalf("create again: %v, want OK", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh})
+}
+
 // An open by the old name has read it before the rename, and has its handle when
 // the event has looked for one: that handle goes with the file.
 func TestOpenWhileALateRenameEventIsApplied(t *testing.T) {

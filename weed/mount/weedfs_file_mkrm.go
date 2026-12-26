@@ -119,8 +119,12 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		wfs.mapPbIdFromLocalToFiler(placeholder)
 	}
 
+	created := entryFullPath
 	fileHandle, openFh, existed, entryFullPath, code := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
 	if code != fuse.OK {
+		if placeholder != nil {
+			wfs.deleteSSEPlaceholder(created, inode, placeholder)
+		}
 		if dlmLock != nil {
 			dlmLock.Stop()
 		}
