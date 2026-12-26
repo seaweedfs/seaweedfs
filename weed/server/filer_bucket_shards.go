@@ -113,6 +113,10 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			return err
 		}
 		t.renewedAt = asked
+		if resp.TableVersion != version {
+			fs.logBuckets(resp.Shards, true)
+			defer fs.logBuckets(resp.Shards, false)
+		}
 		t.update(resp, asked)
 		t.refuse(false)
 		return nil
