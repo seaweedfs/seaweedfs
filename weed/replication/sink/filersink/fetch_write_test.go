@@ -658,6 +658,8 @@ type recordingFilerServer struct {
 	renames    atomic.Int32
 	lastCreate atomic.Pointer[filer_pb.Entry]
 	lastUpdate atomic.Pointer[filer_pb.Entry]
+	// lastSignatures are the signatures of the last create or update
+	lastSignatures atomic.Pointer[[]int32]
 }
 
 func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -670,12 +672,14 @@ func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *fi
 func (s *recordingFilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.creates.Add(1)
 	s.lastCreate.Store(req.Entry)
+	s.lastSignatures.Store(&req.Signatures)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 func (s *recordingFilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.updates.Add(1)
 	s.lastUpdate.Store(req.Entry)
+	s.lastSignatures.Store(&req.Signatures)
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
