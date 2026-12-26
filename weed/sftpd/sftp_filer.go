@@ -421,12 +421,12 @@ func (fs *SftpServer) removeEntry(absPath string) error {
 // renameEntry moves absPath to absTarget. Without replace an existing target
 // is an error, as SSH_FXP_RENAME requires (draft-ietf-secsh-filexfer-02 6.5).
 func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error {
-	srcEntry, err := fs.checkedEntry(absPath, "rename")
-	if err != nil {
-		return err
-	}
 	targetDir, _ := util.FullPath(absTarget).DirAndName()
 	if err := fs.checkFilePermission(targetDir, "write"); err != nil {
+		return err
+	}
+	srcEntry, err := fs.checkedEntry(absPath, "rename")
+	if err != nil {
 		return err
 	}
 	requireAbsentTarget := false
