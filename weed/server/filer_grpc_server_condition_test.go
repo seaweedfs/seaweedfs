@@ -546,3 +546,22 @@ func TestDeleteEntryKeepsAnEntryModifiedAfterTheCutoff(t *testing.T) {
 		})
 	}
 }
+
+// An entry without a ctime matches a snapshot of it from any filer: one that
+// sent the stored year-1 value, 0, or the mtime in its place.
+func TestEntryEqualWithoutCtime(t *testing.T) {
+	attr := func(ctime int64, ctimeNs int32) *filer_pb.FuseAttributes {
+		return &filer_pb.FuseAttributes{Mtime: 1_700_000_000, MtimeNs: 5, Ctime: ctime, CtimeNs: ctimeNs, FileMode: 0o644}
+	}
+	current := filer.FromPbEntry("/d", &filer_pb.Entry{Name: "f", Attributes: attr(time.Time{}.Unix(), 0)})
+	for _, sent := range []*filer_pb.FuseAttributes{attr(time.Time{}.Unix(), 0), attr(0, 0), attr(1_700_000_000, 5)} {
+		clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: &filer_pb.Entry{Name: "f", Attributes: sent}}
+		if !clauseSatisfied(clause, current) {
+			t.Errorf("a snapshot with the ctime %d does not match the entry without one", sent.Ctime)
+		}
+	}
+	clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: &filer_pb.Entry{Name: "f", Attributes: attr(1_700_000_001, 0)}}
+	if clauseSatisfied(clause, current) {
+		t.Error("a snapshot with a later ctime matches the entry without one")
+	}
+}

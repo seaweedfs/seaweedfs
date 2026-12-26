@@ -99,7 +99,14 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 		filer_pb.BeforeEntrySerialization(expected.Chunks)
 		actual := proto.Clone(current.ToProtoEntry()).(*filer_pb.Entry)
 		filer_pb.BeforeEntrySerialization(actual.Chunks)
-		return proto.Equal(filer.FromPbEntry("", actual).ToProtoEntry(), filer.FromPbEntry("", expected).ToProtoEntry())
+		// Either form of no ctime, read from any filer, is the mtime.
+		actual, expected = filer.FromPbEntry("", actual).ToProtoEntry(), filer.FromPbEntry("", expected).ToProtoEntry()
+		for _, attr := range []*filer_pb.FuseAttributes{actual.Attributes, expected.Attributes} {
+			if attr != nil {
+				attr.Ctime, attr.CtimeNs = filer.CtimeOf(attr)
+			}
+		}
+		return proto.Equal(actual, expected)
 	default:
 		// An unrecognized clause kind (e.g. from a newer client) must not be
 		// treated as satisfied, which would silently bypass the guard. Fail
