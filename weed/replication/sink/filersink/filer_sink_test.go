@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -364,6 +365,12 @@ func TestDestinationHoldsContent(t *testing.T) {
 			e.Attributes.Ctime = 200
 			return e
 		}(), srcEntry(200, "A", "B"), true},
+		// a source entry that was stored without a ctime
+		{"zero-time ctime -> skip", func() *filer_pb.Entry { e := dstEntry(200, "A", "B"); e.Attributes.Ctime = 200; return e }(), func() *filer_pb.Entry {
+			e := srcEntry(200, "A", "B")
+			e.Attributes.Ctime = time.Time{}.Unix()
+			return e
+		}(), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

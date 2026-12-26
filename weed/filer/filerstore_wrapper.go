@@ -193,6 +193,7 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
+	entry.Ctime = entry.CtimeOrMtime()
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 
 	if len(entry.HardLinkId) > 0 {
@@ -223,6 +224,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
+	entry.Ctime = entry.CtimeOrMtime()
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 
 	if len(entry.HardLinkId) > 0 {
@@ -273,6 +275,7 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
+	entry.Ctime = entry.CtimeOrMtime()
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 
 	if len(entry.HardLinkId) > 0 {

@@ -589,13 +589,9 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	out.Blocks = (out.Size + blockSize - 1) / blockSize
 	out.Mtime = uint64(entry.Attributes.Mtime)
 	out.Mtimensec = uint32(entry.Attributes.MtimeNs)
-	if entry.Attributes.Ctime != 0 {
-		out.Ctime = uint64(entry.Attributes.Ctime)
-		out.Ctimensec = uint32(entry.Attributes.CtimeNs)
-	} else {
-		out.Ctime = uint64(entry.Attributes.Mtime)
-		out.Ctimensec = uint32(entry.Attributes.MtimeNs)
-	}
+	ctime, ctimeNs := filer.CtimeOf(entry.Attributes)
+	out.Ctime = uint64(ctime)
+	out.Ctimensec = uint32(ctimeNs)
 	out.Atime = uint64(entry.Attributes.Mtime)
 	out.Atimensec = uint32(entry.Attributes.MtimeNs)
 	// In-memory atime overlay is applied by the caller via applyInMemoryAtime.
@@ -625,13 +621,9 @@ func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.E
 	out.Atimensec = uint32(entry.Attr.Mtime.Nanosecond())
 	out.Mtime = uint64(entry.Attr.Mtime.Unix())
 	out.Mtimensec = uint32(entry.Attr.Mtime.Nanosecond())
-	if !entry.Attr.Ctime.IsZero() {
-		out.Ctime = uint64(entry.Attr.Ctime.Unix())
-		out.Ctimensec = uint32(entry.Attr.Ctime.Nanosecond())
-	} else {
-		out.Ctime = uint64(entry.Attr.Mtime.Unix())
-		out.Ctimensec = uint32(entry.Attr.Mtime.Nanosecond())
-	}
+	ctime := entry.CtimeOrMtime()
+	out.Ctime = uint64(ctime.Unix())
+	out.Ctimensec = uint32(ctime.Nanosecond())
 	out.Mode = toSyscallMode(entry.Attr.Mode)
 	if entry.IsDirectory() {
 		out.Nlink = 2
@@ -793,10 +785,7 @@ func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
 	if attr == nil {
 		return false
 	}
-	sec, nsec := attr.Ctime, attr.CtimeNs
-	if sec == 0 {
-		sec, nsec = attr.Mtime, attr.MtimeNs
-	}
+	sec, nsec := filer.CtimeOf(attr)
 	return t.After(time.Unix(sec, int64(nsec)))
 }
 

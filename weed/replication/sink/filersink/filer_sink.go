@@ -878,9 +878,7 @@ func normalizedAttributes(attr *filer_pb.FuseAttributes) *filer_pb.FuseAttribute
 	if a.Atime == 0 && a.AtimeNs == 0 {
 		a.Atime, a.AtimeNs = a.Mtime, a.MtimeNs
 	}
-	if a.Ctime == 0 {
-		a.Ctime, a.CtimeNs = a.Mtime, a.MtimeNs
-	}
+	a.Ctime, a.CtimeNs = filer.CtimeOf(a)
 	return a
 }
 

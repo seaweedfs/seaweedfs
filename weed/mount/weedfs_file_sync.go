@@ -1014,8 +1014,8 @@ func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		return false
 	}
 	// A chmod or chown to the same values changes only the ctime.
-	sentSec, sentNsec := storedCtime(a)
-	if sec, nsec := storedCtime(b); sec != sentSec || nsec != sentNsec {
+	sentSec, sentNsec := filer.CtimeOf(a)
+	if sec, nsec := filer.CtimeOf(b); sec != sentSec || nsec != sentNsec {
 		return false
 	}
 	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
@@ -1024,15 +1024,6 @@ func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	// The filer stores a file's application/octet-stream as no mime.
 	mime := a.GetMime()
 	return b.GetMime() == mime || b.GetMime() == "" && mime == "application/octet-stream"
-}
-
-// storedCtime is the ctime the filer stores for attr: the one sent, or the
-// mtime when none is.
-func storedCtime(attr *filer_pb.FuseAttributes) (int64, int32) {
-	if attr.GetCtime() == 0 {
-		return attr.GetMtime(), attr.GetMtimeNs()
-	}
-	return attr.GetCtime(), attr.GetCtimeNs()
 }
 
 // expandStoredManifests returns stored with each manifest base and local lack
