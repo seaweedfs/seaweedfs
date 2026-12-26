@@ -765,27 +765,39 @@ func TestCompactionFollowsTheFilersCipher(t *testing.T) {
 			if len(files) != 1 || len(files[0].GetChunks()) == 0 {
 				t.Fatalf("got %d parquet files, want 1 with chunks", len(files))
 			}
+			var stored []byte
 			for _, chunk := range files[0].Chunks {
-				f.mu.Lock()
-				blob := f.blobs["/"+chunk.FileId]
-				f.mu.Unlock()
 				if got := len(chunk.CipherKey) > 0; got != encrypt {
 					t.Errorf("chunk at %d: has a key is %v, want %v", chunk.Offset, got, encrypt)
 				}
-				if got := !bytes.Contains(blob, []byte("value-")); chunk.Offset == 0 && got != encrypt {
-					t.Errorf("chunk at %d: encrypted on the volume server is %v, want %v", chunk.Offset, got, encrypt)
-				}
+				f.mu.Lock()
+				stored = append(stored, f.blobs["/"+chunk.FileId]...)
+				f.mu.Unlock()
+			}
+			if got := !bytes.Contains(stored, []byte("value-")); got != encrypt {
+				t.Errorf("encrypted on the volume server is %v, want %v", got, encrypt)
 			}
 
 			f.removeLogFiles()
-			if got := readParquetAtOffsets(t, client, 10); len(got) != 10 {
-				t.Errorf("read %d records back, want 10", len(got))
-			}
+			checkTenMessages(t, readParquetAtOffsets(t, client, 10))
 		})
 	}
 }
 
-// A compaction that cannot learn whether the filer encrypts writes nothing.
+func checkTenMessages(t *testing.T, got []*filer_pb.LogEntry) {
+	t.Helper()
+	if len(got) != 10 {
+		t.Fatalf("read %d records, want 10", len(got))
+	}
+	for i, entry := range got {
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) || string(entry.Data) != fmt.Sprintf("value-%d", i) {
+			t.Errorf("record %d: offset %d key %q data %q", i, entry.Offset, entry.Key, entry.Data)
+		}
+	}
+}
+
+// A compaction that cannot learn whether the filer encrypts writes nothing and
+// leaves the log files for the next run.
 func TestCompactionNeedsTheFilersConfiguration(t *testing.T) {
 	f, client := newCompactionFiler(t)
 	f.configurationErr = status.Error(codes.Unavailable, "filer is restarting")
@@ -803,4 +815,12 @@ func TestCompactionNeedsTheFilersConfiguration(t *testing.T) {
 	if files := f.parquetFiles(); len(files) != 0 {
 		t.Errorf("%d parquet files written", len(files))
 	}
+
+	f.configurationErr = nil
+	compactSchemaless(t, client)
+	if files := f.parquetFiles(); len(files) != 1 {
+		t.Fatalf("%d parquet files after the retry, want 1", len(files))
+	}
+	f.removeLogFiles()
+	checkTenMessages(t, readParquetAtOffsets(t, client, 10))
 }
