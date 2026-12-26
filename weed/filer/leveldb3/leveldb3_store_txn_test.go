@@ -304,3 +304,25 @@ func TestCommitDropsTheNameBeforeTheCount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, record, value)
 }
+
+// A name written over in another bucket does not start a second record of a
+// file whose record is in its bucket.
+func TestLinkRecordStaysInItsBucket(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := newLinkingFiler(t, store)
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
+
+	require.Error(t, f.Store.InsertEntry(ctx, linkedName("/buckets/y/b", id, 2)))
+	_, err := store.dbs["y"].Get(id, nil)
+	require.Error(t, err)
+	bucket, err := store.dbs[DEFAULT].Get(linkBucketKey(id), nil)
+	require.NoError(t, err)
+	require.Equal(t, "x", string(bucket))
+	_, err = f.FindEntry(ctx, "/buckets/y/b")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	entry, err := f.FindEntry(ctx, "/buckets/x/a")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
+}
