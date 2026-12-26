@@ -108,7 +108,7 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	if err := ms.leadBucketShards(); err != nil {
 		return nil, err
 	}
-	if ms.Topo.BucketShards.Table() == nil {
+	if ms.Topo.BucketShards.Version() == 0 {
 		if err := ms.checkMastersKeepBucketShards(ctx); err != nil {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -165,7 +165,10 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	defer ms.bucketLeases.change.Unlock()
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
-	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version != req.TableVersion {
+	if ms.Topo.BucketShards.Version() == req.TableVersion {
+		return resp, nil
+	}
+	if table := ms.Topo.BucketShards.Table(); table != nil {
 		resp.TableVersion = table.Version
 		for _, s := range table.Shards {
 			if s.FilerGroup == req.FilerGroup {

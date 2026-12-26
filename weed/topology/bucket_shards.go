@@ -57,6 +57,12 @@ func (t *BucketShards) Get(filerGroup, bucket string) (BucketShard, bool) {
 	return s.clone(), found
 }
 
+func (t *BucketShards) Version() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.version
+}
+
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
