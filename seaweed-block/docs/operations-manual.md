@@ -833,8 +833,10 @@ with the same request id, again.
 One snapshot delete per volume at a time: a second delete answers `layout_busy` (`layout: another transaction is
 open`, retryable, exit 1) until the first one's cleaning pass (up to `--chunk-maintenance-interval`, 1 h). Keep retrying it with the same request id.
 
-**Delete a named volume's snapshot.** The holder lists a named volume's snapshots. Each entry's `headGen` is the value
-that `--gen` takes:
+**Delete a named volume's snapshot.** Both the list and the delete below go to the holder's `/chunk/` routes. They are
+off by default: start the holder with `--status-addr` and `--chunk-control-endpoint`, on loopback (the routes carry no
+authentication). Without the second flag the list answers 404. The holder lists a named volume's snapshots. Each
+entry's `headGen` is the value that `--gen` takes:
 
 ```sh
 curl -s "http://STATUS_ADDR/chunk/snapshots?volume=NAME"
