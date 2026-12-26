@@ -55,6 +55,11 @@ func TestRaftPeerAddedUnderItsFormerName(t *testing.T) {
 			add("127.0.0.1:9333", "127.0.0.1:9334", "127.0.0.1:9335")
 		}, []string{b, c}},
 		{"a master the leader admitted", func() { add("127.0.0.1:9336") }, []string{b, c, "127.0.0.1:9336"}},
+		{"one admitted with an address of its own", func() {
+			if err := s.raftServer.AddPeer("127.0.0.1:9334", "127.0.0.1:29334"); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"127.0.0.1:9334", b, c, "127.0.0.1:9336"}},
 	} {
 		step.do()
 		got := s.Peers()
