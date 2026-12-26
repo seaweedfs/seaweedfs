@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -57,8 +58,12 @@ func (m *shardMaster) set(version uint64, owner pb.ServerAddress, leaseMs int64)
 }
 
 func newShardTestFiler(t *testing.T, master pb.ServerAddress) *FilerServer {
+	return newShardTestFilerOn(t, master, newRenameTestStore())
+}
+
+func newShardTestFilerOn(t *testing.T, master pb.ServerAddress, store filer.FilerStore) *FilerServer {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
-	fs := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore()), grpcDialOption: dialOption, entryLockTable: util.NewLockTable[util.FullPath]()}
+	fs := &FilerServer{filer: newRenameTestFiler(t, store), grpcDialOption: dialOption, entryLockTable: util.NewLockTable[util.FullPath]()}
 	fs.filer.DirBucketsPath = "/buckets"
 	fs.filer.MasterClient = wdclient.NewMasterClient(dialOption, "", cluster.FilerType, "", "", "",
 		*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": master}))
@@ -378,4 +383,34 @@ func TestOwnerIsAskedAsAFiler(t *testing.T) {
 	for _, token := range owner.tokens {
 		require.True(t, strings.HasPrefix(token, "Bearer ") && token != "Bearer caller", token)
 	}
+}
+
+func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
+	master := &shardMaster{leaseMs: 10_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	id := filer.NewHardLinkId()
+	var filers []*FilerServer
+	for i, record := range []string{"", "old", "new"} {
+		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
+		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), id, []byte(record+"record")))
+		filers = append(filers, fs)
+	}
+	asked, old, next := filers[0], filers[1], filers[2]
+	master.set(1, old.option.Host, 10_000)
+	require.NoError(t, asked.renewBucketLease(ctx))
+	value, err := asked.linkRecordAtOwner(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "oldrecord", string(value))
+
+	master.set(2, next.option.Host, 10_000)
+	require.NoError(t, old.renewBucketLease(ctx))
+	value, err = asked.linkRecordAtOwner(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "newrecord", string(value))
+
+	_, err = old.KvGet(withIncomingShardVersion(ctx, "0"), &filer_pb.KvGetRequest{Key: id})
+	require.True(t, filer_pb.IsNotWriteOwner(err), "%v", err)
 }

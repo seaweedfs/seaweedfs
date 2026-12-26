@@ -346,12 +346,11 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 		return nil, err
 	}
 	shard, _, _ := fs.bucketShards.get(bucket)
-	isHere := pb.ServerAddress(shard.GetOwner()).Equals(fs.option.Host)
-	if _, isForwarded := forwardedShardVersion(ctx); isForwarded && !isHere {
+	if _, isForwarded := forwardedShardVersion(ctx); isForwarded && shard == nil {
 		return nil, filer.ErrKvNotFound
 	}
-	if isHere {
-		var value []byte
+	var value []byte
+	if bucket != "" {
 		err = fs.atBucketOwner(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(bucket), func() (err error) {
 			value, err = fs.filer.Store.KvGet(ctx, key)
 			return err
@@ -364,19 +363,8 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 		})
 		return value, err
 	}
-	if bucket != "" && shard == nil {
-		return fs.filer.Store.KvGet(ctx, key)
-	}
-	owners := fs.bucketShards.owners()
-	if shard != nil {
-		owners = []pb.ServerAddress{pb.ServerAddress(shard.Owner)}
-	}
-	value, err := fs.linkRecordElsewhere(ctx, key, owners)
-	if len(value) > 0 || shard != nil {
-		if err == nil && len(value) == 0 {
-			err = filer.ErrKvNotFound
-		}
-		return value, err
+	if value, err = fs.linkRecordElsewhere(withForwardedShardVersion(ctx, 0), key, fs.bucketShards.owners()); len(value) > 0 {
+		return value, nil
 	}
 	value, localErr := fs.filer.Store.KvGet(ctx, key)
 	if err != nil && errors.Is(localErr, filer.ErrKvNotFound) {
@@ -394,7 +382,7 @@ func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte, owne
 			continue
 		}
 		askErr := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvGet(withForwardedShardVersion(fs.peerContext(ctx), 0), &filer_pb.KvGetRequest{Key: key})
+			resp, err := client.KvGet(fs.peerContext(ctx), &filer_pb.KvGetRequest{Key: key})
 			value = resp.GetValue()
 			if err == nil && resp.GetError() != "" {
 				err = errors.New(resp.Error)
