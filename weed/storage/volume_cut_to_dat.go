@@ -41,15 +41,15 @@ func (v *Volume) wholeParts(indexFile *os.File) (idxSize, datSize int64, lastApp
 	if _, err = v.DataBackend.ReadAt(tail, start); err != nil && err != io.EOF {
 		return 0, 0, 0, err
 	}
-	datSize = fileSize
-	if tail = bytes.TrimRight(tail, "\x00"); len(tail) > 0 {
-		// A whole record can end in zeros, too: its padding, and the last bytes of
-		// the time before that.
-		end := start + int64(len(tail))
-		end += (NeedlePaddingSize-end%NeedlePaddingSize)%NeedlePaddingSize + NeedlePaddingSize
-		if end < fileSize {
-			datSize = end
-		}
+	if tail = bytes.TrimRight(tail, "\x00"); len(tail) == 0 {
+		return 0, 0, 0, fmt.Errorf("volume %d: the .dat ends in more than %d bytes of zeros", v.Id, maxZeroTail)
+	}
+	// A whole record can end in zeros, too: its padding, and the last bytes of
+	// the time before that.
+	end := start + int64(len(tail))
+	end += (NeedlePaddingSize-end%NeedlePaddingSize)%NeedlePaddingSize + NeedlePaddingSize
+	if datSize = fileSize; end < fileSize {
+		datSize = end
 	}
 
 	stat, err := indexFile.Stat()

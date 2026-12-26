@@ -244,7 +244,7 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 		"too many zeros": {func(dat, _ string) {
 			stat, _ := os.Stat(dat)
 			resize(dat, stat.Size()+maxZeroTail)
-		}, nil, false},
+		}, nil, true},
 		"too long": {func(dat, _ string) { resize(dat, int64(types.MaxPossibleVolumeSize)+8) }, nil, true},
 		"version 2": {func(dat, _ string) {
 			tornRecord(dat, "")
@@ -301,6 +301,25 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 			c.ours.tmpNm = nil
 			c.ours.isCompactionInProgress.Store(false) // Close waits for that
 		})
+	}
+}
+
+// More zeros than a power loss leaves are other damage, even with a row past them.
+func TestCutIndexToDatLeavesTooManyZeros(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	whole, _, _ := c.ours.DataBackend.GetStat()
+	c.write(2, strings.Repeat("x", 2*maxZeroTail), c.ours)
+	c.tear(func(dat, _ string) {
+		resize(dat, whole)
+		resize(dat, whole+maxZeroTail+4096)
+	})
+	idx, _ := os.Stat(c.ours.FileName(".idx"))
+	if cut, err := c.ours.CutIndexToDat(); cut != 0 || err == nil || !c.ours.IsReadOnly() {
+		t.Errorf("cut %d rows, %v, read-only %v", cut, err, c.ours.IsReadOnly())
+	}
+	if after, _ := os.Stat(c.ours.FileName(".idx")); after.Size() != idx.Size() {
+		t.Errorf("the .idx had %d bytes, now %d", idx.Size(), after.Size())
 	}
 }
 
