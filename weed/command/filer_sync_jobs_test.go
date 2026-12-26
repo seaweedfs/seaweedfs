@@ -267,6 +267,24 @@ func TestRenameConflict(t *testing.T) {
 }
 
 // TestActiveRenameConflict verifies that an active rename job registers both paths.
+func TestActiveRenameWithOmittedParentConflict(t *testing.T) {
+	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
+	p := NewMetadataProcessor(noop, 100, 0)
+
+	rename := makeRenameResp("/dir1", "old.txt", "", "new.txt", false, 1)
+	path, newPath, kind := extractJobInfo(rename)
+	if newPath != "/dir1/new.txt" {
+		t.Fatalf("newPath = %q, want /dir1/new.txt", newPath)
+	}
+	p.activeJobTs[rename.TsNs] = 1
+	p.addPathToIndex(path, kind)
+	p.addPathToIndex(newPath, kind)
+
+	if !p.conflictsWith(makeResp("/dir1", "new.txt", false, 2, true)) {
+		t.Error("expected conflict at rename destination in the source directory")
+	}
+}
+
 func TestActiveRenameConflict(t *testing.T) {
 	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
 	p := NewMetadataProcessor(noop, 100, 0)
