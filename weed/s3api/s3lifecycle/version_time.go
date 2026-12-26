@@ -23,8 +23,8 @@ func CompareVersionIds(a, b string) int {
 	if b == "null" {
 		return -1
 	}
-	aIsNew := isNewFormatVersionId(a)
-	bIsNew := isNewFormatVersionId(b)
+	aIsNew := IsInvertedVersionID(a)
+	bIsNew := IsInvertedVersionID(b)
 	if aIsNew == bIsNew {
 		// Same format. New format (inverted timestamps) sorts smaller=newer
 		// lexicographically; old format sorts smaller=older.
@@ -50,7 +50,8 @@ func CompareVersionIds(a, b string) int {
 	return 0
 }
 
-func isNewFormatVersionId(versionId string) bool {
+// IsInvertedVersionID reports whether newer IDs in this format sort first.
+func IsInvertedVersionID(versionId string) bool {
 	if len(versionId) < 16 || versionId == "null" {
 		return false
 	}

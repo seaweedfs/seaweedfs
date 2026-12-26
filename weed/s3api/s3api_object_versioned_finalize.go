@@ -39,6 +39,11 @@ func (s3a *S3ApiServer) objectWriteOwner(bucket, object string) pb.ServerAddress
 func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInvertedFormat bool, excludeName string, demote bool) *filer_pb.ObjectMutation {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	vdir, vname := util.FullPath(versionsPath).DirAndName()
+	// An older owner picks the last name for a legacy write. Keep v_null
+	// out of that scan too. A guarded delete supplies its own exclusion.
+	if !useInvertedFormat && excludeName == "" {
+		excludeName = s3a.getVersionFileName("null")
+	}
 	rc := &filer_pb.Recompute{
 		ScanDir: versionsPath,
 		// Inverted ids sort newest-first, so the newest is the first ascending

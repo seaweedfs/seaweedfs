@@ -2648,7 +2648,11 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	normalizedObject := removeDuplicateSlashes(object)
 
 	// Check if .versions directory exists to determine format
-	useInvertedFormat := s3a.getVersionIdFormat(bucket, normalizedObject)
+	useInvertedFormat, err := s3a.getVersionIdFormat(bucket, normalizedObject)
+	if err != nil {
+		glog.Errorf("putVersionedObject: %v", err)
+		return "", "", s3err.ErrInternalError, SSEResponseMetadata{}
+	}
 
 	// Generate version ID using the appropriate format
 	versionId = generateVersionId(useInvertedFormat)

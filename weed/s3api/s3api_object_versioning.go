@@ -249,7 +249,10 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard,
 	cleanObject := strings.TrimPrefix(object, "/")
 
 	// Check if .versions directory exists to determine format
-	useInvertedFormat := s3a.getVersionIdFormat(bucket, cleanObject)
+	useInvertedFormat, formatErr := s3a.getVersionIdFormat(bucket, cleanObject)
+	if formatErr != nil {
+		return "", 0, formatErr
+	}
 	versionId := generateVersionId(useInvertedFormat)
 
 	glog.V(2).Infof("createDeleteMarker: creating delete marker %s for %s/%s (inverted=%v)", versionId, bucket, object, useInvertedFormat)

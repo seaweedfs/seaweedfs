@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -1497,12 +1498,10 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 }
 
 // applyRecomputeLatest re-derives the pointer entry (m.Directory/m.Name) from the
-// current contents of recompute.scan_dir, under the transaction's lock. It is
-// mechanical: pick the child that sorts last (descending) or first by name, copy
-// the mapped extended keys from it into the pointer, and store its name under
-// name_to_key. When the scanned directory is empty the pointer keys are cleared.
-// The caller, which knows the versioning scheme, supplies the direction and the
-// key mappings. A missing pointer entry is a no-op (idempotent on replay).
+// current contents of recompute.scan_dir, under the transaction's lock.
+// Normally the caller chooses the last (descending) or first child by name.
+// S3 writes may encounter a null marker or mixed timestamp formats.
+// A missing pointer entry is a no-op (idempotent on replay).
 func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32) (func(), error) {
 	rc := m.Recompute
 	if rc == nil {
@@ -1543,14 +1542,31 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	// With an exclusion, the first child may have to be skipped.
 	dir := util.FullPath(rc.ScanDir)
 	ordered := fs.filer.ListsInNameOrder(dir)
+	s3Versions := rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey
+	// A legacy write may exclude v_null to work with name-only owners.
+	// Unlike a guarded delete it retains and demotes the excluded marker.
+	retainMarker := s3Versions && rc.ExcludeName == "v_null" && rc.OnlyIfCurrentName == ""
 	limit := int64(math.MaxInt32)
 	if ordered && !rc.Descending && rc.ExcludeName == "" {
 		limit = 1
 	}
 	var chosen *filer.Entry
-	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
+	var chosenID string
+	visit := func(entry *filer.Entry) (bool, error) {
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
 			return true, nil
+		}
+		if s3Versions {
+			id, ok := strings.CutPrefix(entry.Name(), "v_")
+			if !ok || id == "" || entry.IsDirectory() {
+				return true, nil
+			}
+			if chosen == nil || s3lifecycle.CompareVersionIds(id, chosenID) < 0 {
+				chosen, chosenID = entry, id
+			}
+			// All raw IDs precede all inverted IDs. The first inverted ID
+			// is the newest of its group, even in a mixed history.
+			return !ordered || !s3lifecycle.IsInvertedVersionID(id), nil
 		}
 		if ordered {
 			chosen = entry
@@ -1562,9 +1578,17 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			chosen = entry
 		}
 		return true, nil
-	})
-	if listErr != nil {
-		return nil, listErr
+	}
+	last, err := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", visit)
+	if err != nil {
+		return nil, err
+	}
+	// An inverted write normally needs just one entry. Continue past a
+	// legacy prefix or an unrelated child that sorted before the versions.
+	if s3Versions && limit == 1 && last != "" && !s3lifecycle.IsInvertedVersionID(chosenID) {
+		if _, err := fs.filer.StreamListDirectoryEntries(ctx, dir, last, false, math.MaxInt32, "", "", "", visit); err != nil {
+			return nil, err
+		}
 	}
 
 	cleared := []string{rc.NameToKey, rc.SizeToKey, rc.MtimeToKey}
@@ -1626,7 +1650,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	var stampErr error
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName && priorName != rc.ExcludeName {
+	if rc.DemoteKey != "" && priorName != "" && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
 		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
@@ -1661,9 +1685,10 @@ func (fs *FilerServer) tryLockEntry(intention string, path util.FullPath) (unloc
 // version is not overwritten. The transaction's locks are held here, so the lock
 // is only tried; when a writer holds it, the returned func waits for it after
 // the transaction unlocks and applies the change while the pointer still names
-// latest, the version this transaction made current. Once the pointer has moved
-// on, it only drops a stamp older than this transaction, which predates the
-// version's latest move; lifecycle then ages the version from its successor.
+// latest, the version this transaction made current, keeping a newer stamp from
+// a later demotion. Once the pointer has moved on, it only drops a stamp older
+// than this transaction, which predates the version's latest move; lifecycle
+// then ages the version from its successor.
 func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.FullPath, rc *filer_pb.Recompute, name string, value []byte, latest string, fromOtherCluster bool, signatures []int32) (retry func(), err error) {
 	path := util.NewFullPath(rc.ScanDir, name)
 	if unlock, acquired := fs.tryLockEntry("RecomputeLatest", path); acquired {
@@ -1678,12 +1703,17 @@ func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.Full
 		if err != nil {
 			return
 		}
+		entry, err := fs.filer.FindEntry(ctx, path)
+		if err != nil {
+			return
+		}
 		if string(pointer.Extended[rc.NameToKey]) != latest {
-			entry, err := fs.filer.FindEntry(ctx, path)
-			if err != nil || !demoteStampBefore(entry.Extended[rc.DemoteKey], rc.DemoteValue) {
+			if !demoteStampBefore(entry.Extended[rc.DemoteKey], rc.DemoteValue) {
 				return
 			}
 			value = nil
+		} else if value != nil && demoteStampBefore(value, entry.Extended[rc.DemoteKey]) {
+			return
 		}
 		if err := fs.patchDemoteStamp(ctx, path, rc.DemoteKey, value, fromOtherCluster, signatures); err != nil {
 			glog.WarningfCtx(ctx, "recompute %s: update %s on %s: %v", pointerPath, rc.DemoteKey, path, err)

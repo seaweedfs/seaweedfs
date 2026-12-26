@@ -2,13 +2,16 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -65,6 +68,137 @@ func TestRecomputeLatestEmitsPointerUpdateEvent(t *testing.T) {
 	}
 	if e.notification.OldEntry != nil && len(e.notification.OldEntry.Extended["latest-vid"]) != 0 {
 		t.Fatalf("event old entry already had pointer: %+v", e.notification.OldEntry)
+	}
+}
+
+// A previous PUT that left v_null current may already have introduced a
+// raw timestamp alongside inverted IDs. Neither lexical extreme is newest.
+func TestRecomputeLatestAfterNullMarker(t *testing.T) {
+	t.Run("older gateway", func(t *testing.T) { checkResumedVersion(t, true, "") })
+	t.Run("legacy write", func(t *testing.T) { checkResumedVersion(t, true, "v_null") })
+	t.Run("inverted write with legacy prefix", func(t *testing.T) { checkResumedVersion(t, false, "") })
+}
+
+func checkResumedVersion(t *testing.T, descending bool, exclude string) {
+	t.Helper()
+	const dir = "/buckets/b/obj.versions"
+	const newest = "v_19000000000000000000000000000001"
+	const older = "v_68000000000000000000000000000002"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	store := newRenameTestStore()
+	pointer := newDirectoryEntry(dir, 10)
+	pointer.Extended = map[string][]byte{key: []byte("v_null")}
+	store.entries[dir] = pointer
+	for i, name := range []string{"v_null", older, newest, "v_17000000000000000000000000000003"} {
+		store.entries[dir+"/"+name] = newFileEntry(dir+"/"+name, uint64(i+11))
+	}
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	m := &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{
+			ScanDir: dir, Descending: descending, NameToKey: key, ExcludeName: exclude,
+			DemoteKey: "noncurrent-since", DemoteValue: []byte("999"),
+		},
+	}
+	if _, err := server.applyObjectMutation(t.Context(), m, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(findTestEntry(t, store, dir).Extended[key]); got != newest {
+		t.Fatalf("latest = %q, want %q", got, newest)
+	}
+	if got := string(findTestEntry(t, store, dir+"/v_null").Extended["noncurrent-since"]); got != "999" {
+		t.Fatalf("null marker noncurrent-since = %q, want 999", got)
+	}
+}
+
+type versionListStore struct {
+	*renameTestStore
+	limits []int64
+}
+
+func (s *versionListStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, inclusive bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
+	s.limits = append(s.limits, limit)
+	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dir, start, inclusive, limit, prefix, each)
+}
+
+func TestRecomputeLatestInvertedAfterNullMarker(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	const latest = "v_68000000000000000000000000000001"
+	store := &versionListStore{renameTestStore: newRenameTestStore()}
+	store.entries[dir] = newDirectoryEntry(dir, 10)
+	for i, name := range []string{"v_null", latest, "v_69000000000000000000000000000002"} {
+		store.entries[dir+"/"+name] = newFileEntry(dir+"/"+name, uint64(i+11))
+	}
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	m := &filer_pb.ObjectMutation{
+		Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+		Recompute: &filer_pb.Recompute{ScanDir: dir, NameToKey: key},
+	}
+	for _, extraChild := range []bool{false, true} {
+		store.entries[dir].Extended = map[string][]byte{key: []byte("v_null")}
+		if extraChild {
+			store.entries[dir+"/0"] = newDirectoryEntry(dir+"/0", 14)
+		}
+		if _, err := server.applyObjectMutation(t.Context(), m, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(findTestEntry(t, store.renameTestStore, dir).Extended[key]); got != latest {
+			t.Fatalf("extra child %t: latest = %q, want %q", extraChild, got, latest)
+		}
+		if !extraChild && (len(store.limits) != 1 || store.limits[0] != 1) {
+			t.Fatalf("ordered listing limits = %v, want [1]", store.limits)
+		}
+	}
+}
+
+// Match the off-ring selector: numbered versions outrank a null marker,
+// even one created after A. Only promote it once all numbered versions go.
+func TestRecomputeLatestDeleteAcrossNullMarker(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			const dir = "/buckets/b/obj.versions"
+			const key = s3_constants.ExtLatestVersionFileNameKey
+			markerTime := time.Unix(1700000000, 500)
+			version := func(delta int64) string {
+				ts := markerTime.UnixNano() + delta
+				if !legacy {
+					ts = math.MaxInt64 - ts
+				}
+				return fmt.Sprintf("v_%016x%016x", ts, 0)
+			}
+			a, b, c := version(-100), version(100), version(200)
+			store := newRenameTestStore()
+			pointer := newDirectoryEntry(dir, 10)
+			pointer.Extended = map[string][]byte{key: []byte(c)}
+			store.entries[dir] = pointer
+			for i, name := range []string{a, "v_null", b, c} {
+				store.entries[dir+"/"+name] = newFileEntry(dir+"/"+name, uint64(i+11))
+			}
+			store.entries[dir+"/v_null"].Attr.Mtime = markerTime
+			swapNotificationQueue(t, &captureQueue{})
+			server := &FilerServer{filer: newRenameTestFiler(t, store)}
+			for _, step := range []struct{ remove, want string }{{c, b}, {b, a}, {a, "v_null"}} {
+				m := &filer_pb.ObjectMutation{
+					Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+					Recompute: &filer_pb.Recompute{
+						ScanDir: dir, Descending: legacy, NameToKey: key,
+						ExcludeName: step.remove, OnlyIfCurrentName: step.remove,
+					},
+				}
+				if _, err := server.applyObjectMutation(t.Context(), m, false, nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := string(findTestEntry(t, store, dir).Extended[key]); got != step.want {
+					t.Fatalf("after removing %s, latest = %q, want %q", step.remove, got, step.want)
+				}
+				delete(store.entries, dir+"/"+step.remove)
+			}
+		})
 	}
 }
 
@@ -343,8 +477,8 @@ func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
 
 // The displaced version is likewise stamped after the holder releases it, so a
 // stale stamp it carries cannot stand for the new noncurrent period. Once the
-// pointer has moved on, a stamp from before this move is dropped, and a newer
-// one from a later demotion stays.
+// pointer has moved on, a stamp from before this move is dropped. A newer stamp
+// from a later demotion stays either way.
 func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -356,6 +490,7 @@ func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 		{name: "current again", pointerTo: "v_100", wantStamp: ""},
 		{name: "pointer moved on", pointerTo: "v_300", wantStamp: ""},
 		{name: "demoted again", pointerTo: "v_300", laterStamp: "1500", wantStamp: "1500"},
+		{name: "demoted again to the same winner", laterStamp: "1500", wantStamp: "1500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRenameTestStore()
