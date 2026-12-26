@@ -28,7 +28,7 @@ import (
 //	baseEntry                   crosses: the filer state last acknowledged, merges judge events by it.
 //	entryVersionTsNs/Signature  crosses: events at or below it must not roll the entry back.
 //	renamedTsNs                 crosses: events from before the rename can still come.
-//	savedDir, savedName         crosses: the path of a handle whose inode was forgotten.
+//	savedPath                   crosses: the path of a handle whose inode was forgotten.
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
@@ -171,14 +171,18 @@ func compareU64(a, b uint64) int {
 
 func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) error {
 	for _, fh := range handles {
+		var savedDir, savedName string
+		if saved := fh.lastKnownPath(); saved != "" {
+			savedDir, savedName = saved.DirAndName()
+		}
 		rec := &hpb.FileHandle{
 			Fh:                  uint64(fh.fh),
 			Inode:               fh.inode,
 			Counter:             fh.counter,
 			VersionTsNs:         fh.entryVersionTsNs.Load(),
 			VersionSignature:    fh.entryVersionSignature.Load(),
-			SavedDir:            fh.savedDir,
-			SavedName:           fh.savedName,
+			SavedDir:            savedDir,
+			SavedName:           savedName,
 			IsDeleted:           fh.isDeleted,
 			DeleteEpoch:         fh.deleteEpoch,
 			IsRenamed:           fh.isRenamed.Load(),
@@ -345,7 +349,10 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 		fh.fhs[FileHandleId(o.Fh)] = o.Append
 		fh.takenOver[FileHandleId(o.Fh)] = true
 	}
-	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
+	if rec.SavedName != "" {
+		saved := util.FullPath(rec.SavedDir).Child(rec.SavedName)
+		fh.savedPath.Store(&saved)
+	}
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch
 	fh.isRenamed.Store(rec.IsRenamed)
 	fh.openedToWrite.Store(time.Now().UnixNano())

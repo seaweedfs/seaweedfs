@@ -53,8 +53,8 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 // This enables close() to return immediately for small file workloads (e.g., rsync),
 // while the actual I/O happens concurrently in the background.
 func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
-	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isRenamed=%v",
-		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata.Load(), fh.isRenamed.Load())
+	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s dirtyMetadata=%v isRenamed=%v",
+		fh.inode, fh.fh, fh.lastKnownPath(), fh.dirtyMetadata.Load(), fh.isRenamed.Load())
 
 	// Phase 1: Flush dirty pages — seals writable chunks, uploads to volume servers, and waits.
 	// Writeback uploads retry transient errors until they succeed, so a failure here
@@ -75,7 +75,7 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// lock instead: a retry at the filer may still settle it.
 		if wfs.handleDeleted(fh) {
 			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
-		} else if savedPath := util.FullPath(fh.savedDir).Child(fh.savedName); !fh.unpublishedCreate() && !wfs.savedPathOwned(fh, savedPath) &&
+		} else if savedPath := fh.lastKnownPath(); !fh.unpublishedCreate() && !wfs.savedPathOwned(fh, savedPath) &&
 			!wfs.refreshLinkedHandle(fh, fh.baseEntry.Load().GetHardLinkId()) && len(fh.baseEntry.Load().GetHardLinkId()) == 0 {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
@@ -88,8 +88,8 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 			// A hard-linked file goes on under a name its inode still has.
 			// It can live on under one not known here as well: its flush is
 			// then refused and retained, too.
-			glog.V(3).Infof("completeAsyncFlush inode %d: saved path %s/%s no longer maps to this inode, skipping metadata flush",
-				fh.inode, fh.savedDir, fh.savedName)
+			glog.V(3).Infof("completeAsyncFlush inode %d: saved path %s no longer maps to this inode, skipping metadata flush",
+				fh.inode, savedPath)
 		} else {
 			// Resolve the current path for metadata flush.
 			//
@@ -101,13 +101,8 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 			//
 			// Forget does NOT mean the file was deleted — it only means
 			// the kernel evicted its cache entry.
-			dir, name := fh.savedDir, fh.savedName
-			fileFullPath := util.FullPath(dir).Child(name)
-
-			if resolvedPath, status := wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK {
-				dir, name = resolvedPath.DirAndName()
-				fileFullPath = resolvedPath
-			}
+			fileFullPath := fh.FullPath()
+			dir, name := fileFullPath.DirAndName()
 
 			if err := wfs.flushMetadataWithRetry(fh, dir, name, fileFullPath); err != nil {
 				// close already returned. Do not discard the only pending

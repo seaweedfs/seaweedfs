@@ -1958,7 +1958,7 @@ func TestLookupAheadOfPeerEventMovesOpenHandle(t *testing.T) {
 			if fh.isDeleted {
 				t.Fatal("the handle of a file that still has a name is marked deleted")
 			}
-			if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != "/final" {
+			if saved := fh.lastKnownPath(); saved != "/final" {
 				t.Fatalf("without the table the handle would publish to %s, want /final", saved)
 			}
 			if got := wfs.readAuth.paths[linkHandleChunk(1, 0).GetFileIdString()]; got != "/final" {

@@ -674,7 +674,7 @@ func TestLocalRenameKeepsTheNameOfALaterPeerRename(t *testing.T) {
 
 	wfs.moveRenamedLocally("/dir/a", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: attributes}}, 0, "", nil, 1550)
 
-	if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != "/dir/c" {
+	if saved := fh.lastKnownPath(); saved != "/dir/c" {
 		t.Errorf("the handle publishes at %q, want /dir/c", saved)
 	}
 }

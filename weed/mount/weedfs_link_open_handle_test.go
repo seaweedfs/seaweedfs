@@ -1162,7 +1162,7 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 				if got := fh.FullPath(); got != util.FullPath("/"+kept) {
 					t.Fatalf("the handle is at %s, want /%s", got, kept)
 				}
-				if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != util.FullPath("/"+kept) {
+				if saved := fh.lastKnownPath(); saved != util.FullPath("/"+kept) {
 					t.Fatalf("without the table the handle would publish to %s, want /%s", saved, kept)
 				}
 				if got := wfs.readAuth.paths[linkHandleChunk(1, 0).GetFileIdString()]; got != util.FullPath("/"+kept) {
