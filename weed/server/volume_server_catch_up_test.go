@@ -293,6 +293,43 @@ func TestReplicaCatchUpWaitsUntilWritable(t *testing.T) {
 	expectCatchUpNeedles(t, vs, upTo(20)...)
 }
 
+// A power loss left the .idx longer than the .dat, so the volume loads read-only.
+func TestReplicaCatchUpCutsTheIndex(t *testing.T) {
+	for name, ago := range map[string]time.Duration{"just now": 0, "long ago": time.Hour} {
+		t.Run(name, func(t *testing.T) { testReplicaCatchUpCutsTheIndex(t, ago) })
+	}
+}
+
+func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration) {
+	vs, peer := newCatchUpServers(t, 11)
+	last := vs.store.GetVolume(catchUpTestVid).LastAppendAtNs()
+	writeTailTestNeedle(t, vs.store, catchUpTestVid, 12, 9, []byte("needle 12"))
+	dat := vs.store.GetVolume(catchUpTestVid).FileName(".dat")
+	stat, err := os.Stat(dat)
+	if err = errors.Join(err, vs.store.UnmountVolume(catchUpTestVid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Truncate(dat, stat.Size()-8), vs.store.MountVolume(catchUpTestVid, nil)); err != nil {
+		t.Fatal(err)
+	}
+	c, tasks := newReplicaCatchUp(vs)
+	if since := startOf(tasks); since != last {
+		t.Errorf("starts from %d, want %d", since, last)
+	}
+	tasks[0].disk.Newest += uint64(ago)
+	readOnly := func(want bool) {
+		t.Helper()
+		if got := vs.store.GetVolume(catchUpTestVid).IsReadOnly(); got != want {
+			t.Errorf("read-only: %v, want %v", got, want)
+		}
+	}
+	peer.knownAt.Store(2)
+	tasks = tryCatchUp(t, c, tasks, 11, "another replica is not up")
+	readOnly(true)
+	tryCatchUp(t, c, tasks, 20, "")
+	readOnly(false)
+}
+
 // tryCatchUp returns the tasks left, which is to be for that reason, and expects
 // the needles up to last.
 func tryCatchUp(t *testing.T, c *replicaCatchUp, tasks []*catchUpTask, last uint64, why string) []*catchUpTask {

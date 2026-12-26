@@ -332,9 +332,14 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		// capactiy overloading.
 		if !v.HasRemoteFile() {
 			glog.V(2).Infof("checking volume data integrity for volume %d", v.Id)
-			if v.lastAppendAtNs, err = CheckVolumeDataIntegrity(v, indexFile); err != nil {
+			v.lastAppendAtNs, err = CheckVolumeDataIntegrity(v, indexFile)
+			v.readOnlyByCheck = err != nil && !v.noWriteOrDelete && !v.noWriteCanDelete
+			if err != nil {
 				v.noWriteOrDelete = true
 				glog.V(0).Infof("volumeDataIntegrityChecking failed %v", err)
+				if _, _, last, lastErr := v.wholeParts(indexFile); lastErr == nil {
+					v.lastAppendAtNs = last
+				}
 			}
 			if !v.keepLastModifiedTsOnLoad {
 				v.recoverLastModifiedTs(indexFile)

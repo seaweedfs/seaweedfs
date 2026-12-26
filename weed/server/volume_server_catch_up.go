@@ -216,12 +216,20 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, peer p
 	if last > t.disk.Newest && file.DatFileTimestampSeconds < (last-min(last, uint64(catchUpRecent)))/uint64(time.Second) {
 		last = recent // no write there was that late, so the clock was wrong here
 	}
-	// Older writes are on disk, so an idle volume has lost none.
-	if last < recent && file.DatFileTimestampSeconds < recent/uint64(time.Second) {
+	// Older writes are on disk, so an idle volume has lost none, unless an
+	// earlier power loss left the ends of its files not to match.
+	if last < recent && file.DatFileTimestampSeconds < recent/uint64(time.Second) && !t.volume.ReadOnlyByCheck() {
 		return nil
 	}
 	if err := c.vs.CheckMaintenanceMode(); err != nil {
 		return err
+	}
+	if t.volume.IsReadOnly() {
+		// Rows in the .idx for records that a power loss took are of no use: the
+		// other replica has those.
+		if _, err := t.volume.CutIndexToDat(); err != nil {
+			return err
+		}
 	}
 	if t.volume.IsReadOnly() {
 		if !errors.Is(t.err, storage.ErrorReadOnly) { // log it once

@@ -1153,6 +1153,7 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 	}
 	prevNoWriteOrDelete := v.noWriteOrDelete
 	prevNoWriteCanDelete := v.noWriteCanDelete
+	v.readOnlyByCheck = false
 	v.noWriteOrDelete = !canDelete
 	if canDelete {
 		v.noWriteCanDelete = true

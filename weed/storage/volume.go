@@ -36,6 +36,7 @@ type Volume struct {
 	noWriteOrDelete    bool // if readonly, either noWriteOrDelete or noWriteCanDelete
 	noWriteCanDelete   bool // if readonly, either noWriteOrDelete or noWriteCanDelete
 	writesStopped      bool // between StopWrites and ResumeWrites
+	readOnlyByCheck    bool // noWriteOrDelete is set only as the load found the ends of .dat and .idx not to match
 	ioUnavailable      bool
 	ioUnavailableError string
 	noWriteLock        sync.RWMutex
