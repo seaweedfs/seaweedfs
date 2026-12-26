@@ -22,10 +22,26 @@ func (store *LevelDB3Store) KeepsLinksInBucket() bool {
 // names in several buckets may share it.
 func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_handle.DB, string, error) {
 	defaultDB, _, _, err := store.findDB("", false)
-	if err != nil || store.linksInDefaultDB {
+	if err != nil {
 		return defaultDB, DEFAULT, err
 	}
 	record, path := filer.LinkRecordKey(key), filer.KvPath(ctx)
+	if store.linksInDefaultDB {
+		// records a filer with the default buckets_folder kept in a bucket
+		if filer.IsHardLinkId(record) {
+			bucket, err := store.get(ctx, defaultDB, DEFAULT, linkBucketKey(record))
+			if err != nil && err != leveldb.ErrNotFound {
+				return nil, "", err
+			}
+			if held, err := store.bucketHolds(ctx, string(bucket), record); err != nil {
+				return nil, "", err
+			} else if held {
+				db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+string(bucket)+"/"), false)
+				return db, name, err
+			}
+		}
+		return defaultDB, DEFAULT, nil
+	}
 	if path == "" && filer.IsHardLinkId(record) {
 		bucket, err := store.get(ctx, defaultDB, DEFAULT, linkBucketKey(record))
 		if err != nil && err != leveldb.ErrNotFound {
@@ -84,7 +100,7 @@ func (store *LevelDB3Store) setLinkBucket(ctx context.Context, key []byte, bucke
 }
 
 func (store *LevelDB3Store) bucketHolds(ctx context.Context, bucket string, key []byte) (bool, error) {
-	if !weed_util.FolderExists(filepath.Join(store.dir, bucket)) {
+	if bucket == "" || !weed_util.FolderExists(filepath.Join(store.dir, bucket)) {
 		return false, nil
 	}
 	db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+bucket+"/"), false)

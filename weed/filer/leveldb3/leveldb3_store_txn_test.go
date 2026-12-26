@@ -326,3 +326,28 @@ func TestLinkRecordStaysInItsBucket(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(1), entry.HardLinkCounter)
 }
+
+// A filer started again with another buckets_folder still finds the records
+// kept in a bucket, so their names keep their chunks.
+func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
+	dir := t.TempDir()
+	store := openLevelDB3(t, dir)
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	require.NoError(t, newLinkingFiler(t, store).Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
+	require.NoError(t, newLinkingFiler(t, store).Store.InsertEntry(ctx, linkedName("/buckets/x/b", id, 2)))
+	store.Shutdown()
+
+	store = &LevelDB3Store{}
+	require.NoError(t, store.Initialize(fakeConfiguration{"dir": dir, "filer.options.buckets_folder": "/b"}, ""))
+	defer store.Shutdown()
+	f := newLinkingFiler(t, store)
+	_, err := f.Store.KvGet(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
+	entry, err := f.FindEntry(ctx, "/buckets/x/b")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
+	_, err = store.dbs[DEFAULT].Get(id, nil)
+	require.Error(t, err)
+}
