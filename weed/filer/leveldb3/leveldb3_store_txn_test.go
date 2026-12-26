@@ -373,3 +373,19 @@ func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
 	require.NoError(t, err)
 }
+
+func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx, err := store.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	for size := range uint64(10) {
+		require.NoError(t, store.InsertEntry(ctx, namedFile("/buckets/x/a", size)))
+	}
+	runs := store.txnOf(ctx).runs
+	require.Len(t, runs, 1)
+	require.Len(t, runs[0].writes, 1)
+	require.NoError(t, store.CommitTransaction(ctx))
+	entry, err := store.FindEntry(context.Background(), "/buckets/x/a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), entry.FileSize)
+}

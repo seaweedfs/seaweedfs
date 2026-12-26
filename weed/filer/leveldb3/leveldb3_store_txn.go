@@ -31,7 +31,7 @@ type txn struct {
 // writeRun holds writes made one after another to one db.
 type writeRun struct {
 	bucket string
-	batch  *leveldb.Batch
+	writes map[string][]byte // the last value of each key, nil deletes it
 }
 
 type bucketTxn struct {
@@ -113,11 +113,11 @@ func (store *LevelDB3Store) write(ctx context.Context, db *leveldb_handle.DB, bu
 		t.sync = t.sync || filer.SyncWrite(ctx)
 		b := t.bucket(bucket, db)
 		if len(keys) > 0 && (len(t.runs) == 0 || t.runs[len(t.runs)-1].bucket != bucket) {
-			t.runs = append(t.runs, writeRun{bucket: bucket, batch: new(leveldb.Batch)})
+			t.runs = append(t.runs, writeRun{bucket: bucket, writes: make(map[string][]byte)})
 		}
 		for i, key := range keys {
 			b.writes[string(key)] = values[i]
-			putOrDelete(t.runs[len(t.runs)-1].batch, key, values[i])
+			t.runs[len(t.runs)-1].writes[string(key)] = values[i]
 		}
 		return nil
 	}
@@ -281,7 +281,11 @@ func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 		options = syncWriteOptions
 	}
 	for _, run := range t.runs {
-		if err := t.buckets[run.bucket].db.Write(run.batch, options); err != nil {
+		batch := new(leveldb.Batch)
+		for key, value := range run.writes {
+			putOrDelete(batch, []byte(key), value)
+		}
+		if err := t.buckets[run.bucket].db.Write(batch, options); err != nil {
 			return fmt.Errorf("commit to %s: %w", run.bucket, err)
 		}
 	}
