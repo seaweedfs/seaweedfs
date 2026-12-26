@@ -12,7 +12,7 @@ var statDirectoryDevice = directoryDevice
 // A mount point predates product startup: sync its filesystem root, but do not
 // cross into the installer's filesystem. Unknown devices keep the full walk.
 // The caller's separate records-directory recovery barrier remains mandatory.
-func syncStoreAncestors(dir string) {
+func syncStoreAncestors(dir string, syncDir func(string) error) {
 	device, err := statDirectoryDevice(dir)
 	checkBoundary := err == nil
 	if err != nil {
@@ -28,7 +28,7 @@ func syncStoreAncestors(dir string) {
 				break
 			}
 		}
-		if err := syncBindingParent(parent); err != nil {
+		if err := syncDir(parent); err != nil {
 			log.Printf("lifecycle: could not sync %s (%v): the store directory entry may not survive a crash right after its creation", parent, err)
 		}
 		if parent == filepath.Dir(parent) {

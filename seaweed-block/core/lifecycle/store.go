@@ -123,8 +123,11 @@ func OpenFileStore(dir string) (*FileStore, error) {
 		return nil, fmt.Errorf("lifecycle: mkdir %q: %w", dir, err)
 	}
 	// INV-LIFECYCLE-STORE-DURABLE-001: existence does not prove durability.
-	syncStoreAncestors(dir)
+	syncStoreAncestors(dir, syncBindingParent)
+	return loadFileStore(dir)
+}
 
+func loadFileStore(dir string) (*FileStore, error) {
 	s := &FileStore{
 		dir:     dir,
 		records: make(map[string]VolumeRecord),
