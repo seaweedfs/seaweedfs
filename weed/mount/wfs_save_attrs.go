@@ -34,6 +34,11 @@ func (wfs *WFS) attributeEntrySnapshot(fh *FileHandle, entry *filer_pb.Entry) (*
 	return proto.Clone(fh.entry.Entry).(*filer_pb.Entry), true
 }
 
+// maxAttributeUpdates bounds how often an attribute change is sent while other
+// clients keep changing the file. A client that syncs the file after each write
+// can get in first several times in a row.
+const maxAttributeUpdates = 30
+
 // saveEntryAttributes retries only an entry comparison miss, always replaying
 // the syscall's attribute change on the new entry. In particular, the cached
 // chunks, size, inline content and unrelated attributes never win a conflict.
@@ -60,7 +65,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		}
 		return code
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxAttributeUpdates; attempt++ {
 		if attempt > 0 {
 			// Bypass the mount cache: it supplied the snapshot just refused.
 			entry, _, err := wfs.lookupOwnerEntry(ctx, path)

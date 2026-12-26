@@ -92,9 +92,16 @@ func TestAttributeOnlyConflictOutcomes(t *testing.T) {
 		want    fuse.Status
 		calls   int
 	}{
+		{"busy", 0, func(s *attributeCASFiler) {
+			s.beforeUpdate = func(n int, e *filer_pb.Entry) {
+				if n < maxAttributeUpdates {
+					e.Extended["concurrent"] = []byte(fmt.Sprint(n))
+				}
+			}
+		}, fuse.OK, maxAttributeUpdates},
 		{"bounded", 0, func(s *attributeCASFiler) {
 			s.beforeUpdate = func(n int, e *filer_pb.Entry) { e.Extended["concurrent"] = []byte(fmt.Sprint(n)) }
-		}, fuse.Status(syscall.EAGAIN), 3},
+		}, fuse.Status(syscall.EAGAIN), maxAttributeUpdates},
 		{"replacement", 0, func(s *attributeCASFiler) { s.entry.Attributes.Inode = 99 }, fuse.Status(syscall.ESTALE), 1},
 		{"deleted", 0, func(s *attributeCASFiler) { s.missing = true }, fuse.ENOENT, 1},
 		{"create-existing", xattr_CREATE, func(s *attributeCASFiler) { s.entry.Extended["xattr-user.test"] = []byte("other mount") }, fuse.Status(syscall.EEXIST), 1},
