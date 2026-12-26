@@ -401,30 +401,35 @@ func TestTornEndsAfterAFailedRepair(t *testing.T) {
 // unreadableAt is a .dat whose disk fails to read what is at one offset.
 type unreadableAt struct {
 	backend.BackendStorageFile
-	at int64
+	at  int64
+	err error
 }
 
 func (f unreadableAt) ReadAt(p []byte, off int64) (int, error) {
 	if off == f.at {
-		return 0, syscall.EIO
+		return 0, f.err
 	}
 	return f.BackendStorageFile.ReadAt(p, off)
 }
 
-// Nor is an I/O error in reading the last indexed record what a power loss left.
+// Nor is an error in reading the last indexed record what a power loss left.
 func TestTornEndsAfterAFailedAnchorRead(t *testing.T) {
-	c := newCatchUpTest(t, NeedleMapInMemory, "")
-	c.write(1, "some data", c.ours)
-	c.write(2, "some data", c.ours)
-	resize(c.ours.FileName(".idx"), types.NeedleMapEntrySize)
-	indexFile, err := os.OpenFile(c.ours.FileName(".idx"), os.O_RDWR, 0644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer indexFile.Close()
-	c.ours.DataBackend = unreadableAt{c.ours.DataBackend, int64(c.ours.SuperBlock.BlockSize())}
-	if _, err = CheckVolumeDataIntegrity(c.ours, indexFile); err == nil || tornEnds(err) {
-		t.Error(err)
+	for _, readErr := range []error{syscall.EIO, syscall.ETIMEDOUT} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			c := newCatchUpTest(t, NeedleMapInMemory, "")
+			c.write(1, "some data", c.ours)
+			c.write(2, "some data", c.ours)
+			resize(c.ours.FileName(".idx"), types.NeedleMapEntrySize)
+			indexFile, err := os.OpenFile(c.ours.FileName(".idx"), os.O_RDWR, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer indexFile.Close()
+			c.ours.DataBackend = unreadableAt{c.ours.DataBackend, int64(c.ours.SuperBlock.BlockSize()), readErr}
+			if _, err = CheckVolumeDataIntegrity(c.ours, indexFile); err == nil || tornEnds(err) {
+				t.Error(err)
+			}
+		})
 	}
 }
 
