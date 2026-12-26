@@ -361,6 +361,16 @@ func isMissingTableError(err error) bool {
 		strings.Contains(msg, "no such table")
 }
 
+// isMissingColumnError recognizes a missing column the same way: PostgreSQL
+// SQLSTATE 42703, MySQL error 1054, SQLite "no such column". Each text has a
+// space, so the name of a bucket that the message quotes cannot match it.
+func isMissingColumnError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "(sqlstate 42703)") ||
+		strings.Contains(msg, "error 1054") ||
+		strings.Contains(msg, "no such column")
+}
+
 // isStrictlyBelow reports whether p is a descendant of dir (not dir itself).
 func isStrictlyBelow(p, dir util.FullPath) bool {
 	if dir == "/" {
