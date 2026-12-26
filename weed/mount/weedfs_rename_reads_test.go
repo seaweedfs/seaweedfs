@@ -196,6 +196,10 @@ func TestRenameWaitsForAListingOfTheDirectory(t *testing.T) {
 		if !started.CompareAndSwap(false, true) {
 			return
 		}
+		if lock, free := wfs.dirRenameTable().TryAcquireLock("test", "/checkpoints/run", util.ExclusiveLock); free {
+			wfs.dirRenameTable().ReleaseLock("/checkpoints/run", lock)
+			t.Error("a rename of the directory would not wait for the listing")
+		}
 		go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
 		awaitRenameOf(wfs, "/checkpoints/run")
 		select {
