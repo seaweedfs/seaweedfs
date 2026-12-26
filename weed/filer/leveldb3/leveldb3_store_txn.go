@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/maphash"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/syndtr/goleveldb/leveldb"
@@ -24,6 +23,7 @@ var readSeed = maphash.MakeSeed()
 type txn struct {
 	mu      sync.Mutex
 	buckets map[string]*bucketTxn
+	written []string // buckets in the order of their first write
 	sync    bool
 	done    bool
 }
@@ -106,6 +106,9 @@ func (store *LevelDB3Store) write(ctx context.Context, db *leveldb_handle.DB, bu
 		}
 		t.sync = t.sync || filer.SyncWrite(ctx)
 		b := t.bucket(bucket, db)
+		if len(b.writes) == 0 && len(keys) > 0 {
+			t.written = append(t.written, bucket)
+		}
 		for i, key := range keys {
 			b.writes[string(key)] = values[i]
 		}
@@ -225,21 +228,20 @@ func (store *LevelDB3Store) endTxn(ctx context.Context) *txn {
 }
 
 // CommitTransaction writes each bucket's part in one batch. The parts of several
-// buckets are not one write: those that add something go first, so a crash
-// between them leaves a renamed file under both names, not under none. The row
-// that says where a link record is, in the default db, outlives the record.
+// buckets are not one write: they go in the order the transaction first wrote
+// to them, as its writes went before there were transactions. A renamed file
+// is stored under its new name before the old one goes, a name before a hard
+// link record counts one name less, and the row that says where a link record
+// is, in the default db, before the record.
 func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 	t := store.endTxn(ctx)
 	if t == nil {
 		return nil
 	}
-	var names []string
+	names := t.written
 	var locks []int
-	for name, b := range t.buckets {
-		if len(b.writes) > 0 {
-			names = append(names, name)
-			locks = append(locks, store.commitLockIndex(name))
-		}
+	for _, name := range names {
+		locks = append(locks, store.commitLockIndex(name))
 	}
 	slices.Sort(locks)
 	for _, i := range slices.Compact(locks) {
@@ -264,26 +266,6 @@ func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 		}
 	}
 
-	adds := func(name string) int {
-		for _, value := range t.buckets[name].writes {
-			if value != nil {
-				return 0
-			}
-		}
-		return 1
-	}
-	slices.SortFunc(names, func(a, b string) int {
-		if d := adds(a) - adds(b); d != 0 {
-			return d
-		}
-		if (a == DEFAULT) != (b == DEFAULT) {
-			if (a == DEFAULT) == (adds(a) == 0) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a, b)
-	})
 	options := writeOptions(ctx)
 	if t.sync {
 		options = syncWriteOptions

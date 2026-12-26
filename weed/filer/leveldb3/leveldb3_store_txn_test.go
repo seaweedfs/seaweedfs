@@ -276,3 +276,31 @@ func TestLinkRecordsWithAnotherBucketsFolder(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 }
+
+// Taking a name off a record still in the default db, the name goes before the
+// record counts one name less: a commit stopped in between leaves the count
+// too high, never lower than the names left.
+func TestCommitDropsTheNameBeforeTheCount(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	record, err := linkedName("/buckets/x/a", id, 2).EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	require.NoError(t, store.KvPut(ctx, id, record))
+	for _, name := range []util.FullPath{"/buckets/x/a", "/buckets/x/b"} {
+		require.NoError(t, store.InsertEntry(ctx, linkedName(name, id, 2)))
+	}
+
+	txCtx, err := store.BeginTransaction(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
+	dropped, err := linkedName("/buckets/x/a", id, 1).EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	require.NoError(t, store.KvPut(filer.WithKvPath(txCtx, "/buckets/x/a"), id, dropped))
+	require.NoError(t, store.dbs["x"].Close())
+	require.Error(t, store.CommitTransaction(txCtx))
+
+	value, err := store.dbs[DEFAULT].Get(id, nil)
+	require.NoError(t, err)
+	require.Equal(t, record, value)
+}
