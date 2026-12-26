@@ -110,8 +110,9 @@ Four things about `--at` and the store's path, as the run showed them:
   same host with the same local data keeps it. It identifies the holder, not the process. `start`, `claim`,
   `publish` and `delete` take `--at ID,GEN`, the record's generation; after a detach that is the seal the detach
   answered.
-- Only a detached volume can be deleted. A live one is refused, and the message says the way out: pause it first,
-  then delete at the generation the pause answers.
+- Only a detached volume can be deleted; a live one is refused. Detach it first, then delete at the seal the detach
+  answers. A pause in place is not enough: after a polite stop the record still reads live, and the delete is refused
+  again. The refusal's own message in 1.2 says "pause it first"; do the detach instead.
 - A start again on the same host after a polite stop takes `--at ID,GEN` as `named-restore-show` prints it AFTER
   the stop (the record still reads live, its holder unchanged) and the same `--durable-root`.
 - `named-restore-show`, `named-publish` and `named-start-from` work without `--chunk-path`; its default is
