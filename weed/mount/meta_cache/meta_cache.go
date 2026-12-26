@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -58,6 +59,7 @@ type MetaCache struct {
 	applyClosed          bool
 	buildingDirs         map[util.FullPath]*directoryBuildState
 	dedupRing            dedupRingBuffer
+	renameHalves         renameHalves
 	includeSystemEntries bool
 
 	// oversizedDirs are directories the mount refused to cache for their size.
@@ -136,8 +138,8 @@ type MetadataResponseApplyOptions struct {
 	// another event put at the path since.
 	OldEntryIs func(cached *filer_pb.Entry) bool
 	// renamedTo is where a rename moved its file when the event is the delete
-	// half split off it (see splitRenameDestination): alone, the half reads as
-	// an unlink.
+	// half split off it, here (see splitRenameDestination) or by an older filer
+	// (see renameHalves): alone, the half reads as an unlink.
 	renamedTo util.FullPath
 }
 
@@ -1867,6 +1869,11 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 	if mc.shouldSkipDuplicateEvent(resp) {
 		return nil
 	}
+	if options.InvalidateEntries { // not the mount's own change
+		if to := mc.renameHalves.movedTo(resp); to != "" {
+			options.renamedTo = to
+		}
+	}
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
 	if len(bufferedEvents) == 0 {
@@ -2054,7 +2061,9 @@ func (mc *MetaCache) applyMetadataSideEffectsSkippingBuildingDirs(resp *filer_pb
 		sideEffects.dirsToNotify = collectDirectoryNotifications(resp)
 	}
 	if options.InvalidateEntries {
-		sideEffects.invalidations = collectEntryInvalidations(resp)
+		for _, invalidation := range collectEntryInvalidations(resp) {
+			sideEffects.invalidations = append(sideEffects.invalidations, invalidation.movedTo(options.renamedTo))
+		}
 	}
 	for _, dirPath := range sideEffects.dirsToNotify {
 		if _, building := mc.buildingDirs[dirPath]; !building {
@@ -2473,7 +2482,7 @@ func replayOptionsOf(resp, part *filer_pb.SubscribeMetadataResponse, options Met
 	if part.GetEventNotification().GetOldEntry() != nil {
 		replayOptions.OldEntryIs = options.OldEntryIs
 	}
-	replayOptions.renamedTo = splitRenameDestination(resp, part)
+	replayOptions.renamedTo = cmp.Or(splitRenameDestination(resp, part), options.renamedTo)
 	return replayOptions
 }
 

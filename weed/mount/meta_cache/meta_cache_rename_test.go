@@ -134,3 +134,57 @@ func TestHeldEventsLetGoAsTheLoopEnds(t *testing.T) {
 		t.Fatal("a rename waits for a loop that has ended")
 	}
 }
+
+// A filer before 4.18 tells of a rename in two events, a create at the new name
+// and then a delete of the old one: that delete is no unlink.
+func TestRenameToldInTwoEvents(t *testing.T) {
+	const keepChunks, deleteChunks = false, true
+	entry := func(name string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: inode}}
+	}
+	put := func(dir, name string, inode uint64) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{NewEntry: entry(name, inode), NewParentPath: dir}}
+	}
+	remove := func(dir, name string, inode uint64, chunks bool) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{OldEntry: entry(name, inode), DeleteChunks: chunks}}
+	}
+	replace := put("/dir", "taken", 7)
+	replace.EventNotification.OldEntry = entry("taken", 9)
+	unnumbered := put("/dir", "taken", 0)
+	unnumbered.EventNotification.OldEntry = entry("taken", 9)
+	oneEvent := put("/dir/sub", "new", 7)
+	oneEvent.Directory, oneEvent.EventNotification.OldEntry = "/dir", entry("old", 7)
+	flush := put("/dir", "old", 7)
+	flush.EventNotification.OldEntry = entry("old", 7)
+	link, unlink := put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)
+	link.EventNotification.NewEntry.HardLinkId, unlink.EventNotification.OldEntry.HardLinkId = []byte("link"), []byte("link")
+	type events = []*filer_pb.SubscribeMetadataResponse
+	for _, c := range []struct {
+		name   string
+		events events
+		want   util.FullPath // where the last one says that the file went
+	}{
+		{"a rename", events{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"into another directory", events{put("/dir/sub", "old", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/sub/old"},
+		{"over another file", events{replace, remove("/dir", "old", 7, keepChunks)}, "/dir/taken"},
+		{"of a directory", events{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while a writer stores the file", events{put("/dir", "new", 7), flush, remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"there and back", events{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks), put("/dir", "old", 7), remove("/dir", "new", 7, keepChunks)}, "/dir/old"},
+		{"an unlink", events{put("/dir", "old", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
+		{"an unlink that keeps the chunks", events{put("/dir", "old", 7), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"such an unlink after a rename told in one event", events{oneEvent, remove("/dir/sub", "new", 7, keepChunks)}, ""},
+		{"an unlink of another file with the number", events{put("/dir", "new", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
+		{"removed at the new name already", events{put("/dir", "new", 7), remove("/dir", "new", 7, deleteChunks), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"another file", events{put("/dir", "new", 8), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"files without a number", events{unnumbered, remove("/dir", "old", 0, keepChunks)}, ""},
+		{"names of a hard-linked file", events{link, unlink}, ""},
+	} {
+		halves, got := &renameHalves{}, util.FullPath("")
+		for _, event := range c.events {
+			got = halves.movedTo(event)
+		}
+		if got != c.want {
+			t.Errorf("%s: moved to %q, want %q", c.name, got, c.want)
+		}
+	}
+}

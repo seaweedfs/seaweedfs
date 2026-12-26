@@ -126,3 +126,43 @@ func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
 		}
 	}
 }
+
+// renameHalves joins the two events in which a filer before 4.18 tells of a
+// rename, a create at the new name and then a delete of the old one. Alone, the
+// delete reads as an unlink: what a program goes on writing to the file it has
+// open would be dropped. It has, by inode number, where the events last put a
+// file or a directory. For the apply loop only.
+type renameHalves [recentEventDedupWindow]struct {
+	inode uint64
+	path  util.FullPath
+}
+
+// movedTo takes the next event, and returns where the entry it deletes has been
+// moved, or nothing if it is any other event. An unlink has the filer delete the
+// chunks, a rename does not. The names of a hard-linked file go by its link id.
+func (r *renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse) util.FullPath {
+	event := resp.GetEventNotification()
+	old, entry := event.GetOldEntry(), event.GetNewEntry()
+	deleted := entry == nil
+	if deleted {
+		entry = old
+	}
+	inode := entry.GetAttributes().GetInode()
+	if inode == 0 || len(entry.HardLinkId) > 0 {
+		return ""
+	}
+	path, last := util.NewFullPath(resp.GetDirectory(), entry.Name), &r[inode%uint64(len(r))]
+	switch {
+	case !deleted:
+		// between the two, a writer that has not heard yet stores the file at the old name
+		if old.GetAttributes().GetInode() != inode {
+			last.inode, last.path = inode, path
+		}
+	case last.inode != inode:
+	case last.path == path:
+		last.inode = 0
+	case !event.DeleteChunks:
+		return last.path
+	}
+	return ""
+}
