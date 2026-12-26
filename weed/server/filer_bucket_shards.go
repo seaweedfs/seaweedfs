@@ -311,12 +311,13 @@ func (fs *FilerServer) findEntryAtOwner(ctx context.Context, path util.FullPath)
 
 // fencedFindEntryAtOwner is fencedFindEntry on the filer that owns the bucket.
 // The log position of another filer means nothing here, and is left out.
+// The caller has authorized the lookup.
 func (fs *FilerServer) fencedFindEntryAtOwner(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
 	err = fs.atBucketOwner(ctx, path, func() (err error) {
 		entry, logTsNs, err = fs.fencedFindEntry(ctx, path)
 		return err
 	}, func(ctx context.Context, owner pb.ServerAddress) (err error) {
-		entry, err = fs.lookupEntryAt(ctx, owner, path)
+		entry, err = fs.lookupEntryAt(fs.peerContext(ctx), owner, path)
 		return err
 	})
 	return entry, logTsNs, err
