@@ -67,6 +67,8 @@ type Filer struct {
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
 	GrpcDialOption      grpc.DialOption
+	// FindBucketOwner returns the filer that owns the bucket of a path, or empty.
+	FindBucketOwner func(util.FullPath) pb.ServerAddress
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
@@ -631,10 +633,24 @@ func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId H
 	if !errors.Is(err, ErrKvNotFound) {
 		return err == nil, err
 	}
+	if f.BucketOwner(path) != "" { // the file may be with another filer
+		return false, nil
+	}
 	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
 		return true, nil
 	}
 	return false, err
+}
+
+// LinkBucket returns the bucket that has the record of a hard link, empty when
+// the store keeps it in none.
+func (f *Filer) LinkBucket(ctx context.Context, hardLinkId HardLinkId) (string, error) {
+	if fsw, ok := f.Store.(*FilerStoreWrapper); ok {
+		if scoped, ok := fsw.defaultStore.(BucketLinkStore); ok {
+			return scoped.LinkBucket(ctx, hardLinkId)
+		}
+	}
+	return "", nil
 }
 
 // ListsInNameOrder reports whether the store serving dir lists its children
