@@ -858,6 +858,11 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
+		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
+			// Not a peer's change, which the rewrite must not go over, but the
+			// rewrite itself, its answer lost.
+			mark.rewrote = false
+		}
 		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
 			own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)

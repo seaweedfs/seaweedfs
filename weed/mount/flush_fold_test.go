@@ -269,20 +269,22 @@ func (s *lostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEnt
 	return resp, err
 }
 
-// A flush that truncated and folded its writes commits, loses the answer, and
-// retries the same request: the retry is refused over the manifest it stored
-// itself, which the merge must take for the flush's own chunks.
+// A flush that truncated, or rewrote, and folded its writes commits, loses the
+// answer, and retries the same request: the retry is refused over the manifest it
+// stored itself, which the merge must take for the flush's own chunks.
 func TestFlushRetryAfterLostAnswerTakesItsOwnFold(t *testing.T) {
-	for _, failLookups := range []int32{0, 1} {
-		t.Run(fmt.Sprintf("failed lookups %d", failLookups), func(t *testing.T) {
-			testFlushRetryAfterLostAnswer(t, failLookups)
-		})
+	for _, rewritten := range []bool{false, true} {
+		for _, failLookups := range []int32{0, 1} {
+			t.Run(fmt.Sprintf("rewritten %v, failed lookups %d", rewritten, failLookups), func(t *testing.T) {
+				testFlushRetryAfterLostAnswer(t, rewritten, failLookups)
+			})
+		}
 	}
 }
 
 // With the refusal lookup failing, the flush fails; the next flush must still
 // know the stored manifest for its own.
-func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
+func testFlushRetryAfterLostAnswer(t *testing.T, rewritten bool, failLookups int32) {
 	const n = filer.SmallChunkManifestBatch + 4
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
@@ -307,7 +309,11 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	fh := newFileHandle(wfs, 1, 42, live)
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
-	fh.noteTruncate(0)
+	if rewritten {
+		fh.noteRewrite()
+	} else {
+		fh.noteTruncate(0)
+	}
 	fh.RememberPath(util.FullPath("/dir/file"))
 	fh.dirtyMetadata.Store(true)
 
