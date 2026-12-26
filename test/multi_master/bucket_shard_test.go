@@ -1,0 +1,156 @@
+package multi_master
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+)
+
+// onLeader runs fn on the leader until it returns no error, for as long as an
+// election and the lease of an unheard filer take.
+func onLeader(t *testing.T, mc *MasterCluster, fn func(ctx context.Context, client master_pb.SeaweedClient) error) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, askLeader(mc, fn))
+	}, 2*waitTimeout, 200*time.Millisecond)
+}
+
+func askLeader(mc *MasterCluster, fn func(ctx context.Context, client master_pb.SeaweedClient) error) error {
+	i, _ := mc.FindLeader()
+	if i < 0 {
+		return fmt.Errorf("no leader")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(mc.NodeGRPCAddress(i), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return fn(ctx, master_pb.NewSeaweedClient(conn))
+}
+
+func TestBucketShards(t *testing.T) {
+	for _, hashicorp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hashicorp=%v", hashicorp), func(t *testing.T) {
+			t.Parallel()
+			testBucketShards(t, hashicorp)
+		})
+	}
+}
+
+func testBucketShards(t *testing.T, hashicorp bool) {
+	mc := NewMasterCluster(t, hashicorp)
+	if hashicorp {
+		mc.SetRaftBootstrap(0)
+	}
+	const f1, f2, f3 = "127.0.0.1:18881", "127.0.0.1:18882", "127.0.0.1:18883"
+	lookup := func() (shard *master_pb.BucketShard) {
+		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+			resp, err := client.LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{Buckets: []string{"b", "none"}})
+			if err == nil && len(resp.Shards) != 1 {
+				err = fmt.Errorf("shards %v", resp.Shards)
+			}
+			if err == nil {
+				shard = resp.Shards[0]
+			}
+			return err
+		})
+		return shard
+	}
+	update := func(filer string, shard *master_pb.BucketShard) (resp *master_pb.UpdateBucketShardResponse, err error) {
+		err = askLeader(mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+			resp, err = client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: filer, Shard: shard})
+			return err
+		})
+		return resp, err
+	}
+	lease := func(filer string, known uint64) (resp *master_pb.LeaseBucketShardsResponse) {
+		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) (err error) {
+			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer, TableVersion: known})
+			if err == nil && resp.LeaseMs <= 1000 {
+				err = fmt.Errorf("lease of %d ms", resp.LeaseMs)
+			}
+			return err
+		})
+		return resp
+	}
+
+	// a master that is down may be of a version that drops the shards
+	mc.StartNode(0)
+	mc.StartNode(1)
+	if !hashicorp {
+		require.NoError(t, mc.WaitForLeader(leaderElectionTimeout))
+		_, err := update(f1, &master_pb.BucketShard{Bucket: "b", Owner: f1})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	}
+	mc.StartNode(2)
+	require.NoError(t, mc.WaitForLeader(leaderElectionTimeout))
+
+	var first *master_pb.BucketShard
+	onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+		resp, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: f1,
+			Shard: &master_pb.BucketShard{Bucket: "b", Owner: f1, Copies: []string{f2, f3}, UpToDate: []string{f2, f3}}})
+		if err == nil {
+			first = resp.Shard
+		}
+		return err
+	})
+	require.Equal(t, first.Version, first.Term)
+	resp, err := update(f2, &master_pb.BucketShard{Bucket: "b", Owner: f2})
+	require.NoError(t, err)
+	require.True(t, resp.Conflict)
+	require.Equal(t, f1, resp.Shard.Owner)
+
+	leased := lease(f1, 0)
+	require.LessOrEqual(t, leased.LeaseMs, int64(10_000))
+	require.Len(t, leased.Shards, 1)
+	require.Empty(t, lease(f1, leased.TableVersion).Shards)
+
+	// others wait for the lease of the owner, also on a new leader
+	takeOver := &master_pb.BucketShard{Bucket: "b", Version: first.Version, Owner: f2, Copies: []string{f1, f3}, UpToDate: []string{f3}}
+	_, err = update(f2, takeOver)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	leader, leaderAddress := mc.FindLeader()
+	renewed := time.Now()
+	lease(f1, 0)
+	mc.StopNode(leader)
+	_, _, err = mc.WaitForNewLeader(leaderAddress, leaderElectionTimeout)
+	require.NoError(t, err)
+	require.Equal(t, first.Version, lookup().Version)
+	onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+		resp, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: f2, Shard: takeOver})
+		if err == nil {
+			takeOver = resp.Shard
+		}
+		return err
+	})
+	require.Greater(t, time.Since(renewed), 9*time.Second)
+	require.Greater(t, takeOver.Term, first.Term)
+
+	// the owner hands over at once
+	lease(f2, 0)
+	resp, err = update(f2, &master_pb.BucketShard{Bucket: "b", Version: takeOver.Version, Owner: f3, Copies: []string{f1, f2}, UpToDate: []string{f2}})
+	require.NoError(t, err)
+	require.False(t, resp.Conflict)
+
+	for i := range 3 {
+		mc.StopNode(i)
+	}
+	for i := range 3 {
+		mc.StartNode(i)
+	}
+	kept := lookup()
+	require.Equal(t, f3, kept.Owner)
+	require.Equal(t, resp.Shard.Version, kept.Version)
+}
