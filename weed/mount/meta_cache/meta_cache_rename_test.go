@@ -156,6 +156,7 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		return e
 	}
 	own := func(e event) event { e.own = true; return e }
+	at := func(tsNs int64, e event) event { e.TsNs = tsNs; return e }
 	folder := func(name string, inode uint64) *filer_pb.Entry {
 		e := entry(name, inode)
 		e.IsDirectory = true
@@ -185,6 +186,8 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		{"such an unlink after a rename by this mount", []event{put("/dir", "old", 7), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7))), remove("/dir/sub", "new", 7, keepChunks)}, ""},
 		{"such an unlink in a directory renamed in one event", []event{put("/dir/old", "file", 8), change("/dir", folder("old", 7), "/dir", folder("new", 7)), remove("/dir/new", "file", 8, keepChunks)}, ""},
 		{"such an unlink in a directory renamed by this mount", []event{put("/dir/old", "file", 8), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir", folder("new", 7))), remove("/dir/new", "file", 8, keepChunks)}, ""},
+		{"such an unlink after a rename by this mount and a late create", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7)))), at(100, put("/dir", "old", 7)), at(300, remove("/dir/sub", "new", 7, keepChunks))}, ""},
+		{"a late delete half after a rename by this mount", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7)))), at(100, put("/dir", "old", 7)), at(101, remove("/dir", "first", 7, keepChunks))}, "/dir/sub/new"},
 		{"such an unlink by this mount", []event{put("/dir", "new", 7), own(remove("/dir", "old", 7, keepChunks))}, ""},
 		{"an unlink of another file with the number", []event{put("/dir", "new", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
 		{"removed at the new name already", []event{put("/dir", "new", 7), remove("/dir", "new", 7, deleteChunks), remove("/dir", "old", 7, keepChunks)}, ""},

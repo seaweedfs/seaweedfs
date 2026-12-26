@@ -135,11 +135,17 @@ func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
 // open would be dropped. It has, by inode number, where the events put a file or
 // a directory, the last recentEventDedupWindow of them. For the apply loop only.
 type renameHalves struct {
-	*simplelru.LRU[uint64, util.FullPath]
+	*simplelru.LRU[uint64, putAt]
+}
+
+// putAt is where an event put a file, at the event's log position.
+type putAt struct {
+	path util.FullPath
+	tsNs int64
 }
 
 func newRenameHalves() renameHalves {
-	put, _ := simplelru.NewLRU[uint64, util.FullPath](recentEventDedupWindow, nil)
+	put, _ := simplelru.NewLRU[uint64, putAt](recentEventDedupWindow, nil)
 	return renameHalves{put}
 }
 
@@ -161,7 +167,10 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		// Between the two events, a writer that has not heard yet stores the file
 		// at the old name, this mount too. That does not put it back there.
 		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
-			r.Add(inode, to)
+			// a create the subscription brings late does not undo a later rename
+			if last, found := r.Peek(inode); !found || resp.TsNs == 0 || last.tsNs <= resp.TsNs {
+				r.Add(inode, putAt{to, resp.TsNs})
+			}
 		}
 		if old != nil && from != to && entry.IsDirectory {
 			r.forgetBelow(from)
@@ -169,10 +178,10 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		return ""
 	}
 	switch last, _ := r.Peek(inode); {
-	case last == from:
+	case last.path == from:
 		r.Remove(inode)
 	case !own && !event.DeleteChunks:
-		return last
+		return last.path
 	}
 	return ""
 }
@@ -181,7 +190,7 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 // one event has moved it all.
 func (r renameHalves) forgetBelow(dir util.FullPath) {
 	for _, inode := range r.Keys() {
-		if path, _ := r.Peek(inode); path.IsUnder(dir) {
+		if last, _ := r.Peek(inode); last.path.IsUnder(dir) {
 			r.Remove(inode)
 		}
 	}
