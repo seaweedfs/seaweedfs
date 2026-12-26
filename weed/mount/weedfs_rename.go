@@ -1190,12 +1190,20 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock, tsNs int64) {
 	// Noted before the new name leads to the file: the late event of an earlier
 	// one there finds it from then on.
+	stamp := event.GetNewEntry().GetCommitTsNs()
+	var stamped *FileHandle
+	var stampBefore int64
 	if inode, found := wfs.inodeToPath.GetInode(oldPath); found && (fileInode == 0 || inode == fileInode) {
 		if fh, open := wfs.fhMap.FindFileHandle(inode); open {
-			fh.renamedTsNs.Store(event.GetNewEntry().GetCommitTsNs())
+			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
 		}
 	}
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
+	// Without the file's inode only the move tells which file was renamed, and
+	// the name can have changed hands since it was looked up.
+	if stamped != nil && fileInode == 0 && sourceInode != stamped.inode {
+		stamped.renamedTsNs.CompareAndSwap(stamp, stampBefore)
+	}
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
 		if foundFh {
