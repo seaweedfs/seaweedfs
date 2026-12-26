@@ -9,7 +9,7 @@ import (
 
 func (fs *FilerServer) KvGet(ctx context.Context, req *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
 
-	value, err := fs.filer.Store.KvGet(ctx, req.Key)
+	value, err := fs.linkRecordAtOwner(ctx, req.Key)
 	if err == filer.ErrKvNotFound {
 		return &filer_pb.KvGetResponse{}, nil
 	}
