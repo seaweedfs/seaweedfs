@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -257,4 +258,49 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "record", string(value))
 	}
+}
+
+type metadataFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (metadataFiler) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataRequest, stream filer_pb.SeaweedFiler_TraverseBfsMetadataServer) error {
+	mode := metadata.ValueFromIncomingContext(stream.Context(), filer_pb.TraverseModeHeaderKey)
+	return stream.SendHeader(metadata.MD{filer_pb.TraverseModeHeaderKey: mode})
+}
+
+func (metadataFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, "7"))
+	return nil
+}
+
+func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, metadataFiler{})
+	go server.Serve(listener)
+	defer server.Stop()
+
+	fs := newShardTestFiler(t, "127.0.0.1:1")
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
+		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		traverse, err := client.TraverseBfsMetadata(metadata.AppendToOutgoingContext(ctx, filer_pb.TraverseModeHeaderKey, "asked"), &filer_pb.TraverseBfsMetadataRequest{Directory: "/buckets/b"})
+		require.NoError(t, err)
+		header, err := traverse.Header()
+		require.NoError(t, err)
+		require.Equal(t, []string{"asked"}, header.Get(filer_pb.TraverseModeHeaderKey))
+
+		list, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: "/buckets/b"})
+		require.NoError(t, err)
+		_, err = list.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, []string{"7"}, list.Trailer().Get(filer_pb.ListSnapshotTsNsTrailerKey))
+		return nil
+	}))
 }
