@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 
@@ -226,5 +227,36 @@ func TestRenameOfDirectoryWaitsForWritebackMknod(t *testing.T) {
 	}
 	if fake.stored("/checkpoints/run.done/new") == nil || fake.stored("/checkpoints/run") != nil {
 		t.Errorf("the new node did not move along (writes %+v)", fake.recorded())
+	}
+}
+
+// A background create that waited out a rename of its directory follows it, and
+// the node it made answers by the new name.
+func TestWritebackCreateFollowsItsDirectoryRename(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	node := wfs.inodeToPath.Lookup("/checkpoints/run/new", 1, false, false, 0, true)
+	arrived, release := fake.holdRename(t)
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	waitFor(t, "the rename reaching the filer", arrived)
+	wfs.asyncCreateEntry("/checkpoints/run", &filer_pb.Entry{
+		Name:       "new",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Crtime: 1, Inode: node},
+	})
+	release()
+	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	for deadline := time.Now().Add(5 * time.Second); wfs.asyncCreates.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the background create did not finish")
+		}
+	}
+	if fake.stored("/checkpoints/run.done/new") == nil || fake.stored("/checkpoints/run/new") != nil {
+		t.Fatalf("the create did not follow the rename (writes %+v)", fake.recorded())
+	}
+	if path, st := wfs.inodeToPath.GetPath(node); st != fuse.OK || path != "/checkpoints/run.done/new" {
+		t.Errorf("node path = %q, %v; want /checkpoints/run.done/new", path, st)
 	}
 }

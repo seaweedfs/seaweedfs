@@ -1041,7 +1041,11 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			now, unlock, st = wfs.lockCreateDir(dirInode, requestEntry.Name)
 		}
 		if st == fuse.OK {
-			dirFullPath, entryPath = now, now.Child(requestEntry.Name)
+			if moved := now.Child(requestEntry.Name); moved != entryPath {
+				// The filer moved the directory without the node: it moves here.
+				wfs.inodeToPath.MovePath(entryPath, moved, requestEntry.GetAttributes().GetInode())
+				dirFullPath, entryPath = now, moved
+			}
 		} else { // the kernel forgot it: held by the name it had
 			unlock, _ = filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", entryPath)
 		}
