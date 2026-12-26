@@ -230,6 +230,54 @@ func TestAnonymousObjectACLVersionAndDirectory(t *testing.T) {
 	require.Equal(t, 403, rr.Code)
 }
 
+// A signed read is authorized on the entry its conditional headers are checked
+// against before it answers 304 or 412, as an anonymous one is.
+func TestSignedConditionalReadRechecksObjectTags(t *testing.T) {
+	s3a, f := newAnonymousReadTestServer(t)
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*",
+		"Condition":{"StringEquals":{"s3:ExistingObjectTag/class":"public"}}}]}`))
+	identity := &Identity{Name: "reader", Account: &AccountAdmin}
+	serve := func(method string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/b/o", nil)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "o"})
+		r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+		for name, value := range headers {
+			r.Header.Set(name, value)
+		}
+		handler := s3a.GetObjectHandler
+		if method == http.MethodHead {
+			handler = s3a.HeadObjectHandler
+		}
+		rr := httptest.NewRecorder()
+		handler(rr, r)
+		return rr
+	}
+	tagged := func(class string) *filer_pb.Entry {
+		entry := anonymousReadEntry(nil)
+		entry.Extended[s3_constants.AmzObjectTaggingPrefix+"class"] = []byte(class)
+		return entry
+	}
+	f.entries["/buckets/b/o"] = tagged("public")
+	etag := serve(http.MethodHead, nil).Header().Get("ETag")
+	require.NotEmpty(t, etag)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		f.mu.Lock()
+		f.entries["/buckets/b/o"] = tagged("public")
+		f.mu.Unlock()
+		require.Equal(t, 304, serve(method, map[string]string{"If-None-Match": etag}).Code)
+		require.Equal(t, 412, serve(method, map[string]string{"If-Match": "\"other\""}).Code)
+		f.mu.Lock()
+		f.entries["/buckets/b/o"] = tagged("secret")
+		f.mu.Unlock()
+		for _, headers := range []map[string]string{{"If-None-Match": etag}, {"If-Match": "\"other\""}} {
+			rr := serve(method, headers)
+			require.Equal(t, 403, rr.Code, "%s %v", method, headers)
+			require.Empty(t, rr.Header().Get("ETag"))
+		}
+	}
+}
+
 func TestSignedReadOfVersionFileKey(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	config, _ := s3a.getBucketConfig("b")
