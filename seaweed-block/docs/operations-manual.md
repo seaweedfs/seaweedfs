@@ -482,8 +482,8 @@ with its size and home placement. A volume's record comes from the cluster spec:
    sw-block ops workspace show --master 127.0.0.1:9180 --volume v1    # exit 0
    ```
 
-   blockmaster may need some seconds after its start: while the last two commands answer `connection refused` (exit 75),
-   repeat them.
+   blockmaster may need some seconds after its start: while the last two commands answer `connection refused` (exit 1
+   and exit 75), repeat them.
 
 blockmaster reads the cluster spec only when it starts. After editing the spec, run
 `sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
@@ -2003,9 +2003,13 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
 ## Appendix A. Build from source
 
-Build in the clone from section 1, step 1. The Go version depends on the release you cloned, so read it from that
-clone's `go.mod`. The `go` line is the oldest Go that builds it. Use the version that the `toolchain` line names; if
-there is no such line, use a release that is not older than the `go` line.
+Build in a clone of its own, in another directory: from section 1, step 1, run only the lines `TAG=` and `git clone`.
+The lines after them download the release's files into the clone. git does not ignore these files, and a build beside
+them says `modified=true`.
+
+The Go version depends on the release you cloned, so read it from that clone's `go.mod`. The `go` line is the oldest
+Go that builds it. Use the version that the `toolchain` line names; if there is no such line, use a release that is
+not older than the `go` line.
 
 | Release | `go` line | `toolchain` line |
 |---|---|---|
