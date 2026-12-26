@@ -94,6 +94,10 @@ func TestBucketLeases(t *testing.T) {
 	if len(leases.ends) != 1 {
 		t.Fatalf("keeps leases that ran out: %v", leases.ends)
 	}
+	leases.renew("", "f3:1.2", time.Now())
+	if left := leases.left("", "f3:1"); left <= bucketLeaseDuration-time.Second {
+		t.Fatalf("lease of a filer named without its gRPC port: %v", left)
+	}
 	if left := leases.left("group", "f1"); left > 0 {
 		t.Fatalf("filer of another group has %v left", left)
 	}

@@ -75,9 +75,10 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 		})
 		return resp, err
 	}
+	// a filer names itself with its gRPC port, and a shard may not
 	lease := func(filer string, known uint64) (resp *master_pb.LeaseBucketShardsResponse) {
 		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) (err error) {
-			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer, TableVersion: known})
+			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer + ".28881", TableVersion: known})
 			if err == nil && resp.LeaseMs <= 1000 {
 				err = fmt.Errorf("lease of %d ms", resp.LeaseMs)
 			}
@@ -86,15 +87,23 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 		return resp
 	}
 
-	// a master that is down may be of a version that drops the shards
-	mc.StartNode(0)
-	mc.StartNode(1)
+	// a master that is down may be of a version that drops the shards; it is
+	// not the first of the sorted peers, which starts the cluster
+	down := 2
+	if mc.NodeAddress(2) < mc.NodeAddress(0) && mc.NodeAddress(2) < mc.NodeAddress(1) {
+		down = 1
+	}
+	for i := range 3 {
+		if i != down {
+			mc.StartNode(i)
+		}
+	}
 	if !hashicorp {
 		require.NoError(t, mc.WaitForLeader(leaderElectionTimeout))
 		_, err := update(f1, &master_pb.BucketShard{Bucket: "b", Owner: f1})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	}
-	mc.StartNode(2)
+	mc.StartNode(down)
 	require.NoError(t, mc.WaitForLeader(leaderElectionTimeout))
 
 	var first *master_pb.BucketShard
