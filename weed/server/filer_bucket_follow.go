@@ -61,7 +61,7 @@ func (fs *FilerServer) followBucketOwners(ctx context.Context) {
 	defer ticker.Stop()
 	var following sync.Map
 	copies := make(chan struct{}, concurrentBucketCopies)
-	for {
+	for !fs.isLeaving.Load() {
 		for owner := range fs.bucketShards.copiesByOwner(fs.option.Host) {
 			if _, found := following.LoadOrStore(owner, true); found {
 				continue
@@ -118,7 +118,7 @@ func (fs *FilerServer) followBucketOwner(ctx context.Context, store bucketLogSto
 		defer ticker.Stop()
 		for {
 			buckets := fs.bucketShards.copiesByOwner(fs.option.Host)[owner]
-			if len(buckets) == 0 {
+			if len(buckets) == 0 || fs.isLeaving.Load() {
 				return nil
 			}
 			for _, bucket := range buckets {

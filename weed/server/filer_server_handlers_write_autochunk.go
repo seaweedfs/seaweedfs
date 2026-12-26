@@ -650,6 +650,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 	if !routed {
 		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		if errors.Is(dbErr, filer.ErrFollowsLog) && !isAppend && !isOffsetWrite {
+			// the bucket was handed over during the upload
+			routed = true
+			dbErr = fs.createEntryAtOwner(context.WithValue(context.WithoutCancel(ctx), servedBucketKey{}, nil), entry, so.MaxFileNameLength)
+		}
 	}
 	if dbErr != nil {
 		replyerr = dbErr

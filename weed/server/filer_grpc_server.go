@@ -502,6 +502,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 	} else {
 		glog.V(3).InfofCtx(ctx, "CreateEntry %s: %v", filepath.Join(req.Directory, req.Entry.Name), createErr)
+		if errors.Is(createErr, filer.ErrFollowsLog) {
+			return nil, createErr // bucketUnary sends it to the new owner
+		}
 		resp.Error = createErr.Error()
 		resp.ErrorCode = filerErrorCode(createErr)
 	}
@@ -2570,6 +2573,9 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	resp = &filer_pb.DeleteEntryResponse{}
 	if refusal := lockRefusalStatus(err); refusal != err {
 		return resp, refusal
+	}
+	if errors.Is(err, filer.ErrFollowsLog) {
+		return nil, err
 	}
 	if err != nil && err != filer_pb.ErrNotFound {
 		resp.Error = err.Error()

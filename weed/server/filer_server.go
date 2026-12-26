@@ -133,6 +133,7 @@ type FilerServer struct {
 
 	bucketShards bucketShardTable
 	bucketCopies bucketCopies
+	isLeaving    atomic.Bool // hands its buckets over and takes none
 
 	dlmHandoffMu      sync.Mutex
 	dlmHandoffRetries map[string]bool
@@ -473,6 +474,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	go fs.followBucketOwners(fs.masterCtx)
 	go fs.keepBucketCopies(fs.masterCtx)
 	go fs.keepBucketDeletions(fs.masterCtx)
+	go fs.returnBuckets(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this

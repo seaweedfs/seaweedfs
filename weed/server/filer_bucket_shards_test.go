@@ -40,6 +40,7 @@ type shardMaster struct {
 
 	term             uint64
 	copies, upToDate []string
+	home             string
 }
 
 func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
@@ -53,7 +54,7 @@ func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseB
 	}
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: m.leaseMs, TableVersion: m.version}
 	if m.owner != "" {
-		resp.Shards = []*master_pb.BucketShard{{Bucket: "b", Version: m.version, Term: m.term, Owner: m.owner, Copies: m.copies, UpToDate: m.upToDate}}
+		resp.Shards = []*master_pb.BucketShard{{Bucket: "b", Version: m.version, Term: m.term, Owner: m.owner, Copies: m.copies, UpToDate: m.upToDate, Home: m.home}}
 	}
 	return resp, nil
 }
@@ -67,12 +68,15 @@ func (m *shardMaster) set(version uint64, owner pb.ServerAddress, leaseMs int64)
 func (m *shardMaster) UpdateBucketShard(_ context.Context, req *master_pb.UpdateBucketShardRequest) (*master_pb.UpdateBucketShardResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	isConflict := req.Shard.Version != m.version || req.Shard.Owner != m.owner
+	isConflict := req.Shard.Version != m.version
 	if !isConflict {
 		m.version++
-		m.upToDate = req.Shard.UpToDate
+		if req.Shard.Owner != m.owner {
+			m.term = m.version
+		}
+		m.owner, m.copies, m.upToDate, m.home = req.Shard.Owner, req.Shard.Copies, req.Shard.UpToDate, req.Shard.Home
 	}
-	return &master_pb.UpdateBucketShardResponse{Conflict: isConflict}, nil
+	return &master_pb.UpdateBucketShardResponse{Conflict: isConflict, Shard: &master_pb.BucketShard{Bucket: "b", Version: m.version, Term: m.term, Owner: m.owner, Copies: m.copies, UpToDate: m.upToDate, Home: m.home}}, nil
 }
 
 func newShardTestFiler(t *testing.T, master pb.ServerAddress) *FilerServer {
@@ -91,7 +95,7 @@ func newShardTestFilerOn(t *testing.T, master pb.ServerAddress, store filer.File
 	go fs.filer.MasterClient.KeepConnectedToMaster(ctx)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	fs.option = &FilerOption{Host: pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)}
+	fs.option = &FilerOption{Masters: pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": master}), Host: pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)}
 	server := grpc.NewServer(fs.GrpcBucketServerOptions()...)
 	filer_pb.RegisterSeaweedFilerServer(server, fs)
 	go server.Serve(listener)

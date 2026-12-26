@@ -39,6 +39,9 @@ type bucketShardTable struct {
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
+
+	usesMu sync.Mutex
+	uses   map[string]*bucketUse
 }
 
 func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, leased bool, version uint64) {
@@ -179,6 +182,13 @@ func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entr
 	})
 }
 
+// servedBucketKey has the bucket of the HTTP request that a call is part of.
+type servedBucketKey struct{}
+
+// errHandedOver is of a request that changed nothing and can run at the new
+// owner of its bucket.
+var errHandedOver = errors.New("the bucket was handed over")
+
 // atBucketOwner calls here if this filer serves path, or else send with the
 // owner of its bucket. While the owner changes, no filer serves the bucket for
 // a moment: a refusal changed nothing, so it is asked again.
@@ -194,7 +204,12 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		owner := pb.ServerAddress(shard.GetOwner())
 		isOwner := shard != nil && owner.Equals(fs.option.Host)
 		if isOwner && leased && version >= forwarded {
-			return here()
+			if ctx.Value(servedBucketKey{}) == bucket {
+				return here()
+			}
+			if served, err := fs.serve(bucket, here); served && !errors.Is(err, errHandedOver) {
+				return err
+			}
 		}
 		err := notWriteOwnerError(bucket, owner)
 		// each filer on the way knows of a later owner than the one before

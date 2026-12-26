@@ -1,0 +1,135 @@
+package weed_server
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
+	master := &shardMaster{leaseMs: 10_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	var filers []*FilerServer
+	for i := range 2 {
+		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
+		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
+		filers = append(filers, fs)
+	}
+	home, other := filers[0], filers[1]
+	create := func(fs *FilerServer, name string) error {
+		return pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return filer_pb.CreateEntry(t.Context(), client, &filer_pb.CreateEntryRequest{Directory: "/buckets/b", SkipCheckParentDirectory: true, Entry: &filer_pb.Entry{Name: name, Attributes: raceFileAttributes()}})
+		})
+	}
+	master.move(home.option.Host, other.option.Host)
+	for _, fs := range filers {
+		fs.startBucketLease(fs.masterCtx)
+		go fs.followBucketOwners(fs.masterCtx)
+		go fs.keepBucketCopies(fs.masterCtx)
+		go fs.keepBucketDeletions(fs.masterCtx)
+	}
+	require.NoError(t, create(home, "first"))
+	require.Eventually(t, func() bool { return master.isUpToDate(other) }, 20*time.Second, 20*time.Millisecond)
+	owner := func() string {
+		master.mu.Lock()
+		defer master.mu.Unlock()
+		return master.owner
+	}
+
+	// writes come to both filers all the time, and none may fail
+	stop, written := make(chan struct{}), make([]int, 4)
+	var writing sync.WaitGroup
+	for w := range written {
+		writing.Add(1)
+		go func() {
+			defer writing.Done()
+			for ; ; written[w]++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := create(filers[w%2], fmt.Sprintf("f%d.%d", w, written[w])); err != nil {
+					t.Errorf("write %d of %d: %v", written[w], w, err)
+					return
+				}
+			}
+		}()
+	}
+	// two began before and do not end in time
+	started, release := make(chan struct{}), make(chan struct{})
+	slow := make(chan error, 2)
+	go func() {
+		_, err := home.bucketUnary(t.Context(), &filer_pb.DeleteEntryRequest{Directory: "/buckets/b", Name: "first"}, &grpc.UnaryServerInfo{FullMethod: filer_pb.SeaweedFiler_DeleteEntry_FullMethodName}, func(ctx context.Context, req any) (any, error) {
+			started <- struct{}{}
+			<-release
+			return home.DeleteEntry(ctx, req.(*filer_pb.DeleteEntryRequest))
+		})
+		slow <- err
+	}()
+	go func() {
+		request := &filer_pb.CreateEntryRequest{Directory: "/buckets/b", SkipCheckParentDirectory: true, Entry: &filer_pb.Entry{Name: "slow", Attributes: raceFileAttributes()}}
+		_, err := home.bucketUnary(t.Context(), request, &grpc.UnaryServerInfo{FullMethod: filer_pb.SeaweedFiler_CreateEntry_FullMethodName}, func(ctx context.Context, req any) (any, error) {
+			started <- struct{}{}
+			<-release
+			return home.CreateEntry(ctx, req.(*filer_pb.CreateEntryRequest))
+		})
+		slow <- err
+	}()
+	<-started
+	<-started
+
+	began := time.Now()
+	require.NoError(t, home.handOver(t.Context(), "b", other.option.Host, string(home.option.Host)))
+	require.Greater(t, time.Since(began), handoverRunningWait)
+	require.Equal(t, string(other.option.Host), owner())
+	close(release)
+	require.NoError(t, <-slow)
+	require.NoError(t, <-slow)
+
+	go other.returnBuckets(other.masterCtx)
+	require.Eventually(t, func() bool { return owner() == string(home.option.Host) }, 20*time.Second, 20*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	writing.Wait()
+	require.Empty(t, master.home)
+	require.Eventually(t, func() bool { return master.isUpToDate(other) }, 20*time.Second, 20*time.Millisecond)
+
+	want := bucketContents(t, home)
+	for w, count := range written {
+		require.Positive(t, count)
+		for i := range count {
+			name := util.FullPath(fmt.Sprintf("/buckets/b/f%d.%d", w, i))
+			_, err := home.filer.Store.FindEntry(t.Context(), name)
+			_, otherErr := other.filer.Store.FindEntry(t.Context(), name)
+			require.NoError(t, err, "%s of %v, at the other filer: %v", name, written, otherErr)
+		}
+	}
+	_, err := home.filer.Store.FindEntry(t.Context(), "/buckets/b/slow")
+	require.NoError(t, err)
+	_, err = home.filer.Store.FindEntry(t.Context(), "/buckets/b/first")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	require.Eventually(t, func() bool { return len(bucketContents(t, other)) == len(want) }, 5*time.Second, 20*time.Millisecond)
+	require.Equal(t, want, bucketContents(t, other))
+	for _, fs := range filers {
+		require.Empty(t, fs.bucketShards.uses)
+	}
+
+	// a copy that can not be asked leaves the bucket where it is
+	other.isLeaving.Store(true)
+	require.Eventually(t, func() bool { return !home.bucketCopies.isFollowedBy(other.option.Host) }, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, create(home, "alone"))
+	require.Error(t, home.handOver(t.Context(), "b", other.option.Host, ""))
+	require.Equal(t, string(home.option.Host), owner())
+	require.NoError(t, create(home, "still served"))
+}

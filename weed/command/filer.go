@@ -717,7 +717,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, tlsConfig)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.HandOverBuckets, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
 
@@ -746,7 +746,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, nil)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.HandOverBuckets, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
 
@@ -769,14 +769,16 @@ func (fo *FilerOptions) startFiler() {
 // It starts persisting the metadata log at once: the steps below can outlast
 // the termination grace period, and a kill before the final flush would drop
 // every event since the last periodic one from all aggregated streams.
-// The filer leaves the lock ring first: peers and S3 gateways route keys to it
+// Its buckets go to other filers first, while it can still pass requests on.
+// Then the filer leaves the lock ring: peers and S3 gateways route keys to it
 // until the ring changes, and would hit refused connections once gRPC stops.
 // Then it ends its metadata subscriptions, so gRPC GracefulStop does not wait
 // out its timeout on streams whose subscribers sit in this same process.
-func newFilerShutdown(flushMetadataLog, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
+func newFilerShutdown(flushMetadataLog, handOverBuckets, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
 	drain := newGracefulShutdown(15*time.Second, stopGrpc, shutdownFiler, httpServers...)
 	return sync.OnceFunc(func() {
 		go flushMetadataLog()
+		handOverBuckets()
 		leaveLockRing()
 		stopSubscriptions()
 		drain()
