@@ -82,6 +82,40 @@ func TestListSqlEscapesLikeWildcards(t *testing.T) {
 	}
 }
 
+// The index range a server makes of LIKE 'p%' leaves out names that continue
+// with a 4-byte character, so a prefix is bounded by comparisons.
+func TestListSqlPrefixRange(t *testing.T) {
+	dirHash := abstract_sql.EntryRowKey("/dir", "").DirHash
+	for _, tc := range []struct {
+		name   string
+		gen    *SqlGenMysql
+		prefix string
+		where  string
+		args   []interface{}
+	}{
+		{"prefix", &SqlGenMysql{}, "a_",
+			"`name` > ? AND `directory` = ? AND (`name` = ? OR `name` >= ? AND `name` < ?) AND CONCAT(`name`) LIKE ? ESCAPE '!' ORDER BY `name` ASC",
+			[]interface{}{dirHash, "start", "/dir", "a_", "a_\x00", "a`", "a!_%", int64(10)}},
+		{"forced byte order", &SqlGenMysql{ForceBinaryCollation: true}, "a😀",
+			"BINARY `name` > ? AND `directory` = ? AND (BINARY `name` = ? OR BINARY `name` >= ? AND BINARY `name` < ?) AND CONCAT(BINARY `name`) LIKE ? ESCAPE '!' ORDER BY BINARY `name` ASC",
+			[]interface{}{dirHash, "start", "/dir", "a😀", "a😀\x00", "a😁", "a😀%", int64(10)}},
+		{"nothing above the prefix", &SqlGenMysql{}, "\U0010FFFF",
+			"`name` > ? AND `directory` = ? AND (`name` = ? OR `name` >= ?) AND CONCAT(`name`) LIKE ? ESCAPE '!' ORDER BY `name` ASC",
+			[]interface{}{dirHash, "start", "/dir", "\U0010FFFF", "\U0010FFFF\x00", "\U0010FFFF%", int64(10)}},
+		{"narrow charset", &SqlGenMysql{NarrowCharset: true}, "a_",
+			"`name` > ? AND `directory` = ? AND `name` LIKE ? ESCAPE '!' ORDER BY `name` ASC",
+			[]interface{}{dirHash, "start", "/dir", "a!_%", int64(10)}},
+		{"no prefix", &SqlGenMysql{}, "",
+			"`name` > ? AND `directory` = ? AND `name` LIKE ? ESCAPE '!' ORDER BY `name` ASC",
+			[]interface{}{dirHash, "start", "/dir", "%", int64(10)}},
+	} {
+		got, args := tc.gen.GetSqlListExclusive("filemeta", "/dir", "start", tc.prefix, 10)
+		if !strings.Contains(got, tc.where) || !reflect.DeepEqual(args, tc.args) {
+			t.Errorf("%s: %s %q", tc.name, got, args)
+		}
+	}
+}
+
 func TestIsBinaryCollation(t *testing.T) {
 	binary := []string{"", "binary", "utf8mb4_bin", "utf8mb3_bin", "latin1_bin", "UTF8MB4_BIN"}
 	for _, c := range binary {
@@ -93,6 +127,19 @@ func TestIsBinaryCollation(t *testing.T) {
 	for _, c := range ci {
 		if isBinaryCollation(c) {
 			t.Fatalf("expected %q to be treated as non-binary", c)
+		}
+	}
+}
+
+func TestHoldsAnyCharacter(t *testing.T) {
+	for _, c := range []string{"", "binary", "utf8mb4", "UTF8MB4"} {
+		if !holdsAnyCharacter(c) {
+			t.Errorf("expected %q to hold any character", c)
+		}
+	}
+	for _, c := range []string{"latin1", "utf8mb3", "utf8", "ascii", "ucs2"} {
+		if holdsAnyCharacter(c) {
+			t.Errorf("expected %q not to hold any character", c)
 		}
 	}
 }
@@ -112,8 +159,8 @@ func TestNameColumnFixConvertsNonUTF8CharsetFirst(t *testing.T) {
 }
 
 func listQueries(gen *SqlGenMysql) []string {
-	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
-	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10)
+	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "", 10)
+	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "", 10)
 	return []string{exclusive, inclusive}
 }
 
@@ -139,8 +186,8 @@ func TestStatementArguments(t *testing.T) {
 		"find batch":      {stmt(plain.GetSqlFindBatch("t", []abstract_sql.RowKey{key, other})), []interface{}{key.DirHash, "name", "/dir", other.DirHash, "file", "/other"}},
 		"delete":          {stmt(plain.GetSqlDelete("t", key)), []interface{}{key.DirHash, "name", "/dir"}},
 		"delete children": {stmt(plain.GetSqlDeleteFolderChildren("t", "/dir")), []interface{}{key.DirHash, "/dir"}},
-		"list exclusive":  {stmt(plain.GetSqlListExclusive("t", "/dir", "start", "p%", 10)), []interface{}{key.DirHash, "start", "/dir", "p%", int64(10)}},
-		"list inclusive":  {stmt(plain.GetSqlListInclusive("t", "/dir", "start", "p%", 10)), []interface{}{key.DirHash, "start", "/dir", "p%", int64(10)}},
+		"list exclusive":  {stmt(plain.GetSqlListExclusive("t", "/dir", "start", "", 10)), []interface{}{key.DirHash, "start", "/dir", "%", int64(10)}},
+		"list inclusive":  {stmt(plain.GetSqlListInclusive("t", "/dir", "start", "", 10)), []interface{}{key.DirHash, "start", "/dir", "%", int64(10)}},
 		"scan page":       {stmt(plain.GetSqlScanPage("t", key, 10)), []interface{}{key.DirHash, key.DirHash, "name", 10}},
 	} {
 		if !reflect.DeepEqual(tc.got.args, tc.want) {

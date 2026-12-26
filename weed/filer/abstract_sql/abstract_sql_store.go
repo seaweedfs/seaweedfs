@@ -44,9 +44,9 @@ type SqlGenerator interface {
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
 	// GetSqlListExclusive selects name and meta of the entries in dir after
-	// startFileName whose name is LIKE namePattern, in name order.
-	GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
-	GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
+	// startFileName whose name starts with prefix, in name order.
+	GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})
+	GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})
 	// GetSqlScanPage returns the query and arguments selecting dirhash, name,
 	// directory and meta of up to limit rows after the cursor row.
 	GetSqlScanPage(tableName string, after RowKey, limit int) (string, []interface{})
@@ -548,7 +548,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	if includeStartFile {
 		getSqlList = store.GetSqlListInclusive
 	}
-	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, LikePattern(prefix), limit+1)
+	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, limit+1)
 
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
