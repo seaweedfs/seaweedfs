@@ -122,3 +122,49 @@ func TestClientFollowsTheOwnerBackToItsFiler(t *testing.T) {
 		require.Equal(t, a.signature, lookup())
 	}
 }
+
+func TestClientStaysWithTheFilerOnceTheOwnerIsOutOfReach(t *testing.T) {
+	owner, filer := startNamingFiler(t, 1), startNamingFiler(t, 2)
+	filer.setOwner(owner, owner.signature)
+	require.Eventually(t, func() bool {
+		by, err := lookupAt(filer, "/buckets/b", "f")
+		return err == nil && by == owner.signature
+	}, 5*time.Second, 5*time.Millisecond)
+
+	owner.server.Stop()
+	for range 20 {
+		by, err := lookupAt(filer, "/buckets/b", "f")
+		require.NoError(t, err)
+		require.Equal(t, filer.signature, by)
+	}
+}
+
+func TestClientListsAtTheFilerOnceTheOwnerIsOutOfReach(t *testing.T) {
+	owner, filer := startNamingFiler(t, 1), startNamingFiler(t, 2)
+	filer.setOwner(owner, owner.signature)
+	list := func() (int64, error) {
+		var by int64
+		err := WithFilerClient(false, 0, filer.address, grpc.WithTransportCredentials(insecure.NewCredentials()), func(client filer_pb.SeaweedFilerClient) error {
+			stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{Directory: "/buckets/b"})
+			if err != nil {
+				return err
+			}
+			resp, err := stream.Recv()
+			by = resp.GetSnapshotTsNs()
+			return err
+		})
+		return by, err
+	}
+	require.Eventually(t, func() bool {
+		lookupAt(filer, "/buckets/b", "f")
+		by, err := list()
+		return err == nil && by == int64(owner.signature)
+	}, 5*time.Second, 5*time.Millisecond)
+
+	owner.server.Stop()
+	for range 20 {
+		by, err := list()
+		require.NoError(t, err)
+		require.Equal(t, int64(filer.signature), by)
+	}
+}

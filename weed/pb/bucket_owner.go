@@ -147,11 +147,11 @@ func (o *bucketOwners) unary(ctx context.Context, method string, req, reply any,
 		err := WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
 			return conn.Invoke(context.WithValue(ctx, redirectedKey{}, true), method, req, reply, opts...)
 		}, owner, false, o.opts...)
-		if status.Code(err) == codes.Unavailable {
-			o.forget(bucket)
+		if status.Code(err) != codes.Unavailable {
+			o.learn(ctx, header)
+			return err
 		}
-		o.learn(ctx, header)
-		return err
+		o.forget(bucket)
 	}
 	err := invoker(ctx, method, req, reply, cc, opts...)
 	o.learn(ctx, header)
@@ -194,7 +194,12 @@ func (s *ownerStream) SendMsg(m any) (err error) {
 			}
 			conn = cached.ClientConn
 		}
-		if s.ClientStream, err = s.open(conn); err != nil {
+		if s.ClientStream, err = s.open(conn); s.owner != "" && status.Code(err) == codes.Unavailable {
+			s.check(err)
+			s.owner = ""
+			s.ClientStream, err = s.open(nil)
+		}
+		if err != nil {
 			return s.check(err)
 		}
 	}
