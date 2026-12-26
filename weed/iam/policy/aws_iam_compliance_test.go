@@ -423,6 +423,9 @@ func TestIfExistsConditions(t *testing.T) {
 		{"ForAnyValue:StringEqualsIfExists", "aws:SecureTransport", []string{"false"}, nil, EffectDeny},
 		{"NullIfExists", "aws:SecureTransport", "true", nil, EffectAllow},
 		{"StringLikeIgnoreCaseIfExists", "aws:SecureTransport", "false", nil, EffectAllow},
+		{"ArnLikeIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", nil, EffectDeny},
+		{"ArnLikeIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", map[string]interface{}{"aws:PrincipalArn": "arn:aws:iam::000000000000:user/dan"}, EffectAllow},
+		{"ArnNotEqualsIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", map[string]interface{}{"aws:PrincipalArn": "arn:aws:iam::000000000000:user/dan"}, EffectDeny},
 		// The tags of an object that was not read are unknown, not missing.
 		{"StringEqualsIfExists", "s3:ExistingObjectTag/team", "a", nil, EffectAllow},
 		{"StringNotEqualsIfExists", "s3:existingobjecttag/team", "a", nil, EffectDeny},
