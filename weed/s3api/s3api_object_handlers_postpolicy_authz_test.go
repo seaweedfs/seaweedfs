@@ -683,6 +683,107 @@ func TestPostPolicyBucketHandlerAclPolicyWithAuthDisabled(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code, "an upload without an ACL is not a PutObjectAcl, body: %s", rec.Body.String())
 }
 
+// A POST upload is authenticated by its form, so s3:authType is POST for bucket
+// policies, IAM policies and the ACL it asks for alike.
+func TestPostPolicyBucketHandlerAuthTypeCondition(t *testing.T) {
+	const key = "uploads/pic.png"
+	statement := func(effect, principal, action, operator, authType string) string {
+		return fmt.Sprintf(`{"Version": "2012-10-17", "Statement": [{"Effect": "%s", %s "Action": ["%s"], "Resource": ["arn:aws:s3:::%s/*"],
+			"Condition": {"%s": {"s3:authType": "%s"}}}]}`, effect, principal, action, postAuthzBucket, operator, authType)
+	}
+	const anyone = `"Principal": "*",`
+
+	for _, tc := range []struct {
+		name, bucketPolicy, iamPolicy string
+		fields                        map[string]string
+		want                          int
+	}{
+		{"bucket policy refuses POST", statement("Deny", anyone, "s3:PutObject", "StringEquals", "POST"), "", nil, http.StatusForbidden},
+		{"bucket policy refuses all but POST", statement("Deny", anyone, "s3:PutObject", "StringNotEquals", "POST"), "", nil, http.StatusNoContent},
+		{"bucket policy refuses all but signed headers", statement("Deny", anyone, "s3:PutObject", "StringNotEquals", "REST-HEADER"), "", nil, http.StatusForbidden},
+		{"bucket policy refuses signed headers", statement("Deny", anyone, "s3:PutObject", "StringEquals", "REST-HEADER"), "", nil, http.StatusNoContent},
+		{"bucket policy refuses all but POST for the ACL", statement("Deny", anyone, "s3:PutObjectAcl", "StringNotEquals", "POST"), "",
+			map[string]string{"acl": "public-read"}, http.StatusNoContent},
+		{"IAM policy allows POST", "", statement("Allow", "", "s3:PutObject", "StringEquals", "POST"), nil, http.StatusNoContent},
+		{"IAM policy allows signed headers", "", statement("Allow", "", "s3:PutObject", "StringEquals", "REST-HEADER"), nil, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer := newPostAclWriterServer(t)
+			accessKey, secretKey := postAclAccessKey, postAclSecretKey
+			if tc.bucketPolicy != "" {
+				require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(postAuthzBucket, tc.bucketPolicy))
+			}
+			if tc.iamPolicy != "" {
+				accessKey, secretKey = postPolicyAccessKey, postPolicySecretKey
+				require.NoError(t, s3a.iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+					Identities: []*iam_pb.Identity{{
+						Name:        "poster",
+						Account:     &iam_pb.Account{Id: "000000000000", DisplayName: "poster"},
+						Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: secretKey}},
+						PolicyNames: []string{"post-write"},
+					}},
+					Policies: []*iam_pb.Policy{{Name: "post-write", Content: tc.iamPolicy}},
+				}))
+			}
+
+			rec := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, accessKey, secretKey, tc.fields))
+
+			assert.Equal(t, tc.want, rec.Code, "body: %s", rec.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			_, stored := filer.entries["/buckets/"+postAuthzBucket+"/"+key]
+			assert.Equal(t, tc.want == http.StatusNoContent, stored, "object stored")
+		})
+	}
+}
+
+// With authentication off, bucket policies still govern a POST upload ACL. An
+// unsigned form has no s3:authType then, like an unsigned PUT.
+func TestPostPolicyBucketHandlerAuthTypeWithAuthDisabled(t *testing.T) {
+	const key = "uploads/pic.png"
+	unsigned := func(t *testing.T) *http.Request {
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		require.NoError(t, writer.WriteField("key", key))
+		require.NoError(t, writer.WriteField("acl", "public-read"))
+		filePart, err := writer.CreateFormFile("file", "payload.txt")
+		require.NoError(t, err)
+		_, err = filePart.Write([]byte("payload"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		req := httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, &buf)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		return mux.SetURLVars(req, map[string]string{"bucket": postAuthzBucket})
+	}
+	signed := func(t *testing.T) *http.Request {
+		return newSignedPostRequestFor(t, key, postAclAccessKey, postAclSecretKey, map[string]string{"acl": "public-read"})
+	}
+
+	for _, tc := range []struct {
+		name, condition string
+		request         func(t *testing.T) *http.Request
+		want            int
+	}{
+		{"unsigned, all but POST refused", `{"StringNotEquals": {"s3:authType": "POST"}}`, unsigned, http.StatusForbidden},
+		{"unsigned, POST refused", `{"StringEquals": {"s3:authType": "POST"}}`, unsigned, http.StatusNoContent},
+		{"unsigned, unsigned refused", `{"Null": {"s3:authType": "true"}}`, unsigned, http.StatusForbidden},
+		{"signed, all but POST refused", `{"StringNotEquals": {"s3:authType": "POST"}}`, signed, http.StatusNoContent},
+		{"signed, POST refused", `{"StringEquals": {"s3:authType": "POST"}}`, signed, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, _ := newColdPostAclWriterServer(t, fmt.Sprintf(`{"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": "*",
+				"Action": ["s3:PutObjectAcl"], "Resource": ["arn:aws:s3:::%s/*"], "Condition": %s}]}`, postAuthzBucket, tc.condition))
+			s3a.iam = &IdentityAccessManagement{}
+
+			rec := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rec, tc.request(t))
+
+			assert.Equal(t, tc.want, rec.Code, "body: %s", rec.Body.String())
+		})
+	}
+}
+
 // newColdPostAclWriterServer is newPostAclWriterServer with an empty policy
 // engine that only learns the bucket policy when the bucket loads.
 func newColdPostAclWriterServer(t *testing.T, policy string) (*S3ApiServer, *ambiguousPutFiler) {
