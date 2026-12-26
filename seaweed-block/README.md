@@ -179,8 +179,8 @@ starts with `v1.2` on the [Releases page](https://github.com/seaweedfs/seaweedfs
 ([appendix A](docs/operations-manual.md#appendix-a-build-from-source) of the operations manual), which is the only way
 on an arm64 host: the tarball holds amd64 programs. `weed` comes from a
 released SeaweedFS 4.57 or later, and `nvme` from your distribution's `nvme-cli` package. All four must be on your
-`PATH`, also as root. Step 4 also needs the kernel module `nvme-tcp`. The Ubuntu 24.04 arm64 cloud image we
-tested (kernel 6.8.0-147) did not have it, and `nvme connect` failed with
+`PATH`, also as root. Step 4 also needs the kernel module `nvme-tcp`. The Ubuntu 24.04 cloud images we
+tested, arm64 (kernel 6.8.0-147) and amd64 (kernel 6.8.0-155), did not have it, and `nvme connect` failed with
 `Failed to write to /dev/nvme-fabrics: Invalid argument`. There, as root, this fixed it:
 `apt-get update && apt-get install linux-modules-extra-$(uname -r)`, then `modprobe nvme-tcp`.
 
@@ -239,8 +239,8 @@ sw-block ops chunk named-create --chunk-filer 127.0.0.1:18888 --chunk-path /swbl
 ```
 
 It answers `{"outcome":"CREATED","name":N,"id":ID,"state":"detached","gen":1,"size_bytes":2147483648,"block_size":4096,"chunk_bytes":4194304}`,
-one JSON line among its log lines. Keep `ID`. The first create on a store that has just started is slow (it is
-the store's first write): 3.1 s, 7.2 s and about 10 s in three runs.
+one JSON line among its log lines. Keep `ID`. The first create on a store that has just started can
+take about 10 s (it is the store's first write): 3.1 s, 7.2 s and about 10 s in three runs, 0.05 s in a fourth.
 
 **3. Start it by name.**
 
@@ -254,6 +254,11 @@ blockvolume --named-volume N --at ID,1 --server-id s1 --replica-id r1 \
 
 It serves when it prints `{"component":"blockvolume","phase":"nvme-listening","nvme_addr":"127.0.0.1:4600","subsys_nqn":NQN}`
 (0.3 s in that run). Before it, it prints `incarnation ID,1`: that `1` is the holder's epoch, which step 6 needs.
+
+Every start of a named volume also prints this line, and it needs no action:
+`level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1`.
+A named volume has no `blockmaster` that assigns a format level, and its record is always on v1.1. This is about that
+line only: read every other WARN.
 
 **4. Attach.** `NQN` must be a name that no connected device has: `nvme list-subsys` must not show it before this
 step. If the connect fails, stop here: step 5 would then look at another device with that name.
@@ -336,9 +341,9 @@ before its final checkpoint: a file system still mounted across the stop can han
 from the host's cache would not be a read of the volume.
 
 **8. Stop politely.** Send TERM to the `blockvolume` process and WAIT UNTIL IT HAS ENDED. Its last line, in its
-own output and not in the shell that sent the signal, must be
-`blockvolume: exiting status=0 reason=stop_covered`: everything it acknowledged is in the store. Any other exit:
-do not go on.
+own output and not in the shell that sent the signal, must begin with
+`blockvolume: exiting status=0 reason=stop_covered` (it goes on with `cure`, `cause` and `record`): everything it
+acknowledged is in the store. Any other exit: do not go on.
 
 **9. Look at the record, after the stop.**
 
