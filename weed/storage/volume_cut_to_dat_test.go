@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -325,6 +326,27 @@ func TestCutIndexToDatLeavesTooManyZeros(t *testing.T) {
 	}
 }
 
+// After an I/O error the volume is not made writable by another try.
+func TestCutIndexToDatTriesOnce(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	whole, _, _ := c.ours.DataBackend.GetStat()
+	c.write(2, "some data", c.ours)
+	c.tear(func(dat, _ string) {
+		stat, _ := os.Stat(dat)
+		resize(dat, whole)
+		resize(dat, stat.Size())
+	})
+	disk := &countingBackend{BackendStorageFile: c.ours.DataBackend, truncateErr: errFaultyDisk}
+	c.ours.DataBackend = disk
+	if _, err := c.ours.CutIndexToDat(); !errors.Is(err, errFaultyDisk) {
+		t.Errorf("got %v", err)
+	}
+	disk.truncateErr = nil
+	c.expectCut(0, true)
+	c.expect(1, "some data")
+}
+
 // quarantineOnClose is a .dat for which a heartbeat finds I/O errors during the cut.
 type quarantineOnClose struct {
 	backend.BackendStorageFile
@@ -346,7 +368,8 @@ func TestCutIndexToDatKeepsAQuarantine(t *testing.T) {
 	c.expect(1, "some data")
 }
 
-// Nothing is cut while a database is there that has the rows, too.
+// Nothing is cut while a database is there that has the rows, too. And a mark
+// that could not be saved is none.
 func TestCutIndexToDatAfterItsDatabase(t *testing.T) {
 	if os.Getuid() == 0 || runtime.GOOS == "windows" {
 		t.Skip("root, and anyone on Windows, removes files from any directory")
@@ -355,16 +378,20 @@ func TestCutIndexToDatAfterItsDatabase(t *testing.T) {
 	c.write(1, "some data", c.ours)
 	c.write(2, "some data", c.ours)
 	c.tear(tornRecord)
-	ldb, idx := c.ours.FileName(".ldb"), c.ours.FileName(".idx")
-	os.Chmod(ldb, 0555)
-	defer os.Chmod(ldb, 0755)
+	dir, idx := c.ours.dir, c.ours.FileName(".idx")
+	os.Chmod(dir, 0555)
+	defer os.Chmod(dir, 0755)
+	store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
+	if err := store.MarkVolumeReadonly(1, false, true); err == nil {
+		t.Error("the mark was saved, nothing to test")
+	}
 	if cut, err := c.ours.CutIndexToDat(); cut != 0 || err == nil || !c.ours.IsReadOnly() {
 		t.Errorf("cut %d rows, %v, read-only %v", cut, err, c.ours.IsReadOnly())
 	}
 	if stat, _ := os.Stat(idx); stat.Size() != 2*types.NeedleMapEntrySize {
 		t.Errorf("the .idx has %d bytes", stat.Size())
 	}
-	os.Chmod(ldb, 0755)
+	os.Chmod(dir, 0755)
 	c.expectCut(1, false)
 }
 

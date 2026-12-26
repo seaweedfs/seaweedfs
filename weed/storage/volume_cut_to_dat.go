@@ -151,13 +151,17 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 	cut = (stat.Size() - idxSize) / NeedleMapEntrySize
 	glog.Warningf("volume %d: a power loss left %d rows in the .idx without a record in the .dat, and %d bytes of zeros at its end; cutting both off",
 		v.Id, cut, datFileSize-datSize)
-	if err = errors.Join(indexFile.Truncate(idxSize), indexFile.Sync()); err != nil {
-		return 0, fmt.Errorf("cut %s to %d bytes: %w", v.FileName(".idx"), idxSize, err)
+	err = errors.Join(indexFile.Truncate(idxSize), indexFile.Sync())
+	if err == nil && datSize < datFileSize {
+		err = errors.Join(v.DataBackend.Truncate(datSize), v.DataBackend.Sync())
 	}
-	if datSize < datFileSize {
-		if err = errors.Join(v.DataBackend.Truncate(datSize), v.DataBackend.Sync()); err != nil {
-			return 0, fmt.Errorf("cut %s to %d bytes: %w", v.FileName(".dat"), datSize, err)
-		}
+	if err != nil {
+		// The kernel tells only once that it gave data up, so another try could not
+		// be trusted.
+		v.noWriteLock.Lock()
+		v.readOnlyByCheck = false
+		v.noWriteLock.Unlock()
+		return 0, fmt.Errorf("cut volume %d to %d bytes of .idx and %d of .dat: %w", v.Id, idxSize, datSize, err)
 	}
 
 	v.nm.Close()
