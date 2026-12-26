@@ -1,6 +1,7 @@
 package leveldb_handle
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -798,5 +799,162 @@ func TestRebuildLeavesTablesOfAnOpenDatabase(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Fatal("table rewritten under an open database")
+	}
+}
+
+func TestUnusedDatabaseClosesAndOpensAgain(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if db.CloseIfUnused() {
+		t.Fatal("closed right after a write")
+	}
+	iter := db.NewIterator(nil, nil)
+	db.CloseIfUnused()
+	if db.CloseIfUnused() {
+		t.Fatal("closed below an open iterator")
+	}
+	iter.Release()
+	if !db.CloseIfUnused() || db.IsOpen() {
+		t.Fatal("still open though unused")
+	}
+	if db.CloseIfUnused() {
+		t.Fatal("closed twice")
+	}
+	expectValue(t, db, "k", "v")
+	if !db.IsOpen() {
+		t.Fatal("a read left it closed")
+	}
+
+	db.CloseIfUnused()
+	db.CloseIfUnused()
+	db.Close()
+	if _, err := db.Get([]byte("k"), nil); err != leveldb.ErrClosed {
+		t.Fatalf("read after Close: %v", err)
+	}
+}
+
+func TestClosingUnusedUnderCalls(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stop := make(chan struct{})
+	var closer, writers sync.WaitGroup
+	closed := 0
+	closer.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				db.CloseIfUnused()
+				if db.CloseIfUnused() {
+					closed++
+				}
+			}
+		}
+	})
+	for w := range 4 {
+		writers.Go(func() {
+			for i := range 200 {
+				key := []byte(fmt.Sprintf("%d-%d", w, i))
+				if err := db.Put(key, key, nil); err != nil {
+					t.Errorf("put %s: %v", key, err)
+				}
+				time.Sleep(100 * time.Microsecond)
+				if value, err := db.Get(key, nil); err != nil || !bytes.Equal(value, key) {
+					t.Errorf("get %s: %q %v", key, value, err)
+				}
+			}
+		})
+	}
+	writers.Wait()
+	close(stop)
+	closer.Wait()
+	if closed == 0 {
+		t.Fatal("never closed while in use now and then")
+	}
+}
+
+func TestOpenAfterUnusedIsRetried(t *testing.T) {
+	db, st := openFailing(t)
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	db.CloseIfUnused()
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	st.failOpen.Store(true)
+	if _, err := db.Get([]byte("k"), nil); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("get with a failed open: %v", err)
+	}
+	st.failOpen.Store(false)
+	reopenInterval = time.Hour
+	if _, err := db.Get([]byte("k"), nil); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("get right after a failed open: %v", err)
+	}
+	reopenInterval = 0
+	db.holdOffReopen(time.Hour) // the retry is no recovery
+	expectValue(t, db, "k", "v")
+}
+
+func TestReopenLeavesADatabaseOpenedMeanwhile(t *testing.T) {
+	db, st := openFailing(t)
+	st.probeStarted, st.probeRelease = make(chan struct{}), make(chan struct{})
+	failed := db.db
+	reopened := make(chan bool)
+	go func() { reopened <- db.reopen(failed, syscall.EIO) }()
+	<-st.probeStarted
+	db.used.Store(false)
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	current := db.db
+	close(st.probeRelease)
+	if !<-reopened {
+		t.Fatal("no retry though the database is open")
+	}
+	if db.db != current {
+		t.Fatal("reopen replaced a database that was open")
+	}
+	expectValue(t, db, "k", "v")
+}
+
+// A call that found the database closed by CloseIfUnused must not wait for mu
+// while another call that opened it holds it and nests a call.
+func TestOpenUnusedLetsNestedCallsRun(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	db.CloseIfUnused()
+	if !db.CloseIfUnused() {
+		t.Fatal("still open though unused")
+	}
+	iter := db.NewIterator(nil, nil)
+	defer iter.Release()
+	late := make(chan error, 1)
+	go func() { late <- db.openUnused() }()
+	time.Sleep(20 * time.Millisecond)
+	if err := returnsWithin(t, func() error { _, err := db.Get([]byte("k"), nil); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-late; err != nil {
+		t.Fatal(err)
 	}
 }
