@@ -146,14 +146,15 @@ func (fs *FilerServer) ownedElsewhere(path util.FullPath) bool {
 	return owner != "" && !owner.Equals(fs.option.Host)
 }
 
-// createEntryAtOwner is CreateEntry on the filer that owns the bucket.
+// createEntryAtOwner is CreateEntry on the filer that owns the bucket. The
+// caller has authorized the entry and its chunks.
 func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entry, maxFilenameLength uint32) error {
 	return fs.atBucketOwner(ctx, entry.FullPath, func() error {
 		return fs.filer.CreateEntry(ctx, entry, nil, false, false, nil, false, maxFilenameLength)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
-			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
+			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
 		})
 	})
 }
@@ -278,13 +279,14 @@ func commonBucketPath[T any](fs *FilerServer, requests []T, path func(T) util.Fu
 	return common
 }
 
-// findEntryAtOwner is FindEntry on the filer that owns the bucket.
+// findEntryAtOwner is FindEntry on the filer that owns the bucket. The caller
+// has authorized what it needs the entry for.
 func (fs *FilerServer) findEntryAtOwner(ctx context.Context, path util.FullPath) (entry *filer.Entry, err error) {
 	err = fs.atBucketOwner(ctx, path, func() (err error) {
 		entry, err = fs.filer.FindEntry(ctx, path)
 		return err
 	}, func(ctx context.Context, owner pb.ServerAddress) (err error) {
-		entry, err = fs.lookupEntryAt(ctx, owner, path)
+		entry, err = fs.lookupEntryAt(fs.peerContext(ctx), owner, path)
 		return err
 	})
 	return entry, err
@@ -355,7 +357,7 @@ func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte, owne
 			continue
 		}
 		askErr := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvGet(withForwardedShardVersion(withCallerAuthContext(ctx), 0), &filer_pb.KvGetRequest{Key: key})
+			resp, err := client.KvGet(withForwardedShardVersion(fs.peerContext(ctx), 0), &filer_pb.KvGetRequest{Key: key})
 			value = resp.GetValue()
 			if err == nil && resp.GetError() != "" {
 				err = errors.New(resp.Error)
