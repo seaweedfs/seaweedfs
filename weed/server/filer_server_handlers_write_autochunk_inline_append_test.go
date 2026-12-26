@@ -1190,8 +1190,15 @@ func (s *inlineAppendUncertainUpdateStore) FindEntry(ctx context.Context, path u
 }
 
 type inlineAppendVolumeData struct {
-	mu   sync.Mutex
-	data map[string][]byte
+	mu    sync.Mutex
+	data  map[string][]byte
+	taken string // the file id another needle has
+}
+
+func (d *inlineAppendVolumeData) take(fileID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.taken = fileID
 }
 
 func (d *inlineAppendVolumeData) get(fileID string) ([]byte, bool) {
@@ -1284,9 +1291,17 @@ func newInlineAppendUploadServer(t *testing.T, f *filer.Filer, saveToFilerLimit 
 		}
 		fileID := strings.TrimPrefix(r.URL.Path, "/")
 		uploaded.mu.Lock()
-		uploaded.data[fileID] = append([]byte(nil), data...)
+		taken := fileID == uploaded.taken
+		if !taken {
+			uploaded.data[fileID] = append([]byte(nil), data...)
+		}
 		uploaded.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if taken {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":"failed to write to local disk: mismatching cookie 1"}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprintf(w, `{"name":"chunk","size":%d}`, len(data))
 	}))

@@ -293,7 +293,9 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 				if fetchAndWriteErr == nil || errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
 					fetchAndWriteErr = err
 				}
-				failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
+				if !operation.IsFileIdTaken(err) { // else another upload's chunk is stored there
+					failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
+				}
 				chunksMu.Unlock()
 				return
 			}

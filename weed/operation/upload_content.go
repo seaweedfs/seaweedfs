@@ -229,6 +229,15 @@ func IsUploadUnanswered(err error) bool {
 	return errors.As(err, &se) && se.unanswered
 }
 
+// IsFileIdTaken reports whether a volume server refused an upload because
+// another needle has its file id: a master that takes over can hand out ids
+// again that the one before it had handed out in advance. The other needle is
+// somebody else's data, so whoever cleans up after the upload must leave it.
+// Volume servers say so in words only, the Rust one in its own.
+func IsFileIdTaken(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "mismatching cookie") || strings.Contains(err.Error(), "cookie mismatch"))
+}
+
 // ReplicaBehind is how long the volume server that failed an upload said it is
 // behind on writes (util_http.ReplicaStateHeader), 0 when it said nothing.
 func ReplicaBehind(err error) time.Duration {
@@ -580,6 +589,10 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 		// one place and do not multiply while buffers are held. A watchdog cut
 		// keeps its retry: it blames one wedged conn, and the retry dials anew.
 		if IsUploadBackpressure(err) {
+			return nil, err
+		}
+		// Every attempt with an id that another needle has is refused alike.
+		if IsFileIdTaken(err) {
 			return nil, err
 		}
 		var statusErr *uploadStatusError
