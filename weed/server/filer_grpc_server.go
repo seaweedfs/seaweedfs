@@ -2105,7 +2105,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		if err := fs.checkForwardedWrite(ctx, key); err != nil {
 			return nil, err
 		}
-	} else if fs.ownerKeepsOwnStore(key) {
+	} else if fs.appendsAtOwner(key) {
 		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
 			return nil, err
 		}
@@ -2140,8 +2140,11 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 // checkAppendConditionsHere checks an append's conditions and WORM retention on
 // this filer's copy before it goes to an owner on another store: a delete,
 // replacement or retained file acknowledged here may not have reached the
-// owner yet.
+// owner yet. An owner on this store checks them on the same copy.
 func (fs *FilerServer) checkAppendConditionsHere(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath) error {
+	if !fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
+		return nil
+	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return err
 	}
@@ -2185,9 +2188,10 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// the owner filer, and its ancestors' against a rename of a directory above.
 	unlock, _ := fs.lockEntryWrite("AppendToEntry", fullpath)
 	defer unlock()
-	// The ring may have moved the entry to a filer on another store while this
-	// one waited for the locks; that filer may have extended it since.
-	if fs.ownerKeepsOwnStore(key) {
+	// The ring may have moved the entry while this filer waited for the locks:
+	// its new owner may have extended it since on a store of its own, and takes
+	// the conditional updates of it from now on.
+	if fs.appendsAtOwner(key) {
 		return nil, notWriteOwnerError(key, fs.writeOwner(key))
 	}
 

@@ -201,15 +201,36 @@ func TestAppendToEntryOnNonOwnerStopsWhenItsLookupFails(t *testing.T) {
 	require.Empty(t, got.GetChunks(), "the owner appended without the receiving filer's check")
 }
 
+// newFollowedFilers is newTwoFilers with A following B, so that A knows that B
+// runs on its store.
+func newFollowedFilers(t *testing.T) *twoFilers {
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		fs.filer.Signature = 41
+		fs.option.Masters = pb.NewServiceDiscoveryFromMap(nil)
+	})
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(c.addrB), IsAdd: true}, time.Now())
+	require.Eventually(t, func() bool { return ma.SharesStore(c.addrB) }, 10*time.Second, 10*time.Millisecond)
+	return c
+}
+
 // refusedAppendFilers gives A an entry it routes to B, which keeps its own
-// store and gives the entry back to A until its cooling-off window closes.
-func refusedAppendFilers(t *testing.T) (*twoFilers, *filer_pb.AppendToEntryRequest) {
+// store, or shares A's, and gives the entry back to A until its cooling-off
+// window closes.
+func refusedAppendFilers(t *testing.T, shared bool) (*twoFilers, *filer_pb.AppendToEntryRequest) {
 	slack := notWriteOwnerRetrySlack
 	notWriteOwnerRetrySlack = 200 * time.Millisecond
 	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
 
-	c := newTwoFilers(t)
-	separateStores(c)
+	var c *twoFilers
+	if shared {
+		c = newFollowedFilers(t)
+	} else {
+		c = newTwoFilers(t)
+		separateStores(c)
+	}
 	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB})
 	setRing(c.fsB, time.Minute, []pb.ServerAddress{c.addrA}, []pb.ServerAddress{c.addrA, c.addrB})
 	p := c.keyOwnedBy(t, c.addrB, c.addrA)
@@ -219,23 +240,27 @@ func refusedAppendFilers(t *testing.T) (*twoFilers, *filer_pb.AppendToEntryReque
 		Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}, MustExist: true, ExpectedInode: 7}
 }
 
-// While A's ring still gives the entry to a filer on another store, A does
-// not apply a refused append to its own copy, which may lack appends made
-// there.
+// While A's ring still gives the entry to B, A does not apply a refused append
+// itself. Its own copy may lack appends made on B's store, and on a store they
+// share another filer may be updating the entry.
 func TestAppendToEntryRefusedWhileRingsDisagree(t *testing.T) {
-	c, req := refusedAppendFilers(t)
+	for name, shared := range map[string]bool{"two stores": false, "one store": true} {
+		t.Run(name, func(t *testing.T) {
+			c, req := refusedAppendFilers(t, shared)
 
-	_, err := c.fsA.AppendToEntry(context.Background(), req)
-	require.True(t, filer_pb.IsNotWriteOwner(err), "%v", err)
-	got, err := c.store.FindEntry(context.Background(), util.NewFullPath(req.Directory, req.EntryName))
-	require.NoError(t, err)
-	require.Empty(t, got.GetChunks(), "A appended to its own copy while its ring gave the entry to B")
+			_, err := c.fsA.AppendToEntry(context.Background(), req)
+			require.True(t, filer_pb.IsNotWriteOwner(err), "%v", err)
+			got, err := c.store.FindEntry(context.Background(), util.NewFullPath(req.Directory, req.EntryName))
+			require.NoError(t, err)
+			require.Empty(t, got.GetChunks(), "A appended while its ring gave the entry to B")
+		})
+	}
 }
 
 // Once A's ring gives the entry to A, A applies the append B refused: nothing
 // was applied on B.
 func TestAppendToEntryAppliedOnceRingGivesItHere(t *testing.T) {
-	c, req := refusedAppendFilers(t)
+	c, req := refusedAppendFilers(t, false)
 	time.AfterFunc(50*time.Millisecond, func() {
 		c.fsA.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
 	})
@@ -320,12 +345,80 @@ func TestAppendToEntryMovedDuringLockWaitChecksThisCopy(t *testing.T) {
 	require.Empty(t, got.GetChunks(), "B appended to the file A replaced")
 }
 
-// The master removes a filer that crashed from this filer's peers at once,
-// while the lock ring names it as a write owner until its cooling-off window
-// ends. An append in between is made here when that filer ran on this filer's
-// store. Sent there it would fail, and a mount gives the bytes of such an
-// append up.
-func TestAppendToEntryWhoseOwnerLeftStaysOnTheSharedStore(t *testing.T) {
+// Conditional updates of an entry are made by its write owner, under that
+// filer's path lock. An append that comes to another filer on the same store is
+// made there as well. Stored from here while the owner is between its read of
+// the entry and its write, it would be gone with that write.
+func TestAppendToEntryWaitsForTheOwnersUpdateOnASharedStore(t *testing.T) {
+	for name, moved := range map[string]bool{"the owner as it was": false, "the owner changed during the append's lock wait": true} {
+		t.Run(name, func(t *testing.T) {
+			c := newFollowedFilers(t)
+			c.fsB.filer.Store = filer.NewFilerStoreWrapper(&racingStore{c.store})
+			both := []pb.ServerAddress{c.addrA, c.addrB}
+			setRing(c.fsA, 0, both)
+			setRing(c.fsB, 0, both)
+			p := c.keyOwnedBy(t, c.addrB, c.addrB)
+			next := c.seed(t, p)
+			next.Extended = map[string][]byte{"v": []byte("updated")}
+			dir, name := p.DirAndName()
+			ctx := context.Background()
+
+			pause := newPausePoint(p, nil)
+			updated, appended := make(chan error, 1), make(chan error, 1)
+			go func() {
+				_, err := c.fsB.UpdateEntry(context.WithValue(ctx, pauseKey{}, pause), &filer_pb.UpdateEntryRequest{
+					Directory: dir, Entry: next, ExpectedExtended: map[string][]byte{"v": []byte("seed")}})
+				updated <- err
+			}()
+			<-pause.reached
+
+			unlock := func() {}
+			if moved {
+				setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+				unlock, _ = c.fsA.lockEntryWrite("test", p)
+			}
+			go func() {
+				_, err := c.fsA.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
+					Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}, MustExist: true})
+				appended <- err
+			}()
+			if moved {
+				require.Eventually(t, func() bool {
+					owner, _, err := c.fsA.filer.Dlm.FindLockOwner(string(p))
+					return err == nil && owner != ""
+				}, 5*time.Second, 5*time.Millisecond, "the append never took the cluster lock")
+				c.fsA.filer.Dlm.LockRing.SetSnapshot(both, 2)
+				unlock()
+			}
+			select {
+			case err := <-appended:
+				t.Errorf("the append was made during the owner's update: %v", err)
+				appended <- err
+			case <-time.After(200 * time.Millisecond):
+			}
+			close(pause.resume)
+			require.NoError(t, <-updated)
+			require.NoError(t, <-appended)
+			require.Equal(t, "updated", c.stored(t, p))
+			got, err := c.store.FindEntry(ctx, p)
+			require.NoError(t, err)
+			require.Len(t, got.GetChunks(), 1, "the owner's update took the append out")
+		})
+	}
+}
+
+// An append to an entry whose write owner ran on this filer's store is made
+// here when that filer has left: the master removes one that crashed from this
+// filer's peers at once, while the lock ring names it as a write owner until
+// its cooling-off window ends. Sent there it would fail, and a mount gives the
+// bytes of such an append up. It is made here, too, when the owner is of a
+// version that would place a resent append twice.
+func TestAppendToEntryStaysOnTheSharedStore(t *testing.T) {
+	t.Run("the owner left", func(t *testing.T) { testAppendToEntryStaysOnTheSharedStore(t, true) })
+	t.Run("the owner is older", func(t *testing.T) { testAppendToEntryStaysOnTheSharedStore(t, false) })
+}
+
+func testAppendToEntryStaysOnTheSharedStore(t *testing.T, left bool) {
 	c := newTwoFilers(t)
 	c.fsA.filer.Signature = 41
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -333,22 +426,24 @@ func TestAppendToEntryWhoseOwnerLeftStaysOnTheSharedStore(t *testing.T) {
 	srv := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(srv, &fakeOwner{signature: c.fsA.filer.Signature})
 	go srv.Serve(lis)
-	gone := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	owner := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	t.Cleanup(func() {
 		srv.Stop()
-		pb.InvalidateGrpcConnection(gone.ToGrpcAddress())
+		pb.InvalidateGrpcConnection(owner.ToGrpcAddress())
 	})
 	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
 	c.fsA.filer.MetaAggregator = ma
 	t.Cleanup(ma.Shutdown)
-	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(gone), IsAdd: true}, time.Now())
-	require.Eventually(t, func() bool { return ma.SharesStore(gone) }, 10*time.Second, 10*time.Millisecond)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(owner), IsAdd: true}, time.Now())
+	require.Eventually(t, func() bool { return ma.SharesStore(owner) }, 10*time.Second, 10*time.Millisecond)
 
-	srv.Stop()
-	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(gone)}, time.Now())
-	setRing(c.fsA, time.Minute, []pb.ServerAddress{c.addrA, gone}, []pb.ServerAddress{c.addrA})
+	if left {
+		srv.Stop()
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(owner)}, time.Now())
+	}
+	setRing(c.fsA, time.Minute, []pb.ServerAddress{c.addrA, owner}, []pb.ServerAddress{c.addrA})
 	setRing(c.fsB, 0, []pb.ServerAddress{c.addrB})
-	p := c.keyOwnedBy(t, gone, c.addrB)
+	p := c.keyOwnedBy(t, owner, c.addrB)
 	c.seed(t, p)
 	dir, name := p.DirAndName()
 	_, err = c.fsA.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{

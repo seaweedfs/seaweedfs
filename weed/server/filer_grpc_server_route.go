@@ -51,6 +51,21 @@ func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 	return fs.filer.MetaAggregator == nil || !fs.filer.MetaAggregator.RanOnThisStore(owner)
 }
 
+// appendsAtOwner reports whether key's write owner, another filer, makes the
+// appends to its entry. One that keeps its own store does: it has every append
+// before this one. One on this filer's store does as well: conditional updates
+// of the entry go there, and an append stored from here at the same moment
+// would undo one of them, or be undone by it. But an owner that has left cannot,
+// and one of a version that places a resent append twice is not asked to.
+func (fs *FilerServer) appendsAtOwner(key string) bool {
+	owner := fs.writeOwner(key)
+	if owner == "" {
+		return false
+	}
+	ma := fs.filer.MetaAggregator
+	return ma == nil || !ma.RanOnThisStore(owner) || ma.PeerHasCapability(owner, filer_pb.CapabilityAppendResend)
+}
+
 // forwardDeleteEntry sends the delete to its write owner. handled=false means
 // this filer is the owner and applies it.
 func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (*filer_pb.DeleteEntryResponse, bool, error) {
@@ -76,10 +91,11 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 
 // forwardAppendToEntry sends the append to its write owner. The cluster lock
 // orders appenders, but a filer on its own store may not have replayed the
-// previous holder's append yet, and would write the entry back without it.
-// handled=false means this filer applies it: it is the owner, or the owner
-// refused the append as not its own and this filer's ring now gives the entry
-// to itself or to a filer on its store.
+// previous holder's append yet, and would write the entry back without it; and
+// it does not order an append and a conditional update of the entry, which the
+// owner's path lock does. handled=false means this filer applies it: it is the
+// owner, or the owner refused the append as not its own and this filer's ring
+// now gives the entry to a filer that is not asked.
 func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, bool, error) {
 	var ownerResp *filer_pb.AppendToEntryResponse
 	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
@@ -95,7 +111,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 			return nil
 		})
 	})
-	if filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.ownerKeepsOwnStore(key) {
+	if filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.appendsAtOwner(key) {
 		return nil, false, nil
 	}
 	if err != nil {
