@@ -162,8 +162,8 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	}
 
 	if !fh.inlineContentStored() {
-		fh.dirtyPages.SealData()
-		return nil // a pass after its upload publishes it
+		go fh.dirtyPages.SealData() // which waits for a free upload slot
+		return nil                  // a pass after its upload publishes it
 	}
 
 	unstored := fh.unstoredRanges()
