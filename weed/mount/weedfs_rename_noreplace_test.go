@@ -99,7 +99,7 @@ func TestNoReplaceRenameRereadsCapabilitiesItLacked(t *testing.T) {
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
 		t.Fatalf("RENAME_NOREPLACE right after the read = %v, want EINVAL from the kept list", got)
 	}
-	wfs.filerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
+	wfs.everyFilerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
 		t.Fatalf("RENAME_NOREPLACE after the filer was upgraded = %v, want OK", got)
 	}
@@ -113,12 +113,33 @@ func TestNoReplaceRenameRereadsCapabilitiesItHad(t *testing.T) {
 		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
 	}
 	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
-	wfs.filerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
+	wfs.everyFilerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
 	if got := renameWithFlags(wfs, dir, "c", "b", RenameNoReplace); got != fuse.EINVAL {
 		t.Fatalf("RENAME_NOREPLACE after a filer was replaced by an older one = %v, want EINVAL", got)
 	}
 	if got := fake.renames.Load(); got != 1 {
 		t.Fatalf("renames sent = %d, want only the first", got)
+	}
+}
+
+// Asking for all filers again leaves alone what the mount has learned of the
+// one it asked before: a reply without the *_checked field takes that back.
+func TestNoReplaceRenameKeepsOtherCapabilities(t *testing.T) {
+	every := filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)
+	wfs, fake, dir := newNoReplaceRename(t, every, filer_pb.CapabilityAppendConditions)
+	hasAppend := func() bool {
+		has, err := wfs.filerHasCapability(context.Background(), filer_pb.CapabilityAppendConditions)
+		return has && err == nil
+	}
+	if !hasAppend() {
+		t.Fatal("the filer's capability was not read")
+	}
+	fake.capabilities = []string{every}
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
+	}
+	if !hasAppend() {
+		t.Fatal("the other capability is gone")
 	}
 }
 
