@@ -248,7 +248,10 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 			stat, _ := os.Stat(dat)
 			resize(dat, stat.Size()+maxZeroTail)
 		}, nil, true},
-		"too long": {func(dat, _ string) { resize(dat, int64(types.MaxPossibleVolumeSize)+8) }, nil, true},
+		"too long": {func(dat, _ string) {
+			overwrite(dat, int64(types.MaxPossibleVolumeSize), '?')
+			resize(dat, int64(types.MaxPossibleVolumeSize)+4096)
+		}, nil, true},
 		"version 2": {func(dat, _ string) {
 			tornRecord(dat, "")
 			tornRecord(dat, "") // without a time a whole one is 8 bytes shorter
