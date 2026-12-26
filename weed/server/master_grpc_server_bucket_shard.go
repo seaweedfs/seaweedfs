@@ -178,6 +178,10 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 
 func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
 	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		if ms.Topo.IsLeaderAndCanRead() && ms.Topo.BucketShards.Version() == 0 {
+			// a refusal says that there are shards the filer does not know
+			return &master_pb.LeaseBucketShardsResponse{}, nil
+		}
 		return nil, err
 	}
 	if req.Filer == "" {
