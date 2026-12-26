@@ -25,6 +25,7 @@ const CatchUpOverlap = 30 * time.Second
 type DiskToCatchUp struct {
 	Newest      uint64                      // when the newest record in all volumes was appended, about when the disk last took writes
 	LastAppends map[needle.VolumeId]uint64  // the same for each volume to compare
+	Torn        map[needle.VolumeId]bool    `json:",omitempty"` // those that a power loss left read-only
 	Volumes     map[needle.VolumeId]*Volume `json:"-"`
 	fileName    string
 	saved       []byte
@@ -35,8 +36,8 @@ type DiskToCatchUp struct {
 // record from after now counts as the newest: its time is wrong, unless now is.
 func (s *Store) ReplicasToCatchUp(now uint64) (disks []*DiskToCatchUp) {
 	for _, location := range s.Locations {
-		d := &DiskToCatchUp{LastAppends: make(map[needle.VolumeId]uint64), Volumes: make(map[needle.VolumeId]*Volume),
-			fileName: filepath.Join(location.Directory, "catch_up.json")}
+		d := &DiskToCatchUp{LastAppends: make(map[needle.VolumeId]uint64), Torn: make(map[needle.VolumeId]bool),
+			Volumes: make(map[needle.VolumeId]*Volume), fileName: filepath.Join(location.Directory, "catch_up.json")}
 		location.volumesLock.RLock()
 		for vid, v := range location.volumes {
 			if v.Version() != needle.Version3 || v.HasRemoteFile() {
@@ -59,8 +60,9 @@ func (s *Store) ReplicasToCatchUp(now uint64) (disks []*DiskToCatchUp) {
 	return
 }
 
-// resume takes over the times of an earlier start that was not done with these
-// volumes. By now they may have newer records than those they still miss.
+// resume takes over what an earlier start noted of the volumes that it was not
+// done with. By now they may have newer records than those they still miss, and
+// torn ones may be writable again.
 func (d *DiskToCatchUp) resume() error {
 	data, err := os.ReadFile(d.fileName)
 	if os.IsNotExist(err) {
@@ -79,6 +81,11 @@ func (d *DiskToCatchUp) resume() error {
 	for vid, last := range before.LastAppends {
 		if last < d.LastAppends[vid] {
 			d.LastAppends[vid] = last
+		}
+	}
+	for vid := range before.Torn {
+		if d.Volumes[vid] != nil {
+			d.Torn[vid] = true
 		}
 	}
 	return nil

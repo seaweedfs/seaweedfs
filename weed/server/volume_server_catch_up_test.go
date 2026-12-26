@@ -296,11 +296,12 @@ func TestReplicaCatchUpWaitsUntilWritable(t *testing.T) {
 // A power loss left the .idx longer than the .dat, so the volume loads read-only.
 func TestReplicaCatchUpCutsTheIndex(t *testing.T) {
 	for name, ago := range map[string]time.Duration{"just now": 0, "long ago": time.Hour} {
-		t.Run(name, func(t *testing.T) { testReplicaCatchUpCutsTheIndex(t, ago) })
+		t.Run(name, func(t *testing.T) { testReplicaCatchUpCutsTheIndex(t, ago, false) })
+		t.Run(name+" and started again", func(t *testing.T) { testReplicaCatchUpCutsTheIndex(t, ago, true) })
 	}
 }
 
-func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration) {
+func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration, again bool) {
 	vs, peer := newCatchUpServers(t, 11)
 	last := vs.store.GetVolume(catchUpTestVid).LastAppendAtNs()
 	writeTailTestNeedle(t, vs.store, catchUpTestVid, 12, 9, []byte("needle 12"))
@@ -337,8 +338,16 @@ func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration) {
 	tasks = tryCatchUp(t, c, tasks, 11, "sent nothing for 20ms")
 	readOnly(false)
 	c.stallTimeout = time.Second
+	if again { // the volume loads writable then
+		c, tasks = newReplicaCatchUp(vs)
+		tasks[0].disk.Newest += uint64(ago)
+	}
+	disk := tasks[0].disk
 	tryCatchUp(t, c, tasks, 20, "")
 	readOnly(false)
+	if len(disk.Torn) != 0 {
+		t.Errorf("done, but still torn: %v", disk.Torn)
+	}
 }
 
 // tryCatchUp returns the tasks left, which is to be for that reason, and expects
