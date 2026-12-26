@@ -165,15 +165,15 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		}, nil
 	}
 
-	var digest string
+	var conf *filer_pb.GetFilerConfigurationResponse
 	if err := h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		var readErr error
-		digest, readErr = filer_pb.ReadFilerDigest(ctx, client)
+		conf, readErr = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 		return readErr
 	}); err != nil {
-		return fmt.Errorf("read filer digest: %w", err)
+		return fmt.Errorf("read filer configuration: %w", err)
 	}
-	if err := util.CheckDigest(digest); err != nil {
+	if err := util.CheckDigest(conf.Digest); err != nil {
 		return fmt.Errorf("filer digest: %w", err)
 	}
 
@@ -181,7 +181,8 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		ChunkSize:  adminUploadChunkSize,
 		MimeType:   mimeType,
 		AssignFunc: assignFunc,
-		Digest:     digest,
+		Digest:     conf.Digest,
+		Cipher:     conf.Cipher,
 		LookupJwtFunc: func(lookupCtx context.Context, fileId string) security.EncodedJwt {
 			return operation.LookupJwt(lookupCtx, h.adminServer.GetMasterClient().GetMaster(lookupCtx), h.adminServer.GetGrpcDialOption(), fileId)
 		},
