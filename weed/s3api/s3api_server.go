@@ -780,7 +780,8 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 	principal := buildPrincipalARN(identity, r)
 	errCode, evaluated := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
 	if errCode == s3err.ErrNone && !evaluated && identity != nil &&
-		s3a.policyEngine != nil && s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) {
+		s3a.policyEngine != nil && s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) &&
+		policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object)) {
 		// An Allow on the tags may have let the request in, and the object
 		// changed since. What is left is what the identity itself may do.
 		r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), objectEntry))

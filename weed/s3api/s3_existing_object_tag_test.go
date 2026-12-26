@@ -829,12 +829,19 @@ func TestExistingObjectTagAllowIgnoresTagsForWrites(t *testing.T) {
 			lookups++
 			return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(tt.class)}, true
 		}
+		s3a := &S3ApiServer{policyEngine: iam.policyEngine, iam: iam}
 		for _, method := range []string{http.MethodPut, http.MethodDelete} {
 			req := mustNewRequest(method, "http://127.0.0.1:9000/"+bucket+"/a.txt", 0, nil, t)
 			require.NoError(t, signRequestV4(req, accessKey, secretKey))
 			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": "a.txt"})
-			_, got := iam.authRequest(req, s3_constants.ACTION_WRITE)
+			identity, got := iam.authRequest(req, s3_constants.ACTION_WRITE)
 			assert.Equal(t, tt.want, got, "%s %s", method, tt.condition)
+			if got == s3err.ErrNone {
+				req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), identity))
+				tags := map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(tt.class)}
+				assert.Equal(t, s3err.ErrNone, s3a.recheckPolicyWithObjectEntry(req, bucket, "a.txt", string(s3_constants.ACTION_WRITE), tags, "test"),
+					"recheck %s %s", method, tt.condition)
+			}
 		}
 		assert.Zero(t, lookups, tt.condition)
 	}
@@ -887,7 +894,6 @@ func TestRecheckAfterExistingObjectTagAllow(t *testing.T) {
 		{http.MethodPut, "?tagging", s3_constants.S3_ACTION_PUT_OBJECT_TAGGING, s3_constants.ACTION_TAGGING},
 		{http.MethodGet, "?acl", s3_constants.S3_ACTION_GET_OBJECT_ACL, s3_constants.ACTION_READ_ACP},
 		{http.MethodPut, "?acl", s3_constants.S3_ACTION_PUT_OBJECT_ACL, s3_constants.ACTION_WRITE_ACP},
-		{http.MethodDelete, "", s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE},
 	}
 	for _, tt := range actions {
 		for _, granted := range []bool{false, true} {
