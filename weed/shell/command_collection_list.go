@@ -4,10 +4,15 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
 func init() {
@@ -96,6 +101,56 @@ func ListCollectionNames(commandEnv *CommandEnv, includeNormalVolumes, includeEc
 	for _, c := range resp.Collections {
 		collections = append(collections, c.Name)
 	}
+	return
+}
+
+// checkCollectionNames fails for a name in a -collection value that no volume
+// and no bucket goes by. Wildcard and regex entries may match nothing.
+func checkCollectionNames(commandEnv *CommandEnv, filter string) error {
+	names, err := wildcard.ExpandCollectionFilter(filter, nil)
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	collections, err := ListCollectionNames(commandEnv, true, true)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name != "" && !slices.Contains(collections, name) && !isBucketCollection(commandEnv, name) {
+			return fmt.Errorf("collection %q not found", name)
+		}
+	}
+	return nil
+}
+
+// isBucketCollection reports whether a bucket writes to the collection. Until it
+// does, the master has no volume to list the collection by.
+func isBucketCollection(commandEnv *CommandEnv, collection string) bool {
+	bucket, ok := collection, true
+	if group := *commandEnv.option.FilerGroup; group != "" {
+		bucket, ok = strings.CutPrefix(collection, group+"_")
+	}
+	// looking for a filer that nothing registered would wait for one
+	if !ok || (commandEnv.option.FilerAddress == "" && !hasFiler(commandEnv)) {
+		return false
+	}
+	bucketsPath, err := readFilerBucketsPath(commandEnv)
+	if err != nil {
+		return false
+	}
+	found, err := filer_pb.Exists(context.Background(), commandEnv, bucketsPath, bucket, true)
+	return found && err == nil
+}
+
+func hasFiler(commandEnv *CommandEnv) (found bool) {
+	commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{
+			ClientType: cluster.FilerType,
+			FilerGroup: *commandEnv.option.FilerGroup,
+		})
+		found = len(resp.GetClusterNodes()) > 0
+		return err
+	})
 	return
 }
 
