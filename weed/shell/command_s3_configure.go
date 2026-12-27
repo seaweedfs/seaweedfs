@@ -92,6 +92,9 @@ func (c *commandS3Configure) Do(args []string, commandEnv *CommandEnv, writer io
 		} else {
 			st, ok := status.FromError(getErr)
 			if ok && st.Code() == codes.NotFound {
+				if *isDelete {
+					return fmt.Errorf("user %s not found", *user)
+				}
 				isNewUser = true
 				identity = &iam_pb.Identity{
 					Name:        *user,
