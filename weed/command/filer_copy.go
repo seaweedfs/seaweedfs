@@ -102,7 +102,7 @@ func runCopy(cmd *Command, args []string) bool {
 
 	copyOptions.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
-	masters, collection, replication, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
+	masters, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
 	if err != nil {
 		fmt.Printf("read from filer %s: %v\n", filerAddress, err)
 		return false
@@ -115,20 +115,14 @@ func runCopy(cmd *Command, args []string) bool {
 		restPath := urlPath[len(dirBuckets)+1:]
 		if strings.Index(restPath, "/") > 0 {
 			expectedBucket := restPath[:strings.Index(restPath, "/")]
-			if *copyOptions.collection == "" {
-				*copyOptions.collection = expectedBucket
-			} else if *copyOptions.collection != expectedBucket {
+			if *copyOptions.collection != "" && *copyOptions.collection != expectedBucket {
 				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedBucket, *copyOptions.collection)
 				return true
 			}
 		}
 	}
-	if *copyOptions.collection == "" {
-		*copyOptions.collection = collection
-	}
-	if *copyOptions.replication == "" {
-		*copyOptions.replication = replication
-	}
+	// A collection or replication left empty is the filer's to pick, by the
+	// path's rule and then its own defaults.
 	if *copyOptions.maxMB == 0 {
 		*copyOptions.maxMB = int(maxMB)
 	}
@@ -190,13 +184,13 @@ func runCopy(cmd *Command, args []string) bool {
 	return true
 }
 
-func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, collection, replication string, dirBuckets string, maxMB uint32, cipher bool, digest string, err error) {
+func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, dirBuckets string, maxMB uint32, cipher bool, digest string, err error) {
 	err = pb.WithGrpcFilerClient(false, 0, filerGrpcAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return fmt.Errorf("get filer %s configuration: %v", filerGrpcAddress, err)
 		}
-		masters, collection, replication, maxMB = resp.Masters, resp.Collection, resp.Replication, resp.MaxMb
+		masters, maxMB = resp.Masters, resp.MaxMb
 		dirBuckets = resp.DirBuckets
 		cipher = resp.Cipher
 		digest = resp.Digest
@@ -375,7 +369,7 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 				Collection:  *worker.options.collection,
 				TtlSec:      worker.options.ttlSec,
 				DiskType:    *worker.options.diskType,
-				Path:        task.destinationUrlPath,
+				Path:        task.destinationUrlPath + fileName,
 			},
 			&operation.UploadOption{
 				Filename:          fileName,
@@ -498,7 +492,10 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		return uploadError
 	}
 
-	manifestedChunks, manifestErr := manifestizeCopyChunks(worker.saveDataAsChunk, worker.deleteChunks, chunks)
+	saveManifest := func(reader io.Reader, _ string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+		return worker.saveDataAsChunk(reader, task.destinationUrlPath+fileName, offset, tsNs, size)
+	}
+	manifestedChunks, manifestErr := manifestizeCopyChunks(saveManifest, worker.deleteChunks, chunks)
 	if manifestErr != nil {
 		return fmt.Errorf("create manifest: %w", manifestErr)
 	}
@@ -587,7 +584,7 @@ func detectMimeType(f *os.File) string {
 	return mimeType
 }
 
-func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
+func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, filePath string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
 	uploader, uploaderErr := operation.NewUploader()
 	if uploaderErr != nil {
 		return nil, fmt.Errorf("upload data: %w", uploaderErr)
@@ -601,10 +598,9 @@ func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, off
 			Collection:  *worker.options.collection,
 			TtlSec:      worker.options.ttlSec,
 			DiskType:    *worker.options.diskType,
-			Path:        name,
+			Path:        filePath,
 		},
 		&operation.UploadOption{
-			Filename:          name,
 			WantMd5:           true,
 			Cipher:            worker.options.cipher,
 			IsInputCompressed: false,
