@@ -187,7 +187,7 @@ func TestWorkerLogsRegisteredMetadataFile(t *testing.T) {
 // A job maintains the registration whose settings it read, not one registered
 // at the name before an operation starts.
 func TestMaintenanceStaysOnTheRegistrationItRead(t *testing.T) {
-	for _, op := range []string{"expire_snapshots"} {
+	for _, op := range []string{"compact", "rewrite_position_delete_files", "expire_snapshots", "remove_orphans", "rewrite_manifests"} {
 		t.Run(op, func(t *testing.T) {
 			f := newClaimFixture(t)
 			f.registerTable(t, "00000-a.metadata.json")

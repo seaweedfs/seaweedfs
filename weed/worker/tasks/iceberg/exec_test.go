@@ -1029,20 +1029,7 @@ func TestExpireSnapshotsDeletesOnlyForTheCommittedRegistration(t *testing.T) {
 			}
 			populateTable(t, fs, setup)
 			nsPath := path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace)
-			setCreatedAt := func(f *fakeFilerServer, createdAt string) {
-				entry := proto.Clone(f.getEntry(nsPath, setup.TableName)).(*filer_pb.Entry)
-				var record map[string]json.RawMessage
-				if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
-					t.Fatal(err)
-				}
-				record["createdAt"] = json.RawMessage(`"` + createdAt + `"`)
-				xattr, err := json.Marshal(record)
-				if err != nil {
-					t.Fatal(err)
-				}
-				entry.Extended[s3tables.ExtendedKeyMetadata] = xattr
-				f.putEntry(nsPath, setup.TableName, entry)
-			}
+			setCreatedAt := func(f *fakeFilerServer, createdAt string) { setRecordCreatedAt(t, f, setup, createdAt) }
 			setCreatedAt(fs, "2026-01-01T00:00:00Z")
 
 			var committed bool
@@ -1081,6 +1068,82 @@ func TestExpireSnapshotsDeletesOnlyForTheCommittedRegistration(t *testing.T) {
 			dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
 			if kept := fs.getEntry(dataDir, "snap-1-data.parquet") != nil; kept != tc.wantKept {
 				t.Errorf("expired snapshot's data file kept = %v, want %v", kept, tc.wantKept)
+			}
+		})
+	}
+}
+
+// setRecordCreatedAt makes the table record of setup another registration.
+func setRecordCreatedAt(t *testing.T, f *fakeFilerServer, setup tableSetup, createdAt string) {
+	t.Helper()
+	nsPath := path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace)
+	entry := proto.Clone(f.getEntry(nsPath, setup.TableName)).(*filer_pb.Entry)
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+		t.Fatal(err)
+	}
+	record["createdAt"] = json.RawMessage(`"` + createdAt + `"`)
+	xattr, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = xattr
+	f.putEntry(nsPath, setup.TableName, entry)
+}
+
+// Compaction and a manifest rewrite planned for one registration do not commit
+// to a table registered again before the commit.
+func TestMaintenanceCommitsOnlyToThePlannedRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		populate func(t *testing.T, fs *fakeFilerServer) tableSetup
+		run      func(client filer_pb.SeaweedFilerClient, setup tableSetup) error
+	}{
+		{
+			name: "compact",
+			populate: func(t *testing.T, fs *fakeFilerServer) tableSetup {
+				setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "tbl"}
+				populateBoundedTable(t, fs, setup, []boundedFile{
+					{Name: "a.parquet", IDs: []int64{1, 2}, Lower: 1, Upper: 2},
+					{Name: "b.parquet", IDs: []int64{3, 4}, Lower: 3, Upper: 4},
+				})
+				return setup
+			},
+			run: func(client filer_pb.SeaweedFilerClient, setup tableSetup) error {
+				config := Config{TargetFileSizeBytes: 256 * 1024 * 1024, MinInputFiles: 2, MaxCommitRetries: 1}
+				_, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+				return err
+			},
+		},
+		{
+			name:     "rewrite_manifests",
+			populate: populateSmallManifests,
+			run: func(client filer_pb.SeaweedFilerClient, setup tableSetup) error {
+				config := Config{MinInputFiles: 3, MaxCommitRetries: 1}
+				_, _, err := NewHandler(nil).rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			setup := tc.populate(t, fs)
+			var committed bool
+			fs.beforeUpdate = func(_ *fakeFilerServer, req *filer_pb.UpdateEntryRequest) error {
+				committed = committed || req.Entry.Name == setup.TableName
+				return nil
+			}
+			lookups := 0
+			fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+				if req.Name != setup.TableName {
+					return
+				}
+				if lookups++; lookups == 2 {
+					setRecordCreatedAt(t, f, setup, "2026-02-01T00:00:00Z")
+				}
+			}
+			if err := tc.run(client, setup); !errors.Is(err, errStalePlan) || committed {
+				t.Fatalf("error = %v, committed = %v, want errStalePlan and no commit", err, committed)
 			}
 		})
 	}

@@ -347,6 +347,9 @@ func (h *Handler) removeOrphans(
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
+	}
 	roots, err := s3tables.CatalogRecordRoots(ctx, filerClient, bucketName)
 	if err != nil {
 		return "", nil, fmt.Errorf("list catalog records: %w", err)
@@ -459,6 +462,9 @@ func (h *Handler) rewriteManifests(
 	state, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
+	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
 	}
 	meta, dataPath := state.Metadata, state.DataPath
 	if mainIsBehind(meta) {
