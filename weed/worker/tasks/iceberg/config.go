@@ -311,18 +311,6 @@ func parseOperations(ops string) ([]string, error) {
 	return result, nil
 }
 
-func extractMetadataVersion(metadataFileName string) int {
-	// Parse "v3.metadata.json" or "v3-{nonce}.metadata.json" → 3
-	name := strings.TrimPrefix(metadataFileName, "v")
-	name = strings.TrimSuffix(name, ".metadata.json")
-	// Strip any nonce suffix (e.g. "3-1709766000" → "3")
-	if dashIdx := strings.Index(name, "-"); dashIdx > 0 {
-		name = name[:dashIdx]
-	}
-	version, _ := strconv.Atoi(name)
-	return version
-}
-
 // readStringConfig reads a string value from plugin config, with fallback.
 func readStringConfig(values map[string]*plugin_pb.ConfigValue, field string, fallback string) string {
 	if values == nil {
