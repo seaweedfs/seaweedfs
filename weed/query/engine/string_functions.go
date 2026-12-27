@@ -2,8 +2,8 @@ package engine
 
 import (
 	"fmt"
-	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
@@ -23,7 +23,7 @@ func (e *SQLEngine) Length(value *schema_pb.Value) (*schema_pb.Value, error) {
 		return nil, fmt.Errorf("LENGTH function conversion error: %v", err)
 	}
 
-	length := int64(len(str))
+	length := int64(len(textUnits(value, str)))
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_Int64Value{Int64Value: length},
 	}, nil
@@ -130,8 +130,9 @@ func (e *SQLEngine) Substring(value *schema_pb.Value, start *schema_pb.Value, le
 		startPos = 1
 	}
 	startIdx := int(startPos - 1)
+	units := textUnits(value, str)
 
-	if startIdx >= len(str) {
+	if startIdx >= len(units) {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: ""},
 		}, nil
@@ -147,20 +148,15 @@ func (e *SQLEngine) Substring(value *schema_pb.Value, start *schema_pb.Value, le
 		if lengthVal <= 0 {
 			result = ""
 		} else {
-			if lengthVal > int64(math.MaxInt) || lengthVal < int64(math.MinInt) {
-				// If length is out-of-bounds for int, take substring from startIdx to end
-				result = str[startIdx:]
-			} else {
-				// Safe conversion after bounds check
-				endIdx := startIdx + int(lengthVal)
-				if endIdx > len(str) {
-					endIdx = len(str)
-				}
-				result = str[startIdx:endIdx]
+			// Compare before adding, so a huge length cannot overflow endIdx
+			endIdx := len(units)
+			if lengthVal < int64(len(units)-startIdx) {
+				endIdx = startIdx + int(lengthVal)
 			}
+			result = strings.Join(units[startIdx:endIdx], "")
 		}
 	} else {
-		result = str[startIdx:]
+		result = strings.Join(units[startIdx:], "")
 	}
 
 	return &schema_pb.Value{
@@ -242,7 +238,7 @@ func (e *SQLEngine) Position(substring, value *schema_pb.Value) (*schema_pb.Valu
 	if pos == -1 {
 		pos = 0 // SQL returns 0 for not found
 	} else {
-		pos = pos + 1 // Convert to 1-based indexing
+		pos = len(textUnits(value, str[:pos])) + 1 // Convert to a 1-based character position
 	}
 
 	return &schema_pb.Value{
@@ -272,13 +268,8 @@ func (e *SQLEngine) Left(value *schema_pb.Value, length *schema_pb.Value) (*sche
 		}, nil
 	}
 
-	if lengthVal > int64(len(str)) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: str},
-		}, nil
-	}
-
-	if lengthVal > int64(math.MaxInt) || lengthVal < int64(math.MinInt) {
+	units := textUnits(value, str)
+	if lengthVal > int64(len(units)) {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: str},
 		}, nil
@@ -286,7 +277,7 @@ func (e *SQLEngine) Left(value *schema_pb.Value, length *schema_pb.Value) (*sche
 
 	// Safe conversion after bounds check
 	return &schema_pb.Value{
-		Kind: &schema_pb.Value_StringValue{StringValue: str[:int(lengthVal)]},
+		Kind: &schema_pb.Value_StringValue{StringValue: strings.Join(units[:int(lengthVal)], "")},
 	}, nil
 }
 
@@ -312,22 +303,17 @@ func (e *SQLEngine) Right(value *schema_pb.Value, length *schema_pb.Value) (*sch
 		}, nil
 	}
 
-	if lengthVal > int64(len(str)) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: str},
-		}, nil
-	}
-
-	if lengthVal > int64(math.MaxInt) || lengthVal < int64(math.MinInt) {
+	units := textUnits(value, str)
+	if lengthVal > int64(len(units)) {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: str},
 		}, nil
 	}
 
 	// Safe conversion after bounds check
-	startPos := len(str) - int(lengthVal)
+	startPos := len(units) - int(lengthVal)
 	return &schema_pb.Value{
-		Kind: &schema_pb.Value_StringValue{StringValue: str[startPos:]},
+		Kind: &schema_pb.Value_StringValue{StringValue: strings.Join(units[startPos:], "")},
 	}, nil
 }
 
@@ -351,4 +337,25 @@ func (e *SQLEngine) Reverse(value *schema_pb.Value) (*schema_pb.Value, error) {
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_StringValue{StringValue: string(runes)},
 	}, nil
+}
+
+// textUnits splits str into the units the string functions count and slice:
+// characters for text, and bytes for a bytes value, as PostgreSQL does for
+// text and bytea. Each unit keeps its original bytes, so invalid UTF-8 in
+// text is passed through rather than replaced.
+func textUnits(value *schema_pb.Value, str string) []string {
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		units := make([]string, len(str))
+		for i := range len(str) {
+			units[i] = str[i : i+1]
+		}
+		return units
+	}
+	units := make([]string, 0, utf8.RuneCountInString(str))
+	for len(str) > 0 {
+		_, size := utf8.DecodeRuneInString(str)
+		units = append(units, str[:size])
+		str = str[size:]
+	}
+	return units
 }
