@@ -245,6 +245,7 @@ func TestLocalSinkReplayUnderLink(t *testing.T) {
 		{"source link", link, nil, "keep"},
 		{"source folder", folder, nil, "old"},
 		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "keep"},
+		{"source gone", nil, nil, "keep"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
@@ -278,7 +279,7 @@ func TestLocalSinkReplayUnderLink(t *testing.T) {
 			if got := src.asked.Load(); got != "/src/latest" {
 				t.Fatalf("looked up %v, want /src/latest", got)
 			}
-			if tc.live == nil || tc.live.IsDirectory {
+			if tc.want != "keep" || tc.lookup != nil {
 				return
 			}
 
@@ -302,5 +303,45 @@ func TestLocalSinkReplayUnderLink(t *testing.T) {
 				t.Fatalf("latest = %v, %v, want the link", info, err)
 			}
 		})
+	}
+}
+
+// a link under a link the user made is checked too
+func TestLocalSinkReplayUnderNestedLink(t *testing.T) {
+	folder := &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	link := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "../run-005"}}
+	src := &liveSourceFiler{byPath: map[string]*filer_pb.Entry{"/src/outer": folder, "/src/outer/latest": link}}
+	sink := &LocalSink{}
+	sink.initialize(t.TempDir(), false)
+	sink.SetSourceFiler(startLiveSourceFiler(t, src))
+
+	model := filepath.Join(sink.Dir, "run-005", "model")
+	for _, dir := range []string{filepath.Dir(model), filepath.Join(sink.Dir, "real")} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(model, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(sink.Dir, "outer")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "run-005"), filepath.Join(sink.Dir, "real", "latest")); err != nil {
+		t.Fatal(err)
+	}
+
+	file := &filer_pb.Entry{Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	if err := sink.CreateEntry(filepath.Join(sink.Dir, "outer", "latest", "model"), file, nil); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got, err := os.ReadFile(model); err != nil || string(got) != "keep" {
+		t.Fatalf("run-005/model = %q, %v, want it kept", got, err)
+	}
+	if err := sink.CreateEntry(filepath.Join(sink.Dir, "outer", "new"), file, nil); err != nil {
+		t.Fatalf("write under the user link: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(sink.Dir, "real", "new")); err != nil || string(got) != "old" {
+		t.Fatalf("real/new = %q, %v, want it written through the user link", got, err)
 	}
 }

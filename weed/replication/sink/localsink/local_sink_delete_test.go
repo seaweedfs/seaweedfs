@@ -25,6 +25,7 @@ import (
 type liveSourceFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	live    *filer_pb.Entry
+	byPath  map[string]*filer_pb.Entry
 	err     error
 	lookups atomic.Int32
 	asked   atomic.Value
@@ -35,6 +36,12 @@ func (s *liveSourceFiler) LookupDirectoryEntry(ctx context.Context, req *filer_p
 	s.asked.Store(req.Directory + "/" + req.Name)
 	if s.err != nil {
 		return nil, s.err
+	}
+	if s.byPath != nil {
+		if entry := s.byPath[req.Directory+"/"+req.Name]; entry != nil {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+		}
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
 	if s.live == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
