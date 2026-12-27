@@ -349,13 +349,18 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 		tiered        bool
 		savedReadOnly bool
 		markedLater   bool
+		keepLocal     bool
 	}{
-		{"two replicas", 2, 10, false, false, false},
-		{"one replica is missing", 1, 10, false, false, false},
-		{"a saved read-only mark is kept", 2, 10, false, true, false},
-		{"a read-only mark saved during the upload is kept", 2, 10, false, false, true},
-		{"a single copy", 1, 0, false, false, false},
-		{"a single copy that is already tiered", 1, 0, true, false, false},
+		{"two replicas", 2, 10, false, false, false, false},
+		{"one replica is missing", 1, 10, false, false, false, false},
+		{"a saved read-only mark is kept", 2, 10, false, true, false, false},
+		{"a read-only mark saved during the upload is kept", 2, 10, false, false, true, false},
+		{"a single copy", 1, 0, false, false, false, false},
+		{"a single copy that is already tiered", 1, 0, true, false, false, false},
+		{"two replicas keeping the local .dat", 2, 10, false, false, false, true},
+		{"a saved read-only mark is kept with the local .dat", 2, 10, false, true, false, true},
+		{"a single copy keeping the local .dat", 1, 0, false, false, false, true},
+		{"a tiered single copy keeping the local .dat", 1, 0, true, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var servers []*tierUploadVolumeServer
@@ -378,8 +383,11 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 			env, cancel := discoveryEnv(master.leader, 3*time.Second)
 			defer cancel()
 
-			if err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", false, 0); err != nil {
+			if err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", tc.keepLocal, 0); err != nil {
 				t.Fatal(err)
+			}
+			if tc.replicas > 1 && !slices.ContainsFunc(servers, func(s *tierUploadVolumeServer) bool { return !s.listedWritable }) {
+				t.Errorf("the master sees every replica writable")
 			}
 			for i, server := range servers {
 				if server.frozen || server.offline {

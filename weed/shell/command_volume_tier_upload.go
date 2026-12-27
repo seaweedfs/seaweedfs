@@ -444,6 +444,23 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	if keepLocalDatFile {
+		if !liftFreeze {
+			return nil
+		}
+		// The other replicas keep their own copy, so no .idx has to reach them
+		// first. Reload the source, which then takes deletes and no writes like
+		// any tiered volume, and only then reopen them: the master must not see
+		// every replica writable.
+		if err = operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			return remountVolume(client, vid)
+		}); err != nil {
+			return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, existingLocations[0].Url, err)
+		}
+		for _, location := range existingLocations[1:] {
+			if err = liftTierUploadFreeze(commandEnv, vid, location.ServerAddress(), copies); err != nil {
+				return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, location.Url, err)
+			}
+		}
 		return nil
 	}
 	// Re-copy the uploaded replica's .idx/.vif onto the other replicas instead
