@@ -19,7 +19,7 @@ use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
 use crate::storage::erasure_coding::ec_bitrot;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
-use crate::storage::needle::needle::{self, Needle};
+use crate::storage::needle::needle::{self, FileId, Needle};
 use crate::storage::types::*;
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
@@ -5872,7 +5872,8 @@ impl VolumeServer for VolumeGrpcService {
 
         // Spawn replica writes concurrently
         if !req.replicas.is_empty() {
-            let file_id = format!("{},{:x}{:08x}", vid, req.needle_id, req.cookie);
+            // Written as the master writes it: that is the id in the token.
+            let file_id = FileId::new(vid, NeedleId(req.needle_id), Cookie(req.cookie));
             let http_client = if self.state.allow_untrusted_remote_endpoints {
                 self.state.http_client.clone()
             } else {
@@ -5884,12 +5885,14 @@ impl VolumeServer for VolumeGrpcService {
                 let url =
                     crate::server::volume_server::normalize_outgoing_http_url(&scheme, &raw_target)
                         .map_err(Status::internal)?;
+                let auth = req.auth.clone();
                 let data_clone = data.clone();
                 let client_clone = http_client.clone();
                 let needle_id = req.needle_id;
                 let size = req.size;
                 handles.push(tokio::spawn(async move {
-                    fetch_and_write_replica(&client_clone, &url, data_clone, needle_id, size).await
+                    fetch_and_write_replica(&client_clone, &url, &auth, data_clone, needle_id, size)
+                        .await
                 }));
             }
         }
@@ -9307,16 +9310,18 @@ fn says_file_id_taken(err: &str) -> bool {
 async fn fetch_and_write_replica(
     client: &reqwest::Client,
     url: &str,
+    auth: &str,
     data: Vec<u8>,
     needle_id: u64,
     size: i64,
 ) -> Result<(), String> {
     let timeout = fetch_and_write_replica_timeout(data.len());
     let form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(data));
-    let resp = client
-        .post(url)
-        .multipart(form)
-        .timeout(timeout)
+    let mut req = client.post(url).multipart(form).timeout(timeout);
+    if !auth.is_empty() {
+        req = req.bearer_auth(auth);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("remote write needle {} size {}: {}", needle_id, size, e))?;
@@ -10156,6 +10161,82 @@ mod tests {
             "{}",
             err.message()
         );
+        remote.abort();
+        replica.abort();
+    }
+
+    /// The filer sends the write token of the file id along, for the replicas:
+    /// with jwt.signing set they refuse a write without it, and one to an id
+    /// that is not written as in the token, "0309..." for needle 777.
+    #[tokio::test]
+    async fn fetch_and_write_needle_sends_the_write_token_to_the_replicas() {
+        use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let remote = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(|| async { "remote payload" }),
+            )
+            .await
+            .unwrap();
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replica_url = format!("http://{}", listener.local_addr().unwrap());
+        let replica = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(
+                    |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                        match headers.get(axum::http::header::AUTHORIZATION) {
+                            Some(auth)
+                                if auth == "Bearer write-token"
+                                    && uri.path() == "/1,0309000000aa" =>
+                            {
+                                axum::http::StatusCode::CREATED
+                            }
+                            _ => axum::http::StatusCode::UNAUTHORIZED,
+                        }
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for (auth, ok) in [("write-token", true), ("", false)] {
+            let result = service
+                .fetch_and_write_needle(Request::new(
+                    volume_server_pb::FetchAndWriteNeedleRequest {
+                        volume_id: 1,
+                        needle_id: 777,
+                        cookie: 0xaa,
+                        size: 14,
+                        auth: auth.into(),
+                        replicas: vec![volume_server_pb::fetch_and_write_needle_request::Replica {
+                            url: replica_url.clone(),
+                            ..Default::default()
+                        }],
+                        remote_conf: Some(RemoteConf {
+                            r#type: "s3".into(),
+                            name: "token".into(),
+                            s3_endpoint: endpoint.clone(),
+                            s3_force_path_style: true,
+                            s3_access_key: "fixture".into(),
+                            s3_secret_key: "fixture".into(),
+                            ..Default::default()
+                        }),
+                        remote_location: Some(RemoteStorageLocation {
+                            bucket: "bucket".into(),
+                            path: "object".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ))
+                .await;
+            assert_eq!(result.is_ok(), ok, "token {auth:?}: {result:?}");
+        }
         remote.abort();
         replica.abort();
     }
@@ -21496,7 +21577,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(600),
-            fetch_and_write_replica(&client, &url, b"needle".to_vec(), 1, 6),
+            fetch_and_write_replica(&client, &url, "", b"needle".to_vec(), 1, 6),
         )
         .await
         .expect("a replica that never answers must not hold the request");
@@ -21559,9 +21640,15 @@ mod tests {
                 conn.write_all(reply.as_bytes()).await.unwrap();
                 String::from_utf8_lossy(&request).into_owned()
             });
-            let result =
-                fetch_and_write_replica(&reqwest::Client::new(), &url, b"needle".to_vec(), 1, 6)
-                    .await;
+            let result = fetch_and_write_replica(
+                &reqwest::Client::new(),
+                &url,
+                "",
+                b"needle".to_vec(),
+                1,
+                6,
+            )
+            .await;
             let request = peer.await.unwrap();
             assert!(
                 request.starts_with("POST /3,01637037d6?type=replicate "),
