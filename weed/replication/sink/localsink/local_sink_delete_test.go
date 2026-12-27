@@ -211,6 +211,7 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 		{"same version", renamed, nil, "old"},
 		{"source behind", stampedEntry("new", 50, 10, false), nil, "old"},
 		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "newer"},
+		{"newer link", stampedEntry("new", 200, 10, false), nil, "newer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
@@ -219,6 +220,15 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 			key := filepath.Join(dst.Dir, "new")
 			if err := os.WriteFile(key, []byte("newer"), 0600); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "newer link" {
+				// reads the same through a link
+				if err := os.Rename(key, key+".target"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("new.target", key); err != nil {
+					t.Skipf("symlink: %v", err)
+				}
 			}
 			err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil)
 			if (err != nil) != (tc.lookup != nil) {

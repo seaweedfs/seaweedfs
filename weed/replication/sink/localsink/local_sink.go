@@ -255,7 +255,7 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	// Only check existing targets, before resolving potentially stale chunks.
 	// A newer live version may belong to a different incremental date.
 	if renameSource != "" && !localsink.isIncremental && localsink.filerSource != nil {
-		if info, statErr := root.Lstat(shortFileName); statErr == nil && info.Mode().IsRegular() {
+		if info, statErr := root.Lstat(shortFileName); statErr == nil && !info.IsDir() {
 			if newer, err := localsink.sourceNewer(renameSource, entry, 0); err != nil || newer {
 				return err
 			}
@@ -264,16 +264,32 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 		}
 	}
 
+	// Write to a temp file in the same directory, then atomically rename
+	// on success. This prevents leaving a truncated/empty file if
+	// decryption or chunk copy fails.
+	tmpName := filepath.Join(dir, fmt.Sprintf(".seaweedfs-tmp-%d", rand.Uint64()))
+
+	if target := entry.Attributes.SymlinkTarget; mode&os.ModeSymlink != 0 && target != "" {
+		if err := root.Symlink(target, tmpName); err != nil {
+			if !symlinkUnsupported(err) {
+				return err
+			}
+			glog.Warningf("local sink: skip symlink %s: %v", key, err)
+			return nil
+		}
+		if err := root.Rename(tmpName, shortFileName); err != nil {
+			root.Remove(tmpName)
+			return err
+		}
+		return nil
+	}
+
 	totalSize := filer.FileSize(entry)
 	chunkViews, err := filer.ViewFromChunks(context.Background(), localsink.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
 	if err != nil {
 		return fmt.Errorf("resolve chunks of %s: %w", key, err)
 	}
 
-	// Write to a temp file in the same directory, then atomically rename
-	// on success. This prevents leaving a truncated/empty file if
-	// decryption or chunk copy fails.
-	tmpName := filepath.Join(dir, fmt.Sprintf(".seaweedfs-tmp-%d", rand.Uint64()))
 	tmpFile, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err

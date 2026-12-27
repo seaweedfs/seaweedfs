@@ -130,3 +130,45 @@ func TestLocalSinkGrownInlineFile(t *testing.T) {
 		t.Fatalf("backup = %q, want %q", got, want)
 	}
 }
+
+func TestLocalSinkWritesSymlinks(t *testing.T) {
+	if err := os.Symlink("x", filepath.Join(t.TempDir(), "probe")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	sink := &LocalSink{}
+	sink.initialize(t.TempDir(), false)
+	sink.SetSourceFiler(&source.FilerSource{})
+
+	victim := filepath.Join(sink.Dir, "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := func(target string) *filer_pb.Entry {
+		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target}}
+	}
+	file := &filer_pb.Entry{Content: []byte("new"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	key := filepath.Join(sink.Dir, "sub", "latest")
+
+	for _, target := range []string{"run-005", victim, "../nowhere"} {
+		if err := sink.CreateEntry(key, link(target), nil); err != nil {
+			t.Fatalf("create link to %s: %v", target, err)
+		}
+		if got, err := os.Readlink(key); err != nil || got != target {
+			t.Fatalf("link = %q, %v, want %q", got, err, target)
+		}
+	}
+
+	// a file that replaces the link does not write through it
+	if err := sink.CreateEntry(key, link(victim), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.CreateEntry(key, file, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(key); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("after the file: %v, %v, want a regular file", info, err)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "keep" {
+		t.Fatalf("link target = %q, %v, want it untouched", got, err)
+	}
+}
