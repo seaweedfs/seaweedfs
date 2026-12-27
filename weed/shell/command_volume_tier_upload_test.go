@@ -314,11 +314,13 @@ func (s *tierUploadVolumeServer) VolumeUnmount(context.Context, *volume_server_p
 	return &volume_server_pb.VolumeUnmountResponse{}, nil
 }
 
-// VolumeMount loads a tiered volume, which accepts deletes whatever is saved.
+// VolumeMount loads a tiered volume, which accepts deletes whatever is saved,
+// and a local one as saved.
 func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.offline, s.frozen, s.listedFrozen = false, false, false
+	s.offline, s.frozen = false, s.savedReadOnly && !s.tiered
+	s.listedFrozen = s.frozen
 	return &volume_server_pb.VolumeMountResponse{}, nil
 }
 
@@ -337,7 +339,7 @@ func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.Vol
 func (s *tierUploadVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.frozen, s.listedFrozen = false, false
+	s.frozen, s.listedFrozen, s.tiered = false, false, true
 	return nil
 }
 
@@ -390,13 +392,15 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 				t.Errorf("the master sees every replica writable")
 			}
 			for i, server := range servers {
-				if server.frozen || server.offline {
-					t.Errorf("replica %d: refuses deletes %v, offline %v", i, server.frozen, server.offline)
+				// only a mark saved on a replica that stays local goes on refusing them
+				refuses := tc.savedReadOnly && !server.tiered
+				if server.frozen != refuses || server.offline {
+					t.Errorf("replica %d: refuses deletes %v, want %v, offline %v", i, server.frozen, refuses, server.offline)
 				}
 				if server.copies == 1 && server.listedWritable {
 					t.Errorf("replica %d: the master hands out a tiered volume for writes", i)
 				}
-				if server.copies > 1 && server.listedFrozen {
+				if server.copies > 1 && server.listedFrozen != refuses {
 					t.Errorf("replica %d: the master lists it as refusing deletes", i)
 				}
 				want := tc.savedReadOnly || server.markDuringUpload
