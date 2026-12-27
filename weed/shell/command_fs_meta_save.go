@@ -306,18 +306,14 @@ func doTraverseSnapshotAndSaving(filerClient filer_pb.FilerClient, writer io.Wri
 	return used, err
 }
 
-func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, forMetaSave bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	e, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path))
 	if getErr != nil && !errors.Is(getErr, filer_pb.ErrNotFound) {
-		// A backup missing the starting directory would be incomplete.
-		if forMetaSave {
-			return fmt.Errorf("get entry %s: %w", path, getErr)
-		}
-		fmt.Fprintf(writer, "failed to get entry %s: %v\n", path, getErr)
+		return fmt.Errorf("get entry %s: %w", path, getErr)
 	}
 
 	var wg sync.WaitGroup
@@ -368,7 +364,7 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	systemLogChildPrefix := filer.SystemLogDir + "/"
 	err := filer_pb.TraverseBfs(ctx, filerClient, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
-		if forMetaSave {
+		if skipSystemLog {
 			parent := string(parentPath)
 			if parent == filer.SystemLogDir || strings.HasPrefix(parent, systemLogChildPrefix) {
 				return nil
