@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,12 +35,14 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 }
 
 // checkRenameTarget refuses a rename onto a path where its storage rule would
-// refuse a create; "/dir/" stands for what the folder "/dir" will hold. Moving
-// or deleting out of such a place stays possible.
-func (fs *FilerServer) checkRenameTarget(target util.FullPath) error {
-	rule := fs.filer.FilerConf.MatchStorageRule(string(target))
-	if rule.ReadOnly {
-		return status.Errorf(codes.FailedPrecondition, "%s: %v", strings.TrimSuffix(string(target), "/"), filer_pb.ErrReadOnly)
+// refuse a create and, for a folder, where the rule for what it will hold is
+// read-only, both from one generation of filer.conf. Moving or deleting out of
+// such a place stays possible.
+func (fs *FilerServer) checkRenameTarget(target util.FullPath, isDirectory bool) error {
+	rules := fs.filer.FilerConf.Snapshot()
+	rule := rules.MatchStorageRule(string(target))
+	if rule.ReadOnly || isDirectory && rules.MatchStorageRule(string(target)+"/").ReadOnly {
+		return status.Errorf(codes.FailedPrecondition, "%s: %v", target, filer_pb.ErrReadOnly)
 	}
 	maxFileNameLength := rule.MaxFileNameLength
 	if maxFileNameLength == 0 {
@@ -86,7 +87,7 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
-	if err := fs.checkRenameTarget(newParent.Child(req.NewName)); err != nil {
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName), false); err != nil {
 		return nil, err
 	}
 
@@ -138,7 +139,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
-			if err := fs.checkRenameTarget(newParent.Child(req.NewName) + "/"); err != nil {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {
 				return false, err
 			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
@@ -191,7 +192,7 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routed bool) (err error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
-	if err := fs.checkRenameTarget(newParent.Child(req.NewName)); err != nil {
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName), false); err != nil {
 		return err
 	}
 
@@ -274,7 +275,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
-			if err := fs.checkRenameTarget(newParent.Child(req.NewName) + "/"); err != nil {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {
 				return false, err
 			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {

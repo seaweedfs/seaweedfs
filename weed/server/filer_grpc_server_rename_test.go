@@ -922,3 +922,32 @@ func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
 		}
 	}
 }
+
+// A folder rename checks its target again under the path locks, name and
+// contents against one generation of filer.conf, so a reload after the first
+// check cannot let through a name the rules now refuse.
+func TestFolderRenameRechecksItsTargetUnderOneRuleGeneration(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/open"] = newDirectoryEntry("/open", 10)
+	store.entries["/open/dir"] = newDirectoryEntry("/open/dir", 11)
+	store.entries["/long"] = newDirectoryEntry("/long", 12)
+	swapNotificationQueue(t, &captureQueue{})
+	fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	fs.filer.MaxFilenameLength = 16
+	if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/long/", MaxFileNameLength: 64}); err != nil {
+		t.Fatal(err)
+	}
+	reload := func(ctx context.Context, oldEntry *filer.Entry) error {
+		fs.filer.FilerConf.DeleteLocationConf("/long/")
+		return nil
+	}
+
+	_, err := fs.atomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/open", OldName: "dir", NewDirectory: "/long", NewName: "a-name-of-24-characters"}, false, reload)
+
+	if err == nil || !strings.HasSuffix(err.Error(), "/long/a-name-of-24-characters: "+filer_pb.ErrEntryNameTooLong.Error()) {
+		t.Fatalf("rename after the reload: %v, want %v", err, filer_pb.ErrEntryNameTooLong)
+	}
+	if _, err := store.FindEntry(context.Background(), "/open/dir"); err != nil {
+		t.Fatalf("source /open/dir is gone: %v", err)
+	}
+}
