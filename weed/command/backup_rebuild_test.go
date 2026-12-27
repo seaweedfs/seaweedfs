@@ -203,3 +203,29 @@ func TestBackupFinishesInterruptedRebuild(t *testing.T) {
 	}
 	assertNoRebuildLeftovers(t, base)
 }
+
+// Markers that describe the old copy do not carry over to the rebuilt one.
+func TestBackupRebuildDropsMarkersOfOldCopy(t *testing.T) {
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	base := setBackupTestFlags(t)
+	vs, address := startBackupTestVolumeServer(t)
+
+	vs.set(backupTestDat(t, 1, 6), false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+	if err := os.WriteFile(base+".unavailable", []byte("unverified"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	vs.set(backupTestDat(t, 7, 2), false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if _, err := os.Stat(base + ".unavailable"); !os.IsNotExist(err) {
+		t.Fatalf(".unavailable of the old copy is left: %v", err)
+	}
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("backup after the rebuild: %v", err)
+	}
+}

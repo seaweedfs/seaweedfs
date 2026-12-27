@@ -12,10 +12,8 @@ import (
 
 	"google.golang.org/grpc"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
-	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -181,10 +179,11 @@ func (v *Volume) IncrementalBackup(volumeServer pb.ServerAddress, grpcDialOption
 
 }
 
-// ReplaceWith closes rebuilt, a complete copy of v made in another directory
-// on the same file system, moves its files over those of v and reloads v. The
-// move goes through the compaction commit, so ReconcileCompactState finishes
-// it after a crash, and v stays as it was if the move fails before that.
+// ReplaceWith closes v and rebuilt, a complete copy of v made in another
+// directory on the same file system, and moves the files of rebuilt over those
+// of v. The .dat and .idx move through the compaction commit, so
+// ReconcileCompactState finishes the move after a crash, and they stay as they
+// were if it fails before that.
 func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	if err := errors.Join(rebuilt.DataBackend.Sync(), rebuilt.nm.Sync()); err != nil {
 		rebuilt.Close()
@@ -200,6 +199,7 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
+	v.doClose()
 
 	if err := os.Rename(rebuilt.FileName(".dat"), v.FileName(".cpd")); err != nil {
 		return err
@@ -207,29 +207,21 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	if err := os.Rename(rebuilt.FileName(".idx"), v.FileName(".cpx")); err != nil {
 		return err
 	}
-
-	if v.nm != nil {
-		v.nm.Close()
-		v.nm = nil
-	}
-	if v.DataBackend != nil {
-		if err := v.DataBackend.Close(); err != nil {
-			glog.V(0).Infof("failed to close volume %d", v.Id)
-		}
-		v.DataBackend = nil
-		stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Dec()
-	}
-
-	if err := v.writeCompactCommitMarker(); err != nil {
-		return err
-	}
-	if err := v.applyCompactSwap(); err != nil {
-		return err
-	}
+	// What describes the old pair goes before the commit: the old pair passes
+	// the source's checks without it, while the new pair could not pass them
+	// with it.
 	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return v.load(true, false, v.needleMapKind, 0, rebuilt.Version())
+	for _, ext := range []string{".note", ".unavailable", ".sdx"} {
+		if err := os.Remove(v.FileName(ext)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := v.writeCompactCommitMarker(); err != nil {
+		return err
+	}
+	return v.applyCompactSwap()
 }
 
 // backupCursor identifies the last record of the local copy: its index
