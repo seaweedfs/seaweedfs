@@ -724,7 +724,7 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 
 	// A value that is not framed is stored as it came, and so is its key: a RecordValue holds the
 	// fields of a framed value, or of a tombstone's key, and would drop a plain value
-	if len(value) > 0 && !h.schemaManager.IsSchematized(value) {
+	if value != nil && !h.schemaManager.IsSchematized(value) {
 		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
 	}
 

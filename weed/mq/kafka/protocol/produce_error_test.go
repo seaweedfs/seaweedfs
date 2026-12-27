@@ -74,6 +74,7 @@ func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
 		{"string value", recordKey, []byte("hello")},
 		{"LongSerializer value", recordKey, binary.BigEndian.AppendUint64(nil, 7)},
 		{"key of a schema that is not a record", longKey, []byte("hello")},
+		{"empty value", recordKey, []byte{}},
 	} {
 		if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, tc.key, tc.value); err != nil {
 			t.Errorf("%s: %v", tc.name, err)
@@ -133,6 +134,9 @@ func (h *storingHandler) ProduceRecord(_ context.Context, _ string, _ int32, key
 	h.key, h.value = key, value
 	return 0, nil
 }
+
+// GetBrokerAddresses names none, so that no schema is registered with a broker that happens to run here.
+func (h *storingHandler) GetBrokerAddresses() []string { return nil }
 
 func (h *storingHandler) ProduceRecordValue(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
 	h.key, h.value = key, value
