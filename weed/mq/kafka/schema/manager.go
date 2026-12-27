@@ -2,6 +2,7 @@ package schema
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -531,13 +532,31 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 			continue
 		}
 
+		// Handle repeated fields, which the RecordValue keeps as lists
+		if fieldDesc.IsList() {
+			if items, ok := value.([]interface{}); ok {
+				list := msg.Mutable(fieldDesc).List()
+				for _, item := range items {
+					itemProto, err := m.goValueToProtoValue(item, fieldDesc)
+					if err != nil {
+						return fmt.Errorf("failed to convert an item of %s: %w", key, err)
+					}
+					list.Append(itemProto)
+				}
+				continue
+			}
+		}
+
 		// Handle map fields specially
 		if fieldDesc.IsMap() {
 			if mapData, ok := value.(map[string]interface{}); ok {
 				mapValue := msg.Mutable(fieldDesc).Map()
 				for mk, mv := range mapData {
-					// Convert map key (always string for our schema)
-					mapKey := protoreflect.ValueOfString(mk).MapKey()
+					// The RecordValue keeps every map key as text
+					mapKey, err := parseScalar(mk, fieldDesc.MapKey().Kind())
+					if err != nil {
+						return fmt.Errorf("failed to convert map key %q of %s: %w", mk, key, err)
+					}
 
 					// Convert map value based on value type
 					valueDesc := fieldDesc.MapValue()
@@ -545,7 +564,7 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 					if err != nil {
 						return fmt.Errorf("failed to convert map value for key %s: %w", mk, err)
 					}
-					mapValue.Set(mapKey, mvProto)
+					mapValue.Set(mapKey.MapKey(), mvProto)
 				}
 				continue
 			}
@@ -567,6 +586,14 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 func (m *Manager) goValueToProtoValue(value interface{}, fieldDesc protoreflect.FieldDescriptor) (protoreflect.Value, error) {
 	if value == nil {
 		return protoreflect.Value{}, nil
+	}
+
+	// A RecordValue has no unsigned types, so those are kept as their digits
+	if s, ok := value.(string); ok {
+		switch fieldDesc.Kind() {
+		case protoreflect.Uint32Kind, protoreflect.Fixed32Kind, protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+			return parseScalar(s, fieldDesc.Kind())
+		}
 	}
 
 	switch fieldDesc.Kind() {
@@ -622,6 +649,28 @@ func (m *Manager) goValueToProtoValue(value interface{}, fieldDesc protoreflect.
 	}
 
 	return protoreflect.Value{}, fmt.Errorf("unsupported value type %T for field kind %v", value, fieldDesc.Kind())
+}
+
+// parseScalar reads a map key or an unsigned integer from its text
+func parseScalar(s string, kind protoreflect.Kind) (protoreflect.Value, error) {
+	switch kind {
+	case protoreflect.BoolKind:
+		b, err := strconv.ParseBool(s)
+		return protoreflect.ValueOfBool(b), err
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		i, err := strconv.ParseInt(s, 10, 32)
+		return protoreflect.ValueOfInt32(int32(i)), err
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		i, err := strconv.ParseInt(s, 10, 64)
+		return protoreflect.ValueOfInt64(i), err
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		u, err := strconv.ParseUint(s, 10, 32)
+		return protoreflect.ValueOfUint32(uint32(u)), err
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		u, err := strconv.ParseUint(s, 10, 64)
+		return protoreflect.ValueOfUint64(u), err
+	}
+	return protoreflect.ValueOfString(s), nil
 }
 
 // recordValueToMap converts a RecordValue back to a Go map for encoding
