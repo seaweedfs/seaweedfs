@@ -1644,10 +1644,10 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
         }
     }
     // Not looked up by name: the kind of server in it can be anything.
-    let volume_settings = std::env::vars_os().filter_map(|(name, value)| {
+    let volume_settings = std::env::vars_os().filter_map(|(name, _)| {
         let name = name.into_string().ok()?;
-        let name = name.strip_prefix("WEED_GRPC_VOLUME_")?.to_lowercase();
-        Some((name, value.into_string().ok()?))
+        let setting = name.strip_prefix("WEED_GRPC_VOLUME_")?.to_lowercase();
+        Some((setting, env_string(env, &name)?))
     });
     let unapplied = &mut cfg.grpc_volume_server_auth.unapplied_allowlist;
     *unapplied = unapplied
