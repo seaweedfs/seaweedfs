@@ -148,9 +148,19 @@ public class SeaweedWrite {
     public static void writeMeta(final FilerClient filerClient,
             final String parentDirectory,
             final FilerProto.Entry.Builder entry) throws IOException {
+        writeMeta("", "", filerClient, parentDirectory, entry);
+    }
+
+    // replication and collection are those the chunks were written with, for the manifests of the chunks
+    static void writeMeta(final String replication,
+            final String collection,
+            final FilerClient filerClient,
+            final String parentDirectory,
+            final FilerProto.Entry.Builder entry) throws IOException {
 
         synchronized (entry) {
-            List<FilerProto.FileChunk> chunks = FileChunkManifest.maybeManifestize(filerClient, entry.getChunksList(),
+            List<FilerProto.FileChunk> chunks = FileChunkManifest.maybeManifestize(
+                    replication, collection, filerClient, entry.getChunksList(),
                     ("/".equals(parentDirectory) ? "" : parentDirectory) + "/" + entry.getName());
 
             entry.clearChunks();

@@ -99,7 +99,7 @@ public class FileChunkManifest {
 
     }
 
-    public static List<FilerProto.FileChunk> maybeManifestize(
+    public static List<FilerProto.FileChunk> maybeManifestize(final String replication, final String collection,
             final FilerClient filerClient, List<FilerProto.FileChunk> inputChunks, String path) throws IOException {
         // the return variable
         List<FilerProto.FileChunk> chunks = new ArrayList<>();
@@ -115,7 +115,7 @@ public class FileChunkManifest {
 
         int remaining = dataChunks.size();
         for (int i = 0; i + mergeFactor < dataChunks.size(); i += mergeFactor) {
-            FilerProto.FileChunk chunk = mergeIntoManifest(filerClient, dataChunks.subList(i, i + mergeFactor), path);
+            FilerProto.FileChunk chunk = mergeIntoManifest(replication, collection, filerClient, dataChunks.subList(i, i + mergeFactor), path);
             chunks.add(chunk);
             remaining -= mergeFactor;
         }
@@ -127,7 +127,8 @@ public class FileChunkManifest {
         return chunks;
     }
 
-    private static FilerProto.FileChunk mergeIntoManifest(final FilerClient filerClient, List<FilerProto.FileChunk> dataChunks, String path) throws IOException {
+    private static FilerProto.FileChunk mergeIntoManifest(final String replication, final String collection,
+            final FilerClient filerClient, List<FilerProto.FileChunk> dataChunks, String path) throws IOException {
         // create and serialize the manifest
         dataChunks = FilerClient.beforeEntrySerialization(dataChunks);
         FilerProto.FileChunkManifest.Builder m = FilerProto.FileChunkManifest.newBuilder().addAllChunks(dataChunks);
@@ -141,8 +142,8 @@ public class FileChunkManifest {
         }
 
         FilerProto.FileChunk.Builder manifestChunk = SeaweedWrite.writeChunk(
-                "",
-                "",
+                replication,
+                collection,
                 filerClient,
                 minOffset,
                 data, 0, data.length, path);

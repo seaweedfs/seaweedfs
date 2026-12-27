@@ -103,6 +103,9 @@ public class SeaweedWriteIntegrationTest {
             SeaweedWrite.writeMeta(server.client, "/buckets/b", FilerProto.Entry.newBuilder().setName("f")
                     .addAllChunks(Collections.nCopies(1001, chunk)));
             server.assertAssigned(2, "/buckets/b/f", "");
+            SeaweedWrite.writeMeta("010", "", server.client, "/buckets/b", FilerProto.Entry.newBuilder().setName("f")
+                    .addAllChunks(Collections.nCopies(1001, chunk)));
+            server.assertAssigned(3, "/buckets/b/f", "010");
         }
     }
 

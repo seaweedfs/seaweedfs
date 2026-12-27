@@ -144,7 +144,7 @@ public class SeaweedOutputStream extends OutputStream {
             attrBuilder.setFileSize(offset);
             entry.setAttributes(attrBuilder);
 
-            SeaweedWrite.writeMeta(filerClient, getParentDirectory(path), entry);
+            SeaweedWrite.writeMeta(replication, collection, filerClient, getParentDirectory(path), entry);
         } catch (Exception ex) {
             throw new IOException(ex);
         }
