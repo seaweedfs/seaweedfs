@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/protocol"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	schema_pb "github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
@@ -102,7 +103,7 @@ func (m *mockSeaweedMQHandler) InvalidateTopicExistsCache(topic string) {
 	// Mock handler doesn't cache topic existence, so this is a no-op
 }
 
-func (m *mockSeaweedMQHandler) ProduceRecord(ctx context.Context, topicName string, partitionID int32, key, value []byte) (int64, error) {
+func (m *mockSeaweedMQHandler) ProduceRecords(ctx context.Context, topicName string, partitionID int32, records []*mq_pb.DataMessage) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -118,22 +119,19 @@ func (m *mockSeaweedMQHandler) ProduceRecord(ctx context.Context, topicName stri
 	}
 
 	// Get next offset
-	offset := m.offsets[topicName][partitionID]
-	m.offsets[topicName][partitionID]++
+	baseOffset := m.offsets[topicName][partitionID]
+	m.offsets[topicName][partitionID] += int64(len(records))
 
-	// Store record
-	record := &mockRecord{
-		key:    key,
-		value:  value,
-		offset: offset,
+	// Store records
+	for i, record := range records {
+		m.records[topicName][partitionID] = append(m.records[topicName][partitionID], &mockRecord{
+			key:    record.Key,
+			value:  record.Value,
+			offset: baseOffset + int64(i),
+		})
 	}
-	m.records[topicName][partitionID] = append(m.records[topicName][partitionID], record)
 
-	return offset, nil
-}
-
-func (m *mockSeaweedMQHandler) ProduceRecordValue(ctx context.Context, topicName string, partitionID int32, key []byte, recordValueBytes []byte) (int64, error) {
-	return m.ProduceRecord(ctx, topicName, partitionID, key, recordValueBytes)
+	return baseOffset, nil
 }
 
 func (m *mockSeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, partition int32, fromOffset int64, maxRecords int) ([]integration.SMQRecord, error) {

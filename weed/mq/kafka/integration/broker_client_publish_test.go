@@ -26,6 +26,10 @@ type publishBroker struct {
 	// first returns the response stream n sends for its first data message,
 	// nil to ack normally, or hold=true to never answer it
 	first func(n int) (resp *mq_pb.PublishMessageResponse, hold bool)
+	// ackAfter holds the acks of a stream back until that many messages arrived on it
+	ackAfter int
+	// refused is the key of a message the broker answers as a non-leader, ending the stream
+	refused string
 	// holdHello, when set, keeps stream n from answering its init
 	holdHello  func(n int) bool
 	holdLookup chan struct{}
@@ -102,6 +106,7 @@ func (b *publishBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMess
 	if err := stream.Send(&mq_pb.PublishMessageResponse{}); err != nil {
 		return err
 	}
+	var held []*mq_pb.PublishMessageResponse
 	for i := 0; ; i++ {
 		req, err := stream.Recv()
 		if err != nil {
@@ -116,10 +121,20 @@ func (b *publishBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMess
 				return stream.Send(resp)
 			}
 		}
-		offset, _ := strconv.ParseInt(string(data.Key), 10, 64)
-		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs, AssignedOffset: offset}); err != nil {
-			return err
+		if b.refused != "" && string(data.Key) == b.refused {
+			return stream.Send(&mq_pb.PublishMessageResponse{ErrorCode: 6, Error: "not the leader for this partition"})
 		}
+		offset, _ := strconv.ParseInt(string(data.Key), 10, 64)
+		held = append(held, &mq_pb.PublishMessageResponse{AckTsNs: data.TsNs, AssignedOffset: offset})
+		if i+1 < b.ackAfter {
+			continue
+		}
+		for _, ack := range held {
+			if err := stream.Send(ack); err != nil {
+				return err
+			}
+		}
+		held = held[:0]
 	}
 }
 
@@ -178,7 +193,65 @@ func newPublishTestClient(t *testing.T, addr string) *BrokerClient {
 
 func publishKey(t *testing.T, bc *BrokerClient, ctx context.Context, key int64) (int64, error) {
 	t.Helper()
-	return bc.PublishRecord(ctx, "events", 0, []byte(strconv.FormatInt(key, 10)), []byte("v"), time.Now().UnixNano())
+	return bc.PublishRecords(ctx, "events", 0, []*mq_pb.DataMessage{{Key: []byte(strconv.FormatInt(key, 10)), Value: []byte("v")}})
+}
+
+func keyedRecords(first, count int) (records []*mq_pb.DataMessage) {
+	for key := first; key < first+count; key++ {
+		records = append(records, &mq_pb.DataMessage{Key: []byte(strconv.Itoa(key)), Value: []byte("v")})
+	}
+	return records
+}
+
+// A batch costs one round trip to the broker, not one per record.
+func TestPublishRecordsDoesNotWaitForEachAck(t *testing.T) {
+	const count = 100
+	broker := startPublishBroker(t, &publishBroker{ackAfter: count})
+	bc := newPublishTestClient(t, broker.addr)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	offset, err := bc.PublishRecords(ctx, "events", 0, keyedRecords(7, count))
+	if err != nil {
+		t.Fatalf("batch whose acks came after its last record: %v", err)
+	}
+	if offset != 7 {
+		t.Fatalf("got offset %d, want that of the first record, 7", offset)
+	}
+}
+
+// The acks of a batch can be more than a stream buffers for a client that is still sending.
+func TestPublishRecordsReadsAcksWhileSending(t *testing.T) {
+	broker := startPublishBroker(t, &publishBroker{})
+	bc := newPublishTestClient(t, broker.addr)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for _, first := range []int{0, 50000} {
+		if offset, err := bc.PublishRecords(ctx, "events", 0, keyedRecords(first, 50000)); err != nil || offset != int64(first) {
+			t.Fatalf("batch at %d: offset %d, err %v", first, offset, err)
+		}
+	}
+	if got := broker.streamCount(); got != 1 {
+		t.Fatalf("two batches took %d streams, want 1", got)
+	}
+}
+
+func TestPublishRecordsFailsWhenOneIsRefused(t *testing.T) {
+	broker := startPublishBroker(t, &publishBroker{refused: "2"})
+	bc := newPublishTestClient(t, broker.addr)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := bc.PublishRecords(ctx, "events", 0, keyedRecords(0, 5)); !errors.Is(err, ErrNotLeaderOrFollower) {
+		t.Fatalf("batch with a refused record returned %v", err)
+	}
+	if offset, err := bc.PublishRecords(ctx, "events", 0, keyedRecords(3, 2)); err != nil || offset != 3 {
+		t.Fatalf("next batch: offset %d, err %v", offset, err)
+	}
+	if got := broker.streamCount(); got != 2 {
+		t.Fatalf("broker saw %d streams, want a fresh one after the refusal", got)
+	}
 }
 
 func TestPublishRecordReplacesCancelledSession(t *testing.T) {

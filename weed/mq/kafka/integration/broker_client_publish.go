@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -12,72 +13,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
-// PublishRecord publishes a single record to SeaweedMQ broker
-// ctx controls the publish timeout - if client cancels, publish operation is cancelled
-func (bc *BrokerClient) PublishRecord(ctx context.Context, topic string, partition int32, key []byte, value []byte, timestamp int64) (int64, error) {
-	// Check context before starting
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context cancelled before publish: %w", err)
+// PublishRecords publishes the records of a batch in order and returns the offset of the first.
+// It does not wait for the ack of one record before it sends the next. A call that fails or is
+// cancelled drops the session, so a late ack never answers the next call.
+func (bc *BrokerClient) PublishRecords(ctx context.Context, topic string, partition int32, records []*mq_pb.DataMessage) (int64, error) {
+	if len(records) == 0 {
+		return 0, fmt.Errorf("no records to publish")
 	}
-
-	// Send data message using broker API format
-	dataMsg := &mq_pb.DataMessage{
-		Key:   key,
-		Value: value,
-		TsNs:  timestamp,
-	}
-
-	// DEBUG: Log message being published for GitHub Actions debugging
-	valuePreview := ""
-	if len(dataMsg.Value) > 0 {
-		if len(dataMsg.Value) <= 50 {
-			valuePreview = string(dataMsg.Value)
-		} else {
-			valuePreview = fmt.Sprintf("%s...(total %d bytes)", string(dataMsg.Value[:50]), len(dataMsg.Value))
-		}
-	} else {
-		valuePreview = "<empty>"
-	}
-	glog.V(1).Infof("[PUBLISH] topic=%s partition=%d key=%s valueLen=%d valuePreview=%q timestamp=%d",
-		topic, partition, string(key), len(value), valuePreview, timestamp)
-
-	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
-	if err != nil {
-		return 0, err
-	}
-
-	// Use the assigned offset from SMQ, not the timestamp
-	glog.V(1).Infof("[PUBLISH_ACK] topic=%s partition=%d assignedOffset=%d", topic, partition, resp.AssignedOffset)
-	return resp.AssignedOffset, nil
-}
-
-// PublishRecordValue publishes a RecordValue message to SeaweedMQ via broker
-// ctx controls the publish timeout - if client cancels, publish operation is cancelled
-func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, partition int32, key []byte, recordValueBytes []byte, timestamp int64) (int64, error) {
-	// Check context before starting
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context cancelled before publish: %w", err)
-	}
-
-	// Send data message with RecordValue in the Value field
-	dataMsg := &mq_pb.DataMessage{
-		Key:   key,
-		Value: recordValueBytes, // This contains the marshaled RecordValue
-		TsNs:  timestamp,
-	}
-
-	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
-	if err != nil {
-		return 0, fmt.Errorf("RecordValue: %w", err)
-	}
-
-	// Use the assigned offset from SMQ, not the timestamp
-	return resp.AssignedOffset, nil
-}
-
-// publishData sends one message on the partition's publish stream and waits for its ack.
-// A call that fails or is cancelled drops the session, so a late ack never answers the next call.
-func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition int32, dataMsg *mq_pb.DataMessage) (*mq_pb.PublishMessageResponse, error) {
 	key := fmt.Sprintf("%s-%d", topic, partition)
 	bc.publishersLock.Lock()
 	if bc.publishGates == nil {
@@ -95,16 +37,16 @@ func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition
 	case gate <- struct{}{}:
 		defer func() { <-gate }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return 0, ctx.Err()
 	case <-bc.ctx.Done():
-		return nil, bc.ctx.Err()
+		return 0, bc.ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return 0, err
 	}
 	session, err := bc.getOrCreatePublisher(ctx, key, topic, partition)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	// gRPC stream calls ignore ctx, so wait for them here and drop the stream on cancel
@@ -114,18 +56,7 @@ func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition
 	}
 	done := make(chan result, 1)
 	go func() {
-		if err := session.Stream.Send(&mq_pb.PublishMessageRequest{
-			Message: &mq_pb.PublishMessageRequest_Data{
-				Data: dataMsg,
-			},
-		}); err != nil {
-			done <- result{err: fmt.Errorf("failed to send data: %w", err)}
-			return
-		}
-		resp, err := session.Stream.Recv()
-		if err != nil {
-			err = fmt.Errorf("failed to receive ack: %w", err)
-		}
+		resp, err := sendRecords(session, records)
 		done <- result{resp: resp, err: err}
 	}()
 
@@ -134,18 +65,53 @@ func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition
 		if r.err != nil {
 			bc.dropPublisher(session)
 			bc.invalidatePartitionAssignment(topic)
-			return nil, fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, r.err)
+			return 0, fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, r.err)
 		}
 		if kafkaErrorCode, errorMsg, _ := HandleBrokerResponse(r.resp); kafkaErrorCode != 0 {
 			// the broker ends the stream after an error response
 			bc.dropPublisher(session)
-			return nil, bc.brokerResponseError(topic, kafkaErrorCode, errorMsg)
+			return 0, bc.brokerResponseError(topic, kafkaErrorCode, errorMsg)
 		}
-		return r.resp, nil
+		return r.resp.AssignedOffset, nil
 	case <-ctx.Done():
 		bc.dropPublisher(session)
-		return nil, fmt.Errorf("context cancelled while publishing: %w", ctx.Err())
+		return 0, fmt.Errorf("context cancelled while publishing: %w", ctx.Err())
 	}
+}
+
+// sendRecords returns the ack of the first record, or the broker's first error response.
+func sendRecords(session *BrokerPublisherSession, records []*mq_pb.DataMessage) (*mq_pb.PublishMessageResponse, error) {
+	// the acks are read meanwhile: enough unread ones would stop the broker, and then the sends
+	sent := make(chan error, 1)
+	go func() {
+		for _, record := range records {
+			if err := session.Stream.Send(&mq_pb.PublishMessageRequest{
+				Message: &mq_pb.PublishMessageRequest_Data{Data: record},
+			}); err != nil {
+				sent <- err
+				return
+			}
+		}
+		sent <- nil
+	}()
+
+	var first *mq_pb.PublishMessageResponse
+	for range records {
+		resp, err := session.Stream.Recv()
+		if err != nil {
+			if sendErr := <-sent; sendErr != nil && sendErr != io.EOF {
+				return nil, fmt.Errorf("failed to send data: %w", sendErr)
+			}
+			return nil, fmt.Errorf("failed to receive ack: %w", err)
+		}
+		if kafkaErrorCode, _, _ := HandleBrokerResponse(resp); kafkaErrorCode != 0 {
+			return resp, nil
+		}
+		if first == nil {
+			first = resp
+		}
+	}
+	return first, <-sent
 }
 
 // brokerResponseError wraps ErrNotLeaderOrFollower when the code says the leader moved or is unreachable.

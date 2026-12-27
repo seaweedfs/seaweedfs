@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 )
 
 type noStoreTopicHandler struct {
@@ -14,7 +16,7 @@ type noStoreTopicHandler struct {
 
 func (h *noStoreTopicHandler) TopicExists(string) bool { return true }
 
-func (h *noStoreTopicHandler) ProduceRecord(context.Context, string, int32, []byte, []byte) (int64, error) {
+func (h *noStoreTopicHandler) ProduceRecords(context.Context, string, int32, []*mq_pb.DataMessage) (int64, error) {
 	h.t.Fatal("stored a record from a record set that is not a record batch")
 	return 0, nil
 }
@@ -114,8 +116,10 @@ type storingTopicHandler struct {
 
 func (h *storingTopicHandler) TopicExists(string) bool { return true }
 
-func (h *storingTopicHandler) ProduceRecord(_ context.Context, _ string, _ int32, _, value []byte) (int64, error) {
-	h.values = append(h.values, string(value))
+func (h *storingTopicHandler) ProduceRecords(_ context.Context, _ string, _ int32, records []*mq_pb.DataMessage) (int64, error) {
+	for _, record := range records {
+		h.values = append(h.values, string(record.Value))
+	}
 	return 0, nil
 }
 
