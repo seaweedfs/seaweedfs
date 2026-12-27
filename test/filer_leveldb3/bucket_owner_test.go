@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -525,8 +526,10 @@ func TestCopyThatTakesOverHasTheChunks(t *testing.T) {
 		n.stop(os.Kill)
 	}
 	replaced, deleted := first.chunkOf("/buckets/one/replaced"), first.chunkOf("/buckets/one/deleted")
-	require.NoError(t, first.tryPut("/buckets/one/replaced", []byte("lost")))
-	require.NoError(t, first.remove("/buckets/one/deleted"))
+	// or else the owner waits until the master knows that they are gone
+	require.NoError(t, first.tryPut("/buckets/one/replaced?filerCopies=0", []byte("lost")))
+	_, err := first.send(http.MethodDelete, "/buckets/one/deleted?filerCopies=0", nil)
+	require.NoError(t, err)
 	time.Sleep(4 * time.Second)
 	owner.stop(os.Kill)
 	require.Len(t, c.shard("one").UpToDate, 2)
@@ -598,4 +601,99 @@ func TestClientsGoToTheOwner(t *testing.T) {
 	time.Sleep(time.Second)
 	c.filers[1].stop(syscall.SIGTERM)
 	require.Eventually(t, func() bool { return call() == nil }, 10*time.Second, 100*time.Millisecond)
+}
+
+// The owner is killed while it is written to. Every change it has answered is
+// at the filer that goes on.
+func TestOwnerIsKilledAsItAnswers(t *testing.T) {
+	c := startFilers(t, "leveldb3", 3)
+	require.NoError(t, c.tryPut("/buckets/one/before", []byte("owner")))
+	owner := c.filers[0]
+	c.own("one", owner)
+	for round := range 3 {
+		c.awaitOwner("one", owner)
+		c.awaitCopies("one", c.filers[1], c.filers[2])
+		dir := fmt.Sprintf("/buckets/one/round%d", round)
+		ctx, cancel := context.WithCancel(context.Background())
+		var writing sync.WaitGroup
+		answered := make([][]string, 48)
+		for w := range answered {
+			writing.Add(1)
+			go func() {
+				defer writing.Done()
+				// also through another filer, which sends it to the owner
+				client := filer_pb.NewSeaweedFilerClient(c.filers[w%2].conn)
+				for i := 0; ctx.Err() == nil; i++ {
+					name := fmt.Sprintf("%d.%d", w, i)
+					if w%8 == 7 {
+						if c.only(owner).tryPut(dir+"/"+name, []byte(name)) != nil {
+							return
+						}
+						answered[w] = append(answered[w], name)
+						continue
+					}
+					resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{Name: name, Content: []byte(name), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}}})
+					if err != nil || resp.Error != "" {
+						return
+					}
+					if w%8 == 6 {
+						if _, err = client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: dir, OldName: name, NewDirectory: dir, NewName: "renamed" + name}); err != nil {
+							return // it may be under either name
+						}
+						name = "renamed" + name
+					}
+					answered[w] = append(answered[w], name)
+				}
+			}()
+		}
+		time.Sleep(time.Second)
+		owner.stop(os.Kill)
+		cancel()
+		writing.Wait()
+		next, all := c.takenOver("one", owner), slices.Concat(answered...)
+		var lost []string
+		require.Eventually(t, func() bool {
+			lost = nil
+			there := c.only(next).list(t, dir)
+			for _, name := range all {
+				if there[name] == nil {
+					lost = append(lost, name)
+				}
+			}
+			return len(there) > 0
+		}, 20*time.Second, 100*time.Millisecond)
+		t.Logf("round %d: %d answered, %d lost at %s", round, len(all), len(lost), next.name)
+		require.Greater(t, len(all), 100)
+		require.Empty(t, lost)
+		c.startFiler(owner)
+	}
+
+	c.awaitOwner("one", owner)
+	c.awaitCopies("one", c.filers[1], c.filers[2])
+	one := c.only(owner)
+	position := func(n *filerNode) uint64 {
+		resp, err := filer_pb.NewSeaweedFilerClient(n.conn).LookupBucketLogs(context.Background(), &filer_pb.LookupBucketLogsRequest{Buckets: []string{"one"}})
+		require.NoError(t, err)
+		return resp.Last["one"].GetPosition()
+	}
+	for i, option := range []string{"0", "1", "2"} {
+		path := "/buckets/one/copies" + option
+		require.NoError(t, one.tryPut(path+"?filerCopies="+option, []byte(option)))
+		copied := []uint64{position(c.filers[1]), position(c.filers[2])}
+		written := position(owner)
+		behind := slices.DeleteFunc(copied, func(p uint64) bool { return p >= written })
+		require.LessOrEqual(t, len(behind), 2-i)
+	}
+	require.ErrorContains(t, one.tryPut("/buckets/one/bad?filerCopies=some", nil), "400")
+	require.Contains(t, strings.ReplaceAll(c.shell("fs.configure -locationPrefix=/buckets/one/tmp/ -filerCopies=0"), " ", ""), `"filerCopies":0`)
+	for _, n := range c.filers[1:] {
+		n.stop(os.Kill)
+	}
+	began := time.Now()
+	require.NoError(t, one.tryPut("/buckets/one/alone", []byte("x")))
+	t.Logf("without copies after %v", time.Since(began))
+	require.Less(t, time.Since(began), 8*time.Second)
+	began = time.Now()
+	require.NoError(t, one.tryPut("/buckets/one/alone2", []byte("x")))
+	require.Less(t, time.Since(began), 500*time.Millisecond, "the master knows by now")
 }
