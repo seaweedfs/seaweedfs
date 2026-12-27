@@ -410,6 +410,7 @@ func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.Recor
 // out is NULL in compaction's columns and reads back as null
 func omitRejectedNulls(object, schema map[string]interface{}) {
 	properties, _ := schema["properties"].(map[string]interface{})
+	required, _ := schema["required"].([]interface{})
 	for name, value := range object {
 		property, _ := properties[name].(map[string]interface{})
 		switch v := value.(type) {
@@ -419,8 +420,9 @@ func omitRejectedNulls(object, schema map[string]interface{}) {
 			}
 		case map[string]interface{}:
 			if n := len(v); n > 0 {
-				// an object left out reads back with nothing but nulls
-				if omitRejectedNulls(v, property); len(v) == 0 {
+				// an object left out reads back with nothing but nulls, and so does an empty one, which is
+				// what a required object must have been
+				if omitRejectedNulls(v, property); len(v) == 0 && !slices.Contains(required, any(name)) {
 					delete(object, name)
 				}
 			}

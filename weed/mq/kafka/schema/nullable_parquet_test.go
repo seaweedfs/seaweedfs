@@ -182,6 +182,9 @@ func TestOmittedProtobufFieldsAreLeftOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, want := dynamicpb.NewMessage(decoder.descriptor), dynamicpb.NewMessage(decoder.descriptor)
+	if !bytes.HasPrefix(encoded, []byte{0, 0, 0, 0, 1}) {
+		t.Fatalf("envelope of %x", encoded)
+	}
 	if err := proto.Unmarshal(encoded[5:], got); err != nil {
 		t.Fatal(err)
 	}
@@ -190,5 +193,19 @@ func TestOmittedProtobufFieldsAreLeftOut(t *testing.T) {
 	}
 	if !proto.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// An empty object reads back like one that was left out, but a required one cannot have been left out.
+func TestRequiredEmptyObjectStays(t *testing.T) {
+	decoder, err := NewJSONSchemaDecoder(`{"type":"object","required":["a"],"properties":{` +
+		`"a":{"type":"object","properties":{"x":{"type":"string"}}},"b":{"type":"object","properties":{"x":{"type":"string"}}}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"x": {}}}}}
+	got, err := decoder.EncodeFromRecordValue(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"a": object, "b": object}})
+	if err != nil || string(got) != `{"a":{}}` {
+		t.Errorf("got %s (%v)", got, err)
 	}
 }
