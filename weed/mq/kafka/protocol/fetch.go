@@ -826,9 +826,10 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 	binary.BigEndian.PutUint32(recordCountBytes, uint32(len(smqRecords)))
 	batch = append(batch, recordCountBytes...)
 
-	// whether the topic's values have a schema is asked once for the batch: a registry that does not
-	// answer costs its timeout each time
-	hasSchema := sync.OnceValue(func() bool { return h.hasValueSchema(topicName) })
+	// whether the topic's keys and values have a schema is asked once for the batch: a registry that
+	// does not answer costs its timeout each time
+	hasKeySchema := sync.OnceValue(func() bool { return h.hasKeySchema(topicName) })
+	hasValueSchema := sync.OnceValue(func() bool { return h.hasValueSchema(topicName) })
 
 	// Add individual records from SMQ records
 	for _, smqRecord := range smqRecords {
@@ -848,7 +849,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), hasSchema)
+		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), hasKeySchema)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -857,7 +858,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), hasSchema)
+		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), hasValueSchema)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
@@ -1083,6 +1084,16 @@ func (h *Handler) hasValueSchema(topicName string) bool {
 		return true
 	}
 	_, err := h.schemaManager.GetLatestSchema(topicName + "-value")
+	return err == nil
+}
+
+// hasKeySchema reports whether the topic's keys have a schema: one a produce recorded, or one
+// registered for the topic
+func (h *Handler) hasKeySchema(topicName string) bool {
+	if config, err := h.getTopicSchemaConfig(topicName); err == nil && config.HasKeySchema {
+		return true
+	}
+	_, err := h.schemaManager.GetLatestSchema(topicName + "-key")
 	return err == nil
 }
 

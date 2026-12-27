@@ -125,3 +125,42 @@ func TestFetchEncodesRecordsWithNulls(t *testing.T) {
 		t.Fatalf("fetched %q, produced %q", got, message)
 	}
 }
+
+type keyedRecord struct {
+	storedRecord
+	key []byte
+}
+
+func (r keyedRecord) GetKey() []byte { return r.key }
+
+// A topic whose values have a schema can still have keys of the client's own: such a key that
+// parses as a record with an unset value keeps its bytes.
+func TestFetchKeepsProtobufKeysOfATopicWithAValueSchema(t *testing.T) {
+	const avro = `{"type":"record","name":"R","fields":[{"name":"note","type":["null","string"]}]}`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte(`["events-value"]`))
+		case "/subjects/events-value/versions/latest":
+			json.NewEncoder(w).Encode(map[string]interface{}{"subject": "events-value", "id": 1, "version": 1, "schema": avro})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte{0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}
+	records := []integration.SMQRecord{keyedRecord{storedRecord{[]byte("v")}, key}}
+	for name, batch := range map[string]func() []byte{
+		"batch":       func() []byte { return h.constructRecordBatchFromSMQ("events", 0, records) },
+		"multi-batch": func() []byte { return NewMultiBatchFetcher(h).constructSingleRecordBatch("events", 0, records) },
+	} {
+		if !bytes.Contains(batch(), key) {
+			t.Errorf("%s: key %x not fetched as produced", name, key)
+		}
+	}
+}
