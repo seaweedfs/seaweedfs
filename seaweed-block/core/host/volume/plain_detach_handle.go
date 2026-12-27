@@ -49,8 +49,8 @@ func (c *chunkControl) runningDetachLocked() *manualCutHandle {
 
 // startPlainDetach admits an observed plain detach under a handle of its own
 // (CutTime r7). One runs at a time: another is refused, naming the running
-// one. An ended detach refuses nothing; its handle keeps its answer beside
-// the new one, and the new one asks the provider again. At detachHandleLimit
+// one. An ended detach does not hold the running slot; its handle keeps its
+// answer beside the new one, and the new one asks the provider again. At detachHandleLimit
 // kept handles a new detach is refused and none is removed early. Its window
 // starts at admission. A
 // running scheduled cut is preempted (its staged uploads are reused by the

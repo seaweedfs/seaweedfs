@@ -657,7 +657,10 @@ An ended detach does not hold up the repeat. While the holder still settles
 the first attempt, the repeat may answer `outcome_unknown` too; keep the
 writer stopped, recheck the preconditions and repeat again. `cut_busy` with
 reason `detach_in_progress` means that a detach is running now and names its
-`cutID`: wait for that one. Check the resulting seal with
+`cutID`: wait for that one. One exception: the holder keeps the answers of at
+most 64 ended detaches of the volume, each for its own `--timeout` plus 5 s;
+with 64 kept, a new detach is refused with reason `handles_full` until the
+oldest has aged out. Check the resulting seal with
 `ops chunk show` before proceeding to revoke.
 
 The repeat completes the intended operation but does not establish what the
