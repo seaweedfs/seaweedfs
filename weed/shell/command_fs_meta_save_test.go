@@ -105,3 +105,14 @@ func TestFsMetaSavePublicationErrors(t *testing.T) {
 		require.Equal(t, "previous", string(data))
 	})
 }
+
+func TestFsMetaSaveDoesNotOverwriteConcurrentCreation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "copy.meta")
+	err := saveMetaFile(path, func(w io.Writer) error {
+		return os.WriteFile(path, []byte("other backup"), 0600)
+	})
+	require.ErrorIs(t, err, os.ErrExist)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "other backup", string(data))
+}

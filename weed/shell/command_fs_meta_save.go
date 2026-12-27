@@ -97,11 +97,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 // saveMetaFile publishes a regular file only after all buffered data and the
 // file itself have been closed successfully.
 func saveMetaFile(name string, write func(io.Writer) error) error {
-	info, err := os.Lstat(name)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	f, err := openMetaOutput(name, info)
+	f, old, err := openMetaOutput(name)
 	if err != nil {
 		return err
 	}
@@ -116,54 +112,81 @@ func saveMetaFile(name string, write func(io.Writer) error) error {
 	} else {
 		err = write(f)
 	}
-	if err == nil && staged && info != nil {
-		err = preserveMetaPermissions(f, name, info)
+	// Read ownership and access policy from the same file we opened for writing.
+	var dest os.FileInfo
+	if old != nil {
+		if err == nil {
+			dest, err = old.Stat()
+		}
+		if err == nil {
+			err = preserveMetaPermissions(f, old, dest)
+		}
+		err = errors.Join(err, old.Close())
 	}
 	if err := errors.Join(err, f.Close()); err != nil || !staged {
 		return err
 	}
-	return os.Rename(f.Name(), name)
-}
-
-func openMetaOutput(name string, info os.FileInfo) (*os.File, error) {
-	// Replacing a link or device would detach the path from its destination.
-	if info != nil && !info.Mode().IsRegular() {
-		return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if dest == nil {
+		return publishNewMetaFile(f.Name(), name)
 	}
-	mode := os.FileMode(0644)
-	if info != nil {
-		// Check write access before replacing an existing backup.
-		old, err := os.OpenFile(name, os.O_WRONLY, 0)
-		if err != nil {
-			return nil, err
-		}
-		linked, err := metaFileHasLinks(old, info)
-		if err == nil && linked {
-			err = old.Truncate(0)
-			if err == nil {
-				return old, nil
-			}
-		}
-		if err := errors.Join(err, old.Close()); err != nil {
-			return nil, err
-		}
-		// Keep the replacement private until it has the original owner and group.
-		mode = 0600
-	}
-
-	dir, _ := filepath.Split(name)
-	return os.OpenFile(dir+".fs.meta.save-"+rand.Text(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-}
-
-func preserveMetaPermissions(f *os.File, name string, original os.FileInfo) error {
-	// Permissions may have changed during a long traversal.
-	dest, err := os.Lstat(name)
+	// Recheck after the permission handoff and both closes, just before rename.
+	latest, err := os.Lstat(name)
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(original, dest) {
+	if !os.SameFile(dest, latest) || metaPermissionsChanged(dest, latest) {
 		return fmt.Errorf("destination %s changed during export", name)
 	}
+	return os.Rename(f.Name(), name)
+}
+
+// The second file is the original backup, kept open only for a staged replacement.
+func openMetaOutput(name string) (output, original *os.File, err error) {
+	info, err := os.Lstat(name)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	// Replacing a link or device would detach the path from its destination.
+	if info != nil && !info.Mode().IsRegular() {
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+		return f, nil, err
+	}
+
+	dir, _ := filepath.Split(name)
+	tmp := dir + ".fs.meta.save-" + rand.Text()
+	if info == nil {
+		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		return f, nil, err
+	}
+
+	old, err := os.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if err != nil {
+			old.Close()
+		}
+	}()
+	opened, err := old.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, nil, fmt.Errorf("destination %s changed while opening", name)
+	}
+	linked, err := metaFileHasLinks(old, opened)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linked {
+		return old, nil, old.Truncate(0)
+	}
+	f, err := createMetaReplacement(tmp)
+	return f, old, err
+}
+
+func preserveMetaPermissions(f, old *os.File, dest os.FileInfo) error {
 	current, err := f.Stat()
 	if err != nil {
 		return err
@@ -175,7 +198,12 @@ func preserveMetaPermissions(f *os.File, name string, original os.FileInfo) erro
 			return err
 		}
 	}
-	return setMetaAccess(f, name, dest.Mode().Perm())
+	// As with an in-place write, do not reinstate set-ID execution privileges.
+	mode := dest.Mode() & (os.ModePerm | os.ModeSticky)
+	if mode&0010 == 0 {
+		mode |= dest.Mode() & os.ModeSetgid
+	}
+	return setMetaAccess(f, old, mode)
 }
 
 func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, verbose bool, cipherKey util.CipherKey, dst io.Writer) error {

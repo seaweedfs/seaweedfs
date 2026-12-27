@@ -25,6 +25,8 @@ func TestFsMetaSavePreservesAccessACL(t *testing.T) {
 	}
 	check := func(t *testing.T) {
 		t.Helper()
+		const special = os.ModeSticky | os.ModeSetgid
+		require.NoError(t, os.Chmod(path, special|0640))
 		before, err := exec.Command("getfacl", "-cpn", path).Output()
 		require.NoError(t, err)
 		require.NoError(t, saveMetaFile(path, func(w io.Writer) error {
@@ -34,6 +36,9 @@ func TestFsMetaSavePreservesAccessACL(t *testing.T) {
 		after, err := exec.Command("getfacl", "-cpn", path).Output()
 		require.NoError(t, err)
 		require.Equal(t, string(before), string(after))
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, special, info.Mode()&special)
 	}
 	t.Run("remove inherited entries", check)
 	require.NoError(t, exec.Command("setfacl", "--set", "u::rw-,u:65533:r--,g::---,m::r--,o::---", path).Run())
