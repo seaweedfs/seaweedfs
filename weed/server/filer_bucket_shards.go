@@ -35,7 +35,8 @@ type bucketShardTable struct {
 	version  uint64
 	shards   map[string]*master_pb.BucketShard
 	leaseEnd time.Time
-	refused  bool // the master has shards that this filer may not read
+	lapsed   []string // owners whose lease has run out
+	refused  bool     // the master has shards that this filer may not read
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
@@ -85,6 +86,7 @@ func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, ask
 	if end := asked.Add(time.Duration(resp.LeaseMs) * time.Millisecond); end.After(t.leaseEnd) {
 		t.leaseEnd = end
 	}
+	t.lapsed = resp.LapsedOwners
 	if resp.TableVersion == t.version {
 		return
 	}
