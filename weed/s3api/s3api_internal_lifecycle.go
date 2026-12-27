@@ -51,16 +51,6 @@ func (s3a *S3ApiServer) LifecycleDelete(ctx context.Context, req *s3_lifecycle_p
 		return noopResolved("STALE_IDENTITY"), nil
 	}
 
-	// Lifecycle never bypasses governance/compliance; the http.Request is
-	// only read when bypass is allowed, so nil is safe here.
-	if err := s3a.enforceObjectLockProtections(nil, req.Bucket, req.ObjectPath, req.VersionId, false); err != nil {
-		glog.V(2).Infof("lifecycle: SKIPPED_OBJECT_LOCK %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
-		return &s3_lifecycle_pb.LifecycleDeleteResponse{
-			Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK,
-			Reason:  err.Error(),
-		}, nil
-	}
-
 	return s3a.lifecycleDispatch(ctx, req, entry)
 }
 
@@ -86,6 +76,12 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 				return noopResolved("BUCKET_NOT_FOUND"), nil
 			}
 			return retryLater("TRANSPORT_ERROR: versioning lookup: " + vErr.Error()), nil
+		}
+		// An enabled bucket only gains a delete marker, which a lock does not stop.
+		if state != s3_constants.VersioningEnabled {
+			if resp := s3a.lifecycleObjectLocked(req); resp != nil {
+				return resp, nil
+			}
 		}
 		// An unaddressed read already resolves the latest when enabled.
 		if state == s3_constants.VersioningSuspended || (state == s3_constants.VersioningEnabled && req.VersionId != "") {
@@ -154,6 +150,9 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		// EXPIRED_DELETE_MARKER targets the marker version itself.
 		if req.VersionId == "" {
 			return blocked("FATAL_EVENT_ERROR: version_id required for noncurrent / delete-marker delete"), nil
+		}
+		if resp := s3a.lifecycleObjectLocked(req); resp != nil {
+			return resp, nil
 		}
 		// Latest-pointer guard for noncurrent kinds: refuse to delete
 		// the version that the .versions/ directory currently points
@@ -393,6 +392,20 @@ func (s3a *S3ApiServer) lifecycleRequireLatest(req *s3_lifecycle_pb.LifecycleDel
 		return noopResolved("VERSION_NOT_LATEST")
 	}
 	return nil
+}
+
+// lifecycleObjectLocked refuses to remove a version held by retention or legal
+// hold. Lifecycle never bypasses them, so the nil http.Request is never read.
+func (s3a *S3ApiServer) lifecycleObjectLocked(req *s3_lifecycle_pb.LifecycleDeleteRequest) *s3_lifecycle_pb.LifecycleDeleteResponse {
+	err := s3a.enforceObjectLockProtections(nil, req.Bucket, req.ObjectPath, req.VersionId, false)
+	if err == nil {
+		return nil
+	}
+	glog.V(2).Infof("lifecycle: SKIPPED_OBJECT_LOCK %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
+	return &s3_lifecycle_pb.LifecycleDeleteResponse{
+		Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK,
+		Reason:  err.Error(),
+	}
 }
 
 func versionIdOrNull(e *filer_pb.Entry) string {

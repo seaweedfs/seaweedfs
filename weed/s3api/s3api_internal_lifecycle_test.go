@@ -1273,6 +1273,7 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 	oldVersion := version("1", 1_700_000_000, nil)
 	newVersion := version("2", 1_700_000_100, nil)
 	lockedVersion := version("1", 1_700_000_000, locked)
+	heldVersion := version("1", 1_700_000_000, map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)})
 
 	cases := []struct {
 		name       string
@@ -1297,6 +1298,14 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 			"/buckets/b/obj.versions/v_1": lockedVersion,
 			"/buckets/b/obj.versions/v_2": newVersion,
 		}, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK},
+		{"current expiration of a retained version", true, s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, lockedVersion, map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions":     versionsDir("1"),
+			"/buckets/b/obj.versions/v_1": lockedVersion,
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"current expiration of a held version", true, s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, heldVersion, map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions":     versionsDir("1"),
+			"/buckets/b/obj.versions/v_1": heldVersion,
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
