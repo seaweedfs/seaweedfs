@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
@@ -24,6 +26,67 @@ func TestProduceErrorCodeAsksClientToRetryOnLostLeader(t *testing.T) {
 	}
 	if got := produceErrorCode(errors.New("failed to marshal record")); got != 0xFFFF {
 		t.Fatalf("other errors mapped to %d, want UNKNOWN_SERVER_ERROR", got)
+	}
+}
+
+// A framed key does not turn a plain value into the key's fields: both come back as produced, also
+// from a gateway that has not seen the topic's value schema.
+func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
+	schemas := map[string]string{
+		"1": `{"type":"record","name":"K","fields":[{"name":"id","type":"int"}]}`,
+		"2": `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`,
+		"3": `"long"`,
+	}
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/subjects" {
+			w.Write([]byte("[]"))
+		} else if r.URL.Path == "/subjects/events-value/versions/latest" {
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "schema": schemas["2"]})
+		} else if schema, found := schemas[strings.TrimPrefix(r.URL.Path, "/schemas/ids/")]; found {
+			json.NewEncoder(w).Encode(map[string]string{"schema": schema})
+		} else {
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	gateway := func(stored *storingHandler) *Handler {
+		h := NewTestHandlerWithMock(stored)
+		if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	stored := &storingHandler{}
+	h := gateway(stored)
+
+	// Confluent framing: magic byte, schema ID, Avro
+	recordKey := []byte{0, 0, 0, 0, 1, 14} // K{id: 7}
+	longKey := []byte{0, 0, 0, 0, 3, 14}   // 7
+	framedValue := []byte{0, 0, 0, 0, 2, 2, 'a'}
+	// another record first, so the topic has a value schema
+	if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, recordKey, framedValue); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		key, value []byte
+	}{
+		{"string value", recordKey, []byte("hello")},
+		{"LongSerializer value", recordKey, binary.BigEndian.AppendUint64(nil, 7)},
+		{"key of a schema that is not a record", longKey, []byte("hello")},
+	} {
+		if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, tc.key, tc.value); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		for _, fetching := range []*Handler{h, gateway(stored)} {
+			fetching.isSchematizedTopic("events") // as Fetch does first
+			key := fetching.decodeRecordValueToKafkaMessage("events", stored.key)
+			value := fetching.decodeRecordValueToKafkaMessage("events", stored.value)
+			if !bytes.Equal(key, tc.key) || !bytes.Equal(value, tc.value) {
+				t.Errorf("%s: fetched %q=%q, produced %q=%q", tc.name, key, value, tc.key, tc.value)
+			}
+		}
 	}
 }
 
@@ -67,6 +130,11 @@ type storingHandler struct {
 }
 
 func (h *storingHandler) ProduceRecord(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
+	h.key, h.value = key, value
+	return 0, nil
+}
+
+func (h *storingHandler) ProduceRecordValue(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
 	h.key, h.value = key, value
 	return 0, nil
 }
