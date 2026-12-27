@@ -2,6 +2,7 @@ package leveldb
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -208,5 +209,25 @@ func TestBucketLogOfAnOpenBucketTakesNoStoreLock(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("BucketLog waited for the store's write lock")
+	}
+}
+
+func TestBucketSize(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(store), DirBucketsPath: "/buckets"}
+	value := make([]byte, 1000)
+	for i := range 20_000 { // more than the write buffer has
+		rand.Read(value)
+		file := namedFile(weed_util.FullPath(fmt.Sprint("/buckets/large/", i)), 1)
+		file.Content = value
+		require.NoError(t, f.Store.InsertEntry(context.Background(), file))
+	}
+	size, isBucket := store.BucketSize("large")
+	require.True(t, isBucket)
+	require.Greater(t, size, int64(100_000))
+	for name, want := range map[string]bool{"not-open": true, ".system": false, DEFAULT: false} {
+		size, isBucket = store.BucketSize(name)
+		require.Zero(t, size)
+		require.Equal(t, want, isBucket, name)
 	}
 }
