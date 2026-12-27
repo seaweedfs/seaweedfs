@@ -563,7 +563,7 @@ whole growing delete. Confirmed object removals extend that window. Progress
 on stderr reports `deleted N of M objects` for this invocation; stdout remains
 one JSON answer. A filer timeout or unavailable error is retried while progress
 continues. If the no-progress window expires, the answer has `code: remote_unavailable`,
-`retryable: true`, and the progress, blocked object and cause. Already-absent
+`retryable: true` (exit 75), and the progress, blocked object and cause. Already-absent
 objects count as done. Permanent refusals retain their existing codes.
 Keep the `--request-id` and use the same one if you have to run the command again.
 Afterwards `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH` shows
@@ -575,8 +575,9 @@ and disable its unit so it cannot restart. Run step 4 without restarting,
 revoking or waiting for an ACK. A Reserve refusal exits 1 with non-retryable
 `code: not_admitted`, `stop the volume first` and `live until <T>`; nothing is
 persisted or deleted. Because this recovery has already stopped the holder,
-keep it stopped and wait until T. Only the final barrier after the reservation
-is committed exits 75 with retryable `not_admitted` and the same-ID horizon advice.
+keep it stopped and wait until T. Two lease refusals exit 75 instead, with retryable
+`not_admitted` and the same-ID horizon advice: a Reserve after a clean stop that
+blockmaster saw, and the final barrier after the reservation is committed.
 Retry with the **same request id** at or after T until it completes, within the
 original horizon plus a bounded margin. Do not issue a start or move during the
 wait: a new lease starts a new wait. A restarted sealed holder is replay-only,
@@ -723,7 +724,8 @@ running; restore filer connectivity if its logs say it is waiting for the filer.
 | detach answers `detach_aborted` | Nothing was published; the volume serves here again | Repeat steps 1 and 2, then step 3; no wait is needed. `cut_busy` (`detach_in_progress`) means that another detach is running now |
 | detach answers `outcome_unknown` | The CLI has not established the original outcome; I/O may still be stopped | Keep the writer stopped and follow [Recover an unknown plain detach](#recover-an-unknown-plain-detach); do not retry step 3 as an outcome query |
 | volume-delete Reserve: `not_admitted` (non-retryable, exit 1): `stop the volume first: ... deletion refused before persistence: ... live until <time>: ...` | A live-holder reservation was refused; nothing was persisted. Waiting alone cannot stop a serving holder renewing its horizon. | "Delete a volume", stop procedure first. If the holder is already stopped, keep it stopped and resume the same request after the printed horizon. |
-| volume-delete final barrier: `not_admitted` (retryable, exit 75), `retry the same --request-id after <time>` | The reservation is committed and blocks new grants; waiting out the remaining lease is sufficient. | Repeat the same request ID after the printed horizon. |
+| volume-delete: `not_admitted` (retryable, exit 75), `retry the same --request-id after <time>` | Nothing serves the volume: blockmaster saw the holder stop cleanly (nothing is reserved yet), or the reservation is committed and blocks new grants. Waiting out the remaining lease is sufficient. | Keep the holder stopped and repeat the same request ID after the printed horizon. |
+| volume-delete: `remote_unavailable` (retryable, exit 75) | blockmaster or the filer was not reached, or no object was removed for `--timeout`; the message then says how many are deleted. | Restore the connection, then repeat the same request ID. |
 | volume-delete: `snapshot_has_dependents: ... layout: a snapshot has dependents: snapshot "s1" has 1` | A restored volume still depends on that snapshot (ordinary snapshots never refuse a delete: they are deleted with the volume). The delete had already reserved the volume: it does not serve again (`ops workspace show` answers `workspace: volume is being deleted`, exit 1), and nothing was deleted yet (`TestOpsChunkVolumeDeleteRefusedByDependentsLeavesTheVolumeReserved`) | Delete the restored volume, or release its dependence, then run the same volume-delete again with the same `--request-id` ("Delete a volume", step 3) |
 | snapshot: `snapshot_exists ... this request's attempt was aborted; delete the name to reuse it` | An earlier attempt of this request did not finish and was swept | `snapshot-delete` the name, then take the snapshot again |
 | snapshot: `snapshot_deleting ... is being deleted; wait for the delete to finish, then reuse the name` | The request was repeated while its snapshot is being deleted | Wait for the delete to finish; take the snapshot again if it is still wanted |

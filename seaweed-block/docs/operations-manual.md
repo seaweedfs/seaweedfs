@@ -916,11 +916,15 @@ A deleted name is never created again. To delete the restored volume `v2`:
 
    - It answers `{"volume":"v2-<id8>","state":"deleted"}`.
    - Before the horizon it answers `not_admitted ... live until <time>` and deletes nothing. Read the answer's
-     `retryable` field. In v1.1.1:
-     - **`retryable: true`, exit 75:** the delete is admitted, and its final lease barrier has not passed yet.
-       Run the same command, with the same request id, after that time.
+     `retryable` field:
+     - **`retryable: true`, exit 75:** nothing serves the volume, and only the old lease has to run out. Either
+       blockmaster saw the holder stop cleanly and has not admitted the delete yet, or the delete is admitted and its
+       final lease barrier has not passed. Run the same command, with the same request id, after that time.
      - **`retryable: false`, exit 1, "stop the volume first":** blockmaster refused to admit the delete because a
        serving holder still holds the lease. Do steps 1 and 2 first, then run the same command again.
+   - `remote_unavailable` also exits 75: blockmaster or the filer was not reached, or no object was removed for
+     `--timeout` (120 s by default). Part of the volume may already be deleted. Run the same command, with the same
+     request id, when they answer.
    - The delete removes the volume's data and snapshots. A small tombstone stays (`HEAD`, `VOLUME` and empty
      directories under `/swblock/chunks/v2-<id8>/`). Do not remove it. In v1.1.x a deleted volume's id is not
      reusable: create the replacement under a new name. Name reuse is not in v1.2 either: a deleted name stays taken.
@@ -1403,7 +1407,7 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
 | `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | Proven unsent failure, or a definite server answer that permits retry: exit 75. A possibly admitted failure is `outcome_unknown`, exit 3 (incomplete verify: 1); a non-retryable typed `remote_unavailable` exits 1. | Restore connectivity. For an unknown answer, replay the original request id or poll/read the original operation; never start another non-idempotent operation. |
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
-| `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
+| `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. The answer's `retryable` field says which case applies: `true` (exit 75) means nothing serves the volume and only the old lease has to run out, before or after the delete is admitted; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
 | `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
 | `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
 | `remote_full` | cuts, snapshots | The chunk store has no space, including when the cut also exhausts its progress window. | Add capacity, then retry. What is not yet in the store: see [What is not yet in the store](#what-is-not-yet-in-the-store). |
@@ -1662,7 +1666,9 @@ says which case applies:
 - `retryable: false`, exit 1, `stop the volume first`: blockmaster did not admit the delete, and nothing was
   persisted. If the holder still serves, stop it first (section 6, steps 1 and 2). If you already stopped it with a
   signal, this is the same wait: keep it stopped.
-- `retryable: true`, exit 75: the delete is admitted, and its final lease barrier has not passed yet.
+- `retryable: true`, exit 75: nothing serves the volume, and only the old lease has to run out. Either blockmaster
+  saw the holder stop cleanly and has not admitted the delete yet, or the delete is admitted and its final lease
+  barrier has not passed.
 
 **What you do:** keep the holder stopped, and disable its unit so it cannot restart: a restarted holder renews the
 lease and moves `<T>` later. Do not start or move the volume while you wait. At or after `<T>`, run the same command
