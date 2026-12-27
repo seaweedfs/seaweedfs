@@ -1,10 +1,12 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -36,6 +38,15 @@ func (c *commandS3BucketFiler) Help() string {
 	filer serves the bucket, and changes reach the other ones a moment later. An
 	owner serves it alone, and two other filers have copies to take over.
 
+	s3.bucket.filer -assign=auto                             # the master chooses owners, by default it does not
+	s3.bucket.filer -bucket=<bucket_name> -assign=auto|never|default
+
+	With auto, a bucket gets the least loaded filer as its owner a minute after it
+	was first used. It takes three or more filers, all with leveldb3. A bucket with
+	more requests than one filer should serve, or with much metadata, is left
+	without an owner. The master never takes an owner away. A bucket that is given
+	to a filer here is set to never.
+
 	A bucket moves while it is in use. The new owner first copies what it does not
 	have. The move goes on if this command is stopped.
 `
@@ -49,18 +60,31 @@ func (c *commandS3BucketFiler) Do(args []string, commandEnv *CommandEnv, writer 
 	bucketCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	bucket := bucketCommand.String("bucket", "", "bucket name")
 	filer := bucketCommand.String("filer", "", "the filer that should own the bucket")
+	assign := bucketCommand.String("assign", "", "auto, never or default: whether the master chooses the owner, of all buckets if none is given")
 	if err = bucketCommand.Parse(args); err != nil {
 		return err
+	}
+	if *assign != "" {
+		if *filer != "" {
+			return fmt.Errorf("either -filer or -assign")
+		}
+		if *assign == "default" {
+			*assign = ""
+		}
+		return c.setAssignment(commandEnv, *bucket, *assign)
 	}
 	if *bucket == "" && *filer != "" {
 		return fmt.Errorf("-filer needs a -bucket")
 	}
 
-	shards, err := c.lookup(commandEnv, *bucket)
+	shards, assignments, err := c.lookup(commandEnv, *bucket)
 	if err != nil {
 		return err
 	}
 	if *filer == "" {
+		for _, name := range slices.Sorted(maps.Keys(assignments)) {
+			fmt.Fprintf(writer, "assign %s: %s\n", cmp.Or(name, "by default"), assignments[name])
+		}
 		for _, shard := range shards {
 			printBucketShard(writer, shard)
 		}
@@ -70,6 +94,11 @@ func (c *commandS3BucketFiler) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
+	if cmp.Or(assignments[*bucket], assignments[""]) == "auto" {
+		if err = c.setAssignment(commandEnv, *bucket, "never"); err != nil {
+			return err
+		}
+	}
 	to := pb.ServerAddress(*filer)
 	if len(shards) == 0 {
 		if err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -131,17 +160,24 @@ func printBucketShard(writer io.Writer, shard *master_pb.BucketShard) {
 	fmt.Fprintln(writer)
 }
 
-func (c *commandS3BucketFiler) lookup(commandEnv *CommandEnv, bucket string) (shards []*master_pb.BucketShard, err error) {
+func (c *commandS3BucketFiler) setAssignment(commandEnv *CommandEnv, bucket, assignment string) error {
+	return commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
+		_, err := client.SetBucketAssignment(context.Background(), &master_pb.SetBucketAssignmentRequest{FilerGroup: *commandEnv.option.FilerGroup, Bucket: bucket, Assignment: assignment})
+		return err
+	})
+}
+
+func (c *commandS3BucketFiler) lookup(commandEnv *CommandEnv, bucket string) (shards []*master_pb.BucketShard, assignments map[string]string, err error) {
 	request := &master_pb.LookupBucketShardRequest{FilerGroup: *commandEnv.option.FilerGroup}
 	if bucket != "" {
 		request.Buckets = []string{bucket}
 	}
 	err = commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
 		resp, err := client.LookupBucketShard(context.Background(), request)
-		shards = resp.GetShards()
+		shards, assignments = resp.GetShards(), resp.GetAssignments()
 		return err
 	})
-	return shards, err
+	return shards, assignments, err
 }
 
 func (c *commandS3BucketFiler) update(commandEnv *CommandEnv, shard *master_pb.BucketShard) error {
@@ -157,7 +193,7 @@ func (c *commandS3BucketFiler) update(commandEnv *CommandEnv, shard *master_pb.B
 // await returns once to serves the bucket.
 func (c *commandS3BucketFiler) await(commandEnv *CommandEnv, writer io.Writer, bucket string, to pb.ServerAddress) error {
 	for reported := time.Now(); ; time.Sleep(200 * time.Millisecond) {
-		shards, err := c.lookup(commandEnv, bucket)
+		shards, _, err := c.lookup(commandEnv, bucket)
 		if err != nil {
 			return err
 		}
@@ -184,7 +220,7 @@ func (c *commandS3BucketFiler) await(commandEnv *CommandEnv, writer io.Writer, b
 // former owner has all of it and stays one.
 func (c *commandS3BucketFiler) dropCopies(commandEnv *CommandEnv, writer io.Writer, bucket, former string, count int) error {
 	for range 5 {
-		shards, err := c.lookup(commandEnv, bucket)
+		shards, _, err := c.lookup(commandEnv, bucket)
 		if err != nil || len(shards) == 0 || len(shards[0].Copies) <= count {
 			return err
 		}
