@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -221,5 +222,11 @@ func TestFetchLeavesSubjectNamedTopicsUnconfigured(t *testing.T) {
 	}
 	if broker.brokerLookups != 0 {
 		t.Errorf("fetch went to the broker %d times to configure the topic", broker.brokerLookups)
+	}
+
+	// the first produce after a restart still registers its key and value schemas; the mock stores nothing
+	h.produceSchemaBasedRecord(context.Background(), "total-value", 0, []byte{0, 0, 0, 0, 3, 2, 'a'}, []byte{0, 0, 0, 0, 2, 2, 'a'})
+	if broker.brokerLookups != 2 {
+		t.Errorf("produce went to the broker %d times to register the key and value schemas, want 2", broker.brokerLookups)
 	}
 }

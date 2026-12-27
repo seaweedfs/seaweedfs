@@ -1029,10 +1029,10 @@ func (h *Handler) recordLatestSchema(topicName string, latestID uint32, isKey bo
 	}
 	config := h.topicSchemaConfigs[topicName]
 	if isKey {
-		config.KeySchemaID, config.KeySchemaFormat, config.HasKeySchema = latest.ID, latest.Format, true
+		config.KeySchemaID, config.KeySchemaFormat, config.HasKeySchema, config.keyFromRegistry = latest.ID, latest.Format, true, true
 		return
 	}
-	config.ValueSchemaID, config.ValueSchemaFormat = latest.ID, latest.Format
+	config.ValueSchemaID, config.ValueSchemaFormat, config.valueFromRegistry = latest.ID, latest.Format, true
 }
 
 // ensureTopicKeySchemaFromLatestSchema ensures topic configuration is updated when key schema is retrieved

@@ -250,6 +250,9 @@ type TopicSchemaConfig struct {
 	KeySchemaID     uint32
 	KeySchemaFormat schema.Format
 	HasKeySchema    bool // indicates if key schema is configured
+
+	// the ID is the registry's latest, recorded by a Fetch: the next produce still registers its schema
+	valueFromRegistry, keyFromRegistry bool
 }
 
 // Legacy accessors for backward compatibility
