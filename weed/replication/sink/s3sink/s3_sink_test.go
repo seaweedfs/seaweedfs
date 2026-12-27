@@ -166,7 +166,7 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 		"stored headers": {stored: sent, want: sent},
 		"none stored":    {},
 		"one too long": {
-			stored: map[string]string{"Content-Encoding": "gzip", "Content-Disposition": strings.Repeat("x", maxMetadataSize-60)},
+			stored: map[string]string{"Content-Encoding": "gzip", "Content-Disposition": strings.Repeat("x", maxMetadataSize-30)},
 			want:   map[string]string{"Content-Encoding": "gzip"},
 		},
 		"unusable": {stored: map[string]string{"Content-Disposition": "a\r\nb", "Expires": "tomorrow"}},

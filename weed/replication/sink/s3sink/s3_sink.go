@@ -218,15 +218,19 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
-	// the content type and Expires count as well
-	budget := maxMetadataSize - len("Content-Type"+entry.Attributes.Mime) - len("Expires"+http.TimeFormat)
-	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
-	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
-	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
-	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition", &budget)
+	// S3 takes 2 KB of these headers, with the content type and Expires
+	budget := maxMetadataSize
+	if entry.Attributes.Mime != "" {
+		budget -= len("Content-Type" + entry.Attributes.Mime)
+	}
 	if expires, parseErr := http.ParseTime(string(entry.Extended["Expires"])); parseErr == nil {
+		budget -= len("Expires" + http.TimeFormat)
 		uploadInput.Expires = aws.Time(expires)
 	}
+	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
+	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
+	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
+	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition", &budget)
 	metadata := toMetadata(entry.Extended)
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
