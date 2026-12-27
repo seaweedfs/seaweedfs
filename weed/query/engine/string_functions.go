@@ -240,13 +240,13 @@ func (e *SQLEngine) Position(substring, value *schema_pb.Value) (*schema_pb.Valu
 	} else {
 		// Only a match that starts and ends on character boundaries counts,
 		// so a needle cannot match the middle of a multi-byte character.
-		offset := 0
-		for i, unit := range textUnits(value, str) {
-			if strings.HasPrefix(str[offset:], substr) && isUnitBoundary(str, offset+len(substr)) {
-				pos = i + 1
+		for offset, i := 0, 1; offset < len(str); i++ {
+			if strings.HasPrefix(str[offset:], substr) && endsOnBoundary(str[offset:], len(substr)) {
+				pos = i
 				break
 			}
-			offset += len(unit)
+			_, size := utf8.DecodeRuneInString(str[offset:])
+			offset += size
 		}
 		if pos == 0 && substr == "" {
 			pos = 1
@@ -359,20 +359,16 @@ func textLength(value *schema_pb.Value, str string) int {
 	return utf8.RuneCountInString(str)
 }
 
-// isUnitBoundary reports whether byte offset i of text str falls between two
-// of its characters, counting each invalid UTF-8 byte as one character.
-func isUnitBoundary(str string, i int) bool {
-	for offset := 0; offset < i; {
+// endsOnBoundary reports whether byte offset n of text str, which starts on a
+// character boundary, falls between two characters, counting each invalid
+// UTF-8 byte as one character. It decodes only the first n bytes.
+func endsOnBoundary(str string, n int) bool {
+	offset := 0
+	for offset < n {
 		_, size := utf8.DecodeRuneInString(str[offset:])
 		offset += size
-		if offset == i {
-			return true
-		}
-		if offset > i {
-			return false
-		}
 	}
-	return true
+	return offset == n
 }
 
 // textUnits splits str into the units the string functions count and slice:
