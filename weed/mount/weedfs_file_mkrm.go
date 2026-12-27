@@ -686,6 +686,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 			TtlSec:   wfs.option.TtlSec,
 			Rdev:     rdev,
 			Inode:    inode,
+			Indexed:  wfs.indexesInodes(context.Background()),
 		},
 	}
 

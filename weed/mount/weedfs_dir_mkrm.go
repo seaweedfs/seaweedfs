@@ -65,6 +65,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 			Uid:      in.Uid,
 			Gid:      in.Gid,
 			Inode:    inode,
+			Indexed:  wfs.indexesInodes(context.Background()),
 		},
 	}
 

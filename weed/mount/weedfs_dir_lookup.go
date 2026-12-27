@@ -81,6 +81,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		}
 	} else {
 		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true)
+		wfs.indexInode(ctx, fullFilePath, localEntry)
 	}
 
 	fh, open := wfs.fhMap.FindFileHandle(inode)
@@ -156,7 +157,7 @@ func (wfs *WFS) resolveDotName(ctx context.Context, nodeId uint64, name string) 
 	if code != fuse.OK {
 		forgotten, found := wfs.inodeToPath.GetForgottenPath(nodeId)
 		if !found {
-			if forgotten, code = wfs.exportedHandles.GetPath(ctx, nodeId, util.FullPath(wfs.option.FilerMountRootPath)); code != fuse.OK {
+			if forgotten, code = wfs.exportedPath(ctx, nodeId); code != fuse.OK {
 				return "", 0, code
 			}
 		}

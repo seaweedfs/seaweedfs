@@ -220,6 +220,7 @@ type WFS struct {
 	concurrentCopiersSem  chan struct{}
 	inodeToPath           *InodeToPath
 	exportedHandles       *exportedHandles
+	inodeIndexer          *inodeIndexer
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	listedNames           listedNames
@@ -458,6 +459,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.NfsExport {
 		wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
 		wfs.exportedHandles = wfs.newExportedHandles()
+		wfs.inodeIndexer = &inodeIndexer{send: wfs.sendInodesToIndex}
 	}
 
 	if option.AccessReport {
