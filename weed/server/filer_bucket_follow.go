@@ -62,6 +62,7 @@ func (fs *FilerServer) followBucketOwners(ctx context.Context) {
 	var following sync.Map
 	copies := make(chan struct{}, concurrentBucketCopies)
 	for !fs.isLeaving.Load() {
+		changed := fs.bucketShards.changedChan()
 		for owner := range fs.bucketShards.copiesByOwner(fs.option.Host) {
 			if _, found := following.LoadOrStore(owner, true); found {
 				continue
@@ -79,6 +80,7 @@ func (fs *FilerServer) followBucketOwners(ctx context.Context) {
 				glog.V(0).Infof("follow the buckets of %s: %v", owner, err)
 				select {
 				case <-ctx.Done():
+				case <-changed: // it may have got a bucket
 				case <-time.After(wait):
 				}
 			}()
@@ -86,6 +88,7 @@ func (fs *FilerServer) followBucketOwners(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-changed:
 		case <-ticker.C:
 		}
 	}
@@ -117,6 +120,7 @@ func (fs *FilerServer) followBucketOwner(ctx context.Context, store bucketLogSto
 		ticker := time.NewTicker(bucketCopiesInterval)
 		defer ticker.Stop()
 		for {
+			changed := fs.bucketShards.changedChan()
 			buckets := fs.bucketShards.copiesByOwner(fs.option.Host)[owner]
 			if len(buckets) == 0 || fs.isLeaving.Load() {
 				return nil
@@ -129,6 +133,7 @@ func (fs *FilerServer) followBucketOwner(ctx context.Context, store bucketLogSto
 			select {
 			case err = <-received:
 				return err
+			case <-changed:
 			case <-ticker.C:
 			}
 		}
@@ -185,6 +190,7 @@ func (f *ownerFollower) receive(ctx context.Context, running *sync.WaitGroup) er
 		case db == nil:
 		case resp.Refused:
 			f.stop(resp.Bucket)
+			go f.fs.renewBucketLease(ctx) // it may have a new owner
 		case resp.CopyFirst:
 			f.mu.Lock()
 			f.copying[resp.Bucket] = true

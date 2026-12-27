@@ -138,6 +138,9 @@ func (fs *FilerServer) handOver(ctx context.Context, bucket string, to pb.Server
 		glog.V(0).Infof("bucket %s goes to %s while requests still run", bucket, to)
 	}
 	waitFor(ctx, time.Second, func() bool { return fs.bucketCopies.deletions.isStored(bucket) })
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	db.FollowLog() // no change after this one
 	isOver := false
 	defer func() {
@@ -202,8 +205,22 @@ func (fs *FilerServer) handOver(ctx context.Context, bucket string, to pb.Server
 			now, _, _ := fs.bucketShards.get(bucket)
 			return !fs.option.Host.Equals(pb.ServerAddress(now.GetOwner()))
 		})
+		fs.bucketCopies.refuseCopies(bucket)
 		glog.V(0).Infof("bucket %s has gone to %s", bucket, to)
 		return nil
+	}
+}
+
+// refuseCopies has the copies look for the new owner at once. What it changes
+// before they follow is lost if it dies.
+func (c *bucketCopies) refuseCopies(bucket string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for s := range c.streams {
+		if _, follows := s.sent[bucket]; follows {
+			s.pending[bucket] = true
+			s.notify()
+		}
 	}
 }
 
@@ -224,6 +241,17 @@ func (c *bucketCopies) isFollowedBy(filer pb.ServerAddress) bool {
 		}
 	}
 	return false
+}
+
+// followedCopy returns the first of copies, from start on, that follows this
+// filer now.
+func (c *bucketCopies) followedCopy(copies []string, start int) (pb.ServerAddress, bool) {
+	for k := range copies {
+		if filer := pb.ServerAddress(copies[(start+k)%len(copies)]); c.isFollowedBy(filer) {
+			return filer, true
+		}
+	}
+	return "", false
 }
 
 func (t *bucketShardTable) ownedBy(filer pb.ServerAddress) (owned []*master_pb.BucketShard) {
@@ -257,7 +285,8 @@ func (fs *FilerServer) handOverAll(ctx context.Context) (found bool) {
 	var running sync.WaitGroup
 	slots := make(chan struct{}, concurrentHandovers)
 	for i, shard := range fs.bucketShards.ownedBy(fs.option.Host) {
-		if len(shard.UpToDate) == 0 {
+		to, isFollowed := fs.bucketCopies.followedCopy(shard.UpToDate, i)
+		if !isFollowed {
 			continue
 		}
 		found = true
@@ -269,7 +298,6 @@ func (fs *FilerServer) handOverAll(ctx context.Context) (found bool) {
 			if home == "" {
 				home = shard.Owner
 			}
-			to := pb.ServerAddress(shard.UpToDate[i%len(shard.UpToDate)])
 			if to.Equals(pb.ServerAddress(home)) {
 				home = ""
 			}

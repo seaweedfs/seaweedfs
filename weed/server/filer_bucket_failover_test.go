@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -65,15 +67,17 @@ func TestCopyWithTheMostTakesOver(t *testing.T) {
 	require.Zero(t, shards(first))
 	require.Equal(t, 1, shards(behind))
 	for range 2 {
-		behind.takeOver(t.Context(), behind.bucketShards.lapsedCopies(behind.option.Host)[string(first.option.Host)], false)
+		behind.takeOver(t.Context(), behind.bucketShards.lapsedCopies(behind.option.Host)[string(first.option.Host)], false, map[string]bool{})
 		require.Equal(t, string(first.option.Host), owner(), "another copy has more")
 	}
 
 	// while the one with more does not answer, the other one waits for some time
 	ahead.isLeaving.Store(true)
 	lapsed := behind.bucketShards.lapsedCopies(behind.option.Host)[string(first.option.Host)]
-	behind.takeOver(t.Context(), lapsed, true)
+	silent := map[string]bool{}
+	behind.takeOver(t.Context(), lapsed, true, silent)
 	require.Equal(t, string(first.option.Host), owner())
+	require.Equal(t, map[string]bool{string(ahead.option.Host): true}, silent, "it is not asked again in this round")
 	ahead.isLeaving.Store(false)
 
 	go behind.takeOverBuckets(behind.masterCtx)
@@ -102,6 +106,18 @@ func TestCopyWithTheMostTakesOver(t *testing.T) {
 	master.mu.Unlock()
 	lapse(string(ahead.option.Host))
 	lapsed = behind.bucketShards.lapsedCopies(behind.option.Host)[string(ahead.option.Host)]
-	behind.takeOver(t.Context(), lapsed, false)
+	behind.takeOver(t.Context(), lapsed, false, map[string]bool{})
 	require.Equal(t, string(behind.option.Host), owner())
+}
+
+func TestCopyWithoutALeaseDoesNotAnswer(t *testing.T) {
+	master := &shardMaster{leaseMs: 10_000}
+	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+	ask := func() error {
+		_, err := fs.LookupBucketLogs(t.Context(), &filer_pb.LookupBucketLogsRequest{Buckets: []string{"b"}})
+		return err
+	}
+	require.Equal(t, codes.Unavailable, status.Code(ask()), "it can not take over")
+	require.NoError(t, fs.renewBucketLease(t.Context()))
+	require.NoError(t, ask())
 }
