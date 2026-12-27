@@ -28,6 +28,8 @@ type BucketShard struct {
 	UpToDate []string `json:"upToDate,omitempty"` // the copies that may take over
 	Home     string   `json:"home,omitempty"`     // the copy that gets the bucket back once it is up to date
 	Starting bool     `json:"starting,omitempty"` // the first owner does not have all changes yet
+	// TakenFrom is the owner before, if the bucket was taken over from it.
+	TakenFrom string `json:"takenFrom,omitempty"`
 }
 
 const (

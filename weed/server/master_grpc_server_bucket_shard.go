@@ -189,6 +189,11 @@ func (ms *MasterServer) updateBucketShard(ctx context.Context, req *master_pb.Up
 		next.Copies = ms.chooseBucketCopies(next.FilerGroup, next.Owner, nil, nil)
 	}
 	next.Starting = next.Owner != "" && (!found || current.Starting && (req.Shard.GetStarting() || !isOwner || !keepsOwner))
+	if keepsOwner {
+		next.TakenFrom = current.TakenFrom
+	} else if next.Owner != "" && !isOwner {
+		next.TakenFrom = current.Owner
+	}
 	tableVersion, err := ms.Topo.BucketShards.Check(next, req.Force)
 	if errors.Is(err, topology.ErrBucketShardChanged) {
 		return &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(current), Conflict: true}, nil
@@ -418,5 +423,7 @@ func toBucketShardPb(s topology.BucketShard) *master_pb.BucketShard {
 		UpToDate: s.UpToDate,
 		Home:     s.Home,
 		Starting: s.Starting,
+
+		TakenFrom: s.TakenFrom,
 	}
 }
