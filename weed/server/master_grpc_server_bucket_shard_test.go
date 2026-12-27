@@ -155,6 +155,7 @@ func TestChooseBucketCopies(t *testing.T) {
 		{"a second data center", map[string]string{"a2:8888": "/r1", "a3:8888": "/r2", "b1:8888": "b/r1", "c1:8888": "c/r1"}, "", "", []string{"a3:8888", "b1:8888"}},
 		{"no other one in the data center", map[string]string{"b1:8888": "b/r1", "b2:8888": "b/r2", "c1:8888": "c/r1"}, "", "", []string{"b1:8888", "c1:8888"}},
 		{"another store", map[string]string{"a2:8888": "/", "a3:8888": "/"}, "a2:8888", "", []string{"a3:8888"}},
+		{"the owner on another store", map[string]string{"a2:8888": "/", "a3:8888": "/"}, owner, "", nil},
 		{"alone", nil, "", "", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -165,6 +166,7 @@ func TestChooseBucketCopies(t *testing.T) {
 			}
 			ms.bucketLeases.lead(1)
 			add(owner, "/r1")
+			ms.bucketLeases.heard(&master_pb.LeaseBucketShardsRequest{Filer: owner, HasBucketLogs: owner != test.noLogs})
 			for filer, place := range test.filers {
 				add(filer, place)
 				ms.bucketLeases.heard(&master_pb.LeaseBucketShardsRequest{Filer: filer, HasBucketLogs: filer != test.noLogs})

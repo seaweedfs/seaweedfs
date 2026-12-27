@@ -253,9 +253,11 @@ func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string) (copies []s
 	var chosen, others []*cluster.ClusterNode
 	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(filerGroup), cluster.FilerType) {
 		known := ms.bucketLeases.known(filerGroup, string(node.Address))
-		if topology.FilerKey(string(node.Address)) == topology.FilerKey(owner) {
+		switch {
+		case known != nil && !known.HasBucketLogs:
+		case topology.FilerKey(string(node.Address)) == topology.FilerKey(owner):
 			chosen = append(chosen, node)
-		} else if known != nil && known.HasBucketLogs {
+		case known != nil:
 			others = append(others, node)
 		}
 	}
