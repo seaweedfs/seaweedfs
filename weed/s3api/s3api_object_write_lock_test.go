@@ -66,7 +66,7 @@ func TestObjectWriteLockHandsOffAtRelease(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lock := lc.NewShortLivedLock("s3.object.write:/buckets/b/k", "s3api-1")
+			lock := lc.NewShortLivedLock("s3.object.write:/buckets/b/k", "s3api-1", objectWriteLockTTL)
 			if lock == nil {
 				t.Error("lock not acquired")
 				return

@@ -213,20 +213,21 @@ type LiveLock struct {
 	contended           int             // "already owned" answers during this acquisition
 }
 
-// NewShortLivedLock creates a lock with a 5-second duration.
+// NewShortLivedLock creates a lock that lasts for lockTTL unless it is
+// released before; it is not renewed.
 // It returns nil when the lock cannot be acquired because no lock server
 // exists; ordinary contention is still waited out.
-func (lc *LockClient) NewShortLivedLock(key string, owner string) (lock *LiveLock) {
+func (lc *LockClient) NewShortLivedLock(key string, owner string, lockTTL time.Duration) (lock *LiveLock) {
 	lock = &LiveLock{
 		key:            key,
 		hostFiler:      lc.hostForKey(key),
 		cancelCh:       make(chan struct{}),
-		expireAtNs:     time.Now().Add(5 * time.Second).UnixNano(),
+		expireAtNs:     time.Now().Add(lockTTL).UnixNano(),
 		grpcDialOption: lc.grpcDialOption,
 		self:           owner,
 		lc:             lc,
 	}
-	if err := lock.retryUntilLocked(context.Background(), 5*time.Second, 0); err != nil {
+	if err := lock.retryUntilLocked(context.Background(), lockTTL, 0); err != nil {
 		glog.Warningf("create lock %s: %v", key, err)
 		return nil
 	}
