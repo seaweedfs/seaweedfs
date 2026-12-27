@@ -70,7 +70,7 @@ func runDownload(cmd *Command, args []string) bool {
 	return true
 }
 
-func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId, saveDir string) (err error) {
+func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId, saveDir string) error {
 	fileUrl, _, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
 	if lookupError != nil {
 		return lookupError
@@ -89,24 +89,11 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 		isFileList = true
 		filename = filename[0 : len(filename)-len("-list")]
 	}
-	// a failed download leaves an earlier file at dest as it was
-	dest := path.Join(saveDir, filename)
-	tmp := fmt.Sprintf("%s.%d.tmp", dest, os.Getpid())
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	f, err := os.OpenFile(path.Join(saveDir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-		if err == nil {
-			err = os.Rename(tmp, dest)
-		}
-		if err != nil {
-			os.Remove(tmp)
-		}
-	}()
+	defer f.Close()
 	if isFileList {
 		content, err := io.ReadAll(rc.Body)
 		if err != nil {
