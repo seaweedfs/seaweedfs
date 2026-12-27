@@ -118,7 +118,8 @@ func Route(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, now tim
 		if isVersionFileWrite(ev.NewEntry) {
 			matches = routeVersionFileExpiration(snap, ev, keys)
 		}
-		if hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpiredDeleteMarker) {
+		if hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpiredDeleteMarker) ||
+			hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpirationDays) {
 			matches = append(matches, routeSoleSurvivorMarker(ctx, snap, ev, keys, lister)...)
 		}
 		return matches
@@ -590,7 +591,7 @@ func routeVersionFileExpiration(snap *engine.Snapshot, ev *reader.Event, keys []
 	return matches
 }
 
-// routeSoleSurvivorMarker emits an EXP_DM Match against the LOGICAL key
+// routeSoleSurvivorMarker emits an EXP_DM or Expiration Days Match against the LOGICAL key
 // (so the dispatcher can call deleteSpecificObjectVersion) with the
 // marker's version_id. Handles two events: a marker create (the new
 // entry IS the marker) and a noncurrent hard-delete that leaves the
@@ -646,7 +647,7 @@ func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *rea
 	identity := BuildIdentityFromEntry(entry)
 	var matches []Match
 	for _, key := range keys {
-		if key.ActionKind != s3lifecycle.ActionKindExpiredDeleteMarker {
+		if key.ActionKind != s3lifecycle.ActionKindExpiredDeleteMarker && key.ActionKind != s3lifecycle.ActionKindExpirationDays {
 			continue
 		}
 		action := snap.Action(key)
