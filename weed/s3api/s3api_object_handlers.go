@@ -924,6 +924,8 @@ func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *
 		s3a.writeAnonymousAwareNotFound(w, r, bucket, code)
 		return
 	}
+	_, object := s3_constants.GetBucketAndObject(r)
+	glog.Errorf("%s: failed to get latest version for %s/%s: %v", r.Method, bucket, object, err)
 	s3err.WriteErrorResponse(w, r, code)
 }
 
@@ -1056,10 +1058,14 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	if versioningConfigured {
 		// Handle versioned GET - check if specific version requested
 
+		// Serve the version the conditional headers were checked against
+		entry = result.Entry
 		if versionId != "" {
 			// Request for specific version - must look in .versions directory
 			glog.V(3).Infof("GetObject: requesting specific version %s for %s/%s", versionId, bucket, object)
-			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
+			if entry == nil {
+				entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
+			}
 			if err != nil {
 				if versionId == "null" && errors.Is(err, filer_pb.ErrNotFound) {
 					marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
@@ -1083,62 +1089,17 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			}
 			targetVersionId = versionId
 		} else {
-			// Request for latest version - OPTIMIZATION:
-			// Check if .versions/ directory exists quickly (no retries) to decide path
-			// - If .versions/ exists: real versions available, use getLatestObjectVersion
-			// - If .versions/ doesn't exist (ErrNotFound): only null version at regular path, use it directly
-			// - If transient error: fall back to getLatestObjectVersion which has retry logic
-			bucketDir := s3a.bucketDir(bucket)
-			normalizedObject := s3_constants.NormalizeObjectKey(object)
-			versionsDir := normalizedObject + s3_constants.VersionsFolder
-
-			// Quick check (no retries) for .versions/ directory
-			versionsEntry, versionsErr := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsDir)
-
-			if versionsErr == nil && versionsEntry != nil {
-				// .versions/ exists, meaning real versions are stored there
-				// Use getLatestObjectVersion which will properly find the newest version
+			if entry == nil {
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
-				if err != nil {
-					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeLatestVersionLookupError(w, r, bucket, err)
-					return
-				}
-			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
-				// .versions/ doesn't exist (confirmed not found), check regular path for null version
-				regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-				// A physical parent or bare-key object is not a trailing-slash null marker.
-				if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
-					// Found object at regular path - this is the null version
-					entry = regularEntry
-					targetVersionId = "null"
-				} else {
-					// No object at regular path either - object doesn't exist
-					glog.V(3).Infof("GetObject: object not found at regular path or .versions for %s/%s", bucket, object)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
-					return
-				}
-			} else {
-				// Transient error checking .versions/, fall back to getLatestObjectVersion with retries
-				glog.V(2).Infof("GetObject: transient error checking .versions for %s/%s: %v, falling back to getLatestObjectVersion", bucket, object, versionsErr)
-				entry, err = s3a.getLatestObjectVersion(bucket, object)
-				if err != nil {
-					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeLatestVersionLookupError(w, r, bucket, err)
-					return
-				}
 			}
-			// Extract version ID if not already set
+			if err != nil {
+				s3a.writeLatestVersionLookupError(w, r, bucket, err)
+				return
+			}
+			targetVersionId = string(entry.Extended[s3_constants.ExtVersionIdKey])
+			// If no version ID found in entry, this is a pre-versioning object
 			if targetVersionId == "" {
-				if entry.Extended != nil {
-					if versionIdBytes, exists := entry.Extended[s3_constants.ExtVersionIdKey]; exists {
-						targetVersionId = string(versionIdBytes)
-					}
-				}
-				// If no version ID found in entry, this is a pre-versioning object
-				if targetVersionId == "" {
-					targetVersionId = "null"
-				}
+				targetVersionId = "null"
 			}
 		}
 
@@ -2831,10 +2792,14 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	if versioningConfigured {
 		// Handle versioned HEAD - all versions are stored in .versions directory
 
+		// Serve the version the conditional headers were checked against
+		entry = result.Entry
 		if versionId != "" {
 			// Request for specific version
 			glog.V(2).Infof("HeadObject: requesting specific version %s for %s/%s", versionId, bucket, object)
-			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
+			if entry == nil {
+				entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
+			}
 			if err != nil {
 				if versionId == "null" && errors.Is(err, filer_pb.ErrNotFound) {
 					marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
@@ -2858,62 +2823,17 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 			}
 			targetVersionId = versionId
 		} else {
-			// Request for latest version - OPTIMIZATION:
-			// Check if .versions/ directory exists quickly (no retries) to decide path
-			// - If .versions/ exists: real versions available, use getLatestObjectVersion
-			// - If .versions/ doesn't exist (ErrNotFound): only null version at regular path, use it directly
-			// - If transient error: fall back to getLatestObjectVersion which has retry logic
-			bucketDir := s3a.bucketDir(bucket)
-			normalizedObject := s3_constants.NormalizeObjectKey(object)
-			versionsDir := normalizedObject + s3_constants.VersionsFolder
-
-			// Quick check (no retries) for .versions/ directory
-			versionsEntry, versionsErr := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsDir)
-
-			if versionsErr == nil && versionsEntry != nil {
-				// .versions/ exists, meaning real versions are stored there
-				// Use getLatestObjectVersion which will properly find the newest version
+			if entry == nil {
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
-				if err != nil {
-					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeLatestVersionLookupError(w, r, bucket, err)
-					return
-				}
-			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
-				// .versions/ doesn't exist (confirmed not found), check regular path for null version
-				regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-				// A physical parent or bare-key object is not a trailing-slash null marker.
-				if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
-					// Found object at regular path - this is the null version
-					entry = regularEntry
-					targetVersionId = "null"
-				} else {
-					// No object at regular path either - object doesn't exist
-					glog.V(3).Infof("HeadObject: object not found at regular path or .versions for %s/%s", bucket, object)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
-					return
-				}
-			} else {
-				// Transient error checking .versions/, fall back to getLatestObjectVersion with retries
-				glog.V(2).Infof("HeadObject: transient error checking .versions for %s/%s: %v, falling back to getLatestObjectVersion", bucket, object, versionsErr)
-				entry, err = s3a.getLatestObjectVersion(bucket, object)
-				if err != nil {
-					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeLatestVersionLookupError(w, r, bucket, err)
-					return
-				}
 			}
-			// Extract version ID if not already set
+			if err != nil {
+				s3a.writeLatestVersionLookupError(w, r, bucket, err)
+				return
+			}
+			targetVersionId = string(entry.Extended[s3_constants.ExtVersionIdKey])
+			// If no version ID found in entry, this is a pre-versioning object
 			if targetVersionId == "" {
-				if entry.Extended != nil {
-					if versionIdBytes, exists := entry.Extended[s3_constants.ExtVersionIdKey]; exists {
-						targetVersionId = string(versionIdBytes)
-					}
-				}
-				// If no version ID found in entry, this is a pre-versioning object
-				if targetVersionId == "" {
-					targetVersionId = "null"
-				}
+				targetVersionId = "null"
 			}
 		}
 
