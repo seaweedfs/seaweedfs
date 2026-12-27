@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -276,7 +277,7 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 		start := time.Now()
 		err := runIOProbe(disk.Dir)
 		// a full disk still serves reads, and -minFreeSpace stops the writes
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		if isDiskFull(err) {
 			err = nil
 		}
 		ch <- ioProbeResult{
@@ -379,6 +380,15 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 
 		state.mu.Unlock()
 	}
+}
+
+func isDiskFull(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return true
+	}
+	// Windows has its own numbers: ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL
+	var errno syscall.Errno
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 39 || errno == 112)
 }
 
 func runIOProbe(dir string) error {
