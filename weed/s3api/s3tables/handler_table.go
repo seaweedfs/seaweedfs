@@ -2470,9 +2470,9 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 
 // checkMetadataFile reads the file an UpdateTableMetadataLocation names and
 // returns its table UUID, writing the error response itself. It has to be
-// metadata of this table, in the table's metadata directory. A table that has
-// no metadata file yet takes the UUID of its first one, which its writer
-// generates.
+// metadata of this table, in the table's metadata directory. A table that
+// serves no metadata yet, neither a file nor a stored copy, takes the UUID of
+// its first file, which its writer generates.
 func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Request, target *updateTableTarget, metadataLocation string) (string, error) {
 	invalid := func(err error) (string, error) {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
@@ -2513,7 +2513,7 @@ func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Reque
 		return invalid(fmt.Errorf("the metadata at %s has no table-uuid", metadataLocation))
 	}
 	tableUUID := metadata.TableUUID().String()
-	if current.MetadataLocation != "" {
+	if current.MetadataLocation != "" || (current.Metadata != nil && len(current.Metadata.FullMetadata) > 0) {
 		recorded := RecordTableUUID(&filer_pb.Entry{Extended: map[string][]byte{ExtendedKeyMetadata: target.storedMetadata}})
 		if recorded != "" && !SameTableUUID(recorded, tableUUID) {
 			return invalid(fmt.Errorf("the metadata is of table %s, not %s", tableUUID, recorded))

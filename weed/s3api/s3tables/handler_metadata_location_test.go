@@ -249,6 +249,33 @@ func TestUpdateTableMetadataLocation(t *testing.T) {
 
 	status, resp = update(committed.VersionToken, next)
 	require.Equal(t, http.StatusOK, status, resp.Message)
+
+	// A table created with a schema serves a stored copy, and its UUID, before
+	// it has a file: the first file keeps that UUID and replaces the copy.
+	require.NoError(t, m.Execute(assignedCtx(), client, "CreateTable", &CreateTableRequest{
+		TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "typed", Format: FormatIceberg,
+		Metadata: &TableMetadata{Iceberg: &IcebergMetadata{Schema: IcebergSchema{Fields: []IcebergSchemaField{{Name: "id", Type: "long"}}}}},
+	}, nil, ""))
+	typed, err := runGetTable(t, m, fs, "ns", "typed")
+	require.NoError(t, err)
+	require.NotEmpty(t, typed.Metadata.FullMetadata)
+	served := uuid.MustParse(typed.Metadata.Iceberg.TableUUID)
+	commit := func(location string) (int, S3TablesError) {
+		return runHandler(t, m, fs.Client, "UpdateTableMetadataLocation", &UpdateTableRequest{
+			TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "typed",
+			VersionToken: typed.VersionToken, MetadataLocation: location,
+		})
+	}
+	status, resp = commit(put(typed.WarehouseLocation+"/metadata/00000-x.metadata.json", typed.WarehouseLocation, uuid.New()))
+	assert.Equal(t, http.StatusBadRequest, status, resp.Message)
+	typedFirst := put(typed.WarehouseLocation+"/metadata/00000-y.metadata.json", typed.WarehouseLocation, served)
+	status, resp = commit(typedFirst)
+	require.Equal(t, http.StatusOK, status, resp.Message)
+	typedCommitted, err := runGetTable(t, m, fs, "ns", "typed")
+	require.NoError(t, err)
+	assert.Equal(t, typedFirst, typedCommitted.MetadataLocation)
+	assert.Empty(t, typedCommitted.Metadata.FullMetadata, "a stored copy would be served in place of the file")
+	assert.Equal(t, served.String(), typedCommitted.Metadata.Iceberg.TableUUID)
 }
 
 // UpdateTableMetadataLocation is authorized as
