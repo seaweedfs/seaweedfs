@@ -350,7 +350,7 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 		value = weed_util.MaybeGzipData(value)
 	}
 
-	err = store.Write(ctx, db, [][]byte{key}, [][]byte{value})
+	err = store.Write(ctx, db, [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{value, nil})
 
 	if err != nil {
 		return fmt.Errorf("persisting %s : %w", entry.FullPath, err)
@@ -411,7 +411,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})
+	err = store.Write(ctx, db, [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{nil, nil})
 	if err != nil {
 		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
@@ -482,6 +482,9 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
+	if len(keys) > 0 {
+		keys = append(keys, leveldb_handle.ChangedDirKey(string(shortPath)))
+	}
 	err = store.Write(ctx, db, keys, make([][]byte, len(keys)))
 
 	if err != nil {

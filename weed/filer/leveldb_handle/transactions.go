@@ -139,7 +139,9 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 	defer db.commitMu.RUnlock()
 	batch := new(leveldb.Batch)
 	for i, key := range keys {
-		putOrDelete(batch, key, values[i])
+		if db.isForLog(key) {
+			putOrDelete(batch, key, values[i])
+		}
 	}
 	return db.writeLogged(batch, writeOptions(ctx))
 }
@@ -283,7 +285,9 @@ func (s *Transactions) CommitTransaction(ctx context.Context) error {
 	for _, run := range t.runs {
 		batch := new(leveldb.Batch)
 		for key, value := range run.writes {
-			putOrDelete(batch, []byte(key), value)
+			if run.db.isForLog([]byte(key)) {
+				putOrDelete(batch, []byte(key), value)
+			}
 		}
 		if err := run.db.writeLogged(batch, options); err != nil {
 			return fmt.Errorf("commit to %s: %w", run.db.name, err)

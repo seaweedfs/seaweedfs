@@ -28,6 +28,8 @@ var (
 	logBeganKey = []byte("\x00began")
 	// chunks to delete once the copies have the change that let go of them
 	deletionsPrefix = []byte("\x00del")
+	// only in records, which delete these to tell what their changes are of
+	changedDirPrefix = []byte("\x00dir")
 )
 
 const (
@@ -113,6 +115,22 @@ func (d *DB) setLog(term uint64, follows bool) {
 	d.commitMu.Lock()
 	defer d.commitMu.Unlock()
 	d.log.term, d.log.follows = term, follows
+}
+
+// ChangedDirKey is written, without a value, beside the changes in a directory.
+// Their own keys only have its hash.
+func ChangedDirKey(dir string) []byte {
+	return append(changedDirPrefix[:len(changedDirPrefix):len(changedDirPrefix)], dir...)
+}
+
+func ToChangedDir(key []byte) (dir string, found bool) {
+	name, found := bytes.CutPrefix(key, changedDirPrefix)
+	return string(name), found
+}
+
+// isForLog has commitMu held.
+func (d *DB) isForLog(key []byte) bool {
+	return d.log.term != 0 || !bytes.HasPrefix(key, changedDirPrefix)
 }
 
 // LastLog returns the last record without its changes, a zero one for none.
@@ -213,7 +231,11 @@ func (d *DB) writeNextRecord(wo *opt.WriteOptions, next func(last LogRecord) (Lo
 		}
 		batch := new(leveldb.Batch)
 		if len(record.Changes) > 0 {
-			if err := batch.Load(slices.Clip(record.Changes)); err != nil {
+			logged := new(leveldb.Batch)
+			if err := logged.Load(slices.Clip(record.Changes)); err != nil {
+				return fmt.Errorf("change %d: %w", record.Position, err)
+			}
+			if err := logged.Replay(storedChanges{batch}); err != nil {
 				return fmt.Errorf("change %d: %w", record.Position, err)
 			}
 		}
@@ -231,6 +253,17 @@ func (d *DB) writeNextRecord(wo *opt.WriteOptions, next func(last LogRecord) (Lo
 		return nil
 	})
 	return position, err
+}
+
+// storedChanges leaves out what is only for the log.
+type storedChanges struct {
+	*leveldb.Batch
+}
+
+func (s storedChanges) Delete(key []byte) {
+	if !bytes.HasPrefix(key, changedDirPrefix) {
+		s.Batch.Delete(key)
+	}
 }
 
 // ApplyLog makes the change of another DB's record here, and keeps the record.
