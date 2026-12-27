@@ -186,6 +186,17 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 		"Expires without the Cache-Control that was left out": {
 			stored: map[string]string{"Cache-Control": "no-store, max-age=soon", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
 		},
+		"legacy-cased keys": {
+			stored: map[string]string{"cache-control": "max-age=60", "content-language": "de", "expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+			want:   map[string]string{"Cache-Control": "max-age=60", "Content-Language": "de", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+		},
+		"canonical key wins over a legacy-cased one": {
+			stored: map[string]string{"Content-Language": "de", "content-language": "fr"},
+			want:   map[string]string{"Content-Language": "de"},
+		},
+		"Expires without the legacy-cased Cache-Control that was left out": {
+			stored: map[string]string{"cache-control": "no-store, max-age=soon", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+		},
 		"Expires over the limit": {
 			stored: map[string]string{"Content-Encoding": strings.Repeat("x", maxMetadataSize-len("Content-Encoding")-20), "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
 			want:   map[string]string{"Content-Encoding": strings.Repeat("x", maxMetadataSize-len("Content-Encoding")-20)},

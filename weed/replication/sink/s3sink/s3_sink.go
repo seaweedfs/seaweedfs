@@ -227,8 +227,9 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
 	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
 	// an Expires without its stored Cache-Control, such as no-store, would let caches keep the copy
-	_, hasCacheControl := entry.Extended["Cache-Control"]
-	if expires, parseErr := http.ParseTime(string(entry.Extended["Expires"])); parseErr == nil && (uploadInput.CacheControl != nil || !hasCacheControl) && len("Expires"+http.TimeFormat) <= budget {
+	_, hasCacheControl := storedValue(entry.Extended, "Cache-Control")
+	storedExpires, _ := storedValue(entry.Extended, "Expires")
+	if expires, parseErr := http.ParseTime(string(storedExpires)); parseErr == nil && (uploadInput.CacheControl != nil || !hasCacheControl) && len("Expires"+http.TimeFormat) <= budget {
 		budget -= len("Expires" + http.TimeFormat)
 		uploadInput.Expires = aws.Time(expires)
 	}
@@ -320,7 +321,7 @@ func buildTaggingString(extended map[string][]byte) string {
 // 2 KB of such headers, of which budget is what is left. A value that is not
 // printable ASCII can fail the request signature, so it is left out too.
 func storedHeader(extended map[string][]byte, name string, budget *int) *string {
-	value, found := extended[name]
+	value, found := storedValue(extended, name)
 	if name == "Content-Encoding" {
 		value = storedContentEncoding(value)
 		found = len(value) > 0
@@ -342,6 +343,22 @@ func storedHeader(extended map[string][]byte, name string, budget *int) *string 
 	}
 	*budget -= size
 	return aws.String(string(value))
+}
+
+// storedValue is extended[name], or else the value of the lowest key that
+// differs from name only in case, which older entries can carry.
+func storedValue(extended map[string][]byte, name string) ([]byte, bool) {
+	if value, found := extended[name]; found {
+		return value, true
+	}
+	key := ""
+	for k := range extended {
+		if strings.EqualFold(k, name) && (key == "" || k < key) {
+			key = k
+		}
+	}
+	value, found := extended[key]
+	return value, found && key != ""
 }
 
 // storedContentEncoding drops aws-chunked, which objects uploaded before the
