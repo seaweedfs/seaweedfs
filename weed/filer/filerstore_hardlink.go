@@ -248,6 +248,9 @@ func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId Hard
 }
 
 func (fsw *FilerStoreWrapper) writeLinkNames(ctx context.Context, hardLinkId HardLinkId, count int32) error {
+	if err := checkLinkHeld(ctx, hardLinkId); err != nil {
+		return err
+	}
 	value := make([]byte, 4)
 	util.Uint32toBytes(value, uint32(count))
 	return fsw.KvPut(ctx, linkNamesKey(hardLinkId), value)

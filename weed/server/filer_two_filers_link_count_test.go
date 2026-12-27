@@ -499,4 +499,16 @@ func TestLinkIsNotCountedUnderALostLock(t *testing.T) {
 	if count := r.recordedCount(); count != 3 {
 		t.Errorf("three names, the record counts %d", count)
 	}
+
+	// a record from before the filer counted names: its count is not written down either
+	names := append([]byte("names."), x.HardLinkId...)
+	if err := h.fsA.filer.Store.KvDelete(context.Background(), names); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.addName(h.addrA, x, b); err == nil {
+		t.Fatal("linked without the lock")
+	}
+	if _, err := h.fsA.filer.Store.KvGet(context.Background(), names); !errors.Is(err, filer.ErrKvNotFound) {
+		t.Errorf("names were recorded without the lock: %v", err)
+	}
 }
