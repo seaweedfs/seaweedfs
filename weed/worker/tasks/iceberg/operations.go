@@ -131,7 +131,13 @@ func (h *Handler) expireSnapshots(
 		return "", nil, fmt.Errorf("commit snapshot expiration: %w", err)
 	}
 
-	// Delete files exclusively referenced by expired snapshots (best-effort)
+	// Delete files exclusively referenced by expired snapshots (best-effort).
+	// A table dropped since the commit can leave its files to a registration
+	// that took the same root, and that one may still reference them.
+	if current, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath); err != nil || !current.CreatedAt.Equal(state.CreatedAt) {
+		glog.Warningf("iceberg maintenance: keeping the files of expired snapshots of %s/%s, its registration changed after the commit: %v", bucketName, tablePath, err)
+		expiredFiles = nil
+	}
 	tableBase := path.Join(s3tables.TablesPath, bucketName, dataPath) + "/"
 	deletedCount := 0
 	for filePath := range expiredFiles {

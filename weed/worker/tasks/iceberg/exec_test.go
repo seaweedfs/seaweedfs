@@ -949,6 +949,65 @@ func TestExpireSnapshotsRejectsPlanWhenASnapshotAppears(t *testing.T) {
 	}
 }
 
+func TestExpireSnapshotsDeletesOnlyForTheCommittedRegistration(t *testing.T) {
+	for _, registeredAgain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("registeredAgain=%v", registeredAgain), func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			now := time.Now().Add(-10 * time.Second).UnixMilli()
+			setup := tableSetup{
+				BucketName: "test-bucket",
+				Namespace:  "analytics",
+				TableName:  "events",
+				Snapshots: []table.Snapshot{
+					{SnapshotID: 1, TimestampMs: now, ManifestList: "metadata/snap-1.avro"},
+					{SnapshotID: 2, TimestampMs: now + 1, ManifestList: "metadata/snap-2.avro"},
+				},
+			}
+			populateTable(t, fs, setup)
+			nsPath := path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace)
+			setCreatedAt := func(f *fakeFilerServer, createdAt string) {
+				entry := proto.Clone(f.getEntry(nsPath, setup.TableName)).(*filer_pb.Entry)
+				var record map[string]json.RawMessage
+				if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+					t.Fatal(err)
+				}
+				record["createdAt"] = json.RawMessage(`"` + createdAt + `"`)
+				xattr, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry.Extended[s3tables.ExtendedKeyMetadata] = xattr
+				f.putEntry(nsPath, setup.TableName, entry)
+			}
+			setCreatedAt(fs, "2026-01-01T00:00:00Z")
+
+			var committed, replaced bool
+			fs.beforeUpdate = func(_ *fakeFilerServer, req *filer_pb.UpdateEntryRequest) error {
+				committed = req.Entry.Name == setup.TableName
+				return nil
+			}
+			fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+				if registeredAgain && committed && !replaced && req.Name == setup.TableName {
+					replaced = true
+					setCreatedAt(f, "2026-02-01T00:00:00Z")
+				}
+			}
+
+			config := Config{SnapshotRetentionMs: hoursToMs(0), MaxSnapshotsToKeep: 1, MaxCommitRetries: 1, Operations: "expire_snapshots"}
+			if _, _, err := NewHandler(nil).expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config); err != nil {
+				t.Fatalf("expireSnapshots: %v", err)
+			}
+			if !committed {
+				t.Fatal("the expiration was not committed")
+			}
+			dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
+			if kept := fs.getEntry(dataDir, "snap-1-data.parquet") != nil; kept != registeredAgain {
+				t.Errorf("expired snapshot's data file kept = %v, want %v", kept, registeredAgain)
+			}
+		})
+	}
+}
+
 func TestExpireSnapshotsNothingToExpire(t *testing.T) {
 	fs, client := startFakeFiler(t)
 
