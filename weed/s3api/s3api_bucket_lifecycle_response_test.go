@@ -171,6 +171,13 @@ func TestValidateLifecycleRules(t *testing.T) {
 		{"size below zero", filtered(`<Filter><ObjectSizeLessThan>0</ObjectSizeLessThan></Filter>`), s3err.ErrMalformedXML},
 		{"size below zero in and", filtered(`<Filter><And><Prefix>logs/</Prefix><ObjectSizeLessThan>0</ObjectSizeLessThan></And></Filter>`), s3err.ErrMalformedXML},
 		{"empty size range", filtered(`<Filter><And><ObjectSizeGreaterThan>9</ObjectSizeGreaterThan><ObjectSizeLessThan>9</ObjectSizeLessThan></And></Filter>`), s3err.ErrMalformedXML},
+		{"rule prefix beside an empty filter prefix", filtered(`<Prefix>logs/</Prefix><Filter><Prefix></Prefix></Filter>`), s3err.ErrNone},
+		{"empty rule prefix beside a filter prefix", filtered(`<Prefix/><Filter><Prefix>logs/</Prefix></Filter>`), s3err.ErrNone},
+		{"rule prefix beside a filter prefix", filtered(`<Prefix>logs/a/</Prefix><Filter><Prefix>a/</Prefix></Filter>`), s3err.ErrMalformedXML},
+		{"rule prefix beside a tag filter", filtered(`<Prefix>logs/</Prefix><Filter>` + tagA + `</Filter>`), s3err.ErrMalformedXML},
+		{"two prefixes in and", filtered(`<Filter><And><Prefix>logs/</Prefix><Prefix></Prefix></And></Filter>`), s3err.ErrMalformedXML},
+		{"two lower bounds in and", filtered(`<Filter><And><ObjectSizeGreaterThan>9</ObjectSizeGreaterThan><ObjectSizeGreaterThan>1</ObjectSizeGreaterThan></And></Filter>`), s3err.ErrMalformedXML},
+		{"two upper bounds in and", filtered(`<Filter><And><ObjectSizeLessThan>9</ObjectSizeLessThan><ObjectSizeLessThan>99</ObjectSizeLessThan></And></Filter>`), s3err.ErrMalformedXML},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var config lifecycle_xml.Lifecycle
