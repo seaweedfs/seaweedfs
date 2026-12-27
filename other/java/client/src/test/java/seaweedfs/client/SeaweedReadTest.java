@@ -43,7 +43,7 @@ public class SeaweedReadTest {
 
     // The caller's buffer is larger than the content and holds other bytes.
     @Test
-    public void testReadInlineContent() throws IOException {
+    public void testReadInlineContent() throws Exception {
         FilerProto.Entry entry = FilerProto.Entry.newBuilder()
                 .setContent(ByteString.copyFromUtf8("content"))
                 .setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(7))
@@ -56,11 +56,8 @@ public class SeaweedReadTest {
     }
 
     @Test
-    public void testReadHolesAsZeros() throws IOException {
-        SeaweedRead.volumeIdCache.setLocations("7", FilerProto.Locations.newBuilder()
-                .addLocations(FilerProto.Location.newBuilder().setUrl("localhost:0")).build());
+    public void testReadHolesAsZeros() throws Exception {
         SeaweedRead.chunkCache.setChunk("7,readholes01", "data".getBytes());
-
         Assert.assertEquals("\0\0data\0\0\0", readAll(FilerProto.Entry.newBuilder()
                 .addChunks(FilerProto.FileChunk.newBuilder().setFileId("7,readholes01").setOffset(2).setSize(4))
                 .setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(9))
@@ -70,14 +67,14 @@ public class SeaweedReadTest {
     // The filer fetches a remote file and answers with its chunks, named by fid only.
     @Test
     public void testReadRemoteFile() throws Exception {
-        SeaweedRead.volumeIdCache.setLocations("7", FilerProto.Locations.newBuilder()
-                .addLocations(FilerProto.Location.newBuilder().setUrl("localhost:0")).build());
         SeaweedRead.chunkCache.setChunk("7,100000002", "remote data".getBytes());
-        FilerProto.Entry remote = FilerProto.Entry.newBuilder()
+        Assert.assertEquals("remote data", readAll(FilerProto.Entry.newBuilder()
                 .setRemoteEntry(FilerProto.RemoteEntry.newBuilder().setRemoteSize(11))
                 .setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(11))
-                .build();
+                .build()));
+    }
 
+    private static String readAll(FilerProto.Entry entry) throws Exception {
         Server filer = ServerBuilder.forPort(0).addService(new SeaweedFilerGrpc.SeaweedFilerImplBase() {
             @Override
             public void getFilerConfiguration(FilerProto.GetFilerConfigurationRequest request,
@@ -87,29 +84,26 @@ public class SeaweedReadTest {
             }
 
             @Override
+            public void lookupVolume(FilerProto.LookupVolumeRequest request,
+                    StreamObserver<FilerProto.LookupVolumeResponse> observer) {
+                observer.onNext(FilerProto.LookupVolumeResponse.newBuilder()
+                        .putLocationsMap("7", FilerProto.Locations.newBuilder()
+                                .addLocations(FilerProto.Location.newBuilder().setUrl("localhost:0")).build())
+                        .build());
+                observer.onCompleted();
+            }
+
+            @Override
             public void cacheRemoteObjectToLocalCluster(FilerProto.CacheRemoteObjectToLocalClusterRequest request,
                     StreamObserver<FilerProto.CacheRemoteObjectToLocalClusterResponse> observer) {
                 observer.onNext(FilerProto.CacheRemoteObjectToLocalClusterResponse.newBuilder()
-                        .setEntry(remote.toBuilder().addChunks(FilerProto.FileChunk.newBuilder().setSize(11)
+                        .setEntry(entry.toBuilder().addChunks(FilerProto.FileChunk.newBuilder().setSize(11)
                                 .setFid(FilerProto.FileId.newBuilder().setVolumeId(7).setFileKey(1).setCookie(2))))
                         .build());
                 observer.onCompleted();
             }
         }).build().start();
         FilerClient filerClient = new FilerClient("localhost", filer.getPort());
-        try {
-            Assert.assertEquals("remote data", readAll(filerClient, remote));
-        } finally {
-            filerClient.shutdown();
-            filer.shutdownNow().awaitTermination();
-        }
-    }
-
-    private static String readAll(FilerProto.Entry entry) throws IOException {
-        return readAll(null, entry);
-    }
-
-    private static String readAll(FilerClient filerClient, FilerProto.Entry entry) throws IOException {
         StringBuilder read = new StringBuilder();
         try (SeaweedInputStream in = new SeaweedInputStream(filerClient, "/dir/file", entry)) {
             byte[] buf = new byte[64];
@@ -117,6 +111,9 @@ public class SeaweedReadTest {
             for (int n; (n = in.read(buf)) >= 0; Arrays.fill(buf, (byte) 'x')) {
                 read.append(new String(buf, 0, n));
             }
+        } finally {
+            filerClient.shutdown();
+            filer.shutdownNow().awaitTermination();
         }
         return read.toString();
     }
