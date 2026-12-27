@@ -35,6 +35,9 @@ func (fs *FilerServer) GrpcBucketServerOptions() []grpc.ServerOption {
 }
 
 func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	if _, _, err := filerCopies(ctx); err != nil {
+		return nil, err
+	}
 	target := fs.requestPath(req)
 	if target == "" {
 		return handler(ctx, req)
@@ -46,6 +49,9 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		resp, err = handler(fs.withServedBucket(ctx, target), req)
 		if errors.Is(err, filer.ErrFollowsLog) {
 			return fmt.Errorf("%w: %w", errHandedOver, err)
+		}
+		if err == nil && changesBucket(req) {
+			err = fs.awaitCopied(ctx, target)
 		}
 		return err
 	}, func(sendCtx context.Context, owner pb.ServerAddress) error {
@@ -132,7 +138,17 @@ func (fs *FilerServer) bucketStream(srv any, stream grpc.ServerStream, info *grp
 }
 
 func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.ServerStream, fullMethod string, here func() error) error {
-	return fs.atBucketOwner(stream.Context(), fs.requestPath(req), here, func(ctx context.Context, owner pb.ServerAddress) error {
+	_, isRename := req.(*filer_pb.StreamRenameEntryRequest)
+	if _, _, err := filerCopies(stream.Context()); err != nil && isRename {
+		return err
+	}
+	return fs.atBucketOwner(stream.Context(), fs.requestPath(req), func() error {
+		err := here()
+		if err == nil && isRename {
+			err = fs.awaitCopied(stream.Context(), fs.requestPath(req))
+		}
+		return err
+	}, func(ctx context.Context, owner pb.ServerAddress) error {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		if mode := metadata.ValueFromIncomingContext(stream.Context(), filer_pb.TraverseModeHeaderKey); len(mode) > 0 {
@@ -214,12 +230,32 @@ func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request
 		serve(w, r)
 		return
 	}
+	count, isSet := 0, r.URL.Query().Has("filerCopies")
+	if isSet {
+		var err error
+		if count, err = parseFilerCopies(r.URL.Query().Get("filerCopies")); err != nil {
+			writeJsonError(w, r, http.StatusBadRequest, err)
+			return
+		}
+	}
 	ctx := r.Context()
 	if version := r.Header.Get(bucketShardVersionKey); version != "" {
 		ctx = withIncomingShardVersion(ctx, version)
 	}
 	err := fs.atBucketOwner(ctx, target, func() error {
-		serve(w, r.WithContext(fs.withServedBucket(r.Context(), target)))
+		r := r.WithContext(fs.withServedBucket(r.Context(), target))
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			serve(w, r)
+			return nil
+		}
+		if isSet {
+			r = r.WithContext(context.WithValue(r.Context(), filerCopiesKey{}, count))
+		}
+		copied := &copiedWriter{ResponseWriter: w, r: r, await: func() error { return fs.awaitCopied(r.Context(), target) }}
+		serve(copied, r)
+		if !copied.hasBegun {
+			copied.WriteHeader(http.StatusOK)
+		}
 		return nil
 	}, func(_ context.Context, owner pb.ServerAddress) error {
 		shard, _, _ := fs.bucketShards.get(fs.filer.DetectBucket(target))
