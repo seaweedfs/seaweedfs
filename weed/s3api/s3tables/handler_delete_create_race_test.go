@@ -8,6 +8,7 @@ import (
 	"path"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
@@ -760,6 +761,24 @@ func TestDeleteNamespaceSkipsAnUnfinishedCreate(t *testing.T) {
 	status, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
 	require.Equal(t, http.StatusOK, status, "%+v", resp)
 	assert.Nil(t, fs.Get(GetTableBucketPath(renameTestBucket), "ns"))
+}
+
+// A file under a marked record is still data the delete must keep: a create
+// can take over a directory an S3 client writes into before it confirms.
+func TestDeleteNamespaceKeepsFilesUnderAnUnfinishedCreate(t *testing.T) {
+	fs, m := startRenameManager(t)
+	dropSeedTable(t, m, fs)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	orphanMarkedRecord(fs, nsPath, "late")
+	fs.PutFile(path.Join(nsPath, "late"), "object", time.Now())
+
+	status, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
+	require.Equal(t, http.StatusOK, status, "%+v", resp)
+	assert.NotNil(t, fs.Get(path.Join(nsPath, "late"), "object"), "the object must survive the namespace")
+	assert.Equal(t, http.StatusNotFound, func() int {
+		status, _ := runHandler(t, m, fs.Client, "GetNamespace", &GetNamespaceRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}})
+		return status
+	}())
 }
 
 // A namespace whose first page of entries is all skippable — bare directories

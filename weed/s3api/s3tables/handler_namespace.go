@@ -921,10 +921,8 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 					}
 					// A record still marked by its create is absent to readers and
 					// cannot confirm under the claim this delete holds, so it is no
-					// child — the delete removes it with the namespace.
-					if isUnfinishedCreate(entry.Entry.Extended) {
-						continue
-					}
+					// child — the delete removes it with the namespace, unless files
+					// sit under it.
 					// Only consider it a child if it's a table (has metadata), a file,
 					// or a record an in-flight operation claimed — a rename's cleared
 					// source still holds its claim, and removing its directory takes
@@ -933,7 +931,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 					// namespace from being deleted.
 					_, hasMetadata := entry.Entry.Extended[ExtendedKeyMetadata]
 					_, claimed := entry.Entry.Extended[ExtendedKeyDeleting]
-					if hasMetadata || claimed || !entry.Entry.IsDirectory {
+					if !isUnfinishedCreate(entry.Entry.Extended) && (hasMetadata || claimed || !entry.Entry.IsDirectory) {
 						hasChildren = true
 						break
 					}
