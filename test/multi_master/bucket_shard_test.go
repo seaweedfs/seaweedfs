@@ -149,6 +149,7 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	takeOver := &master_pb.BucketShard{Bucket: "b", Version: first.Version, Owner: f2, Copies: []string{f1, f3}, UpToDate: []string{f3}}
 	_, err = update(f2, takeOver)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Empty(t, lease(f2, 0).LapsedOwners)
 	leader, leaderAddress := mc.FindLeader()
 	renewed := time.Now()
 	lease(f1, 0)
@@ -164,6 +165,7 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 		return err
 	})
 	require.Greater(t, time.Since(renewed), 9*time.Second)
+	require.Equal(t, []string{f2}, lease(f3, 0).LapsedOwners, "the new owner has not asked for a lease yet")
 	require.Greater(t, takeOver.Term, first.Term)
 
 	_, err = update(f3, &master_pb.BucketShard{Bucket: "b", Version: takeOver.Version, Owner: f3, Copies: []string{f1, f2}, UpToDate: []string{f1}})

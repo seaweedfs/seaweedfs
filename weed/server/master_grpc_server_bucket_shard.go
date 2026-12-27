@@ -241,6 +241,11 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	}
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
+	for _, owner := range ms.Topo.BucketShards.Owners(req.FilerGroup) {
+		if ms.bucketLeases.left(req.FilerGroup, owner) <= 0 {
+			resp.LapsedOwners = append(resp.LapsedOwners, owner)
+		}
+	}
 	if ms.Topo.BucketShards.Version() == req.TableVersion {
 		return resp, nil
 	}
