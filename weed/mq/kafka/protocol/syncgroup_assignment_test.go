@@ -260,3 +260,50 @@ func syncGroupResponseErrorCode(t *testing.T, response []byte, apiVersion uint16
 	}
 	return int16(binary.BigEndian.Uint16(response[offset : offset+2]))
 }
+
+// Kafka treats an assignment as opaque: every member gets the bytes its leader sent.
+func TestSyncGroupReturnsTheLeadersAssignmentUnchanged(t *testing.T) {
+	str := func(s string) []byte { return append(binary.BigEndian.AppendUint16(nil, uint16(len(s))), s...) }
+	blob := func(b []byte) []byte { return append(binary.BigEndian.AppendUint32(nil, uint32(len(b))), b...) }
+
+	for _, tc := range []struct{ name, assignment string }{
+		// version 3, t: [0], user data "state"
+		{"an assignor's version and user data", "\x00\x03\x00\x00\x00\x01\x00\x01t\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x05state"},
+		{"another protocol's format", "\x00\x01\x00\x00\x00\x07connect-worker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &Handler{groupCoordinator: consumer.NewGroupCoordinator(), defaultPartitions: 1}
+			t.Cleanup(handler.groupCoordinator.Close)
+			group := handler.groupCoordinator.GetOrCreateGroup("g")
+			group.Mu.Lock()
+			group.State = consumer.GroupStateCompletingRebalance
+			group.Generation = 3
+			group.Leader = "a"
+			for _, id := range []string{"a", "b"} {
+				group.Members[id] = &consumer.GroupMember{ID: id, State: consumer.MemberStatePending}
+			}
+			group.Mu.Unlock()
+
+			// the leader first, then the other member, which sends no assignments
+			for _, id := range []string{"a", "b"} {
+				// SyncGroup v0: group_id, generation_id, member_id, assignments
+				request := bytes.Join([][]byte{str("g"), binary.BigEndian.AppendUint32(nil, 3), str(id)}, nil)
+				if id == "a" {
+					request = bytes.Join([][]byte{binary.BigEndian.AppendUint32(request, 2),
+						str("a"), blob([]byte(tc.assignment)), str("b"), blob([]byte(tc.assignment))}, nil)
+				} else {
+					request = binary.BigEndian.AppendUint32(request, 0)
+				}
+
+				response, err := handler.handleSyncGroup(1, 0, request)
+				if err != nil {
+					t.Fatalf("member %s: %v", id, err)
+				}
+				// error_code, assignment
+				if want := append([]byte{0, 0}, blob([]byte(tc.assignment))...); !bytes.Equal(response, want) {
+					t.Errorf("member %s got %q, want %q", id, response, want)
+				}
+			}
+		})
+	}
+}

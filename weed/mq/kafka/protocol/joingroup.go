@@ -1023,11 +1023,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 				m.Assignment = nil
 			}
 		} else {
-			err = h.processGroupAssignments(group, request.GroupAssignments)
-			if err != nil {
-				glog.Errorf("[SYNCGROUP] ERROR processing leader assignments: %v", err)
-				return h.buildSyncGroupErrorResponse(correlationID, ErrorCodeInconsistentGroupProtocol, apiVersion), nil
-			}
+			h.processGroupAssignments(group, request.GroupAssignments)
 		}
 
 		// Move group to stable state
@@ -1075,6 +1071,8 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 	if request.GroupID == "schema-registry" {
 		// Schema Registry expects JSON format assignment
 		assignment = h.serializeSchemaRegistryAssignment(group, member.Assignment)
+	} else if member.SyncedGeneration == group.Generation {
+		assignment = member.SyncedAssignment
 	} else {
 		// Standard Kafka binary assignment format
 		assignment = h.serializeMemberAssignment(member.Assignment)
@@ -1411,7 +1409,7 @@ func (h *Handler) buildSyncGroupErrorResponse(correlationID uint32, errorCode in
 	return h.buildSyncGroupResponse(response, apiVersion)
 }
 
-func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignments []GroupAssignment) error {
+func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignments []GroupAssignment) {
 	// Apply leader-provided assignments
 	glog.V(2).Infof("[PROCESS_ASSIGNMENTS] Processing %d member assignments from leader", len(assignments))
 
@@ -1428,16 +1426,17 @@ func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignm
 			continue
 		}
 
+		// The assignment is opaque to the broker, which hands it back as the leader sent it;
+		// only the consumer format tells it which partitions that is.
+		m.SyncedAssignment, m.SyncedGeneration = ga.Assignment, group.Generation
 		parsed, err := h.parseMemberAssignment(ga.Assignment)
 		if err != nil {
-			glog.Errorf("[PROCESS_ASSIGNMENTS] Failed to parse assignment for member %s: %v", ga.MemberID, err)
-			return err
+			glog.V(1).Infof("[PROCESS_ASSIGNMENTS] Assignment of member %s is not a consumer assignment: %v", ga.MemberID, err)
+			continue
 		}
 		m.Assignment = parsed
 		glog.V(3).Infof("[PROCESS_ASSIGNMENTS] Member %s assigned %d partitions: %v", ga.MemberID, len(parsed), parsed)
 	}
-
-	return nil
 }
 
 // parseMemberAssignment decodes ConsumerGroupMemberAssignment bytes into assignments
