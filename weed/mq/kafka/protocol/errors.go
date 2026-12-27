@@ -56,6 +56,7 @@ const (
 	ErrorCodeInvalidReplicaAssignment  int16 = 39
 	ErrorCodeInvalidConfig             int16 = 40
 	ErrorCodeNotController             int16 = 41
+	ErrorCodeInvalidRequest            int16 = 42
 	ErrorCodeInvalidRecord             int16 = 87
 	ErrorCodePolicyViolation           int16 = 43
 	ErrorCodeOutOfOrderSequenceNumber  int16 = 44
@@ -66,6 +67,7 @@ const (
 	ErrorCodeInvalidTransactionTimeout int16 = 49
 	ErrorCodeConcurrentTransactions    int16 = 50
 	ErrorCodeKafkaStorageError         int16 = 56
+	ErrorCodeTopicDeletionDisabled     int16 = 73
 
 	// Connection and timeout errors
 	ErrorCodeConnectionRefused int16 = 60 // Custom for connection issues

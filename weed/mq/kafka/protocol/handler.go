@@ -194,7 +194,6 @@ type SeaweedMQHandlerInterface interface {
 	ListTopics() []string
 	CreateTopic(topic string, partitions int32) error
 	CreateTopicWithSchemas(name string, partitions int32, keyRecordType *schema_pb.RecordType, valueRecordType *schema_pb.RecordType) error
-	DeleteTopic(topic string) error
 	GetTopicInfo(topic string) (*integration.KafkaTopicInfo, bool)
 	InvalidateTopicExistsCache(topic string)
 	// Ledger methods REMOVED - SMQ handles Kafka offsets natively
@@ -1140,7 +1139,7 @@ func (h *Handler) processRequestSync(req *kafkaRequest) ([]byte, error) {
 		response, err = h.handleCreateTopics(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyDeleteTopics:
-		response, err = h.handleDeleteTopics(req.correlationID, req.requestBody)
+		response, err = h.handleDeleteTopics(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyProduce:
 		response, err = h.handleProduce(req.ctx, req.correlationID, req.apiVersion, req.requestBody)
@@ -1895,14 +1894,12 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 		maxBytes = 64
 	}
 
-	// v1+ has replica_id(4)
-	if apiVersion >= 1 {
-		if len(requestBody) < offset+4 {
-			return nil, fmt.Errorf("ListOffsets v%d request missing replica_id", apiVersion)
-		}
-		_ = int32(binary.BigEndian.Uint32(requestBody[offset : offset+4])) // replicaID
-		offset += 4
+	// replica_id(4)
+	if len(requestBody) < offset+4 {
+		return nil, fmt.Errorf("ListOffsets v%d request missing replica_id", apiVersion)
 	}
+	_ = int32(binary.BigEndian.Uint32(requestBody[offset : offset+4])) // replicaID
+	offset += 4
 
 	// v2+ adds isolation_level(1)
 	if apiVersion >= 2 {
@@ -1969,13 +1966,22 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 		response = append(response, partitionsCountBytes...)
 
 		// Process each partition
-		for j := uint32(0); j < partitionsCount && offset+12 <= len(requestBody); j++ {
+		partitionSize := 12
+		if apiVersion == 0 {
+			partitionSize = 16 // v0 adds max_num_offsets(4)
+		}
+		for j := uint32(0); j < partitionsCount && offset+partitionSize <= len(requestBody); j++ {
 			// Parse partition request: partition_id(4) + timestamp(8)
 			partitionID := binary.BigEndian.Uint32(requestBody[offset : offset+4])
 			timestamp := int64(binary.BigEndian.Uint64(requestBody[offset+4 : offset+12]))
-			offset += 12
+			var maxNumOffsets int32
+			if apiVersion == 0 {
+				maxNumOffsets = int32(binary.BigEndian.Uint32(requestBody[offset+12 : offset+16]))
+			}
+			offset += partitionSize
 
 			// Response: partition_id(4) + error_code(2) + timestamp(8) + offset(8)
+			// v0: partition_id(4) + error_code(2) + offsets array
 			partitionIDBytes := make([]byte, 4)
 			binary.BigEndian.PutUint32(partitionIDBytes, partitionID)
 			response = append(response, partitionIDBytes...)
@@ -2019,6 +2025,10 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 			default: // the first record stamped at or after timestamp
 				var err error
 				responseOffset, responseTimestamp, err = h.offsetForTimestamp(searchCtx, string(topicName), int32(partitionID), timestamp)
+				// v0 asks for offsets before the time: with no record that late, the end of the log
+				if err == nil && apiVersion == 0 && responseOffset < 0 {
+					responseOffset, err = h.seaweedMQHandler.GetLatestOffset(string(topicName), int32(partitionID))
+				}
 				if err != nil {
 					errorCode = ErrorCodeNotLeaderOrFollower
 				}
@@ -2027,6 +2037,16 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 			if errorCode != ErrorCodeNone {
 				responseTimestamp, responseOffset = -1, -1
 				binary.BigEndian.PutUint16(response[errorCodeOffset:], uint16(errorCode))
+			}
+
+			if apiVersion == 0 {
+				if errorCode != ErrorCodeNone || maxNumOffsets <= 0 {
+					response = binary.BigEndian.AppendUint32(response, 0)
+				} else {
+					response = binary.BigEndian.AppendUint32(response, 1)
+					response = binary.BigEndian.AppendUint64(response, uint64(responseOffset))
+				}
+				continue
 			}
 
 			timestampBytes := make([]byte, 8)
@@ -2106,7 +2126,7 @@ func (h *Handler) handleCreateTopics(correlationID uint32, apiVersion uint16, re
 	// Parse based on API version
 	switch apiVersion {
 	case 0, 1:
-		response, err := h.handleCreateTopicsV0V1(correlationID, requestBody)
+		response, err := h.handleCreateTopicsV0V1(correlationID, apiVersion, requestBody)
 		return response, err
 	case 2, 3, 4:
 		// kafka-go sends v2-4 in regular format, not compact
@@ -2293,7 +2313,7 @@ func (h *Handler) handleCreateTopicsV2To4(correlationID uint32, requestBody []by
 	return response, nil
 }
 
-func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byte) ([]byte, error) {
+func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 
 	if len(requestBody) < 4 {
 		return nil, fmt.Errorf("CreateTopics v0/v1 request too short")
@@ -2418,6 +2438,9 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byt
 		errorCodeBytes := make([]byte, 2)
 		binary.BigEndian.PutUint16(errorCodeBytes, errorCode)
 		response = append(response, errorCodeBytes...)
+		if apiVersion >= 1 {
+			response = append(response, 0xFF, 0xFF) // error_message = null
+		}
 	}
 
 	// Parse timeout_ms (4 bytes) - at the end of request
@@ -2743,93 +2766,87 @@ func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint
 	return response, nil
 }
 
-func (h *Handler) handleDeleteTopics(correlationID uint32, requestBody []byte) ([]byte, error) {
-	// Parse minimal DeleteTopics request
-	// Request format: client_id + timeout(4) + topics_array
-
-	if len(requestBody) < 6 { // client_id_size(2) + timeout(4)
-		return nil, fmt.Errorf("DeleteTopics request too short")
+// handleDeleteTopics refuses every deletion, as Kafka does with delete.topic.enable=false: the
+// gateway has no way to delete a topic.
+func (h *Handler) handleDeleteTopics(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+	names, err := parseDeleteTopicsNames(apiVersion, requestBody)
+	if err != nil {
+		return nil, err
 	}
 
-	// Skip client_id
-	clientIDSize := binary.BigEndian.Uint16(requestBody[0:2])
-	offset := 2 + int(clientIDSize)
-
-	if len(requestBody) < offset+8 { // timeout(4) + topics_count(4)
-		return nil, fmt.Errorf("DeleteTopics request missing data")
+	// v0-v2 clients do not know TOPIC_DELETION_DISABLED
+	errorCode := ErrorCodeTopicDeletionDisabled
+	if apiVersion < 3 {
+		errorCode = ErrorCodeInvalidRequest
 	}
+	flexible := apiVersion >= 4
 
-	// Skip timeout
-	offset += 4
-
-	topicsCount := binary.BigEndian.Uint32(requestBody[offset : offset+4])
-	offset += 4
-
-	response := make([]byte, 0, 256)
-
-	// NOTE: Correlation ID is handled by writeResponseWithHeader
-	// Do NOT include it in the response body
-
-	// Throttle time (4 bytes, 0 = no throttling)
-	response = append(response, 0, 0, 0, 0)
-
-	// Topics count (same as request)
-	topicsCountBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(topicsCountBytes, topicsCount)
-	response = append(response, topicsCountBytes...)
-
-	// Process each topic (using SeaweedMQ handler)
-
-	for i := uint32(0); i < topicsCount && offset < len(requestBody); i++ {
-		if len(requestBody) < offset+2 {
-			break
-		}
-
-		// Parse topic name
-		topicNameSize := binary.BigEndian.Uint16(requestBody[offset : offset+2])
-		offset += 2
-
-		if len(requestBody) < offset+int(topicNameSize) {
-			break
-		}
-
-		topicName := string(requestBody[offset : offset+int(topicNameSize)])
-		offset += int(topicNameSize)
-
-		// Response: topic_name + error_code(2) + error_message
-		response = append(response, byte(topicNameSize>>8), byte(topicNameSize))
-		response = append(response, []byte(topicName)...)
-
-		// Check if topic exists and delete it
-		var errorCode uint16 = 0
-		var errorMessage string = ""
-
-		// Use SeaweedMQ integration
-		if !h.seaweedMQHandler.TopicExists(topicName) {
-			errorCode = 3 // UNKNOWN_TOPIC_OR_PARTITION
-			errorMessage = "Unknown topic"
+	var response []byte
+	if apiVersion >= 1 {
+		response = append(response, 0, 0, 0, 0) // throttle_time_ms
+	}
+	if flexible {
+		response = append(response, CompactArrayLength(uint32(len(names)))...)
+	} else {
+		response = binary.BigEndian.AppendUint32(response, uint32(len(names)))
+	}
+	for _, name := range names {
+		if flexible {
+			response = append(response, CompactStringLength(len(name))...)
 		} else {
-			// Delete the topic from SeaweedMQ
-			if err := h.seaweedMQHandler.DeleteTopic(topicName); err != nil {
-				errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
-				errorMessage = err.Error()
-			}
+			response = binary.BigEndian.AppendUint16(response, uint16(len(name)))
 		}
-
-		// Error code
-		response = append(response, byte(errorCode>>8), byte(errorCode))
-
-		// Error message (nullable string)
-		if errorMessage == "" {
-			response = append(response, 0xFF, 0xFF) // null string
-		} else {
-			errorMsgLen := uint16(len(errorMessage))
-			response = append(response, byte(errorMsgLen>>8), byte(errorMsgLen))
-			response = append(response, []byte(errorMessage)...)
+		response = append(response, name...)
+		response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
+		if flexible {
+			response = append(response, 0) // tagged fields
 		}
 	}
-
+	if flexible {
+		response = append(response, 0) // tagged fields
+	}
 	return response, nil
+}
+
+// parseDeleteTopicsNames returns the topic names of a DeleteTopics request; v4 is flexible
+func parseDeleteTopicsNames(apiVersion uint16, data []byte) ([]string, error) {
+	flexible := apiVersion >= 4
+	var count uint32
+	var offset int
+	if flexible {
+		_, tagged, err := DecodeTaggedFields(data) // the request header's
+		if err != nil {
+			return nil, fmt.Errorf("DeleteTopics header tagged fields: %w", err)
+		}
+		length, consumed, err := DecodeCompactArrayLength(data[tagged:])
+		if err != nil {
+			return nil, fmt.Errorf("DeleteTopics topics: %w", err)
+		}
+		count, offset = length, tagged+consumed
+	} else {
+		if len(data) < 4 {
+			return nil, fmt.Errorf("DeleteTopics request too short")
+		}
+		count, offset = binary.BigEndian.Uint32(data), 4
+	}
+
+	var names []string
+	for range count {
+		if flexible {
+			name, consumed, err := DecodeFlexibleString(data[offset:])
+			if err != nil {
+				return nil, fmt.Errorf("DeleteTopics topic name: %w", err)
+			}
+			names, offset = append(names, name), offset+consumed
+			continue
+		}
+		if len(data) < offset+2 || len(data) < offset+2+int(binary.BigEndian.Uint16(data[offset:])) {
+			return nil, fmt.Errorf("DeleteTopics topic name truncated")
+		}
+		end := offset + 2 + int(binary.BigEndian.Uint16(data[offset:]))
+		names, offset = append(names, string(data[offset+2:end])), end
+	}
+	return names, nil
 }
 
 // validateAPIVersion checks if we support the requested API version
@@ -3842,7 +3859,7 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	// InitProducerId Request Format (varies by version):
 	// v0-v1: transactional_id(NULLABLE_STRING) + transaction_timeout_ms(INT32)
 	// v2+: transactional_id(NULLABLE_STRING) + transaction_timeout_ms(INT32) + producer_id(INT64) + producer_epoch(INT16)
-	// v4+: Uses flexible format with tagged fields
+	// v2+: Uses flexible format with tagged fields
 
 	maxBytes := len(requestBody)
 	if maxBytes > 64 {
@@ -3853,7 +3870,7 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 
 	// Parse transactional_id (NULLABLE_STRING or COMPACT_NULLABLE_STRING for flexible versions)
 	var transactionalId *string
-	if apiVersion >= 4 {
+	if apiVersion >= 2 {
 		// Flexible version - use compact nullable string
 		if len(requestBody) < offset+1 {
 			return nil, fmt.Errorf("InitProducerId request too short for transactional_id")
@@ -3931,10 +3948,8 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	// throttle_time_ms(INT32) + error_code(INT16) + producer_id(INT64) + producer_epoch(INT16)
 	// + tagged_fields (for flexible versions)
 
-	// Throttle time (4 bytes) - v1+
-	if apiVersion >= 1 {
-		response = append(response, 0, 0, 0, 0) // No throttling
-	}
+	// Throttle time (4 bytes)
+	response = append(response, 0, 0, 0, 0) // No throttling
 
 	// Error code (2 bytes) - SUCCESS
 	response = append(response, 0, 0) // No error
@@ -3949,8 +3964,8 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	// Producer epoch (2 bytes) - start with epoch 0
 	response = append(response, 0, 0) // Epoch 0
 
-	// For flexible versions (v4+), add response body tagged fields
-	if apiVersion >= 4 {
+	// For flexible versions (v2+), add response body tagged fields
+	if apiVersion >= 2 {
 		response = append(response, 0x00) // Empty response body tagged fields
 	}
 

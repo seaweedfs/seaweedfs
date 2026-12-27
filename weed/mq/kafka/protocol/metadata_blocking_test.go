@@ -155,10 +155,6 @@ func (h *FastMockHandler) CreateTopicWithSchemas(name string, partitions int32, 
 	return fmt.Errorf("not implemented")
 }
 
-func (h *FastMockHandler) DeleteTopic(name string) error {
-	return fmt.Errorf("not implemented")
-}
-
 func (h *FastMockHandler) GetTopicInfo(name string) (*integration.KafkaTopicInfo, bool) {
 	return nil, false
 }
@@ -227,10 +223,6 @@ func (h *BlockingMockHandler) CreateTopic(name string, partitions int32) error {
 }
 
 func (h *BlockingMockHandler) CreateTopicWithSchemas(name string, partitions int32, keyRecordType *schema_pb.RecordType, valueRecordType *schema_pb.RecordType) error {
-	return fmt.Errorf("not implemented")
-}
-
-func (h *BlockingMockHandler) DeleteTopic(name string) error {
 	return fmt.Errorf("not implemented")
 }
 
@@ -317,10 +309,6 @@ func (h *TimeoutAwareMockHandler) CreateTopic(name string, partitions int32) err
 }
 
 func (h *TimeoutAwareMockHandler) CreateTopicWithSchemas(name string, partitions int32, keyRecordType *schema_pb.RecordType, valueRecordType *schema_pb.RecordType) error {
-	return fmt.Errorf("not implemented")
-}
-
-func (h *TimeoutAwareMockHandler) DeleteTopic(name string) error {
 	return fmt.Errorf("not implemented")
 }
 
