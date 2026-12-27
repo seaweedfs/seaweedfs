@@ -5,6 +5,7 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.contract.AbstractContractMkdirTest;
 import org.apache.hadoop.fs.contract.AbstractFSContract;
+import org.apache.hadoop.fs.permission.FsCreateModes;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.junit.Test;
 
@@ -27,5 +28,10 @@ public class SeaweedMkdirContractTest extends AbstractContractMkdirTest {
         fs.mkdirs(child);
         assertEquals(new FsPermission("750"), fs.getFileStatus(parent).getPermission());
         assertEquals(new FsPermission("750"), fs.getFileStatus(child).getPermission());
+
+        // a caller with a umask of its own, as FileContext, has applied it already
+        Path masked = path("masked");
+        fs.mkdirs(masked, FsCreateModes.applyUMask(new FsPermission("777"), new FsPermission("002")));
+        assertEquals(new FsPermission("775"), fs.getFileStatus(masked).getPermission());
     }
 }

@@ -6,6 +6,7 @@ import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.ParentNotDirectoryException;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.permission.FsCreateModes;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
@@ -86,7 +87,7 @@ public class SeaweedFileSystemStore {
 
         return filerClient.mkdirs(
                 path.toUri().getPath(),
-                permissionToMode(permission.applyUMask(umask), true),
+                permissionToMode(FsCreateModes.applyUMask(permission, umask), true),
                 currentUser.getUserName(),
                 currentUser.getGroupNames());
     }
