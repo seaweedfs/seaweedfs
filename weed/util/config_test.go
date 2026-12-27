@@ -304,4 +304,8 @@ func TestGetStringSliceSplitsEnvironmentListsAtCommas(t *testing.T) {
 		assert.Equal(t, want, p.GetStringSlice("redis_cluster2.addresses"), "%q", value)
 	}
 	assert.Equal(t, []string{"/a", "/b,c"}, p.GetStringSlice("redis2.superLargeDirectories"))
+
+	// data stored in another layout must not be read in the one of a super large directory
+	t.Setenv("WEED_CASSANDRA_SUPERLARGEDIRECTORIES", "/a,/b")
+	assert.Equal(t, []string{"/a,/b"}, p.GetStringSlice("cassandra.superLargeDirectories"))
 }

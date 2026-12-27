@@ -249,8 +249,9 @@ func (vp *ViperProxy) GetStringSlice(key string) []string {
 	vp.Lock()
 	defer vp.Unlock()
 	// a WEED_ environment variable holds a list as one string, which viper
-	// splits at spaces only
-	if s, ok := vp.v.Get(key).(string); ok {
+	// splits at spaces only. The super large directories stay as they were
+	// read: what is stored under a directory is not found after it becomes one.
+	if s, ok := vp.v.Get(key).(string); ok && !strings.HasSuffix(key, ".superLargeDirectories") {
 		return append([]string(nil), strings.FieldsFunc(s, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })...)
 	}
 	// a []string value comes back uncast — the same shared subtree issue
