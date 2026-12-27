@@ -149,28 +149,21 @@ func TestRunDownloadAfterHeaders(t *testing.T) {
 	defer server.Close()
 	dir := t.TempDir()
 	setupDownload(t, server, dir)
-	for _, fid := range []string{incomplete, short} {
+
+	check := func(fids []string, status int, want map[string]string) {
+		t.Helper()
 		commandExitStatus = 0
-		runDownload(cmdDownload, []string{fid})
-		require.Equal(t, 1, CommandExitStatus())
-		requireDownloads(t, dir, nil)
+		runDownload(cmdDownload, fids)
+		require.Equal(t, status, CommandExitStatus(), "FIDs %v", fids)
+		requireDownloads(t, dir, want)
 	}
+	check([]string{incomplete}, 1, nil)
+	check([]string{short}, 1, nil)
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "twopart"), []byte("original"), 0644))
-	commandExitStatus = 0
-	runDownload(cmdDownload, []string{short})
-	require.Equal(t, 1, CommandExitStatus())
-	requireDownloads(t, dir, map[string]string{"twopart": "original"})
-
-	commandExitStatus = 0
-	runDownload(cmdDownload, []string{incomplete, first})
-	require.Equal(t, 1, CommandExitStatus())
-	requireDownloads(t, dir, map[string]string{"twopart": "original", first: "partial"})
-
-	commandExitStatus = 0
-	runDownload(cmdDownload, []string{complete})
-	require.Equal(t, 0, CommandExitStatus())
-	requireDownloads(t, dir, map[string]string{"twopart": "partialpartial", first: "partial"})
+	check([]string{short}, 1, map[string]string{"twopart": "original"})
+	check([]string{incomplete, first}, 1, map[string]string{"twopart": "original", first: "partial"})
+	check([]string{complete}, 0, map[string]string{"twopart": "partialpartial", first: "partial"})
 }
 
 func TestDownloadToFileLocalFailure(t *testing.T) {
