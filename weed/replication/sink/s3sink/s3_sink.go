@@ -218,10 +218,11 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
-	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control")
-	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition")
-	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding")
-	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language")
+	budget := maxMetadataSize
+	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
+	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
+	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
+	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition", &budget)
 	if expires, parseErr := http.ParseTime(string(entry.Extended["Expires"])); parseErr == nil {
 		uploadInput.Expires = aws.Time(expires)
 	}
@@ -307,16 +308,19 @@ func buildTaggingString(extended map[string][]byte) string {
 }
 
 // storedHeader is the header the S3 gateway keeps in extended under name, nil
-// when there is none or it cannot be sent.
-func storedHeader(extended map[string][]byte, name string) *string {
+// when there is none or it cannot be sent. S3 refuses an object with more than
+// 2 KB of such headers, of which budget is what is left.
+func storedHeader(extended map[string][]byte, name string, budget *int) *string {
 	value, found := extended[name]
 	if !found {
 		return nil
 	}
-	if !httpguts.ValidHeaderFieldValue(string(value)) {
-		glog.Warningf("skip %s %q: not a valid header value", name, value)
+	size := len(name) + len(value)
+	if !httpguts.ValidHeaderFieldValue(string(value)) || size > *budget {
+		glog.Warningf("skip %s of %d bytes: not a valid header value, or over the S3 limit of %d", name, len(value), maxMetadataSize)
 		return nil
 	}
+	*budget -= size
 	return aws.String(string(value))
 }
 
