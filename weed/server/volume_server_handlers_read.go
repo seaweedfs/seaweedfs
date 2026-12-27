@@ -113,8 +113,15 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 	location := fmt.Sprintf("%s:%d", vs.store.Ip, vs.store.Port)
 	for _, loc := range lookupResult.Locations {
 		if !strings.Contains(loc.Url, location) {
-			rawURL, _ := util_http.NormalizeUrl(loc.Url)
-			targetUrl, _ = url.Parse(rawURL)
+			rawURL, err := util_http.NormalizeUrl(loc.Url)
+			if err != nil {
+				continue
+			}
+			parsedURL, err := url.Parse(rawURL)
+			if err != nil || parsedURL.Host == "" {
+				continue
+			}
+			targetUrl = parsedURL
 			break
 		}
 	}
