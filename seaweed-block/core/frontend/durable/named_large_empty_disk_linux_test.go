@@ -486,6 +486,10 @@ func TestNamedLargeVolumeOpensAfterItsMapWriteFailed(t *testing.T) {
 				}
 				_ = p.Close()
 				p = v.host(root, "srv-t")
+				ws := p.volumes["v1"].storage.(*storage.WALStore)
+				if at, _, _ := ws.Boundaries(); at != 0 || !localFresh(t, p) || localMarked(t, p) {
+					t.Fatalf("the copy after the failure is at %d, fresh %t, marked %t; want 0, fresh, not marked", at, localFresh(t, p), localMarked(t, p))
+				}
 				v.firstTaken("the same command again", p, open)
 				v.heldBy("srv-t", position)
 				v.stays(p, root, open)
