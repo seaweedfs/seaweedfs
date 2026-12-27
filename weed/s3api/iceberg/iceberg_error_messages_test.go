@@ -16,6 +16,7 @@ import (
 // does.
 func TestErrorMessagesNameWhatTheyRefuse(t *testing.T) {
 	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	t.Setenv("ICEBERG_WAREHOUSE", "")
 	filer := s3tablestest.Start(t)
 	client := s3tables.NewManagerClient(filer.Client)
 	admin := s3tables.NewManager()
