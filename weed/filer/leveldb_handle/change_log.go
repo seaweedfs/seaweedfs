@@ -30,6 +30,7 @@ var (
 	deletionsPrefix = []byte("\x00del")
 	// only in records, which delete these to tell what their changes are of
 	changedDirPrefix = []byte("\x00dir")
+	handedOverKey    = []byte("\x00over")
 )
 
 const (
@@ -114,7 +115,27 @@ func (d *DB) StopLog() {
 func (d *DB) setLog(term uint64, follows bool) {
 	d.commitMu.Lock()
 	defer d.commitMu.Unlock()
+	d.setLogLocked(term, follows)
+}
+
+func (d *DB) setLogLocked(term uint64, follows bool) {
 	d.log.term, d.log.follows = term, follows
+}
+
+// HandOverLog is FollowLog for an owner that has sent the events of all its
+// changes. Its last record says so.
+func (d *DB) HandOverLog() error {
+	d.commitMu.Lock()
+	defer d.commitMu.Unlock()
+	batch := new(leveldb.Batch)
+	batch.Delete(handedOverKey)
+	if d.log.term != 0 {
+		if err := d.writeLogged(batch, nil); err != nil {
+			return err
+		}
+	}
+	d.setLogLocked(0, true)
+	return nil
 }
 
 // ChangedDirKey is written, without a value, beside the changes in a directory.
@@ -126,6 +147,10 @@ func ChangedDirKey(dir string) []byte {
 func ToChangedDir(key []byte) (dir string, found bool) {
 	name, found := bytes.CutPrefix(key, changedDirPrefix)
 	return string(name), found
+}
+
+func IsHandedOver(key []byte) bool {
+	return bytes.Equal(key, handedOverKey)
 }
 
 // isForLog has commitMu held.
@@ -261,7 +286,7 @@ type storedChanges struct {
 }
 
 func (s storedChanges) Delete(key []byte) {
-	if !bytes.HasPrefix(key, changedDirPrefix) {
+	if !bytes.HasPrefix(key, changedDirPrefix) && !IsHandedOver(key) {
 		s.Batch.Delete(key)
 	}
 }

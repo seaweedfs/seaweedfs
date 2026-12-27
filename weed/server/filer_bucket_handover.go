@@ -144,7 +144,9 @@ func (fs *FilerServer) handOver(ctx context.Context, bucket string, to pb.Server
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	db.FollowLog() // no change after this one
+	if err = db.HandOverLog(); err != nil { // no change after this one
+		return err
+	}
 	isOver := false
 	defer func() {
 		if !isOver {
