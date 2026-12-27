@@ -568,7 +568,15 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 
 	// Need at least dataShards shards (any data+parity mix) to recover anything.
 	if presentCount < dataShards {
-		fail(fmt.Errorf("volume %d: only %d shards present, need at least %d (data shards) to recover", volumeId, presentCount, dataShards))
+		err := fmt.Errorf("volume %d: only %d shards present, need at least %d (data shards) to recover", volumeId, presentCount, dataShards)
+		if !present[0] {
+			// The rest is on other servers. Volumes without shard 0 were not looked
+			// at once, so such a one must not stop the repair of the others.
+			glog.Error(err)
+			SetCommandExitStatus(1)
+			return
+		}
+		fail(err)
 		return
 	}
 

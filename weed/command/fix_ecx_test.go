@@ -454,6 +454,10 @@ func TestFixEcxFromShardsInDirWithoutShardZero(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "8.ec32"), nil, 0644); err != nil {
 		t.Fatal(err)
 	}
+	// a volume with too few shards here does not stop the ones after it
+	if err := os.WriteFile(filepath.Join(dir, "6.ec01"), []byte("shard"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
