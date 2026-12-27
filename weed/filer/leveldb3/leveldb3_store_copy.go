@@ -240,8 +240,8 @@ func (store *LevelDB3Store) FormerChanges(bucket string, within time.Duration) (
 			return err
 		}
 		dirs := make(map[string]weed_util.FullPath)
-		for _, key := range changed.keys {
-			if dir, found := leveldb_handle.ToChangedDir(key); found {
+		for i, key := range changed.keys {
+			if dir, found := leveldb_handle.ToChangedDir(key, changed.values[i]); found {
 				dirs[string(hashToBytes(dir))] = weed_util.FullPath("/buckets/" + bucket + strings.TrimSuffix(dir, "/"))
 			}
 		}

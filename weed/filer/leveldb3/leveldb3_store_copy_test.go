@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	weed_util "github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -299,4 +300,32 @@ func TestChangesOfTheFormerOwner(t *testing.T) {
 	owner.SetBucketLogs(map[string]uint64{"one": 5}, ignoreRecord, nil)
 	require.Empty(t, former(owner, time.Hour))
 	requireSameBucket(t, owner, next, "one")
+}
+
+func TestLoggedDirectoryWhoseHashLooksLikeALogKey(t *testing.T) {
+	ctx, owner, next := context.Background(), &LevelDB3Store{}, &LevelDB3Store{}
+	for _, store := range []*LevelDB3Store{owner, next} {
+		require.NoError(t, store.initialize(t.TempDir()))
+		defer store.Shutdown()
+	}
+	owner.SetBucketLogs(map[string]uint64{"one": 3}, ignoreRecord, nil)
+	next.SetBucketLogs(map[string]uint64{"one": 0}, ignoreRecord, nil)
+	last := copyBucket(t, owner, next, "one")
+	// md5("/d43wox3o") starts with "\x00dir"
+	path := weed_util.FullPath("/buckets/one/d43wox3o/file")
+	require.NoError(t, owner.InsertEntry(ctx, &filer.Entry{FullPath: path}))
+	require.NoError(t, owner.InsertEntry(ctx, &filer.Entry{FullPath: path + "2"}))
+	require.NoError(t, owner.DeleteEntry(ctx, path))
+	follow(t, owner, next, "one", last)
+	for _, store := range []*LevelDB3Store{owner, next} {
+		_, err := store.FindEntry(ctx, path)
+		require.ErrorIs(t, err, filer_pb.ErrNotFound)
+		_, err = store.FindEntry(ctx, path+"2")
+		require.NoError(t, err)
+	}
+	requireSameBucket(t, owner, next, "one")
+	next.SetBucketLogs(map[string]uint64{"one": 4}, ignoreRecord, nil)
+	paths, _, err := next.FormerChanges("one", time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, map[weed_util.FullPath]bool{path: true, path + "2": true}, paths)
 }
