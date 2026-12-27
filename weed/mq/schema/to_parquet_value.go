@@ -324,10 +324,8 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			}
 
 		case schema_pb.ScalarType_DECIMAL:
-			// Reuse existing conversion path (FixedLenByteArray 16), which cuts off longer values
-			if _, ok := value.Kind.(*schema_pb.Value_DecimalValue); ok && len(value.GetDecimalValue().GetValue()) <= 16 {
-				return toParquetValue(value)
-			}
+			// refused whole: the column is decimal(38,18), read back with that precision and scale, and
+			// a value is neither rescaled nor sign-extended into it
 
 		case schema_pb.ScalarType_TIME:
 			switch v := value.Kind.(type) {

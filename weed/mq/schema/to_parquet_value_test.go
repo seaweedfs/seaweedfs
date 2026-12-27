@@ -192,6 +192,9 @@ func TestToParquetValueForTypeRefusesLoss(t *testing.T) {
 	timestamp := &schema_pb.Value{Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 5}}}
 	date := &schema_pb.Value{Kind: &schema_pb.Value_DateValue{DateValue: &schema_pb.DateValue{DaysSinceEpoch: 19723}}}
 	clock := &schema_pb.Value{Kind: &schema_pb.Value_TimeValue{TimeValue: &schema_pb.TimeValue{TimeMicros: 7}}}
+	decimal := func(value []byte, precision, scale int32) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_DecimalValue{DecimalValue: &schema_pb.DecimalValue{Value: value, Precision: precision, Scale: scale}}}
+	}
 	lost := parquet.NullValue()
 	for _, c := range []struct {
 		column schema_pb.ScalarType
@@ -227,6 +230,11 @@ func TestToParquetValueForTypeRefusesLoss(t *testing.T) {
 		{schema_pb.ScalarType_TIME, str("12:00"), lost},
 		{schema_pb.ScalarType_DECIMAL, str("12.5"), lost},
 		{schema_pb.ScalarType_DECIMAL, i64(5), lost},
+		// the column is decimal(38,18) and nothing is rescaled or sign-extended
+		{schema_pb.ScalarType_DECIMAL, decimal([]byte{0x04, 0xe2}, 38, 2), lost},
+		{schema_pb.ScalarType_DECIMAL, decimal(nil, 38, 18), lost},
+		{schema_pb.ScalarType_DECIMAL, decimal([]byte{0xcf, 0xc7}, 38, 18), lost},
+		{schema_pb.ScalarType_DECIMAL, decimal([]byte{0x05}, 38, 18), lost},
 	} {
 		got, err := toParquetValueForType(&schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: c.column}}, c.value)
 		if c.want.IsNull() {

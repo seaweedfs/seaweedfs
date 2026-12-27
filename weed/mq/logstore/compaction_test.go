@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // compactionFiler keeps a filer's entries and a volume server's blobs in memory,
@@ -565,6 +566,15 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 		return &schema_pb.Value{Kind: &schema_pb.Value_ListValue{ListValue: &schema_pb.ListValue{Values: v}}}
 	}
 	id := &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: 5}}
+	other := &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: 7}}
+	// a field 99 this build does not know
+	unknown := func(m proto.Message) { m.ProtoReflect().SetUnknown(protoreflect.RawFields{0x98, 0x06, 0x01}) }
+	extraValue := str("a")
+	unknown(extraValue)
+	onlyUnknown := &schema_pb.Value{}
+	unknown(onlyUnknown)
+	nested := rec(map[string]*schema_pb.Value{"sku": str("s")})
+	unknown(nested.GetRecordValue())
 	keyRecord, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"id": id}})
 	if err != nil {
 		t.Fatal(err)
@@ -576,11 +586,18 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 		kept   bool
 	}{
 		{"declared fields", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": values(str("x")), "addr": rec(map[string]*schema_pb.Value{"sku": str("s")})}, true},
-		{"nulls and an empty list", nil, map[string]*schema_pb.Value{"name": str("a"), "addr": {}, "items": values()}, true},
+		{"a null record", nil, map[string]*schema_pb.Value{"name": str("a"), "addr": {}}, false},
+		{"an empty list", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": values()}, false},
+		{"a null list", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": {}}, false},
+		{"a null in a list", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": values(&schema_pb.Value{}, str("x"))}, false},
+		{"unknown bytes in a value", nil, map[string]*schema_pb.Value{"name": extraValue}, false},
+		{"a value of unknown bytes alone", nil, map[string]*schema_pb.Value{"name": str("a"), "age": onlyUnknown}, false},
+		{"unknown bytes in a nested record", nil, map[string]*schema_pb.Value{"name": str("a"), "addr": nested}, false},
 		{"the key's fields", keyRecord, map[string]*schema_pb.Value{"name": str("a"), "key_id": id}, true},
 		{"the fields of a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"name": str("a"), "key_id": id}, true},
 		{"another field", nil, map[string]*schema_pb.Value{"name": str("a"), "extra": str("e")}, false},
 		{"a key_ field the key does not have", []byte("plain"), map[string]*schema_pb.Value{"name": str("a"), "key_id": id}, false},
+		{"a key_ field with another value than the key's", keyRecord, map[string]*schema_pb.Value{"name": str("a"), "key_id": other}, false},
 		{"text in an int column", nil, map[string]*schema_pb.Value{"name": str("a"), "age": str("abc")}, false},
 		{"another nested field", nil, map[string]*schema_pb.Value{"addr": rec(map[string]*schema_pb.Value{"sku": str("s"), "extra": str("e")})}, false},
 		{"text for a record", nil, map[string]*schema_pb.Value{"addr": str("x")}, false},
@@ -621,6 +638,34 @@ func TestCompactionStopsBeforeHigherOffsets(t *testing.T) {
 	}
 }
 
+// putLegacyEntry stores a window flushed without offsets, named by its start second alone
+func (f *compactionFiler) putLegacyEntry(t *testing.T, at time.Time, entry *filer_pb.LogEntry) {
+	f.putLogEntries(t, at, entry)
+	dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
+	stored := f.entries[dir+topic.LogFileName(at, entry.Offset)]
+	delete(f.entries, dir+stored.Name)
+	stored.Name, stored.Extended = at.Format(topic.TIME_FORMAT), nil
+	f.entries[dir+stored.Name] = stored
+}
+
+// Offset order can compact a file named after a legacy file before it: a retry must still report the
+// legacy file that stopped the run
+func TestCompactionRetriesALegacyFileNamedBetweenOthers(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	start := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	later := start.Add(15 * time.Second).UnixNano()
+	// by name: offsets 10, the legacy file, offsets 0; by offset the last comes first
+	f.putLogEntries(t, start, &filer_pb.LogEntry{TsNs: later, Data: nameRecord(t, "c"), Offset: 10})
+	f.putLegacyEntry(t, start.Add(5*time.Second), &filer_pb.LogEntry{TsNs: later, Data: []byte("raw text"), Offset: 5})
+	f.putLogEntries(t, start.Add(15*time.Second), &filer_pb.LogEntry{TsNs: later, Data: nameRecord(t, "a"), Offset: 0})
+	for run := range 2 {
+		if err := compactNames(t, client); err == nil || !strings.Contains(err.Error(), start.Add(5*time.Second).Format(topic.TIME_FORMAT)+" ") {
+			t.Fatalf("run %d: %v, want the legacy file", run, err)
+		}
+	}
+}
+
 // A retried compaction reports the same legacy file again: what it wrote before the stop must not
 // pass for that file by the time of its newest row
 func TestCompactionRetriesAStoppedLegacyFile(t *testing.T) {
@@ -630,12 +675,7 @@ func TestCompactionRetriesAStoppedLegacyFile(t *testing.T) {
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	for i, data := range [][]byte{nameRecord(t, "a"), []byte("raw text")} {
 		at := start.Add(time.Duration(i) * 10 * time.Second)
-		f.putLogEntries(t, at, &filer_pb.LogEntry{TsNs: start.Add(20 * time.Second).UnixNano(), Data: data, Offset: int64(i)})
-		dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
-		entry := f.entries[dir+topic.LogFileName(at, int64(i))]
-		delete(f.entries, dir+entry.Name)
-		entry.Name, entry.Extended = at.Format(topic.TIME_FORMAT), nil
-		f.entries[dir+entry.Name] = entry
+		f.putLegacyEntry(t, at, &filer_pb.LogEntry{TsNs: start.Add(20 * time.Second).UnixNano(), Data: data, Offset: int64(i)})
 	}
 	for run := range 2 {
 		if err := compactNames(t, client); err == nil || !strings.Contains(err.Error(), start.Add(10*time.Second).Format(topic.TIME_FORMAT)) {

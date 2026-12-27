@@ -159,11 +159,34 @@ func (reason lostInParquet) Error() string { return string(reason) }
 // isRecordOf reports whether record is a record of recordType that parquet keeps in full. Other bytes
 // can unmarshal too, as unknown fields or as fields the topic does not have, and would be lost.
 func isRecordOf(record *schema_pb.RecordValue, recordType *schema_pb.RecordType, key []byte) bool {
+	// the key's fields, decoded at the first field that copies one
+	var keyRecord *schema_pb.RecordValue
+	// isKeyCopy reports whether a field repeats part of the key, which has a column of its own: the
+	// Kafka gateway adds the fields of a schematized key to the record as key_<field>
+	isKeyCopy := func(name string, value *schema_pb.Value) bool {
+		field, found := strings.CutPrefix(name, "key_")
+		if !found {
+			return false
+		}
+		// a key kept framed, as it was produced, cannot be compared without its schema
+		if len(key) >= 5 && key[0] == 0 {
+			return true
+		}
+		// otherwise the key is the record of its fields
+		if keyRecord == nil {
+			keyRecord = &schema_pb.RecordValue{}
+			if proto.Unmarshal(key, keyRecord) != nil {
+				keyRecord.Reset()
+			}
+		}
+		return proto.Equal(keyRecord.Fields[field], value)
+	}
+
 	declared := 0
 	for name, value := range record.Fields {
 		field := fieldNamed(recordType, name)
 		if field == nil {
-			if !isKeyCopy(name, key) {
+			if !isKeyCopy(name, value) {
 				return false
 			}
 			continue
@@ -185,27 +208,12 @@ func fieldNamed(recordType *schema_pb.RecordType, name string) *schema_pb.Field 
 	return nil
 }
 
-// isKeyCopy reports whether the field called name repeats part of the key, which has a column of its
-// own: the Kafka gateway adds the fields of a schematized key to the record as key_<field>
-func isKeyCopy(name string, key []byte) bool {
-	field, found := strings.CutPrefix(name, "key_")
-	if !found {
-		return false
-	}
-	// the key is kept framed, as it was produced, or as the record of its fields
-	if len(key) >= 5 && key[0] == 0 {
-		return true
-	}
-	keyRecord := &schema_pb.RecordValue{}
-	return proto.Unmarshal(key, keyRecord) == nil && keyRecord.Fields[field] != nil
-}
-
-// hasColumns reports whether every part of value has a column of fieldType to go to. Parquet drops a
-// nested field the type lacks, anything but the record or list the type wants, and the elements of a
-// list of records. Scalars are checked as they are written.
+// hasColumns reports whether parquet gives value back as it is. It has no column for a nested field
+// the type lacks or for a list of records, reads a null or empty list back as one empty element and a
+// null record as an empty one, and drops unknown bytes. Scalars are checked as they are written.
 func hasColumns(fieldType *schema_pb.Type, value *schema_pb.Value) bool {
-	if value.GetKind() == nil {
-		return true // a null
+	if len(value.ProtoReflect().GetUnknown()) > 0 {
+		return false
 	}
 	switch t := fieldType.GetKind().(type) {
 	case *schema_pb.Type_RecordType:
@@ -215,11 +223,19 @@ func hasColumns(fieldType *schema_pb.Type, value *schema_pb.Value) bool {
 				return false
 			}
 		}
-		return record != nil
+		return record != nil && len(record.ProtoReflect().GetUnknown()) == 0
 	case *schema_pb.Type_ListType:
+		elementType := t.ListType.GetElementType()
+		if _, scalar := elementType.GetKind().(*schema_pb.Type_ScalarType); !scalar {
+			return false
+		}
 		list := value.GetListValue()
-		_, scalar := t.ListType.GetElementType().GetKind().(*schema_pb.Type_ScalarType)
-		return list != nil && (scalar || len(list.Values) == 0)
+		for _, element := range list.GetValues() {
+			if element.GetKind() == nil || !hasColumns(elementType, element) {
+				return false
+			}
+		}
+		return len(list.GetValues()) > 0 && len(list.ProtoReflect().GetUnknown()) == 0
 	}
 	return true
 }
@@ -274,7 +290,8 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 
 // readAllParquetFiles reports the log files the parquet files name as their sources, and
 // maxTsNs, up to which a file named by its second alone is taken as compacted: the newest
-// row, but of a parquet file that names its sources only up to the first of those.
+// row of the parquet files that name no source, and of those made from such files, which
+// record no offsets, up to the first one they name.
 func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) (maxTsNs int64, compacted map[string]bool, err error) {
 	compacted = make(map[string]bool)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
@@ -285,10 +302,14 @@ func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) 
 			return nil
 		}
 		var sources []string
-		if json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) == nil {
-			for _, source := range sources {
-				compacted[source] = true
-			}
+		named := json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) == nil
+		for _, source := range sources {
+			compacted[source] = true
+		}
+		// offset order can compact a file named later than one left behind, so one that names its
+		// sources and records offsets bounds nothing by time
+		if named && recordsOffsetRange(entry) {
+			return nil
 		}
 
 		// read max ts
