@@ -138,6 +138,10 @@ const (
 	connContextKey contextKey = "connectionContext"
 )
 
+// errCloseConnection ends the connection without a reply, as Kafka does for a request it cannot
+// read: no reply of the request's layout would tell the client that
+var errCloseConnection = errors.New("closing the connection")
+
 // kafkaRequest represents a Kafka API request to be processed
 type kafkaRequest struct {
 	correlationID uint32
@@ -345,7 +349,7 @@ func NewHandler() *Handler {
 func NewTestHandlerWithMock(mockHandler SeaweedMQHandlerInterface) *Handler {
 	return &Handler{
 		seaweedMQHandler:      mockHandler,
-		consumerOffsetStorage: nil, // Unit tests don't need offset storage
+		consumerOffsetStorage: newOffsetStorageAdapter(consumer_offset.NewMemoryStorage()),
 		groupCoordinator:      consumer.NewGroupCoordinator(),
 		registeredSchemas:     make(map[string]bool),
 		topicSchemaConfigs:    make(map[string]*TopicSchemaConfig),
@@ -650,6 +654,12 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 					// Send this response
 					var respBody []byte
+					if errors.Is(readyResp.err, errCloseConnection) {
+						glog.Warningf("[%s] correlation=%d: %v", connectionID, readyResp.correlationID, readyResp.err)
+						conn.Close() // the request reader ends with this
+						correlationQueueMu.Unlock()
+						return
+					}
 					if readyResp.err != nil {
 						glog.Errorf("[%s] Error processing correlation=%d: %v", connectionID, readyResp.correlationID, readyResp.err)
 						// Build an API-versioned error response so the body matches
