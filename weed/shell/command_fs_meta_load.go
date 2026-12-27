@@ -187,7 +187,9 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 		// check collection name pattern
 		entryFullName := string(util.FullPath(fullEntry.Dir).Child(fullEntry.Entry.Name))
 		if dirPrefix != "" {
-			if !strings.HasPrefix(fullEntry.Dir, dirPrefix) {
+			// a folder the prefix names is loaded too: it holds its own attributes
+			named := fullEntry.Entry.IsDirectory && strings.HasPrefix(entryFullName+"/", dirPrefix)
+			if !named && !strings.HasPrefix(fullEntry.Dir+"/", dirPrefix) {
 				if verbose {
 					printf("not match dir prefix %s\n", entryFullName)
 				}

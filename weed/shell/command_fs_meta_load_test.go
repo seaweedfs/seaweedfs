@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -360,6 +361,40 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 			if _, loaded := got[name]; loaded != (tc.mounts == nil) {
 				t.Errorf("mounts=%v: %s loaded=%v", tc.mounts, name, loaded)
 			}
+		}
+	}
+}
+
+// -dirPrefix loads the folders it names with their own entries, which carry
+// their attributes, and the files directly in them.
+func TestFsMetaLoadDirPrefix(t *testing.T) {
+	for dirPrefix, want := range map[string]string{
+		"/buckets/important":  "/buckets/important /buckets/important/a /buckets/important/sub /buckets/important/sub/b /buckets/importantlog /buckets/importantlog/c",
+		"/buckets/important/": "/buckets/important /buckets/important/a /buckets/important/sub /buckets/important/sub/b",
+	} {
+		var buf bytes.Buffer
+		writeMetaEntry(t, &buf, "/", "buckets", true)
+		writeMetaEntry(t, &buf, "/buckets", "important", true)
+		writeMetaEntry(t, &buf, "/buckets", "importantlog", true)
+		writeMetaEntry(t, &buf, "/buckets", "important.txt", false)
+		writeMetaEntry(t, &buf, "/buckets", "other", true)
+		writeMetaEntry(t, &buf, "/buckets/important", "a", false)
+		writeMetaEntry(t, &buf, "/buckets/important", "sub", true)
+		writeMetaEntry(t, &buf, "/buckets/importantlog", "c", false)
+		writeMetaEntry(t, &buf, "/buckets/important/sub", "b", false)
+		writeMetaEntry(t, &buf, "/buckets/other", "d", false)
+
+		var created []string
+		client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+			created = append(created, req.Directory+"/"+req.Entry.Name)
+			return &filer_pb.CreateEntryResponse{}, nil
+		}}
+		if _, _, err := (&commandFsMetaLoad{}).loadEntries(&buf, client, dirPrefix, 1, false, nil, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(created)
+		if got := strings.Join(created, " "); got != want {
+			t.Errorf("-dirPrefix=%s loaded %s, want %s", dirPrefix, got, want)
 		}
 	}
 }
