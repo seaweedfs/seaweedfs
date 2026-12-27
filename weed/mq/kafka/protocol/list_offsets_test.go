@@ -94,25 +94,31 @@ func testListOffsetsByTimestamp(t *testing.T, log *loggedPartition, timestamp, w
 // boundedReads is a log that checks every read is bounded, as a broker can stall while still connected.
 type boundedReads struct {
 	loggedPartition
-	t     *testing.T
-	reads int
+	t         *testing.T
+	deadlines []time.Time
 }
 
 func (p *boundedReads) GetStoredRecords(ctx context.Context, topic string, partition int32, from int64, max int) ([]integration.SMQRecord, error) {
-	p.reads++
-	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > listOffsetsReadTimeout {
-		p.t.Errorf("read at offset %d is not bounded by %v", from, listOffsetsReadTimeout)
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > listOffsetsLookupTimeout {
+		p.t.Errorf("read at offset %d is not bounded by %v", from, listOffsetsLookupTimeout)
 	}
+	p.deadlines = append(p.deadlines, deadline)
 	return p.loggedPartition.GetStoredRecords(ctx, topic, partition, from, max)
 }
 
-func TestListOffsetsByTimestampBoundsEachRead(t *testing.T) {
-	log := &boundedReads{loggedPartition: loggedPartition{records: []loggedRecord{{0, 1000}, {1, 2000}, {2, 3000}}}, t: t}
+func TestListOffsetsByTimestampBoundsTheLookup(t *testing.T) {
+	log := &boundedReads{loggedPartition: loggedPartition{records: []loggedRecord{{0, 1000}, {1, 2000}, {2, 3000}, {3, 4000}}}, t: t}
 	h := &Handler{seaweedMQHandler: log}
-	if offset, ms, err := h.offsetForTimestamp(context.Background(), "events", 0, 2500); err != nil || offset != 2 || ms != 3000 {
-		t.Fatalf("got offset %d time %d err %v, want offset 2 time 3000", offset, ms, err)
+	if offset, ms, err := h.offsetForTimestamp(context.Background(), "events", 0, 3500); err != nil || offset != 3 || ms != 4000 {
+		t.Fatalf("got offset %d time %d err %v, want offset 3 time 4000", offset, ms, err)
 	}
-	if log.reads == 0 {
-		t.Fatal("the lookup read no records")
+	if len(log.deadlines) < 2 {
+		t.Fatalf("the lookup read %d records, want several", len(log.deadlines))
+	}
+	for _, deadline := range log.deadlines[1:] {
+		if !deadline.Equal(log.deadlines[0]) {
+			t.Fatalf("reads have deadlines %v, want one for the whole lookup", log.deadlines)
+		}
 	}
 }

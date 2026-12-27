@@ -2057,14 +2057,16 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 
 }
 
-// listOffsetsReadTimeout bounds each record read of a timestamp lookup, which runs on the
-// connection's control worker ahead of its heartbeats and commits.
-const listOffsetsReadTimeout = 5 * time.Second
+// listOffsetsLookupTimeout bounds a timestamp lookup, which runs on the connection's control
+// worker ahead of its heartbeats and commits.
+const listOffsetsLookupTimeout = 5 * time.Second
 
 // offsetForTimestamp returns the offset and time (ms) of the first record stamped at or after
 // timestamp, or -1 and -1 when there is none. The broker stamps records in offset order, so it
 // halves the log, reading one record at a time.
 func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (int64, int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, listOffsetsLookupTimeout)
+	defer cancel()
 	low, err := h.seaweedMQHandler.GetEarliestOffset(topic, partition)
 	if err != nil {
 		return -1, -1, err
@@ -2076,9 +2078,7 @@ func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partitio
 	offset, recordTime := int64(-1), int64(-1)
 	for low < high {
 		mid := low + (high-low)/2
-		readCtx, cancel := context.WithTimeout(ctx, listOffsetsReadTimeout)
-		records, err := h.seaweedMQHandler.GetStoredRecords(readCtx, topic, partition, mid, 1)
-		cancel()
+		records, err := h.seaweedMQHandler.GetStoredRecords(ctx, topic, partition, mid, 1)
 		if err != nil {
 			return -1, -1, err
 		}
