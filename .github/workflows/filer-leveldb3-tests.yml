@@ -55,4 +55,4 @@ jobs:
     - name: Run tests
       run: |
         go build -o "$RUNNER_TEMP/weed" ./weed
-        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=20m ${{ matrix.tests }} '^Test(Bucket|Cop|Filers|Master)' ./test/filer_leveldb3
+        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=20m ${{ matrix.tests }} '^Test(Bucket|Cop|Filers|Master|Owner)' ./test/filer_leveldb3
