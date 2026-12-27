@@ -13,6 +13,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
+// offlineMock is FastMockHandler without a broker address: the gateway registers topic schemas with
+// brokers, which a test must not reach
+type offlineMock struct{ FastMockHandler }
+
+func (*offlineMock) GetBrokerAddresses() []string { return nil }
+
 // A gateway that has not seen a produce returns a stored record framed with the topic's latest
 // value schema, not as JSON.
 func TestFetchFramesValuesAfterRestart(t *testing.T) {
@@ -30,7 +36,8 @@ func TestFetchFramesValuesAfterRestart(t *testing.T) {
 		}
 	}))
 	t.Cleanup(registry.Close)
-	h := NewTestHandlerWithMock(&FastMockHandler{})
+	h := NewTestHandlerWithMock(&offlineMock{})
+	t.Cleanup(h.groupCoordinator.Close)
 	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
 		t.Fatal(err)
 	}
@@ -48,5 +55,35 @@ func TestFetchFramesValuesAfterRestart(t *testing.T) {
 		if got := h.decodeRecordValueToKafkaMessage(topic, stored); !bytes.Equal(got, want) {
 			t.Errorf("%s: fetched %q, want %q", topic, got, want)
 		}
+	}
+}
+
+// The schema a produce records while the gateway looks up the latest one is kept.
+func TestFetchKeepsTheSchemaAProduceRecorded(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	var h *Handler
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/subjects/events-value/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "schema": valueSchema})
+		case "/schemas/ids/2":
+			h.storeTopicSchemaConfig("events", 1, schema.FormatAvro) // a produce, during the lookup
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h = NewTestHandlerWithMock(&offlineMock{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.isSchematizedTopic("events")
+	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 1 {
+		t.Errorf("recorded schema %+v (%v), want ID 1", config, err)
 	}
 }

@@ -967,13 +967,7 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 		return
 	}
 
-	// Only a produce records which schema a topic's values were written with, and without it Fetch
-	// returns them as JSON. A gateway that has seen none, as after a restart, takes the latest
-	if config, err := h.getTopicSchemaConfig(topicName); err != nil || config.ValueSchemaID == 0 {
-		if latest, err := h.schemaManager.GetSchemaByID(latestSchema.LatestID); err == nil {
-			h.storeTopicSchemaConfig(topicName, latest.ID, latest.Format)
-		}
-	}
+	h.recordLatestValueSchema(topicName, latestSchema.LatestID)
 
 	// Convert CachedSubject to CachedSchema format for reuse
 	// Note: CachedSubject has different field structure than expected
@@ -988,6 +982,40 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 
 	// Use existing function to handle the schema update
 	h.ensureTopicSchemaFromRegistryCache(topicName, cachedSchema)
+}
+
+// recordLatestValueSchema records latestID as the schema of a topic's values when no produce has
+// recorded one: without it Fetch returns them as JSON, as it did after a restart
+func (h *Handler) recordLatestValueSchema(topicName string, latestID uint32) {
+	recorded := func() bool {
+		config := h.topicSchemaConfigs[topicName]
+		return config != nil && config.ValueSchemaID != 0
+	}
+	h.topicSchemaConfigMu.RLock()
+	known := recorded()
+	h.topicSchemaConfigMu.RUnlock()
+	if known {
+		return
+	}
+	latest, err := h.schemaManager.GetSchemaByID(latestID)
+	if err != nil {
+		return
+	}
+
+	h.topicSchemaConfigMu.Lock()
+	defer h.topicSchemaConfigMu.Unlock()
+	// a produce may have recorded the schema it used during the lookup
+	if recorded() {
+		return
+	}
+	if h.topicSchemaConfigs == nil {
+		h.topicSchemaConfigs = make(map[string]*TopicSchemaConfig)
+	}
+	if h.topicSchemaConfigs[topicName] == nil {
+		h.topicSchemaConfigs[topicName] = &TopicSchemaConfig{}
+	}
+	h.topicSchemaConfigs[topicName].ValueSchemaID = latest.ID
+	h.topicSchemaConfigs[topicName].ValueSchemaFormat = latest.Format
 }
 
 // ensureTopicKeySchemaFromLatestSchema ensures topic configuration is updated when key schema is retrieved
