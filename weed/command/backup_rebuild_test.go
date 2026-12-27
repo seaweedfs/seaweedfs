@@ -389,6 +389,7 @@ func TestBackupNamesTheCopyForTheCollection(t *testing.T) {
 	}{
 		{"first backup", "", "", "c_1"},
 		{"earlier copy named by the id", "", "1", "1"},
+		{"earlier copy with an interrupted commit", "", "1.cpd", "1"},
 		{"collection given", "other", "", "other_1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,6 +400,15 @@ func TestBackupNamesTheCopyForTheCollection(t *testing.T) {
 			if tc.earlier != "" {
 				if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
 					t.Fatalf("earlier backup: %v", err)
+				}
+			}
+			if tc.earlier == "1.cpd" {
+				// the data file is gone and its replacement not renamed yet
+				if err := os.Rename(filepath.Join(*s.dir, "1.dat"), filepath.Join(*s.dir, "1.cpd")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(*s.dir, "1.cpc"), nil, 0644); err != nil {
+					t.Fatal(err)
 				}
 			}
 			vs.collection, *s.collection = "c", tc.flag
@@ -416,5 +426,19 @@ func TestBackupNamesTheCopyForTheCollection(t *testing.T) {
 				t.Errorf("%s.dat differs from the source", tc.want)
 			}
 		})
+	}
+}
+
+// The collection becomes part of a file name, so it must not lead elsewhere.
+func TestBackupRefusesACollectionWithAPath(t *testing.T) {
+	setBackupTestFlags(t)
+	vs, address := startBackupTestVolumeServer(t)
+	vs.set(backupTestDat(t, 1, 3), false, 0)
+	vs.collection, *s.collection = "../c", ""
+	if err, _ := backupFromLocation(address, grpc.WithTransportCredentials(insecure.NewCredentials()), 1); err == nil {
+		t.Error("the backup succeeded")
+	}
+	if copies, _ := filepath.Glob(filepath.Join(*s.dir, "..", "c_1.*")); len(copies) != 0 {
+		t.Errorf("files outside the backup directory: %v", copies)
 	}
 }
