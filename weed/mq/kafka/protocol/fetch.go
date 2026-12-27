@@ -1009,7 +1009,7 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 }
 
 // decodeRecordValueToKafkaMessage decodes a RecordValue back to the original Kafka message bytes
-func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, hasSchema ...func() bool) []byte {
+func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, hasSchema func() bool) []byte {
 	if recordValueBytes == nil {
 		return nil
 	}
@@ -1046,13 +1046,8 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 
 	// protobuf of the client's own can parse as a record with unset values, such as one whose
 	// first field is a message; only a topic with a schema has stored nulls
-	if hasUnsetValue(recordValue) {
-		if len(hasSchema) == 0 {
-			hasSchema = []func() bool{func() bool { return h.hasValueSchema(topicName) }}
-		}
-		if !hasSchema[0]() {
-			return recordValueBytes
-		}
+	if hasUnsetValue(recordValue) && !hasSchema() {
+		return recordValueBytes
 	}
 
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
