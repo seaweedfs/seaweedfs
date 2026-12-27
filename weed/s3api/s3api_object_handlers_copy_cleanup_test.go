@@ -392,6 +392,56 @@ func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
 	}
 }
 
+// lateFailureFiler applies its first transaction, and answers that the second
+// mutation of it failed.
+type lateFailureFiler struct {
+	*ambiguousPutFiler
+	failed atomic.Bool
+}
+
+func (f *lateFailureFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	resp, err := f.ambiguousPutFiler.ObjectTransaction(ctx, req)
+	if err != nil || f.failed.Swap(true) {
+		return resp, err
+	}
+	second := int32(1)
+	return &filer_pb.ObjectTransactionResponse{Error: "mutation 1: failed", FailedMutation: &second}, nil
+}
+
+// A versioned copy can fail after it became the latest version. Taking the
+// version back also takes back the pointer to it.
+func TestCopyObjectRollbackRestoresTheLatestVersion(t *testing.T) {
+	const versions = "/buckets/" + keepAliveDst + "/" + keepAliveObject + ".versions"
+	earlier := generateVersionId(true)
+	f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{
+		versions: {Name: keepAliveObject + ".versions", IsDirectory: true, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(earlier),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + earlier),
+		}},
+		versions + "/v_" + earlier: {Name: "v_" + earlier, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(earlier)}},
+	}}
+	s3a, _, _ := copyLeakServer(t, f)
+	s3a.bucketConfigCache.Set(keepAliveDst, &BucketConfig{Name: keepAliveDst, Ownership: s3_constants.OwnershipObjectWriter, Versioning: s3_constants.VersioningEnabled})
+	owner := startFakeFiler(t, &lateFailureFiler{ambiguousPutFiler: f})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", rr.Code)
+	}
+	if latest := string(f.entries[versions].Extended[s3_constants.ExtLatestVersionFileNameKey]); latest != "v_"+earlier {
+		t.Errorf("latest version is %s, want the earlier v_%s", latest, earlier)
+	}
+	for name := range f.entries {
+		if strings.HasPrefix(name, versions+"/") && name != versions+"/v_"+earlier {
+			t.Errorf("the failed copy left %s", name)
+		}
+	}
+}
+
 // UploadPartCopy whose part write fails keeps the chunks it copied, for the
 // same reason.
 func TestCopyObjectPartWriteFailureKeepsCopiedChunks(t *testing.T) {

@@ -959,8 +959,9 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 			}
 			if err = routedPutError(resp); err != nil {
 				if resp.FailedMutation != nil {
-					if rollbackErr := s3a.rollbackCopyVersion(owner, dstBucket, normalizedObject, versionObjectPath); rollbackErr != nil {
-						glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed commit error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
+					// The version may be stored, and even be the latest one already.
+					if _, code := s3a.routedDeleteSpecificVersion(owner, dstBucket, normalizedObject, versionId, false, false, false, nil); code != s3err.ErrNone {
+						glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed commit error: code %d", versionId, dstBucket, normalizedObject, code)
 					}
 				}
 				return "", "", 0, fmt.Errorf("commit version %s of %s/%s: %w", versionId, dstBucket, normalizedObject, err)
@@ -974,7 +975,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 			return "", "", 0, err
 		}
 		if err = s3a.updateLatestVersionInDirectory(dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
-			if rollbackErr := s3a.rollbackCopyVersion("", dstBucket, normalizedObject, versionObjectPath); rollbackErr != nil {
+			if rollbackErr := s3a.rollbackCopyVersion(dstBucket, versionObjectPath); rollbackErr != nil {
 				glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after latest pointer update error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
 			}
 			glog.Errorf("CopyObjectHandler: failed to update latest version in directory: %v", err)
@@ -1024,29 +1025,9 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 	}
 }
 
-func (s3a *S3ApiServer) rollbackCopyVersion(owner pb.ServerAddress, bucket, normalizedObject, versionObjectPath string) error {
-	versionPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), versionObjectPath))
-	versionDir, versionName := versionPath.DirAndName()
-	if owner == "" {
-		return s3a.rmObject(context.Background(), versionDir, versionName, true, false)
-	}
-	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
-		LockKey:  string(versionPath),
-		RouteKey: s3a.objectRouteKey(bucket, normalizedObject),
-		Mutations: []*filer_pb.ObjectMutation{{
-			Type:         filer_pb.ObjectMutation_DELETE,
-			Directory:    versionDir,
-			Name:         versionName,
-			IsDeleteData: true,
-		}},
-	})
-	if err != nil {
-		return err
-	}
-	if resp.Error != "" {
-		return errors.New(resp.Error)
-	}
-	return nil
+func (s3a *S3ApiServer) rollbackCopyVersion(bucket, versionObjectPath string) error {
+	versionDir, versionName := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), versionObjectPath)).DirAndName()
+	return s3a.rmObject(context.Background(), versionDir, versionName, true, false)
 }
 
 func (s3a *S3ApiServer) resolveCopySourceEntry(bucket, object, versionId, versioningState string) (*filer_pb.Entry, error) {
