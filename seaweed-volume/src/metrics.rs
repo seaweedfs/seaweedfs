@@ -512,6 +512,15 @@ pub static VOLUME_FILE_COUNT: LazyLock<IntGauge> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+/// When the volume server started, in seconds since the UNIX epoch (Go: VolumeServerStartTimeSeconds).
+pub static START_TIME_SECONDS: LazyLock<Gauge> = LazyLock::new(|| {
+    Gauge::new(
+        "SeaweedFS_volumeServer_start_time_seconds",
+        "Start time of the volume server, as seconds since UNIX epoch.",
+    )
+    .expect("metric can be created")
+});
+
 // ---- Build info (Go: BuildInfo) ----
 
 /// Build information gauge, always set to 1. Matches Go:
@@ -632,6 +641,7 @@ pub fn register_metrics() {
             Box::new(DISK_FREE_BYTES.clone()),
             Box::new(INFLIGHT_REQUESTS.clone()),
             Box::new(VOLUME_FILE_COUNT.clone()),
+            Box::new(START_TIME_SECONDS.clone()),
             // Build info
             Box::new(BUILD_INFO.clone()),
         ];
@@ -639,14 +649,16 @@ pub fn register_metrics() {
             REGISTRY.register(m).expect("metric registered");
         }
 
+        START_TIME_SECONDS.set(chrono::Utc::now().timestamp() as f64);
+
         // Set build info gauge to 1 with version/commit/sizelimit/os/arch labels (matches Go).
         BUILD_INFO
             .with_label_values(&[
-                version::version(),
+                version::version_number(),
                 version::commit(),
                 version::size_limit(),
-                std::env::consts::OS,
-                std::env::consts::ARCH,
+                version::goos(),
+                version::goarch(),
             ])
             .set(1.0);
     });
@@ -758,6 +770,29 @@ mod tests {
         REQUEST_COUNTER.with_label_values(&["GET", "200"]).inc();
         let output = gather_metrics();
         assert!(output.contains("SeaweedFS_volumeServer_request_total"));
+    }
+
+    #[test]
+    fn test_build_info_labels_and_start_time_as_in_go() {
+        register_metrics();
+        let output = gather_metrics();
+        let labels = output
+            .lines()
+            .find(|line| line.starts_with("SeaweedFS_build_info{"))
+            .unwrap();
+        // Go keeps "8000GB" or "30GB" in sizelimit only.
+        let version = format!("version=\"{}\"", version::version_number());
+        assert!(!version.contains(' ') && labels.contains(&version));
+        let arch = if cfg!(target_arch = "x86_64") {
+            "amd64"
+        } else {
+            version::goarch()
+        };
+        assert!(labels.contains(&format!("goarch=\"{arch}\"")), "{labels}");
+        let started = START_TIME_SECONDS.get();
+        let now = chrono::Utc::now().timestamp() as f64;
+        assert!(started > now - 3600.0 && started <= now, "{started}");
+        assert!(output.contains("\nSeaweedFS_volumeServer_start_time_seconds "));
     }
 
     #[test]

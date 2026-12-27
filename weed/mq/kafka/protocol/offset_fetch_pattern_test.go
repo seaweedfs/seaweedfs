@@ -1,9 +1,16 @@
 package protocol
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/consumer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/consumer_offset"
 )
 
 // TestOffsetCommitFetchPattern verifies the critical pattern:
@@ -216,4 +223,97 @@ func TestLongPollWithOffsetCommit(t *testing.T) {
 
 		t.Logf("✅ Long-poll not confused with throttling")
 	})
+}
+
+// unlistableStorage fails every listing of a group's offsets, after calling onList
+type unlistableStorage struct {
+	ConsumerOffsetStorage
+	onList func()
+}
+
+func (s unlistableStorage) FetchAllOffsets(string) (map[TopicPartition]OffsetMetadata, error) {
+	s.onList()
+	return nil, errors.New("filer unavailable")
+}
+
+// The stored offsets are listed without the group's lock, and a listing that fails is answered with a
+// retriable group error, not with no offsets.
+func TestOffsetFetchOfAllTopicsWhenListingFails(t *testing.T) {
+	handler := &Handler{groupCoordinator: consumer.NewGroupCoordinator()}
+	t.Cleanup(handler.groupCoordinator.Close)
+	group := handler.groupCoordinator.GetOrCreateGroup("g")
+	handler.consumerOffsetStorage = unlistableStorage{onList: func() {
+		if !group.Mu.TryLock() {
+			t.Error("the group is locked while its offsets are listed")
+			return
+		}
+		group.Mu.Unlock()
+	}}
+
+	request := append(binary.BigEndian.AppendUint16(nil, 1), 'g')
+	request = binary.BigEndian.AppendUint32(request, math.MaxUint32) // every topic
+	for version := uint16(2); version <= 5; version++ {
+		var want []byte
+		if version >= 3 {
+			want = make([]byte, 4) // throttle_time_ms
+		}
+		want = binary.BigEndian.AppendUint32(want, 0) // no topics
+		want = binary.BigEndian.AppendUint16(want, uint16(ErrorCodeOffsetLoadInProgress))
+		got, err := handler.handleOffsetFetch(1, version, request)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("OffsetFetch v%d: %v, got %x, want %x", version, err, got, want)
+		}
+	}
+}
+
+// OffsetFetch with a null topic array asks for every offset the group has, stored or in memory.
+func TestOffsetFetchOfAllTopicsReturnsEveryCommittedOffset(t *testing.T) {
+	storage := consumer_offset.NewMemoryStorage()
+	handler := &Handler{
+		groupCoordinator:      consumer.NewGroupCoordinator(),
+		consumerOffsetStorage: newOffsetStorageAdapter(storage),
+	}
+	t.Cleanup(handler.groupCoordinator.Close)
+	// stored only, as after a restart, and one committed since
+	for _, c := range []struct {
+		topic     string
+		partition int32
+		offset    int64
+	}{{"b", 0, 7}, {"a", 2, 5}} {
+		if err := storage.CommitOffset("g", c.topic, c.partition, c.offset, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group := handler.groupCoordinator.GetOrCreateGroup("g")
+	if err := handler.commitOffset(group, "a", 0, 3, "m"); err != nil {
+		t.Fatal(err)
+	}
+
+	str := func(s string) []byte { return append(binary.BigEndian.AppendUint16(nil, uint16(len(s))), s...) }
+	i16 := func(v int16) []byte { return binary.BigEndian.AppendUint16(nil, uint16(v)) }
+	i32 := func(v int32) []byte { return binary.BigEndian.AppendUint32(nil, uint32(v)) }
+	i64 := func(v int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(v)) }
+
+	for version := uint16(2); version <= 5; version++ {
+		partition := func(index int32, offset int64, metadata string) []byte {
+			b := bytes.Join([][]byte{i32(index), i64(offset)}, nil)
+			if version >= 5 {
+				b = append(b, i32(0)...) // leader_epoch
+			}
+			return bytes.Join([][]byte{b, str(metadata), i16(0)}, nil)
+		}
+		var want []byte
+		if version >= 3 {
+			want = i32(0) // throttle_time_ms
+		}
+		want = bytes.Join([][]byte{want, i32(2),
+			str("a"), i32(2), partition(0, 3, "m"), partition(2, 5, ""),
+			str("b"), i32(1), partition(0, 7, ""),
+			i16(0)}, nil)
+
+		got, err := handler.handleOffsetFetch(1, version, append(str("g"), i32(-1)...))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("OffsetFetch v%d: %v\n got  %x\n want %x", version, err, got, want)
+		}
+	}
 }

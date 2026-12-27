@@ -585,7 +585,7 @@ func (fs *FilerServer) checkForwardedWrite(ctx context.Context, key string) erro
 }
 
 func notWriteOwnerError(key string, owner pb.ServerAddress) error {
-	st := status.Newf(codes.Unavailable, "not the write owner of %s: %s is", key, owner)
+	st := status.Newf(codes.Unavailable, filer_pb.NotWriteOwnerMessage+"%s: %s is", key, owner)
 	withReason, err := st.WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason, Domain: "seaweedfs"})
 	if err != nil {
 		return st.Err()

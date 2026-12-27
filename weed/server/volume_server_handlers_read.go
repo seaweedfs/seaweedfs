@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/images"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -462,6 +463,11 @@ func (vs *VolumeServer) tryHandleChunkedFile(n *needle.Needle, fileName string, 
 
 	chunkedFileReader := operation.NewChunkedFileReader(chunkManifest.Chunks, vs.GetMaster(context.Background()), vs.grpcDialOption)
 	defer chunkedFileReader.Close()
+	// The request was authorized for the manifest; its chunks are read with
+	// this server's own token for each.
+	chunkedFileReader.ReadJwt = func(fileId string) string {
+		return string(security.GenJwtForVolumeServer(vs.guard.ReadSigningKey(), vs.guard.ReadExpiresAfterSec(), baseFid(fileId)))
+	}
 
 	rs := conditionallyCropImages(chunkedFileReader, ext, r)
 	rs = conditionallyResizeImages(rs, ext, r)

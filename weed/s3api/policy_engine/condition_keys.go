@@ -42,6 +42,8 @@ func init() {
 		"s3tables:tableName",
 		"s3vectors:VectorBucketTag/",
 		"sts:DurationSeconds",
+		"sts:ExternalId",
+		"sts:RoleSessionName",
 	} {
 		conditionKeys[strings.ToLower(name)] = name
 	}

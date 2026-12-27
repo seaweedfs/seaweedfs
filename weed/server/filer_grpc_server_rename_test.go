@@ -471,6 +471,29 @@ func TestAtomicRenameEntryEmitsLogicalRenameEvent(t *testing.T) {
 	}
 }
 
+// Entries from before numbers were stored keep the one mounts show for them.
+func TestRenameKeepsTheNumberMountsShow(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/dir"] = newDirectoryEntry("/dir", 0)
+	store.entries["/dir/file"] = newFileEntry("/dir/file", 0)
+	want := map[string]uint64{"/moved": store.entries["/dir"].ShownInode(), "/moved/file": store.entries["/dir/file"].ShownInode()}
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "dir", NewDirectory: "/", NewName: "moved",
+	}); err != nil {
+		t.Fatalf("AtomicRenameEntry: %v", err)
+	}
+	for path, inode := range want {
+		moved, err := store.FindEntry(context.Background(), util.FullPath(path))
+		if err != nil {
+			t.Fatalf("find %s: %v", path, err)
+		}
+		if moved.Attr.Inode != inode {
+			t.Errorf("%s has inode %d, want %d", path, moved.Attr.Inode, inode)
+		}
+	}
+}
+
 func TestAtomicRenameEntryOverwriteEmitsDeleteThenRename(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)

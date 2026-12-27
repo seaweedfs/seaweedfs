@@ -146,6 +146,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// for subsequent permission checks on children.
 	wfs.mapPbIdFromFilerToLocal(newEntry)
 
+	wfs.releaseDeletedName(entryFullPath)
 	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true)
 
 	// A new directory is empty, so it is cached right away: the first Lookup
@@ -216,7 +217,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		IgnoreRecursiveError: true, // ignore recursion error since the OS should manage it
 		Signatures:           []int32{wfs.signature},
 	}
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
+	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq, nil)
 	if err != nil {
 		glog.V(1).Infof("remove %s: %v", entryFullPath, err)
 		if filer.IsNonEmptyFolderError(err) {
@@ -227,6 +228,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		// a directory someone else removed.
 		return fuse.EIO
 	}
+	wfs.noteAnswer(resp)
 
 	event := metadataDeleteEvent(string(dirFullPath), name, true)
 	if resp != nil && resp.MetadataEvent != nil {

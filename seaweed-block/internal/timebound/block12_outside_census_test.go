@@ -31,6 +31,7 @@ var recordWriteMethods = map[string]bool{
 	"CreateHead": true, "CreateDeletedHead": true, "UpdateHead": true,
 	"CreateVolumeRecord": true, "CreateEntry": true, "UpdateEntry": true,
 	"DeleteEntry": true, "DeleteOfVolume": true, "DeleteMarked": true,
+	"UpdateEntryIfChunks": true,
 }
 
 // objectWriteMethods are the conditional writes of a volume's objects
@@ -1012,7 +1013,7 @@ func mixedFileOutside(trace, registry string, scope, wholeFiles map[string]bool,
 			bare = fn[i+1:]
 		}
 		for _, c := range cells[file] {
-			if strings.Contains(c, fn) || containsWord(c, bare) {
+			if containsWord(c, fn) || containsWord(c, bare) {
 				return true
 			}
 		}
@@ -1110,7 +1111,7 @@ func actionFileUnmappedSites(trace string, scope map[string]bool, direct []write
 			bare = fn[i+1:]
 		}
 		for _, c := range named[file] {
-			if strings.Contains(c, fn) || containsWord(c, bare) {
+			if containsWord(c, fn) || containsWord(c, bare) {
 				return true
 			}
 		}
@@ -1194,7 +1195,7 @@ func namedOnRow(trace, file, fn string) bool {
 			continue
 		}
 		if strings.HasPrefix(f[1], "NONE: text-and-tests") || strings.HasPrefix(f[1], "NONE: old-form-unreachable") || strings.HasPrefix(f[1], "NOT ACCEPTED: ") {
-			if strings.Contains(f[1], fn) || containsWord(f[1], bare) {
+			if containsWord(f[1], fn) || containsWord(f[1], bare) {
 				return true
 			}
 		}
@@ -1232,6 +1233,8 @@ var declaredEntryWrites = map[string]string{
 	"core/frontend/chunkstore/layout_create.go LayoutStore.CreateVolumeRecord CreateEntry":            "not the record: the volume object",
 	"core/frontend/chunkstore/layout_store.go LayoutStore.Create CreateEntry":                         "not the record: an object",
 	"core/frontend/chunkstore/layout_store.go LayoutStore.changeMeta UpdateEntry":                     "not the record: an object's metadata",
+	"core/frontend/chunkstore/layout_store.go LayoutStore.changeMeta UpdateEntryIfChunks":             "not the record: an object's metadata, conditional on its tags and its chunks",
+	"core/frontend/chunkstore/startup_head_probe.go probeChunkCondition UpdateEntryIfChunks":          "not the record: the startup probe's own disposable HEAD, rewritten only to learn whether the filer enforces the chunk condition",
 	"core/frontend/chunkstore/retain_b.go LayoutStore.WriteRetention CreateEntry":                     "not the record: the retention entry",
 	"core/frontend/chunkstore/retain_b.go LayoutStore.WriteRetention UpdateEntry":                     "not the record: the retention entry",
 	"core/frontend/chunkstore/snapshot_operation.go LayoutStore.createOperationReceipt CreateEntry":   "not the record: a snapshot operation entry",
@@ -1378,5 +1381,33 @@ func TestBlock12RecordIsNeverReplacedOrRemovedWholesale(t *testing.T) {
 	}
 	if p := recursiveDeletes("x.go", "IsRecursive: false"); len(p) != 0 {
 		t.Fatalf("a non-recursive delete refused: %v", p)
+	}
+}
+
+// The chunk-conditional update is in the
+// inventory, and its condition is its 4th argument.
+func TestBlock12StrictChunkConditionalUpdateIsInventoried(t *testing.T) {
+	if !recordWriteMethods["UpdateEntryIfChunks"] {
+		t.Fatal("UpdateEntryIfChunks is not a record write method: its callers are not scanned")
+	}
+	if p := checkEntryWrites([]entryWrite{{"core/frontend/chunkstore/fast_path.go", "LayoutStore.writeIfChunks", "UpdateEntryIfChunks", 7, "nil"}}); len(p) != 1 || !strings.Contains(p[0], "writeIfChunks") {
+		t.Fatalf("an undeclared UpdateEntryIfChunks caller: %v; want red", p)
+	}
+	k := "core/frontend/chunkstore/fast_path.go LayoutStore.writeIfChunks UpdateEntryIfChunks"
+	declaredEntryWrites[k] = "record update: a control"
+	defer delete(declaredEntryWrites, k)
+	if p := checkRecordWritesConditional([]entryWrite{{"core/frontend/chunkstore/fast_path.go", "LayoutStore.writeIfChunks", "UpdateEntryIfChunks", 7, "nil"}}); len(p) != 1 {
+		t.Fatalf("a record update by UpdateEntryIfChunks with a nil 4th argument: %v; want red", p)
+	}
+}
+
+// A row names a function only by its whole name: Create is not CreateNamed.
+func TestBlock12StrictRowOwnershipNeedsTheWholeName(t *testing.T) {
+	trace := "core/p/x.go\tNONE: text-and-tests: BCatalog.CreateNamed writes the named record (TestX)\n"
+	if namedOnRow(trace, "core/p/x.go", "Create") || namedOnRow(trace, "core/p/x.go", "BCatalog.Create") {
+		t.Fatal("a row naming only CreateNamed owns Create")
+	}
+	if !namedOnRow(trace, "core/p/x.go", "BCatalog.CreateNamed") || !namedOnRow(trace, "core/p/x.go", "CreateNamed") {
+		t.Fatal("the whole name is no longer matched")
 	}
 }

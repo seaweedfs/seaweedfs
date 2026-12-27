@@ -193,6 +193,61 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 		}
 	})
 
+	t.Run("the trust policy sees where the request comes from", func(t *testing.T) {
+		for sourceRange, want := range map[string]int{"192.0.2.0/24": http.StatusOK, "198.51.100.0/24": http.StatusForbidden} {
+			officeTrust := trustPolicy("test-oidc")
+			officeTrust.Statement[0].Condition = map[string]map[string]interface{}{"IpAddressIfExists": {"aws:SourceIp": sourceRange}}
+			require.NoError(t, manager.CreateRole(ctx, "", "OfficeRole", &integration.RoleDefinition{
+				RoleName: "OfficeRole", TrustPolicy: officeTrust, AttachedPolicies: []string{"WebIdentityPolicy"},
+			}))
+			form := url.Values{
+				"Action": {"AssumeRoleWithWebIdentity"}, "Version": {"2011-06-15"}, "RoleSessionName": {"web-session"},
+				"RoleArn":          {"arn:aws:iam::" + defaultAccountID + ":role/OfficeRole"},
+				"WebIdentityToken": {signOIDCToken(t, "oidc-user-1")},
+			}
+			req := httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil)
+			req.RemoteAddr = "192.0.2.1:1234"
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, req)
+			assert.Equal(t, want, rec.Code, "%s: %s", sourceRange, rec.Body.String())
+		}
+	})
+
+	// The provider decides what its subjects are called, so a subject does not
+	// pass for the user of that name.
+	t.Run("a trust policy does not take the subject of a token for a user", func(t *testing.T) {
+		form := url.Values{
+			"Action": {"AssumeRoleWithWebIdentity"}, "Version": {"2011-06-15"}, "RoleSessionName": {"web-session"},
+			"RoleArn": {trustedRoleArn}, "WebIdentityToken": {signOIDCToken(t, "alice")},
+		}
+		rec := httptest.NewRecorder()
+		handlers.HandleSTSRequest(rec, httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp AssumeRoleWithWebIdentityResponse
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+		creds := resp.Result.Credentials
+
+		for user, want := range map[string]int{"": http.StatusOK, "alice": http.StatusForbidden} {
+			trust := &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRole"}}}}
+			if user != "" {
+				trust.Statement[0].Condition = map[string]map[string]interface{}{"StringEquals": {"aws:username": user}}
+			}
+			require.NoError(t, manager.CreateRole(ctx, "", "NextRole", &integration.RoleDefinition{RoleName: "NextRole", TrustPolicy: trust}))
+			body := url.Values{
+				"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"next"},
+				"RoleArn": {"arn:aws:iam::" + defaultAccountID + ":role/NextRole"},
+			}.Encode()
+			req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+			require.NoError(t, signRequestV4(req, creds.AccessKeyId, creds.SecretAccessKey))
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, req)
+			assert.Equal(t, want, rec.Code, "user %q: %s", user, rec.Body.String())
+		}
+	})
+
 	t.Run("inline session policy is reported in PackedPolicySize", func(t *testing.T) {
 		sessionPolicy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}`
 		form := url.Values{

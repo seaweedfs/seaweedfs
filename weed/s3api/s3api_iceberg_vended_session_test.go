@@ -289,3 +289,44 @@ func TestShortenedVendFitsTheCallersRemainingCredential(t *testing.T) {
 	assert.Nil(t, vendExpiring(30*time.Second, 120), "less than the catalog's floor remains")
 	assert.Nil(t, vendExpiring(10*time.Minute, 0), "a vend at the configured duration keeps the 900 s threshold")
 }
+
+// The catalog's role is trusted under the conditions of its trust policy, for
+// the request that asks for the credentials.
+func TestVendingFollowsTheConditionsOfTheTrustPolicy(t *testing.T) {
+	s3a := vendingServer(t)
+	manager := s3a.iam.iamIntegration.(*S3IAMIntegration).GetIAMManager()
+	vendTo := func(address string) error {
+		var err error
+		r := httptest.NewRequest(http.MethodGet, "/v1/warehouse/namespaces/ns/tables/t", nil)
+		r.RemoteAddr = address + ":1234"
+		s3a.WithTrustConditions(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, err = s3a.VendTableCredentials(r.Context(), "caller", "warehouse", "ns/t", false, 0)
+		})).ServeHTTP(httptest.NewRecorder(), r)
+		return err
+	}
+	for _, tt := range []struct {
+		operator, key, value string
+		inside, outside      bool
+	}{
+		{"IpAddress", "aws:SourceIp", "192.0.2.0/24", true, false},
+		{"IpAddressIfExists", "aws:SourceIp", "192.0.2.0/24", true, false},
+		{"NumericLessThanEquals", "sts:DurationSeconds", "3600", true, true},
+		{"NumericLessThanEquals", "sts:DurationSeconds", "900", false, false},
+		{"StringLike", "sts:RoleSessionName", "*", true, true},
+	} {
+		require.NoError(t, manager.CreateRole(context.Background(), "", "IcebergTableAccess", &integration.RoleDefinition{
+			RoleName: "IcebergTableAccess",
+			TrustPolicy: &policy.PolicyDocument{
+				Version: "2012-10-17",
+				Statement: []policy.Statement{{
+					Effect:    "Allow",
+					Principal: map[string]interface{}{"Federated": icebergVendedCredentialsProvider},
+					Action:    []string{"sts:AssumeRoleWithCredentials"},
+					Condition: map[string]map[string]interface{}{tt.operator: {tt.key: tt.value}},
+				}},
+			},
+		}))
+		assert.Equal(t, tt.inside, vendTo("192.0.2.1") == nil, "%s %s %s, from inside", tt.operator, tt.key, tt.value)
+		assert.Equal(t, tt.outside, vendTo("198.51.100.1") == nil, "%s %s %s, from outside", tt.operator, tt.key, tt.value)
+	}
+}

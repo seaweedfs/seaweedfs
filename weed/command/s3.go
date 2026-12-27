@@ -541,7 +541,7 @@ func (s3opt *S3Options) startS3Server() bool {
 	// whether or not the catalog's own port is served.
 	s3opt.lanceServer = s3opt.newLanceServer(s3ApiServer)
 	if lanceListener != nil {
-		httpServers = append(httpServers, s3opt.startLanceServer(lanceListener, lanceLocalListener, catalogTLSConfig))
+		httpServers = append(httpServers, s3opt.startLanceServer(s3ApiServer, lanceListener, lanceLocalListener, catalogTLSConfig))
 	}
 
 	// The Vectors API rides the main -port listener whenever a weed-vector
@@ -916,6 +916,7 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 	// warehouse/parent query values may legally contain ';', which Go's
 	// url.ParseQuery would otherwise drop
 	icebergRouter.Use(util_http.EscapeSemicolonsInQuery)
+	icebergRouter.Use(s3ApiServer.WithTrustConditions)
 
 	// Create Iceberg server using the S3ApiServer as filer client
 	icebergServer := iceberg.NewServer(s3ApiServer, s3ApiServer)
@@ -1007,9 +1008,10 @@ func (s3opt *S3Options) listenLance(listenOnLocalhost bool) (lanceListener, lanc
 }
 
 // startLanceServer serves the Lance Namespace catalog on its own port.
-func (s3opt *S3Options) startLanceServer(lanceListener, lanceLocalListener net.Listener, tlsConfig *tls.Config) *http.Server {
+func (s3opt *S3Options) startLanceServer(s3ApiServer *s3api.S3ApiServer, lanceListener, lanceLocalListener net.Listener, tlsConfig *tls.Config) *http.Server {
 	lanceRouter := mux.NewRouter().SkipClean(true)
 	lanceRouter.Use(util_http.EscapeSemicolonsInQuery)
+	lanceRouter.Use(s3ApiServer.WithTrustConditions)
 	s3opt.lanceServer.RegisterRoutes(lanceRouter)
 
 	listenAddress := fmt.Sprintf("%s:%d", *s3opt.bindIp, *s3opt.portLance)
@@ -1040,8 +1042,8 @@ func (s3opt *S3Options) vectorsRouter(s3ApiServer *s3api.S3ApiServer, grpcDialOp
 		return nil
 	}
 	backend := s3vectors.NewVectorDiscovery(func() []pb.ServerAddress { return masterAddresses }, grpcDialOption, filerGroup)
-	// In-process describe — the router resolves locations and vended
-	// storage options through the catalog directly, never over HTTP. The
+	// In-process describe — the router resolves locations through the
+	// catalog directly, never over HTTP. The
 	// lookup itself runs under the trusted identity: the caller's vector
 	// permission already authorized the query, and catalog grants must not
 	// gate an internal resolution.

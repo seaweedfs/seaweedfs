@@ -100,6 +100,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return entryCreateErrorToFuseStatus(err)
 	}
 
+	wfs.releaseDeletedName(entryFullPath)
 	inode = wfs.inodeToPath.Lookup(entryFullPath, request.Entry.Attributes.Crtime, false, false, inode, true)
 
 	wfs.outputPbEntry(out, inode, request.Entry)

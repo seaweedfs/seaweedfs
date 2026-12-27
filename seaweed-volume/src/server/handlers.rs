@@ -1014,6 +1014,12 @@ fn is_stale_connection_error(err: &reqwest::Error) -> bool {
         {
             return true;
         }
+        // The close came as an end of the stream: Go's transport calls it EOF.
+        if let Some(http) = e.downcast_ref::<hyper::Error>()
+            && http.is_incomplete_message()
+        {
+            return true;
+        }
         source = e.source();
     }
     false
@@ -6402,6 +6408,21 @@ async fn read_remote_chunk_needle(
             }
         };
         let mut req = state.http_client.get(&url);
+        // Signed per chunk for a peer that has jwt.signing.read set, as Go's
+        // tryHandleChunkedFile does; the caller's request was authorized for
+        // the manifest.
+        let token = {
+            let guard = state.guard.read().unwrap();
+            crate::security::gen_jwt(
+                &guard.read_signing_key,
+                guard.read_expires_after_sec,
+                &extract_file_id(&format!("/{fid}")),
+            )
+            .ok()
+        };
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
         let (origin, cap) = match how {
             RemoteRead::Whole { cap } => (0usize, cap as usize),
             RemoteRead::Range { lo, hi } => {
@@ -7254,6 +7275,68 @@ pub(crate) mod tests {
         .await;
         sent.expect("the resend reaches the replica on a new connection");
         assert_eq!(receipts.try_recv(), Ok(body.len()));
+    }
+
+    /// A replica that closes a pooled connection as the forward comes in on it,
+    /// at its idle timeout, ends the stream without a reset.
+    #[tokio::test]
+    async fn test_replicated_write_resends_after_an_idle_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (accepted, mut accepts) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for first in [true, false] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = accepted.send(());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut served = 0;
+                    loop {
+                        // Each request ends with its body of three bytes. It is read
+                        // to its end: closing with bytes unread resets the connection.
+                        while !request.ends_with(b"\r\n\r\nabc") {
+                            let mut part = [0u8; 1024];
+                            match socket.read(&mut part).await {
+                                Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                                _ => return,
+                            }
+                        }
+                        request.clear();
+                        if first && served == 1 {
+                            return;
+                        }
+                        served += 1;
+                        let created = b"HTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n";
+                        socket.write_all(created).await.unwrap();
+                    }
+                });
+            }
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        for write in 1..=2 {
+            let sent = do_replicated_request(
+                &state,
+                1,
+                axum::http::Method::POST,
+                "/1,01ab",
+                "",
+                &axum::http::HeaderMap::new(),
+                Some(bytes::Bytes::from_static(b"abc")),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                sent.is_ok(),
+                "write {}: {}",
+                write,
+                sent.unwrap_err().message
+            );
+        }
+        assert_eq!(accepts.try_recv(), Ok(()));
+        assert_eq!(accepts.try_recv(), Ok(()), "sent again on a new connection");
     }
 
     #[tokio::test]
@@ -13122,6 +13205,7 @@ pub(crate) mod tests {
 
     struct PeerHit {
         range: Option<String>,
+        authorization: Option<String>,
     }
 
     async fn spawn_chunk_peer(
@@ -13139,8 +13223,13 @@ pub(crate) mod tests {
                         .get(header::RANGE)
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
+                    let authorization = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
                     hits.lock().unwrap().push(PeerHit {
                         range: range.clone(),
+                        authorization,
                     });
                     let mode = mode.lock().unwrap().clone();
                     match mode {
@@ -13234,6 +13323,49 @@ pub(crate) mod tests {
         s.master_url = master_url.clone();
         s.current_master_url = tokio::sync::RwLock::new(master_url);
         state
+    }
+
+    /// With a read signing key, a chunk held by a peer is asked for with a
+    /// token for that chunk.
+    #[tokio::test]
+    async fn test_chunk_manifest_remote_chunk_is_read_with_a_token() {
+        use crate::security::{SigningKey, gen_jwt};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mode = std::sync::Arc::new(std::sync::Mutex::new(PeerMode::Honor {
+            chunk: b"ABCDEFGH".to_vec(),
+        }));
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer, peer_handle) = spawn_chunk_peer(mode, hits.clone()).await;
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let key = SigningKey::from_string("read-key-of-the-cluster");
+        state.guard.write().unwrap().read_signing_key = key.clone();
+        let remote_fid = "9,0000000a12345678";
+        let path = put_manifest(
+            &state,
+            0x6e7a_0d04,
+            &format!(r#"{{"chunks":[{{"fid":"{remote_fid}","offset":0,"size":8}}]}}"#),
+        );
+
+        let token = gen_jwt(&key, 60, &path[1..]).unwrap();
+        let (status, _, body) =
+            send_read(&state, Method::GET, &format!("{path}?jwt={token}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ABCDEFGH");
+        let seen = hits.lock().unwrap().drain(..).collect::<Vec<_>>();
+        assert_eq!(seen.len(), 1);
+        let sent = seen[0]
+            .authorization
+            .as_deref()
+            .and_then(|v| v.strip_prefix("Bearer "));
+        state
+            .guard
+            .read()
+            .unwrap()
+            .check_jwt_for_file(sent, remote_fid, false)
+            .expect("the peer would accept the token");
+
+        peer_handle.abort();
     }
 
     /// Remote overlap is one bounded Range, indexed from `lo`. Local short

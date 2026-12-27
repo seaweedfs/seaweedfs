@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
 
@@ -45,14 +46,18 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	// principal matching works for specific (non-wildcard) principals.
 	// Without this, evaluatePrincipalValue cannot look up "aws:PrincipalArn"
 	// and always returns false for non-wildcard trust policy principals.
+	requestContext := sts.TrustRequest(ctx)
+	requestContext["principal"] = principalArn
+	requestContext["aws:PrincipalArn"] = principalArn
+	session := &sts.SessionInfo{}
+	session.ExternalUserId, _ = requestContext["aws:username"].(string)
+	delete(requestContext, "aws:username") // a federated user has none
+	setPrincipalContext(requestContext, principalArn, session)
 	evalCtx := &policy.EvaluationContext{
-		Principal: principalArn,
-		Action:    "sts:AssumeRole",
-		Resource:  roleArn,
-		RequestContext: map[string]interface{}{
-			"principal":        principalArn,
-			"aws:PrincipalArn": principalArn,
-		},
+		Principal:      principalArn,
+		Action:         "sts:AssumeRole",
+		Resource:       roleArn,
+		RequestContext: requestContext,
 	}
 
 	// Evaluate the trust policy
