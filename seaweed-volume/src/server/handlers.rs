@@ -1136,9 +1136,9 @@ struct ReplicationError {
     reason: ReplicationFailure,
 }
 
-/// The `reason` of a failed replication, in the order Go's
-/// `classifyReplicationError` looks for them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// The `reason` of a failed replication, as Go's `classifyReplicationError`
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplicationFailure {
     Timeout,
     ConnectionRefused,
@@ -1450,12 +1450,13 @@ async fn forward_to_replicas(
         });
     }
 
-    let failed: Vec<ReplicationError> = futures::future::join_all(futures)
-        .await
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
-    let Some(reason) = failed.iter().map(|e| e.reason).min() else {
+    use futures::StreamExt;
+    let failed: Vec<ReplicationError> = futures::stream::FuturesUnordered::from_iter(futures)
+        .filter_map(|sent| async move { sent.err() })
+        .collect()
+        .await;
+    // Go's DistributedOperation fails fast, so its reason is the first failure's.
+    let Some(reason) = failed.first().map(|e| e.reason) else {
         return Ok(());
     };
     Err(ReplicationError {
