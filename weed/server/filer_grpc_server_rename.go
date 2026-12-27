@@ -743,6 +743,17 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		return nil
 	}
 
+	// The target of the rename has passed checkRenameTarget. What a moved folder
+	// holds keeps its names, so a rule stricter than the filer does not stop the
+	// move halfway.
+	maxNameLength := fs.filer.MaxFilenameLength
+	if limit := fs.maxFileNameLength(newPath); maxNameLength != 0 && limit > maxNameLength {
+		maxNameLength = limit
+	}
+	if newPath.IsLongerFileName(maxNameLength) {
+		return filer_pb.ErrEntryNameTooLong
+	}
+
 	sourceEntry := entry.ShallowClone()
 	sourceEntry.FullPath = oldPath
 
@@ -891,7 +902,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, fs.maxFileNameLength(newEntry.FullPath))
+		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, maxNameLength)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
@@ -902,9 +913,6 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return replaceErr
 		}
 	} else if skipTargetLookup {
-		if newEntry.FullPath.IsLongerFileName(fs.maxFileNameLength(newEntry.FullPath)) {
-			return filer_pb.ErrEntryNameTooLong
-		}
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx)), newEntry); createErr != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
@@ -912,7 +920,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, fs.maxFileNameLength(newEntry.FullPath))
+		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, maxNameLength)
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {
