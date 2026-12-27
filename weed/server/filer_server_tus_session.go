@@ -68,6 +68,10 @@ type TusChunkInfo struct {
 	Size     int64  `json:"size"`
 	FileId   string `json:"file_id"`
 	UploadAt int64  `json:"upload_at"`
+	// What the stored chunk is read back with.
+	CipherKey    []byte `json:"cipher_key,omitempty"`
+	IsCompressed bool   `json:"is_compressed,omitempty"`
+	ETag         string `json:"etag,omitempty"`
 }
 
 // tusSessionDir returns the directory path for storing TUS upload sessions
@@ -155,7 +159,8 @@ func (fs *FilerServer) tusChunkPath(uploadID string, offset, size int64, fileId 
 	return fmt.Sprintf("/%s/%s/chunk_%016d_%016d_%s", TusUploadsFolder, uploadID, offset, size, encodedFileId)
 }
 
-// parseTusChunkPath parses chunk info from a chunk entry
+// parseTusChunkPath parses chunk info from a chunk entry: the range and file id
+// from its name, the rest from its content.
 // The entry's Crtime is used for the UploadAt timestamp to preserve the actual upload time
 func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 	name := entry.Name()
@@ -186,12 +191,14 @@ func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid fileId encoding in chunk file %q: %w", name, err)
 	}
-	return &TusChunkInfo{
-		Offset:   offset,
-		Size:     size,
-		FileId:   string(fileIdBytes),
-		UploadAt: entry.Crtime.UnixNano(),
-	}, nil
+	chunk := &TusChunkInfo{}
+	if len(entry.Content) > 0 {
+		if err := json.Unmarshal(entry.Content, chunk); err != nil {
+			return nil, fmt.Errorf("invalid content in chunk file %q: %w", name, err)
+		}
+	}
+	chunk.Offset, chunk.Size, chunk.FileId, chunk.UploadAt = offset, size, string(fileIdBytes), entry.Crtime.UnixNano()
+	return chunk, nil
 }
 
 // createTusSession creates a new TUS upload session
@@ -401,8 +408,12 @@ func (fs *FilerServer) saveTusChunk(ctx context.Context, uploadID string, chunk 
 	}
 
 	// Store chunk info as a separate file entry (atomic operation)
-	// Chunk metadata is encoded in the filename; Crtime is used for UploadAt when reading back
+	// Range and file id are encoded in the filename; Crtime is used for UploadAt when reading back
 	chunkPath := util.FullPath(fs.tusChunkPath(uploadID, chunk.Offset, chunk.Size, chunk.FileId))
+	content, err := json.Marshal(chunk)
+	if err != nil {
+		return fmt.Errorf("marshal chunk info: %w", err)
+	}
 
 	if err := fs.filer.CreateEntry(ctx, &filer.Entry{
 		FullPath: chunkPath,
@@ -413,6 +424,7 @@ func (fs *FilerServer) saveTusChunk(ctx context.Context, uploadID string, chunk 
 			Uid:    OS_UID,
 			Gid:    OS_GID,
 		},
+		Content: content,
 	}, nil, false, false, nil, false, fs.filer.MaxFilenameLength); err != nil {
 		return fmt.Errorf("save chunk info: %w", err)
 	}
@@ -532,6 +544,9 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 			Size:         uint64(chunk.Size),
 			ModifiedTsNs: chunk.UploadAt,
 			Fid:          fid,
+			CipherKey:    chunk.CipherKey,
+			IsCompressed: chunk.IsCompressed,
+			ETag:         chunk.ETag,
 		})
 	}
 	if covered != session.Size {
