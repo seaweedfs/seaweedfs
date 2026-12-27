@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"mime"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -217,6 +218,13 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
+	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control")
+	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition")
+	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding")
+	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language")
+	if expires, parseErr := http.ParseTime(string(entry.Extended["Expires"])); parseErr == nil {
+		uploadInput.Expires = aws.Time(expires)
+	}
 	metadata := toMetadata(entry.Extended)
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
@@ -296,6 +304,20 @@ func buildTaggingString(extended map[string][]byte) string {
 		}
 	}
 	return tagValues.Encode()
+}
+
+// storedHeader is the header the S3 gateway keeps in extended under name, nil
+// when there is none or it cannot be sent.
+func storedHeader(extended map[string][]byte, name string) *string {
+	value, found := extended[name]
+	if !found {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldValue(string(value)) {
+		glog.Warningf("skip %s %q: not a valid header value", name, value)
+		return nil
+	}
+	return aws.String(string(value))
 }
 
 // toMetadata maps the X-Amz-Meta- attributes, matched case-insensitively for

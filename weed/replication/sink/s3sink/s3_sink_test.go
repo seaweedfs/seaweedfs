@@ -151,6 +151,41 @@ func TestS3SinkCreateEntrySendsConfiguredAcl(t *testing.T) {
 	}
 }
 
+func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
+	sent := map[string]string{
+		"Cache-Control":       "max-age=60",
+		"Content-Disposition": `attachment; filename="a.css"`,
+		"Content-Encoding":    "gzip",
+		"Content-Language":    "de",
+		"Expires":             "Wed, 21 Oct 2026 07:28:00 GMT",
+	}
+	for name, tc := range map[string]struct {
+		stored map[string]string
+		want   map[string]string
+	}{
+		"stored headers": {stored: sent, want: sent},
+		"none stored":    {},
+		"unusable":       {stored: map[string]string{"Content-Disposition": "a\r\nb", "Expires": "tomorrow"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink, rt := newCapturingS3Sink(t)
+			entry := &filer_pb.Entry{
+				Attributes: &filer_pb.FuseAttributes{},
+				Content:    []byte("data"),
+				Extended:   map[string][]byte{},
+			}
+			for k, v := range tc.stored {
+				entry.Extended[k] = []byte(v)
+			}
+			require.NoError(t, sink.CreateEntry("/dir/a.css", entry, nil))
+			require.NotNil(t, rt.uploadReq, "uploader should have issued a PUT")
+			for header := range sent {
+				require.Equal(t, tc.want[header], rt.uploadReq.Header.Get(header), header)
+			}
+		})
+	}
+}
+
 func TestBuildTaggingString_EmptyWhenNoTags(t *testing.T) {
 	extended := map[string][]byte{
 		"Content-Encoding":             []byte("gzip"),
