@@ -144,7 +144,7 @@ jobs:
       - name: Run Client Unit Tests
         working-directory: other/java/client
         run: |
-          mvn test -Dtest=SeaweedReadTest,SeaweedCipherTest
+          mvn test -Dtest=SeaweedReadTest,SeaweedCipherTest,VolumeLocationTest
       
       - name: Run Client Integration Tests
         working-directory: other/java/client
