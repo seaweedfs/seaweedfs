@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -733,6 +734,10 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 			}
 		}
 	}
+	// a Protobuf key with a message-index list is stored as it came, without key_ fields
+	if len(messageIndexes(keyDecodedMsg)) > 0 {
+		keyDecodedMsg = nil
+	}
 
 	// Check and decode value if schematized
 	if value != nil && len(value) > 0 {
@@ -793,14 +798,23 @@ func schemaOf(m *schema.DecodedMessage) *schema.DecodedMessage {
 	if m == nil {
 		return nil
 	}
-	return &schema.DecodedMessage{SchemaID: m.SchemaID, SchemaFormat: m.SchemaFormat, RecordType: m.RecordType}
+	return &schema.DecodedMessage{SchemaID: m.SchemaID, SchemaFormat: m.SchemaFormat, RecordType: m.RecordType,
+		Envelope: &schema.ConfluentEnvelope{Indexes: messageIndexes(m)}}
+}
+
+// messageIndexes is the list that says which message of a Protobuf schema m is, nil without one.
+func messageIndexes(m *schema.DecodedMessage) []int {
+	if m == nil || m.Envelope == nil {
+		return nil
+	}
+	return m.Envelope.Indexes
 }
 
 func sameSchema(a, b *schema.DecodedMessage) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.SchemaID == b.SchemaID && a.SchemaFormat == b.SchemaFormat
+	return a.SchemaID == b.SchemaID && a.SchemaFormat == b.SchemaFormat && slices.Equal(messageIndexes(a), messageIndexes(b))
 }
 
 // storeRecordSchemas records the schemas of a framed key and value for Fetch, and registers them
@@ -811,14 +825,15 @@ func (h *Handler) storeRecordSchemas(topic string, keyDecodedMsg, valueDecodedMs
 		h.storeTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat)
 		h.scheduleKeySchemaRegistration(topic, keyDecodedMsg.RecordType)
 	}
-	if valueDecodedMsg != nil && !h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat) {
-		h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
+	indexes := messageIndexes(valueDecodedMsg)
+	if valueDecodedMsg != nil && !h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat, indexes...) {
+		h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat, indexes...)
 		h.scheduleSchemaRegistration(topic, valueDecodedMsg.RecordType)
 	}
 }
 
 // hasTopicSchemaConfig checks if schema config already exists (read-only, fast path)
-func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format) bool {
+func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format, messageIndexes ...int) bool {
 	h.topicSchemaConfigMu.RLock()
 	defer h.topicSchemaConfigMu.RUnlock()
 
@@ -832,13 +847,14 @@ func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaForm
 	}
 
 	// Check if the schema matches (avoid re-registration of same schema)
-	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
+	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat &&
+		slices.Equal(config.ValueMessageIndexes, messageIndexes)
 }
 
 // storeTopicSchemaConfig stores original Kafka schema metadata (ID + format) for fetch path
 // This is kept in memory for performance when reconstructing Confluent messages during fetch.
 // The translated RecordType is persisted via background schema registration.
-func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format) error {
+func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format, messageIndexes ...int) error {
 	// Store in memory cache for quick access during fetch operations
 	h.topicSchemaConfigMu.Lock()
 	defer h.topicSchemaConfigMu.Unlock()
@@ -855,6 +871,7 @@ func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFo
 
 	config.ValueSchemaID = schemaID
 	config.ValueSchemaFormat = schemaFormat
+	config.ValueMessageIndexes = messageIndexes
 	config.valueFromRegistry = false
 
 	return nil
