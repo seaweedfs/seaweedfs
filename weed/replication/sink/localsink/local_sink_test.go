@@ -62,13 +62,24 @@ func TestLocalSinkKeepsModificationTime(t *testing.T) {
 		if err := sink.CreateEntry(key, entry, nil); err != nil {
 			t.Fatal(err)
 		}
-		info, err := os.Stat(key)
+		// file systems keep the time with different precision: compare with what this one stores
+		reference := filepath.Join(sink.Dir, "reference")
+		if err := os.WriteFile(reference, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(reference, time.Time{}, mtime); err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.Stat(reference)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// file systems keep the time with different precision
-		if got := info.ModTime(); got.Unix() != mtime.Unix() {
-			t.Fatalf("mtime = %v, want %v", got.UTC(), mtime.UTC())
+		got, err := os.Stat(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.ModTime().Equal(want.ModTime()) {
+			t.Fatalf("mtime = %v, want %v", got.ModTime().UTC(), want.ModTime().UTC())
 		}
 	}
 }
