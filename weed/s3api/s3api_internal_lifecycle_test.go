@@ -522,6 +522,7 @@ func TestLifecycleDelete_NoncurrentExpiryKeepsCurrentNullVersion(t *testing.T) {
 	}{
 		{"null marked latest", map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 		{"nothing recorded", nil, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"a version id without its file", map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("v1")}, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 		{"a version named latest", map[string][]byte{
 			s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
 			s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
