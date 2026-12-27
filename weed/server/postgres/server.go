@@ -492,6 +492,11 @@ func (s *PostgreSQLServer) handleStartup(session *PostgreSQLSession) error {
 	if err != nil {
 		return err
 	}
+	// backslashes in '...' are literal to the SQL parser; pgx's simple protocol asks to be told so
+	err = s.sendParameterStatus(session, "standard_conforming_strings", "on")
+	if err != nil {
+		return err
+	}
 
 	// Send backend key data
 	err = s.sendBackendKeyData(session)

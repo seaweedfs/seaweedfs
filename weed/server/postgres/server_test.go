@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/md5"
 	"encoding/binary"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/query/sqltypes"
 )
 
 func writePgMessage(conn net.Conn, msgType byte, payload []byte) error {
@@ -41,7 +44,8 @@ func readPgMessage(r *bufio.Reader) (byte, []byte, error) {
 	return msgType, body, nil
 }
 
-func runStartup(t *testing.T, method AuthMethod, user, password string) ([]byte, error) {
+// runStartup returns the message types sent after authentication and the reported parameters
+func runStartup(t *testing.T, method AuthMethod, user, password string) ([]byte, map[string]string, error) {
 	t.Helper()
 	s := &PostgreSQLServer{config: &PostgreSQLServerConfig{
 		AuthMethod:     method,
@@ -87,6 +91,7 @@ func runStartup(t *testing.T, method AuthMethod, user, password string) ([]byte,
 	}
 
 	var received []byte
+	parameters := map[string]string{}
 	for {
 		msgType, body, err := readPgMessage(reader)
 		if err == io.EOF {
@@ -98,9 +103,34 @@ func runStartup(t *testing.T, method AuthMethod, user, password string) ([]byte,
 		if msgType == PG_RESP_ERROR && !strings.Contains(string(body), "\x00C28P01\x00") {
 			t.Fatalf("expected SQLSTATE 28P01, got %q", body)
 		}
+		if msgType == PG_RESP_PARAMETER {
+			name, value, _ := strings.Cut(strings.TrimSuffix(string(body), "\x00"), "\x00")
+			parameters[name] = value
+		}
 		received = append(received, msgType)
 	}
-	return received, <-startupErr
+	return received, parameters, <-startupErr
+}
+
+// Drivers read booleans as t and f, and pgx's simple protocol wants to hear that backslashes in
+// '...' are literal.
+func TestPostgreSQLBooleansAndStringSetting(t *testing.T) {
+	_, parameters, err := runStartup(t, AuthPassword, "admin", "secret")
+	if err != nil || parameters["standard_conforming_strings"] != "on" {
+		t.Errorf("standard_conforming_strings = %q (%v), want on", parameters["standard_conforming_strings"], err)
+	}
+
+	var sent bytes.Buffer
+	session := &PostgreSQLSession{writer: bufio.NewWriter(&sent)}
+	s := &PostgreSQLServer{}
+	row := []sqltypes.Value{sqltypes.NewInt32(1), sqltypes.NewInt32(0), sqltypes.NewInt32(1), sqltypes.NULL}
+	if err := s.sendDataRow(session, row, []uint32{PG_TYPE_BOOL, PG_TYPE_BOOL, PG_TYPE_INT4, PG_TYPE_BOOL}); err != nil {
+		t.Fatal(err)
+	}
+	want := "D\x00\x00\x00\x19\x00\x04\x00\x00\x00\x01t\x00\x00\x00\x01f\x00\x00\x00\x011\xff\xff\xff\xff"
+	if sent.String() != want {
+		t.Errorf("data row %q, want %q", sent.String(), want)
+	}
 }
 
 func TestStartupRejectsFailedAuthentication(t *testing.T) {
@@ -117,7 +147,7 @@ func TestStartupRejectsFailedAuthentication(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			received, err := runStartup(t, tc.method, tc.user, tc.password)
+			received, _, err := runStartup(t, tc.method, tc.user, tc.password)
 			if err == nil {
 				t.Fatalf("startup succeeded after failed authentication, server sent %q", received)
 			}
@@ -130,7 +160,7 @@ func TestStartupRejectsFailedAuthentication(t *testing.T) {
 
 func TestStartupAcceptsValidPassword(t *testing.T) {
 	for _, method := range []AuthMethod{AuthPassword, AuthMD5} {
-		received, err := runStartup(t, method, "admin", "secret")
+		received, _, err := runStartup(t, method, "admin", "secret")
 		if err != nil {
 			t.Fatalf("method %d: startup failed: %v", method, err)
 		}
