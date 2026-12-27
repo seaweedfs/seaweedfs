@@ -178,10 +178,31 @@ func TestUpdateTableMetadataLocation(t *testing.T) {
 		})
 	}
 
+	// format version 1 leaves table-uuid optional; a table without one could
+	// never take a later commit that has one
+	noUUID := warehouse + "/metadata/00000-n.metadata.json"
+	v1, err := table.NewMetadataWithUUID(iceberg.NewSchema(0), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, warehouse, iceberg.Properties{"format-version": "1"}, uuid.New())
+	require.NoError(t, err)
+	var fields map[string]any
+	data, err := json.Marshal(v1)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &fields))
+	delete(fields, "table-uuid")
+	files[noUUID], err = json.Marshal(fields)
+	require.NoError(t, err)
+	parsed, err := table.ParseMetadataBytes(files[noUUID])
+	require.NoError(t, err)
+	require.Equal(t, uuid.Nil, parsed.TableUUID())
+	status, resp := update(created.VersionToken, noUUID)
+	assert.Equal(t, http.StatusBadRequest, status, resp.Message)
+	unchanged, err := runGetTable(t, m, fs, "ns", "fresh")
+	require.NoError(t, err)
+	assert.Empty(t, unchanged.MetadataLocation)
+
 	// The first file's writer generated the table's UUID.
 	tableUUID := uuid.New()
 	first := put(warehouse+"/metadata/00000-a.metadata.json", warehouse, tableUUID)
-	status, resp := update(created.VersionToken, first)
+	status, resp = update(created.VersionToken, first)
 	require.Equal(t, http.StatusOK, status, resp.Message)
 	committed, err := runGetTable(t, m, fs, "ns", "fresh")
 	require.NoError(t, err)

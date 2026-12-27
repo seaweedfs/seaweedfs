@@ -2499,6 +2499,9 @@ func (h *S3TablesHandler) checkMetadataFile(ctx context.Context, target *updateT
 	if got := strings.TrimSuffix(metadata.Location(), "/"); got != location {
 		return "", fmt.Errorf("the metadata's location %s is not %s", got, location)
 	}
+	if metadata.TableUUID() == uuid.Nil {
+		return "", fmt.Errorf("the metadata at %s has no table-uuid", metadataLocation)
+	}
 	tableUUID := metadata.TableUUID().String()
 	if current.MetadataLocation != "" {
 		recorded := RecordTableUUID(&filer_pb.Entry{Extended: map[string][]byte{ExtendedKeyMetadata: target.storedMetadata}})
