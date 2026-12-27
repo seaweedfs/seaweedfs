@@ -2026,7 +2026,6 @@ sha256sum "$GOTGZ"                                   # must equal the sha256 sho
 mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf "$GOTGZ"   # leaves any other Go alone
 export PATH="$HOME/go$GOVER/go/bin:$PATH"            # this Go first
 go version                                           # must print go$GOVER
-# To build again in this clone, first: rm sw-block   (git does not ignore it, and the build then says modified=true)
 for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
 ./blockvolume --version                              # revision=<the tag's commit> modified=false
 ```
