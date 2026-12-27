@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -123,7 +124,10 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 	defer root.Close()
 	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
 	if oldEntry != nil {
-		if _, statErr := root.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
+		// ENOTDIR: a file has taken the folder's place since, so this delete is
+		// delivered again if the source no longer has the path either
+		if _, statErr := root.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) ||
+			errors.Is(statErr, syscall.ENOTDIR) && localsink.sourceGone(sourceKey) {
 			return nil
 		}
 		recreated, lookupErr := localsink.sourceRecreated(sourceKey, oldEntry, tsNs)
@@ -197,6 +201,18 @@ func (localsink *LocalSink) sourceNewer(sourcePath util.FullPath, oldEntry *file
 	return mtimeNs(live) > mtimeNs(oldEntry), nil
 }
 
+// sourceGone reports that the live source answers it has nothing at key.
+func (localsink *LocalSink) sourceGone(key string) bool {
+	sourcePath, ok := localsink.sourcePath(key)
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
+	defer cancel()
+	_, _, _, err := filer_pb.GetEntry(ctx, localsink.filerSource, sourcePath)
+	return errors.Is(err, filer_pb.ErrNotFound)
+}
+
 // sourcePath maps a sink key back to the source path it replicates. Incremental
 // keys carry a date directory and do not map back.
 func (localsink *LocalSink) sourcePath(key string) (util.FullPath, bool) {
@@ -222,8 +238,8 @@ func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullP
 	return localsink.createEntry(key, entry, sourcePath)
 }
 
-func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renameSource util.FullPath) error {
-	key = sanitizeFsKey(key)
+func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry, renameSource util.FullPath) error {
+	key := sanitizeFsKey(sourceKey)
 	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
 		return nil
 	}
@@ -245,11 +261,22 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	rel = localsink.resolveInsideDir(rel)
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, 0755); err != nil {
+		// an event delivered again can name a path below what is a file by now
+		if (errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR)) && localsink.sourceGone(sourceKey) {
+			glog.V(0).Infof("skip %s, the source no longer has it: %v", key, err)
+			return nil
+		}
 		return err
 	}
 
 	mode := os.FileMode(entry.Attributes.FileMode)
 	shortFileName := util.ToShortFileName(rel)
+
+	// A folder rename reaches the sink before the renames of its files, so the
+	// emptied folders stay behind and can be where a file has to go now.
+	if info, statErr := root.Lstat(shortFileName); statErr == nil && info.IsDir() {
+		removeEmptyFolders(root, shortFileName)
+	}
 
 	// A redelivered rename may follow a successful write at the new name.
 	// Only check existing targets, before resolving potentially stale chunks.
@@ -323,6 +350,27 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	}
 
 	return nil
+}
+
+// removeEmptyFolders removes path and the folders below it, as far as they
+// hold no files.
+func removeEmptyFolders(root *os.Root, path string) {
+	dir, err := root.Open(path)
+	if err != nil {
+		return
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			removeEmptyFolders(root, filepath.Join(path, entry.Name()))
+		}
+	}
+	// fails unless nothing is left in it
+	_ = root.Remove(path)
 }
 
 func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

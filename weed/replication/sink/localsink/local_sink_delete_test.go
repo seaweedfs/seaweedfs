@@ -274,3 +274,36 @@ func TestDeleteEntryVersionRemovesShortenedLongName(t *testing.T) {
 		t.Fatalf("left %v, %v", names, err)
 	}
 }
+
+// after a file took a folder's place, events from before that are delivered again
+func TestReplayedEventsBelowAFile(t *testing.T) {
+	file := stampedEntry("d", 100, 10, false)
+	file.Content = []byte("x")
+	file.Attributes.FileSize = 1
+	for _, tc := range []struct {
+		name    string
+		live    *filer_pb.Entry
+		wantErr bool
+	}{
+		{name: "source has nothing below the file"},
+		{name: "source still has the path", live: stampedEntry("a", 300, 30, false), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := &LocalSink{Dir: t.TempDir()}
+			dst.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{live: tc.live}))
+			if err := dst.CreateEntry(filepath.Join(dst.Dir, "d"), file, nil); err != nil {
+				t.Fatal(err)
+			}
+			below := filepath.Join(dst.Dir, "d", "a")
+			if err := dst.CreateEntry(below, file, nil); (err != nil) != tc.wantErr {
+				t.Fatalf("create below the file: %v, want error %v", err, tc.wantErr)
+			}
+			if err := dst.DeleteEntryVersion(below, file, 200, false, nil); err != nil {
+				t.Fatalf("delete below the file: %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dst.Dir, "d")); err != nil || string(got) != "x" {
+				t.Fatalf("d = %q, %v, want it kept", got, err)
+			}
+		})
+	}
+}
