@@ -96,6 +96,9 @@ func SplitStatements(query string) []string {
 						if i < len(runes) {
 							current.WriteRune(runes[i])
 						}
+					} else if next := stringContinuation(runes, i+1); next > 0 {
+						current.WriteString(string(runes[i+1 : next+1]))
+						i = next
 					} else {
 						break // End of string
 					}
@@ -168,6 +171,27 @@ func isEscapeStringPrefix(runes []rune, i int) bool {
 		return true
 	}
 	return !isIdentifierRune(runes[i-2])
+}
+
+// stringContinuation returns the index of the quote that continues a string closed just before runes[i], or -1.
+// As in PostgreSQL, the whitespace between the two parts must contain a newline.
+func stringContinuation(runes []rune, i int) int {
+	newline := false
+	for ; i < len(runes); i++ {
+		switch runes[i] {
+		case '\n':
+			newline = true
+		case ' ', '\t', '\r', '\f':
+		case '\'':
+			if newline {
+				return i
+			}
+			return -1
+		default:
+			return -1
+		}
+	}
+	return -1
 }
 
 func isIdentifierRune(r rune) bool {

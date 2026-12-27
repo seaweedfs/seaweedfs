@@ -42,6 +42,11 @@ func TestSplitStatements(t *testing.T) {
 			expected: []string{"SELECT E'it\\'s; one' FROM users", "SELECT e'a\\\\'", "SELECT 'b\\'", "SELECT date'2020-01-01'", "SELECT cafe\u0301e'c\\'"},
 		},
 		{
+			name:     "Escape string continued after a newline",
+			input:    "SELECT E'a' \t\r\n 'b\\'; c'; SELECT E'a' 'b\\'; SELECT 'a'\n'b\\'; SELECT 2",
+			expected: []string{"SELECT E'a' \t\r\n 'b\\'; c'", "SELECT E'a' 'b\\'", "SELECT 'a'\n'b\\'", "SELECT 2"},
+		},
+		{
 			name:     "Dollar-quoted strings",
 			input:    "SELECT $$ E'abc\\'$$; SELECT $t$a;b$$c$t$ FROM users; SELECT $1; SELECT $\u0661$a;b$\u0661$; SELECT 2",
 			expected: []string{"SELECT $$ E'abc\\'$$", "SELECT $t$a;b$$c$t$ FROM users", "SELECT $1", "SELECT $\u0661$a;b$\u0661$", "SELECT 2"},
