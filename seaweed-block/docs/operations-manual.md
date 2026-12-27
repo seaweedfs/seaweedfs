@@ -1677,16 +1677,30 @@ We have not reproduced the failure sequence with a real device error and host cr
 
 **If the volume may have reopened in the same host boot as the error, or you are unsure, stop here,** even if the
 host later crashed or rebooted. Do not restart the host or volume to retry. Stop application I/O, prevent automatic
-restart of the volume, keep it out of service, save the logs, and report the error and the restart history first.
+restart of the volume (step 1 below), keep it out of service, save the logs, and report the error and the restart
+history first.
 
 Otherwise:
 
-1. Stop application I/O.
-2. Prevent automatic restart of the volume. A service, pod or container restart can reopen the store during the same
-   host boot.
-3. Save the logs, and investigate the storage fault. Keep the volume out of service until the fault is resolved.
-4. As a precaution, restart the host before reopening the volume (a full reboot; resuming from suspend does not
-   count). Then verify the data before returning the volume to service.
+1. Stop the unit and block every start of it: `sudo systemctl mask --now sw-blockvolume@<volume>`. The shipped unit
+   starts a crashed volume again by itself after 5 seconds. Under a pod, a container or another service, do the same there.
+2. Check that `systemctl show -p LoadState,ActiveState,MainPID sw-blockvolume@<volume>` shows `masked`, `inactive` or
+   `failed`, and `MainPID=0`.
+3. Stop application I/O.
+4. Save the logs, and investigate the storage fault. Keep the volume out of service until the fault is resolved.
+5. As a precaution, restart the host before reopening the volume (a full reboot; resuming from suspend does not
+   count). The unit stays masked.
+6. Start the volume only to verify its data: `sudo systemctl unmask sw-blockvolume@<volume>`,
+   `sudo systemctl disable sw-blockvolume@<volume>`, `sudo systemctl start sw-blockvolume@<volume>`.
+7. When the data is right, let it start at boot again: `sudo systemctl enable sw-blockvolume@<volume>`. Then return it
+   to service.
+
+**What a restart in the same boot can hide.** After such a restart the volume can return an older value for a write
+whose flush failed or was never asked for. The status and the log of the new process do not say so:
+`LocalWrites.State` reads `ok` again. A flush that is answered with success after the restart does not cover the
+unflushed writes from before it. We saw this in tests with an injected disk error, when the host no longer had the
+acknowledged but unflushed write in its cache. In these tests no write was lost that a successful flush had covered
+before the error. They did not include a power loss.
 
 **A named volume.** After a failed write or sync of its local store the process does not exit. It stays up and
 refuses writes and flushes, and the guest sees I/O errors; reads can still succeed. Its status can still read
