@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -447,7 +449,12 @@ func TestVersionIdConditionalDeleteGuardsOnOwner(t *testing.T) {
 
 func batchDelete(t *testing.T, s3a *S3ApiServer, key, versionId string) DeleteObjectsResponse {
 	t.Helper()
-	body, err := xml.Marshal(DeleteObjectsRequest{Objects: []ObjectIdentifier{{Key: key, VersionId: versionId}}})
+	return batchDeleteObjects(t, s3a, ObjectIdentifier{Key: key, VersionId: versionId})
+}
+
+func batchDeleteObjects(t *testing.T, s3a *S3ApiServer, objects ...ObjectIdentifier) DeleteObjectsResponse {
+	t.Helper()
+	body, err := xml.Marshal(DeleteObjectsRequest{Objects: objects})
 	require.NoError(t, err)
 	r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(string(body)))
 	w := httptest.NewRecorder()
@@ -456,6 +463,78 @@ func batchDelete(t *testing.T, s3a *S3ApiServer, key, versionId string) DeleteOb
 	var response DeleteObjectsResponse
 	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &response), w.Body.String())
 	return response
+}
+
+func batchDeleteServer(t *testing.T, keys ...string) (*S3ApiServer, *ambiguousPutFiler) {
+	t.Helper()
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	for _, key := range keys {
+		f.entries["/buckets/b/"+key] = &filer_pb.Entry{Name: path.Base(key), IsDirectory: strings.HasSuffix(key, "dir"), Attributes: &filer_pb.FuseAttributes{Mtime: 784111777, Md5: []byte("0123456789abcdef")}}
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	return s3a, f
+}
+
+// A delete does not wait for the one before it, and the answer names the keys in the order of the request.
+func TestBatchDeleteDeletesKeysSideBySide(t *testing.T) {
+	keys := []string{"d", "a", "c", "b"}
+	s3a, f := batchDeleteServer(t, keys...)
+	var arrived atomic.Int32
+	all := make(chan struct{})
+	f.afterTxn = func(*filer_pb.ObjectTransactionRequest) {
+		if int(arrived.Add(1)) == len(keys) {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+			t.Error("a key waited for the delete of another one")
+		}
+	}
+	var objects []ObjectIdentifier
+	for _, key := range keys {
+		objects = append(objects, ObjectIdentifier{Key: key})
+	}
+	response := batchDeleteObjects(t, s3a, objects...)
+	require.Empty(t, response.Errors)
+	require.Equal(t, objects, response.DeletedObjects)
+	require.Len(t, f.entries, 1)
+}
+
+// A key named twice is deleted once, and a directory marker goes after the keys in its directory,
+// which is then empty and removed with it.
+func TestBatchDeleteKeepsDependentKeysInOrder(t *testing.T) {
+	const etag = `"30313233343536373839616263646566"`
+	s3a, f := batchDeleteServer(t, "k", "dir", "dir/a")
+	response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "dir/"}, ObjectIdentifier{Key: "k", ETag: etag}, ObjectIdentifier{Key: "k", ETag: etag}, ObjectIdentifier{Key: "dir/a"})
+	require.Equal(t, []ObjectIdentifier{{Key: "dir/"}, {Key: "k"}, {Key: "dir/a"}}, response.DeletedObjects)
+	require.Len(t, response.Errors, 1)
+	require.Equal(t, "NoSuchKey", response.Errors[0].Code)
+	require.Len(t, f.entries, 1, "only the bucket is left")
+}
+
+// Like DeleteObject, the keys go to their write owner without the write lock, whose three round
+// trips are more than the delete itself takes.
+func TestBatchDeleteStaysOffTheWriteLock(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled} {
+		s3a, f := batchDeleteServer(t, "a", "b")
+		owner := s3a.filerClient.GetCurrentFiler()
+		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+		s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+		s3a.newObjectWriteLock = func(_, object string) (objectWriteLock, error) {
+			t.Errorf("versioning %q: took the write lock of %s", versioning, object)
+			return nil, nil
+		}
+		response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "a"}, ObjectIdentifier{Key: "b"})
+		require.Empty(t, response.Errors)
+		require.Len(t, response.DeletedObjects, 2)
+		require.Equal(t, versioning != "", response.DeletedObjects[0].DeleteMarker)
+		require.Equal(t, versioning != "", f.entries["/buckets/b/a"] != nil)
+	}
 }
 
 // A bucket that never had versioning holds the current object only, which a

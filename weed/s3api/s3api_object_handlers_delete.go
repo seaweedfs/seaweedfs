@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -34,6 +35,17 @@ func removedEvent(bucket, object, requestedVersionId string, result deleteMutati
 		name = s3notification.EventObjectRemovedDeleteMarkerCreated
 	}
 	return s3notification.Event{Name: name, Bucket: bucket, Key: object, VersionID: result.versionId, LogTsNs: result.logTsNs}
+}
+
+// deleteObjectsConcurrency is how many keys of a DeleteObjects request are deleted at a time.
+const deleteObjectsConcurrency = 16
+
+// deleteKeyOutcome is what became of one key of a DeleteObjects request. The normalized key is
+// empty when it names nothing that can be stored.
+type deleteKeyOutcome struct {
+	key    string
+	result deleteMutationResult
+	code   s3err.ErrorCode
 }
 
 func deleteErrorFromCode(code s3err.ErrorCode, key, versionId string) DeleteError {
@@ -578,7 +590,6 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 	}
 
 	versioningConfigured := (versioningState != "")
-	deletedCount := 0
 
 	// Per-key authorization: keys arrive in the body, so the route Auth middleware
 	// only authenticated. Authorize each key via AuthorizeObjectDelete below.
@@ -591,16 +602,12 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 	// picks how many keys there are, so the whole batch shares one allowance.
 	r = r.WithContext(withFilerRetryBudget(r.Context(), filerRetryRequestBudget))
 
-	var events []s3notification.Event
+	outcomes := make([]deleteKeyOutcome, len(deleteObjects.Objects))
 	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// delete file entries
-		for _, object := range deleteObjects.Objects {
-			if object.Key == "" {
-				continue
-			}
-			if validationCode := validateDeleteObjectIdentifier(object); validationCode != s3err.ErrNone {
-				deleteErrors = append(deleteErrors, deleteErrorFromCode(validationCode, object.Key, object.VersionId))
-				continue
+		deleteKey := func(object ObjectIdentifier) (outcome deleteKeyOutcome) {
+			if outcome.code = validateDeleteObjectIdentifier(object); outcome.code != s3err.ErrNone {
+				return outcome
 			}
 			key := s3_constants.NormalizeObjectKey(object.Key)
 			if key == "" {
@@ -608,38 +615,46 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				// missing key the delete is an idempotent no-op, and a
 				// conditional delete has no target to match.
 				if object.ETag != "" {
-					deleteErrors = append(deleteErrors, deleteErrorFromCode(s3err.ErrNoSuchKey, object.Key, object.VersionId))
-					continue
+					outcome.code = s3err.ErrNoSuchKey
 				}
-				deletedCount++
-				if !deleteObjects.Quiet {
-					deletedObjects = append(deletedObjects, ObjectIdentifier{Key: object.Key, VersionId: object.VersionId})
-				}
-				continue
+				return outcome
 			}
 			if _, err := s3a.validateTableBucketObjectPathOrVerify(bucket, key); err != nil {
-				deleteErrors = append(deleteErrors, deleteErrorFromCode(s3err.ErrAccessDenied, object.Key, object.VersionId))
-				continue
+				outcome.code = s3err.ErrAccessDenied
+				return outcome
 			}
 			if authErr := s3a.iam.AuthorizeObjectDelete(r, identity, bucket, key, object.VersionId); authErr != s3err.ErrNone {
 				// Defer to the recheck, mirroring the copy-source fallback: a
 				// tag-conditioned Allow may still grant what phase one denied.
 				if authErr != s3err.ErrAccessDenied || s3a.recheckPolicyForKeyWithLookup(r, http.MethodDelete, bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler") != s3err.ErrNone {
-					deleteErrors = append(deleteErrors, deleteErrorFromCode(authErr, object.Key, object.VersionId))
-					continue
+					outcome.code = authErr
+					return outcome
 				}
 			}
-			if errCode := s3a.checkVersionIdConfigured(bucket, object.VersionId); errCode != s3err.ErrNone {
-				deleteErrors = append(deleteErrors, deleteErrorFromCode(errCode, object.Key, object.VersionId))
-				continue
+			if outcome.code = s3a.checkVersionIdConfigured(bucket, object.VersionId); outcome.code != s3err.ErrNone {
+				return outcome
 			}
-			if errCode := s3a.recheckTagConditionedPolicyWithLookup(objectKeyPolicyRequest(r, http.MethodDelete, bucket, key, object.VersionId), bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"); errCode != s3err.ErrNone {
-				deleteErrors = append(deleteErrors, deleteErrorFromCode(errCode, object.Key, object.VersionId))
-				continue
+			if outcome.code = s3a.recheckTagConditionedPolicyWithLookup(objectKeyPolicyRequest(r, http.MethodDelete, bucket, key, object.VersionId), bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"); outcome.code != s3err.ErrNone {
+				return outcome
 			}
 
-			var deleteResult deleteMutationResult
-			deleteCode := s3a.withObjectWriteLock(bucket, key, func() s3err.ErrorCode {
+			outcome.key = key
+			// Off the lock where DeleteObject is: on the owner of an unversioned key, and
+			// for the delete marker of a versioned one.
+			if object.VersionId == "" && object.ETag == "" && !strings.HasSuffix(key, "/") {
+				if owner, routed := s3a.routedObjectOwner(bucket, key); routed {
+					logTsNs, err := s3a.routedDelete(r.Context(), owner, bucket, key, nil)
+					if err == nil {
+						outcome.result.logTsNs = logTsNs
+						return outcome
+					}
+					glog.Warningf("DeleteMultipleObjectsHandler: routed delete to %s failed for %s/%s, falling back to lock: %v", owner, bucket, key, err)
+				} else if versioningConfigured && s3a.routableWriteOwner(bucket, key) != "" {
+					outcome.result, outcome.code = s3a.deleteVersionedObject(r, bucket, key, "", versioningState, "")
+					return outcome
+				}
+			}
+			outcome.code = s3a.withObjectWriteLock(bucket, key, func() s3err.ErrorCode {
 				return s3a.checkDeleteIfMatch(bucket, key, object.VersionId, versioningState, object.ETag, s3err.ErrNoSuchKey)
 			}, func() s3err.ErrorCode {
 				if versioningConfigured {
@@ -647,7 +662,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					if errCode != s3err.ErrNone {
 						return errCode
 					}
-					deleteResult = result
+					outcome.result = result
 					return s3err.ErrNone
 				}
 
@@ -672,36 +687,42 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					glog.Errorf("DeleteMultipleObjectsHandler: failed to delete %s/%s: %v", bucket, key, err)
 					return s3err.ErrInternalError
 				}
-				deleteResult.logTsNs = logTsNs
+				outcome.result.logTsNs = logTsNs
 
 				return s3err.ErrNone
 			})
-			if deleteCode != s3err.ErrNone {
-				deleteErrors = append(deleteErrors, deleteErrorFromCode(deleteCode, object.Key, object.VersionId))
+			return outcome
+		}
+
+		// Different keys go side by side, the versions of one key in the order of the
+		// request. Directory markers go last: their directory can hold other keys.
+		var objects, markers []string
+		byKey := make(map[string][]int)
+		for i, object := range deleteObjects.Objects {
+			if object.Key == "" {
 				continue
 			}
-
-			deletedCount++
-			events = append(events, removedEvent(bucket, key, object.VersionId, deleteResult))
-			if !deleteObjects.Quiet {
-				deletedObject := ObjectIdentifier{
-					Key:       object.Key,
-					VersionId: deleteResult.versionId,
-				}
-				if deleteResult.deleteMarker {
-					deletedObject.DeleteMarker = true
-					deletedObject.DeleteMarkerVersionId = deleteResult.versionId
-					// Empty for a marker this delete created, the marker's own id for one it removed.
-					deletedObject.VersionId = object.VersionId
-				}
-				deletedObjects = append(deletedObjects, deletedObject)
+			key := s3_constants.NormalizeObjectKey(object.Key)
+			if _, found := byKey[key]; !found && strings.HasSuffix(key, "/") {
+				markers = append(markers, key)
+			} else if !found {
+				objects = append(objects, key)
 			}
-
-			if auditLog != nil {
-				auditLog.Key = object.Key
-				s3err.PostAccessLog(*auditLog)
-				s3err.MarkAuditLogged(r)
+			byKey[key] = append(byKey[key], i)
+		}
+		for _, keys := range [][]string{objects, markers} {
+			var wg sync.WaitGroup
+			executor := util.NewLimitedConcurrentExecutor(deleteObjectsConcurrency)
+			for _, key := range keys {
+				wg.Add(1)
+				executor.Execute(func() {
+					defer wg.Done()
+					for _, i := range byKey[key] {
+						outcomes[i] = deleteKey(deleteObjects.Objects[i])
+					}
+				})
 			}
+			wg.Wait()
 		}
 
 		// Note: Empty folder cleanup is now handled asynchronously by EmptyFolderCleaner
@@ -713,6 +734,47 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 		glog.Errorf("DeleteMultipleObjectsHandler: failed to initialize filer client for bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
+	}
+
+	var events []s3notification.Event
+	deletedCount := 0
+	for i, object := range deleteObjects.Objects {
+		if object.Key == "" {
+			continue
+		}
+		outcome := outcomes[i]
+		if outcome.code != s3err.ErrNone {
+			deleteErrors = append(deleteErrors, deleteErrorFromCode(outcome.code, object.Key, object.VersionId))
+			continue
+		}
+
+		deletedCount++
+		if outcome.key == "" {
+			if !deleteObjects.Quiet {
+				deletedObjects = append(deletedObjects, ObjectIdentifier{Key: object.Key, VersionId: object.VersionId})
+			}
+			continue
+		}
+		events = append(events, removedEvent(bucket, outcome.key, object.VersionId, outcome.result))
+		if !deleteObjects.Quiet {
+			deletedObject := ObjectIdentifier{
+				Key:       object.Key,
+				VersionId: outcome.result.versionId,
+			}
+			if outcome.result.deleteMarker {
+				deletedObject.DeleteMarker = true
+				deletedObject.DeleteMarkerVersionId = outcome.result.versionId
+				// Empty for a marker this delete created, the marker's own id for one it removed.
+				deletedObject.VersionId = object.VersionId
+			}
+			deletedObjects = append(deletedObjects, deletedObject)
+		}
+
+		if auditLog != nil {
+			auditLog.Key = object.Key
+			s3err.PostAccessLog(*auditLog)
+			s3err.MarkAuditLogged(r)
+		}
 	}
 
 	// One wait covers every key's events.
