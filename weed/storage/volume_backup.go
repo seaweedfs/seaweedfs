@@ -207,19 +207,23 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	if err := os.Rename(rebuilt.FileName(".idx"), v.FileName(".cpx")); err != nil {
 		return err
 	}
-	// What describes the old pair goes before the commit: the old pair passes
-	// the source's checks without it, while the new pair could not pass them
-	// with it.
-	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); err != nil && !os.IsNotExist(err) {
+	if err := v.writeCompactCommitMarker(); err != nil {
+		return err
+	}
+	// What describes the old pair stays until the commit is decided. A crash
+	// before it is gone keeps a quarantine on the new pair, which fails loudly.
+	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); os.IsNotExist(err) {
+		err = os.Remove(v.FileName(".vif"))
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	for _, ext := range []string{".note", ".unavailable", ".sdx"} {
 		if err := os.Remove(v.FileName(ext)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-	}
-	if err := v.writeCompactCommitMarker(); err != nil {
-		return err
 	}
 	return v.applyCompactSwap()
 }
