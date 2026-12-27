@@ -1,9 +1,12 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/consumer"
@@ -183,60 +186,51 @@ func ExtractTopicsFromMetadata(protocols []GroupProtocol, fallbackTopics []strin
 	return []string{}
 }
 
-// SelectBestProtocol chooses the best assignment protocol from available options
-func SelectBestProtocol(protocols []GroupProtocol, groupProtocols []string) string {
-	// Priority order: sticky > roundrobin > range
-	protocolPriority := []string{consumer.ProtocolNameSticky, consumer.ProtocolNameRoundRobin, consumer.ProtocolNameRange}
+// supportsProtocols is Kafka's test for a joining member: beside the others it must have the group's
+// protocol type and offer a protocol that all of them offer
+func supportsProtocols(group *consumer.ConsumerGroup, memberID, protocolType string, protocols []GroupProtocol) bool {
+	others := maps.Clone(group.Members)
+	delete(others, memberID)
+	if len(others) == 0 {
+		return len(protocols) > 0
+	}
+	return protocolType == group.ProtocolType && slices.ContainsFunc(protocols, func(p GroupProtocol) bool {
+		return offeredByAll(others, p.Name)
+	})
+}
 
-	// Find supported protocols in client's list
-	clientProtocols := make(map[string]bool)
-	for _, protocol := range protocols {
-		if ValidateAssignmentStrategy(protocol.Name) {
-			clientProtocols[protocol.Name] = true
+// protocolsChanged reports whether a member offers other protocols or metadata than when it last joined
+func protocolsChanged(member *consumer.GroupMember, protocols []GroupProtocol) bool {
+	return !slices.EqualFunc(member.Protocols, protocols, func(a consumer.MemberProtocol, b GroupProtocol) bool {
+		return a.Name == b.Name && bytes.Equal(a.Metadata, b.Metadata)
+	})
+}
+
+func offeredByAll(members map[string]*consumer.GroupMember, name string) bool {
+	for _, m := range members {
+		if !slices.ContainsFunc(m.Protocols, func(p consumer.MemberProtocol) bool { return p.Name == name }) {
+			return false
 		}
 	}
+	return true
+}
 
-	// Find supported protocols in group's list
-	groupProtocolSet := make(map[string]bool)
-	for _, protocol := range groupProtocols {
-		groupProtocolSet[protocol] = true
-	}
-
-	// Select highest priority protocol that both client and group support
-	for _, preferred := range protocolPriority {
-		if clientProtocols[preferred] && (len(groupProtocols) == 0 || groupProtocolSet[preferred]) {
-			return preferred
+// selectProtocol is Kafka's choice: of the protocols every member offers, each member votes for the
+// one it lists first. A tie goes to the name that sorts first, so every member is told the same.
+func selectProtocol(members map[string]*consumer.GroupMember) string {
+	votes := map[string]int{}
+	for _, m := range members {
+		if i := slices.IndexFunc(m.Protocols, func(p consumer.MemberProtocol) bool { return offeredByAll(members, p.Name) }); i >= 0 {
+			votes[m.Protocols[i].Name]++
 		}
 	}
-
-	// If group has existing protocols, find a protocol supported by both client and group
-	if len(groupProtocols) > 0 {
-		// Try to find a protocol that both client and group support
-		for _, preferred := range protocolPriority {
-			if clientProtocols[preferred] && groupProtocolSet[preferred] {
-				return preferred
-			}
-		}
-
-		// No common protocol found - handle special fallback case
-		// If client supports nothing we validate, but group supports "range", use "range"
-		if len(clientProtocols) == 0 && groupProtocolSet[consumer.ProtocolNameRange] {
-			return consumer.ProtocolNameRange
-		}
-
-		// Return empty string to indicate no compatible protocol found
-		return ""
-	}
-
-	// Fallback to first supported protocol from client (only when group has no existing protocols)
-	for _, protocol := range protocols {
-		if ValidateAssignmentStrategy(protocol.Name) {
-			return protocol.Name
+	var chosen string
+	for name, n := range votes {
+		if n > votes[chosen] || n == votes[chosen] && name < chosen {
+			chosen = name
 		}
 	}
-
-	// Last resort
-	return consumer.ProtocolNameRange
+	return chosen
 }
 
 // ProtocolMetadataDebugInfo returns debug information about protocol metadata

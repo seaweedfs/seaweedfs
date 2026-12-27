@@ -77,6 +77,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 
 	// Update group's last activity
 	group.LastActivity = time.Now()
+	generation := group.Generation
 
 	// Evict members whose session has expired before processing this join.
 	// The cleanup goroutine runs every 30s, but session timeouts can be as
@@ -173,13 +174,25 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 		}
 	}
 
+	// As Kafka: a member must have the group's protocol type and offer a protocol the others offer
+	if !supportsProtocols(group, memberID, request.ProtocolType, request.GroupProtocols) {
+		return h.buildJoinGroupErrorResponse(correlationID, ErrorCodeInconsistentGroupProtocol, apiVersion), nil
+	}
+
 	// Check group state
 	switch group.State {
 	case consumer.GroupStateEmpty, consumer.GroupStateStable:
-		// Can join or trigger rebalance
-		if isNewMember || len(group.Members) == 0 {
+		// Can join or trigger rebalance. As Kafka's coordinator, a stable group also rebalances when its
+		// leader joins again or a member's protocols change, as after a cooperative revocation
+		if isNewMember || len(group.Members) == 0 || group.State == consumer.GroupStateStable &&
+			(memberID == group.Leader && request.GroupInstanceID == "" || protocolsChanged(group.Members[memberID], request.GroupProtocols)) {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			// non-leaders wait for the new assignment instead of syncing the old one
+			for _, m := range group.Members {
+				m.State = consumer.MemberStatePending
+				m.Assignment = nil
+			}
 		}
 	case consumer.GroupStatePreparingRebalance:
 		// Rebalance in progress - if this is the leader and we have members, transition to CompletingRebalance
@@ -235,12 +248,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	// across rejoins. Replacing the struct clobbered member.Assignment, so the next
 	// non-leader SyncGroup returned an empty assignment and the consumer re-looped.
 	member, existing := group.Members[memberID]
-	// Snapshot pre-mutation state so we can roll back if the join is rejected
-	// (e.g. INCONSISTENT_GROUP_PROTOCOL) without corrupting an existing member.
-	var previousMember consumer.GroupMember
-	if existing {
-		previousMember = *member
-	} else {
+	if !existing {
 		member = &consumer.GroupMember{
 			ID:       memberID,
 			JoinedAt: time.Now(),
@@ -256,6 +264,11 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	member.Subscription = h.extractSubscriptionFromProtocolsEnhanced(request.GroupProtocols)
 	member.State = consumer.MemberStatePending
 	member.LastHeartbeat = time.Now()
+	// every protocol offered: the group's choice can change as members come and go
+	member.Protocols = nil
+	for _, p := range request.GroupProtocols {
+		member.Protocols = append(member.Protocols, consumer.MemberProtocol{Name: p.Name, Metadata: p.Metadata})
+	}
 
 	// Store consumer group and member ID in connection context for use in fetch requests
 	connContext.ConsumerGroup = request.GroupID
@@ -300,41 +313,25 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	// Update group's subscribed topics
 	h.updateGroupSubscription(group)
 
-	// Select assignment protocol using enhanced selection logic
-	// If the group already has a selected protocol, enforce compatibility with it.
-	existingProtocols := make([]string, 0, 1)
-	if group.Protocol != "" {
-		existingProtocols = append(existingProtocols, group.Protocol)
+	groupProtocol := selectProtocol(group.Members)
+	// members answered in this generation were told another protocol, so they join again
+	if groupProtocol != group.Protocol && len(group.Members) > 1 && group.Generation == generation {
+		group.State = consumer.GroupStatePreparingRebalance
+		group.Generation++
+		for _, m := range group.Members {
+			m.State = consumer.MemberStatePending
+			m.Assignment = nil
+		}
 	}
-
-	groupProtocol := SelectBestProtocol(request.GroupProtocols, existingProtocols)
-
-	// Ensure we have a valid protocol - fallback to "range" if empty
-	if groupProtocol == "" {
-		groupProtocol = consumer.ProtocolNameRange
-	}
-
-	// If a protocol is already selected for the group, reject joins that do not support it.
-	if len(existingProtocols) > 0 && (groupProtocol == "" || groupProtocol != group.Protocol) {
-		if existing {
-			// Existing member rejoined with an incompatible protocol — restore the
-			// pre-mutation snapshot rather than deleting, so we don't corrupt the
-			// group state for a member that was already part of it.
-			restored := previousMember
-			group.Members[memberID] = &restored
-		} else {
-			// New member was never actually part of the group: drop and unregister.
-			delete(group.Members, memberID)
-			if member.GroupInstanceID != nil && *member.GroupInstanceID != "" {
-				h.groupCoordinator.UnregisterStaticMemberLocked(group, *member.GroupInstanceID)
+	group.Protocol, group.ProtocolType = groupProtocol, request.ProtocolType
+	// the leader is sent each member's metadata for the chosen protocol
+	for _, m := range group.Members {
+		for _, p := range m.Protocols {
+			if p.Name == groupProtocol && len(p.Metadata) > 0 {
+				m.Metadata = p.Metadata
 			}
 		}
-		// Recompute group subscription with the member state restored to pre-join.
-		h.updateGroupSubscription(group)
-		return h.buildJoinGroupErrorResponse(correlationID, ErrorCodeInconsistentGroupProtocol, apiVersion), nil
 	}
-
-	group.Protocol = groupProtocol
 
 	// Select group leader (first member or keep existing if still present)
 	if group.Leader == "" || group.Members[group.Leader] == nil {
