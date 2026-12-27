@@ -611,8 +611,6 @@ func TestClientsGoToTheOwner(t *testing.T) {
 	require.Eventually(t, func() bool { return call() == nil }, 10*time.Second, 100*time.Millisecond)
 }
 
-// The owner is killed while it is written to. Every change it has answered is
-// at the filer that goes on.
 // hear returns the names that a subscriber of n knows of in dir.
 func (c *cluster) hear(n *filerNode, dir string) *sync.Map {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -641,6 +639,8 @@ func (c *cluster) hear(n *filerNode, dir string) *sync.Map {
 	return names
 }
 
+// The owner is killed while it is written to. Every change it has answered is
+// at the filer that goes on.
 func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 	c := startFilers(t, "leveldb3", 3)
 	require.NoError(t, c.tryPut("/buckets/one/before", []byte("owner")))
