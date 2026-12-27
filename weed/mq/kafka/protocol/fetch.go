@@ -1077,10 +1077,11 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
 	if h.IsSchemaEnabled() {
-		if encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue, isKey); err == nil {
+		encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue, isKey)
+		if err == nil {
 			return encodedMsg
-		} else {
 		}
+		glog.V(2).Infof("fetch %s: returning a stored record as JSON: %v", topicName, err)
 	}
 
 	// Fallback: convert RecordValue to JSON
