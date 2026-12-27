@@ -62,8 +62,8 @@ jobs:
       run: |
         sudo mkdir -p /etc/nfs.conf.d
         printf '[nfsd]\ngrace-time=10\nlease-time=10\n' | sudo tee /etc/nfs.conf.d/test.conf
-        sudo apt-get update
-        sudo apt-get install -y nfs-kernel-server fuse3
+        sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/microsoft-prod.list
+        sudo docker/apt-install nfs-kernel-server fuse3
         sudo systemctl restart nfs-server
         sudo cat /proc/fs/nfsd/versions
 
