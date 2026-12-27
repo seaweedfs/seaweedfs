@@ -314,19 +314,29 @@ func buildTaggingString(extended map[string][]byte) string {
 
 // storedHeader is the header the S3 gateway keeps in extended under name, nil
 // when there is none or it cannot be sent. S3 refuses an object with more than
-// 2 KB of such headers, of which budget is what is left.
+// 2 KB of such headers, of which budget is what is left. A value that is not
+// printable ASCII can fail the request signature, so it is left out too.
 func storedHeader(extended map[string][]byte, name string, budget *int) *string {
 	value, found := extended[name]
 	if !found {
 		return nil
 	}
 	size := len(name) + len(value)
-	if !httpguts.ValidHeaderFieldValue(string(value)) || size > *budget {
-		glog.Warningf("skip %s of %d bytes: not a valid header value, or over the S3 limit of %d", name, len(value), maxMetadataSize)
+	if !isPrintableASCII(value) || size > *budget {
+		glog.Warningf("skip %s of %d bytes: not printable ASCII, or over the S3 limit of %d", name, len(value), maxMetadataSize)
 		return nil
 	}
 	*budget -= size
 	return aws.String(string(value))
+}
+
+func isPrintableASCII(value []byte) bool {
+	for _, b := range value {
+		if b < ' ' || b > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // toMetadata maps the X-Amz-Meta- attributes, matched case-insensitively for

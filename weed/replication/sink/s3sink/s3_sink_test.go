@@ -170,6 +170,10 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 			want:   map[string]string{"Content-Encoding": "gzip"},
 		},
 		"unusable": {stored: map[string]string{"Content-Disposition": "a\r\nb", "Expires": "tomorrow"}},
+		"not printable ASCII": {
+			stored: map[string]string{"Content-Disposition": `attachment; filename="résumé.pdf"`, "Content-Language": "de"},
+			want:   map[string]string{"Content-Language": "de"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sink, rt := newCapturingS3Sink(t)
