@@ -5732,6 +5732,7 @@ func (x *LocateBrokerResponse) GetResources() []*LocateBrokerResponse_Resource {
 type KvGetRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Directory     string                 `protobuf:"bytes,2,opt,name=directory,proto3" json:"directory,omitempty"` // that it was put with
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5771,6 +5772,13 @@ func (x *KvGetRequest) GetKey() []byte {
 		return x.Key
 	}
 	return nil
+}
+
+func (x *KvGetRequest) GetDirectory() string {
+	if x != nil {
+		return x.Directory
+	}
+	return ""
 }
 
 type KvGetResponse struct {
@@ -5829,6 +5837,7 @@ type KvPutRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	Directory     string                 `protobuf:"bytes,3,opt,name=directory,proto3" json:"directory,omitempty"` // keep it with the bucket this is in
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5875,6 +5884,13 @@ func (x *KvPutRequest) GetValue() []byte {
 		return x.Value
 	}
 	return nil
+}
+
+func (x *KvPutRequest) GetDirectory() string {
+	if x != nil {
+		return x.Directory
+	}
+	return ""
 }
 
 type KvPutResponse struct {
@@ -8902,15 +8918,17 @@ const file_filer_proto_rawDesc = "" +
 	"\tresources\x18\x02 \x03(\v2'.filer_pb.LocateBrokerResponse.ResourceR\tresources\x1aX\n" +
 	"\bResource\x12%\n" +
 	"\x0egrpc_addresses\x18\x01 \x01(\tR\rgrpcAddresses\x12%\n" +
-	"\x0eresource_count\x18\x02 \x01(\x05R\rresourceCount\" \n" +
+	"\x0eresource_count\x18\x02 \x01(\x05R\rresourceCount\">\n" +
 	"\fKvGetRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\fR\x03key\";\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1c\n" +
+	"\tdirectory\x18\x02 \x01(\tR\tdirectory\";\n" +
 	"\rKvGetResponse\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\fR\x05value\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"6\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"T\n" +
 	"\fKvPutRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\"%\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1c\n" +
+	"\tdirectory\x18\x03 \x01(\tR\tdirectory\"%\n" +
 	"\rKvPutResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\"\x88\x06\n" +
 	"\tFilerConf\x12\x18\n" +

@@ -216,6 +216,8 @@ func TestRequestPath(t *testing.T) {
 			&filer_pb.AtomicRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "f"},
 			&filer_pb.StreamRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "f"},
 			&filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: "/buckets/b", Name: "f"},
+			&filer_pb.KvPutRequest{Key: []byte("k"), Directory: "/buckets/b"},
+			&filer_pb.KvGetRequest{Key: []byte("k"), Directory: "/buckets/b/dir"},
 		},
 		"": {
 			lookup("/"),
@@ -224,6 +226,8 @@ func TestRequestPath(t *testing.T) {
 			&filer_pb.ListEntriesRequest{Directory: "/buckets"},
 			&filer_pb.CreateEntryRequest{Directory: "/x"},
 			&filer_pb.AssignVolumeRequest{Path: "/buckets/b/f"},
+			&filer_pb.KvGetRequest{Key: []byte("k")},
+			&filer_pb.KvPutRequest{Key: []byte("k"), Directory: "/"},
 		},
 	} {
 		for _, request := range requests {

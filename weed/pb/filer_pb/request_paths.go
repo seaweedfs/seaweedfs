@@ -12,6 +12,12 @@ func RequestPaths(req any) (paths []util.FullPath) {
 	path := func(dir, name string) []util.FullPath {
 		return []util.FullPath{util.NewFullPath(filepath.ToSlash(dir), name)}
 	}
+	keptWith := func(dir string) []util.FullPath {
+		if dir == "" {
+			return nil
+		}
+		return path(dir, "")
+	}
 	switch r := req.(type) {
 	case *LookupDirectoryEntryRequest:
 		return path(r.Directory, r.Name)
@@ -47,6 +53,10 @@ func RequestPaths(req any) (paths []util.FullPath) {
 		return path(r.OldDirectory, r.OldName)
 	case *CacheRemoteObjectToLocalClusterRequest:
 		return path(r.Directory, r.Name)
+	case *KvGetRequest:
+		return keptWith(r.Directory)
+	case *KvPutRequest:
+		return keptWith(r.Directory)
 	}
 	return paths
 }
