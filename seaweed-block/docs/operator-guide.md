@@ -326,10 +326,10 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
     Otherwise resolve the storage fault, restart the host before reopening the volume, then verify the data. Both steps are in
     [after a local write or sync error](operations-manual.md#after-a-local-write-or-sync-error) and the
     [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error).
-- **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, background cuts
-  are refused (they fail closed). If the limiter cannot admit ordinary cuts, scheduled and default manual checkpoints
-  can fall behind. In a test with that directory's disk full, a manual cut reported `outcome_unknown` without naming
-  the full disk. If you see this answer, check the free space there.
+- **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, for
+  example because its disk is full, ordinary cuts are refused (they fail closed): the timer's and a scheduled
+  snapshot's checkpoints, and one started by hand, which answers `capture_refused` and names the file and the cause
+  (`no space left on device`). Guest I/O goes on, but nothing new reaches the store until there is space again.
 - **SeaweedFS space:** every cut and snapshot stores the chunks that changed since the previous one. Space comes
   back only by the holder's cleaning and then a SeaweedFS vacuum (below). An upload interrupted before its filer entry is
   created can leave an unreferenced needle; include this crash-window overhead in space accounting.
