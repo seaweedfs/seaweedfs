@@ -302,7 +302,7 @@ func (c *commandVolumeBalance) balanceVolumeServersByDiskType(diskType types.Dis
 			return selectVolumesByActive(v.Size, c.volumeByActive, c.volumeSizeLimitMb)
 		})
 	}
-	if err := c.balanceSelectedVolume(diskType, volumeReplicas, nodes, sortWritableVolumes); err != nil {
+	if err := c.balanceSelectedVolume(diskType, volumeReplicas, nodes); err != nil {
 		return err
 	}
 
@@ -556,12 +556,6 @@ func (n *Node) selectVolumes(fn func(v *master_pb.VolumeInformationMessage) bool
 	}
 }
 
-func sortWritableVolumes(volumes []*master_pb.VolumeInformationMessage) {
-	slices.SortFunc(volumes, func(a, b *master_pb.VolumeInformationMessage) int {
-		return cmp.Compare(a.Size, b.Size)
-	})
-}
-
 func selectVolumesByActive(volumeSize uint64, volumeByActive *bool, volumeSizeLimitMb uint64) bool {
 	if volumeByActive == nil {
 		return true
@@ -643,7 +637,7 @@ func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capaci
 
 // planBalanceMove selects one volume move without mutating the topology. The
 // caller reserves the returned move before handing it to the shared executor.
-func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) *volumeBalanceMove {
+func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) *volumeBalanceMove {
 	slices.SortFunc(nodesWithCapacity, func(a, b *Node) int {
 		return cmp.Compare(a.localVolumeDensityRatio(capacityFunc), b.localVolumeDensityRatio(capacityFunc))
 	})
@@ -657,7 +651,7 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 		if node := nodesWithCapacity[i]; len(node.selectedVolumes) == 0 || node.isOneVolumeOnly() {
 			continue
 		}
-		move, uneven := c.planBalanceMoveFrom(i, diskType, volumeReplicas, nodesWithCapacity, sortCandidatesFn, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
+		move, uneven := c.planBalanceMoveFrom(i, diskType, volumeReplicas, nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
 		if move != nil || !uneven {
 			return move
 		}
@@ -667,7 +661,7 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 
 // planBalanceMoveFrom selects a move from one source, and reports whether it
 // refused one because it would not even things out.
-func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) (move *volumeBalanceMove, uneven bool) {
+func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) (move *volumeBalanceMove, uneven bool) {
 	fullNode := nodesWithCapacity[fullNodeIndex]
 
 	var candidateVolumes []*master_pb.VolumeInformationMessage
@@ -677,7 +671,6 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 		}
 		candidateVolumes = append(candidateVolumes, v)
 	}
-	sortCandidatesFn(candidateVolumes)
 	sourceUsed, sourceSize := loadFunc(fullNode.info)
 
 	for _, emptyNode := range nodesWithCapacity[:fullNodeIndex] {
@@ -701,12 +694,18 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 		}
 		targetUsed, targetSize := loadFunc(emptyNode.info)
 
+		var best *master_pb.VolumeInformationMessage
+		var bestGain float64
 		for _, v := range candidateVolumes {
 			if _, found := emptyNode.selectedVolumes[v.Id]; found {
 				continue
 			}
-			if !evensOut(sourceUsed, sourceSize, targetUsed, targetSize, v.Size) {
+			gain := evensOutBy(sourceUsed, sourceSize, targetUsed, targetSize, float64(v.Size))
+			if gain <= 0 {
 				uneven = true
+				continue
+			}
+			if gain <= bestGain {
 				continue
 			}
 			if v.ReplicaPlacement > 0 {
@@ -715,21 +714,25 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 					continue
 				}
 			}
-			return &volumeBalanceMove{volume: v, source: fullNode, target: emptyNode}, uneven
+			best, bestGain = v, gain
+		}
+		if best != nil {
+			return &volumeBalanceMove{volume: best, source: fullNode, target: emptyNode}, uneven
 		}
 	}
 	return nil, uneven
 }
 
-// evensOut reports whether moving size bytes from source to target leaves the
-// cluster more even: with half of them the target still has to be less full than
-// the source without that half. The ratios of planBalanceMove count whole
-// volumes and can ask for a move that only swaps the two servers, which the
-// next one takes back. Each move that evens out lowers the sum of used²/size
-// over the servers, so no layout comes back.
-func evensOut(sourceUsed, sourceSize, targetUsed, targetSize float64, size uint64) bool {
-	half := float64(size) / 2
-	return (targetUsed+half)/targetSize < (sourceUsed-half)/sourceSize
+// evensOutBy is half of what moving size bytes from source to target takes off
+// the sum of used²/size over the servers, which is lowest when all are equally
+// full. It is highest for the size that makes the two equal, and next to nothing
+// for a small volume. It is not above zero for one so large that the two only
+// swap places: the ratios of planBalanceMove count whole volumes and can ask for
+// such a move, which the next one takes back. Both ratios here round the same
+// way, so that a swap is exactly zero and no layout comes back.
+func evensOutBy(sourceUsed, sourceSize, targetUsed, targetSize, size float64) float64 {
+	half := size / 2
+	return size * ((sourceUsed-half)/sourceSize - (targetUsed+half)/targetSize)
 }
 
 func (c *commandVolumeBalance) printBalanceMove(diskType types.DiskType, move volumeBalanceMove, capacityFunc DensityFunc, idealVolumeRatio float64) {
@@ -742,7 +745,7 @@ func (c *commandVolumeBalance) printBalanceMove(diskType types.DiskType, move vo
 	}
 }
 
-func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodes []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage)) error {
+func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodes []*Node) error {
 	nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, ok := c.planBalance(diskType, nodes)
 	if !ok {
 		return nil
@@ -755,7 +758,7 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 
 	for {
 		moves := c.reserveBalanceMoves(maxParallelization, diskType, volumeReplicas, nodesWithCapacity,
-			sortCandidatesFn, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
+			capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
 		if len(moves) == 0 {
 			return nil
 		}
@@ -773,13 +776,13 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 	}
 }
 
-func (c *commandVolumeBalance) reserveBalanceMoves(maxMoves int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) []volumeBalanceMove {
+func (c *commandVolumeBalance) reserveBalanceMoves(maxMoves int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) []volumeBalanceMove {
 	c.balanceMu.Lock()
 	defer c.balanceMu.Unlock()
 
 	moves := make([]volumeBalanceMove, 0, maxMoves)
 	for len(moves) < maxMoves && (c.volumesPerExec == 0 || c.movedCount < c.volumesPerExec) {
-		move := c.planBalanceMove(diskType, volumeReplicas, nodesWithCapacity, sortCandidatesFn,
+		move := c.planBalanceMove(diskType, volumeReplicas, nodesWithCapacity,
 			capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
 		if move == nil {
 			break

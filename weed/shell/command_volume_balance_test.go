@@ -401,7 +401,7 @@ func TestBalanceSkipsRemoteStorageVolumes(t *testing.T) {
 				volumeSizeLimitMb:  100,
 				maxParallelization: maxParallelization,
 			}
-			if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, []*Node{fullNode, emptyNode}, sortWritableVolumes); err != nil {
+			if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, []*Node{fullNode, emptyNode}); err != nil {
 				t.Fatalf("balanceSelectedVolume: %v", err)
 			}
 			if c.movedCount == 0 {
@@ -478,7 +478,7 @@ func TestBalanceDoesNotDrainOntoOneNode(t *testing.T) {
 	}
 
 	c := &commandVolumeBalance{volumeSizeLimitMb: volumeSizeLimitMb}
-	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes); err != nil {
+	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes); err != nil {
 		t.Fatalf("balanceSelectedVolume: %v", err)
 	}
 
@@ -556,7 +556,7 @@ func TestBalanceByDiskUsage(t *testing.T) {
 	byteFullNode, _, nodes, volumeReplicas := setup()
 	before := dataBytes(byteFullNode)
 	c := &commandVolumeBalance{volumeSizeLimitMb: volumeSizeLimitMb}
-	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes); err != nil {
+	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes); err != nil {
 		t.Fatalf("default balanceSelectedVolume: %v", err)
 	}
 	if dataBytes(byteFullNode) <= before {
@@ -568,7 +568,7 @@ func TestBalanceByDiskUsage(t *testing.T) {
 	byteFullNode, mediumNode, nodes, volumeReplicas := setup()
 	before = dataBytes(byteFullNode)
 	c = &commandVolumeBalance{volumeSizeLimitMb: volumeSizeLimitMb, byDiskUsage: true}
-	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes); err != nil {
+	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes); err != nil {
 		t.Fatalf("byDiskUsage balanceSelectedVolume: %v", err)
 	}
 	if got := dataBytes(byteFullNode); got >= before {
@@ -791,7 +791,7 @@ func balanceNodes(c *commandVolumeBalance, nodes []*Node) error {
 		}
 		n.selectVolumes(func(v *master_pb.VolumeInformationMessage) bool { return true })
 	}
-	return c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes)
+	return c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes)
 }
 
 func volCount(n *Node) int { return len(n.info.DiskInfos[""].VolumeInfos) }
@@ -856,14 +856,14 @@ func (s *balanceTestVolumeServer) VolumeDelete(_ context.Context, req *volume_se
 }
 
 // balanceTestNodes starts a server with the volumes 1 to 8 in the topology, of
-// which it has lost some, and an empty one. A balance picks the smallest volume
+// which it has lost some, and an empty one. A balance picks the largest of them
 // first, which is the one with the lowest id.
 func balanceTestNodes(t *testing.T, lost ...uint32) (source, target *balanceTestVolumeServer, nodes []*Node) {
 	source = &balanceTestVolumeServer{volumes: map[uint32]bool{}}
 	target = &balanceTestVolumeServer{volumes: map[uint32]bool{}}
 	volumes := mkByteVolumes(1, 8, 100)
 	for _, v := range volumes {
-		v.Size -= uint64(10-v.Id) * 1024 * 1024
+		v.Size -= uint64(v.Id) * 1024 * 1024
 		source.volumes[v.Id] = true
 	}
 	for _, id := range lost {
@@ -1070,7 +1070,7 @@ func TestBalanceVolumesPerExec(t *testing.T) {
 	}
 
 	c := &commandVolumeBalance{volumeSizeLimitMb: volumeSizeLimitMb, volumesPerExec: 1}
-	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes); err != nil {
+	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes); err != nil {
 		t.Fatalf("balanceSelectedVolume: %v", err)
 	}
 

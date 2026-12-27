@@ -45,22 +45,57 @@ func TestBalanceMovesFromTheNextServerWhenTheFullestCannot(t *testing.T) {
 	assert.Equal(t, []int{1, 14, 14}, []int{volCount(nodes[0]), volCount(nodes[1]), volCount(nodes[2])})
 }
 
+// Small volumes hardly even out two servers, but each of them takes a move and a
+// volume slot of the target.
+func TestBalanceMovesTheVolumesThatEvenOutMost(t *testing.T) {
+	small, large := mkByteVolumes(1, 40, 1), mkByteVolumes(101, 6, 90)
+	nodes := []*Node{
+		makeByteNode("full", 60, 0, 0, append(small, large...)),
+		makeByteNode("empty", 60, 0, 0, nil),
+	}
+	c := &commandVolumeBalance{volumeSizeLimitMb: 100}
+
+	runBalance(t, c, nodes)
+
+	assert.Equal(t, 3, c.movedCount, "moves")
+	for _, v := range nodes[1].info.DiskInfos[""].VolumeInfos {
+		assert.Greater(t, v.Id, uint32(100), "a small volume was moved")
+	}
+}
+
+// The only volume that can move is as large as the difference between the two
+// servers, so moving it gains nothing, and neither does moving it back.
+func TestBalanceDoesNotSwapTwoServers(t *testing.T) {
+	remote := func(id uint32) *master_pb.VolumeInformationMessage {
+		v := mkByteVolumes(id, 1, 97)[0]
+		v.RemoteStorageName = "s3" // stays where it is
+		return v
+	}
+	nodes := []*Node{
+		makeByteNode("a", 60, 0, 0, append(mkByteVolumes(1, 1, 103), remote(2))),
+		makeByteNode("b", 60, 0, 0, []*master_pb.VolumeInformationMessage{remote(3)}),
+	}
+	c := &commandVolumeBalance{volumeSizeLimitMb: 100, volumesPerExec: 10}
+
+	runBalance(t, c, nodes)
+
+	assert.Zero(t, c.movedCount, "moves")
+}
+
 // Every run on random clusters ends, and none returns to a layout it has left.
 func TestBalanceNeverReturnsToAnEarlierLayout(t *testing.T) {
 	for seed := int64(0); seed < 500; seed++ {
 		r := rand.New(rand.NewSource(seed))
 		nodes, volumeReplicas := randomBalanceCluster(r)
-		c := &commandVolumeBalance{volumeSizeLimitMb: 100, volumesPerExec: 200, byDiskUsage: r.Intn(4) == 0}
-		seen, last := map[string]bool{}, ""
-		err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, func(volumes []*master_pb.VolumeInformationMessage) {
-			sortWritableVolumes(volumes)
-			if layout := balanceLayout(nodes); layout != last {
-				require.False(t, seen[layout], "seed %d: back at a layout it has left", seed)
-				seen[layout], last = true, layout
-			}
-		})
-		require.NoError(t, err)
-		require.Less(t, c.movedCount, 200, "seed %d: moves", seed)
+		c := &commandVolumeBalance{volumeSizeLimitMb: 100, byDiskUsage: r.Intn(4) == 0}
+		nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, _ := c.planBalance(types.HardDriveType, nodes)
+		seen := map[string]bool{balanceLayout(nodes): true}
+		for len(c.reserveBalanceMoves(1, types.HardDriveType, volumeReplicas, nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, nil)) > 0 {
+			layout := balanceLayout(nodes)
+			require.False(t, seen[layout], "seed %d: back at a layout it has left", seed)
+			seen[layout] = true
+			require.Less(t, c.movedCount, 200, "seed %d: moves", seed)
+		}
 	}
 }
 
