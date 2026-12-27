@@ -618,6 +618,26 @@ func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	return !ok || fsw.defaultStoreHoldsTree(path)
 }
 
+// CanAddLink reports whether a name at path would share the record of the file
+// hardLinkId names, and not start another one for a file in another bucket.
+func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId) (bool, error) {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return true, nil
+	}
+	if scoped, ok := fsw.defaultStore.(BucketLinkStore); !ok || !scoped.KeepsLinksInBucket() {
+		return true, nil
+	}
+	_, err := fsw.KvGet(WithKvPath(ctx, path), hardLinkId)
+	if !errors.Is(err, ErrKvNotFound) {
+		return err == nil, err
+	}
+	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
 // ListsInNameOrder reports whether the store serving dir lists its children
 // in ascending name order.
 func (f *Filer) ListsInNameOrder(dir util.FullPath) bool {

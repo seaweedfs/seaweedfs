@@ -43,7 +43,7 @@ func linkName(id HardLinkId, name util.FullPath, count int32) *Entry {
 // it has counted none.
 func namesCounted(t *testing.T, store *stubFilerStore, id HardLinkId) int32 {
 	t.Helper()
-	value, err := store.KvGet(context.Background(), linkNamesKey(id))
+	value, err := store.KvGet(context.Background(), LinkNamesKey(id))
 	if errors.Is(err, ErrKvNotFound) {
 		return -1
 	}
@@ -250,7 +250,7 @@ type namesPutFailingStore struct {
 }
 
 func (s *namesPutFailingStore) KvPut(ctx context.Context, key []byte, value []byte) error {
-	if bytes.Equal(key, linkNamesKey(s.id)) {
+	if bytes.Equal(key, LinkNamesKey(s.id)) {
 		if s.puts++; s.refuse != nil && s.refuse(s.puts) {
 			return storeRefusal
 		}
