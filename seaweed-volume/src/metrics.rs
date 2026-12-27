@@ -250,6 +250,76 @@ pub static DISK_SIZE_GAUGE: LazyLock<GaugeVec> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+// ---- EC rebuilds (Go: VolumeServerECRebuildHistogram, VolumeServerECRebuildCounter) ----
+
+/// Duration of an EC shard rebuild, with label `result`.
+pub static EC_REBUILD_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "SeaweedFS_volumeServer_ec_rebuild_seconds",
+            "Bucketed histogram of EC shard rebuild/reconstruct duration by result.",
+        )
+        .buckets(exponential_buckets(0.01, 2.0, 20)),
+        &["result"],
+    )
+    .expect("metric can be created")
+});
+
+/// EC shard rebuilds, with label `result`.
+pub static EC_REBUILD_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_ec_rebuild_total",
+            "Counter of EC shard rebuild operations by result.",
+        ),
+        &["result"],
+    )
+    .expect("metric can be created")
+});
+
+/// Records an EC rebuild when it goes out of scope: as failed, unless it was
+/// marked as done before.
+pub struct EcRebuildRecord {
+    start: std::time::Instant,
+    result: &'static str,
+}
+
+impl EcRebuildRecord {
+    pub fn start() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            result: "failure",
+        }
+    }
+
+    pub fn succeeded(&mut self) {
+        self.result = "success";
+    }
+}
+
+impl Drop for EcRebuildRecord {
+    fn drop(&mut self) {
+        EC_REBUILD_SECONDS
+            .with_label_values(&[self.result])
+            .observe(self.start.elapsed().as_secs_f64());
+        EC_REBUILD_TOTAL.with_label_values(&[self.result]).inc();
+    }
+}
+
+// ---- Masters (Go: VolumeServerMasterDisconnections) ----
+
+/// Heartbeats that failed or broke off, with label `address` of the master.
+pub static MASTER_DISCONNECTIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_master_disconnections",
+            "Number of master server disconnections.",
+        ),
+        &["address"],
+    )
+    .expect("metric can be created")
+});
+
 // ---- Resource gauges (Go: VolumeServerResourceGauge) ----
 
 /// Disk resource usage per directory and type (all/used/free/avail).
@@ -606,6 +676,9 @@ pub fn register_metrics() {
             Box::new(EC_SHARD_DISK_MISMATCH_GAUGE.clone()),
             Box::new(MAX_VOLUMES.clone()),
             Box::new(DISK_SIZE_GAUGE.clone()),
+            Box::new(EC_REBUILD_SECONDS.clone()),
+            Box::new(EC_REBUILD_TOTAL.clone()),
+            Box::new(MASTER_DISCONNECTIONS.clone()),
             Box::new(RESOURCE_GAUGE.clone()),
             Box::new(INFLIGHT_REQUESTS_GAUGE.clone()),
             Box::new(CONCURRENT_DOWNLOAD_LIMIT.clone()),
@@ -758,6 +831,25 @@ mod tests {
         REQUEST_COUNTER.with_label_values(&["GET", "200"]).inc();
         let output = gather_metrics();
         assert!(output.contains("SeaweedFS_volumeServer_request_total"));
+    }
+
+    #[test]
+    fn test_ec_rebuild_counts_as_failed_unless_it_succeeded() {
+        let count = |result| {
+            (
+                EC_REBUILD_TOTAL.with_label_values(&[result]).get(),
+                EC_REBUILD_SECONDS
+                    .with_label_values(&[result])
+                    .get_sample_count(),
+            )
+        };
+        let (success, failure) = (count("success"), count("failure"));
+        drop(EcRebuildRecord::start());
+        let mut done = EcRebuildRecord::start();
+        done.succeeded();
+        drop(done);
+        assert!(count("success").0 > success.0 && count("success").1 > success.1);
+        assert!(count("failure").0 > failure.0 && count("failure").1 > failure.1);
     }
 
     #[test]

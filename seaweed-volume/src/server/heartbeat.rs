@@ -220,6 +220,9 @@ async fn heartbeat_once(
         }
         Err(err_msg) => {
             warn!("Heartbeat to {} error: {}", grpc_addr, err_msg);
+            crate::metrics::MASTER_DISCONNECTIONS
+                .with_label_values(&[to_http_address(target_addr).as_ref()])
+                .inc();
             if err_msg.contains(MASTER_SILENT_MESSAGE) {
                 // Followers that have not seen the election yet still name it.
                 silent_master.left(target_addr);
@@ -3150,6 +3153,12 @@ mod tests {
             elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(2),
             "redial after losing a registered stream took {:?}",
             elapsed
+        );
+        assert_eq!(
+            crate::metrics::MASTER_DISCONNECTIONS
+                .with_label_values(&[&format!("127.0.0.1:{}", port)])
+                .get(),
+            1
         );
     }
 
