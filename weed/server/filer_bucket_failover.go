@@ -24,6 +24,7 @@ const (
 )
 
 // LookupBucketLogs is asked by the other copies of a bucket without an owner.
+// A copy without a lease can not take over, so it does not hold them back.
 func (fs *FilerServer) LookupBucketLogs(ctx context.Context, req *filer_pb.LookupBucketLogsRequest) (*filer_pb.LookupBucketLogsResponse, error) {
 	store := fs.bucketLogStore()
 	if store == nil {
@@ -31,6 +32,9 @@ func (fs *FilerServer) LookupBucketLogs(ctx context.Context, req *filer_pb.Looku
 	}
 	if fs.isLeaving.Load() {
 		return nil, status.Error(codes.Unavailable, "filer is stopping")
+	}
+	if !fs.bucketShards.hasLease() {
+		return nil, status.Error(codes.Unavailable, "filer has no lease of the master")
 	}
 	resp := &filer_pb.LookupBucketLogsResponse{Last: make(map[string]*filer_pb.BucketLogRecord)}
 	var mu sync.Mutex

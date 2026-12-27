@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -104,4 +106,16 @@ func TestCopyWithTheMostTakesOver(t *testing.T) {
 	lapsed = behind.bucketShards.lapsedCopies(behind.option.Host)[string(ahead.option.Host)]
 	behind.takeOver(t.Context(), lapsed, false)
 	require.Equal(t, string(behind.option.Host), owner())
+}
+
+func TestCopyWithoutALeaseDoesNotAnswer(t *testing.T) {
+	master := &shardMaster{leaseMs: 10_000}
+	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+	ask := func() error {
+		_, err := fs.LookupBucketLogs(t.Context(), &filer_pb.LookupBucketLogsRequest{Buckets: []string{"b"}})
+		return err
+	}
+	require.Equal(t, codes.Unavailable, status.Code(ask()), "it can not take over")
+	require.NoError(t, fs.renewBucketLease(t.Context()))
+	require.NoError(t, ask())
 }
