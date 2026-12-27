@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"encoding/json"
+	"path"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -150,5 +151,31 @@ func TestWorkerRereadsAfterVersionKeepingUpdate(t *testing.T) {
 	}
 	if got := f.recordedVersion(t, "reg"); got != 2 {
 		t.Fatalf("version %d after the commit, want 2", got)
+	}
+}
+
+// The worker's commit logs the file the table was registered from where it is, also
+// in a directory below metadata/.
+func TestWorkerLogsRegisteredMetadataFile(t *testing.T) {
+	f := newClaimFixture(t)
+	fileName := "imported/00000-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json"
+	f.registerTable(t, fileName)
+	err := NewHandler(nil).commitWithRetry(t.Context(), f.fs.Client, claimTestBucket, "ns/reg", path.Base(fileName), Config{MaxCommitRetries: 1},
+		func(_ table.Metadata, builder *table.MetadataBuilder) error {
+			return builder.SetProperties(iceberg.Properties{"maintained": "yes"})
+		})
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	state, err := loadCurrentMetadata(t.Context(), f.fs.Client, claimTestBucket, "ns/reg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	for entry := range state.Metadata.PreviousFiles() {
+		logged = append(logged, entry.MetadataFile)
+	}
+	if want := "s3://" + claimTestBucket + "/ns/reg/metadata/" + fileName; len(logged) == 0 || logged[len(logged)-1] != want {
+		t.Fatalf("metadata log %v, want it to end with %s", logged, want)
 	}
 }

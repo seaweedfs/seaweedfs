@@ -754,6 +754,9 @@ func (h *Handler) commitWithOptions(
 		// Build new metadata — pass the current metadata file location so the
 		// metadata log correctly records where the previous version lives.
 		currentMetaFilePath := absoluteIcebergPath(bucketName, dataPath, "metadata", metaFileName)
+		if rel, err := normalizeIcebergPath(state.MetadataLocation, bucketName, dataPath); state.MetadataLocation != "" && err == nil {
+			currentMetaFilePath = absoluteIcebergPath(bucketName, rel)
+		}
 		builder, err := table.MetadataBuilderFromBase(meta, currentMetaFilePath)
 		if err != nil {
 			return fmt.Errorf("create metadata builder (attempt %d): %w", attempt, err)
