@@ -579,7 +579,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			SnapshotID:       newSnapID,
 			ParentSnapshotID: &snapshotID,
 			SequenceNumber:   seqNum,
-			TimestampMs:      newSnapID,
+			TimestampMs:      commitTimestamp(currentMeta),
 			ManifestList:     manifestListLocation,
 			Summary: summary.build(table.OpReplace, cs, map[string]string{
 				"maintenance":            "rewrite_position_delete_files",
