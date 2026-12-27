@@ -252,6 +252,9 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
 		return err
 	}
+	if err := localsink.removeDatedParentLink(root, rel); err != nil {
+		return err
+	}
 	rel = localsink.resolveInsideDir(rel)
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, 0755); err != nil {
@@ -433,6 +436,42 @@ func (localsink *LocalSink) replayedUnderLink(sourceKey, rel string) (bool, erro
 		}
 	}
 	return false, nil
+}
+
+// removeDatedParentLink removes a link among the parents of an incremental
+// write. Deletes are not applied there and each entry goes to the date of its
+// own mtime, so a folder that replaced a link can get a file in the link's date
+// folder, which would otherwise be written where the link points.
+func (localsink *LocalSink) removeDatedParentLink(root *os.Root, rel string) error {
+	if !localsink.isIncremental {
+		return nil
+	}
+	names := strings.Split(filepath.Dir(rel), string(filepath.Separator))
+	if names[0] == "." {
+		return nil
+	}
+	for i := range names {
+		parent := filepath.Join(names[:i+1]...)
+		info, err := root.Lstat(parent)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			continue
+		}
+		if i == 0 {
+			// the date folder itself
+			return nil
+		}
+		if err := root.Remove(parent); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return nil
 }
 
 func (localsink *LocalSink) sourceIsFolder(sourcePath util.FullPath) (bool, error) {

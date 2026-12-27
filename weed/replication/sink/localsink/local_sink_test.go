@@ -345,3 +345,33 @@ func TestLocalSinkReplayUnderNestedLink(t *testing.T) {
 		t.Fatalf("real/new = %q, %v, want it written through the user link", got, err)
 	}
 }
+
+// an incremental backup keeps a link a folder replaced, in the link's date folder
+func TestLocalIncrementalSinkWritesUnderReplacedLink(t *testing.T) {
+	sink := &LocalSink{}
+	sink.initialize(t.TempDir(), true)
+	sink.SetSourceFiler(&source.FilerSource{})
+
+	model := filepath.Join(sink.Dir, "2026-12-01", "run-005", "model")
+	if err := os.MkdirAll(filepath.Dir(model), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(model, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	latest := filepath.Join(sink.Dir, "2026-12-01", "latest")
+	if err := os.Symlink("run-005", latest); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+
+	file := &filer_pb.Entry{Content: []byte("new"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	if err := sink.CreateEntry(filepath.Join(latest, "model"), file, nil); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got, err := os.ReadFile(model); err != nil || string(got) != "keep" {
+		t.Fatalf("run-005/model = %q, %v, want it kept", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(latest, "model")); err != nil || string(got) != "new" {
+		t.Fatalf("latest/model = %q, %v, want %q", got, err, "new")
+	}
+}
