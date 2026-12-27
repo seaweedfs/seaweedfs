@@ -605,8 +605,8 @@ fn merge_options_file(args: Vec<String>) -> Vec<String> {
             continue;
         }
 
-        // Skip if already set on CLI
-        if cli_flags.contains(&name) {
+        // Skip if already set on CLI, or by a line above
+        if !cli_flags.insert(name.clone()) {
             continue;
         }
 
@@ -2547,7 +2547,7 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
     #[test]
     fn test_merge_options_file_boolean() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), "hasSlowRead=false\npprof true\ndebug\n").unwrap();
+        std::fs::write(tmp.path(), "hasSlowRead=false\npprof true\npprof=false\ndebug\n").unwrap();
         let cli = Cli::parse_from(merge_options_file(vec![
             "bin".into(),
             "--options".into(),
