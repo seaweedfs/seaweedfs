@@ -155,6 +155,7 @@ func TestAggregatesMatchTheRows(t *testing.T) {
 		{"min and max see unflushed rows", "SELECT MIN(id), MAX(id), COUNT(*) FROM t", true, "-1 20 22"},
 		{"count applies a time filter", "SELECT COUNT(*) FROM t WHERE _ts > 1735689600000000009", false, "10"},
 		{"min and max apply a time filter", "SELECT MIN(id), MAX(id) FROM t WHERE _ts < 1735689600000000005", false, "0 4"},
+		{"an inclusive time bound keeps its row", "SELECT COUNT(*), MIN(id) FROM t WHERE _ts >= 1735689600000000010", false, "10 10"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			broker := newLogTopic(t)
