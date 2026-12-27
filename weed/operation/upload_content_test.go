@@ -844,23 +844,28 @@ func TestUploadRewindsBodyOnConnectionReset(t *testing.T) {
 // A write is forwarded to a replica in one attempt, so nothing after the
 // resend stands between a conn the replica has closed and a failed write.
 func TestSingleAttemptUploadResendsOnAStaleConnection(t *testing.T) {
-	client := &bodyCapturingHTTPClient{
-		failFirst:   "write tcp 10.0.0.1:36942->10.0.0.2:8080: write: broken pipe",
-		successJSON: `{"name":"test.bin","size":42}`,
-	}
-	uploader := newUploader(client)
+	for _, failure := range []string{
+		"write tcp 10.0.0.1:36942->10.0.0.2:8080: write: broken pipe",
+		`Post "http://volume/1,abc?type=replicate": http: server closed idle connection`,
+	} {
+		client := &bodyCapturingHTTPClient{
+			failFirst:   failure,
+			successJSON: `{"name":"test.bin","size":42}`,
+		}
+		uploader := newUploader(client)
 
-	_, err := uploader.UploadData(context.Background(), bytes.Repeat([]byte("payload-"), 256), &UploadOption{
-		UploadUrl:     "http://volume/1,abc?type=replicate",
-		Filename:      "test.bin",
-		IsReplication: true,
-		MaxAttempts:   1,
-	})
-	if err != nil {
-		t.Fatalf("the forward failed on a conn the replica had closed: %v", err)
-	}
-	if len(client.bodies) != 2 || !bytes.Equal(client.bodies[0], client.bodies[1]) {
-		t.Fatalf("%d requests sent, want the same one twice", len(client.bodies))
+		_, err := uploader.UploadData(context.Background(), bytes.Repeat([]byte("payload-"), 256), &UploadOption{
+			UploadUrl:     "http://volume/1,abc?type=replicate",
+			Filename:      "test.bin",
+			IsReplication: true,
+			MaxAttempts:   1,
+		})
+		if err != nil {
+			t.Fatalf("%s: the forward failed on a conn the replica had closed: %v", failure, err)
+		}
+		if len(client.bodies) != 2 || !bytes.Equal(client.bodies[0], client.bodies[1]) {
+			t.Fatalf("%s: %d requests sent, want the same one twice", failure, len(client.bodies))
+		}
 	}
 }
 
