@@ -98,8 +98,8 @@ func (h *VacuumHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_SELECT,
 							Options: []*plugin_pb.ConfigOption{
 								{Value: string(pluginworker.VolumeStateAll), Label: "All Volumes"},
-								{Value: string(pluginworker.VolumeStateActive), Label: "Active (writable)"},
-								{Value: string(pluginworker.VolumeStateFull), Label: "Full (read-only)"},
+								{Value: string(pluginworker.VolumeStateActive), Label: "Active (room left)"},
+								{Value: string(pluginworker.VolumeStateFull), Label: "Full (at the size limit)"},
 							},
 						},
 						{
