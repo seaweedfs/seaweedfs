@@ -1300,14 +1300,10 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         verify_host: flag(&format!("{section}.verify_server_host")),
         allowed_common_names: text(&format!("{section}.allowed_server_commonNames")),
         allowed_wildcard_domain: text(&format!("{section}.allowed_server_wildcard_domain")),
-        unapplied_allowlist: match toml_entry(&table, &["grpc", "volume"]) {
-            Some(toml::Value::Table(volume)) => target_allowlist(
-                volume
-                    .iter()
-                    .map(|(name, value)| (name.clone(), toml_text(value))),
-            ),
-            _ => None,
-        },
+        unapplied_allowlist: target_allowlist(toml_keys(&table).into_iter().filter_map(|key| {
+            let name = key.strip_prefix("grpc.volume.")?;
+            (!name.contains('.')).then(|| (name.to_string(), text(&key)))
+        })),
     };
 
     let mut cfg = SecurityConfig {
@@ -1426,6 +1422,20 @@ fn toml_entry<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Val
             _ => None,
         }
     })
+}
+
+/// Every dotted key in `table`, as viper's AllKeys lists them.
+fn toml_keys(table: &toml::Table) -> Vec<String> {
+    table
+        .iter()
+        .flat_map(|(key, value)| match value {
+            toml::Value::Table(nested) => toml_keys(nested)
+                .into_iter()
+                .map(|rest| format!("{key}.{rest}"))
+                .collect(),
+            _ => vec![key.clone()],
+        })
+        .collect()
 }
 
 /// `table` with every key lowercased, as viper holds a config file. When two
@@ -2798,6 +2808,20 @@ previous_key = "read-old"
         assert!(found("master_allowed_server_wildcard_domain"));
         assert!(!found("allowed_server_commonnames"));
         assert!(!found("_allowed_server_commonnames"));
+
+        for file in [
+            "\"grpc.volume.master_allowed_server_commonNames\" = \"master01.dev\"\n",
+            "[grpc]\n\"volume.master_allowed_server_commonNames\" = \"master01.dev\"\n",
+            "[grpc.volume]\nmaster_allowed_server_commonNames = master01.dev\n",
+        ] {
+            std::fs::write(tmp.path(), file).unwrap();
+            let sec = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+            assert_eq!(
+                sec.grpc_volume_server_auth.unapplied_allowlist.as_deref(),
+                Some("grpc.volume.master_allowed_server_commonnames"),
+                "{file}"
+            );
+        }
     }
 
     #[test]
