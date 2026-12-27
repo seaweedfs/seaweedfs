@@ -210,8 +210,8 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	}
 	// The old .vif and .sdx go before the commit marker, so no crash pairs them
 	// with the new files; the loader makes fresh ones if none are there.
-	for _, ext := range []string{".vif", ".sdx"} {
-		if err := os.Remove(v.FileName(ext)); err != nil && !os.IsNotExist(err) {
+	for _, name := range []string{v.FileName(".vif"), v.IndexFileName() + ".sdx"} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}

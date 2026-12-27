@@ -252,15 +252,15 @@ func TestDatSizeCoveredByIndexKeySorted(t *testing.T) {
 // crash after the marker cannot load the new files with the old copy's
 // read-only flag or sorted index.
 func TestReplaceWithDropsOldVolumeInfoBeforeCommit(t *testing.T) {
-	dir := t.TempDir()
-	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	dir, idxDir := t.TempDir(), t.TempDir()
+	v, err := NewVolume(dir, idxDir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := v.PersistReadOnly(true, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(v.FileName(".sdx"), nil, 0644); err != nil {
+	if err := os.WriteFile(v.IndexFileName()+".sdx", nil, 0644); err != nil {
 		t.Fatal(err)
 	}
 	rebuildDir := filepath.Join(dir, "1.rebuild")
@@ -281,7 +281,7 @@ func TestReplaceWithDropsOldVolumeInfoBeforeCommit(t *testing.T) {
 	if _, err := os.Stat(v.FileName(".vif")); !os.IsNotExist(err) {
 		t.Fatalf("the old .vif is still there when the commit marker is written: %v", err)
 	}
-	if _, err := os.Stat(v.FileName(".sdx")); !os.IsNotExist(err) {
+	if _, err := os.Stat(v.IndexFileName() + ".sdx"); !os.IsNotExist(err) {
 		t.Fatalf("the old .sdx is still there when the commit marker is written: %v", err)
 	}
 }
