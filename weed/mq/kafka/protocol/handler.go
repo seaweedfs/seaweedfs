@@ -1221,7 +1221,7 @@ var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyFindCoordinator, 0, 3}, // FindCoordinator - v3+ supports flexible responses
 	{APIKeyJoinGroup, 0, 6},       // JoinGroup
 	{APIKeySyncGroup, 0, 5},       // SyncGroup
-	{APIKeyOffsetCommit, 0, 2},    // OffsetCommit
+	{APIKeyOffsetCommit, 2, 2},    // OffsetCommit: v0 and v1 lay their requests out differently
 	{APIKeyOffsetFetch, 0, 5},     // OffsetFetch
 	{APIKeyHeartbeat, 0, 4},       // Heartbeat
 	{APIKeyLeaveGroup, 0, 4},      // LeaveGroup
@@ -2808,7 +2808,7 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 		APIKeyFindCoordinator: {0, 3}, // FindCoordinator: v0-v3 (v3+ uses flexible format)
 		APIKeyJoinGroup:       {0, 6}, // JoinGroup: cap to v6 (first flexible version)
 		APIKeySyncGroup:       {0, 5}, // SyncGroup: v0-v5
-		APIKeyOffsetCommit:    {0, 2}, // OffsetCommit: v0-v2
+		APIKeyOffsetCommit:    {2, 2}, // OffsetCommit: v2, which every client since Kafka 0.9 has
 		APIKeyOffsetFetch:     {0, 5}, // OffsetFetch: v0-v5 (updated to match implementation)
 		APIKeyHeartbeat:       {0, 4}, // Heartbeat: v0-v4
 		APIKeyLeaveGroup:      {0, 4}, // LeaveGroup: v0-v4

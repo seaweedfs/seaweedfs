@@ -83,6 +83,22 @@ func TestProduceRefusesLegacyMessageSetVersions(t *testing.T) {
 	}
 }
 
+// OffsetCommit v0 and v1 lay their requests out differently from v2, the layout the gateway reads, so
+// they are neither advertised nor accepted.
+func TestOffsetCommitOffersOnlyTheLayoutItReads(t *testing.T) {
+	h := &Handler{}
+	for v := uint16(0); v <= 3; v++ {
+		if err := h.validateAPIVersion(uint16(APIKeyOffsetCommit), v); (err == nil) != (v == 2) {
+			t.Errorf("OffsetCommit v%d: %v", v, err)
+		}
+	}
+	for _, api := range SupportedApiKeys {
+		if api.ApiKey == APIKeyOffsetCommit && (api.MinVersion != 2 || api.MaxVersion != 2) {
+			t.Errorf("OffsetCommit advertised as v%d-v%d", api.MinVersion, api.MaxVersion)
+		}
+	}
+}
+
 func TestProduceRefusesRecordSetShorterThanBatchHeader(t *testing.T) {
 	h := &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}
 	for _, recordSet := range [][]byte{legacyMessageSet(), make([]byte, 60)} {
