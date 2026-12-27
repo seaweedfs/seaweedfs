@@ -109,9 +109,17 @@ func Detection(
 		hasMore = true
 	}
 
+	// The task dials these, and a node id is not an address when the volume
+	// server runs with -id.
+	addresses := make(map[string]string)
+	for nodeID, node := range clusterInfo.ActiveTopology.GetAllNodes() {
+		addresses[nodeID] = string(pb.NewServerAddressFromDataNode(node))
+	}
+
 	now := time.Now()
 	results := make([]*types.TaskDetectionResult, 0, len(moves))
 	for i, m := range moves {
+		m.KeepNode = addresses[m.KeepNode]
 		taskID := fmt.Sprintf("ec_balance_%d_%d_%d_%d", m.VolumeID, m.ShardID, now.UnixNano(), i)
 		results = append(results, &types.TaskDetectionResult{
 			TaskID:     taskID,
@@ -128,13 +136,13 @@ func Detection(
 				VolumeId:   m.VolumeID,
 				Collection: m.Collection,
 				Sources: []*worker_pb.TaskSource{{
-					Node:     m.SourceNode,
+					Node:     addresses[m.SourceNode],
 					DiskId:   m.SourceDisk,
 					Rack:     m.SourceRack,
 					ShardIds: []uint32{uint32(m.ShardID)},
 				}},
 				Targets: []*worker_pb.TaskTarget{{
-					Node:     m.TargetNode,
+					Node:     addresses[m.TargetNode],
 					DiskId:   m.TargetDisk,
 					Rack:     m.TargetRack,
 					ShardIds: []uint32{uint32(m.ShardID)},
