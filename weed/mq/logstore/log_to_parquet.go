@@ -115,6 +115,10 @@ func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, parti
 		return nil
 	}
 
+	// offset reads deliver a file's rows as stored, and names sort out of offset order under clock skew.
+	// Sorted before grouping, no file above one that ends the run is written first
+	sortByOffset(logFiles)
+
 	// divide log files into groups of 128MB
 	logFileGroups := groupFilesBySize(logFiles, 128*1024*1024)
 
@@ -152,13 +156,72 @@ type lostInParquet string
 
 func (reason lostInParquet) Error() string { return string(reason) }
 
-// isRecordOf reports whether record holds a record of recordType. Other bytes can unmarshal too, as
-// unknown fields or as fields the topic does not have, and would be lost.
-func isRecordOf(record *schema_pb.RecordValue, recordType *schema_pb.RecordType) bool {
-	return len(record.ProtoReflect().GetUnknown()) == 0 && slices.ContainsFunc(recordType.Fields, func(field *schema_pb.Field) bool {
-		_, found := record.Fields[field.Name]
-		return found
-	})
+// isRecordOf reports whether record is a record of recordType that parquet keeps in full. Other bytes
+// can unmarshal too, as unknown fields or as fields the topic does not have, and would be lost.
+func isRecordOf(record *schema_pb.RecordValue, recordType *schema_pb.RecordType, key []byte) bool {
+	declared := 0
+	for name, value := range record.Fields {
+		field := fieldNamed(recordType, name)
+		if field == nil {
+			if !isKeyCopy(name, key) {
+				return false
+			}
+			continue
+		}
+		if !hasColumns(field.Type, value) {
+			return false
+		}
+		declared++
+	}
+	return declared > 0 && len(record.ProtoReflect().GetUnknown()) == 0
+}
+
+func fieldNamed(recordType *schema_pb.RecordType, name string) *schema_pb.Field {
+	for _, field := range recordType.GetFields() {
+		if field.Name == name {
+			return field
+		}
+	}
+	return nil
+}
+
+// isKeyCopy reports whether the field called name repeats part of the key, which has a column of its
+// own: the Kafka gateway adds the fields of a schematized key to the record as key_<field>
+func isKeyCopy(name string, key []byte) bool {
+	field, found := strings.CutPrefix(name, "key_")
+	if !found {
+		return false
+	}
+	// the key is kept framed, as it was produced, or as the record of its fields
+	if len(key) >= 5 && key[0] == 0 {
+		return true
+	}
+	keyRecord := &schema_pb.RecordValue{}
+	return proto.Unmarshal(key, keyRecord) == nil && keyRecord.Fields[field] != nil
+}
+
+// hasColumns reports whether every part of value has a column of fieldType to go to. Parquet drops a
+// nested field the type lacks, anything but the record or list the type wants, and the elements of a
+// list of records. Scalars are checked as they are written.
+func hasColumns(fieldType *schema_pb.Type, value *schema_pb.Value) bool {
+	if value.GetKind() == nil {
+		return true // a null
+	}
+	switch t := fieldType.GetKind().(type) {
+	case *schema_pb.Type_RecordType:
+		record := value.GetRecordValue()
+		for name, v := range record.GetFields() {
+			if field := fieldNamed(t.RecordType, name); field == nil || !hasColumns(field.Type, v) {
+				return false
+			}
+		}
+		return record != nil
+	case *schema_pb.Type_ListType:
+		list := value.GetListValue()
+		_, scalar := t.ListType.GetElementType().GetKind().(*schema_pb.Type_ScalarType)
+		return list != nil && (scalar || len(list.Values) == 0)
+	}
+	return true
 }
 
 // groupFilesBySize also keeps files that record no offsets apart from those that do,
@@ -183,7 +246,7 @@ func groupFilesBySize(logFiles []*filer_pb.Entry, maxGroupSize int64) (logFileGr
 
 // readAllLogFiles lists the log files no parquet file holds yet. A compacted file is
 // known by name from the parquet sources; a log file named by its start second only
-// is also taken as compacted when that second is not after the newest parquet row.
+// is also taken as compacted when that second is not after maxTsNs.
 func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, timeAgo time.Duration, maxTsNs int64, compacted map[string]bool) (logFiles []*filer_pb.Entry, err error) {
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if strings.HasSuffix(entry.Name, ".parquet") {
@@ -209,8 +272,9 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 	return
 }
 
-// readAllParquetFiles reports the newest row any parquet file holds and the log
-// files the parquet files were made from.
+// readAllParquetFiles reports the log files the parquet files name as their sources, and
+// maxTsNs, up to which a file named by its second alone is taken as compacted: the newest
+// row, but of a parquet file that names its sources only up to the first of those.
 func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) (maxTsNs int64, compacted map[string]bool, err error) {
 	compacted = make(map[string]bool)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
@@ -233,6 +297,12 @@ func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) 
 			return nil
 		}
 		maxTs := int64(binary.BigEndian.Uint64(maxTsBytes))
+		// a run that stopped left the files named after its sources, whatever the times of its rows
+		for _, source := range sources {
+			if named, err := topic.ParseLogFileTime(source); err == nil {
+				maxTs = min(maxTs, named.UnixNano()-1)
+			}
+		}
 		if maxTsNs == 0 || maxTs > maxTsNs {
 			maxTsNs = maxTs
 		}
@@ -293,12 +363,9 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	minOffset, maxOffset, hasOffsets := sourcesOffsetRange(logFileGroups)
 	isSchemaless := isSchemalessRecordType(recordType)
 
-	// offset reads deliver a file's rows as stored, and names sort out of offset order under clock skew
-	sources := slices.Clone(logFileGroups)
-	sortByOffset(sources)
 	var left error
 	converted := make(map[*filer_pb.Entry]bool)
-	for _, logFile := range sources {
+	for _, logFile := range logFileGroups {
 		var rows []parquet.Row
 		var fileStartTsNs, fileStopTsNs int64
 		err := IterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
@@ -309,7 +376,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 			}
 			// a schematized row cannot tell a deletion, and without it the key's older value would stand
 			if !isSchemaless && len(entry.Data) == 0 {
-				return lostInParquet(fmt.Sprintf("offset %d deletes key %q", entry.Offset, entry.Key))
+				return lostInParquet(fmt.Sprintf("offset %d is a deletion", entry.Offset))
 			}
 
 			// timestamps are not ordered across reloads, so take the extremes, not the ends
@@ -333,7 +400,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 				}
 			} else {
 				// For schematized topics, unmarshal entry.Data as RecordValue
-				if err := proto.Unmarshal(entry.Data, record); err != nil || !isRecordOf(record, recordType) {
+				if err := proto.Unmarshal(entry.Data, record); err != nil || !isRecordOf(record, recordType, entry.Key) {
 					return lostInParquet(fmt.Sprintf("offset %d is not a record of the topic's schema", entry.Offset))
 				}
 			}
