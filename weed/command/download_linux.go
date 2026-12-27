@@ -30,9 +30,6 @@ func copyDownloadACL(src, dst *os.File) error {
 		if bytes.Equal(want, got) {
 			continue
 		}
-		if name == "security.selinux" {
-			return fmt.Errorf("download would change the SELinux label of %s", src.Name())
-		}
 		if want == nil {
 			err = unix.Fremovexattr(int(dst.Fd()), name)
 		} else {
