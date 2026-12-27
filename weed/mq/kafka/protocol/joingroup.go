@@ -1431,11 +1431,11 @@ func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignm
 		// only the consumer format tells it which partitions that is.
 		m.SyncedAssignment, m.SyncedGeneration = ga.Assignment, group.Generation
 		parsed, err := h.parseMemberAssignment(ga.Assignment)
+		m.Assignment = parsed
 		if err != nil {
 			glog.V(1).Infof("[PROCESS_ASSIGNMENTS] Assignment of member %s is not a consumer assignment: %v", ga.MemberID, err)
 			continue
 		}
-		m.Assignment = parsed
 		glog.V(3).Infof("[PROCESS_ASSIGNMENTS] Member %s assigned %d partitions: %v", ga.MemberID, len(parsed), parsed)
 	}
 }

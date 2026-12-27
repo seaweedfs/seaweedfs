@@ -314,3 +314,25 @@ func TestSyncGroupReturnsTheLeadersAssignmentUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// As in Kafka, the later of two entries for one member is its assignment.
+func TestProcessGroupAssignmentsKeepsTheLaterEntryOfAMember(t *testing.T) {
+	handler := &Handler{groupCoordinator: consumer.NewGroupCoordinator()}
+	t.Cleanup(handler.groupCoordinator.Close)
+	group := handler.groupCoordinator.GetOrCreateGroup("g")
+	group.Mu.Lock()
+	defer group.Mu.Unlock()
+	group.Generation = 2
+	group.Members["a"] = &consumer.GroupMember{ID: "a"}
+
+	other := []byte("connect-worker")
+	handler.processGroupAssignments(group, []GroupAssignment{
+		{MemberID: "a", Assignment: handler.serializeMemberAssignment([]consumer.PartitionAssignment{{Topic: "t", Partition: 0}})},
+		{MemberID: "a", Assignment: other},
+	})
+
+	m := group.Members["a"]
+	if !bytes.Equal(m.SyncedAssignment, other) || m.SyncedGeneration != 2 || len(m.Assignment) != 0 {
+		t.Errorf("got bytes %q generation %d partitions %v, want %q, 2 and none", m.SyncedAssignment, m.SyncedGeneration, m.Assignment, other)
+	}
+}
