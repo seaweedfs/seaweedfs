@@ -180,7 +180,30 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			}
 		}
 	}()
+	if config.Enabled && config.Interval > 0 && !readOnlyMount {
+		go location.probeDiskIO(config)
+	}
 	return location
+}
+
+// probeDiskIO writes to the disk at the configured interval. CheckDiskSpace
+// applies what comes out of it.
+func (l *DiskLocation) probeDiskIO(config stats.DiskIOProbeConfig) {
+	dir, err := filepath.Abs(l.Directory)
+	if err != nil {
+		return
+	}
+	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
+	ticker := time.NewTicker(config.Interval)
+	defer ticker.Stop()
+	for {
+		stats.ProbeDiskIO(dir, config)
+		select {
+		case <-l.closeCh:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func volumeIdFromFileName(filename string) (needle.VolumeId, string, error) {

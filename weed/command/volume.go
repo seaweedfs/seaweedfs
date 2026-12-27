@@ -119,7 +119,7 @@ func (v *VolumeServerOptions) setDiskIOProbeDefaults() {
 		v.diskIOTimeout = &defaultValue
 	}
 	if v.diskIOInterval == nil {
-		defaultValue := 60 * time.Second
+		defaultValue := 5 * time.Second
 		v.diskIOInterval = &defaultValue
 	}
 	if v.diskHDDIOSlowLatency == nil {
@@ -217,6 +217,9 @@ func (v *VolumeServerOptions) applyDiskIOProbeConfig() {
 	}
 	if config.IsSet("volume.disk.io.recovery.coef") {
 		*v.diskRecoveryCoef = config.GetFloat64("volume.disk.io.recovery.coef")
+	}
+	if *v.diskIOProbe && *v.diskIOWindow < time.Duration(*v.diskIOMinSamples)**v.diskIOInterval {
+		glog.Warningf("volume.disk.io: a window of %v does not hold min.samples = %d probes at an interval of %v: slow or failing IO never marks a disk", *v.diskIOWindow, *v.diskIOMinSamples, *v.diskIOInterval)
 	}
 }
 
