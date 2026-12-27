@@ -88,6 +88,16 @@ func TestOwnerWithoutALeaseStoresNothing(t *testing.T) {
 	require.NoError(t, f.Store.InsertEntry(t.Context(), namedFile("/buckets/x/c", 1)))
 }
 
+func TestOwnerWhoseLeaseRunsOutAsItStores(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(store), DirBucketsPath: "/buckets"}
+	var checks atomic.Int32
+	store.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord, func() bool { return checks.Add(1) == 1 })
+	err := f.Store.InsertEntry(t.Context(), namedFile("/buckets/x/a", 1))
+	require.Error(t, err, "a takeover may have begun before the change was stored")
+	require.NotErrorIs(t, err, filer.ErrFollowsLog, "the change is stored, so it must not run again at the new owner")
+}
+
 func TestCopyOfABucket(t *testing.T) {
 	ctx, copyDir := context.Background(), t.TempDir()
 	owner, copied := openLevelDB3(t, t.TempDir()), openLevelDB3(t, copyDir)
