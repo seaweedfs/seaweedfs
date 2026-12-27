@@ -15,6 +15,7 @@ import (
 // Errors name namespaces, tables and views in full, as the reference catalog
 // does.
 func TestErrorMessagesNameWhatTheyRefuse(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
 	filer := s3tablestest.Start(t)
 	client := s3tables.NewManagerClient(filer.Client)
 	admin := s3tables.NewManager()
