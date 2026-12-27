@@ -126,8 +126,13 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 	if oldEntry != nil {
 		// ENOTDIR: a file has taken the folder's place since, so this delete is
 		// delivered again if the source no longer has the path either
-		if _, statErr := root.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) ||
+		info, statErr := root.Lstat(rel)
+		if errors.Is(statErr, fs.ErrNotExist) ||
 			errors.Is(statErr, syscall.ENOTDIR) && localsink.sourceGone(sourceKey) {
+			return nil
+		}
+		// a file written where the folder was is newer than the folder's delete
+		if statErr == nil && oldEntry.IsDirectory && !info.IsDir() {
 			return nil
 		}
 		recreated, lookupErr := localsink.sourceRecreated(sourceKey, oldEntry, tsNs)

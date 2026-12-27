@@ -197,6 +197,20 @@ func TestDeleteEntryVersionKeepsNonEmptyDirectory(t *testing.T) {
 	}
 }
 
+func TestDeleteEntryVersionOfAFolderKeepsAFileInItsPlace(t *testing.T) {
+	sink := &LocalSink{Dir: t.TempDir()}
+	file := filepath.Join(sink.Dir, "d")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.DeleteEntryVersion(file, stampedEntry("d", 100, 10, true), 200, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "x" {
+		t.Fatalf("d = %q, %v, want the file kept", got, err)
+	}
+}
+
 func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 	renamed := stampedEntry("new", 100, 10, false)
 	renamed.Content = []byte("old")
