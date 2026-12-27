@@ -162,6 +162,14 @@ func TestBooleanColumnTypeFollowsTheValues(t *testing.T) {
 	if got := columnType(sqltypes.NewVarChar("1"), sqltypes.NewVarChar("retired")); got != PG_TYPE_TEXT {
 		t.Errorf("a column of strings has type %d, want text", got)
 	}
+	mixed := []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Bit, []byte("1")), sqltypes.NewInt32(2)}
+	if got := columnType(mixed...); got != PG_TYPE_TEXT {
+		t.Errorf("a column of a boolean and a number has type %d, want text", got)
+	}
+	rows := [][]sqltypes.Value{{sqltypes.NULL}, {mixed[0]}, {mixed[1]}}
+	if got := s.getPostgreSQLTypeFromData([]string{"renamed"}, rows, 0); got != PG_TYPE_TEXT {
+		t.Errorf("a column without a schema field, of a boolean and a number, has type %d, want text", got)
+	}
 }
 
 func TestStartupRejectsFailedAuthentication(t *testing.T) {

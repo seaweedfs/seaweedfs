@@ -857,11 +857,11 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromSchema(result *engine.QueryResul
 	return s.getPostgreSQLTypeFromData(result.Columns, result.Rows, colIndex)
 }
 
-// holdsBooleans reports whether the column's first value that is not NULL is a boolean, or it has none
+// holdsBooleans reports whether every value of the column that is not NULL is a boolean
 func holdsBooleans(rows [][]sqltypes.Value, colIndex int) bool {
 	for _, row := range rows {
-		if colIndex < len(row) && !row[colIndex].IsNull() {
-			return row[colIndex].Type() == sqltypes.Bit
+		if colIndex < len(row) && !row[colIndex].IsNull() && row[colIndex].Type() != sqltypes.Bit {
+			return false
 		}
 	}
 	return true
@@ -922,7 +922,10 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromData(columns []string, rows [][]
 			case sqltypes.Float32, sqltypes.Float64:
 				return PG_TYPE_FLOAT8
 			case sqltypes.Bit:
-				return PG_TYPE_BOOL
+				if holdsBooleans(rows, colIndex) {
+					return PG_TYPE_BOOL
+				}
+				return PG_TYPE_TEXT
 			case sqltypes.Timestamp, sqltypes.Datetime:
 				return PG_TYPE_TIMESTAMP
 			default:
