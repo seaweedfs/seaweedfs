@@ -414,7 +414,8 @@ func TestNamedLargeVolumeOpensAfterItsClaimsAnswerWasLost(t *testing.T) {
 }
 
 // failMapWrites makes every later write of this process to the map's file
-// under root fail as file with flags does (/dev/full: no space on the device).
+// under root fail as file with flags does. (A full disk fails the write; no
+// file made without root lets the sync pass and has no space for a write.)
 func failMapWrites(t *testing.T, root, file string, flags int) {
 	t.Helper()
 	fds, err := os.ReadDir("/proc/self/fd")
@@ -455,14 +456,14 @@ func failMapWrites(t *testing.T, root, file string, flags int) {
 // The empty copy cannot be brought to the record's position: its disk is full,
 // or a write fails. No claim is sent and the record is the same byte for byte;
 // the same command on the same disk opens the volume once writes work again.
-func TestNamedLargeVolumeOpensAfterItsDiskWasFull(t *testing.T) {
+func TestNamedLargeVolumeOpensAfterItsMapWriteFailed(t *testing.T) {
 	for _, size := range largeSizes {
 		for _, c := range []struct {
 			name, file string
 			flags      int
 			want       error
 		}{
-			{"no space", "/dev/full", os.O_RDWR, syscall.ENOSPC},
+			{"a failed sync", "/dev/full", os.O_RDWR, syscall.EINVAL},
 			{"a failed write", "", os.O_RDONLY, syscall.EBADF},
 		} {
 			t.Run(fmt.Sprintf("%d GiB/%s", size/gib, c.name), func(t *testing.T) {
