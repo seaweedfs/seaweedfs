@@ -16,7 +16,7 @@ import (
 )
 
 // resumingPeer is a filer with a store of its own. It streams its responses
-// from wherever it is asked to, then holds the stream until hold closes.
+// from wherever it is asked to, then sends idle heartbeats until hold closes.
 type resumingPeer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	responses []*filer_pb.SubscribeMetadataResponse
@@ -33,20 +33,26 @@ func (p *resumingPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataReque
 			return err
 		}
 	}
-	if p.hold != nil {
+	for p.hold != nil {
 		select {
 		case <-p.hold:
+			return status.Error(codes.Unavailable, "the test peer stops here")
 		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+		if err := stream.Send(&filer_pb.SubscribeMetadataResponse{TsNs: time.Now().UnixNano()}); err != nil {
+			return err
 		}
 	}
 	return status.Error(codes.Unavailable, "the test peer stops here")
 }
 
-// follow returns a filer with a store of its own that last saved savedTsNs as
-// its position in p's log, and its subscription to p.
-func (p *resumingPeer) follow(t *testing.T, savedTsNs int64) (f *Filer, savedOffset func() int64, subscribe func(stop chan struct{}) error) {
+// follow returns a filer on store that last saved savedTsNs as its position
+// in p's log, and its subscription to p.
+func (p *resumingPeer) follow(t *testing.T, store *stubFilerStore, savedTsNs int64) (f *Filer, savedOffset func() int64, subscribe func(stop chan struct{}) error) {
 	address := serveTestPeer(t, p)
-	f = newReplayTestFiler(newStubFilerStore())
+	f = newReplayTestFiler(store)
 	ma := newTestAggregator()
 	ma.filer = f
 	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
@@ -84,7 +90,7 @@ func TestPeerResumeSkipsTheEventAtTheSavedOffset(t *testing.T) {
 	f, _, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{
 		createEvent("/dir", "deleted", savedTsNs),
 		createEvent("/dir", "created", savedTsNs+1),
-	}}).follow(t, savedTsNs)
+	}}).follow(t, newStubFilerStore(), savedTsNs)
 	if err := subscribe(make(chan struct{})); err == nil {
 		t.Fatal("the subscription did not end")
 	}
@@ -105,7 +111,7 @@ func TestQuietPeerOffsetSavedOnceIdle(t *testing.T) {
 	_, savedOffset, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{
 		createEvent("/dir", "file", appliedTsNs),
 		{TsNs: time.Now().UnixNano()},
-	}, hold: hold}).follow(t, savedTsNs)
+	}, hold: hold}).follow(t, newStubFilerStore(), savedTsNs)
 	stop, ended := make(chan struct{}), make(chan error, 1)
 	go func() { ended <- subscribe(stop) }()
 	defer func() {
@@ -120,6 +126,36 @@ func TestQuietPeerOffsetSavedOnceIdle(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the offset is still %d while the peer is idle, want %d", got, appliedTsNs)
+		}
+	}
+}
+
+// A save that failed while the peer is idle is tried again.
+func TestQuietPeerOffsetSaveRetriedAfterAFailure(t *testing.T) {
+	savedTsNs := time.Now().Add(-time.Minute).UnixNano()
+	appliedTsNs := savedTsNs + 1
+	store := newStubFilerStore()
+	hold := make(chan struct{})
+	_, savedOffset, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{
+		createEvent("/dir", "file", appliedTsNs),
+	}, hold: hold}).follow(t, store, savedTsNs)
+	store.setKvPutErr(errors.New("the store is down"))
+	stop, ended := make(chan struct{}), make(chan error, 1)
+	go func() { ended <- subscribe(stop) }()
+	defer func() {
+		close(hold)
+		<-ended
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	store.setKvPutErr(nil)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got := savedOffset()
+		if got == appliedTsNs {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the offset is still %d after the store came back, want %d", got, appliedTsNs)
 		}
 	}
 }

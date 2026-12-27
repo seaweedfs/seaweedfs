@@ -1029,15 +1029,14 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				}
 			}
 		}()
-		// idleSaveTsNs keeps a failing save from being retried on every heartbeat.
-		var idleSaveTsNs int64
+		var idleSaveFailedAt time.Time
 		saveIdleOffset = func() {
 			saveTsNs := persistableTsNs(lastTsNs)
-			if saveTsNs == savedTsNs || saveTsNs == idleSaveTsNs {
+			if saveTsNs == savedTsNs || time.Since(idleSaveFailedAt) < time.Second {
 				return
 			}
-			idleSaveTsNs = saveTsNs
 			if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err != nil {
+				idleSaveFailedAt = time.Now()
 				glog.V(0).Infof("failed to update offset for %v: %v", peer, err)
 				return
 			}
