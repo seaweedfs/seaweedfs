@@ -73,12 +73,13 @@ const ListSnapshotTsNsTrailerKey = "sw-list-snapshot-ts-ns"
 // a response header it says what the filer did. An older filer sends none.
 const (
 	TraverseModeHeaderKey = "sw-traverse-mode"
-	// FilerCopiesKey asks for a change to be answered once this many copies of
-	// the bucket have it: 0 for none, 1 if it is not set.
-	FilerCopiesKey       = "sw-filer-copies"
-	TraverseModeSnapshot = "snapshot"
-	TraverseModeBfs      = "bfs"
+	TraverseModeSnapshot  = "snapshot"
+	TraverseModeBfs       = "bfs"
 )
+
+// FilerCopiesKey asks for a change to be answered once this many copies of the
+// bucket have it: 0 for none, 1 if it is not set.
+const FilerCopiesKey = "sw-filer-copies"
 
 type EachEntryFunction func(entry *Entry, isLast bool) error
 
