@@ -662,14 +662,12 @@ func (s *PostgreSQLServer) sendRowDescription(session *PostgreSQLSession, result
 // textValue is value in PostgreSQL's text format for a column of type typeOID
 func textValue(value sqltypes.Value, typeOID uint32) string {
 	text := value.ToString()
-	if typeOID == PG_TYPE_BOOL {
-		// the engine writes booleans as 1 and 0, PostgreSQL as t and f
-		switch text {
-		case "1", "true":
+	// the engine writes booleans as 1 and 0, PostgreSQL as t and f; only a boolean is rewritten
+	if typeOID == PG_TYPE_BOOL && value.Type() == sqltypes.Bit {
+		if text == "1" {
 			return "t"
-		case "0", "false":
-			return "f"
 		}
+		return "f"
 	}
 	return text
 }
@@ -832,7 +830,13 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromSchema(result *engine.QueryResul
 				// Look for the field in the schema
 				for _, field := range tableInfo.Schema.RecordType.Fields {
 					if field.Name == columnName {
-						return s.mapSchemaTypeToPostgreSQL(field.Type)
+						typeOID := s.mapSchemaTypeToPostgreSQL(field.Type)
+						// the name may be an alias of another column, so for bool the values decide;
+						// any other value can be read as text
+						if typeOID == PG_TYPE_BOOL && !holdsBooleans(result.Rows, colIndex) {
+							return PG_TYPE_TEXT
+						}
+						return typeOID
 					}
 				}
 			}
@@ -851,6 +855,16 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromSchema(result *engine.QueryResul
 
 	// Fallback to data-based inference if schema is not available
 	return s.getPostgreSQLTypeFromData(result.Columns, result.Rows, colIndex)
+}
+
+// holdsBooleans reports whether the column's first value that is not NULL is a boolean, or it has none
+func holdsBooleans(rows [][]sqltypes.Value, colIndex int) bool {
+	for _, row := range rows {
+		if colIndex < len(row) && !row[colIndex].IsNull() {
+			return row[colIndex].Type() == sqltypes.Bit
+		}
+	}
+	return true
 }
 
 // mapSchemaTypeToPostgreSQL maps SeaweedFS schema types to PostgreSQL type OIDs

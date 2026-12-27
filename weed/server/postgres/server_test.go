@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	mqschema "github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/query/engine"
 	"github.com/seaweedfs/seaweedfs/weed/query/sqltypes"
 )
 
@@ -123,13 +126,41 @@ func TestPostgreSQLBooleansAndStringSetting(t *testing.T) {
 	var sent bytes.Buffer
 	session := &PostgreSQLSession{writer: bufio.NewWriter(&sent)}
 	s := &PostgreSQLServer{}
-	row := []sqltypes.Value{sqltypes.NewInt32(1), sqltypes.NewInt32(0), sqltypes.NewInt32(1), sqltypes.NULL}
-	if err := s.sendDataRow(session, row, []uint32{PG_TYPE_BOOL, PG_TYPE_BOOL, PG_TYPE_INT4, PG_TYPE_BOOL}); err != nil {
+	// booleans come from the engine as Bit; a string "1" is text in any column
+	bit := func(v string) sqltypes.Value { return sqltypes.MakeTrusted(sqltypes.Bit, []byte(v)) }
+	row := []sqltypes.Value{bit("1"), bit("0"), sqltypes.NewInt32(1), sqltypes.NULL, sqltypes.NewVarChar("1")}
+	if err := s.sendDataRow(session, row, []uint32{PG_TYPE_BOOL, PG_TYPE_BOOL, PG_TYPE_INT4, PG_TYPE_BOOL, PG_TYPE_BOOL}); err != nil {
 		t.Fatal(err)
 	}
-	want := "D\x00\x00\x00\x19\x00\x04\x00\x00\x00\x01t\x00\x00\x00\x01f\x00\x00\x00\x011\xff\xff\xff\xff"
+	want := "D\x00\x00\x00\x1e\x00\x05\x00\x00\x00\x01t\x00\x00\x00\x01f\x00\x00\x00\x011\xff\xff\xff\xff\x00\x00\x00\x011"
 	if sent.String() != want {
 		t.Errorf("data row %q, want %q", sent.String(), want)
+	}
+}
+
+// A column is found by its name, which can be an alias of another expression, as in
+// SELECT status AS active: it is bool only when its values are.
+func TestBooleanColumnTypeFollowsTheValues(t *testing.T) {
+	sqlEngine := engine.NewSQLEngine("127.0.0.1:1")
+	boolType := &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_BOOL}}
+	if err := sqlEngine.GetCatalog().RegisterTopic("db", "t", &mqschema.Schema{
+		RecordType: &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "active", Type: boolType}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &PostgreSQLServer{sqlEngine: sqlEngine}
+	columnType := func(values ...sqltypes.Value) uint32 {
+		result := &engine.QueryResult{Database: "db", Table: "t", Columns: []string{"active"}, Rows: [][]sqltypes.Value{{sqltypes.NULL}}}
+		for _, value := range values {
+			result.Rows = append(result.Rows, []sqltypes.Value{value})
+		}
+		return s.getPostgreSQLTypeFromSchema(result, "active", 0)
+	}
+	if got := columnType(sqltypes.MakeTrusted(sqltypes.Bit, []byte("1"))); got != PG_TYPE_BOOL {
+		t.Errorf("a boolean column has type %d, want bool", got)
+	}
+	if got := columnType(sqltypes.NewVarChar("1"), sqltypes.NewVarChar("retired")); got != PG_TYPE_TEXT {
+		t.Errorf("a column of strings has type %d, want text", got)
 	}
 }
 
