@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/google/btree"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
@@ -51,7 +52,8 @@ type writeRun struct {
 type dbTxn struct {
 	db     *DB
 	reads  map[string]readValue
-	writes map[string][]byte // nil deletes the key
+	writes map[string][]byte     // nil deletes the key
+	keys   *btree.BTreeG[string] // of writes, for Scan
 }
 
 type readValue struct {
@@ -84,7 +86,7 @@ func (t *txn) of(db *DB) *dbTxn {
 			return b
 		}
 	}
-	b := &dbTxn{db: db, reads: make(map[string]readValue), writes: make(map[string][]byte)}
+	b := &dbTxn{db: db, reads: make(map[string]readValue), writes: make(map[string][]byte), keys: btree.NewOrderedG[string](32)}
 	t.dbs = append(t.dbs, b)
 	return b
 }
@@ -130,8 +132,10 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 			t.runs = append(t.runs, writeRun{db: db, writes: make(map[string][]byte)})
 		}
 		for i, key := range keys {
-			b.writes[string(key)] = values[i]
-			t.runs[len(t.runs)-1].writes[string(key)] = values[i]
+			value := values[i]
+			b.writes[string(key)] = value
+			b.keys.ReplaceOrInsert(string(key))
+			t.runs[len(t.runs)-1].writes[string(key)] = value
 		}
 		return nil
 	}
@@ -160,14 +164,16 @@ func (s *Transactions) Scan(ctx context.Context, db *DB, slice *leveldb_util.Ran
 	if t != nil {
 		writes = make(map[string][]byte)
 		t.mu.Lock()
-		for key, value := range t.of(db).writes {
-			if key >= string(slice.Start) && (slice.Limit == nil || key < string(slice.Limit)) {
-				pending = append(pending, key)
-				writes[key] = value
+		b := t.of(db)
+		b.keys.AscendGreaterOrEqual(string(slice.Start), func(key string) bool {
+			if slice.Limit != nil && key >= string(slice.Limit) {
+				return false
 			}
-		}
+			pending = append(pending, key)
+			writes[key] = b.writes[key]
+			return true
+		})
 		t.mu.Unlock()
-		slices.Sort(pending)
 	}
 	handOn := func(key string) bool {
 		return writes[key] == nil || each([]byte(key), bytes.Clone(writes[key]))

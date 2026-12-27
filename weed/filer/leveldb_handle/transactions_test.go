@@ -2,9 +2,11 @@ package leveldb_handle
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
@@ -24,4 +26,19 @@ func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
 	value, err := db.Get([]byte("a"), nil)
 	require.NoError(t, err)
 	require.Equal(t, []byte{9}, value)
+}
+
+// Renaming a tree lists each of its directories while the writes pile up.
+func BenchmarkScanAmongWrites(b *testing.B) {
+	db, err := OpenFile(b.TempDir(), nil)
+	require.NoError(b, err)
+	defer db.Close()
+	s := &Transactions{}
+	ctx, err := s.BeginTransaction(context.Background())
+	require.NoError(b, err)
+	for i := 0; b.Loop(); i++ {
+		dir := fmt.Appendf(nil, "%08d/", i)
+		require.NoError(b, s.Write(ctx, db, [][]byte{append(dir, 'a')}, [][]byte{{1}}))
+		require.NoError(b, s.Scan(ctx, db, util.BytesPrefix(dir), func(key, value []byte) bool { return true }))
+	}
 }
