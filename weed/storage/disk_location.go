@@ -651,17 +651,38 @@ func (l *DiskLocation) DeleteVolume(vid needle.VolumeId, onlyEmpty bool, onlyGar
 	return err
 }
 
+// UnloadVolume closes a volume and takes it off the list. It waits for a running
+// compaction of the volume, but not under volumesLock: that can take minutes,
+// and every lookup of a volume on this disk needs the lock.
 func (l *DiskLocation) UnloadVolume(vid needle.VolumeId) error {
-	l.volumesLock.Lock()
-	defer l.volumesLock.Unlock()
-
-	v, ok := l.volumes[vid]
+	v, ok := l.FindVolume(vid)
 	if !ok {
 		return ErrVolumeNotFound
 	}
-	v.Close()
+	for {
+		unloaded, err := l.unloadUnlessCompacting(vid, v)
+		if unloaded || err != nil {
+			return err
+		}
+		time.Sleep(521 * time.Millisecond)
+		glog.Warningf("unload of volume %d waits for its compaction", vid)
+	}
+}
+
+// unloadUnlessCompacting unloads v only: while the caller waited, the volume may
+// have been unloaded and mounted again.
+func (l *DiskLocation) unloadUnlessCompacting(vid needle.VolumeId, v *Volume) (unloaded bool, err error) {
+	l.volumesLock.Lock()
+	defer l.volumesLock.Unlock()
+
+	if l.volumes[vid] != v {
+		return false, ErrVolumeNotFound
+	}
+	if !v.closeUnlessCompacting() {
+		return false, nil
+	}
 	delete(l.volumes, vid)
-	return nil
+	return true, nil
 }
 
 func (l *DiskLocation) unmountVolumeByCollection(collectionName string) map[needle.VolumeId]*Volume {

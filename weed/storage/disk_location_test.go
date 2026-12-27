@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -184,4 +185,39 @@ func TestLoadExistingVolumesCountsWhileVolumesChange(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// An unmount waits for a compaction of the volume, which can run for minutes.
+// Every lookup on the disk needs volumesLock, so the wait must not hold it.
+func TestUnloadVolumeWaitsForACompactionWithoutTheLock(t *testing.T) {
+	for _, mountedAgain := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			compacting, other := &Volume{Id: 1}, &Volume{Id: 1}
+			loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: compacting}}
+			compacting.isCompactionInProgress.Store(true)
+
+			unloaded := make(chan error, 1)
+			go func() { unloaded <- loc.UnloadVolume(1) }()
+			synctest.Wait()
+			if len(unloaded) != 0 {
+				t.Error("the volume was closed under a running compaction")
+			}
+			if !loc.volumesLock.TryLock() {
+				t.Error("lookups on the disk wait for the compaction")
+			} else {
+				if mountedAgain {
+					loc.volumes[1] = other
+				}
+				loc.volumesLock.Unlock()
+			}
+			compacting.isCompactionInProgress.Store(false)
+
+			err := <-unloaded
+			if v, _ := loc.FindVolume(1); mountedAgain && (err != ErrVolumeNotFound || v != other) {
+				t.Errorf("the volume mounted meanwhile was unloaded: %v", err)
+			} else if !mountedAgain && (err != nil || v != nil) {
+				t.Errorf("the volume is still there: %v", err)
+			}
+		})
+	}
 }
