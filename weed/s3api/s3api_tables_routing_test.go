@@ -563,6 +563,13 @@ func TestRouting_UpdateTableMetadataLocationRESTReachesS3Tables(t *testing.T) {
 	if len(filer.Calls()) == 0 {
 		t.Fatal("the handler never looked the table up")
 	}
+
+	// UpdateTable takes a request without a version token, this operation does not
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, newRoutingTestRequest(t, http.MethodPut, "localhost:8333", target, `{"metadataLocation":"s3://table-bucket/ns/t/metadata/v1.metadata.json"}`, "s3tables"))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status %d without a version token, want 400; body %s", rr.Code, rr.Body.String())
+	}
 }
 
 // TestRouting_S3TablesFallbackDoesNotShadowOtherRoutes checks that the
