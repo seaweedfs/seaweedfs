@@ -184,6 +184,8 @@ func isPromoted(a *CompiledAction, retentionWindow time.Duration) bool {
 //     actions, plus any replay-eligible action whose TTL exceeds
 //     retentionWindow (the "scan_only promotion" path). active=true, Mode
 //     preserved from the base — the walker only rejects ModeDisabled.
+//   - both: NoncurrentDays on an Object Lock bucket. Replay spends the event
+//     of a version that is still locked, so the walk comes back for it.
 //
 // Either return value may be nil when its partition has no actions.
 // Disabled actions (Mode == ModeDisabled) are excluded from both views.
@@ -201,6 +203,9 @@ func (s *Snapshot) RulesForShard(shardID int, retentionWindow time.Duration) (re
 		if isReplayKind(key.ActionKind) {
 			if !isPromoted(a, retentionWindow) {
 				replayActions[key] = cloneAction(a, ModeEventDriven, true)
+				if key.ActionKind == s3lifecycle.ActionKindNoncurrentDays && s.buckets[key.Bucket].objectLock {
+					walkActions[key] = cloneAction(a, a.Mode, true)
+				}
 			} else {
 				walkActions[key] = cloneAction(a, a.Mode, true)
 			}

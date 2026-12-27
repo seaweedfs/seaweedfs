@@ -197,6 +197,35 @@ func TestLoadCompileInputs_VersioningAttrPropagates(t *testing.T) {
 	assert.True(t, inputs[0].Versioned)
 }
 
+// A locked version is skipped when its event comes due, and the event is spent:
+// a locked bucket's noncurrent rules are walked as well as replayed.
+func TestLoadCompileInputs_ObjectLockNoncurrentRulesAreWalked(t *testing.T) {
+	const xml = `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter></Filter>
+<Expiration><Days>1</Days></Expiration>
+<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>
+</Rule></LifecycleConfiguration>`
+	client := &fakeFilerClient{tree: map[string][]*filer_pb.Entry{testBucketsRoot: {
+		bucketEntry("locked", map[string][]byte{
+			BucketLifecycleConfigurationXMLKey:   []byte(xml),
+			s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled),
+		}),
+		bucketEntry("plain", map[string][]byte{
+			BucketLifecycleConfigurationXMLKey: []byte(xml),
+			s3_constants.ExtVersioningKey:      []byte("Enabled"),
+		}),
+	}}}
+	inputs, _, err := LoadCompileInputs(context.Background(), client, testBucketsRoot)
+	require.NoError(t, err)
+	snap := engine.New().Compile(inputs, engine.CompileOptions{PriorStates: AllActivePriorStates(inputs)})
+
+	replay, walk := snap.RulesForShard(0, 30*s3lifecycle.DaysToDuration(1))
+	require.Len(t, replay.AllActions(), 4)
+	require.NotNil(t, walk)
+	require.Len(t, walk.AllActions(), 1)
+	assert.Equal(t, "locked", walk.AllActions()[0].Bucket)
+	assert.Equal(t, s3lifecycle.ActionKindNoncurrentDays, walk.AllActions()[0].Key.ActionKind)
+}
+
 func TestLoadCompileInputs_MalformedXMLBecomesParseError(t *testing.T) {
 	// Malformed XML must not abort the whole walk — surfacing it as a
 	// ParseError lets operators see the bucket-level failure while

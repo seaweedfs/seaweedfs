@@ -64,9 +64,10 @@ func LoadCompileInputs(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 				return nil
 			}
 			inputs = append(inputs, engine.CompileInput{
-				Bucket:    entry.Name,
-				Rules:     rules,
-				Versioned: IsBucketVersioned(entry),
+				Bucket:     entry.Name,
+				Rules:      rules,
+				Versioned:  IsBucketVersioned(entry),
+				ObjectLock: string(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == s3_constants.ObjectLockEnabled,
 			})
 			return nil
 		}, startFrom, false, pageSize)

@@ -93,7 +93,7 @@ func MaxEffectiveTTL(s *Snapshot) time.Duration
 
 - **`active`** — per clone, set per view.
 - **`Mode`** — rewritten to `ModeEventDriven` on `replay` clones; preserved on `walk` and `recovery` clones. The rewrite is required because `router.Route` gates on `Mode == ModeEventDriven`, and today's compile preserves a persistent `prior.Mode = ModeScanOnly` that would otherwise lock a rule out of replay even after retention rehabilitates it.
-- **Action-map membership** — `replay` contains only replay-eligible clones; `walk` contains only walker-bound clones; `recovery` contains every action.
+- **Action-map membership** — `replay` contains only replay-eligible clones; `walk` contains walker-bound clones, and the `NoncurrentDays` clones of Object Lock buckets (a version locked when it came due is found again after the lock ends); `recovery` contains every action.
 
 Shared-by-pointer with the base: `Rule` definitions, predicate maps, `RuleHash` table.
 

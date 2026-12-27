@@ -44,6 +44,7 @@ func (s *Snapshot) SnapshotID() uint64 { return s.id }
 type BucketIndex struct {
 	bucket     string
 	versioned  bool
+	objectLock bool
 	actionKeys []s3lifecycle.ActionKey
 }
 
