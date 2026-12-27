@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -63,7 +64,8 @@ func startCluster(t *testing.T, store string) *cluster {
 	return startFilers(t, store, 1)
 }
 
-func startFilers(t *testing.T, store string, filers int) *cluster {
+// startFilers puts the filers into the given groups, or all into the default one.
+func startFilers(t *testing.T, store string, filers int, groups ...string) *cluster {
 	weed, err := framework.FindOrBuildWeedBinary()
 	require.NoError(t, err)
 	c := &cluster{t: t, weed: weed, dir: t.TempDir(), next: &atomic.Uint32{}}
@@ -98,6 +100,9 @@ func startFilers(t *testing.T, store string, filers int) *cluster {
 		require.NoError(t, os.WriteFile(filepath.Join(config, "security.toml"), nil, 0o644))
 		n.args = []string{"-config_dir=" + config, "filer", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port=" + port(2+2*i), "-master=" + c.master,
 			"-s3", "-s3.port=" + port(3+2*i), "-s3.config=" + s3Config, "-s3.port.iceberg=0", "-s3.port.lance=0"}
+		if len(groups) > 0 {
+			n.args = append(n.args, "-filerGroup="+groups[i])
+		}
 		n.conn, err = grpc.NewClient(n.grpc, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
 		t.Cleanup(func() { n.conn.Close() })
@@ -113,8 +118,14 @@ func startFilers(t *testing.T, store string, filers int) *cluster {
 	require.NoError(t, err)
 	defer master.Close()
 	require.Eventually(t, func() bool {
-		resp, err := master_pb.NewSeaweedClient(master).ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{ClientType: "filer"})
-		return err == nil && len(resp.ClusterNodes) == filers
+		connected := 0
+		for _, group := range slices.Compact(append([]string{""}, groups...)) {
+			resp, err := master_pb.NewSeaweedClient(master).ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{ClientType: "filer", FilerGroup: group})
+			if err == nil {
+				connected += len(resp.ClusterNodes)
+			}
+		}
+		return connected == filers
 	}, time.Minute, 50*time.Millisecond, "a bucket goes only to a filer that is connected to the master")
 	return c
 }

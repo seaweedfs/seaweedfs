@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"syscall"
@@ -30,9 +31,7 @@ func (c *cluster) askMaster(ask func(client master_pb.SeaweedClient) error) {
 	require.NoError(c.t, ask(master_pb.NewSeaweedClient(conn)))
 }
 
-// own makes n the owner of a bucket that is not written to, once every filer
-// has it and none
-// can still take it for one without an owner.
+// own makes n the owner of a bucket, by force if it has one.
 func (c *cluster) own(bucket string, n *filerNode) {
 	for _, filer := range c.filers {
 		require.Eventually(c.t, func() bool {
@@ -61,7 +60,88 @@ func (c *cluster) own(bucket string, n *filerNode) {
 		}
 		return err
 	})
-	time.Sleep(3 * time.Second)
+	require.Eventually(c.t, func() bool { return !c.shard(bucket).Starting }, 20*time.Second, 50*time.Millisecond, "%s has not started %s", n.name, bucket)
+	if before != "" {
+		time.Sleep(3 * time.Second) // the former owner finds out
+	}
+}
+
+func (c *cluster) shell(command string, flags ...string) string {
+	cmd := exec.Command(c.weed, append([]string{"shell", "-master=" + c.master}, flags...)...)
+	cmd.Dir, cmd.Stdin = c.dir, strings.NewReader(command+"\n")
+	out, _ := cmd.CombinedOutput() // has the error of the command as well
+	return string(out)
+}
+
+// A bucket gets an owner and then moves to each other filer, all while every
+// filer is written to. No request fails and no file is missing anywhere.
+func TestBucketMovesUnderWrites(t *testing.T) {
+	c := startFilers(t, "leveldb3", 4)
+	require.NoError(t, c.tryPut("/buckets/one/before", []byte("no owner")))
+	for _, n := range c.filers {
+		require.Eventually(t, func() bool { _, err := c.only(n).lookup("/buckets/one/before"); return err == nil }, 20*time.Second, 50*time.Millisecond)
+	}
+	// an upload that does not end keeps the bucket as it is
+	upload := make(chan error, 1)
+	go func() { upload <- slowPut(c.filers[1], "/buckets/one/slow", 3*time.Second) }()
+	time.Sleep(time.Second)
+	require.Contains(t, c.shell("s3.bucket.filer -bucket=one -filer="+c.filers[0].address), "still has no owner")
+	require.NoError(t, <-upload)
+	require.Equal(t, string(slowContent), c.only(c.filers[1]).read(t, "/buckets/one/slow"))
+
+	stop, writing := make(chan struct{}), make(chan int)
+	for w, n := range c.filers {
+		go func() {
+			one, count := c.only(n), 0
+			defer func() { writing <- count }()
+			for ; ; count++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				path := fmt.Sprintf("/buckets/one/writes/%d.%d", w, count)
+				began := time.Now()
+				if err := one.tryPut(path, []byte(path)); err != nil {
+					t.Errorf("write to %s after %v: %v", n.name, time.Since(began), err)
+					return
+				}
+				if took := time.Since(began); took > time.Second {
+					t.Logf("write to %s took %v", n.name, took)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+	time.Sleep(time.Second)
+	for i, n := range c.filers {
+		began := time.Now()
+		out := c.shell("s3.bucket.filer -bucket=one -filer=" + n.address)
+		t.Logf("to %s in %v", n.name, time.Since(began))
+		shard := c.shard("one")
+		require.True(t, pb.ServerAddress(n.address).Equals(pb.ServerAddress(shard.Owner)), "%s", out)
+		require.Len(t, shard.Copies, 2, "%s", out)
+		if i > 0 {
+			former := pb.ServerAddress(c.filers[i-1].address)
+			require.True(t, slices.ContainsFunc(shard.Copies, func(f string) bool { return former.Equals(pb.ServerAddress(f)) }), "%s", out)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	require.Contains(t, c.shell("s3.bucket.filer"), "one owner:"+c.filers[3].address)
+	close(stop)
+	written := 0
+	for range c.filers {
+		written += <-writing
+	}
+	require.False(t, t.Failed())
+	for _, n := range c.filers {
+		one := c.only(n)
+		found := one.list(t, "/buckets/one/writes")
+		require.Len(t, found, written, n.name)
+		for name := range found {
+			require.Equal(t, "/buckets/one/writes/"+name, one.read(t, "/buckets/one/writes/"+name), n.name)
+		}
+	}
 }
 
 func TestOperationsOnBucketOwners(t *testing.T) {
@@ -193,12 +273,12 @@ func TestCopiesTakeOver(t *testing.T) {
 
 var slowContent = content(7, 300_000)
 
-func slowPut(n *filerNode, path string) error {
+func slowPut(n *filerNode, path string, wait time.Duration) error {
 	body, from := io.Pipe()
 	go func() {
 		for part := range slices.Chunk(slowContent, 50_000) {
 			from.Write(part)
-			time.Sleep(time.Second)
+			time.Sleep(wait)
 		}
 		from.Close()
 	}()
@@ -255,7 +335,7 @@ func TestFilersRestartInTurn(t *testing.T) {
 		// uploads that began before end after the bucket has gone
 		uploads := make(chan error, 2)
 		for _, to := range []*filerNode{n, c.filers[(round+1)%3]} {
-			go func() { uploads <- slowPut(to, fmt.Sprintf("/buckets/one/slow%d.%s", round, to.name)) }()
+			go func() { uploads <- slowPut(to, fmt.Sprintf("/buckets/one/slow%d.%s", round, to.name), time.Second) }()
 		}
 		time.Sleep(time.Second)
 		n.stop(os.Interrupt)
@@ -297,6 +377,38 @@ func TestFilersRestartInTurn(t *testing.T) {
 			}
 		}
 		require.Equal(t, written, found, n.name)
+	}
+}
+
+// Two groups have a bucket of the same name, and owners of their own.
+func TestBucketOwnersOfFilerGroups(t *testing.T) {
+	c := startFilers(t, "leveldb3", 4, "east", "east", "west", "west")
+	groups := []string{"east", "west"}
+	filers := map[string][]*filerNode{"east": c.filers[:2], "west": c.filers[2:]}
+	for _, group := range groups {
+		require.NoError(t, c.only(filers[group][0]).tryPut("/buckets/one/name", []byte(group)))
+	}
+	own := func(group string, n *filerNode) string {
+		return c.shell("s3.bucket.filer -bucket=one -filer="+n.address, "-filerGroup="+group)
+	}
+	require.Contains(t, own("east", c.filers[2]), "no filers of group")
+	for _, group := range groups {
+		out := own(group, filers[group][0])
+		require.Contains(t, out, "one owner:"+filers[group][0].address)
+		require.Contains(t, out, "copy:"+filers[group][1].address)
+	}
+	list := func(group string) string { return c.shell("s3.bucket.filer", "-filerGroup="+group) }
+	for _, group := range groups {
+		require.Eventually(t, func() bool { return strings.Contains(list(group), "(up to date)") }, 30*time.Second, 200*time.Millisecond)
+	}
+
+	filers["east"][0].stop(os.Kill)
+	require.Eventually(t, func() bool { return strings.Contains(list("east"), "one owner:"+filers["east"][1].address) }, 40*time.Second, 200*time.Millisecond)
+	require.Contains(t, list("west"), "one owner:"+filers["west"][0].address)
+	require.Equal(t, "east", c.only(filers["east"][1]).read(t, "/buckets/one/name"))
+	for _, n := range filers["west"] {
+		require.NoError(t, c.only(n).tryPut("/buckets/one/more", []byte("west")))
+		require.Equal(t, "west", c.only(n).read(t, "/buckets/one/name"))
 	}
 }
 
