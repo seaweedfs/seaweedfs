@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -39,6 +40,10 @@ func (m *lookupMaster) LookupVolume(ctx context.Context, req *master_pb.LookupVo
 }
 
 func TestRunDownload(t *testing.T) {
+	// with jwt.signing.read set, the volume server wants a token for the file id
+	security.SetVolumeReadTokenProvider(func(_ context.Context, fid string) string { return "read " + fid })
+	t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
+
 	for _, tc := range []struct {
 		name       string
 		fid        string
@@ -52,6 +57,7 @@ func TestRunDownload(t *testing.T) {
 		{name: "found", fid: "31,01deadbeef", status: http.StatusOK, body: "new content", want: "new content"},
 		{name: "not found", fid: "32,01deadbeef", status: http.StatusNotFound, want: "earlier download", errIs: util_http.ErrNotFound, errText: "404 Not Found", exitStatus: 1},
 		{name: "server error", fid: "33,01deadbeef", status: http.StatusInternalServerError, body: "read error", want: "earlier download", errText: "500 Internal Server Error", exitStatus: 1},
+		{name: "count suffix", fid: "34,01deadbeef_1", status: http.StatusOK, body: "second", want: "second"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// a volume of its own: volume locations are cached across cases and runs
@@ -62,6 +68,11 @@ func TestRunDownload(t *testing.T) {
 			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				require.Equal(t, tc.fid, path.Base(r.URL.Path))
+				baseId, _, _ := strings.Cut(tc.fid, "_")
+				if r.Header.Get("Authorization") != security.BearerPrefix+"read "+baseId {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))
 			}))
