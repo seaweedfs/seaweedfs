@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -319,6 +321,74 @@ func TestCopyObjectPreconditionFailureDeletesCopiedChunks(t *testing.T) {
 	}
 	if got := volume.deleted(); !slices.Equal(slices.Sorted(slices.Values(got)), fidsOf(copied)) {
 		t.Fatalf("deleted chunks = %v, want exactly the copied chunks %v", got, fidsOf(copied))
+	}
+}
+
+// A copy commits in one transaction on the key's write owner, without the
+// object write lock. Its conditions hold there, so it does not replace what
+// another request wrote after the gateway checked them.
+func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
+	const dst = "/buckets/" + keepAliveDst + "/" + keepAliveObject
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, raced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("versioning=%q raced=%t", versioning, raced), func(t *testing.T) {
+				f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}}
+				s3a, _, copied := copyLeakServer(t, f)
+				s3a.bucketConfigCache.Set(keepAliveDst, &BucketConfig{Name: keepAliveDst, Ownership: s3_constants.OwnershipObjectWriter, Versioning: versioning})
+				owner := startFakeFiler(t, f)
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+				locks := 0
+				s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+					locks++
+					return nil, nil
+				}
+
+				req := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
+				if raced {
+					req.Header.Set("If-None-Match", "*")
+					f.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+						if versioning != s3_constants.VersioningEnabled {
+							f.entries[dst] = &filer_pb.Entry{Name: keepAliveObject, Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+							return
+						}
+						f.entries[dst+".versions"] = &filer_pb.Entry{Name: keepAliveObject + ".versions", IsDirectory: true, Extended: map[string][]byte{
+							s3_constants.ExtLatestVersionIdKey:       []byte("other"),
+							s3_constants.ExtLatestVersionFileNameKey: []byte("v_other"),
+						}}
+						f.entries[dst+".versions/v_other"] = &filer_pb.Entry{Name: "v_other", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+					}
+				}
+				rr := httptest.NewRecorder()
+				s3a.CopyObjectHandler(rr, req)
+
+				if locks != 0 || f.txnCount != 1 {
+					t.Errorf("the commit took %d locks and %d transactions, want one transaction without a lock", locks, f.txnCount)
+				}
+				var stored []string
+				for name, entry := range f.entries {
+					if strings.HasPrefix(name, dst) && slices.Equal(filer_pb.FileIdsString(entry.Chunks), filer_pb.FileIdsString(copied)) {
+						stored = append(stored, name)
+					}
+				}
+				if raced {
+					if rr.Code != http.StatusPreconditionFailed || len(stored) != 0 {
+						t.Errorf("status = %d, copy stored as %v, want 412 and the other request's object", rr.Code, stored)
+					}
+					if got := f.volume.deleted(); !slices.Equal(slices.Sorted(slices.Values(got)), fidsOf(copied)) {
+						t.Errorf("deleted chunks = %v, want the copied chunks %v", got, fidsOf(copied))
+					}
+					return
+				}
+				want := dst
+				if versioning == s3_constants.VersioningEnabled {
+					want = dst + ".versions/" + string(f.entries[dst+".versions"].GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
+				}
+				if rr.Code != http.StatusOK || !slices.Equal(stored, []string{want}) {
+					t.Errorf("status = %d, copy stored as %v, want 200 and %s", rr.Code, stored, want)
+				}
+			})
+		}
 	}
 }
 

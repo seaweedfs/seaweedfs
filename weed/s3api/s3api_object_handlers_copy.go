@@ -512,7 +512,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				return s3err.ErrNone
 			}
 			var finErr error
-			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, updatedEntry)
+			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination("", dstBucket, dstObject, dstVersioningState, updatedEntry, nil)
 			if finErr != nil {
 				return filerErrorToS3Error(finErr)
 			}
@@ -758,20 +758,34 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	applyPutObjectACL(r, dstEntry)
 
 	writeAttempted := false
-	finalizeCode := s3a.withObjectWriteLock(dstBucket, dstObject, func() s3err.ErrorCode {
+	owner := s3a.objectWriteOwner(dstBucket, dstObject)
+	checkDestination := func() s3err.ErrorCode {
 		if errCode := s3a.recheckTagConditionedPolicyWithLookup(dstPolicyReq, dstBucket, dstObject, "", string(s3_constants.ACTION_WRITE), "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
-	}, func() s3err.ErrorCode {
+	}
+	commit := func() s3err.ErrorCode {
+		// Headers that do not parse are refused by checkDestination.
+		cond, _ := buildWriteCondition(r)
 		var finalizeErr error
-		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, dstEntry)
+		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond)
+		if errors.Is(finalizeErr, errObjectPrecondition) {
+			return s3err.ErrPreconditionFailed
+		}
 		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
 		return s3err.ErrNone
-	})
+	}
+	var finalizeCode s3err.ErrorCode
+	if owner == "" {
+		finalizeCode = s3a.withObjectWriteLock(dstBucket, dstObject, checkDestination, commit)
+	} else if finalizeCode = checkDestination(); finalizeCode == s3err.ErrNone {
+		// The owner checks the condition again and commits under its lock of the key.
+		finalizeCode = commit()
+	}
 	if finalizeCode != s3err.ErrNone {
 		// A lock, precondition or format lookup failure precedes any entry
 		// write, so nothing holds the copied chunks. A failed write keeps
@@ -899,9 +913,11 @@ func copyEntryToTarget(dst, src *filer_pb.Entry) {
 
 var errCopyVersionLookup = errors.New("look up destination version format before copy commit")
 
-// finalizeCopyDestination commits the copy's destination entry and returns
-// the filer's stamp of the commit, 0 when the write path does not return one.
-func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry) (versionId string, etag string, logTsNs int64, err error) {
+// finalizeCopyDestination commits the copy's destination entry on the key's
+// write owner, where cond must hold on the current object, or without an owner
+// under the caller's object write lock. It returns the filer's stamp of the
+// commit, 0 when the write path does not return one.
+func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition) (versionId string, etag string, logTsNs int64, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
 	dstDir, dstName := dstPath.DirAndName()
@@ -929,35 +945,35 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 
 		versionFileName := s3a.getVersionFileName(versionId)
 		versionObjectPath := normalizedObject + s3_constants.VersionsFolder + "/" + versionFileName
-		bucketDir := s3a.bucketDir(dstBucket)
-		owner := s3a.objectWriteOwner(dstBucket, normalizedObject)
 
-		// The finalize recomputes the latest pointer by scanning .versions on
-		// the owner, so the version file must commit there too.
 		if owner != "" {
-			_, err = s3a.routedMkFile(owner, s3a.objectRouteKey(dstBucket, normalizedObject), bucketDir+"/"+normalizedObject+s3_constants.VersionsFolder, versionFileName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
-				copyEntryToTarget(entry, dstEntry)
-			}, nil, nil, "", nil)
-		} else {
-			err = s3a.mkFile(bucketDir, versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
-				copyEntryToTarget(entry, dstEntry)
+			// One transaction writes the version file and makes it the latest.
+			versionsDir := string(dstPath) + s3_constants.VersionsFolder
+			versionEntry := &filer_pb.Entry{Name: versionFileName}
+			copyEntryToTarget(versionEntry, dstEntry)
+			resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionFileName, versionEntry, cond, "", versionsDir, true, nil, "", []*filer_pb.ObjectMutation{
+				s3a.latestPointerRecompute(dstBucket, normalizedObject, useInvertedFormat, "", true),
 			})
+			if err != nil {
+				return "", "", 0, err
+			}
+			if err = routedPutError(resp); err != nil {
+				if resp.FailedMutation != nil {
+					if rollbackErr := s3a.rollbackCopyVersion(owner, dstBucket, normalizedObject, versionObjectPath); rollbackErr != nil {
+						glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed commit error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
+					}
+				}
+				return "", "", 0, fmt.Errorf("commit version %s of %s/%s: %w", versionId, dstBucket, normalizedObject, err)
+			}
+			return versionId, etag, resp.LogTsNs, nil
 		}
-		if err != nil {
+
+		if err = s3a.mkFile(s3a.bucketDir(dstBucket), versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+			copyEntryToTarget(entry, dstEntry)
+		}); err != nil {
 			return "", "", 0, err
 		}
-
-		// Route the pointer flip to the owner filer when known (off the
-		// distributed lock); RECOMPUTE_LATEST picks the just-written version.
-		if owner != "" {
-			var code s3err.ErrorCode
-			if logTsNs, code = s3a.routedVersionedFinalize(owner, dstBucket, normalizedObject, useInvertedFormat, nil, nil, nil); code != s3err.ErrNone {
-				if rollbackErr := s3a.rollbackCopyVersion(owner, dstBucket, normalizedObject, versionObjectPath); rollbackErr != nil {
-					glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed finalize error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
-				}
-				return "", "", 0, fmt.Errorf("routed finalize for %s/%s: code %d", dstBucket, normalizedObject, code)
-			}
-		} else if err = s3a.updateLatestVersionInDirectory(dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
+		if err = s3a.updateLatestVersionInDirectory(dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
 			if rollbackErr := s3a.rollbackCopyVersion("", dstBucket, normalizedObject, versionObjectPath); rollbackErr != nil {
 				glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after latest pointer update error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
 			}
@@ -972,14 +988,13 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		dstEntry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(etag)
 
-		owner := s3a.objectWriteOwner(dstBucket, normalizedObject)
 		var finalize []*filer_pb.ObjectMutation
 		if owner != "" {
 			finalize = s3a.suspendedNullFinalize(dstBucket, normalizedObject)
 		}
 		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, nil, "", finalize); err != nil {
+		}, nil, cond, string(dstPath)+s3_constants.VersionsFolder, finalize); err != nil {
 			return "", "", 0, err
 		}
 
@@ -999,9 +1014,9 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		// Copy source reads resolve on the key's write owner, so a copy
 		// destination must commit there too — a destination written to the
 		// default filer is invisible to the next copy until replication.
-		if logTsNs, err = s3a.writeMultipartObject(s3a.objectWriteOwner(dstBucket, normalizedObject), s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, nil, "", nil); err != nil {
+		}, nil, cond, "", nil); err != nil {
 			return "", "", 0, err
 		}
 
