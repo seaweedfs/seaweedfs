@@ -1183,7 +1183,8 @@ func (h *Handler) getTopicSchemaConfig(topicName string) (*TopicSchemaConfig, er
 		return nil, fmt.Errorf("no schema configuration found for topic: %s", topicName)
 	}
 
-	return config, nil
+	snapshot := *config
+	return &snapshot, nil
 }
 
 // recordValueToJSON converts a RecordValue to JSON bytes (fallback)
