@@ -176,3 +176,43 @@ func TestAnswerIsAnErrorWhileNoCopyHasTheChange(t *testing.T) {
 	answer = serve(errors.New("not asked"), func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
 	require.Equal(t, http.StatusNotFound, answer.Code, "a refusal changed nothing")
 }
+
+func TestAnswerOnceACopyStartsAgainWithTheChange(t *testing.T) {
+	copied := pb.ServerAddress("127.0.0.1:2")
+	master := &shardMaster{leaseMs: 10_000}
+	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+	master.move(fs.option.Host, copied)
+	master.upToDate = []string{string(copied)}
+	fs.startBucketLease(fs.masterCtx)
+	c, store := &fs.bucketCopies, fs.bucketLogStore()
+	s := &followStream{filer: copied, wake: make(chan struct{}, 1), sent: map[string]sentLog{}, pending: map[string]bool{}}
+	c.mu.Lock()
+	c.streams = map[*followStream]struct{}{s: {}}
+	c.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		done <- pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := client.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: &filer_pb.Entry{Name: "x", Attributes: raceFileAttributes()}})
+			return err
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("answered too early: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// the copy got the change, but followed again before it said so
+	db, err := store.BucketLog("b")
+	require.NoError(t, err)
+	last, err := db.LastLog()
+	require.NoError(t, err)
+	c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Start: true, Last: toBucketLogRecord(last)})
+	require.NoError(t, fs.sendBucketLog(store, s, "b", &sentBucketLogs{}))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(bucketCopiesInterval / 2):
+		t.Fatal("not answered once the copy said that it has the change")
+	}
+}

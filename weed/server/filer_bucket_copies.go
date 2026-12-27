@@ -358,6 +358,7 @@ func (fs *FilerServer) sendBucketLog(store bucketLogStore, s *followStream, buck
 		}
 		copied := b.of(s.filer)
 		if sent.isStart {
+			b.progress(copied.reached, sent.position)
 			copied.reached = sent.position
 		}
 		if !more {
