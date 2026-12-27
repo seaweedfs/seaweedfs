@@ -23,7 +23,7 @@ func (e *SQLEngine) Length(value *schema_pb.Value) (*schema_pb.Value, error) {
 		return nil, fmt.Errorf("LENGTH function conversion error: %v", err)
 	}
 
-	length := int64(len(textUnits(value, str)))
+	length := int64(textLength(value, str))
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_Int64Value{Int64Value: length},
 	}, nil
@@ -234,11 +234,23 @@ func (e *SQLEngine) Position(substring, value *schema_pb.Value) (*schema_pb.Valu
 		return nil, fmt.Errorf("POSITION function substring conversion error: %v", err)
 	}
 
-	pos := strings.Index(str, substr)
-	if pos == -1 {
-		pos = 0 // SQL returns 0 for not found
+	pos := 0 // SQL returns 0 for not found
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		pos = strings.Index(str, substr) + 1
 	} else {
-		pos = len(textUnits(value, str[:pos])) + 1 // Convert to a 1-based character position
+		// Only a match that starts and ends on character boundaries counts,
+		// so a needle cannot match the middle of a multi-byte character.
+		offset := 0
+		for i, unit := range textUnits(value, str) {
+			if strings.HasPrefix(str[offset:], substr) && isUnitBoundary(str, offset+len(substr)) {
+				pos = i + 1
+				break
+			}
+			offset += len(unit)
+		}
+		if pos == 0 && substr == "" {
+			pos = 1
+		}
 	}
 
 	return &schema_pb.Value{
@@ -337,6 +349,30 @@ func (e *SQLEngine) Reverse(value *schema_pb.Value) (*schema_pb.Value, error) {
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_StringValue{StringValue: string(runes)},
 	}, nil
+}
+
+// textLength is len(textUnits(value, str)) without building the slice.
+func textLength(value *schema_pb.Value, str string) int {
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		return len(str)
+	}
+	return utf8.RuneCountInString(str)
+}
+
+// isUnitBoundary reports whether byte offset i of text str falls between two
+// of its characters, counting each invalid UTF-8 byte as one character.
+func isUnitBoundary(str string, i int) bool {
+	for offset := 0; offset < i; {
+		_, size := utf8.DecodeRuneInString(str[offset:])
+		offset += size
+		if offset == i {
+			return true
+		}
+		if offset > i {
+			return false
+		}
+	}
+	return true
 }
 
 // textUnits splits str into the units the string functions count and slice:

@@ -97,6 +97,26 @@ func TestStringFunctionsCountCharacters(t *testing.T) {
 		}
 	})
 
+	t.Run("POSITION does not match inside a character", func(t *testing.T) {
+		for _, tc := range []struct {
+			needle, haystack string
+			want             int64
+		}{
+			{"\xa9", "é", 0},
+			{"\xa9", "éé\xa9", 3},
+			{"", "é", 1},
+			{"é", "aé", 2},
+		} {
+			result, err := engine.Position(text(tc.needle), text(tc.haystack))
+			if err != nil {
+				t.Fatalf("POSITION failed: %v", err)
+			}
+			if got := result.GetInt64Value(); got != tc.want {
+				t.Errorf("POSITION(%q IN %q) = %d, want %d", tc.needle, tc.haystack, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("SUBSTRING with a huge length", func(t *testing.T) {
 		result, err := engine.Substring(str, num(7), num(math.MaxInt64))
 		if err != nil {
