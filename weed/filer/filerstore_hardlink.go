@@ -139,6 +139,9 @@ func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, jo
 			return nil, err
 		}
 	}
+	if err = checkLinkHeld(ctx, entry.HardLinkId); err != nil {
+		return nil, err
+	}
 	return names, fsw.setHardLink(ctx, entry)
 }
 
@@ -755,6 +758,9 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx, outerCtx context.Context, p ut
 			// the names counted here outlast a count a client left too low
 			entry.HardLinkCounter = names
 		}
+	}
+	if err = checkLinkHeld(ctx, hardLinkId); err != nil {
+		return err
 	}
 	if entry.HardLinkCounter <= 0 {
 		// a count that is too low must not take the file from a name

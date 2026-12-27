@@ -71,33 +71,41 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 
 // lockLinkOnRing takes the lock of a hard-linked file that the filers on this
 // store share, from the filer the lock ring gives it to.
-func (fs *FilerServer) lockLinkOnRing(ctx context.Context, hardLinkId filer.HardLinkId) (release func(), err error) {
+func (fs *FilerServer) lockLinkOnRing(ctx context.Context, hardLinkId filer.HardLinkId) (release func(), held func() bool, err error) {
 	if !fs.ringPeerSharesStore() {
-		return func() {}, nil
+		return func() {}, func() bool { return true }, nil
 	}
 	lockClient := fs.newLockClient()
 	lockClient.ContendedPause, lockClient.ReleaseWait = 20*time.Millisecond, time.Second
 	lock, err := lockClient.NewBlockingLongLivedLockContext(ctx, fmt.Sprintf("hard-link.%x", []byte(hardLinkId)), string(fs.option.Host), 0, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return func() { _ = lock.Stop() }, nil
+	return func() { _ = lock.Stop() }, lock.IsLocked, nil
 }
 
-// lockRenamedLinks takes the locks of the hard-linked files at the two paths of
-// a rename, which cannot take them once its transaction has begun. The caller
-// holds the path locks.
-func (fs *FilerServer) lockRenamedLinks(ctx context.Context, intention string, oldPath, newPath util.FullPath) (held context.Context, unlock func(), err error) {
-	if !fs.ringPeerSharesStore() || fs.filer.RefusesConflictingCommits(ctx, newPath) {
-		return ctx, func() {}, nil
-	}
-	var ids [][]byte
-	for _, p := range []util.FullPath{oldPath, newPath} {
-		if entry, findErr := fs.filer.FindEntry(ctx, p); findErr == nil {
-			ids = append(ids, entry.HardLinkId)
+// lockLinksAt is lockLinkWrite for a file a write brings, if any, and those that
+// have the paths it changes. Without a lock that filers share, those are locked
+// as they are changed. The caller holds the path locks.
+func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLinkId []byte, paths ...util.FullPath) (held context.Context, unlock func(), err error) {
+	ids := [][]byte{hardLinkId}
+	if fs.ringPeerSharesStore() && !fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
+		for _, p := range paths {
+			if entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p); findErr == nil {
+				ids = append(ids, entry.HardLinkId)
+			}
 		}
 	}
 	return fs.lockLinkWrite(ctx, intention, ids...)
+}
+
+// lockWrittenLink is lockLinksAt for the write of one name. Only a linked file
+// written over a name of another takes two locks.
+func (fs *FilerServer) lockWrittenLink(ctx context.Context, intention string, hardLinkId []byte, path util.FullPath) (held context.Context, unlock func(), err error) {
+	if len(hardLinkId) == 0 {
+		return ctx, func() {}, nil
+	}
+	return fs.lockLinksAt(ctx, intention, hardLinkId, path)
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -148,7 +156,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 
-	ctx, unlockLinks, err := fs.lockRenamedLinks(ctx, "AtomicRenameEntry", oldPath, newParent.Child(req.NewName))
+	ctx, unlockLinks, err := fs.lockLinksAt(ctx, "AtomicRenameEntry", nil, oldPath, newParent.Child(req.NewName))
 	if err != nil {
 		return nil, err
 	}
@@ -278,11 +286,12 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	if lockName := filer.HeldLock(ctx); lockName != "" {
 		afterCommitCtx = filer.WithHeldLock(afterCommitCtx, lockName)
 	}
-	afterCommitCtx, unlockLinks, err := fs.lockRenamedLinks(afterCommitCtx, "StreamRenameEntry", oldPath, newParent.Child(req.NewName))
+	heldCtx, unlockLinks, err := fs.lockLinksAt(ctx, "StreamRenameEntry", nil, oldPath, newParent.Child(req.NewName))
 	if err != nil {
 		return err
 	}
 	defer unlockLinks()
+	afterCommitCtx = filer.WithHeldLinksOf(afterCommitCtx, heldCtx)
 	var held *renameResponseBuffer
 	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held = nil

@@ -435,3 +435,68 @@ func TestRenamesOfTwoLinkedFilesOverEachOther(t *testing.T) {
 		}
 	}
 }
+
+// Two creates that each put a linked file over a name of the other: both files
+// are counted right, whichever comes first.
+func TestLinkedFilesWrittenOverEachOther(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	for range 20 {
+		one, two := h.newRound(), h.newRound()
+		var wg sync.WaitGroup
+		began := time.Now()
+		for _, write := range []struct {
+			addr       pb.ServerAddress
+			file, over *linkedRound
+		}{{h.addrA, one, two}, {h.addrB, two, one}} {
+			entry, err := write.file.lookup(write.addr, "x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry.Name = "y"
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := write.over.create(write.addr, entry, false); err != nil {
+					t.Errorf("write %s/x over %s/y: %v", write.file.dir, write.over.dir, err)
+				}
+			}()
+		}
+		wg.Wait()
+		for _, r := range []*linkedRound{one, two} {
+			if count := r.recordedCount(); count != 2 {
+				t.Fatalf("%s has two names, its record counts %d", r.dir, count)
+			}
+		}
+		if took := time.Since(began); took > 5*time.Second {
+			t.Fatalf("the two writes waited for each other for %v", took)
+		}
+	}
+}
+
+// A filer that stalls past its lease does not write the count it read before.
+func TestLinkIsNotCountedUnderALostLock(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	var lost atomic.Bool
+	h.fsA.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return !lost.Load() }, nil
+	})
+	a, b := r.nameOwnedBy("a", h.addrA), r.nameOwnedBy("b", h.addrA)
+	if err := r.link(h.addrA, "x", a); err != nil {
+		t.Fatal(err)
+	}
+	x, err := r.lookup(h.addrA, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost.Store(true)
+	if err := r.addName(h.addrA, x, b); err == nil {
+		t.Fatal("linked without the lock")
+	}
+	if _, err := r.lookup(h.addrA, b); err == nil {
+		t.Error("the name was stored")
+	}
+	if count := r.recordedCount(); count != 3 {
+		t.Errorf("three names, the record counts %d", count)
+	}
+}
