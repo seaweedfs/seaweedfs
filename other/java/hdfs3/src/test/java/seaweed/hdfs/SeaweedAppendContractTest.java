@@ -32,6 +32,8 @@ public class SeaweedAppendContractTest extends AbstractContractAppendTest {
         assertEquals("first second", appendToContentInTheEntry("content", 6));
         // extended by another client: the size goes past the content
         assertEquals("first \0\0\0\0second", appendToContentInTheEntry("extended", 10));
+        // and cut by one: it ends within the content
+        assertEquals("fisecond", appendToContentInTheEntry("cut", 2));
     }
 
     private String appendToContentInTheEntry(String name, int size) throws Exception {

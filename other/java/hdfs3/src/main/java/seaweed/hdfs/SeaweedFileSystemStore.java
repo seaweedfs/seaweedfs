@@ -248,13 +248,14 @@ public class SeaweedFileSystemStore {
         FilerProto.Entry.Builder entry = existingEntry.toBuilder().clearContent();
         entry.getAttributesBuilder().setMtime(System.currentTimeMillis() / 1000L);
 
-        // content the filer keeps in the entry moves into the first chunk
+        // content the filer keeps in the entry moves into the first chunk, as far as the file goes
+        long size = SeaweedRead.fileSize(existingEntry);
         byte[] content = existingEntry.getContent().toByteArray();
-        if (content.length > 0) {
-            SeaweedWrite.writeData(entry, "", "", filerClient, 0, content, 0, content.length, path.toUri().getPath());
+        long inFile = Math.min(content.length, size);
+        if (inFile > 0) {
+            SeaweedWrite.writeData(entry, "", "", filerClient, 0, content, 0, inFile, path.toUri().getPath());
         }
-        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry,
-                SeaweedRead.fileSize(existingEntry), bufferSize, "");
+        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, size, bufferSize, "");
 
     }
 
