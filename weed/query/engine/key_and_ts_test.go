@@ -19,6 +19,8 @@ func TestWhereComparesKeysAsText(t *testing.T) {
 		"_key < 'user-8'":              true,
 		"_key >= 'user-7'":             true,
 		"_key LIKE 'user-%'":           true,
+		"_key LIKE 'user.7'":           false,
+		"_key LIKE 'user_7'":           true,
 		"_key IN ('a', 'user-7')":      true,
 		"_key BETWEEN 'u' AND 'v'":     true,
 		"_key NOT BETWEEN 'u' AND 'v'": false,
@@ -33,6 +35,28 @@ func TestWhereComparesKeysAsText(t *testing.T) {
 		}
 		if got := predicate(record); got != want {
 			t.Errorf("WHERE %s = %v, want %v", where, got, want)
+		}
+	}
+}
+
+// In LIKE only % and _ are special.
+func TestLikeTakesOtherCharactersAsTheyAre(t *testing.T) {
+	engine := &SQLEngine{}
+	for _, tc := range []struct {
+		value, pattern string
+		want           bool
+	}{
+		{"50% (net)", "50% (net)", true},
+		{"a.b", "a.b", true},
+		{"axb", "a.b", false},
+		{"[x]", "[x]", true},
+		{"x", "[x]", false},
+		{"1+1", "1+_", true},
+		{"first\nsecond", "first%second", true},
+	} {
+		value := &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: tc.value}}
+		if got := engine.valueLike(value, tc.pattern); got != tc.want {
+			t.Errorf("%q LIKE %q = %v, want %v", tc.value, tc.pattern, got, tc.want)
 		}
 	}
 }
