@@ -113,6 +113,10 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		return code
 	}
 
+	if !deferCreate && wfs.option.WritebackCache {
+		wfs.asyncCreateEntry(dirFullPath, newEntry)
+	}
+
 	var placeholder *filer_pb.Entry
 	if wfs.option.SSES3CSIWrite {
 		placeholder = proto.Clone(newEntry).(*filer_pb.Entry)
@@ -466,6 +470,10 @@ func (wfs *WFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out
 	entryFullPath := dirFullPath.Child(name)
 	wfs.releaseDeletedName(entryFullPath)
 	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, false, false, inode, true)
+	if wfs.option.WritebackCache {
+		// not before the name has the inode, which a refused create takes away
+		wfs.asyncCreateEntry(dirFullPath, newEntry)
+	}
 
 	wfs.outputPbEntry(out, inode, newEntry)
 
@@ -711,8 +719,8 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		} else {
 			wfs.touchDirMtimeCtimeBest(dirFullPath)
 			// Async create: Mknod with writeback caching. The node is
-			// visible locally; fire the filer RPC in the background.
-			wfs.asyncCreateEntry(dirFullPath, newEntry)
+			// visible locally; the caller fires the filer RPC in the
+			// background (asyncCreateEntry).
 			glog.V(3).Infof("createFile %s: async create", entryFullPath)
 		}
 		return inode, newEntry, fuse.OK
