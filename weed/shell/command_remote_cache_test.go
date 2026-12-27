@@ -388,6 +388,20 @@ func TestRemoteCacheSetsTheCreationTimeOfAnImportedFile(t *testing.T) {
 	}
 }
 
+// The first run already selects a new file by the creation time it gives it.
+func TestRemoteCacheSelectsANewFileByItsAge(t *testing.T) {
+	fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{}, map[string]string{"/f": "v1"})
+	filter := newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))
+	*filter.maxAge = filter.now - 50 // the remote file is of second 100
+	var out strings.Builder
+	if err := new(commandRemoteCache).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", loc, "/mnt", conf, true, false, 1, 0, 0, true, filter); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "CACHE: /mnt/f") {
+		t.Fatalf("the file is not selected:\n%s", out.String())
+	}
+}
+
 // The fake filer imports nothing on lookup, as -remoteLazyFetch=false does.
 func TestRemoteCacheOfAFileOnlyTheRemoteHas(t *testing.T) {
 	for _, deleteLocalExtra := range []bool{true, false} {
