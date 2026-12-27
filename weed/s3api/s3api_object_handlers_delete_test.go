@@ -671,3 +671,48 @@ func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {
 	_, stale := stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]
 	require.False(t, stale, "NoncurrentSinceNs not cleared after the retry")
 }
+
+// A delete in a suspended bucket commits on the key's write owner, where reads
+// look: with the marker on another filer, a read after the delete would answer
+// with the version before it.
+func TestSuspendedDeleteCommitsOnTheWriteOwner(t *testing.T) {
+	earlier := generateVersionId(true)
+	stored := func() *ambiguousPutFiler {
+		return &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/buckets/b/k": {Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}},
+			"/buckets/b/k.versions": {Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtNullVersionIsLatestKey: []byte("true"),
+			}},
+			"/buckets/b/k.versions/v_" + earlier: {Name: "v_" + earlier, Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(earlier)}},
+		}}
+	}
+	atOwner, atDefault := stored(), stored()
+	owner := startFakeFiler(t, atOwner)
+	s3a := newPutTestServer(t, startFakeFiler(t, atDefault))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
+		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
+	}
+	latest, err := s3a.getLatestObjectVersion("b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+		t.Errorf("a read after the delete finds %s", latest.Name)
+	}
+	if atOwner.txnCount != 1 {
+		t.Errorf("the delete took %d transactions, want 1", atOwner.txnCount)
+	}
+	if atDefault.entries["/buckets/b/k.versions/v_null"] != nil {
+		t.Error("the marker is on the default filer")
+	}
+}
