@@ -229,4 +229,11 @@ func TestJoinGroupChoosesACommonProtocol(t *testing.T) {
 	if c := joinGroup(t, h, "v", "c", "", "consumer", "y", "x"); c.protocol != "y" {
 		t.Errorf("three members chose %q, want y by two votes", c.protocol)
 	}
+
+	// a name listed twice is still offered by one member
+	joinGroup(t, h, "d", "a", "", "consumer", "x", "x", "z")
+	joinGroup(t, h, "d", "b", "", "consumer", "z")
+	if c := joinGroup(t, h, "d", "c", "", "consumer", "x"); c.errorCode != ErrorCodeInconsistentGroupProtocol {
+		t.Errorf("a protocol that one of two members lacks answered %d", c.errorCode)
+	}
 }

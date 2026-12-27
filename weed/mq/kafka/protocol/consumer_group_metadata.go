@@ -198,9 +198,8 @@ func supportsProtocols(group *consumer.ConsumerGroup, memberID, protocolType str
 	if len(others) == 0 {
 		return len(protocols) > 0
 	}
-	return slices.ContainsFunc(protocols, func(p GroupProtocol) bool {
-		return offeredByAll(others, p.Name)
-	})
+	offers := protocolOffers(others)
+	return slices.ContainsFunc(protocols, func(p GroupProtocol) bool { return offers[p.Name] == len(others) })
 }
 
 // protocolsChanged reports whether a member offers other protocols or metadata than when it last joined
@@ -210,21 +209,27 @@ func protocolsChanged(member *consumer.GroupMember, protocols []GroupProtocol) b
 	})
 }
 
-func offeredByAll(members map[string]*consumer.GroupMember, name string) bool {
+// protocolOffers counts the members that offer each protocol
+func protocolOffers(members map[string]*consumer.GroupMember) map[string]int {
+	offers := map[string]int{}
 	for _, m := range members {
-		if !slices.ContainsFunc(m.Protocols, func(p consumer.MemberProtocol) bool { return p.Name == name }) {
-			return false
+		names := map[string]bool{}
+		for _, p := range m.Protocols {
+			if !names[p.Name] {
+				names[p.Name] = true
+				offers[p.Name]++
+			}
 		}
 	}
-	return true
+	return offers
 }
 
 // selectProtocol is Kafka's choice: of the protocols every member offers, each member votes for the
 // one it lists first. A tie goes to the name that sorts first, so every member is told the same.
 func selectProtocol(members map[string]*consumer.GroupMember) string {
-	votes := map[string]int{}
+	offers, votes := protocolOffers(members), map[string]int{}
 	for _, m := range members {
-		if i := slices.IndexFunc(m.Protocols, func(p consumer.MemberProtocol) bool { return offeredByAll(members, p.Name) }); i >= 0 {
+		if i := slices.IndexFunc(m.Protocols, func(p consumer.MemberProtocol) bool { return offers[p.Name] == len(members) }); i >= 0 {
 			votes[m.Protocols[i].Name]++
 		}
 	}
