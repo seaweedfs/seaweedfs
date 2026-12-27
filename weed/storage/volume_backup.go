@@ -207,17 +207,17 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	if err := os.Rename(rebuilt.FileName(".idx"), v.FileName(".cpx")); err != nil {
 		return err
 	}
+	// The old .vif goes before the commit marker, so no crash pairs it with the
+	// new files; the loader writes a fresh one if none is there.
+	if err := os.Remove(v.FileName(".vif")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err := v.writeCompactCommitMarker(); err != nil {
 		return err
 	}
-	// What describes the old pair stays until the commit is decided. A crash
-	// before it is gone keeps a quarantine on the new pair, so it is copied again.
-	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); os.IsNotExist(err) {
-		err = os.Remove(v.FileName(".vif"))
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	} else if err != nil {
+	// The old pair's markers stay until the commit is decided. A crash before
+	// they are gone keeps a quarantine on the new pair, so it is copied again.
+	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for _, ext := range []string{".note", ".unavailable", ".sdx"} {
