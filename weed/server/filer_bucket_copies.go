@@ -175,7 +175,7 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 		isOwner := fs.option.Host.Equals(pb.ServerAddress(shard.Owner))
 		ofOthers[shard.Bucket] = !isOwner
 		switch {
-		case isOwner && len(shard.Copies) > 0:
+		case isOwner: // also without copies: file ids to delete may have come with the bucket
 			logs[shard.Bucket] = shard.Term
 		case !isOwner && !onlyStart && hasFiler(shard.Copies, fs.option.Host):
 			logs[shard.Bucket] = 0
