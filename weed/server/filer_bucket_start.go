@@ -67,9 +67,8 @@ func (fs *FilerServer) startBuckets(ctx context.Context) {
 			clear(since)
 			continue
 		}
-		changed := false
 		for _, shard := range lapsed {
-			changed = fs.changeStarting(ctx, shard, false) || changed
+			fs.changeStarting(ctx, shard, false)
 		}
 		var arrived error
 		if len(ready) > 0 {
@@ -81,10 +80,10 @@ func (fs *FilerServer) startBuckets(ctx context.Context) {
 			}
 			switch {
 			case ready[shard.Bucket] && arrived == nil && !fs.isLeaving.Load():
-				changed = fs.changeStarting(ctx, shard, true) || changed
+				fs.changeStarting(ctx, shard, true)
 			case fs.isLeaving.Load() || time.Since(since[shard.Term]) > bucketStartLimit:
 				glog.Warningf("bucket %s stays without an owner: other filers still serve it, or do not answer: %v", shard.Bucket, arrived)
-				changed = fs.changeStarting(ctx, shard, false) || changed
+				fs.changeStarting(ctx, shard, false)
 			}
 		}
 		if err := fs.renewBucketLease(ctx); err != nil {
@@ -94,7 +93,7 @@ func (fs *FilerServer) startBuckets(ctx context.Context) {
 }
 
 // changeStarting has the owner serve the bucket, or leaves it without one.
-func (fs *FilerServer) changeStarting(ctx context.Context, shard *master_pb.BucketShard, serves bool) bool {
+func (fs *FilerServer) changeStarting(ctx context.Context, shard *master_pb.BucketShard, serves bool) {
 	ctx, cancel := context.WithTimeout(ctx, bucketLeaseRenewTimeout)
 	defer cancel()
 	next := &master_pb.BucketShard{Bucket: shard.Bucket, Version: shard.Version}
@@ -108,7 +107,6 @@ func (fs *FilerServer) changeStarting(ctx context.Context, shard *master_pb.Buck
 	if err != nil {
 		glog.V(0).Infof("start bucket %s: %v", shard.Bucket, err)
 	}
-	return err == nil
 }
 
 // awaitPeerEvents returns once this filer has the events of all that the other
