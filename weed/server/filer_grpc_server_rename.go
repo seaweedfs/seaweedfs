@@ -34,6 +34,19 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 
+// checkRenameTarget refuses a rename onto a path where its storage rule would
+// refuse a create. Moving or deleting out of such a place stays possible.
+func (fs *FilerServer) checkRenameTarget(target util.FullPath) error {
+	rule := fs.filer.FilerConf.MatchStorageRule(string(target))
+	if rule.ReadOnly {
+		return status.Errorf(codes.FailedPrecondition, "%s: %v", target, filer_pb.ErrReadOnly)
+	}
+	if target.IsLongerFileName(rule.MaxFileNameLength) {
+		return status.Errorf(codes.InvalidArgument, "%s: %v", target, filer_pb.ErrEntryNameTooLong)
+	}
+	return nil
+}
+
 // lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
 // name a write goes through. The names have path locks of their own and share
 // one record: writes through two of them would both find the file as they
@@ -67,6 +80,9 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName)); err != nil {
+		return nil, err
+	}
 
 	oldPath := oldParent.Child(req.OldName)
 	if routed {
@@ -166,6 +182,9 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routed bool) (err error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName)); err != nil {
+		return err
+	}
 
 	oldPath := oldParent.Child(req.OldName)
 	if routed {
