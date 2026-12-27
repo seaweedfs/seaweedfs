@@ -82,6 +82,9 @@ func (m *mount) overNFS(t *testing.T, version string) (dir string) {
 	if _, err := os.Stat("/proc/fs/nfsd/versions"); err != nil {
 		t.Skip("no NFS server runs here")
 	}
+	if exports, _ := os.ReadFile("/var/lib/nfs/etab"); len(exports) > 0 {
+		t.Skip("the NFS server of this host is in use")
+	}
 	m.export(t)
 	t.Cleanup(m.unexport)
 	dir = m.dir + ".nfs" + version
