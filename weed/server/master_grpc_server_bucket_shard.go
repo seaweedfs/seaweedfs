@@ -186,7 +186,7 @@ func (ms *MasterServer) updateBucketShard(ctx context.Context, req *master_pb.Up
 	owner := topology.FilerKey(current.Owner)
 	isOwner, keepsOwner := topology.FilerKey(req.Filer) == owner, topology.FilerKey(next.Owner) == owner
 	if !found && next.Owner != "" && len(next.Copies) == 0 {
-		next.Copies = ms.chooseBucketCopies(next.FilerGroup, next.Owner)
+		next.Copies = ms.chooseBucketCopies(next.FilerGroup, next.Owner, nil, nil)
 	}
 	next.Starting = next.Owner != "" && (!found || current.Starting && (req.Shard.GetStarting() || !isOwner || !keepsOwner))
 	tableVersion, err := ms.Topo.BucketShards.Check(next, req.Force)
@@ -256,7 +256,13 @@ func (ms *MasterServer) unknownFilers(current, next topology.BucketShard) (unkno
 // bucketCopyCount is how many filers have a bucket besides its owner.
 const bucketCopyCount = 2
 
-func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string) (copies []string) {
+// chooseBucketCopies adds to the kept copies until there are enough, from all
+// filers of the group if from is nil.
+func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string, kept, from []string) (copies []string) {
+	has := func(filers []string, filer string) bool {
+		return slices.ContainsFunc(filers, func(f string) bool { return topology.FilerKey(f) == topology.FilerKey(filer) })
+	}
+	copies = slices.Clone(kept)
 	buckets := make(map[string]int)
 	for _, s := range ms.Topo.BucketShards.Group(filerGroup) {
 		for _, filer := range append([]string{s.Owner}, s.Copies...) {
@@ -264,17 +270,20 @@ func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string) (copies []s
 		}
 	}
 	var chosen, others []*cluster.ClusterNode
+	hasOwner := false
 	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(filerGroup), cluster.FilerType) {
 		known := ms.bucketLeases.known(filerGroup, string(node.Address))
 		switch {
 		case known != nil && !known.HasBucketLogs:
 		case topology.FilerKey(string(node.Address)) == topology.FilerKey(owner):
+			chosen, hasOwner = slices.Insert(chosen, 0, node), true
+		case has(kept, string(node.Address)):
 			chosen = append(chosen, node)
-		case known != nil:
+		case known != nil && (from == nil || has(from, string(node.Address))):
 			others = append(others, node)
 		}
 	}
-	for len(chosen) > 0 && len(others) > 0 && len(copies) < bucketCopyCount {
+	for hasOwner && len(others) > 0 && len(copies) < bucketCopyCount {
 		next := slices.MinFunc(others, func(a, b *cluster.ClusterNode) int { return compareForCopy(chosen, buckets, a, b) })
 		others = slices.DeleteFunc(others, func(node *cluster.ClusterNode) bool { return node == next })
 		chosen, copies = append(chosen, next), append(copies, string(next.Address))

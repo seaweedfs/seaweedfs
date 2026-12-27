@@ -123,6 +123,17 @@ func (t *BucketShards) AutoGroups() []string {
 	return slices.Sorted(maps.Keys(groups))
 }
 
+// Groups returns the filer groups that have shards.
+func (t *BucketShards) Groups() []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	groups := make(map[string]bool)
+	for _, s := range t.shards {
+		groups[s.FilerGroup] = true
+	}
+	return slices.Sorted(maps.Keys(groups))
+}
+
 func (t *BucketShards) Get(filerGroup, bucket string) (BucketShard, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

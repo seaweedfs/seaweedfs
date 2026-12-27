@@ -154,15 +154,24 @@ func (ms *MasterServer) SetBucketAssignment(ctx context.Context, req *master_pb.
 	return &master_pb.SetBucketAssignmentResponse{}, nil
 }
 
-// assignBuckets gives owners to buckets that one filer can serve.
+// assignBuckets gives owners to buckets that one filer can serve, and copies to
+// those that lack some.
 func (ms *MasterServer) assignBuckets(ctx context.Context) {
 	ticker := time.NewTicker(bucketAssignInterval)
 	defer ticker.Stop()
+	balance := newBucketBalance()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		for _, filerGroup := range ms.Topo.BucketShards.Groups() {
+			if _, err := ms.leadBucketShards(); err != nil {
+				balance = newBucketBalance()
+				break
+			}
+			ms.keepCopiesOf(ctx, balance, filerGroup, time.Now())
 		}
 		for _, filerGroup := range ms.Topo.BucketShards.AutoGroups() {
 			if _, err := ms.leadBucketShards(); err != nil {

@@ -185,7 +185,7 @@ func TestChooseBucketCopies(t *testing.T) {
 			if test.busy != "" {
 				ms.Topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "other", Owner: test.busy}})
 			}
-			require.Equal(t, test.want, ms.chooseBucketCopies("", owner))
+			require.Equal(t, test.want, ms.chooseBucketCopies("", owner, nil, nil))
 		})
 	}
 }
