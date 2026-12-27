@@ -6,9 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -54,5 +57,38 @@ func TestProduceWithoutABrokerAsksClientToRetry(t *testing.T) {
 				t.Fatalf("got error %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// storingHandler keeps the last record produced.
+type storingHandler struct {
+	FastMockHandler
+	key, value []byte
+}
+
+func (h *storingHandler) ProduceRecord(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
+	h.key, h.value = key, value
+	return 0, nil
+}
+
+// Java's LongSerializer writes longs below 2^32 with a leading 0x00 and four zero bytes, which
+// with schema management on looks like a frame of schema 0. There is none, so the bytes are kept.
+func TestProduceKeepsLongSerializerKeysAndValues(t *testing.T) {
+	registry := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(registry.Close)
+	manager, err := schema.NewManager(schema.ManagerConfig{RegistryURL: registry.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := &storingHandler{}
+	h := &Handler{seaweedMQHandler: stored, schemaManager: manager, useSchema: true}
+
+	key := binary.BigEndian.AppendUint64(nil, 42)
+	value := binary.BigEndian.AppendUint64(nil, 7)
+	if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, key, value); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stored.key, key) || !bytes.Equal(stored.value, value) {
+		t.Fatalf("stored %x=%x, want %x=%x", stored.key, stored.value, key, value)
 	}
 }
