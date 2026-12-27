@@ -3522,7 +3522,6 @@ fn encode_image(img: &image::DynamicImage, ext: &str) -> Option<Vec<u8>> {
 struct UploadResult {
     #[serde(skip_serializing_if = "String::is_empty")]
     name: String,
-    #[serde(skip_serializing_if = "is_zero_u32")]
     size: u32,
     #[serde(rename = "eTag", skip_serializing_if = "String::is_empty")]
     etag: String,
@@ -3530,10 +3529,6 @@ struct UploadResult {
     mime: String,
     #[serde(rename = "contentMd5", skip_serializing_if = "Option::is_none")]
     content_md5: Option<String>,
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
 }
 
 /// Bounds how long a client write waits for upload budget, whatever
@@ -6913,6 +6908,21 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn upload_result_includes_zero_size() {
+        let result = UploadResult {
+            name: String::new(),
+            size: 0,
+            etag: "00000000".into(),
+            mime: String::new(),
+            content_md5: None,
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"size": 0, "eTag": "00000000"})
+        );
+    }
 
     #[test]
     fn test_resize_image_by_one_side_keeps_the_ratio() {
