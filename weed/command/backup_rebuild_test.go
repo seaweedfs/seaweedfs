@@ -297,10 +297,42 @@ func TestBackupRebuildKeepsUnknownFiles(t *testing.T) {
 	if err, _ := backupFromLocation(address, dialOption, 1); err == nil {
 		t.Fatalf("rebuild over a directory with other files succeeded")
 	}
-	if !bytes.Equal(readBackupTestFile(t, filepath.Join(base+".rebuild", "keep")), []byte("keep")) {
-		t.Fatalf("a file the rebuild did not make was changed")
+	for _, name := range []string{"1.dat", "keep"} {
+		if !bytes.Equal(readBackupTestFile(t, filepath.Join(base+".rebuild", name)), []byte(name)) {
+			t.Fatalf("%s in the scratch directory was changed", name)
+		}
 	}
 	if !bytes.Equal(readBackupTestFile(t, base+".dat"), oldDat) {
 		t.Fatalf("a failed rebuild changed the local copy")
 	}
+}
+
+// A rebuild clears what an interrupted one left in its scratch directory.
+func TestBackupRebuildClearsInterruptedScratch(t *testing.T) {
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	base := setBackupTestFlags(t)
+	vs, address := startBackupTestVolumeServer(t)
+
+	vs.set(backupTestDat(t, 1, 6), false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+	if err := os.Mkdir(base+".rebuild", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"1.dat", "1.idx", "1.vif.tmp.123"} {
+		if err := os.WriteFile(filepath.Join(base+".rebuild", name), []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newDat := backupTestDat(t, 7, 2)
+	vs.set(newDat, false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if !bytes.Equal(readBackupTestFile(t, base+".dat"), newDat) {
+		t.Fatalf("rebuilt .dat differs from the source")
+	}
+	assertNoRebuildLeftovers(t, base)
 }

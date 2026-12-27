@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -226,8 +227,18 @@ func removeRebuildDir(dir, name string) error {
 	} else if !fi.IsDir() {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
-	for _, ext := range []string{".dat", ".idx", ".vif"} {
-		if err := os.Remove(filepath.Join(dir, name+ext)); err != nil && !os.IsNotExist(err) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if n != name+".dat" && n != name+".idx" && n != name+".vif" && !strings.HasPrefix(n, name+".vif.tmp.") {
+			return fmt.Errorf("%s holds %s, which a rebuild does not make", dir, n)
+		}
+	}
+	for _, e := range entries {
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
