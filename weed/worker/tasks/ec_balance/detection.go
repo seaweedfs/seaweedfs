@@ -3,6 +3,7 @@ package ec_balance
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -55,44 +56,53 @@ func Detection(
 		return nil, false, err
 	}
 
-	topo, nodeCount, volumeRatio := buildBalancerTopology(topoInfo, ecConfig, allowedCollections)
-	if nodeCount < ecConfig.MinServerCount {
-		glog.V(1).Infof("EC balance: only %d servers, need at least %d", nodeCount, ecConfig.MinServerCount)
-		return nil, false, nil
-	}
-
 	replicaPlacement := resolveReplicaPlacement(ecConfig, clusterInfo)
 
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
+	// Each disk type is balanced on its own, so a shard stays on the type it is
+	// on.
+	var moves []ecbalancer.Move
+	moveDiskType := make(map[ecbalancer.Move]string)
+	for _, diskType := range diskTypesToBalance(topoInfo, ecConfig.DiskType) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 		}
+
+		typeConfig := *ecConfig
+		typeConfig.DiskType = diskType
+		topo, nodeCount, volumeRatio := buildBalancerTopology(topoInfo, &typeConfig, allowedCollections)
+		if nodeCount < ecConfig.MinServerCount {
+			glog.V(1).Infof("EC balance: only %d %s servers, need at least %d", nodeCount, diskType, ecConfig.MinServerCount)
+			continue
+		}
+
+		typeMoves := ecbalancer.Plan(topo, ecbalancer.Options{
+			// "hdd" -> "" (HardDriveType), matching the topology's disk keys.
+			DiskType:           storagetypes.ToDiskType(diskType).String(),
+			ImbalanceThreshold: ecConfig.ImbalanceThreshold,
+			ReplicaPlacement:   replicaPlacement,
+			Ratio: func(collection string) (int, int) {
+				return resolveECRatio(clusterInfo, collection)
+			},
+			// Prefer each volume's own heartbeat-reported ratio over the collection
+			// default so a mixed-ratio collection is spread per volume; 0 defers to
+			// resolveECRatio (and is the always-0 OSS case).
+			VolumeRatio: volumeRatio,
+			// Move incrementally across detection cycles rather than draining a rack
+			// in one batch; the scheduler re-evaluates each cycle.
+			GlobalMaxMovesPerRack: globalMaxMovesPerRack(ecConfig, maxResults),
+			// Balance heterogeneous-capacity racks by fractional fullness.
+			GlobalUtilizationBased: true,
+			RackTotalCapRaised: func(collection string, vid uint32, rackCap, evenCap int) {
+				glog.Warningf("EC volume %d (collection %q): rack-total-cap raised to %d shards per rack, above the even %d: the racks lack room for an even spread", vid, collection, rackCap, evenCap)
+			},
+		})
+		for _, m := range typeMoves {
+			moveDiskType[m] = diskType
+		}
+		moves = append(moves, typeMoves...)
 	}
-
-	// Canonical disk type for placement/execution: "hdd" -> "" (HardDriveType),
-	// matching the topology's disk keys and the volume server's move RPCs.
-	normalizedDiskType := storagetypes.ToDiskType(ecConfig.DiskType).String()
-
-	moves := ecbalancer.Plan(topo, ecbalancer.Options{
-		DiskType:           normalizedDiskType,
-		ImbalanceThreshold: ecConfig.ImbalanceThreshold,
-		ReplicaPlacement:   replicaPlacement,
-		Ratio: func(collection string) (int, int) {
-			return resolveECRatio(clusterInfo, collection)
-		},
-		// Prefer each volume's own heartbeat-reported ratio over the collection
-		// default so a mixed-ratio collection is spread per volume; 0 defers to
-		// resolveECRatio (and is the always-0 OSS case).
-		VolumeRatio: volumeRatio,
-		// Move incrementally across detection cycles rather than draining a rack
-		// in one batch; the scheduler re-evaluates each cycle.
-		GlobalMaxMovesPerRack: globalMaxMovesPerRack(ecConfig, maxResults),
-		// Balance heterogeneous-capacity racks by fractional fullness.
-		GlobalUtilizationBased: true,
-		RackTotalCapRaised: func(collection string, vid uint32, rackCap, evenCap int) {
-			glog.Warningf("EC volume %d (collection %q): rack-total-cap raised to %d shards per rack, above the even %d: the racks lack room for an even spread", vid, collection, rackCap, evenCap)
-		},
-	})
 	if len(moves) == 0 {
 		return nil, false, nil
 	}
@@ -141,7 +151,7 @@ func Detection(
 				}},
 				TaskParams: &worker_pb.TaskParams_EcBalanceParams{
 					EcBalanceParams: &worker_pb.EcBalanceTaskParams{
-						DiskType:        normalizedDiskType,
+						DiskType:        moveDiskType[m],
 						DedupKeepNode:   m.KeepNode,
 						TimeoutSeconds:  600,
 						IoBytePerSecond: ecConfig.IoBytePerSecond,
@@ -153,6 +163,27 @@ func Detection(
 
 	glog.V(1).Infof("EC balance detection: %d moves proposed", len(results))
 	return results, hasMore, nil
+}
+
+// diskTypesToBalance is the configured disk type, or else every disk type that
+// holds EC shards.
+func diskTypesToBalance(topoInfo *master_pb.TopologyInfo, configured string) []string {
+	if configured != "" {
+		return []string{storagetypes.ToDiskType(configured).ReadableString()}
+	}
+	found := make(map[string]bool)
+	for _, dc := range topoInfo.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, dn := range rack.GetDataNodeInfos() {
+				for diskType, diskInfo := range dn.GetDiskInfos() {
+					if len(diskInfo.GetEcShardInfos()) > 0 {
+						found[storagetypes.ToDiskType(diskType).ReadableString()] = true
+					}
+				}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
 }
 
 // buildBalancerTopology builds an ecbalancer.Topology from the master topology,
