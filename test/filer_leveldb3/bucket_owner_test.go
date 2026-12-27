@@ -687,7 +687,9 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 		owner.stop(os.Kill)
 		cancel()
 		writing.Wait()
+		require.Empty(t, c.shard("one").TakenFrom, "it was handed over")
 		next, all := c.takenOver("one", owner), slices.Concat(answered...)
+		require.Equal(t, owner.address, c.shard("one").TakenFrom)
 		var lost []string
 		require.Eventually(t, func() bool {
 			lost = nil
@@ -703,8 +705,6 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 		require.Greater(t, len(all), 100)
 		require.Empty(t, lost)
 		there := slices.Sorted(maps.Keys(c.only(next).list(t, dir)))
-		c.startFiler(owner)
-		// a filer that is down holds the events of the others back for a while
 		for k, names := range heard {
 			var toldOf []string
 			if !assert.Eventually(t, func() bool {
@@ -713,9 +713,14 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 				slices.Sort(toldOf)
 				return slices.Equal(there, toldOf)
 			}, 20*time.Second, 200*time.Millisecond) {
-				t.Fatalf("subscriber of %s knows of %d files, there are %d", c.filers[k+1].name, len(toldOf), len(there))
+				missing := slices.DeleteFunc(slices.Clone(there), func(name string) bool { return slices.Contains(toldOf, name) })
+				extra := slices.DeleteFunc(toldOf, func(name string) bool { return slices.Contains(there, name) })
+				t.Fatalf("subscriber of %s does not know of %d of %d files, like %v, and knows of %d that are not there, like %v",
+					c.filers[k+1].name, len(missing), len(there), missing[:min(3, len(missing))], len(extra), extra[:min(3, len(extra))])
 			}
 		}
+		t.Logf("round %d: subscribers know of all %d files", round, len(there))
+		c.startFiler(owner)
 	}
 
 	c.awaitOwner("one", owner)
