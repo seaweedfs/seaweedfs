@@ -379,7 +379,7 @@ func (wfs *WFS) newExportedHandles() *exportedHandles {
 	}
 	h := newExportedHandles(owner, func(key, value []byte) error {
 		return wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: key, Value: value})
+			resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: key, Value: value, Directory: wfs.option.FilerMountRootPath})
 			if err != nil {
 				return err
 			}
@@ -390,7 +390,7 @@ func (wfs *WFS) newExportedHandles() *exportedHandles {
 		})
 	}, func(ctx context.Context, key []byte) (value []byte, err error) {
 		err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: key})
+			resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: key, Directory: wfs.option.FilerMountRootPath})
 			if err != nil {
 				return err
 			}
