@@ -551,6 +551,45 @@ func TestLifecycleDelete_NoncurrentExpiryKeepsCurrentNullVersion(t *testing.T) {
 	}
 }
 
+// The guard reads the pointer on the write owner: a newer version the owner
+// recorded but the gateway's filer has not seen yet makes the null noncurrent.
+func TestLifecycleDelete_NoncurrentNullGuardReadsOwnerPointer(t *testing.T) {
+	null := &filer_pb.Entry{
+		Name:       "obj",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 7},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 7}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+	}
+	local := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/obj":          proto.Clone(null).(*filer_pb.Entry),
+		"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	owner := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/obj": proto.Clone(null).(*filer_pb.Entry),
+		"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		}},
+	}}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, startFakeFiler(t, local))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       "obj",
+		VersionId:        "null",
+		ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+		ExpectedIdentity: computeEntryIdentity(null),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+	require.NotContains(t, owner.entries, "/buckets/b/obj")
+}
+
 func TestLifecycleDelete_ExpiredAttemptWritesNoMarker(t *testing.T) {
 	latest := &filer_pb.Entry{
 		Name:       "v_old",

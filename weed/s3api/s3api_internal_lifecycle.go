@@ -163,7 +163,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			req.ActionKind == s3_lifecycle_pb.ActionKind_NEWER_NONCURRENT {
 			isLatest, lookupErr := s3a.isCurrentLatestVersion(req.Bucket, req.ObjectPath, req.VersionId)
 			if lookupErr != nil {
-				if errors.Is(lookupErr, filer_pb.ErrNotFound) || errors.Is(lookupErr, ErrObjectNotFound) {
+				if isObjectEntryMiss(lookupErr) {
 					return noopResolved("NOT_FOUND"), nil
 				}
 				return retryLater("TRANSPORT_ERROR: latest-pointer lookup: " + lookupErr.Error()), nil
@@ -541,14 +541,10 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 // a noncurrent-kind dispatch can't safely distinguish current from
 // noncurrent and would risk deleting the live version. While the pointer
 // names no version, reads return the "null" object, so it is the latest.
+// The pointer commits on the object's write owner, so it is read there.
 func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string) (bool, error) {
-	versionsDir := s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
-	parent, name := path.Split(versionsDir)
-	parent = strings.TrimRight(parent, "/")
-	if parent == "" {
-		parent = "/"
-	}
-	entry, err := s3a.getEntry(parent, name)
+	normalized := s3_constants.NormalizeObjectKey(object)
+	entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, s3a.bucketDir(bucket), normalized+s3_constants.VersionsFolder)
 	if err != nil {
 		return false, err
 	}
