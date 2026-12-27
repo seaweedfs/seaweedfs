@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -443,6 +445,99 @@ func TestCompactionKeepsKeylessAndValuelessMessages(t *testing.T) {
 	want := []string{"0::keyless", "1:tombstone:", "2:json:" + string(jsonString), "4:k4:value-4"}
 	if !slices.Equal(got, want) {
 		t.Errorf("read %q, want %q", got, want)
+	}
+}
+
+// compactNames compacts the test partition of a topic of records with a name, after storing bytes
+// as the data of the messages from offset on, keyed k<offset>.
+func compactNames(t *testing.T, client listingFilerClient) error {
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: schema.TypeString}}}
+	recordType = schema.NewRecordTypeBuilder(recordType).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	return compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, recordType, &operation.StoragePreference{})
+}
+
+func (f *compactionFiler) putMessages(t *testing.T, offset int64, data ...[]byte) {
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).Add(time.Duration(offset) * time.Second)
+	var entries []*filer_pb.LogEntry
+	for i, value := range data {
+		entries = append(entries, &filer_pb.LogEntry{TsNs: start.UnixNano() + int64(i), Key: fmt.Appendf(nil, "k%d", offset+int64(i)), Data: value, Offset: offset + int64(i)})
+	}
+	f.putLogEntries(t, start, entries...)
+}
+
+func nameRecord(t *testing.T, name string) []byte {
+	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"name": {Kind: &schema_pb.Value_StringValue{StringValue: name}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A message parquet would lose, bytes that are not a record of the topic or a deletion, ends the
+// compaction there: its file and the later ones stay logs, where reads find them.
+func TestCompactionStopsAtWhatParquetWouldLose(t *testing.T) {
+	for name, message := range map[string][]byte{
+		"not a record":                  []byte("raw text"),
+		"parses as a record of another": {0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}, // a field "bob"
+		"a deletion":                    nil,
+	} {
+		f, client := newCompactionFiler(t)
+		f.putTopicConf(t)
+		f.putMessages(t, 0, nameRecord(t, "a"), nameRecord(t, "b"))
+		f.putMessages(t, 2, message)
+		f.putMessages(t, 3, nameRecord(t, "c"))
+
+		for run := range 2 {
+			err := compactNames(t, client)
+			if err == nil || !strings.Contains(err.Error(), "offset 2") {
+				t.Fatalf("%s, run %d: %v, want the message at offset 2", name, run, err)
+			}
+			files := f.parquetFiles()
+			if len(files) != 1 {
+				t.Fatalf("%s, run %d: %d parquet files, want 1", name, run, len(files))
+			}
+			var sources []string
+			if err := json.Unmarshal(files[0].Extended[mq.ExtendedAttrSources], &sources); err != nil || len(sources) != 1 {
+				t.Errorf("%s, run %d: parquet made from %v (%v), want the file of offsets 0 and 1", name, run, sources, err)
+			}
+		}
+	}
+}
+
+// A partition that cannot be compacted does not stop the next one.
+func TestCompactionGoesOnPastAFailedPartition(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	partitionDir := topic.PartitionDir(compactionTopic, compactionPartition)
+	versionDir, version := path.Split(path.Dir(partitionDir))
+	f.entries[versionDir+version] = &filer_pb.Entry{Name: version, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	for _, name := range []string{"0000-1260", path.Base(partitionDir)} {
+		f.entries[versionDir+version+"/"+name] = &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	}
+	// the first partition holds a log file whose chunk is gone
+	f.putMessages(t, 0, nameRecord(t, "lost"))
+	for key, entry := range f.entries {
+		if path.Dir(key) == partitionDir {
+			delete(f.entries, key)
+			delete(f.blobs, "/"+entry.Chunks[0].FileId)
+			f.entries[versionDir+version+"/0000-1260/"+entry.Name] = entry
+		}
+	}
+	f.putMessages(t, 1, nameRecord(t, "e"))
+
+	recordType := schema.NewRecordTypeBuilder(&schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: schema.TypeString}}}).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	err := CompactTopicPartitions(client, compactionTopic, 0, recordType, &operation.StoragePreference{})
+	if err == nil || !strings.Contains(err.Error(), "0000-1260") {
+		t.Errorf("error %v, want the first partition's", err)
+	}
+	if files := f.parquetFiles(); len(files) != 1 {
+		t.Errorf("%d parquet files, want the second partition's", len(files))
 	}
 }
 

@@ -90,6 +90,9 @@ func (c *commandMqTopicCompact) Do(args []string, commandEnv *CommandEnv, writer
 		// New flat schema format - use directly
 		recordType = topicConf.GetMessageRecordType()
 	}
+	if len(recordType.GetFields()) == 0 {
+		return fmt.Errorf("%s has no record type, so there are no columns to compact it into", t)
+	}
 	recordType = schema.NewRecordTypeBuilder(recordType).
 		WithField(logstore.SW_COLUMN_NAME_TS, schema.TypeInt64).
 		WithField(logstore.SW_COLUMN_NAME_KEY, schema.TypeBytes).

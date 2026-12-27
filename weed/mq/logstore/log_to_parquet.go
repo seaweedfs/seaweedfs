@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -38,20 +39,22 @@ func CompactTopicPartitions(filerClient filer_pb.FilerClient, t topic.Topic, tim
 		return fmt.Errorf("list topic files: %w", err)
 	}
 
-	// compact the partitions
+	// compact the partitions; one that fails does not stop the others
+	var failed []error
 	for _, topicVersion := range topicVersions {
 		partitions, err := collectTopicVersionsPartitions(filerClient, t, topicVersion)
 		if err != nil {
-			return fmt.Errorf("list partitions %s/%s/%s: %v", t.Namespace, t.Name, topicVersion, err)
+			failed = append(failed, fmt.Errorf("list partitions %s/%s/%s: %v", t.Namespace, t.Name, topicVersion, err))
+			continue
 		}
 		for _, partition := range partitions {
 			err := compactTopicPartition(filerClient, t, timeAgo, recordType, partition, preference)
 			if err != nil {
-				return fmt.Errorf("compact partition %s/%s/%s/%s: %v", t.Namespace, t.Name, topicVersion, partition, err)
+				failed = append(failed, fmt.Errorf("compact partition %s/%s/%s/%s: %w", t.Namespace, t.Name, topicVersion, partition, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func collectTopicVersions(filerClient filer_pb.FilerClient, t topic.Topic, timeAgo time.Duration) (partitionVersions []time.Time, err error) {
@@ -142,6 +145,20 @@ func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, parti
 	}
 
 	return nil
+}
+
+// lostInParquet is why a log file is not compacted: a message of it would not come back from parquet
+type lostInParquet string
+
+func (reason lostInParquet) Error() string { return string(reason) }
+
+// isRecordOf reports whether record holds a record of recordType. Other bytes can unmarshal too, as
+// unknown fields or as fields the topic does not have, and would be lost.
+func isRecordOf(record *schema_pb.RecordValue, recordType *schema_pb.RecordType) bool {
+	return len(record.ProtoReflect().GetUnknown()) == 0 && slices.ContainsFunc(recordType.Fields, func(field *schema_pb.Field) bool {
+		_, found := record.Fields[field.Name]
+		return found
+	})
 }
 
 // groupFilesBySize also keeps files that record no offsets apart from those that do,
@@ -279,24 +296,27 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	// offset reads deliver a file's rows as stored, and names sort out of offset order under clock skew
 	sources := slices.Clone(logFileGroups)
 	sortByOffset(sources)
+	var left error
+	converted := make(map[*filer_pb.Entry]bool)
 	for _, logFile := range sources {
 		var rows []parquet.Row
-		if err := IterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
+		var fileStartTsNs, fileStopTsNs int64
+		err := IterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
 
 			// Skip control entries without actual data (same logic as read operations)
 			if IsControlEntry(entry) {
 				return nil
 			}
-			// a schematized row has no column to hold a message without a value, so it is still left out
+			// a schematized row cannot tell a deletion, and without it the key's older value would stand
 			if !isSchemaless && len(entry.Data) == 0 {
-				return nil
+				return lostInParquet(fmt.Sprintf("offset %d deletes key %q", entry.Offset, entry.Key))
 			}
 
 			// timestamps are not ordered across reloads, so take the extremes, not the ends
-			if startTsNs == 0 || entry.TsNs < startTsNs {
-				startTsNs = entry.TsNs
+			if fileStartTsNs == 0 || entry.TsNs < fileStartTsNs {
+				fileStartTsNs = entry.TsNs
 			}
-			stopTsNs = max(stopTsNs, entry.TsNs)
+			fileStopTsNs = max(fileStopTsNs, entry.TsNs)
 
 			// write to parquet file
 			rowBuilder.Reset()
@@ -313,13 +333,8 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 				}
 			} else {
 				// For schematized topics, unmarshal entry.Data as RecordValue
-				if err := proto.Unmarshal(entry.Data, record); err != nil {
-					return fmt.Errorf("unmarshal record value: %w", err)
-				}
-
-				// Initialize Fields map if nil (prevents nil map assignment panic)
-				if record.Fields == nil {
-					record.Fields = make(map[string]*schema_pb.Value)
+				if err := proto.Unmarshal(entry.Data, record); err != nil || !isRecordOf(record, recordType) {
+					return lostInParquet(fmt.Sprintf("offset %d is not a record of the topic's schema", entry.Offset))
 				}
 			}
 
@@ -351,7 +366,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 			}
 
 			if err := schema.AddRecordValue(rowBuilder, recordType, parquetLevels, record); err != nil {
-				return fmt.Errorf("add record value: %w", err)
+				return lostInParquet(fmt.Sprintf("offset %d: %v", entry.Offset, err))
 			}
 
 			// Build row and normalize any nil ByteArray values to empty slices
@@ -368,7 +383,14 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 
 			return nil
 
-		}); err != nil {
+		})
+		var reason lostInParquet
+		if errors.As(err, &reason) {
+			// the later files stay logs too: reads take parquet only below the first log file
+			left = fmt.Errorf("left %s and the files after it as logs: %w", logFile.Name, reason)
+			break
+		}
+		if err != nil {
 			return fmt.Errorf("iterate log entry %v/%v: %w", partitionDir, logFile.Name, err)
 		}
 
@@ -378,7 +400,19 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 		if _, err := writer.WriteRows(rows); err != nil {
 			return fmt.Errorf("write rows: %w", err)
 		}
+		converted[logFile] = true
+		if startTsNs == 0 || fileStartTsNs != 0 && fileStartTsNs < startTsNs {
+			startTsNs = fileStartTsNs
+		}
+		stopTsNs = max(stopTsNs, fileStopTsNs)
 	}
+
+	// the parquet file stands for the converted files alone
+	logFileGroups = slices.DeleteFunc(slices.Clone(logFileGroups), func(logFile *filer_pb.Entry) bool { return !converted[logFile] })
+	if len(logFileGroups) == 0 {
+		return left
+	}
+	minOffset, maxOffset, hasOffsets = sourcesOffsetRange(logFileGroups)
 
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("close writer: %w", err)
@@ -406,7 +440,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 		return fmt.Errorf("save parquet file %s: %v", parquetFileName, err)
 	}
 
-	return nil
+	return left
 
 }
 
