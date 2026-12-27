@@ -246,7 +246,7 @@ public class SeaweedFileSystemStore {
         }
 
         FilerProto.Entry.Builder entry = existingEntry.toBuilder().clearContent();
-        entry.getAttributesBuilder().setMtime(System.currentTimeMillis() / 1000L);
+        entry.getAttributesBuilder().setMtime(System.currentTimeMillis() / 1000L).setMtimeNs(0);
 
         // content the filer keeps in the entry moves into the first chunk, as far as the file goes
         long size = SeaweedRead.fileSize(existingEntry);
