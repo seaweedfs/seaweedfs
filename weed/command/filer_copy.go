@@ -355,9 +355,12 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 
 	var chunks []*filer_pb.FileChunk
 
+	if task.fileMode.IsRegular() {
+		mimeType = detectMimeType(f)
+	}
+
 	if task.fileMode&os.ModeDir == 0 && task.fileSize > 0 {
 
-		mimeType = detectMimeType(f)
 		data, err := io.ReadAll(f)
 		if err != nil {
 			return err
