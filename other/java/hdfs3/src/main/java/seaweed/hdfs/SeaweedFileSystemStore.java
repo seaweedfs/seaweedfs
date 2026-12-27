@@ -4,6 +4,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSInputStream;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.ParentNotDirectoryException;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -65,16 +66,27 @@ public class SeaweedFileSystemStore {
     }
 
     public boolean createDirectory(final Path path, UserGroupInformation currentUser,
-            final FsPermission permission, final FsPermission umask) {
+            final FsPermission permission, final FsPermission umask) throws IOException {
 
         LOG.debug("createDirectory path: {} permission: {} umask: {}",
                 path,
                 permission,
                 umask);
 
+        // the filer would turn a file above the path into a folder
+        for (Path parent = path.getParent(); parent != null && !parent.isRoot(); parent = parent.getParent()) {
+            FilerProto.Entry entry = lookupEntry(parent);
+            if (entry != null) {
+                if (!entry.getIsDirectory()) {
+                    throw new ParentNotDirectoryException(parent + " is not a directory");
+                }
+                break;
+            }
+        }
+
         return filerClient.mkdirs(
                 path.toUri().getPath(),
-                permissionToMode(permission, true),
+                permissionToMode(permission.applyUMask(umask), true),
                 currentUser.getUserName(),
                 currentUser.getGroupNames());
     }
