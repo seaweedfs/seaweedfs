@@ -276,6 +276,14 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 	}
 
 	var movedLock sync.Mutex
+	var notMoved []error // guarded by movedLock
+	fail := func(format string, a ...any) {
+		err := fmt.Errorf(format, a...)
+		fmt.Fprintln(writer, err)
+		movedLock.Lock()
+		defer movedLock.Unlock()
+		notMoved = append(notMoved, err)
+	}
 
 	c.queues = make(map[pb.ServerAddress]chan volumeTierMoveJob)
 	for _, dst := range allLocations {
@@ -284,13 +292,13 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 	wait := startTierMoveWorkers(allLocations, c.queues, opts.ParallelLimit, c.Lock, func(dst location, job volumeTierMoveJob) {
 		locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(job.vid))
 		if !found {
-			fmt.Fprintf(writer, "volume %d not found\n", job.vid)
+			fail("volume %d not found", job.vid)
 			return
 		}
 		// a replica that came or went while the move waited in the queue was not
 		// reconciled, and the move would delete it or move without it
 		if now := locationUrls(locations); !slices.Equal(now, job.reconciled) {
-			fmt.Fprintf(writer, "volume %d not moved, its replicas changed while it waited: reconciled %v, now %v\n", job.vid, job.reconciled, now)
+			fail("volume %d not moved, its replicas changed while it waited: reconciled %v, now %v", job.vid, job.reconciled, now)
 			return
 		}
 
@@ -302,11 +310,11 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 
 		if opts.Apply {
 			if ctx.Err() != nil {
-				fmt.Fprintf(writer, "volume %d not moved: %v\n", job.vid, ctx.Err())
+				fail("volume %d not moved: %w", job.vid, ctx.Err())
 				return
 			}
 			if err := c.doMoveOneVolume(ctx, commandEnv, writer, job.vid, opts.ToDiskType, opts.ToDataCenter, locations, job.src, dst, opts.IoBytePerSecond, &opts.ToReplication, job.alreadyPlaced); err != nil {
-				fmt.Fprintf(writer, "move volume %d %s => %s: %v\n", job.vid, job.src, dst.dataNode.Id, err)
+				fail("move volume %d %s => %s: %w", job.vid, job.src, dst.dataNode.Id, err)
 			} else {
 				movedLock.Lock()
 				moved = append(moved, job.vid)
@@ -321,7 +329,7 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 		}
 		collection := volumeIdToCollection[vid]
 		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, opts.ToDiskType, opts.ToDataCenter, allLocations, volumeReplicas[uint32(vid)], opts.ToReplication, opts.Apply); err != nil {
-			fmt.Fprintf(writer, "tier move volume %d: %v\n", vid, err)
+			fail("tier move volume %d: %w", vid, err)
 		}
 		allLocations = rotateDataNodes(allLocations)
 	}
@@ -331,7 +339,10 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 
 	wait()
 
-	return moved, nil
+	if !opts.Apply {
+		return moved, nil
+	}
+	return moved, errors.Join(append(notMoved, ctx.Err())...)
 }
 
 // startTierMoveWorkers starts one worker per destination. Each move takes its
@@ -578,7 +589,7 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 	}
 
 	if !hasFoundTarget {
-		fmt.Fprintf(writer, "can not find disk type %s%s for volume %d\n", toDiskType.ReadableString(), dataCenterSuffix(toDataCenter), vid)
+		return fmt.Errorf("can not find disk type %s%s", toDiskType.ReadableString(), dataCenterSuffix(toDataCenter))
 	}
 
 	return nil
