@@ -25,6 +25,7 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 		"GetFilerConfiguration":  reflect.TypeOf((*filer_pb.GetFilerConfigurationRequest)(nil)),
 	}
 	explicitlyRefusedUnary := map[string]bool{
+		"LinkEntry":                       true,
 		"ObjectTransaction":               true,
 		"ObjectTransactionBatch":          true,
 		"CollectionList":                  true,

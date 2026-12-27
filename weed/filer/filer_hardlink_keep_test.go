@@ -39,7 +39,7 @@ func requireNewerFile(t *testing.T, entry *Entry) {
 }
 
 func TestNameAddedOrMovedKeepsTheFile(t *testing.T) {
-	added, moved := WithAddedLink(context.Background()), WithMovedLink(context.Background(), "/old")
+	added, moved := WithAddedLink(context.Background(), false), WithMovedLink(context.Background(), "/old")
 	for _, test := range []struct {
 		name  string
 		ctx   context.Context
@@ -86,7 +86,7 @@ func TestNameAddedBringsItsCtime(t *testing.T) {
 	linked := newerTime.Add(time.Minute)
 	name := linkName(id, "/d/z", 3)
 	name.Attr.Ctime = linked
-	require.NoError(t, wrapper.InsertEntry(WithAddedLink(context.Background()), name))
+	require.NoError(t, wrapper.InsertEntry(WithAddedLink(context.Background(), false), name))
 	requireNewerFile(t, name)
 	entry, err := wrapper.FindEntry(context.Background(), "/d/x")
 	require.NoError(t, err)
@@ -119,14 +119,14 @@ func TestNameAddedToAFileWithoutARecordOrInode(t *testing.T) {
 	wrapper := countingWrapper(store)
 	name := newerFile(id, 3)
 	name.FullPath = "/d/z"
-	require.NoError(t, wrapper.InsertEntry(WithAddedLink(context.Background()), name))
+	require.NoError(t, wrapper.InsertEntry(WithAddedLink(context.Background(), false), name))
 	require.EqualValues(t, 77, name.Inode)
 	require.Equal(t, linkedChunk, name.GetChunks()[0].GetFileIdString())
 
 	delete(store.kv, string(id))
 	name = newerFile(id, 3)
 	name.FullPath = "/d/w"
-	require.NoError(t, wrapper.InsertEntry(WithAddedLink(context.Background()), name))
+	require.NoError(t, wrapper.InsertEntry(WithAddedLink(context.Background(), false), name))
 	requireNewerFile(t, name)
 	entry, err := wrapper.FindEntry(context.Background(), "/d/y")
 	require.NoError(t, err)
@@ -147,9 +147,9 @@ func TestEntryStoredAsSent(t *testing.T) {
 		wantOld bool
 	}{
 		{"a write", context.Background(), true, nil, true},
-		{"a copy", WithAddedLink(context.Background()), false, nil, true},
+		{"a copy", WithAddedLink(context.Background(), false), false, nil, true},
 		{"moved, with a remote object", WithMovedLink(context.Background(), "/old"), true, remote, true},
-		{"added, with a remote object", WithAddedLink(context.Background()), true, remote, false},
+		{"added, with a remote object", WithAddedLink(context.Background(), false), true, remote, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := newStubFilerStore()
@@ -185,7 +185,7 @@ func TestNameAddedAgainAfterAnotherFilerWroteTheFile(t *testing.T) {
 	})
 
 	name := linkName(id, "/d/z", 3)
-	require.NoError(t, here.InsertEntry(WithAddedLink(context.Background()), name))
+	require.NoError(t, here.InsertEntry(WithAddedLink(context.Background(), false), name))
 	require.True(t, *written)
 	requireNewerFile(t, name)
 	entry, err := here.FindEntry(context.Background(), "/d/x")
@@ -207,7 +207,7 @@ func TestNameAddedAgainAfterAnotherFilerDeletedTheFile(t *testing.T) {
 	})
 
 	name := linkName(id, "/d/z", 2)
-	require.NoError(t, here.InsertEntry(WithAddedLink(context.Background()), name))
+	require.NoError(t, here.InsertEntry(WithAddedLink(context.Background(), false), name))
 	require.True(t, *deleted)
 	stored, err := here.FindEntry(context.Background(), "/d/z")
 	require.NoError(t, err)

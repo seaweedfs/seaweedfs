@@ -21,6 +21,11 @@ func OfEveryFiler(capability string) string {
 	return "every-filer:" + capability
 }
 
+// CapabilityLinkEntry is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it has LinkEntry and checks
+// link_must_exist of a CreateEntry.
+const CapabilityLinkEntry = "link-entry"
+
 // CapabilityRenameNoReplace is the capability a filer reports in
 // GetFilerConfigurationResponse.capabilities when StreamRenameEntry checks
 // fail_if_target_exists and says so in fail_if_target_exists_checked. An older
