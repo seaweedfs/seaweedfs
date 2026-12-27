@@ -229,3 +229,31 @@ func TestBackupRebuildDropsMarkersOfOldCopy(t *testing.T) {
 		t.Fatalf("backup after the rebuild: %v", err)
 	}
 }
+
+// A crash after a rebuild commits but before the old copy's quarantine is
+// removed leaves it on the new copy; the next run copies the volume again.
+func TestBackupRebuildsQuarantinedCopy(t *testing.T) {
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	base := setBackupTestFlags(t)
+	vs, address := startBackupTestVolumeServer(t)
+
+	dat := backupTestDat(t, 1, 6)
+	vs.set(dat, false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+	if err := os.WriteFile(base+".unavailable", []byte("unverified"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("backup of a quarantined copy: %v", err)
+	}
+	if _, err := os.Stat(base + ".unavailable"); !os.IsNotExist(err) {
+		t.Fatalf(".unavailable is left: %v", err)
+	}
+	if !bytes.Equal(readBackupTestFile(t, base+".dat"), dat) {
+		t.Fatalf("copied .dat differs from the source")
+	}
+	assertNoRebuildLeftovers(t, base)
+}

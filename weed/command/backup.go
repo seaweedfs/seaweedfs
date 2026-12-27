@@ -145,8 +145,11 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 		return fmt.Errorf("creating or reading volume: %w", err), false
 	}
 
+	// A quarantined local copy is not trusted, so it is copied again in full.
+	rebuild := v.UnavailableError() != nil
+
 	// Handle compaction if needed
-	if v.SuperBlock.CompactionRevision < uint16(stats.CompactRevision) {
+	if !rebuild && v.SuperBlock.CompactionRevision < uint16(stats.CompactRevision) {
 		if err = v.CompactByIndex(nil); err != nil {
 			v.Close()
 			return fmt.Errorf("compacting volume: %w", err), false
@@ -165,7 +168,7 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 	datSize, _, _ := v.FileStat()
 
 	// If local volume is larger than remote, rebuild it
-	if datSize > stats.TailOffset {
+	if rebuild || datSize > stats.TailOffset {
 		err = rebuildVolume(v, volumeServer, grpcDialOption, replication, ttl, ver, uint16(stats.CompactRevision))
 	} else {
 		err = v.IncrementalBackup(volumeServer, grpcDialOption)

@@ -211,7 +211,7 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 		return err
 	}
 	// What describes the old pair stays until the commit is decided. A crash
-	// before it is gone keeps a quarantine on the new pair, which fails loudly.
+	// before it is gone keeps a quarantine on the new pair, so it is copied again.
 	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); os.IsNotExist(err) {
 		err = os.Remove(v.FileName(".vif"))
 		if err != nil && !os.IsNotExist(err) {
