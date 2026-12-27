@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -125,6 +126,21 @@ func (fs *FilerServer) takeOverBuckets(ctx context.Context) {
 // also what a copy that does not answer may have more of. The copies in silent
 // are not asked, and those that do not answer are added.
 func (fs *FilerServer) takeOver(ctx context.Context, shards []*master_pb.BucketShard, isPatient bool, silent map[string]bool) {
+	answers := fs.askCopies(ctx, shards, silent)
+	for _, shard := range shards {
+		best, upToDate, isSilent := bestCopy(shard, answers)
+		if best == "" || !fs.option.Host.Equals(pb.ServerAddress(best)) || isSilent && isPatient {
+			continue
+		}
+		if err := fs.changeOwner(ctx, shard, best, upToDate); err != nil {
+			glog.V(0).Infof("take over bucket %s from %s: %v", shard.Bucket, shard.Owner, err)
+		}
+	}
+}
+
+// askCopies returns the last records that the up-to-date copies have, by the
+// copy and the bucket.
+func (fs *FilerServer) askCopies(ctx context.Context, shards []*master_pb.BucketShard, silent map[string]bool) map[string]map[string]*filer_pb.BucketLogRecord {
 	asks := make(map[string][]string)
 	for _, shard := range shards {
 		for _, copied := range shard.UpToDate {
@@ -167,49 +183,153 @@ func (fs *FilerServer) takeOver(ctx context.Context, shards []*master_pb.BucketS
 		}()
 	}
 	asking.Wait()
+	return answers
+}
 
-	for _, shard := range shards {
-		best, upToDate, isSilent := "", []string(nil), false
-		for _, copied := range shard.UpToDate {
-			answer, answered := answers[copied]
-			last := answer[shard.Bucket]
-			isSilent = isSilent || !answered
-			if last == nil {
-				continue
-			}
-			upToDate = append(upToDate, copied)
-			if best == "" || isAhead(last, answers[best][shard.Bucket]) {
-				best = copied
-			}
-		}
-		if best == "" || !fs.option.Host.Equals(pb.ServerAddress(best)) || isSilent && isPatient {
+func bestCopy(shard *master_pb.BucketShard, answers map[string]map[string]*filer_pb.BucketLogRecord) (best string, upToDate []string, isSilent bool) {
+	for _, copied := range shard.UpToDate {
+		answer, answered := answers[copied]
+		last := answer[shard.Bucket]
+		isSilent = isSilent || !answered
+		if last == nil {
 			continue
 		}
-		next := &master_pb.BucketShard{Bucket: shard.Bucket, Version: shard.Version, Owner: best, Home: shard.Home,
-			UpToDate: slices.DeleteFunc(upToDate, func(f string) bool { return f == best })}
-		for _, copied := range append([]string{shard.Owner}, shard.Copies...) {
-			if copied != best {
-				next.Copies = append(next.Copies, copied)
-			}
-		}
-		if next.Home == "" {
-			next.Home = shard.Owner
-		} else if next.Home == best {
-			next.Home = ""
-		}
-		updateCtx, cancel := context.WithTimeout(ctx, bucketLeaseRenewTimeout)
-		err := fs.filer.MasterClient.WithClient(updateCtx, false, func(client master_pb.SeaweedClient) error {
-			resp, err := client.UpdateBucketShard(updateCtx, &master_pb.UpdateBucketShardRequest{FilerGroup: fs.option.FilerGroup, Shard: next, Filer: string(fs.option.Host)})
-			if err == nil && !resp.Conflict {
-				glog.V(0).Infof("took over bucket %s from %s at %d", shard.Bucket, shard.Owner, answers[best][shard.Bucket].Position)
-			}
-			return err
-		})
-		cancel()
-		if err != nil {
-			glog.V(0).Infof("take over bucket %s from %s: %v", shard.Bucket, shard.Owner, err)
+		upToDate = append(upToDate, copied)
+		if best == "" || isAhead(last, answers[best][shard.Bucket]) {
+			best = copied
 		}
 	}
+	return best, upToDate, isSilent
+}
+
+// changeOwner has the owner before get the bucket back once it is up to date.
+func (fs *FilerServer) changeOwner(ctx context.Context, shard *master_pb.BucketShard, owner string, upToDate []string) error {
+	next := &master_pb.BucketShard{Bucket: shard.Bucket, Version: shard.Version, Owner: owner, Home: shard.Home,
+		UpToDate: slices.DeleteFunc(upToDate, func(f string) bool { return f == owner })}
+	for _, copied := range append([]string{shard.Owner}, shard.Copies...) {
+		if copied != owner {
+			next.Copies = append(next.Copies, copied)
+		}
+	}
+	if next.Home == "" {
+		next.Home = shard.Owner
+	} else if next.Home == owner {
+		next.Home = ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, bucketLeaseRenewTimeout)
+	defer cancel()
+	return fs.filer.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{FilerGroup: fs.option.FilerGroup, Shard: next, Filer: string(fs.option.Host)})
+		if err == nil && !resp.Conflict {
+			glog.V(0).Infof("%s took over bucket %s from %s", owner, shard.Bucket, shard.Owner)
+		}
+		return err
+	})
+}
+
+// compareOwn holds back the buckets that filer owns and that have up-to-date
+// copies. A power cut may have taken changes from it that they have.
+func (t *bucketShardTable) compareOwn(filer pb.ServerAddress) (found bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.compares = make(map[string]bool)
+	for bucket, shard := range t.shards {
+		if filer.Equals(pb.ServerAddress(shard.Owner)) && len(shard.UpToDate) > 0 {
+			t.compares[bucket] = true
+		}
+	}
+	return len(t.compares) > 0
+}
+
+// toCompare returns what is left of them, without those that filer has lost.
+func (t *bucketShardTable) toCompare(filer pb.ServerAddress) (shards []*master_pb.BucketShard) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for bucket := range t.compares {
+		if shard := t.shards[bucket]; shard != nil && filer.Equals(pb.ServerAddress(shard.Owner)) {
+			shards = append(shards, shard)
+		} else {
+			delete(t.compares, bucket)
+		}
+	}
+	return shards
+}
+
+func (t *bucketShardTable) isCompared(bucket string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.compares, bucket)
+}
+
+// compareBuckets begins to serve the buckets this filer owned when it started,
+// or gives them to a copy that has more.
+func (fs *FilerServer) compareBuckets(ctx context.Context) {
+	store := fs.bucketLogStore()
+	for began := time.Now(); ctx.Err() == nil; {
+		shards := fs.bucketShards.toCompare(fs.option.Host)
+		if len(shards) == 0 {
+			return
+		}
+		silent, isPatient := make(map[string]bool), time.Since(began) < failoverCopyWait
+		for batch := range slices.Chunk(shards, failoverBatch) {
+			answers := fs.askCopies(ctx, batch, silent)
+			var comparing sync.WaitGroup
+			slots := make(chan struct{}, concurrentHandovers)
+			for _, shard := range batch {
+				slots <- struct{}{}
+				comparing.Add(1)
+				go func() {
+					defer func() { <-slots; comparing.Done() }()
+					if err := fs.compareBucket(ctx, store, shard, answers, isPatient); err != nil {
+						glog.Warningf("bucket %s is not served yet: %v", shard.Bucket, err)
+					}
+				}()
+			}
+			comparing.Wait()
+		}
+		if err := fs.renewBucketLease(ctx); err != nil {
+			glog.V(1).Infof("renew bucket lease: %v", err)
+		}
+		if len(fs.bucketShards.toCompare(fs.option.Host)) == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(bucketCopiesInterval):
+		}
+	}
+}
+
+func (fs *FilerServer) compareBucket(ctx context.Context, store bucketLogStore, shard *master_pb.BucketShard, answers map[string]map[string]*filer_pb.BucketLogRecord, isPatient bool) error {
+	best, upToDate, isSilent := bestCopy(shard, answers)
+	if isSilent && isPatient {
+		return nil
+	}
+	if store == nil {
+		fs.bucketShards.isCompared(shard.Bucket)
+		return nil
+	}
+	db, err := store.BucketLog(shard.Bucket)
+	if err != nil {
+		return err
+	}
+	if best == "" {
+		// its copies were made from a log
+		if last, err := db.LastLog(); isSilent && (err != nil || last.Term == 0) {
+			return fmt.Errorf("its log is lost, and no copy of %v answers: %v", shard.UpToDate, err)
+		}
+		fs.bucketShards.isCompared(shard.Bucket)
+		return nil
+	}
+	lacks, err := db.Lacks(toLogRecord(answers[best][shard.Bucket]))
+	if err != nil {
+		return err
+	}
+	if !lacks {
+		fs.bucketShards.isCompared(shard.Bucket)
+		return nil
+	}
+	return fs.changeOwner(ctx, shard, best, upToDate)
 }
 
 func isAhead(a, b *filer_pb.BucketLogRecord) bool {

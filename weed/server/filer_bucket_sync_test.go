@@ -24,8 +24,12 @@ func TestAnswerWaitsForCopies(t *testing.T) {
 	master := &shardMaster{leaseMs: 10_000}
 	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
 	master.move(fs.option.Host, first, second)
-	master.upToDate = []string{string(first), string(second)}
 	fs.startBucketLease(fs.masterCtx)
+	master.mu.Lock()
+	master.upToDate = []string{string(first), string(second)}
+	master.version++
+	master.mu.Unlock()
+	require.NoError(t, fs.renewBucketLease(t.Context()))
 	c := &fs.bucketCopies
 	streams := map[pb.ServerAddress]*followStream{}
 	for _, copied := range []pb.ServerAddress{first, second} {
@@ -120,8 +124,12 @@ func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
 	master := &shardMaster{leaseMs: 60_000}
 	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
 	master.move(fs.option.Host, copied)
-	master.upToDate = []string{string(copied)}
 	fs.startBucketLease(fs.masterCtx)
+	master.mu.Lock()
+	master.upToDate = []string{string(copied)}
+	master.version++
+	master.mu.Unlock()
+	require.NoError(t, fs.renewBucketLease(t.Context()))
 	go fs.keepBucketCopies(fs.masterCtx)
 	named := func() []string {
 		master.mu.Lock()

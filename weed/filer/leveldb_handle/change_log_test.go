@@ -318,3 +318,42 @@ type keysOf map[string]bool
 
 func (k keysOf) Put(key, _ []byte) { k[string(key)] = true }
 func (k keysOf) Delete(key []byte) { delete(k, string(key)) }
+
+func TestLogLacksWhatOnlyACopyHas(t *testing.T) {
+	ctx, s := context.Background(), &Transactions{}
+	owner, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer owner.Close()
+	first := startLog(t, owner, 1)
+	behind, _ := copyOf(t, owner)
+	put(t, s, ctx, owner, "a", "1")
+	put(t, s, ctx, owner, "b", "1")
+	records := readLog(t, owner, first)
+	require.NoError(t, behind.ApplyLog(records[0], nil))
+	lacks := func(db *DB, record LogRecord) bool {
+		t.Helper()
+		lacks, err := db.Lacks(record)
+		require.NoError(t, err)
+		return lacks
+	}
+	require.False(t, lacks(owner, records[0]))
+	require.False(t, lacks(owner, records[1]))
+	require.False(t, lacks(behind, records[0]))
+	require.True(t, lacks(behind, records[1]))
+
+	behind.StartLog(1)
+	put(t, s, ctx, behind, "c", "1")
+	require.True(t, lacks(behind, records[1]), "a later change does not make up for it")
+	require.True(t, lacks(behind, LogRecord{Position: records[0].Position, Term: 2}))
+
+	require.NoError(t, owner.TrimLog(records[1].Position, math.MaxInt64))
+	require.False(t, lacks(owner, records[0]), "it was trimmed")
+
+	empty, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer empty.Close()
+	require.True(t, lacks(empty, records[1]))
+	empty.StartLog(1)
+	put(t, s, ctx, empty, "c", "1")
+	require.True(t, lacks(empty, records[1]))
+}

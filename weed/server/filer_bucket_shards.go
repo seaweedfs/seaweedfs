@@ -36,6 +36,7 @@ type bucketShardTable struct {
 	shards   map[string]*master_pb.BucketShard
 	starting map[string]*master_pb.BucketShard // not in shards yet
 	ready    []string                          // of starting
+	compares map[string]bool                   // own buckets that a copy may have more of
 	leaseEnd time.Time
 	lapsed   []string      // owners whose lease has run out
 	refused  bool          // the master has shards that this filer may not read
@@ -63,7 +64,7 @@ func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, lea
 func (t *bucketShardTable) isStarting(bucket string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.starting[bucket] != nil
+	return t.starting[bucket] != nil || t.compares[bucket]
 }
 
 func (t *bucketShardTable) hasLease() bool {
@@ -196,6 +197,9 @@ func (fs *FilerServer) startBucketLease(ctx context.Context) {
 			return
 		case <-time.After(time.Second):
 		}
+	}
+	if fs.bucketShards.compareOwn(fs.option.Host) {
+		go fs.compareBuckets(ctx)
 	}
 	go func() {
 		ticker := time.NewTicker(bucketLeaseRenewInterval)

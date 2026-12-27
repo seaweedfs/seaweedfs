@@ -199,11 +199,11 @@ func hasFiler(filers []string, filer pb.ServerAddress) bool {
 	return slices.ContainsFunc(filers, func(f string) bool { return filer.Equals(pb.ServerAddress(f)) })
 }
 
-// ownedShardFor returns the shard of a bucket this filer owns, nil if it does
+// ownedShardFor returns the shard of a bucket this filer serves, nil if it does
 // not, or if copy has none of the bucket.
 func (fs *FilerServer) ownedShardFor(bucket string, copy pb.ServerAddress) *master_pb.BucketShard {
 	shard, _, _ := fs.bucketShards.get(bucket)
-	if shard == nil || !fs.option.Host.Equals(pb.ServerAddress(shard.Owner)) || !hasFiler(shard.Copies, copy) {
+	if shard == nil || !fs.option.Host.Equals(pb.ServerAddress(shard.Owner)) || !hasFiler(shard.Copies, copy) || fs.bucketShards.isStarting(bucket) {
 		return nil
 	}
 	return shard
@@ -463,6 +463,9 @@ func (fs *FilerServer) keepBucketCopies(ctx context.Context) {
 			trimmedAt = time.Now()
 		}
 		for _, bucket := range fs.bucketCopies.names() {
+			if fs.bucketShards.isStarting(bucket) {
+				continue
+			}
 			err := fs.updateUpToDate(ctx, bucket)
 			if err == nil && isTrimming {
 				err = fs.trimBucketLog(store, bucket)

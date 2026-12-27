@@ -121,3 +121,88 @@ func TestCopyWithoutALeaseDoesNotAnswer(t *testing.T) {
 	require.NoError(t, fs.renewBucketLease(t.Context()))
 	require.NoError(t, ask())
 }
+
+func TestOwnerComparesItselfWithItsCopies(t *testing.T) {
+	master := &shardMaster{leaseMs: 60_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	filers := make([]*FilerServer, 3)
+	for i := range filers {
+		filers[i] = newShardTestFilerOn(t, address, newLevelDB3Store(t))
+		filers[i].option.Host = pb.ServerAddress(strings.Replace(string(filers[i].option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
+	}
+	before, owner, copied := filers[0], filers[1], filers[2]
+	create := func(ctx context.Context, fs *FilerServer, name string) error {
+		return pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/buckets/b", SkipCheckParentDirectory: true, Entry: &filer_pb.Entry{Name: name, Attributes: raceFileAttributes()}})
+			return err
+		})
+	}
+	master.move(before.option.Host, copied.option.Host)
+	for _, fs := range []*FilerServer{before, copied} {
+		fs.startBucketLease(fs.masterCtx)
+		go fs.keepBucketCopies(fs.masterCtx)
+	}
+	go copied.followBucketOwners(copied.masterCtx)
+	require.NoError(t, create(t.Context(), before, "kept"))
+	require.Eventually(t, func() bool { return master.isUpToDate(copied) }, 20*time.Second, 20*time.Millisecond)
+	require.NoError(t, create(t.Context(), before, "answered"))
+	require.Eventually(t, func() bool { return len(bucketContents(t, copied)) == len(bucketContents(t, before)) }, 5*time.Second, 20*time.Millisecond)
+
+	// the owner starts again with an empty disk, while its copy does not answer
+	copied.isLeaving.Store(true)
+	master.mu.Lock()
+	master.owner = string(owner.option.Host)
+	master.version++
+	master.mu.Unlock()
+	require.NoError(t, copied.renewBucketLease(t.Context()))
+	owner.startBucketLease(owner.masterCtx)
+	go owner.keepBucketCopies(owner.masterCtx)
+	require.True(t, owner.bucketShards.isStarting("b"))
+	require.Nil(t, owner.ownedShardFor("b", copied.option.Host), "the copy must not start over")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.Error(t, create(ctx, owner, "too early"))
+	shard, _, _ := owner.bucketShards.get("b")
+	require.ErrorContains(t, owner.compareBucket(t.Context(), owner.bucketLogStore(), shard, nil, false), "its log is lost")
+	require.True(t, owner.bucketShards.isStarting("b"))
+
+	copied.isLeaving.Store(false)
+	go owner.followBucketOwners(owner.masterCtx)
+	require.NoError(t, create(t.Context(), owner, "after"), "waits for the owner that is ahead")
+	master.mu.Lock()
+	require.Equal(t, string(copied.option.Host), master.owner)
+	require.Equal(t, string(owner.option.Host), master.home)
+	master.mu.Unlock()
+	want := bucketContents(t, copied)
+	require.Len(t, want, 4, "three files, and when the log began")
+	require.Eventually(t, func() bool { return master.isUpToDate(owner) }, 20*time.Second, 20*time.Millisecond)
+	require.Equal(t, want, bucketContents(t, owner))
+	require.False(t, owner.bucketShards.isStarting("b"))
+}
+
+func TestOwnerWithAllThatItsCopiesHaveGoesOn(t *testing.T) {
+	master := &shardMaster{leaseMs: 60_000}
+	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+	copied := pb.ServerAddress("127.0.0.1:2.1")
+	master.move(fs.option.Host, copied)
+	master.mu.Lock()
+	master.upToDate = []string{string(copied)}
+	master.mu.Unlock()
+	fs.startBucketLease(fs.masterCtx)
+	shard, _, _ := fs.bucketShards.get("b")
+	db, err := fs.bucketLogStore().BucketLog("b")
+	require.NoError(t, err)
+	require.NoError(t, fs.bucketLogStore().Write(t.Context(), db, [][]byte{[]byte("k")}, [][]byte{[]byte("v")}))
+	last, err := db.LastLog()
+	require.NoError(t, err)
+
+	require.NoError(t, fs.compareBucket(t.Context(), fs.bucketLogStore(), shard, nil, true))
+	require.True(t, fs.bucketShards.isStarting("b"), "the copy may still answer")
+	answers := map[string]map[string]*filer_pb.BucketLogRecord{string(copied): {"b": toBucketLogRecord(last)}}
+	require.NoError(t, fs.compareBucket(t.Context(), fs.bucketLogStore(), shard, answers, true))
+	require.False(t, fs.bucketShards.isStarting("b"))
+
+	require.True(t, fs.bucketShards.compareOwn(fs.option.Host))
+	require.NoError(t, fs.compareBucket(t.Context(), fs.bucketLogStore(), shard, nil, false))
+	require.False(t, fs.bucketShards.isStarting("b"), "a copy that is gone does not hold it up for ever")
+}
