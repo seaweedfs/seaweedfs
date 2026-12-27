@@ -419,12 +419,13 @@ func plainReplicaVolumes(topoInfo *master_pb.TopologyInfo) map[ecVolumeKey]bool 
 // type. A plan for one type does not see the copies on another, and a shard
 // delete removes every copy on a server, so these volumes are left as they are.
 func multiDiskTypeEcVolumes(topoInfo *master_pb.TopologyInfo) map[ecVolumeKey]bool {
-	seenOn := make(map[ecVolumeKey]string)
+	seenOn := make(map[ecVolumeKey]storagetypes.DiskType)
 	multi := make(map[ecVolumeKey]bool)
 	for _, dc := range topoInfo.GetDataCenterInfos() {
 		for _, rack := range dc.GetRackInfos() {
 			for _, dn := range rack.GetDataNodeInfos() {
-				for diskType, diskInfo := range dn.GetDiskInfos() {
+				for name, diskInfo := range dn.GetDiskInfos() {
+					diskType := storagetypes.ToDiskType(name)
 					for _, eci := range diskInfo.GetEcShardInfos() {
 						k := ecVolumeKey{eci.Collection, eci.Id}
 						if other, ok := seenOn[k]; ok && other != diskType {
