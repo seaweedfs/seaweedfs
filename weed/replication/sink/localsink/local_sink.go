@@ -362,7 +362,12 @@ func (localsink *LocalSink) removeReplacedLink(key string) error {
 		return err
 	}
 	defer root.Close()
-	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
+	rel = localsink.resolveInsideDir(rel)
+	if util.ToShortFileName(rel) != rel {
+		// no file is written under a name this long, and its short name may
+		// belong to another entry
+		return nil
+	}
 	info, err := root.Lstat(rel)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil

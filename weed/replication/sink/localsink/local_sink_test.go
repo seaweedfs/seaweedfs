@@ -214,14 +214,16 @@ func TestLocalSinkFolderReplacesLink(t *testing.T) {
 		t.Fatalf("run-005/model = %q, %v, want it untouched", got, err)
 	}
 
+	// a folder named too long to keep leaves its short name to the entry with that name
 	long := filepath.Join(sink.Dir, strings.Repeat("l", 300))
-	if err := sink.CreateEntry(long, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "run-005"}}, nil); err != nil {
+	short := util.ToShortFileName(long)
+	if err := sink.CreateEntry(short, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "run-005"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := sink.CreateEntry(long, folder, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(util.ToShortFileName(long)); !os.IsNotExist(err) {
-		t.Fatalf("long link after the folder: %v, want it removed", err)
+	if _, err := os.Lstat(short); err != nil {
+		t.Fatalf("link %s after the long folder: %v, want it kept", filepath.Base(short), err)
 	}
 }
