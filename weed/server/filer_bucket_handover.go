@@ -204,8 +204,22 @@ func (fs *FilerServer) handOver(ctx context.Context, bucket string, to pb.Server
 			now, _, _ := fs.bucketShards.get(bucket)
 			return !fs.option.Host.Equals(pb.ServerAddress(now.GetOwner()))
 		})
+		fs.bucketCopies.refuseCopies(bucket)
 		glog.V(0).Infof("bucket %s has gone to %s", bucket, to)
 		return nil
+	}
+}
+
+// refuseCopies has the copies look for the new owner at once. What it changes
+// before they follow is lost if it dies.
+func (c *bucketCopies) refuseCopies(bucket string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for s := range c.streams {
+		if _, follows := s.sent[bucket]; follows {
+			s.pending[bucket] = true
+			s.notify()
+		}
 	}
 }
 
