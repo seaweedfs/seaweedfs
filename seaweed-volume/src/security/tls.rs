@@ -636,10 +636,17 @@ pub(crate) fn parse_common_name(cert: &CertificateDer<'_>) -> Result<String, Tls
 fn server_identities(
     cert: &CertificateDer<'_>,
 ) -> Result<(Vec<String>, Vec<String>), TlsPolicyError> {
-    let mut names = vec![parse_common_name(cert)?];
-    let mut uris = Vec::new();
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| TlsPolicyError(format!("parse X.509 certificate failed: {}", e)))?;
+    // Go's Subject.CommonName holds the last CN of the subject.
+    let common_name = certificate
+        .subject()
+        .iter_common_name()
+        .filter_map(|common_name| common_name.as_str().ok())
+        .last()
+        .unwrap_or_default();
+    let mut names = vec![common_name.to_string()];
+    let mut uris = Vec::new();
     if let Ok(Some(san)) = certificate.subject_alternative_name() {
         for name in &san.value.general_names {
             match name {
@@ -718,6 +725,7 @@ mod tests {
         GrpcServerAuthPolicy, ReloadableCert, TlsPolicy, build_crypto_provider_for,
         build_grpc_server_verifier, build_rustls_server_config, build_supported_versions,
         common_name_is_allowed, install_default_crypto_provider, parse_cipher_suites, reload_all,
+        server_identities,
     };
     use crate::server::grpc_client::tests::{CA_PEM, COMPONENT_CERT_PEM};
     use rustls::crypto::aws_lc_rs;
@@ -953,6 +961,13 @@ mod tests {
         assert!(err.0.contains("master_allowed_server_commonnames is set"));
         unapplied.allowed_common_names = "master01.dev".into();
         assert!(accepts(CA_PEM, &unapplied, "127.0.0.1"));
+    }
+
+    #[test]
+    fn test_server_identity_uses_the_last_common_name() {
+        const TWO_CN_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBpjCCAU2gAwIBAgIUWUgoi3RI9VxYnXr/TjJLYddd+9gwCgYIKoZIzj0EAwIw\nKDEPMA0GA1UEAwwGbGVnYWN5MRUwEwYDVQQDDAxtYXN0ZXIwMS5kZXYwIBcNMjYx\nMjI3MTcxOTI1WhgPMjEyNjEyMDMxNzE5MjVaMCgxDzANBgNVBAMMBmxlZ2FjeTEV\nMBMGA1UEAwwMbWFzdGVyMDEuZGV2MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nVSXMsHoCDv1jAwtlQwHBOqB4PsdCpAuA7GsnVJT6xq/lXAc5cJ/Ji7zAXi2GMe61\nEOgDKTpoYDpm3MHZAdQoWqNTMFEwHQYDVR0OBBYEFOqyu0yrywWwcwvo/fYVt8cx\n7CINMB8GA1UdIwQYMBaAFOqyu0yrywWwcwvo/fYVt8cx7CINMA8GA1UdEwEB/wQF\nMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIhAPPry63ccT/QHTrjl0mSP2xucxd2YyBU\nGYNqRvsxNSsjAh8tGGmoEjqWR1b/7Laf0Ojp+7go5Grs6Oig27TmIus2\n-----END CERTIFICATE-----\n";
+        let cert = CertificateDer::from(leaf_der(TWO_CN_PEM));
+        assert_eq!(server_identities(&cert).unwrap().0, vec!["master01.dev"]);
     }
 
     fn leaf_der(pem: &str) -> Vec<u8> {
