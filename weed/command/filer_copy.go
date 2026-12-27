@@ -135,12 +135,12 @@ func runCopy(cmd *Command, args []string) bool {
 	copyOptions.masters = masters
 	copyOptions.cipher = cipher
 
-	ttl, err := needle.ReadTTL(*copyOptions.ttl)
+	ttlSec, err := needle.ReadTTLSeconds(*copyOptions.ttl)
 	if err != nil {
 		fmt.Printf("parsing ttl %s: %v\n", *copyOptions.ttl, err)
 		return false
 	}
-	copyOptions.ttlSec = int32(ttl.Minutes()) * 60
+	copyOptions.ttlSec = ttlSec
 
 	if *cmdFilerCopy.IsDebug {
 		grace.SetupProfiling("filer.copyOptions.cpu.pprof", "filer.copyOptions.mem.pprof")
