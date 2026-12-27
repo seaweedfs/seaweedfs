@@ -361,7 +361,7 @@ func (localsink *LocalSink) removeReplacedLink(key string) error {
 		return err
 	}
 	defer root.Close()
-	rel = localsink.resolveInsideDir(rel)
+	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
 	if info, statErr := root.Lstat(rel); statErr != nil || info.Mode()&fs.ModeSymlink == 0 {
 		return nil
 	}

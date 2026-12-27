@@ -3,10 +3,12 @@ package localsink
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestLocalSinkSkipsRemoteOnlyFile(t *testing.T) {
@@ -210,5 +212,16 @@ func TestLocalSinkFolderReplacesLink(t *testing.T) {
 	}
 	if got, err := os.ReadFile(model); err != nil || string(got) != "old" {
 		t.Fatalf("run-005/model = %q, %v, want it untouched", got, err)
+	}
+
+	long := filepath.Join(sink.Dir, strings.Repeat("l", 300))
+	if err := sink.CreateEntry(long, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "run-005"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.CreateEntry(long, folder, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(util.ToShortFileName(long)); !os.IsNotExist(err) {
+		t.Fatalf("long link after the folder: %v, want it removed", err)
 	}
 }
