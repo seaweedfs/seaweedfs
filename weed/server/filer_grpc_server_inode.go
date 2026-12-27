@@ -24,10 +24,14 @@ const indexInodeAttempts = 10
 // that every filer, also one with a store of its own, keeps a row for it.
 func (fs *FilerServer) IndexInodes(ctx context.Context, req *filer_pb.IndexInodesRequest) (*filer_pb.IndexInodesResponse, error) {
 	glog.V(4).InfofCtx(ctx, "IndexInodes %d items", len(req.Items))
+	var failed error
 	for _, item := range req.Items {
-		if err := fs.indexInode(ctx, item, req.Signatures); err != nil {
-			return nil, err
+		if err := fs.indexInode(ctx, item, req.Signatures); err != nil && failed == nil {
+			failed = err
 		}
+	}
+	if failed != nil {
+		return nil, failed
 	}
 	return &filer_pb.IndexInodesResponse{}, nil
 }
