@@ -8153,8 +8153,11 @@ type FilerConf_PathConf struct {
 	Worm                     *bool  `protobuf:"varint,14,opt,name=worm,proto3,oneof" json:"worm,omitempty"`
 	WormGracePeriodSeconds   uint64 `protobuf:"varint,15,opt,name=worm_grace_period_seconds,json=wormGracePeriodSeconds,proto3" json:"worm_grace_period_seconds,omitempty"`
 	WormRetentionTimeSeconds uint64 `protobuf:"varint,16,opt,name=worm_retention_time_seconds,json=wormRetentionTimeSeconds,proto3" json:"worm_retention_time_seconds,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// how many copies of the bucket, besides its owner filer, have a change
+	// before it is answered; unset inherits from the enclosing path rule
+	FilerCopies   *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FilerConf_PathConf) Reset() {
@@ -8295,6 +8298,13 @@ func (x *FilerConf_PathConf) GetWormGracePeriodSeconds() uint64 {
 func (x *FilerConf_PathConf) GetWormRetentionTimeSeconds() uint64 {
 	if x != nil {
 		return x.WormRetentionTimeSeconds
+	}
+	return 0
+}
+
+func (x *FilerConf_PathConf) GetFilerCopies() uint32 {
+	if x != nil && x.FilerCopies != nil {
+		return *x.FilerCopies
 	}
 	return 0
 }
@@ -8886,10 +8896,10 @@ const file_filer_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"%\n" +
 	"\rKvPutResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\tR\x05error\"\xcf\x05\n" +
+	"\x05error\x18\x01 \x01(\tR\x05error\"\x88\x06\n" +
 	"\tFilerConf\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x05R\aversion\x12:\n" +
-	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xeb\x04\n" +
+	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xa4\x05\n" +
 	"\bPathConf\x12'\n" +
 	"\x0flocation_prefix\x18\x01 \x01(\tR\x0elocationPrefix\x12\x1e\n" +
 	"\n" +
@@ -8910,9 +8920,11 @@ const file_filer_proto_rawDesc = "" +
 	"\x16disable_chunk_deletion\x18\r \x01(\bR\x14disableChunkDeletion\x12\x17\n" +
 	"\x04worm\x18\x0e \x01(\bH\x01R\x04worm\x88\x01\x01\x129\n" +
 	"\x19worm_grace_period_seconds\x18\x0f \x01(\x04R\x16wormGracePeriodSeconds\x12=\n" +
-	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSecondsB\b\n" +
+	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSeconds\x12&\n" +
+	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01B\b\n" +
 	"\x06_fsyncB\a\n" +
-	"\x05_worm\"\xd5\x01\n" +
+	"\x05_wormB\x0f\n" +
+	"\r_filer_copies\"\xd5\x01\n" +
 	"&CacheRemoteObjectToLocalClusterRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +

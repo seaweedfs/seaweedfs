@@ -12,7 +12,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -93,6 +95,14 @@ func TestAnswerWaitsForCopies(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(<-create("bad", "many")))
 	_, err = fs.filer.FindEntry(t.Context(), "/buckets/b/bad")
 	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+
+	fs.filer.FilerConf = filer.NewFilerConf()
+	require.NoError(t, fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/t", FilerCopies: proto.Uint32(0)}))
+	requireDone(create("tmp"), time.Second)
+	asked := create("tmp2", "1")
+	requireWaits(asked)
+	reports(first)
+	requireDone(asked, time.Second)
 
 	// neither copy follows any more: the master has to know before the answer
 	go fs.keepBucketCopies(fs.masterCtx)

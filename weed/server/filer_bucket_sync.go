@@ -64,7 +64,12 @@ type copiedWait struct {
 // over if they are fewer. An error leaves open whether it does.
 func (fs *FilerServer) awaitCopied(ctx context.Context, path util.FullPath) error {
 	bucket, c := fs.filer.DetectBucket(path), &fs.bucketCopies
-	count, _, err := filerCopies(ctx)
+	count, isSet, err := filerCopies(ctx)
+	if !isSet && fs.filer.FilerConf != nil {
+		if rule := fs.filer.FilerConf.MatchStorageRule(string(path)); rule.FilerCopies != nil {
+			count = int(rule.GetFilerCopies())
+		}
+	}
 	if err != nil || count == 0 {
 		return err
 	}
