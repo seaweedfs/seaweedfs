@@ -132,7 +132,7 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 			t.runs = append(t.runs, writeRun{db: db, writes: make(map[string][]byte)})
 		}
 		for i, key := range keys {
-			value := values[i]
+			value := bytes.Clone(values[i])
 			b.writes[string(key)] = value
 			b.keys.ReplaceOrInsert(string(key))
 			t.runs[len(t.runs)-1].writes[string(key)] = value

@@ -28,6 +28,24 @@ func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
 	require.Equal(t, []byte{9}, value)
 }
 
+func TestTransactionKeepsItsOwnValues(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer db.Close()
+	s := &Transactions{}
+	ctx, err := s.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	value := []byte("old")
+	require.NoError(t, s.Write(ctx, db, [][]byte{[]byte("a"), []byte("empty"), []byte("gone")}, [][]byte{value, {}, nil}))
+	copy(value, "new")
+	require.NoError(t, s.CommitTransaction(ctx))
+	stored, err := db.Get([]byte("a"), nil)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(stored))
+	_, err = db.Get([]byte("empty"), nil)
+	require.NoError(t, err)
+}
+
 // Renaming a tree lists each of its directories while the writes pile up.
 func BenchmarkScanAmongWrites(b *testing.B) {
 	db, err := OpenFile(b.TempDir(), nil)
