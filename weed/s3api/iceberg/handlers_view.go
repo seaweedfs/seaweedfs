@@ -51,7 +51,7 @@ func (s *Server) handleListViews(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: ListViews error: %v", err)
@@ -144,13 +144,22 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCreateError := func(err error) {
+		var viewErr *s3tables.S3TablesError
 		if isViewAlreadyExists(err) {
-			writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
+			message := err.Error()
+			if errors.As(err, &viewErr) {
+				switch {
+				case strings.HasPrefix(viewErr.Message, "a table named "):
+					message = "Table with same name already exists: " + fullName(namespace, req.Name)
+				case strings.HasPrefix(viewErr.Message, "view "):
+					message = "View already exists: " + fullName(namespace, req.Name)
+				}
+			}
+			writeError(w, http.StatusConflict, "AlreadyExistsException", message)
 			return
 		}
-		var viewErr *s3tables.S3TablesError
 		if errors.As(err, &viewErr) && viewErr.Type == s3tables.ErrCodeNoSuchNamespace {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: CreateView error: %v", err)
@@ -237,7 +246,7 @@ func (s *Server) handleLoadView(w http.ResponseWriter, r *http.Request) {
 	getResp, err := s.getView(r, namespace, viewName)
 	if err != nil {
 		if isViewNotFound(err) {
-			writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName))
+			writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(namespace, viewName))
 			return
 		}
 		glog.V(1).Infof("Iceberg: LoadView error: %v", err)
@@ -295,7 +304,7 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 	err := s.dropView(r, namespace, viewName, storedVersionToken)
 	if err != nil {
 		if isViewNotFound(err) {
-			writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName))
+			writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(namespace, viewName))
 			return
 		}
 		glog.V(1).Infof("Iceberg: DropView error: %v", err)
@@ -444,13 +453,18 @@ func (s *Server) handleRenameView(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &viewErr) {
 			switch viewErr.Type {
 			case s3tables.ErrCodeNoSuchView:
-				writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", req.Source.Name))
+				writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(source, req.Source.Name))
 				return
 			case s3tables.ErrCodeNoSuchNamespace:
-				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", dest))
+				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(dest))
 				return
 			case s3tables.ErrCodeViewAlreadyExists:
-				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s", req.Destination.Name))
+				taken := "View"
+				if _, err := s.getTable(r.Context(), bucketName, dest, req.Destination.Name, identityName); err == nil {
+					taken = "Table"
+				}
+				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("Cannot rename %s to %s. %s already exists",
+					fullName(source, req.Source.Name), fullName(dest, req.Destination.Name), taken))
 				return
 			case s3tables.ErrCodeInvalidRequest:
 				writeError(w, http.StatusBadRequest, "BadRequestException", viewErr.Message)
