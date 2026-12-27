@@ -336,6 +336,7 @@ func TestS3SinkObjectsHeldByFolders(t *testing.T) {
 		"folder object removed":          {update(marker, plain), []string{"DELETE /bucket/dir/a/"}},
 		"object removed beside its keys": {update(under, plain), []string{"DELETE /bucket/dir/a"}},
 		"folder object rewritten":        {update(marker, marker), []string{"PUT /bucket/dir/a/"}},
+		"folder object becomes \"a\"":    {update(marker, under), []string{"PUT /bucket/dir/a", "DELETE /bucket/dir/a/"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, rt := newCapturingS3Sink(t)
