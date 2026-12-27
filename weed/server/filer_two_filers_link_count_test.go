@@ -512,3 +512,33 @@ func TestLinkIsNotCountedUnderALostLock(t *testing.T) {
 		t.Errorf("names were recorded without the lock: %v", err)
 	}
 }
+
+func TestCancelledRequestStopsWaitingForALink(t *testing.T) {
+	fs := newLinkingFilers(t, newMapStore(t)).fsA
+	id := filer.NewHardLinkId()
+	_, unlock, err := fs.lockLinkWrite(context.Background(), "holder", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := fs.lockLinkWrite(ctx, "waiter", id)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("got a lock that is held")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting after the cancel")
+	}
+	unlock()
+	_, unlock, err = fs.lockLinkWrite(context.Background(), "next", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+}
