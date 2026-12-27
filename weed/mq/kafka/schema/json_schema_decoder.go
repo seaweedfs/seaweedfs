@@ -390,6 +390,7 @@ func (jsd *JSONSchemaDecoder) isArrayType(schemaDoc map[string]interface{}) bool
 func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.RecordValue) ([]byte, error) {
 	// Convert RecordValue back to Go map
 	goMap := recordValueToMap(recordValue)
+	omitRejectedNulls(goMap, jsd.schemaDoc)
 
 	// Encode to JSON
 	jsonData, err := json.Marshal(goMap)
@@ -403,6 +404,48 @@ func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.Recor
 	}
 
 	return jsonData, nil
+}
+
+// omitRejectedNulls drops the null properties the schema does not accept. A property a message left
+// out is NULL in compaction's columns and reads back as null
+func omitRejectedNulls(object, schema map[string]interface{}) {
+	properties, _ := schema["properties"].(map[string]interface{})
+	for name, value := range object {
+		property, _ := properties[name].(map[string]interface{})
+		switch v := value.(type) {
+		case nil:
+			if !acceptsNull(property) {
+				delete(object, name)
+			}
+		case map[string]interface{}:
+			if n := len(v); n > 0 {
+				// an object left out reads back with nothing but nulls
+				if omitRejectedNulls(v, property); len(v) == 0 {
+					delete(object, name)
+				}
+			}
+		}
+	}
+}
+
+// acceptsNull reports whether a schema may take a null, by its type or one of its anyOf or oneOf
+// branches. One that names no type takes anything
+func acceptsNull(schema map[string]interface{}) bool {
+	switch t := schema["type"].(type) {
+	case string:
+		return t == "null"
+	case []interface{}:
+		return slices.Contains(t, any("null"))
+	}
+	for _, key := range []string{"anyOf", "oneOf"} {
+		if branches, ok := schema[key].([]interface{}); ok {
+			return slices.ContainsFunc(branches, func(branch interface{}) bool {
+				s, _ := branch.(map[string]interface{})
+				return acceptsNull(s)
+			})
+		}
+	}
+	return true
 }
 
 // GetSchemaInfo returns information about the JSON Schema
