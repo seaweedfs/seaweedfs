@@ -62,6 +62,23 @@ func SplitStatements(query string) []string {
 			continue
 		}
 
+		if char == '$' && (i == 0 || !isIdentifierRune(runes[i-1])) {
+			if tagEnd := dollarTagEnd(runes, i); tagEnd > 0 {
+				tag := string(runes[i : tagEnd+1])
+				tagLen := tagEnd + 1 - i
+				end := len(runes)
+				for j := tagEnd + 1; j+tagLen <= len(runes); j++ {
+					if string(runes[j:j+tagLen]) == tag {
+						end = j + tagLen
+						break
+					}
+				}
+				current.WriteString(string(runes[i:end]))
+				i = end
+				continue
+			}
+		}
+
 		// Handle single-quoted strings
 		if char == '\'' {
 			escapeString := isEscapeStringPrefix(runes, i)
@@ -158,4 +175,18 @@ func isEscapeStringPrefix(runes []rune, i int) bool {
 
 func isIdentifierRune(r rune) bool {
 	return r == '_' || r == '$' || r >= utf8.RuneSelf || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// dollarTagEnd returns the index of the $ that closes a $tag$ opening at runes[i], or -1
+func dollarTagEnd(runes []rune, i int) int {
+	for j := i + 1; j < len(runes); j++ {
+		r := runes[j]
+		if r == '$' {
+			return j
+		}
+		if !isIdentifierRune(r) || (j == i+1 && unicode.IsDigit(r)) {
+			return -1
+		}
+	}
+	return -1
 }

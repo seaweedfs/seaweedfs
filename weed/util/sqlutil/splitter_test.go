@@ -42,6 +42,11 @@ func TestSplitStatements(t *testing.T) {
 			expected: []string{"SELECT E'it\\'s; one' FROM users", "SELECT e'a\\\\'", "SELECT 'b\\'", "SELECT date'2020-01-01'", "SELECT cafe\u0301e'c\\'"},
 		},
 		{
+			name:     "Dollar-quoted strings",
+			input:    "SELECT $$ E'abc\\'$$; SELECT $t$a;b$$c$t$ FROM users; SELECT $1; SELECT 2",
+			expected: []string{"SELECT $$ E'abc\\'$$", "SELECT $t$a;b$$c$t$ FROM users", "SELECT $1", "SELECT 2"},
+		},
+		{
 			name:     "Escaped quotes in identifiers",
 			input:    `SELECT "column""name" FROM users; SELECT * FROM orders;`,
 			expected: []string{`SELECT "column""name" FROM users`, "SELECT * FROM orders"},
