@@ -664,8 +664,8 @@ func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags 
 		return err
 	}
 	// A new size is new content, which a read-only location refuses, as it
-	// does an upload.
-	if flags.Size && !entry.IsDirectory && uint64(attrs.Size) != filer.FileSize(entry) {
+	// does an upload; so is a cut of inline content past the recorded size.
+	if flags.Size && !entry.IsDirectory && (attrs.Size != filer.FileSize(entry) || uint64(len(entry.Content)) > attrs.Size) {
 		fc, err := fs.readFilerConf()
 		if err != nil {
 			return err
