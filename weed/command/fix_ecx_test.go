@@ -450,6 +450,10 @@ func TestFixEcxFromShardsInDirWithoutShardZero(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// not a shard: the numbers end below MaxShardCount
+	if err := os.WriteFile(filepath.Join(dir, "8.ec32"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)

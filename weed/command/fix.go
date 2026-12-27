@@ -223,7 +223,7 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 	for _, file := range files {
 		// any shard names the volume: .ec00 may be one of those to reconstruct
 		ext := path.Ext(file.Name())
-		if id, err := strconv.Atoi(strings.TrimPrefix(ext, ".ec")); err != nil || ext != erasure_coding.ToExt(id) {
+		if id, err := strconv.Atoi(strings.TrimPrefix(ext, ".ec")); err != nil || id < 0 || id >= erasure_coding.MaxShardCount || ext != erasure_coding.ToExt(id) {
 			continue
 		}
 		baseFileName := strings.TrimSuffix(file.Name(), ext)
