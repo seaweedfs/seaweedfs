@@ -61,13 +61,11 @@ func (h *Handler) describeGroup(groupID string) DescribeGroupsGroup {
 
 	group := h.groupCoordinator.GetGroup(groupID)
 	if group == nil {
+		// as Kafka answers up to v5: no error, and the group is Dead
 		return DescribeGroupsGroup{
-			ErrorCode:    25, // UNKNOWN_GROUP_ID
-			GroupID:      groupID,
-			State:        "Dead",
-			ProtocolType: "",
-			Protocol:     "",
-			Members:      []DescribeGroupsMember{},
+			GroupID: groupID,
+			State:   "Dead",
+			Members: []DescribeGroupsMember{},
 		}
 	}
 

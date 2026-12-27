@@ -88,3 +88,12 @@ func TestGroupIntrospectionResponsesMatchTheProtocol(t *testing.T) {
 		t.Error("ListGroups v3 is advertised")
 	}
 }
+
+func TestDescribeGroupsAnswersAnUnknownGroupAsDead(t *testing.T) {
+	handler := &Handler{groupCoordinator: consumer.NewGroupCoordinator()}
+	t.Cleanup(handler.groupCoordinator.Close)
+	group := handler.describeGroup("missing")
+	if group.ErrorCode != 0 || group.State != "Dead" || group.ProtocolType != "" || len(group.Members) != 0 {
+		t.Fatalf("unknown group = %+v, want no error and the Dead state", group)
+	}
+}
