@@ -4968,9 +4968,6 @@ async fn store_upload(
             .await
         }))
     } else {
-        if local_refusal.is_none() {
-            metrics::REPLICATION_TARGETS.observe(0.0);
-        }
         None
     };
 
@@ -4984,6 +4981,9 @@ async fn store_upload(
             }
         }
     };
+    if replication.is_none() && !refused_before_append {
+        metrics::REPLICATION_TARGETS.observe(0.0);
+    }
 
     // No leader-known gate: when the lookup cannot run, the write must fail
     // rather than be acknowledged on fewer copies than required. The local
