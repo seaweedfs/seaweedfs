@@ -231,3 +231,17 @@ func TestBucketSize(t *testing.T) {
 		require.Equal(t, want, isBucket, name)
 	}
 }
+
+func TestBucketSizeLeavesAnUnusedBucketClosed(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(store), DirBucketsPath: "/buckets"}
+	require.NoError(t, f.Store.InsertEntry(context.Background(), namedFile("/buckets/idle/a", 1)))
+	db := store.dbs["idle"]
+	require.False(t, db.CloseIfUnused(), "it was just used")
+	store.BucketSize("idle")
+	require.True(t, db.CloseIfUnused(), "measuring is no use")
+	size, isBucket := store.BucketSize("idle")
+	require.Zero(t, size)
+	require.True(t, isBucket)
+	require.False(t, db.IsOpen())
+}

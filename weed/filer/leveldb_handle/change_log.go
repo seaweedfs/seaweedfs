@@ -327,13 +327,16 @@ func (d *DB) TrimLog(before uint64, maxSize int64) error {
 	}
 }
 
+// Size is 0 if the database is not open: it neither opens it nor counts as a use.
 func (d *DB) Size() int64 {
-	db, err := d.acquire()
-	if err != nil {
+	if !d.mu.TryRLock() {
 		return 0
 	}
 	defer d.mu.RUnlock()
-	sizes, err := db.SizeOf([]leveldb_util.Range{{Limit: []byte{0xff}}})
+	if d.db == nil || d.closed.Load() {
+		return 0
+	}
+	sizes, err := d.db.SizeOf([]leveldb_util.Range{{Limit: []byte{0xff}}})
 	if err != nil {
 		return 0
 	}
