@@ -1881,7 +1881,7 @@ func (e *SQLEngine) executeSelectStatement(ctx context.Context, stmt *SelectStat
 	// Parse WHERE clause for predicate pushdown
 	var predicate func(*schema_pb.RecordValue) bool
 	if stmt.Where != nil {
-		predicate, err = e.buildPredicateWithContext(stmt.Where.Expr, stmt.SelectExprs)
+		predicate, err = e.buildPredicate(stmt.Where.Expr)
 		if err != nil {
 			return &QueryResult{Error: err}, err
 		}
@@ -2040,7 +2040,7 @@ func (e *SQLEngine) executeRegularSelectWithHybridScanner(ctx context.Context, h
 	var predicate func(*schema_pb.RecordValue) bool
 	var err error
 	if stmt.Where != nil {
-		predicate, err = e.buildPredicateWithContext(stmt.Where.Expr, stmt.SelectExprs)
+		predicate, err = e.buildPredicate(stmt.Where.Expr)
 		if err != nil {
 			return &QueryResult{Error: err}, err
 		}
@@ -2674,14 +2674,18 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 		column.Name = stringValue(name)
 		return err
 	}
-	aliases := make(map[string]bool)
+	// an alias, and what WHERE reads for it
+	aliases := make(map[string]string)
 	for _, expr := range stmt.SelectExprs {
 		if aliased, ok := expr.(*AliasedExpr); ok {
-			if aliased.As != nil && !aliased.As.IsEmpty() {
-				aliases[aliased.As.String()] = true
-			}
 			if err := walkColumns(aliased.Expr, rename); err != nil {
 				return err
+			}
+			if aliased.As != nil && !aliased.As.IsEmpty() {
+				aliases[aliased.As.String()] = aliased.As.String()
+				if column, ok := aliased.Expr.(*ColName); ok {
+					aliases[aliased.As.String()] = column.Name.String()
+				}
 			}
 		}
 	}
@@ -2689,8 +2693,10 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 		return nil
 	}
 	return walkColumns(stmt.Where.Expr, func(column *ColName) error {
-		// WHERE may name a SELECT alias, which stands for the column it was given to
-		if aliases[column.Name.String()] {
+		// WHERE may name a SELECT alias, spelled as it was given, which stands for its column. It is
+		// replaced here and not again: a field that differs from an alias in case stays that field
+		if name, ok := aliases[column.Name.String()]; ok {
+			column.Name = stringValue(name)
 			return nil
 		}
 		return rename(column)

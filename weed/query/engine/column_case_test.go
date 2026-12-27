@@ -70,7 +70,8 @@ func (b *capitalsBroker) GetUnflushedMessages(context.Context, string, string, t
 	return b.rows, nil
 }
 
-// A field with capitals is found however the query spells it, in every clause.
+// A field with capitals is found however the query spells it, in every clause. In WHERE a field wins
+// over an alias, unless the name is spelled as the alias is.
 func TestColumnsWithCapitals(t *testing.T) {
 	broker := &capitalsBroker{MockBrokerClient: NewMockBrokerClient()}
 	for i, name := range []string{"ada", "bob"} {
@@ -97,6 +98,9 @@ func TestColumnsWithCapitals(t *testing.T) {
 		`SELECT name FROM t WHERE userID IN (8, 9)`:                                "Name: bob",
 		`SELECT name FROM t WHERE userId BETWEEN 6 AND 7`:                          "Name: ada",
 		`SELECT userId AS u FROM t WHERE u = 8`:                                    "u: 8",
+		`SELECT userId AS "Name" FROM t WHERE name = 'ada'`:                        "Name: 7",
+		`SELECT userId AS "Name" FROM t WHERE "Name" = 'bob'`:                      "Name: 8",
+		`SELECT userId AS name FROM t WHERE name = 8`:                              "name: 8",
 		`SELECT COUNT(userId), MIN(userid), MAX("userId") FROM t WHERE userid > 0`: "COUNT(userId),MIN(userId),MAX(userId): 2,7,8",
 		`SELECT userId + 1 FROM t`:                                                 "userId+1: 8 9",
 		`SELECT UPPER(name) FROM t WHERE userid = 7`:                               "UPPER(Name): ADA",
