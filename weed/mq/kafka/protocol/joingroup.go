@@ -1062,6 +1062,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 		group.State = consumer.GroupStateStable
 		for _, m := range group.Members {
 			m.State = consumer.MemberStateStable
+			m.SyncedAssignment, m.SyncedGeneration = nil, 0
 		}
 	}
 

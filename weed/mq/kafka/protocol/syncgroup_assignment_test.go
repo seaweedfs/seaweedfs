@@ -304,6 +304,13 @@ func TestSyncGroupReturnsTheLeadersAssignmentUnchanged(t *testing.T) {
 					t.Errorf("member %s got %q, want %q", id, response, want)
 				}
 			}
+
+			// a leader that sends no assignments leaves them to the gateway, here none
+			response, err := handler.handleSyncGroup(1, 0, bytes.Join([][]byte{str("g"),
+				binary.BigEndian.AppendUint32(nil, 3), str("a"), binary.BigEndian.AppendUint32(nil, 0)}, nil))
+			if want := append([]byte{0, 0}, blob(handler.serializeMemberAssignment(nil))...); err != nil || !bytes.Equal(response, want) {
+				t.Errorf("after the gateway's own assignment: %q, %v, want %q", response, err, want)
+			}
 		})
 	}
 }
