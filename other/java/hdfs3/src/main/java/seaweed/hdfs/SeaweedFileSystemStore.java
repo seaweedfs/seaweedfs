@@ -145,8 +145,8 @@ public class SeaweedFileSystemStore {
         boolean isDir = entry.getIsDirectory();
         int block_replication = 1;
         int blocksize = this.conf.getInt(FS_SEAWEED_BUFFER_SIZE, FS_SEAWEED_DEFAULT_BUFFER_SIZE);
-        long modification_time = attributes.getMtime() * 1000; // milliseconds
-        long access_time = 0;
+        long modification_time = attributes.getMtime() * 1000 + attributes.getMtimeNs() / 1000000; // milliseconds
+        long access_time = attributes.getAtime() * 1000 + attributes.getAtimeNs() / 1000000;
         FsPermission permission = FsPermission.createImmutable((short) attributes.getFileMode());
         String owner = attributes.getUserName();
         String group = attributes.getGroupNameCount() > 0 ? attributes.getGroupName(0) : "";
@@ -244,15 +244,11 @@ public class SeaweedFileSystemStore {
                 entry);
     }
 
-    public void setOwner(Path path, String owner, String group) {
+    public void setOwner(Path path, String owner, String group) throws IOException {
 
         LOG.debug("setOwner path:{} owner:{} group:{}", path, owner, group);
 
-        FilerProto.Entry entry = lookupEntry(path);
-        if (entry == null) {
-            LOG.debug("setOwner path:{} entry:{}", path, entry);
-            return;
-        }
+        FilerProto.Entry entry = existingEntry(path);
 
         FilerProto.Entry.Builder entryBuilder = entry.toBuilder();
         FilerProto.FuseAttributes.Builder attributesBuilder = entry.getAttributes().toBuilder();
@@ -269,19 +265,15 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setOwner path:{} entry:{}", path, entryBuilder);
 
-        filerClient.updateEntry(getParentDirectory(path), entryBuilder.build());
+        updateEntry(path, entryBuilder.build());
 
     }
 
-    public void setPermission(Path path, FsPermission permission) {
+    public void setPermission(Path path, FsPermission permission) throws IOException {
 
         LOG.debug("setPermission path:{} permission:{}", path, permission);
 
-        FilerProto.Entry entry = lookupEntry(path);
-        if (entry == null) {
-            LOG.debug("setPermission path:{} entry:{}", path, entry);
-            return;
-        }
+        FilerProto.Entry entry = existingEntry(path);
 
         FilerProto.Entry.Builder entryBuilder = entry.toBuilder();
         FilerProto.FuseAttributes.Builder attributesBuilder = entry.getAttributes().toBuilder();
@@ -292,7 +284,39 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setPermission path:{} entry:{}", path, entryBuilder);
 
-        filerClient.updateEntry(getParentDirectory(path), entryBuilder.build());
+        updateEntry(path, entryBuilder.build());
+
+    }
+
+    private FilerProto.Entry existingEntry(Path path) throws IOException {
+        FilerProto.Entry entry = lookupEntry(path);
+        if (entry == null) {
+            throw new FileNotFoundException("File does not exist: " + path);
+        }
+        return entry;
+    }
+
+    private void updateEntry(Path path, FilerProto.Entry entry) throws IOException {
+        if (!filerClient.updateEntry(getParentDirectory(path), entry)) {
+            throw new IOException("Failed to update " + path);
+        }
+    }
+
+    /** Sets the times in milliseconds; a negative one stays as it is. */
+    public void setTimes(Path path, long mtime, long atime) throws IOException {
+
+        LOG.debug("setTimes path:{} mtime:{} atime:{}", path, mtime, atime);
+
+        FilerProto.Entry.Builder entryBuilder = existingEntry(path).toBuilder();
+        FilerProto.FuseAttributes.Builder attributesBuilder = entryBuilder.getAttributesBuilder();
+        if (mtime >= 0) {
+            attributesBuilder.setMtime(mtime / 1000).setMtimeNs((int) (mtime % 1000) * 1000000);
+        }
+        if (atime >= 0) {
+            attributesBuilder.setAtime(atime / 1000).setAtimeNs((int) (atime % 1000) * 1000000);
+        }
+
+        updateEntry(path, entryBuilder.build());
 
     }
 
