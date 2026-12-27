@@ -1,5 +1,7 @@
 package seaweed.hdfs;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSInputStream;
 import org.apache.hadoop.fs.FileStatus;
@@ -17,6 +19,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BiConsumer;
 
 import static seaweed.hdfs.SeaweedFileSystem.*;
 
@@ -248,24 +251,15 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setOwner path:{} owner:{} group:{}", path, owner, group);
 
-        FilerProto.Entry entry = existingEntry(path);
-
-        FilerProto.Entry.Builder entryBuilder = entry.toBuilder();
-        FilerProto.FuseAttributes.Builder attributesBuilder = entry.getAttributes().toBuilder();
-
-        if (owner != null) {
-            attributesBuilder.setUserName(owner);
-        }
-        if (group != null) {
-            attributesBuilder.clearGroupName();
-            attributesBuilder.addGroupName(group);
-        }
-
-        entryBuilder.setAttributes(attributesBuilder);
-
-        LOG.debug("setOwner path:{} entry:{}", path, entryBuilder);
-
-        updateEntry(path, entryBuilder.build());
+        changeAttributes(path, (attributes, isDirectory) -> {
+            if (owner != null) {
+                attributes.setUserName(owner);
+            }
+            if (group != null) {
+                attributes.clearGroupName();
+                attributes.addGroupName(group);
+            }
+        });
 
     }
 
@@ -273,33 +267,9 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setPermission path:{} permission:{}", path, permission);
 
-        FilerProto.Entry entry = existingEntry(path);
+        changeAttributes(path, (attributes, isDirectory) ->
+                attributes.setFileMode(permissionToMode(permission, isDirectory)));
 
-        FilerProto.Entry.Builder entryBuilder = entry.toBuilder();
-        FilerProto.FuseAttributes.Builder attributesBuilder = entry.getAttributes().toBuilder();
-
-        attributesBuilder.setFileMode(permissionToMode(permission, entry.getIsDirectory()));
-
-        entryBuilder.setAttributes(attributesBuilder);
-
-        LOG.debug("setPermission path:{} entry:{}", path, entryBuilder);
-
-        updateEntry(path, entryBuilder.build());
-
-    }
-
-    private FilerProto.Entry existingEntry(Path path) throws IOException {
-        FilerProto.Entry entry = lookupEntry(path);
-        if (entry == null) {
-            throw new FileNotFoundException("File does not exist: " + path);
-        }
-        return entry;
-    }
-
-    private void updateEntry(Path path, FilerProto.Entry entry) throws IOException {
-        if (!filerClient.updateEntry(getParentDirectory(path), entry)) {
-            throw new IOException("Failed to update " + path);
-        }
     }
 
     /** Sets the times in milliseconds; a negative one stays as it is. */
@@ -307,17 +277,49 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setTimes path:{} mtime:{} atime:{}", path, mtime, atime);
 
-        FilerProto.Entry.Builder entryBuilder = existingEntry(path).toBuilder();
-        FilerProto.FuseAttributes.Builder attributesBuilder = entryBuilder.getAttributesBuilder();
-        if (mtime >= 0) {
-            attributesBuilder.setMtime(mtime / 1000).setMtimeNs((int) (mtime % 1000) * 1000000);
-        }
-        if (atime >= 0) {
-            attributesBuilder.setAtime(atime / 1000).setAtimeNs((int) (atime % 1000) * 1000000);
-        }
+        changeAttributes(path, (attributes, isDirectory) -> {
+            if (mtime >= 0) {
+                attributes.setMtime(mtime / 1000).setMtimeNs((int) (mtime % 1000) * 1000000);
+            }
+            if (atime >= 0) {
+                attributes.setAtime(atime / 1000).setAtimeNs((int) (atime % 1000) * 1000000);
+            }
+        });
 
-        updateEntry(path, entryBuilder.build());
+    }
 
+    /**
+     * Changes attributes of an existing path. The filer takes the entry back only if it is still the one read
+     * here, so what another client writes at the same time is not lost.
+     */
+    private void changeAttributes(Path path, BiConsumer<FilerProto.FuseAttributes.Builder, Boolean> change)
+            throws IOException {
+        if (lookupEntry(path) == null) {
+            throw new FileNotFoundException("File does not exist: " + path);
+        }
+        String directory = getParentDirectory(path);
+        for (int attempt = 1;; attempt++) {
+            try {
+                FilerProto.Entry entry = filerClient.getBlockingStub().lookupDirectoryEntry(
+                        FilerProto.LookupDirectoryEntryRequest.newBuilder()
+                                .setDirectory(directory).setName(path.getName()).build()).getEntry();
+                FilerProto.Entry.Builder changed = entry.toBuilder();
+                change.accept(changed.getAttributesBuilder(), entry.getIsDirectory());
+                filerClient.getBlockingStub().updateEntry(FilerProto.UpdateEntryRequest.newBuilder()
+                        .setDirectory(directory)
+                        .setEntry(changed)
+                        .setCondition(FilerProto.WriteCondition.newBuilder()
+                                .addClauses(FilerProto.WriteCondition.Clause.newBuilder()
+                                        .setKind(FilerProto.WriteCondition.Kind.IF_ENTRY_EQUAL)
+                                        .setExpectedEntry(entry)))
+                        .build());
+                return;
+            } catch (StatusRuntimeException e) {
+                if (e.getStatus().getCode() != Status.Code.FAILED_PRECONDITION || attempt == 100) {
+                    throw new IOException("Failed to update " + path + ": " + e.getMessage(), e);
+                }
+            }
+        }
     }
 
 }
