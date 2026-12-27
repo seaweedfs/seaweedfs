@@ -65,6 +65,14 @@ func (h *indexingFiler) index(p string, inode uint64) {
 	require.NoError(h.t, err)
 }
 
+// indexFromRoot indexes the file the way a mount of all buckets does.
+func (h *indexingFiler) indexFromRoot(p string, inode uint64) {
+	h.t.Helper()
+	dir, name := path.Split(p)
+	_, err := h.fs.IndexInodes(context.Background(), &filer_pb.IndexInodesRequest{FromRoot: true, Items: []*filer_pb.IndexInodesRequest_Item{{Directory: path.Clean(dir), Name: name, Inode: inode}}})
+	require.NoError(h.t, err)
+}
+
 func (h *indexingFiler) rename(from, to string) {
 	h.t.Helper()
 	oldDir, oldName := path.Split(from)
@@ -232,8 +240,51 @@ func testInodeIndex(t *testing.T, store filer.FilerStore) {
 			require.NoError(t, err)
 			require.ElementsMatch(t, []string{b + "/s", b + "/s/x"}, found)
 		}},
+		{"from root", func(t *testing.T, h *indexingFiler) {
+			everywhere := func(inode uint64, p string) {
+				t.Helper()
+				for _, dir := range []string{"/", "/buckets", path.Dir(p)} {
+					require.Equal(t, p, h.find(inode, dir), "%d below %s", inode, dir)
+				}
+			}
+			h.mkdir(b, 800)
+			h.create(b+"/f/x", 802, true)
+			h.indexFromRoot(b+"/f/x", 802)
+			require.True(t, h.entry(b+"/f/x").Attributes.IndexedFromRoot)
+			everywhere(802, b+"/f/x")
+			require.Empty(t, h.find(802, "/buckets/videos"))
+			h.index(b+"/f/x", 802) // a mount of the bucket does not undo it
+			h.rename(b+"/f/x", b+"/f/y")
+			everywhere(802, b+"/f/y")
+
+			resp, err := h.fs.LinkEntry(context.Background(), &filer_pb.LinkEntryRequest{OldDirectory: b + "/f", OldName: "y", Inode: 802, NewDirectory: b, NewName: "z"})
+			require.NoError(t, err)
+			require.Empty(t, resp.Created.Error)
+			h.remove(b + "/f/y")
+			everywhere(802, b+"/z")
+			h.remove(b + "/z")
+			require.Empty(t, h.find(802, "/"))
+			require.False(t, h.hasRow(802, "/"))
+
+			h.create(b+"/f/replaced", 803, false)
+			h.indexFromRoot(b+"/f/replaced", 803)
+			h.create(b+"/f/new", 804, false)
+			h.rename(b+"/f/new", b+"/f/replaced")
+			require.False(t, h.hasRow(803, "/"))
+			h.create(b+"/f/below", 805, false)
+			h.indexFromRoot(b+"/f/below", 805)
+			h.remove(b + "/f")
+			require.False(t, h.hasRow(805, "/"))
+		}},
 		{"bucket deleted", func(t *testing.T, h *indexingFiler) {
+			h.mkdir("/buckets/scratch", 700)
 			h.create("/buckets/scratch/x", 701, true)
+			h.create("/buckets/kept/x", 703, true)
+			h.create("/outside/scratch", 704, true)
+			for p, inode := range map[string]uint64{"/buckets/scratch/x": 701, "/buckets/kept/x": 703} {
+				h.indexFromRoot(p, inode)
+				require.Equal(t, p, h.find(inode, "/buckets"))
+			}
 			require.Equal(t, "/buckets/scratch/x", h.find(701, "/buckets/scratch"))
 			if store := h.fs.filer.Store; store.CanDropWholeBucket() {
 				require.NoError(t, store.DeleteFolderChildren(context.Background(), "/buckets/scratch"))
@@ -245,6 +296,9 @@ func testInodeIndex(t *testing.T, store filer.FilerStore) {
 			h.create("/buckets/scratch/y", 702, true)
 			require.Empty(t, h.find(701, "/buckets/scratch"))
 			require.False(t, h.hasRow(701, "/buckets/scratch"))
+			require.False(t, h.hasRow(701, "/"))
+			require.Equal(t, "/buckets/kept/x", h.find(703, "/"))
+			require.Equal(t, "/outside/scratch", h.find(704, "/"))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(t, newIndexingFiler(t, store)) })
@@ -271,15 +325,19 @@ func TestInodeIndexOfAPeer(t *testing.T) {
 	h.create(b+"/d/new", 801, true)
 	h.create(b+"/d/old", 802, false)
 	h.index(b+"/d/old", 802)
+	h.indexFromRoot(b+"/d/new", 801)
 	replay()
 	require.Equal(t, b+"/d/new", peer.find(801, b))
+	require.Equal(t, b+"/d/new", peer.find(801, "/"))
 	require.Equal(t, b+"/d/old", peer.find(802, b))
 	h.rename(b+"/d", b+"/e")
 	replay()
 	require.Equal(t, b+"/e/new", peer.find(801, b))
+	require.Equal(t, b+"/e/new", peer.find(801, "/"))
 	require.Equal(t, b+"/e/old", peer.find(802, b))
 	h.remove(b + "/e")
 	replay()
 	require.False(t, peer.hasRow(801, b))
+	require.False(t, peer.hasRow(801, "/"))
 	require.False(t, peer.hasRow(802, b))
 }

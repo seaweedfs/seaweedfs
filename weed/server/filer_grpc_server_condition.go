@@ -105,7 +105,7 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 			actual.CommitTsNs = 0
 		}
 		// Nor does indexing a file change it, but for its stamp.
-		if actual.GetAttributes().GetIndexed() != expected.GetAttributes().GetIndexed() {
+		if a, b := actual.GetAttributes(), expected.GetAttributes(); a.GetIndexed() != b.GetIndexed() || a.GetIndexedFromRoot() != b.GetIndexedFromRoot() {
 			actual.CommitTsNs, expected.CommitTsNs = 0, 0
 		}
 		// Either form of no ctime, read from any filer, is the mtime.
@@ -113,7 +113,7 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 		for _, attr := range []*filer_pb.FuseAttributes{actual.Attributes, expected.Attributes} {
 			if attr != nil {
 				attr.Ctime, attr.CtimeNs = filer.CtimeOf(attr)
-				attr.Indexed = false
+				attr.Indexed, attr.IndexedFromRoot = false, false
 			}
 		}
 		return proto.Equal(actual, expected)
