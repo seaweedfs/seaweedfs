@@ -2,6 +2,7 @@ package schema
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -37,11 +38,14 @@ func (ad *AvroDecoder) Decode(data []byte) (map[string]interface{}, error) {
 	// Convert to map[string]interface{} for easier processing
 	result, ok := native.(map[string]interface{})
 	if !ok {
-		return nil, fmt.Errorf("expected Avro record, got %T", native)
+		return nil, fmt.Errorf("%w, got %T", ErrNotRecord, native)
 	}
 
 	return result, nil
 }
+
+// ErrNotRecord is a value of a schema such as "long" or "string", which has no fields
+var ErrNotRecord = errors.New("expected Avro record")
 
 // DecodeToRecordValue decodes Avro data directly to SeaweedMQ RecordValue
 func (ad *AvroDecoder) DecodeToRecordValue(data []byte) (*schema_pb.RecordValue, error) {
