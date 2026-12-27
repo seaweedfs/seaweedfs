@@ -3,6 +3,7 @@ package needle
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 )
 
@@ -249,42 +250,26 @@ func (t TTL) Minutes() uint32 {
 	return 0
 }
 
+// SecondsToTTL is the shortest TTL that lasts at least so many seconds. The data
+// of a file must not expire before the file does.
 func SecondsToTTL(seconds int32) string {
-	if seconds == 0 {
+	if seconds <= 0 {
 		return ""
 	}
-	if seconds%(3600*24*365) == 0 && seconds/(3600*24*365) < 256 {
-		return fmt.Sprintf("%dy", seconds/(3600*24*365))
+	units := []struct {
+		name string
+		size int64
+	}{{"y", 3600 * 24 * 365}, {"M", 3600 * 24 * 30}, {"w", 3600 * 24 * 7}, {"d", 3600 * 24}, {"h", 3600}, {"m", 60}}
+	for _, unit := range units {
+		if count := int64(seconds) / unit.size; int64(seconds)%unit.size == 0 && count < 256 {
+			return fmt.Sprintf("%d%s", count, unit.name)
+		}
 	}
-	if seconds%(3600*24*30) == 0 && seconds/(3600*24*30) < 256 {
-		return fmt.Sprintf("%dM", seconds/(3600*24*30))
-	}
-	if seconds%(3600*24*7) == 0 && seconds/(3600*24*7) < 256 {
-		return fmt.Sprintf("%dw", seconds/(3600*24*7))
-	}
-	if seconds%(3600*24) == 0 && seconds/(3600*24) < 256 {
-		return fmt.Sprintf("%dd", seconds/(3600*24))
-	}
-	if seconds%(3600) == 0 && seconds/(3600) < 256 {
-		return fmt.Sprintf("%dh", seconds/(3600))
-	}
-	if seconds/60 < 256 {
-		return fmt.Sprintf("%dm", seconds/60)
-	}
-	if seconds/(3600) < 256 {
-		return fmt.Sprintf("%dh", seconds/(3600))
-	}
-	if seconds/(3600*24) < 256 {
-		return fmt.Sprintf("%dd", seconds/(3600*24))
-	}
-	if seconds/(3600*24*7) < 256 {
-		return fmt.Sprintf("%dw", seconds/(3600*24*7))
-	}
-	if seconds/(3600*24*30) < 256 {
-		return fmt.Sprintf("%dM", seconds/(3600*24*30))
-	}
-	if seconds/(3600*24*365) < 256 {
-		return fmt.Sprintf("%dy", seconds/(3600*24*365))
+	// the smallest unit that can count so far is the closest
+	for _, unit := range slices.Backward(units) {
+		if count := (int64(seconds) + unit.size - 1) / unit.size; count < 256 {
+			return fmt.Sprintf("%d%s", count, unit.name)
+		}
 	}
 	return ""
 }

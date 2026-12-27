@@ -1,6 +1,7 @@
 package needle
 
 import (
+	"math"
 	"testing"
 )
 
@@ -113,6 +114,22 @@ func TestReadTTLSeconds(t *testing.T) {
 	} {
 		if got, err := ReadTTLSeconds(input); err == nil {
 			t.Errorf("ReadTTLSeconds(%q) = %d, want error", input, got)
+		}
+	}
+}
+
+// The TTL of a volume lasts as long as that of a file, or a little longer.
+func TestSecondsToTTLDoesNotEndEarly(t *testing.T) {
+	for seconds, want := range map[int32]string{
+		0: "", -1: "", 1: "1m", 59: "1m", 60: "1m", 61: "2m", 5400: "90m", 3600: "1h", 255 * 60: "255m", 255*60 + 1: "5h",
+		100000: "28h", 86400: "1d", 1000000: "12d", 7 * 86400: "1w", 30 * 86400: "1M", 365 * 86400: "1y", 366 * 86400: "53w", math.MaxInt32: "69y",
+	} {
+		got := SecondsToTTL(seconds)
+		if got != want {
+			t.Errorf("%d seconds: %q, want %q", seconds, got, want)
+		}
+		if ttl, err := ReadTTL(got); err != nil || int64(ttl.ToSeconds()) < int64(seconds) {
+			t.Errorf("%d seconds: %q lasts %d (%v)", seconds, got, ttl.ToSeconds(), err)
 		}
 	}
 }
