@@ -56,10 +56,12 @@ func TestGroupIntrospectionResponsesMatchTheProtocol(t *testing.T) {
 			want = append(want, i16(-1)...) // group_instance_id
 		}
 		want = bytes.Join([][]byte{want, str("c"), str("h"), blob([]byte("sub")), blob(assignment)}, nil)
+		request := append(i32(1), str("g")...)
 		if version >= 3 {
 			want = append(want, i32(0)...) // authorized_operations
+			request = append(request, 0)   // include_authorized_operations
 		}
-		got, err := handler.handleDescribeGroups(7, version, append(i32(1), str("g")...))
+		got, err := handler.handleDescribeGroups(7, version, request)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Errorf("DescribeGroups v%d: %v\n got  %x\n want %x", version, err, got, want)
 		}
