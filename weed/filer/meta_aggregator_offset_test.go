@@ -147,9 +147,16 @@ func TestQuietPeerOffsetSaveRetriedAfterAFailure(t *testing.T) {
 		<-ended
 	}()
 
-	time.Sleep(300 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); store.kvPutFailCount() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no offset save was tried while the store was down")
+		}
+	}
 	store.setKvPutErr(nil)
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if len(ended) > 0 {
+			t.Fatal("the subscription ended before the offset was saved")
+		}
 		got := savedOffset()
 		if got == appliedTsNs {
 			return
