@@ -7,7 +7,9 @@
 package ecbalancer
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -94,7 +96,7 @@ type Move struct {
 type Options struct {
 	DiskType           string                        // "" matches any disk type
 	ImbalanceThreshold float64                       // skip rack/node balancing below this skew
-	ReplicaPlacement   *super_block.ReplicaPlacement // nil = even spread, no per-rack/node cap
+	ReplicaPlacement   *super_block.ReplicaPlacement // nil = even spread, no per-rack cap; see nodeLimited
 	// Ratio returns a collection's (dataShards, parityShards); nil defaults to the
 	// standard scheme. This is where a caller plugs in custom-ratio resolution.
 	Ratio func(collection string) (dataShards, parityShards int)
@@ -244,7 +246,9 @@ func (n *Node) SetEncodeTs(vid uint32, collection string, diskID uint32, encodeT
 // Plan runs the full multi-phase EC balance policy and returns the proposed
 // moves: per collection it deduplicates, then spreads data and parity shards
 // across racks and within racks (two-pass, with anti-affinity), and finally
-// balances total shard load across nodes in each rack.
+// balances total shard load across nodes in each rack. Without a requested
+// SameRackCount no node is left with more shards of a volume than the volume can
+// lose, as far as the nodes can hold it that way.
 func Plan(topo *Topology, opts Options) []Move {
 	if topo == nil || len(topo.nodes) == 0 {
 		return nil
@@ -304,6 +308,8 @@ func Plan(topo *Topology, opts Options) []Move {
 	}
 
 	var all []*move
+	// limited holds the placement of the volumes Plan itself limits per node.
+	limited := make(map[volKey]*super_block.ReplicaPlacement)
 	for _, collection := range collections {
 		for _, vk := range byCollection[collection] {
 			if isFrozen(vk, nodes) {
@@ -317,7 +323,10 @@ func Plan(topo *Topology, opts Options) []Move {
 			if isFrozen(vk, nodes) {
 				continue
 			}
-			m := detectCrossRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement, opts.RackTotalCapRaised)
+			if rp := nodeLimited(vk, nodes, opts.DiskType, parityShardsByVolume[vk], opts.ReplicaPlacement); rp != nil {
+				limited[vk] = rp
+			}
+			m := detectCrossRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], cmp.Or(limited[vk], opts.ReplicaPlacement), limited[vk] != nil, opts.RackTotalCapRaised)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
 		}
@@ -325,13 +334,18 @@ func Plan(topo *Topology, opts Options) []Move {
 			if isFrozen(vk, nodes) {
 				continue
 			}
-			m := detectWithinRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement)
+			m := detectWithinRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], cmp.Or(limited[vk], opts.ReplicaPlacement))
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
+			if rp := limited[vk]; rp != nil {
+				m = shedOverNodeLimit(vk, nodes, racks, opts.DiskType, dataShardsByVolume[vk], rp)
+				applyMovesToTopology(m, racks)
+				all = append(all, m...)
+			}
 		}
 	}
 
-	all = append(all, detectGlobalImbalance(nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume, parityShardsByVolume, opts.GlobalMaxMovesPerRack, opts.GlobalUtilizationBased)...)
+	all = append(all, detectGlobalImbalance(nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume, parityShardsByVolume, limited, opts.GlobalMaxMovesPerRack, opts.GlobalUtilizationBased)...)
 
 	out := make([]Move, 0, len(all))
 	for _, m := range all {
@@ -350,6 +364,100 @@ func Plan(topo *Topology, opts Options) []Move {
 		})
 	}
 	return out
+}
+
+// nodeLimited is rp with a node held to the shards the volume can lose. It is nil
+// when rp sets a SameRackCount of its own, or the nodes cannot hold the volume
+// that way.
+func nodeLimited(vk volKey, nodes map[string]*Node, diskType string, parityShards int, rp *super_block.ReplicaPlacement) *super_block.ReplicaPlacement {
+	if parityShards <= 0 || rp != nil && rp.SameRackCount > 0 {
+		return nil
+	}
+	total, room := 0, 0
+	for _, n := range nodes {
+		count := volumeShardCount(n, vk)
+		total += count
+		room += min(parityShards, count+min(n.receiveSlots(), freeSlotsForType(n, diskType)))
+	}
+	if room < total {
+		return nil
+	}
+	limited := super_block.ReplicaPlacement{SameRackCount: parityShards}
+	if rp != nil {
+		limited.DiffRackCount = rp.DiffRackCount
+	}
+	return &limited
+}
+
+// shedOverNodeLimit moves shards off the nodes still holding more of the volume
+// than rp.SameRackCount. Spreading by racks leaves them there when a rack has too
+// few nodes for its share. The target is the node that leaves its rack, then its
+// machine, with the fewest shards of the volume, so ties stay in the rack.
+func shedOverNodeLimit(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, rp *super_block.ReplicaPlacement) []*move {
+	var moves []*move
+	all := sortedNodeSlice(nodes)
+	for _, src := range all {
+		for volumeShardCount(src, vk) > rp.SameRackCount {
+			held := slices.Collect(src.shards[vk].shardBits.All())
+			shardID := int(held[len(held)-1])
+			var dst *Node
+			var best []int
+			for _, n := range all {
+				free := freeSlotsForType(n, diskType)
+				if free <= 0 || n.receiveSlots() <= 0 || volumeShardCount(n, vk) >= rp.SameRackCount {
+					continue
+				}
+				r := racks[n.rack]
+				if rp.DiffRackCount > 0 && n.rack != src.rack && rackVolumeShardCount(r, vk) >= rp.DiffRackCount {
+					continue
+				}
+				// What the rack and the machine would hold after the move, then
+				// the node, then its shards of the same type.
+				rank := []int{rackVolumeShardCount(r, vk), machineVolumeCount(r, n.host, vk), volumeShardCount(n, vk), 0, -free}
+				if n.rack != src.rack {
+					rank[0]++
+				}
+				if n.host != src.host {
+					rank[1]++
+				}
+				if info := n.shards[vk]; info != nil {
+					for sid := range info.shardBits.All() {
+						if (int(sid) < dataShards) == (shardID < dataShards) {
+							rank[3]++
+						}
+					}
+				}
+				if dst == nil || slices.Compare(rank, best) < 0 {
+					dst, best = n, rank
+				}
+			}
+			if dst == nil {
+				break
+			}
+			dstDisk := pickBestDiskOnNode(dst, vk, diskType, shardID, dataShards)
+			phase := "cross_rack"
+			if dst.rack == src.rack {
+				phase = "within_rack"
+			}
+			moves = append(moves, &move{
+				volumeID:   vk.vid,
+				shardID:    shardID,
+				collection: vk.collection,
+				source:     src,
+				sourceDisk: shardDiskID(src, vk, shardID),
+				target:     dst,
+				targetDisk: dstDisk,
+				phase:      phase,
+			})
+			releaseShard(src, vk, shardID)
+			reserveShard(dst, vk, shardID, dstDisk)
+			src.freeSlots++
+			dst.freeSlots--
+			racks[src.rack].freeSlots++
+			racks[dst.rack].freeSlots--
+		}
+	}
+	return moves
 }
 
 func buildRacks(nodes map[string]*Node) map[string]*rack {
@@ -541,7 +649,7 @@ func sortedShardIDs(m map[int][]*Node) []int {
 // (data, then parity with anti-affinity to data-bearing racks), keeping each
 // rack's total within planRackTotalCap. Returns nil if the overall distribution
 // is below the imbalance threshold and no rack is above the total cap.
-func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShards, parityShards int, rp *super_block.ReplicaPlacement, onCapRaised func(collection string, vid uint32, rackCap, evenCap int)) []*move {
+func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShards, parityShards int, rp *super_block.ReplicaPlacement, ownLimit bool, onCapRaised func(collection string, vid uint32, rackCap, evenCap int)) []*move {
 	numRacks := len(racks)
 	if numRacks <= 1 {
 		return nil
@@ -555,7 +663,15 @@ func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[strin
 	for _, n := range rackShardCount {
 		totalShards += n
 	}
-	totalCap := planRackTotalCap(vk, racks, rackShardCount, totalShards, rp)
+	held := rackShardCount
+	if ownLimit {
+		// Shards over a node's limit have to leave it: they are no room in its rack.
+		held = make(map[string]int)
+		for _, n := range nodes {
+			held[n.rack] += min(volumeShardCount(n, vk), rp.SameRackCount)
+		}
+	}
+	totalCap := planRackTotalCap(vk, racks, held, totalShards, rp)
 	if evenCap := ceilDivide(totalShards, numRacks); totalCap > evenCap && onCapRaised != nil {
 		onCapRaised(vk.collection, vk.vid, totalCap, evenCap)
 	}
@@ -591,7 +707,7 @@ func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[strin
 		// moves that fit once that parity has gone.
 		dataPerRack, _ := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
 		moves = append(moves, balanceShardTypeAcrossRacks(vk, nodes, racks, diskType, dataShards,
-			dataPerRack, rackShardCount, ceilDivide(dataShards, numRacks), 0, nil, rp, moved)...)
+			dataPerRack, rackShardCount, ceilDivide(dataShards, numRacks), 0, nil, rp, ownLimit, moved)...)
 
 		dataPerRack, parityPerRack := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
 		antiAffinity := make(map[string]bool)
@@ -601,7 +717,7 @@ func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[strin
 			}
 		}
 		moves = append(moves, balanceShardTypeAcrossRacks(vk, nodes, racks, diskType, dataShards,
-			parityPerRack, rackShardCount, ceilDivide(parityShards, numRacks), totalCap, antiAffinity, rp, moved)...)
+			parityPerRack, rackShardCount, ceilDivide(parityShards, numRacks), totalCap, antiAffinity, rp, ownLimit, moved)...)
 
 		// The data pass can run out of destinations before the parity pass frees
 		// slots on other racks. While a rack is still above the total cap, run
@@ -639,7 +755,7 @@ func planRackTotalCap(vk volKey, racks map[string]*rack, rackShardCount map[stri
 // maxPerRack of the type per rack. A totalCap > 0 also bounds each rack's TOTAL
 // shards of the volume: racks above it shed this type, and no move lands on a
 // rack at it. Shards in moved stay put; the ones it moves are added to it.
-func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, shardsPerRack map[string][]int, rackShardCount map[string]int, maxPerRack, totalCap int, antiAffinity map[string]bool, rp *super_block.ReplicaPlacement, moved map[int]bool) []*move {
+func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, shardsPerRack map[string][]int, rackShardCount map[string]int, maxPerRack, totalCap int, antiAffinity map[string]bool, rp *super_block.ReplicaPlacement, ownLimit bool, moved map[int]bool) []*move {
 	if maxPerRack < 1 {
 		maxPerRack = 1
 	}
@@ -694,6 +810,7 @@ func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[st
 	for _, pm := range toMove {
 		hasRoom := func(r string) bool {
 			return r != pm.src.rack && rackFreeForType(racks[r], diskType) > 0 &&
+				(!ownLimit || pickNodeInRack(racks[r], vk, rp, diskType) != nil) &&
 				(!pm.avoidDataRack || !antiAffinity[r])
 		}
 		rackFree := func(r string) int { return rackFreeForType(racks[r], diskType) }
@@ -1041,7 +1158,7 @@ func balanceShardTypeAcrossNodes(vk volKey, r *rack, diskType string, dataShards
 // detectGlobalImbalance balances total EC shard load across the nodes of each
 // rack (across all volumes), using utilization ratios so heterogeneous-capacity
 // nodes are compared fairly.
-func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShardsByVolume, parityShardsByVolume map[volKey]int, maxMovesPerRack int, byUtilization bool) []*move {
+func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShardsByVolume, parityShardsByVolume map[volKey]int, limited map[volKey]*super_block.ReplicaPlacement, maxMovesPerRack int, byUtilization bool) []*move {
 	var moves []*move
 
 	for _, rackID := range sortedKeys(racks) {
@@ -1091,7 +1208,7 @@ func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskT
 		spread := newRackSpread(r)
 		blocked := make(blockedPairs)
 		for i := 0; i < iterations; i++ {
-			m := planGlobalMove(r, spread, blocked, rackMachineCount, nodeShardCounts, nodeCapacity, diskType, dataShardsByVolume, parityShardsByVolume)
+			m := planGlobalMove(r, spread, blocked, rackMachineCount, nodeShardCounts, nodeCapacity, diskType, dataShardsByVolume, parityShardsByVolume, limited)
 			if m == nil {
 				break
 			}
@@ -1168,7 +1285,7 @@ func (b blockedPairs) forget(source, target *Node) {
 // fullest first and destinations emptiest first once they hold the shard, so a
 // node whose shards cannot go to the emptiest node still drains to the next one
 // that can take them, such as another disk on its own machine.
-func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachineCount int, counts, capacity map[string]int, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int) *move {
+func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachineCount int, counts, capacity map[string]int, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int, limited map[volKey]*super_block.ReplicaPlacement) *move {
 	util := func(n *Node, delta int) float64 {
 		return float64(counts[n.id]+delta) / float64(capacity[n.id])
 	}
@@ -1198,7 +1315,7 @@ func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachin
 			if blocked[pair] {
 				continue
 			}
-			if m := pickGlobalShard(spread, rackMachineCount, source, target, diskType, dataShardsByVolume, parityShardsByVolume); m != nil {
+			if m := pickGlobalShard(spread, rackMachineCount, source, target, diskType, dataShardsByVolume, parityShardsByVolume, limited); m != nil {
 				return m
 			}
 			blocked[pair] = true
@@ -1208,8 +1325,8 @@ func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachin
 }
 
 // pickGlobalShard returns a move of one of source's shards to target that keeps
-// each volume spread across machines, or nil.
-func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *Node, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int) *move {
+// each volume spread across machines and within its limit per node, or nil.
+func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *Node, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int, limited map[volKey]*super_block.ReplicaPlacement) *move {
 	sameMachine := source.host == target.host
 	// Prefer a volume absent from the target's machine (pass 0) before adding to
 	// one already there (pass 1), to keep volumes spread.
@@ -1220,6 +1337,9 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 				continue
 			}
 			targetInfo := target.shards[vk]
+			if rp := limited[vk]; rp != nil && volumeShardCount(target, vk) >= rp.SameRackCount {
+				continue
+			}
 			volumeOnTargetMachine := spread.machine[vk][target.host] > 0
 			if pass == 0 && volumeOnTargetMachine {
 				continue // pass 0: only volumes absent from the target machine

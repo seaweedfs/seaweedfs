@@ -414,7 +414,7 @@ func TestGlobalImbalanceMovesFromFullToEmpty(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 30)
 	n2.AddShards(300, "col1", 0, allBits(2))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected global balance moves")
 	}
@@ -434,7 +434,7 @@ func TestGlobalImbalanceHeterogeneousCapacity(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 2)
 	n2.AddShards(200, "col1", 0, allBits(3))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected moves from high-util node2 to low-util node1")
 	}
@@ -458,7 +458,7 @@ func TestGlobalImbalanceSkipsFullNodes(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 0) // full, cannot receive
 	n2.AddShards(200, "col1", 0, allBits(2))
 
-	if moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true); len(moves) != 0 {
+	if moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true); len(moves) != 0 {
 		t.Fatalf("expected 0 moves (node2 full), got %d", len(moves))
 	}
 }
@@ -561,7 +561,7 @@ func TestGlobalPrefersVolumeAbsentFromDestination(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 3)
 	n2.AddShards(100, "col1", 0, bits(2))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected a global move from the full node")
 	}
@@ -858,7 +858,7 @@ func TestGlobalDoesNotConcentrateVolumeAcrossMachines(t *testing.T) {
 
 	data := map[volKey]int{{collection: "col1", vid: 100}: 2}
 	parity := map[volKey]int{{collection: "col1", vid: 100}: 2}
-	for _, m := range detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, data, parity, 0, true) {
+	for _, m := range detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, data, parity, nil, 0, true) {
 		if m.source.host != m.target.host {
 			t.Errorf("cross-machine global move %d.%d from %s to %s concentrates the volume on a machine",
 				m.volumeID, m.shardID, m.source.host, m.target.host)
@@ -918,7 +918,7 @@ func TestGlobalPrefersVolumeAbsentFromDestinationMachine(t *testing.T) {
 	n3 := topo.AddNode("n3", "dc1", "dc1:rack1", 5)
 	n3.SetHost("boxB") // empty destination node, but its machine holds vol100
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected a global move from the full node")
 	}
@@ -1016,7 +1016,7 @@ func TestGlobalDrainsToSameMachineWhenOtherMachinesAreBlocked(t *testing.T) {
 		data[volKey{"col1", vid}], parity[volKey{"col1", vid}] = 2, 1
 	}
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 10, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 10, true)
 	if len(moves) == 0 {
 		t.Fatal("no global moves: the fullest server never drained")
 	}
@@ -1055,7 +1055,7 @@ func TestGlobalTriesTargetsByFullnessAfterTheMove(t *testing.T) {
 		data[volKey{"col1", vid}], parity[volKey{"col1", vid}] = 2, 1
 	}
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 10, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 10, true)
 	if len(moves) == 0 {
 		t.Fatal("no global moves: the one-slot server stopped the search")
 	}
@@ -1079,7 +1079,7 @@ func TestGlobalMoveFreesTheSourceDisk(t *testing.T) {
 		data[volKey{"col1", vid}], parity[volKey{"col1", vid}] = 2, 1
 	}
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 1, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 1, true)
 	if len(moves) != 1 {
 		t.Fatalf("got %d moves, want 1", len(moves))
 	}
@@ -1103,7 +1103,7 @@ func TestGlobalSameMachineMoveSkipsASiblingHoldingTheVolume(t *testing.T) {
 	}
 	a2.AddShards(1, "col1", 0, bits(1))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 10, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 10, true)
 	if len(moves) == 0 {
 		t.Fatal("no global moves")
 	}

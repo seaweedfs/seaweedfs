@@ -2,6 +2,7 @@ package ecbalancer
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -310,5 +311,160 @@ func TestPlanTotalCapCountsSameRackCount(t *testing.T) {
 	Plan(topo, Options{ReplicaPlacement: rp, Ratio: ratio(10, 4), RackTotalCapRaised: raised.record})
 	if want := "c1/1 cap=7 even=2"; len(raised) != 1 || raised[0] != want {
 		t.Errorf("raised-cap reports = %v, want [%s]", raised, want)
+	}
+}
+
+// TestPlanKeepsANodeWithinParity: spreading by racks hands a rack of few nodes
+// more shards than the volume can lose. Without a SameRackCount every node ends
+// within parity, as long as the nodes can hold the volume that way.
+func TestPlanKeepsANodeWithinParity(t *testing.T) {
+	cases := []struct {
+		name         string
+		nodesPerRack []int
+		source       int // the node holding every shard at the start
+		data, parity int
+		maxPerNode   int
+		raised       string
+	}{
+		{name: "4 and 1, all on the lone node", nodesPerRack: []int{4, 1}, source: 4, data: 10, parity: 4, maxPerNode: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "4 and 1", nodesPerRack: []int{4, 1}, data: 10, parity: 4, maxPerNode: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "6 and 1", nodesPerRack: []int{6, 1}, source: 6, data: 10, parity: 4, maxPerNode: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "5, 1 and 1", nodesPerRack: []int{5, 1, 1}, data: 10, parity: 4, maxPerNode: 4, raised: "c1/1 cap=6 even=5"},
+		{name: "10, 1 and 1", nodesPerRack: []int{10, 1, 1}, data: 10, parity: 4, maxPerNode: 4, raised: "c1/1 cap=6 even=5"},
+		{name: "3 and 1", nodesPerRack: []int{3, 1}, source: 3, data: 10, parity: 4, maxPerNode: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "2 and 2", nodesPerRack: []int{2, 2}, data: 10, parity: 4, maxPerNode: 4},
+		{name: "3 and 1, 4+2", nodesPerRack: []int{3, 1}, source: 3, data: 4, parity: 2, maxPerNode: 2, raised: "c1/1 cap=4 even=3"},
+		{name: "3 nodes cannot hold 10+4 within parity", nodesPerRack: []int{2, 1}, source: 2, data: 10, parity: 4, maxPerNode: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forEachThreshold(t, func(t *testing.T, th float64) {
+				topo := NewTopology()
+				var nodes []*Node
+				for r, count := range tc.nodesPerRack {
+					for i := 0; i < count; i++ {
+						nodes = append(nodes, addCapNode(topo, fmt.Sprintf("n%d-%02d", r, i), fmt.Sprintf("dc1:rack%d", r), 100))
+					}
+				}
+				ids := make([]int, tc.data+tc.parity)
+				for i := range ids {
+					ids[i] = i
+				}
+				putShards(nodes[tc.source], ids...)
+
+				var raised raisedCaps
+				opts := Options{ImbalanceThreshold: th, Ratio: ratio(tc.data, tc.parity), GlobalUtilizationBased: true, RackTotalCapRaised: raised.record}
+				Plan(topo, opts)
+				sum := 0
+				for _, n := range nodes {
+					count := volumeShardCount(n, capTestVk)
+					sum += count
+					if count > tc.maxPerNode {
+						t.Errorf("node %s holds %d shards, want at most %d", n.id, count, tc.maxPerNode)
+					}
+				}
+				if sum != len(ids) {
+					t.Errorf("%d shards placed, want %d", sum, len(ids))
+				}
+				if got := strings.Join(raised, ", "); got != tc.raised {
+					t.Errorf("raised-cap report = %q, want %q", got, tc.raised)
+				}
+				if again := Plan(topo, opts); len(again) != 0 {
+					t.Errorf("second Plan is not a no-op: %+v", again)
+				}
+			})
+		})
+	}
+}
+
+// TestPlanNodeLimitKeepsDiffRackCount: a rack at DiffRackCount takes no more
+// shards, even to bring a node of another rack within parity.
+func TestPlanNodeLimitKeepsDiffRackCount(t *testing.T) {
+	topo := NewTopology()
+	for i := 0; i < 4; i++ {
+		addCapNode(topo, fmt.Sprintf("a%d", i), "dc1:rackA", 100)
+	}
+	lone := addCapNode(topo, "b", "dc1:rackB", 100)
+	putShards(lone, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+
+	Plan(topo, Options{ReplicaPlacement: &super_block.ReplicaPlacement{DiffRackCount: 9}, Ratio: ratio(10, 4)})
+
+	if totals := shardTotalsPerRack(topo); totals["dc1:rackA"] != 9 || totals["dc1:rackB"] != 5 {
+		t.Errorf("total shards per rack = %v, want 9 and 5", totals)
+	}
+}
+
+// TestPlanGlobalPhaseKeepsNodesWithinParity: two hosts cannot hold the volume
+// within parity, so the global phase may move its shards between them to level
+// the nodes, but not onto a node already holding parity of them.
+func TestPlanGlobalPhaseKeepsNodesWithinParity(t *testing.T) {
+	topo := NewTopology()
+	var nodes []*Node
+	for i, held := range [][]int{{0, 1, 10, 11}, {2, 3, 4, 12}, {5, 6, 7, 13}, {8, 9}} {
+		free := 100
+		if i == 0 {
+			free = 1 // the fullest node, which the global phase drains
+		}
+		n := addCapNode(topo, fmt.Sprintf("n%d", i), "dc1:rack1", free+len(held))
+		n.SetHost(fmt.Sprintf("h%d", i/2))
+		putShards(n, held...)
+		nodes = append(nodes, n)
+	}
+
+	Plan(topo, Options{Ratio: ratio(10, 4), GlobalUtilizationBased: true})
+
+	for _, n := range nodes {
+		if count := volumeShardCount(n, capTestVk); count > 4 {
+			t.Errorf("node %s holds %d shards, want at most 4", n.id, count)
+		}
+	}
+}
+
+// TestPlanNodeLimitSettlesInOnePlan: the limit per node is used while the racks
+// are spread, not only enforced afterwards, so one Plan is enough.
+func TestPlanNodeLimitSettlesInOnePlan(t *testing.T) {
+	cases := []struct {
+		name         string
+		nodesPerRack []int
+		data, parity int
+		held         map[int][]int // node index to the shards it starts with
+		maxPerRack   int
+	}{
+		// The rack of one node holds the fewest data shards but its node is
+		// full, so the shards it would get go to another rack.
+		{name: "full rack is passed over", nodesPerRack: []int{3, 3, 1}, data: 12, parity: 4,
+			held: map[int][]int{1: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}, maxPerRack: 6},
+		{name: "one rack, uneven start", nodesPerRack: []int{4}, data: 9, parity: 3,
+			held: map[int][]int{0: {4, 10}, 1: {0, 3, 7, 11}, 2: {1, 5, 6, 8, 9}, 3: {2}}, maxPerRack: 12},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := NewTopology()
+			var nodes []*Node
+			for r, count := range tc.nodesPerRack {
+				for i := 0; i < count; i++ {
+					nodes = append(nodes, addCapNode(topo, fmt.Sprintf("n%d-%02d", r, i), fmt.Sprintf("dc1:rack%d", r), 100))
+				}
+			}
+			for i, ids := range tc.held {
+				putShards(nodes[i], ids...)
+			}
+
+			opts := Options{Ratio: ratio(tc.data, tc.parity), GlobalUtilizationBased: true}
+			Plan(topo, opts)
+			for _, n := range nodes {
+				if count := volumeShardCount(n, capTestVk); count > tc.parity {
+					t.Errorf("node %s holds %d shards, want at most %d", n.id, count, tc.parity)
+				}
+			}
+			for rk, count := range shardTotalsPerRack(topo) {
+				if count > tc.maxPerRack {
+					t.Errorf("rack %s holds %d shards, want at most %d", rk, count, tc.maxPerRack)
+				}
+			}
+			if again := Plan(topo, opts); len(again) != 0 {
+				t.Errorf("second Plan is not a no-op: %+v", again)
+			}
+		})
 	}
 }
