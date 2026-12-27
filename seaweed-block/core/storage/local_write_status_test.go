@@ -2,12 +2,10 @@ package storage
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // extentFault fails the flusher's extent writes with err while it is set.
@@ -93,13 +91,85 @@ func TestLocalWritesFailedIsFinal(t *testing.T) {
 	}
 }
 
-// A checkpoint deferred for a stale map is no write error.
-func TestLocalWritesIgnoresADeferredCheckpoint(t *testing.T) {
-	var i flusherInstrumentation
-	now := time.Unix(100, 0)
-	i.recordLocalWrites(fmt.Errorf("flush: %w", syscall.ENOSPC), now)
-	i.recordLocalWrites(mapCoverageRefusal("recovery_lifetime_changed"), now)
-	if st := i.localWrites.Load(); st != nil {
-		t.Fatalf("a deferred checkpoint left %+v", *st)
+// Only a flush that wrote its blocks to the end, or found none left to write,
+// ends the state. A deferred checkpoint and a cycle that is held off prove
+// nothing about the disk.
+func TestLocalWritesKeepsAFailureUntilBlocksAreWritten(t *testing.T) {
+	setup := func(t *testing.T) (*WALStore, LocalWriteStatus) {
+		s, _ := newStoreV3(t, WModeLagged)
+		t.Cleanup(func() { s.Close() })
+		fault := &extentFault{}
+		s.metadata = fault
+		if err := s.flusher.cycle(); err != nil {
+			t.Fatal(err)
+		}
+		writeSynced(t, s, 1, 1)
+		fault.err = syscall.ENOSPC
+		if err := s.flusher.cycle(); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("cycle: %v, want ENOSPC", err)
+		}
+		fault.err = nil
+		full := s.LocalWrites()
+		if full.State != "disk_full" {
+			t.Fatalf("after a full disk: %+v", full)
+		}
+		return s, full
 	}
+	want := func(t *testing.T, s *WALStore, when string, want LocalWriteStatus) {
+		t.Helper()
+		if st := s.LocalWrites(); st != want {
+			t.Fatalf("%s: %+v, want %+v", when, st, want)
+		}
+	}
+	ok := LocalWriteStatus{State: "ok"}
+	deferred := func(uint64) (func(*descriptorV3) error, error) { return nil, mapCoverageRefusal("test") }
+	t.Run("a deferred checkpoint", func(t *testing.T) {
+		s, full := setup(t)
+		s.v3.mapCandidate = deferred
+		if err := s.flusher.cycle(); !errors.Is(err, ErrMapCoverageStale) {
+			t.Fatalf("cycle: %v, want a deferred checkpoint", err)
+		}
+		want(t, s, "after a deferred checkpoint", full)
+		s.v3.mapCandidate = nil
+		if err := s.flusher.cycle(); err != nil {
+			t.Fatal(err)
+		}
+		want(t, s, "after the flush ended", ok)
+	})
+	t.Run("a cycle held off", func(t *testing.T) {
+		s, full := setup(t)
+		s.drainHeld.Store(true)
+		if err := s.flusher.cycle(); err != nil {
+			t.Fatal(err)
+		}
+		want(t, s, "after a cycle that did nothing", full)
+		s.drainHeld.Store(false)
+		if err := s.flusher.cycle(); err != nil {
+			t.Fatal(err)
+		}
+		want(t, s, "after the flush ended", ok)
+	})
+	t.Run("the blocks were written by another flush", func(t *testing.T) {
+		s, _ := setup(t)
+		if err := s.flusher.flushOnce(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.flusher.cycle(); err != nil {
+			t.Fatal(err)
+		}
+		want(t, s, "with nothing left to write", ok)
+	})
+	t.Run("a deferred checkpoint alone", func(t *testing.T) {
+		s, _ := newStoreV3(t, WModeLagged)
+		defer s.Close()
+		s.v3.mapCandidate = deferred
+		if err := s.flusher.cycle(); err != nil {
+			t.Fatal(err)
+		}
+		writeSynced(t, s, 1, 1)
+		if err := s.flusher.cycle(); !errors.Is(err, ErrMapCoverageStale) {
+			t.Fatalf("cycle: %v, want a deferred checkpoint", err)
+		}
+		want(t, s, "without a write error", ok)
+	})
 }

@@ -315,9 +315,9 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
   Alert on local free space. On a full local disk, a Linux guest's writes fail after about 75 s with an I/O error
   (EREMOTEIO; seen in a test of a volume started with a `blockmaster`, not a deadline), and the guest file system
   may then go read-only. A used-up disk quota counts as a full disk. While the volume runs, `LocalWrites.State` of its
-  entry in `GET /status/durable` says which case it is: `disk_full` is tried again and clears by itself once there is
-  space; `retrying` is tried again too, for the cause in `LocalWrites.Cause`; `failed` does not clear, and the second
-  case below applies. Tell the two cases apart before acting:
+  entry in `GET /status/durable` says which case it is: `disk_full` is tried again and clears when a flush has written
+  its blocks; `retrying` is tried again too, for the cause in `LocalWrites.Cause`; `failed` does not clear, and the
+  second case below applies. Tell the two cases apart before acting:
   - **Refused before any store I/O** (the creation refusal above, which names both numbers): free space and start
     the unit again.
   - **A write or sync to the local store failed** (`LocalWrites.State` `failed`, kernel write errors on the disk, or an `io_error` status unless

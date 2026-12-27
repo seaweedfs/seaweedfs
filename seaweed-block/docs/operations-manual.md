@@ -1666,7 +1666,7 @@ A write or sync of the volume's local store can fail while the volume runs or wh
 write errors on the volume's disk in the kernel log, guest I/O errors on the volume, and `io_error` in the volume
 status. A write or sync failure while serving may occur without an `io_error` status: that reason is set only when a
 start fails. While the volume serves, `LocalWrites.State` in `GET /status/durable` reads `failed`, with the error in
-`LocalWrites.Cause`. `disk_full` there is not this case: the volume tries again, and it clears once there is space.
+`LocalWrites.Cause`. `disk_full` there is not this case: the volume tries again, and it clears when a flush has written its blocks.
 
 **Do not restart the volume during the same host boot**, even if the disk looks healthy again. A failed metadata
 update may still look current in the host cache. If the store is reopened during the same host boot, recovery can

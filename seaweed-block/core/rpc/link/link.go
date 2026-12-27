@@ -40,8 +40,9 @@ func DialWith(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) 
 	return conn, nil
 }
 
-// FilerReconnect caps the pause between a filer link's connection attempts at
-// 2 s. A volume process keeps one link through an outage of the store; with
+// FilerReconnect caps the base pause between a filer link's connection attempts
+// at 2 s; gRPC's jitter of 20 % comes on top, so a pause is at most 2.4 s. It
+// bounds the pause, not the time to a working link. A volume process keeps one link through an outage of the store; with
 // gRPC's default (max 120 s) its calls would go on failing with the old error
 // for up to about two minutes after the filer is back. Only the pause changes:
 // calls still fail at once while the link is down, the jitter keeps many

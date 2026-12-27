@@ -120,14 +120,15 @@ func (r mapCoverageRefusal) Unwrap() error { return ErrMapCoverageStale }
 // full disk, which clears by itself once there is space, from a failure that
 // this open does not come back from. State is one of:
 //
-//   - ok: the last flush of the local log had no write error
-//   - disk_full: the last flush failed for want of space or quota; it is tried
-//     again until it succeeds
-//   - retrying: the last flush failed for another cause; it is tried again
+//   - ok: no flush of the local log failed since the last one that wrote its
+//     blocks, or none is left to write; it does not say how much room is left
+//   - disk_full: a flush failed for want of space or quota, and none has
+//     written its blocks since; it is tried again
+//   - retrying: the same for another cause
 //   - failed: a write or sync of the local log or its metadata failed; the
 //     open store refuses writes and flushes from then on
 type LocalWriteStatus struct {
-	State string    // ok, disk_full (tried again, clears once there is space or quota), retrying (another cause, tried again) or failed (for good in this open: writes and flushes are refused)
+	State string    // ok (no failed flush since the last one that wrote its blocks; not a measure of free space), disk_full (tried again, clears when a flush has written its blocks), retrying (another cause, tried again) or failed (for good in this open: writes and flushes are refused)
 	Since time.Time `json:",omitzero"`  // disk_full and retrying: when the first flush of this run of failures failed
 	Cause string    `json:",omitempty"` // the error; empty when ok
 }
@@ -152,11 +153,14 @@ func (s *WALStore) LocalWrites() LocalWriteStatus {
 	return LocalWriteStatus{State: localWritesOK}
 }
 
-// recordLocalWrites keeps the outcome of the run loop's latest cycle. A stale
-// map coverage defers the checkpoint and is no write error.
-func (i *flusherInstrumentation) recordLocalWrites(err error, now time.Time) {
-	if err == nil || errors.Is(err, ErrMapCoverageStale) {
+// recordLocalWrites keeps the latest write error of the run loop's cycles until
+// one settles (flushCycleResult). A cycle that was held off, or whose checkpoint
+// a stale map coverage deferred, is no write error and settles nothing.
+func (i *flusherInstrumentation) recordLocalWrites(settled bool, err error, now time.Time) {
+	if err == nil && settled {
 		i.localWrites.Store(nil)
+	}
+	if err == nil || errors.Is(err, ErrMapCoverageStale) {
 		return
 	}
 	st := &LocalWriteStatus{State: localWritesRetrying, Since: now, Cause: err.Error()}
