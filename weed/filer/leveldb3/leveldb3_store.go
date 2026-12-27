@@ -49,6 +49,7 @@ type LevelDB3Store struct {
 
 	bucketLogs  map[string]uint64 // see SetBucketLogs, guarded by dbsLock
 	onRecord    atomic.Pointer[func(bucket string, position uint64)]
+	hasLease    atomic.Pointer[func() bool]
 	hasOldLinks func() bool
 
 	ReadOnly bool
@@ -269,6 +270,10 @@ func (store *LevelDB3Store) keepDB(bucket string, db *leveldb_handle.DB) {
 		if onRecord := store.onRecord.Load(); onRecord != nil {
 			(*onRecord)(bucket, position)
 		}
+	})
+	db.CheckLease(func() bool {
+		hasLease := store.hasLease.Load()
+		return hasLease == nil || *hasLease == nil || (*hasLease)()
 	})
 	store.setLog(bucket, db)
 	store.dbs[bucket] = db

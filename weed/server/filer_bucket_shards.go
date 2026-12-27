@@ -50,6 +50,12 @@ func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, lea
 	return t.shards[bucket], time.Now().Before(t.leaseEnd), t.version
 }
 
+func (t *bucketShardTable) hasLease() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return time.Now().Before(t.leaseEnd)
+}
+
 func (t *bucketShardTable) owners() (owners []pb.ServerAddress) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

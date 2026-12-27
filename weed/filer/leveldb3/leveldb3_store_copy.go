@@ -25,8 +25,9 @@ const (
 
 // SetBucketLogs names the buckets whose changes this store logs, with the term
 // of their owner, and with term 0 those that are copies of another filer's.
-// onRecord is called for each record that is stored.
-func (store *LevelDB3Store) SetBucketLogs(logs map[string]uint64, onRecord func(bucket string, position uint64)) {
+// onRecord is called for each record that is stored. The store refuses changes
+// of the owner while hasLease says no.
+func (store *LevelDB3Store) SetBucketLogs(logs map[string]uint64, onRecord func(bucket string, position uint64), hasLease func() bool) {
 	if store.linksInDefaultDB || store.ReadOnly {
 		return
 	}
@@ -35,6 +36,7 @@ func (store *LevelDB3Store) SetBucketLogs(logs map[string]uint64, onRecord func(
 	before := store.bucketLogs
 	store.bucketLogs = logs
 	store.onRecord.Store(&onRecord)
+	store.hasLease.Store(&hasLease)
 	for bucket, db := range store.dbs {
 		term, isLogged := logs[bucket]
 		if was, wasLogged := before[bucket]; term != was || isLogged != wasLogged {
