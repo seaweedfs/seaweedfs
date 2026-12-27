@@ -508,6 +508,10 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			existingEntry.Chunks = filer.DoMinusChunksBySourceFileId(existingEntry.GetChunks(), deletedChunks)
 		}
 
+		// A create that was superseded, or a replayed event, may have brought
+		// some of the new chunks already.
+		newChunks = filer.DoMinusChunksBySourceFileId(newChunks, existingEntry.GetChunks())
+
 		// replicate the chunks that are new in the source
 		replicatedChunks, err := fs.replicateChunks(context.Background(), newChunks, targetKey, newEntry, "")
 		if err != nil {
@@ -581,25 +585,15 @@ func (fs *FilerSink) compareChunks(ctx context.Context, lookupFileIdFn wdclient.
 	deletedChunks = append(deletedChunks, filer.DoMinusChunks(aData, bData)...)
 	deletedChunks = append(deletedChunks, filer.DoMinusChunks(aMeta, bMeta)...)
 
-	newChunks = append(newChunks, filer.DoMinusChunks(bData, aData)...)
-	newChunks = append(newChunks, filer.DoMinusChunks(bMeta, aMeta)...)
-
-	// A truncate that goes through a manifest replaces it by the chunks it
-	// held. Both versions hold those, but the destination has them only in its
-	// copy of the deleted manifest.
-	unpacked := filer.DoMinusChunks(dataChunks(newEntry.GetChunks()), dataChunks(oldEntry.GetChunks()))
-	newChunks = append(newChunks, filer.DoMinusChunks(unpacked, newChunks)...)
+	// The destination mirrors the entry's own chunk list. What leaves the list
+	// goes, a chunk now inside a manifest included, and only what comes into it
+	// is copied: a manifest with all it holds, and after a truncate through a
+	// manifest the chunks it held.
+	delisted := filer.DoMinusChunks(oldEntry.GetChunks(), newEntry.GetChunks())
+	deletedChunks = append(deletedChunks, filer.DoMinusChunks(delisted, deletedChunks)...)
+	newChunks = filer.DoMinusChunks(newEntry.GetChunks(), oldEntry.GetChunks())
 
 	return
-}
-
-func dataChunks(chunks []*filer_pb.FileChunk) (data []*filer_pb.FileChunk) {
-	for _, chunk := range chunks {
-		if !chunk.IsChunkManifest {
-			data = append(data, chunk)
-		}
-	}
-	return data
 }
 
 // takeSourceChunkSizes gives the destination's copies the sizes the source's
@@ -785,8 +779,25 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 		if exNs < inNs && hasStaleBackupChunk(existing, oldEntry) {
 			return updateRepair
 		}
+		// The destination filer may have folded copies into a manifest of its
+		// own, which no diff can take them out of. Where the file got shorter,
+		// their bytes would still be read.
+		if filer.FileSize(existing) > filer.FileSize(incoming) && holdsOwnManifest(existing) {
+			return updateRepair
+		}
 	}
 	return updateNormal
+}
+
+// holdsOwnManifest reports a manifest the destination made itself: a copy of a
+// source manifest names it in SourceFileId.
+func holdsOwnManifest(entry *filer_pb.Entry) bool {
+	for _, chunk := range entry.GetChunks() {
+		if chunk.IsChunkManifest && chunk.SourceFileId == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // holdsReplayedPredecessor reports whether the destination is exactly the source

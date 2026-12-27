@@ -1918,6 +1918,51 @@ func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
 	}
 }
 
+// A create that was superseded already brought the destination the newer
+// version. The update that follows must not copy the same chunk a second time.
+func TestUpdateEntryCopiesAHeldChunkOnce(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,03637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// every read answers with the manifest, so copying a data chunk fails on its size
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer volume.Close()
+
+	first := &filer_pb.FileChunk{FileId: "5,01637037d6", Size: 10}
+	for name, added := range map[string]*filer_pb.FileChunk{
+		"data chunk": {FileId: "5,02637037d6", Offset: 10, Size: 10},
+		"manifest":   {FileId: "6,03637037d6", Offset: 10, Size: 10, IsChunkManifest: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 100}, Chunks: []*filer_pb.FileChunk{first}}
+			after := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 200}, Chunks: []*filer_pb.FileChunk{first, added}}
+			existing := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 200}, Chunks: []*filer_pb.FileChunk{
+				{FileId: "7,0c1", SourceFileId: first.FileId, Size: 10},
+				{FileId: "7,0c2", SourceFileId: added.FileId, Offset: 10, Size: 10, IsChunkManifest: added.IsChunkManifest},
+			}}
+			dst, dstAddr := startRecordingFiler(t, existing)
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, after, strings.TrimPrefix(volume.URL, "http://"), "5", "6"),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+				t.Fatalf("UpdateEntry: %v", err)
+			}
+			if updated := dst.lastUpdate.Load(); updated == nil || len(updated.GetChunks()) != 2 {
+				t.Fatalf("the destination must keep its two copies, got %+v", updated.GetChunks())
+			}
+		})
+	}
+}
+
 func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
 	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{
 		{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true},
@@ -2050,6 +2095,35 @@ func TestCompareChunksCopiesChunksOfTruncatedManifest(t *testing.T) {
 	}
 	if len(added) != 2 || added[0].Size != 10 || added[1].Size != 3 {
 		t.Errorf("to copy %v, want both chunks it held", added)
+	}
+}
+
+// An append can fold a file's chunks into a manifest. The destination drops its
+// flat copies and copies the manifest, which brings the new chunk with it.
+func TestCompareChunksCopiesFoldedChunksWithTheirManifest(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}, {FileId: "5,02637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer server.Close()
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{server.URL + "/" + fileId}, nil
+	}
+
+	before := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}}}
+	after := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0].FileId != "5,01637037d6" {
+		t.Errorf("deleted %v, want the folded chunk", deleted)
+	}
+	if len(added) != 1 || !added[0].IsChunkManifest {
+		t.Errorf("to copy %v, want only the manifest", added)
 	}
 }
 

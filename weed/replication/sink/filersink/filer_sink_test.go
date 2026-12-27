@@ -87,6 +87,14 @@ func dstEntry(mtime int64, srcFids ...string) *filer_pb.Entry {
 	return e
 }
 
+// manifestEntry builds a destination entry of one manifest spanning size bytes.
+// An empty src marks a manifest the destination's own filer made.
+func manifestEntry(mtime int64, size uint64, src string) *filer_pb.Entry {
+	return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Chunks: []*filer_pb.FileChunk{
+		{FileId: "dst", SourceFileId: src, Size: size, IsChunkManifest: true},
+	}}
+}
+
 // sized sets attr.FileSize, which the chunk helpers leave at zero.
 func sized(e *filer_pb.Entry, size uint64) *filer_pb.Entry {
 	e.Attributes.FileSize = size
@@ -215,6 +223,10 @@ func TestChooseUpdateAction(t *testing.T) {
 		{"older, stale backup chunk -> repair", dstEntry(100, "A", "X"), srcEntry(100, "A", "B"), srcEntry(200, "A", "B"), updateRepair},
 		{"equal-mtime stale -> deferred (normal)", dstEntry(200, "A", "X"), srcEntry(200, "A", "B"), srcEntry(200, "A", "B"), updateNormal},
 		{"older, rsync chunks -> normal", dstEntry(100, "", ""), srcEntry(100, "A", "B"), srcEntry(200, "A", "B"), updateNormal},
+		// a manifest the destination made itself cannot follow a truncate
+		{"source shrank, dest has its own manifest -> repair", manifestEntry(100, 10, ""), sized(srcEntry(100, "A"), 10), srcEntry(200), updateRepair},
+		{"source grew, dest has its own manifest -> normal", manifestEntry(100, 1, ""), srcEntry(100, "A"), srcEntry(200, "A", "B"), updateNormal},
+		{"source shrank, dest has a copy of a source manifest -> normal", manifestEntry(100, 10, "A"), srcEntry(100, "A", "B"), srcEntry(200), updateNormal},
 		// in-sync fast path: destination holds exactly oldEntry's chunks → normal
 		{"in-sync (fast path) -> normal", dstEntry(100, "A", "B"), srcEntry(100, "A", "B"), srcEntry(200, "A", "B"), updateNormal},
 		// A mount rewrite that sets mtime back (cp -p, robocopy, Samba): truncate and
