@@ -106,7 +106,7 @@ func saveMetaFile(name string, write func(io.Writer) error) error {
 		return errors.Join(writeMetaOutput(name, f, write), f.Close())
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(name), ".fs.meta.save-*.tmp")
 	if err != nil {
 		return err
 	}
