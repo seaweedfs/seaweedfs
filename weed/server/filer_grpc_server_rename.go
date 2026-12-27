@@ -57,7 +57,11 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 			continue
 		}
 		id := string(hardLinkId)
-		lock := fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock)
+		lock, lockErr := fs.waitForLinkLock(ctx, intention, id)
+		if lockErr != nil {
+			unlock()
+			return ctx, func() {}, status.FromContextError(lockErr).Err()
+		}
 		unlocks = append(unlocks, func() { fs.linkLockTable.ReleaseLock(id, lock) })
 		var release func()
 		if ctx, release, err = fs.filer.HoldLink(ctx, hardLinkId); err != nil {
@@ -67,6 +71,23 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 		unlocks = append(unlocks, release)
 	}
 	return ctx, unlock, nil
+}
+
+// waitForLinkLock queues for this filer's lock of a hard-linked file until ctx
+// ends: its holder may be waiting for another filer, and the caller holds paths.
+func (fs *FilerServer) waitForLinkLock(ctx context.Context, intention, id string) (*util.ActiveLock, error) {
+	if lock, acquired := fs.linkLockTable.TryAcquireLock(intention, id, util.ExclusiveLock); acquired {
+		return lock, nil
+	}
+	acquired := make(chan *util.ActiveLock, 1)
+	go func() { acquired <- fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock) }()
+	select {
+	case lock := <-acquired:
+		return lock, nil
+	case <-ctx.Done():
+		go func() { fs.linkLockTable.ReleaseLock(id, <-acquired) }()
+		return nil, ctx.Err()
+	}
 }
 
 // lockLinkOnRing takes the lock of a hard-linked file that the filers on this

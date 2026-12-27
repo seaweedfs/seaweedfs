@@ -273,6 +273,9 @@ func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId Hard
 // before the paths takes the longer value for none, and the record's count,
 // which is no lower, for the names.
 func (fsw *FilerStoreWrapper) writeLinkNames(ctx context.Context, hardLinkId HardLinkId, count int32, paths []string) error {
+	if err := checkLinkHeld(ctx, hardLinkId); err != nil {
+		return err
+	}
 	value := make([]byte, 4)
 	util.Uint32toBytes(value, uint32(count))
 	for _, path := range paths {
