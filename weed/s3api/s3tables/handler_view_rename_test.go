@@ -125,6 +125,42 @@ func TestRenameTableRejectsView(t *testing.T) {
 	assert.Equal(t, ErrCodeNoSuchTable, s3Err.Type)
 }
 
+// A name a table or view has left, by a drop or a rename, is free for a view
+// as it is for a table.
+func TestCreateViewTakesAVacatedName(t *testing.T) {
+	ns := []string{"ns"}
+	uuidLocation := renameLocation("ns/n-1f2e/metadata/v1.metadata.json")
+	createTable := func(t *testing.T, m *Manager, fs *s3tablestest.MemFiler) {
+		requireOK(t, m, fs, "CreateTable", &CreateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: ns, Name: "n", Format: FormatIceberg, MetadataLocation: uuidLocation})
+	}
+	for _, tc := range []struct {
+		name   string
+		vacate func(t *testing.T, m *Manager, fs *s3tablestest.MemFiler)
+	}{
+		{"dropped table", func(t *testing.T, m *Manager, fs *s3tablestest.MemFiler) {
+			createTable(t, m, fs)
+			requireOK(t, m, fs, "DeleteTable", &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: ns, Name: "n"})
+		}},
+		{"renamed table", func(t *testing.T, m *Manager, fs *s3tablestest.MemFiler) {
+			createTable(t, m, fs)
+			requireOK(t, m, fs, "RenameTable", &RenameTableRequest{TableBucketARN: mustBucketARN(t), SourceNamespace: ns, SourceName: "n", DestNamespace: ns, DestName: "n2"})
+		}},
+		{"renamed view", func(t *testing.T, m *Manager, fs *s3tablestest.MemFiler) {
+			require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateView",
+				&CreateViewRequest{TableBucketARN: mustBucketARN(t), Namespace: ns, Name: "n", MetadataLocation: uuidLocation}, nil, ""))
+			require.NoError(t, runRenameView(t, m, fs, "n", "n2"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			tc.vacate(t, m, fs)
+
+			requireOK(t, m, fs, "CreateView", &CreateViewRequest{TableBucketARN: mustBucketARN(t), Namespace: ns, Name: "n"})
+			requireOK(t, m, fs, "GetView", &GetViewRequest{TableBucketARN: mustBucketARN(t), Namespace: ns, Name: "n"})
+		})
+	}
+}
+
 // A policy scoped to the view ARN must authorize renaming that view. Checking
 // the source against a table ARN would silently ignore it.
 func TestRenameViewAuthorizesAgainstTheViewARN(t *testing.T) {

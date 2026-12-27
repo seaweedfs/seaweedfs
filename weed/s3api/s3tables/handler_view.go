@@ -139,6 +139,14 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 			return filer_pb.ErrNotFound
 		}
 		if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok && EntryType(entry.Extended) != EntryTypeView {
+			holds, err := DirHoldsFiles(r.Context(), client, viewPath, time.Time{})
+			if err != nil {
+				return err
+			}
+			if !holds {
+				// a dropped or renamed table leaves its name directory empty
+				return filer_pb.ErrNotFound
+			}
 			conflict = fmt.Sprintf("%s already exists and is not a table or view", viewName)
 			return nil
 		}
