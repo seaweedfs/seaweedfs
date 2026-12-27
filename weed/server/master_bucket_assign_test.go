@@ -22,8 +22,10 @@ func TestBucketLoadsDecideWhatGetsAnOwner(t *testing.T) {
 	requests := func(perSecond uint64) *master_pb.BucketLoad {
 		return &master_pb.BucketLoad{Requests: perSecond * 10}
 	}
-	report("f1", 0, map[string]*master_pb.BucketLoad{"small": requests(5), "shared": requests(1500), "huge": {Requests: 1, Bytes: 2 * bucketAssignMaxBytes}})
-	report("f2", time.Second, map[string]*master_pb.BucketLoad{"shared": requests(1500)})
+	for _, at := range []time.Duration{0, bucketAssignSeen - 2*time.Second} {
+		report("f1", at, map[string]*master_pb.BucketLoad{"small": requests(5), "shared": requests(1500), "huge": {Requests: 1, Bytes: 2 * bucketAssignMaxBytes}})
+		report("f2", at+time.Second, map[string]*master_pb.BucketLoad{"shared": requests(1500)})
+	}
 	require.Empty(t, assignable(bucketAssignSeen-time.Second), "too early to tell")
 	require.Equal(t, []string{"small"}, assignable(bucketAssignSeen), "one filer can not serve what two do, nor copy a huge one")
 	other, _ := l.assignable("", now.Add(bucketAssignSeen))
@@ -31,11 +33,14 @@ func TestBucketLoadsDecideWhatGetsAnOwner(t *testing.T) {
 	_, loads := l.assignable("g", now)
 	require.Equal(t, map[string]float64{"f1": 1505.1, "f2": 1500}, loads)
 
-	report("f1", bucketAssignQuiet, map[string]*master_pb.BucketLoad{"shared": requests(10)})
-	require.Equal(t, []string{"shared", "small"}, assignable(bucketAssignQuiet+2*time.Second), "it calmed down")
+	calm := bucketAssignSeen + bucketAssignQuiet
+	report("f1", calm, map[string]*master_pb.BucketLoad{"shared": requests(10)})
+	require.Equal(t, []string{"shared"}, assignable(calm+time.Second), "it calmed down, and the other one may be deleted")
+	report("f1", calm, map[string]*master_pb.BucketLoad{"shared": requests(10), "small": requests(5)})
+	require.Equal(t, []string{"shared", "small"}, assignable(calm+time.Second))
 	l.holdBack("g", "small", now.Add(2*bucketAssignQuiet))
-	require.Equal(t, []string{"shared"}, assignable(bucketAssignQuiet+2*time.Second))
-	report("f1", bucketAssignQuiet+bucketLoadForget+time.Second, nil)
+	require.Equal(t, []string{"shared"}, assignable(calm+time.Second))
+	report("f1", calm+bucketLoadForget+time.Second, nil)
 	require.Empty(t, l.buckets)
 
 	l.report(&master_pb.LeaseBucketShardsRequest{FilerGroup: "g", Filer: "f1"}, now)
