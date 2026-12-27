@@ -1884,6 +1884,8 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 }
 
 func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+	searchCtx, cancelSearch := context.WithTimeout(ctx, listOffsetsLookupTimeout)
+	defer cancelSearch()
 
 	// Parse minimal request to understand what's being asked (header already stripped)
 	offset := 0
@@ -2016,7 +2018,7 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 				responseTimestamp = 0 // No specific timestamp for latest
 			default: // the first record stamped at or after timestamp
 				var err error
-				responseOffset, responseTimestamp, err = h.offsetForTimestamp(ctx, string(topicName), int32(partitionID), timestamp)
+				responseOffset, responseTimestamp, err = h.offsetForTimestamp(searchCtx, string(topicName), int32(partitionID), timestamp)
 				if err != nil {
 					errorCode = ErrorCodeNotLeaderOrFollower
 				}
@@ -2057,16 +2059,17 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 
 }
 
-// listOffsetsLookupTimeout bounds a timestamp lookup, which runs on the connection's control
-// worker ahead of its heartbeats and commits.
+// listOffsetsLookupTimeout bounds the timestamp lookups of one ListOffsets request, which run
+// on the connection's control worker ahead of its heartbeats and commits.
 const listOffsetsLookupTimeout = 5 * time.Second
 
 // offsetForTimestamp returns the offset and time (ms) of the first record stamped at or after
 // timestamp, or -1 and -1 when there is none. The broker stamps records in offset order, so it
 // halves the log, reading one record at a time.
 func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (int64, int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, listOffsetsLookupTimeout)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return -1, -1, err
+	}
 	low, err := h.seaweedMQHandler.GetEarliestOffset(topic, partition)
 	if err != nil {
 		return -1, -1, err

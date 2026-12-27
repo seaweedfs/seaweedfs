@@ -110,15 +110,43 @@ func (p *boundedReads) GetStoredRecords(ctx context.Context, topic string, parti
 func TestListOffsetsByTimestampBoundsTheLookup(t *testing.T) {
 	log := &boundedReads{loggedPartition: loggedPartition{records: []loggedRecord{{0, 1000}, {1, 2000}, {2, 3000}, {3, 4000}}}, t: t}
 	h := &Handler{seaweedMQHandler: log}
-	if offset, ms, err := h.offsetForTimestamp(context.Background(), "events", 0, 3500); err != nil || offset != 3 || ms != 4000 {
-		t.Fatalf("got offset %d time %d err %v, want offset 3 time 4000", offset, ms, err)
+	// one request asking two partitions by time
+	request := binary.BigEndian.AppendUint32(nil, 0xffffffff)
+	request = binary.BigEndian.AppendUint32(request, 1)
+	request = binary.BigEndian.AppendUint16(request, uint16(len("events")))
+	request = append(request, "events"...)
+	request = binary.BigEndian.AppendUint32(request, 2)
+	for partition := uint32(0); partition < 2; partition++ {
+		request = binary.BigEndian.AppendUint32(request, partition)
+		request = binary.BigEndian.AppendUint64(request, 3500)
 	}
-	if len(log.deadlines) < 2 {
-		t.Fatalf("the lookup read %d records, want several", len(log.deadlines))
+	response, err := h.handleListOffsets(context.Background(), 1, 1, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partition := response[len(response)-18:]
+	if code, offset := int16(binary.BigEndian.Uint16(partition)), int64(binary.BigEndian.Uint64(partition[10:])); code != ErrorCodeNone || offset != 3 {
+		t.Fatalf("got error %d offset %d, want offset 3", code, offset)
+	}
+	if len(log.deadlines) < 4 {
+		t.Fatalf("the lookups read %d records, want several per partition", len(log.deadlines))
 	}
 	for _, deadline := range log.deadlines[1:] {
 		if !deadline.Equal(log.deadlines[0]) {
-			t.Fatalf("reads have deadlines %v, want one for the whole lookup", log.deadlines)
+			t.Fatalf("reads have deadlines %v, want one for the whole request", log.deadlines)
 		}
+	}
+}
+
+func TestListOffsetsByTimestampStopsAtTheDeadline(t *testing.T) {
+	log := &boundedReads{loggedPartition: loggedPartition{records: []loggedRecord{{0, 1000}}}, t: t}
+	h := &Handler{seaweedMQHandler: log}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if offset, ms, err := h.offsetForTimestamp(ctx, "events", 0, 500); err == nil || offset != -1 || ms != -1 {
+		t.Fatalf("got offset %d time %d err %v, want a failed lookup", offset, ms, err)
+	}
+	if len(log.deadlines) != 0 {
+		t.Fatalf("an expired lookup read %d records", len(log.deadlines))
 	}
 }
