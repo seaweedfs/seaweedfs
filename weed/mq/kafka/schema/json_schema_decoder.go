@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -258,11 +259,12 @@ func (jsd *JSONSchemaDecoder) objectSchemaToRecordType(schemaDoc map[string]inte
 			continue
 		}
 
+		types, _ := fieldSchemaMap["type"].([]interface{})
 		field := &schema_pb.Field{
 			Name:       fieldName,
 			FieldIndex: fieldIndex,
 			Type:       jsd.jsonSchemaTypeToType(fieldSchemaMap),
-			IsRequired: requiredFields[fieldName],
+			IsRequired: requiredFields[fieldName] && !slices.Contains(types, any("null")),
 			IsRepeated: jsd.isArrayType(fieldSchemaMap),
 		}
 

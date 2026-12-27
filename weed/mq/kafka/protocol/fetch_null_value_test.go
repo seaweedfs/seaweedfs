@@ -23,6 +23,29 @@ func (h *recordValueHandler) ProduceRecordValue(_ context.Context, _ string, _ i
 	return 0, nil
 }
 
+// Protobuf of the client's own can parse as a record with an unset value: here a message whose
+// first field is a message with a string. A topic without a schema keeps its bytes.
+func TestFetchKeepsProtobufThatParsesAsARecord(t *testing.T) {
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/subjects" {
+			w.Write([]byte("[]"))
+		} else {
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	// {1: {1: "bob"}}
+	message := []byte{0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}
+	if got := h.decodeRecordValueToKafkaMessage("raw", message); !bytes.Equal(got, message) {
+		t.Errorf("fetched %q, want %x", got, message)
+	}
+}
+
 // A record with a null field is stored with an unset value, which fetch must still recognize as
 // a stored record and encode again.
 func TestFetchEncodesRecordsWithNulls(t *testing.T) {

@@ -1038,6 +1038,12 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 		return recordValueBytes
 	}
 
+	// protobuf of the client's own can parse as a record with unset values, such as one whose
+	// first field is a message; only a topic with a schema has stored nulls
+	if hasUnsetValue(recordValue) && !h.hasValueSchema(topicName) {
+		return recordValueBytes
+	}
+
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
 	if h.IsSchemaEnabled() {
 		if encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue); err == nil {
@@ -1048,6 +1054,26 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 
 	// Fallback: convert RecordValue to JSON
 	return h.recordValueToJSON(recordValue)
+}
+
+// hasUnsetValue reports whether a field of the record has no value, which is how a null is stored
+func hasUnsetValue(recordValue *schema_pb.RecordValue) bool {
+	for _, value := range recordValue.Fields {
+		if value.GetKind() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// hasValueSchema reports whether the topic's values have a schema: one a produce recorded, or one
+// registered for the topic
+func (h *Handler) hasValueSchema(topicName string) bool {
+	if config, err := h.getTopicSchemaConfig(topicName); err == nil && config.ValueSchemaID != 0 {
+		return true
+	}
+	_, err := h.schemaManager.GetLatestSchema(topicName + "-value")
+	return err == nil
 }
 
 // isValidRecordValue checks if a RecordValue looks like a real RecordValue or garbage from random bytes

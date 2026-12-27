@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -332,9 +333,11 @@ func convertAvroFieldToSeaweedMQ(avroField map[string]interface{}, fieldIndex in
 		return nil, fmt.Errorf("failed to convert field type for %s: %w", name, err)
 	}
 
-	// Check if field has a default value (indicates it's optional)
+	// A default makes a field optional, and so does a union with null: compaction writes a null into
+	// a required column as 0 or ""
 	_, hasDefault := avroField["default"]
-	isRequired := !hasDefault
+	union, _ := avroField["type"].([]interface{})
+	isRequired := !hasDefault && !slices.Contains(union, any("null"))
 
 	return &schema_pb.Field{
 		Name:       name,
