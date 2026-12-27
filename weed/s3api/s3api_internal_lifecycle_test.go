@@ -843,14 +843,15 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 // is left alone.
 func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	for _, tc := range []struct {
-		name, mime string
-		history    bool
-		outcome    s3_lifecycle_pb.LifecycleDeleteOutcome
-		object     bool // "dir/" is still an object afterwards
+		name, mime       string
+		history, rewrite bool
+		outcome          s3_lifecycle_pb.LifecycleDeleteOutcome
+		object           bool // "dir/" is still an object afterwards
 	}{
-		{"folder object", s3_constants.FolderMimeType, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object under a delete marker", s3_constants.FolderMimeType, true, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"plain directory", "", false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
+		{"folder object", s3_constants.FolderMimeType, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object under a delete marker", s3_constants.FolderMimeType, true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object written again before the lock", s3_constants.FolderMimeType, false, true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
+		{"plain directory", "", false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
@@ -868,6 +869,12 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			s3a := newPutTestServer(t, startFakeFiler(t, fake))
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				if tc.rewrite {
+					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+				return nil, nil
+			}
 
 			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
 				Bucket:           "b",

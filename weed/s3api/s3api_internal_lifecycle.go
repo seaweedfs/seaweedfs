@@ -255,9 +255,18 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 	}
 	// no header asks to bypass retention
 	r := (&http.Request{Header: http.Header{}}).WithContext(ctx)
+	replaced := false
 	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
+		// PutObject takes the same lock and may have written the object again
+		live, err := s3a.fetchObjectEntryRequired(req.Bucket, req.ObjectPath)
+		if replaced = err == nil && !identityMatches(computeEntryIdentity(live), req.ExpectedIdentity); replaced {
+			return s3err.ErrNone
+		}
 		return s3a.deleteDirectoryMarker(r, req.Bucket, req.ObjectPath)
 	})
+	if replaced {
+		return noopResolved("STALE_IDENTITY")
+	}
 	if code == s3err.ErrAccessDenied {
 		return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, Reason: "locked"}
 	}
