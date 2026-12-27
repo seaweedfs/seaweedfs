@@ -335,6 +335,8 @@ func TestInodeIndexOfAPeer(t *testing.T) {
 	require.Equal(t, b+"/e/new", peer.find(801, b))
 	require.Equal(t, b+"/e/new", peer.find(801, "/"))
 	require.Equal(t, b+"/e/old", peer.find(802, b))
+	peer.fs.filer.Store.OnBucketDeletion("photos") // comes before the replay
+	require.False(t, peer.hasRow(801, "/"))
 	h.remove(b + "/e")
 	replay()
 	require.False(t, peer.hasRow(801, b))

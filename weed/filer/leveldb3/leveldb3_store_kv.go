@@ -34,10 +34,10 @@ func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
 	return "/buckets/" + bucket
 }
 
-// DropInodePointers commits in batches: the bucket's rows stay until the last
-// one, so a filer that stops half way finds the rest when it deletes the bucket
-// again.
-func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_util.FullPath, pointer []byte) error {
+// DropInodePointers finds in the bucket's rows what their pointers hold. It
+// commits in batches: the rows stay until the last one, so a filer that stops
+// half way finds the rest when it deletes the bucket again.
+func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_util.FullPath, _ []byte) error {
 	const batch = 1000
 	defaultDB, _, _, err := store.findDB("", false)
 	if err != nil {
@@ -59,7 +59,11 @@ func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_uti
 			return true
 		}
 		var found []byte
-		if found, failed = store.get(ctx, defaultDB, DEFAULT, key); failed == nil && bytes.Equal(found, pointer) {
+		if found, failed = store.get(ctx, defaultDB, DEFAULT, key); failed == nil {
+			pointer := &filer_pb.InodeRow{}
+			if proto.Unmarshal(found, pointer) != nil || pointer.BucketInode != row.BucketInode {
+				return true
+			}
 			if keys = append(keys, bytes.Clone(key)); len(keys) == batch {
 				failed = drop()
 			}

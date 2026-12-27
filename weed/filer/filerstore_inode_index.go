@@ -23,7 +23,8 @@ type InodeRowStore interface {
 	// path, and the rows used under WithKvPath(path), or "".
 	InodeRowBase(path util.FullPath) string
 	// DropInodePointers deletes, outside the bucket, each row whose key the
-	// bucket has a row for and whose value is pointer.
+	// bucket has a row for and whose value is pointer, before the bucket is
+	// dropped.
 	DropInodePointers(ctx context.Context, bucket util.FullPath, pointer []byte) error
 }
 
