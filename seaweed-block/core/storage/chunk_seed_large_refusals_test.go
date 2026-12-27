@@ -83,6 +83,18 @@ func TestAboveTheFirstFormatsSizeOnlyTheSeedOfAnEmptyStoreIsACheckpoint(t *testi
 			refused(t, s, "the seed over a chunk that is "+name, ErrChunkCoverageUnavailable, seed(s))
 		}
 	})
+	t.Run("a seed of a map that changed after the question", func(t *testing.T) {
+		s := empty(t)
+		s.sb.VolumeSize = size
+		if err := s.CanSeedChunkFrontier(7); err != nil {
+			t.Fatalf("setup: the question: %v", err)
+		}
+		s.v3.mapEntries.set(3, chunkLSNEntryV3{LSN: 1, Unknown: true})
+		refused(t, s, "the seed's checkpoint", ErrChunkCoverageUnavailable, func() error {
+			_, err := s.publishCheckpointV3(7, true, s.v3.recoverGen.Load())
+			return err
+		})
+	})
 	t.Run("a seed of a copy that is not fresh", func(t *testing.T) {
 		s := empty(t)
 		if err := s.SetLayoutIdentity("copy-1", false); err != nil {
