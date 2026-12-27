@@ -147,24 +147,30 @@ func saveDownload(target string, write func(*os.File) error) error {
 		mode = 0600
 	}
 
-	tmp := filepath.Join(filepath.Dir(target), ".download-"+rand.Text())
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-	if err != nil {
-		return err
-	}
 	// An interrupt exits without running deferred calls.
 	stagedDownloadHook.Do(func() {
 		grace.OnInterrupt(func() {
-			stagedDownloads.Range(func(name, _ any) bool {
+			stagedDownloads.Range(func(name, f any) bool {
+				// Windows cannot remove a file that is still open.
+				if f, ok := f.(*os.File); ok {
+					f.Close()
+				}
 				os.Remove(name.(string))
 				return true
 			})
 		})
 	})
+	tmp := filepath.Join(filepath.Dir(target), ".download-"+rand.Text())
 	stagedDownloads.Store(tmp, nil)
-	defer func() {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
 		stagedDownloads.Delete(tmp)
+		return err
+	}
+	stagedDownloads.Store(tmp, f)
+	defer func() {
 		os.Remove(tmp)
+		stagedDownloads.Delete(tmp)
 	}()
 	if info == nil {
 		err = write(f)
