@@ -107,52 +107,78 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	publisher := topic.NewLocalPublisher()
 	localTopicPartition.Publishers.AddPublisher(clientName, publisher)
 
-	defer func() {
-		// remove the publisher
-		localTopicPartition.Publishers.RemovePublisher(clientName)
-		// Use topic-aware shutdown logic to prevent aggressive removal of system topics
-		if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
-			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
-			glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
-		}
-	}()
-
 	// send a hello message
 	stream.Send(&mq_pb.PublishMessageResponse{})
 
 	// The acks follow the messages in order, and no message waits for the ack of the one before:
-	// with a follower that would be a round trip each.
+	// with a follower that would be a round trip each. The messages are received apart from here,
+	// so that a follower that fails ends the stream while no message comes in.
 	acks := make(chan publishAck, maxPendingAcks)
-	acked := make(chan error, 1)
+	received := make(chan struct{})
+	var last *mq_pb.PublishMessageResponse
+	var receiveErr error
 	go func() {
-		err := sendPublishAcks(stream, acks, localTopicPartition.Replica, publisher)
-		if replica := localTopicPartition.Replica; err != nil && replica != nil && replica.Err() != nil {
-			// the loop below can be waiting for the publisher, which waits for this
-			refused := &mq_pb.PublishMessageResponse{}
-			refused.ErrorCode, refused.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, err))
-			stream.Send(refused)
-		}
-		acked <- err
-	}()
-	// end sends the last response, if any, after the acks
-	end := func(last *mq_pb.PublishMessageResponse) error {
+		last, receiveErr = b.receiveMessages(stream, initMessage, localTopicPartition, acks)
+		close(received)
 		close(acks)
-		if err := <-acked; err != nil || last == nil {
-			return err
+	}()
+	defer func() {
+		removePublisher := func() {
+			// remove the publisher
+			localTopicPartition.Publishers.RemovePublisher(clientName)
+			// Use topic-aware shutdown logic to prevent aggressive removal of system topics
+			if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
+				b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
+				glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
+			}
 		}
+		select {
+		case <-received:
+			removePublisher()
+		default:
+			// returning ends the stream, and with it receiveMessages
+			go func() {
+				<-received
+				removePublisher()
+			}()
+		}
+	}()
+
+	if err := sendPublishAcks(stream, acks, localTopicPartition.Replica, publisher); err != nil {
+		if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
+			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, err))
+			return stream.Send(response)
+		}
+		return err
+	}
+	if last != nil {
 		return stream.Send(last)
 	}
+	if receiveErr != nil {
+		return receiveErr
+	}
+
+	glog.V(0).Infof("topic %v partition %v publish stream from %s closed.", initMessage.Topic, initMessage.Partition, initMessage.PublisherName)
+
+	return nil
+}
+
+// receiveMessages stores the messages of a publish stream and queues their acks, until the stream
+// ends or a message is refused. It returns the response to send after the acks, or the error to
+// end the stream with, if any.
+func (b *MessageQueueBroker) receiveMessages(stream mq_pb.SeaweedMessaging_PublishMessageServer, initMessage *mq_pb.PublishMessageRequest_InitMessage, localTopicPartition *topic.LocalPartition, acks chan<- publishAck) (last *mq_pb.PublishMessageResponse, err error) {
+	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
+	last = &mq_pb.PublishMessageResponse{}
 
 	// process each published messages
 	for {
 		// receive a message
 		req, err := stream.Recv()
 		if err != nil {
-			if err == io.EOF {
-				break
+			if err != io.EOF {
+				glog.V(0).Infof("topic %v partition %v publish stream from %s error: %v", initMessage.Topic, initMessage.Partition, initMessage.PublisherName, err)
 			}
-			glog.V(0).Infof("topic %v partition %v publish stream from %s error: %v", initMessage.Topic, initMessage.Partition, initMessage.PublisherName, err)
-			break
+			return nil, nil
 		}
 
 		// Process the received message
@@ -177,8 +203,8 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 
 		if localTopicPartition.IsFenced() {
-			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
-			return end(response)
+			last.ErrorCode, last.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
+			return last, nil
 		}
 
 		ack := publishAck{response: &mq_pb.PublishMessageResponse{AckTsNs: dataMessage.TsNs}, offset: -1}
@@ -187,11 +213,10 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 			assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
 			if err != nil {
 				if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
-					response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replica.Err()))
-					return end(response)
+					last.ErrorCode, last.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replica.Err()))
+					return last, nil
 				}
-				end(nil)
-				return fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
+				return nil, fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
 			}
 
 			// No ForceFlush - subscribers use per-subscriber notification channels for instant wake-up
@@ -204,17 +229,10 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 		select {
 		case acks <- ack:
-		case err := <-acked:
-			return err
+		case <-stream.Context().Done():
+			return nil, nil
 		}
 	}
-	if err := end(nil); err != nil {
-		return err
-	}
-
-	glog.V(0).Infof("topic %v partition %v publish stream from %s closed.", initMessage.Topic, initMessage.Partition, initMessage.PublisherName)
-
-	return nil
 }
 
 // maxPendingAcks is how many messages of a publisher the broker takes before their acks are sent.

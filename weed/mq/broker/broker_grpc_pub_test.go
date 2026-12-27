@@ -104,7 +104,7 @@ func (f slowFollower) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollo
 }
 
 // publishToPair publishes messages to a partition led by this broker, and waits for as many answers
-// as wanted before it closes the stream.
+// as wanted before it closes the stream. A refusal is the last one, and ends the stream.
 func publishToPair(t *testing.T, follower mq_pb.SeaweedMessagingServer, messages, wanted int) (answers []*mq_pb.PublishMessageResponse) {
 	t.Helper()
 	const leader = "127.0.0.1:17777"
@@ -141,6 +141,12 @@ func publishToPair(t *testing.T, follower mq_pb.SeaweedMessagingServer, messages
 			t.Fatalf("answers %v, then %v", answers, err)
 		}
 		answers = append(answers, answer)
+	}
+	if last := answers[len(answers)-1]; last.Error != "" {
+		// the broker ends the stream, though the publisher neither sends nor closes
+		if answer, err := stream.Recv(); err != io.EOF {
+			t.Fatalf("after the refusal %v: %v, %v", last, answer, err)
+		}
 	}
 	return answers
 }
