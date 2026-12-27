@@ -80,6 +80,15 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
+	// An export of a missing path would replace the backup with an empty file.
+	root, _, _, err := filer_pb.GetEntry(context.Background(), commandEnv, util.FullPath(path))
+	if err == nil && root == nil {
+		err = filer_pb.ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get entry %s: %w", path, err)
+	}
+
 	var cipherKey util.CipherKey
 	if *isObfuscate {
 		cipherKey = util.GenCipherKey()
