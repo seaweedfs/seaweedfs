@@ -122,7 +122,12 @@ func (fs *FilerServer) bucketStream(srv any, stream grpc.ServerStream, info *grp
 		if md := fs.nameBucketOwner(stream.Context(), fs.requestPath(req)); md != nil {
 			stream.SetHeader(md)
 		}
-		return handler(srv, &readStream{ServerStream: stream, req: req, ctx: fs.withServedBucket(stream.Context(), fs.requestPath(req))})
+		read := &readStream{ServerStream: stream, req: req, ctx: fs.withServedBucket(stream.Context(), fs.requestPath(req))}
+		err := handler(srv, read)
+		if errors.Is(err, filer.ErrFollowsLog) && !read.hasAnswered {
+			return fmt.Errorf("%w: %w", errHandedOver, err)
+		}
+		return err
 	})
 }
 
@@ -179,9 +184,18 @@ type readStream struct {
 	grpc.ServerStream
 	req proto.Message
 	ctx context.Context
+
+	hasAnswered bool
 }
 
 func (s *readStream) Context() context.Context { return s.ctx }
+
+func (s *readStream) SendMsg(m any) error {
+	rename, isRename := m.(*filer_pb.StreamRenameEntryResponse)
+	isKeepAlive := isRename && rename.EventNotification.GetOldEntry() == nil && rename.EventNotification.GetNewEntry() == nil
+	s.hasAnswered = s.hasAnswered || !isKeepAlive
+	return s.ServerStream.SendMsg(m)
+}
 
 func (s *readStream) RecvMsg(m any) error {
 	if s.req == nil {
