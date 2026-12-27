@@ -55,7 +55,6 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 				Gid:           header.Gid,
 				SymlinkTarget: target,
 				Inode:         inode,
-				Indexed:       wfs.indexesInodes(context.Background()),
 			},
 		},
 		Signatures:               []int32{wfs.signature},
@@ -67,6 +66,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		OExcl: true,
 	}
 
+	wfs.markIndexed(request.Entry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 
 	var answerLost atomic.Bool

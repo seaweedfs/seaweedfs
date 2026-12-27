@@ -102,15 +102,35 @@ func (wfs *WFS) indexesInodes(ctx context.Context) bool {
 	return wfs.option.NfsExport && wfs.option.FilerTokenSource == nil && wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityInodeIndex))
 }
 
-// indexesEveryInode is indexesInodes for a mount whose files the filer finds in
-// one place, also where it keeps the numbers of each bucket apart.
+// isAboveBuckets reports whether the mount shows several buckets: a filer that
+// keeps the numbers of each apart then has to find out which one to look in.
+func (wfs *WFS) isAboveBuckets() bool {
+	return wfs.option.FilerMountRootPath == "/" || wfs.option.FilerMountRootPath == "/buckets"
+}
+
+func (wfs *WFS) indexesFromRoot(ctx context.Context) bool {
+	return wfs.isAboveBuckets() && wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityInodeIndexFromRoot))
+}
+
+// indexesEveryInode reports whether the filers find every file of the mount.
 func (wfs *WFS) indexesEveryInode() bool {
-	return wfs.option.FilerMountRootPath != "/" && wfs.option.FilerMountRootPath != "/buckets" && wfs.indexesInodes(context.Background())
+	ctx := context.Background()
+	return wfs.indexesInodes(ctx) && (!wfs.isAboveBuckets() || wfs.indexesFromRoot(ctx))
+}
+
+// markIndexed has the filer index a file that is about to be created.
+func (wfs *WFS) markIndexed(attr *filer_pb.FuseAttributes) {
+	ctx := context.Background()
+	attr.Indexed = wfs.indexesInodes(ctx)
+	attr.IndexedFromRoot = attr.Indexed && wfs.indexesFromRoot(ctx)
 }
 
 // indexInode has the filer index a file the kernel looked up at path.
 func (wfs *WFS) indexInode(ctx context.Context, path util.FullPath, entry *filer.Entry) {
-	if wfs.option.NfsExport && !entry.Indexed && wfs.indexesInodes(ctx) {
+	if !wfs.option.NfsExport || entry.IndexedFromRoot || entry.Indexed && !wfs.isAboveBuckets() {
+		return
+	}
+	if wfs.indexesInodes(ctx) && (!entry.Indexed || wfs.indexesFromRoot(ctx)) {
 		wfs.inodeIndexer.add(ctx, entry.ShownInode(), path)
 	}
 }
@@ -119,7 +139,7 @@ func (wfs *WFS) indexInode(ctx context.Context, path util.FullPath, entry *filer
 // flags as every other does, and does not send those files again.
 func (wfs *WFS) sendInodesToIndex(items []*filer_pb.IndexInodesRequest_Item) error {
 	return wfs.withFilerClient(context.Background(), false, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		_, err := client.IndexInodes(ctx, &filer_pb.IndexInodesRequest{Items: items})
+		_, err := client.IndexInodes(ctx, &filer_pb.IndexInodesRequest{Items: items, FromRoot: wfs.indexesFromRoot(ctx)})
 		return err
 	})
 }
