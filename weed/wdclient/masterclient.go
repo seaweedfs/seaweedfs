@@ -399,6 +399,11 @@ func NewMasterClient(grpcDialOption grpc.DialOption, filerGroup string, clientTy
 	return mc
 }
 
+// SetRack is for before the client connects.
+func (mc *MasterClient) SetRack(rack string) {
+	mc.rack = rack
+}
+
 func (mc *MasterClient) SetOnPeerUpdateFn(onPeerUpdate func(update *master_pb.ClusterNodeUpdate, startFrom time.Time)) {
 	mc.OnPeerUpdateLock.Lock()
 	mc.OnPeerUpdate = onPeerUpdate
