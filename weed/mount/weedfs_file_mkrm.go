@@ -669,7 +669,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	fileMode := toOsFileMode(mode)
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
-	inode = wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
+	inode = wfs.inodeToPath.AllocateInode()
 
 	newEntry = &filer_pb.Entry{
 		Name:        name,
