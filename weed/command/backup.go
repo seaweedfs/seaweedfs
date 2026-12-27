@@ -143,14 +143,14 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 	// unless an earlier run left a copy named by the id alone.
 	collection := *s.collection
 	if collection == "" {
-		if strings.ContainsAny(stats.Collection, `/\`) {
-			return fmt.Errorf("volume server reported collection %q", stats.Collection), false
-		}
 		if err := storage.ReconcileCompactState(*s.dir, "", vid); err != nil {
 			return fmt.Errorf("finishing an interrupted commit: %w", err), false
 		}
 		if !util.FileExists(storage.VolumeFileName(*s.dir, "", int(vid)) + ".dat") {
 			collection = stats.Collection
+			if name := collection + "_"; filepath.Base(name) != name {
+				return fmt.Errorf("collection %q reported by the volume server is no part of a file name", collection), false
+			}
 		}
 	}
 
