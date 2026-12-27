@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"google.golang.org/grpc"
 
@@ -16,11 +17,15 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 var (
 	d DownloadOptions
+
+	stagedDownloads    sync.Map
+	stagedDownloadHook sync.Once
 )
 
 type DownloadOptions struct {
@@ -147,7 +152,20 @@ func saveDownload(target string, write func(*os.File) error) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
+	// An interrupt exits without running deferred calls.
+	stagedDownloadHook.Do(func() {
+		grace.OnInterrupt(func() {
+			stagedDownloads.Range(func(name, _ any) bool {
+				os.Remove(name.(string))
+				return true
+			})
+		})
+	})
+	stagedDownloads.Store(tmp, nil)
+	defer func() {
+		stagedDownloads.Delete(tmp)
+		os.Remove(tmp)
+	}()
 	if info == nil {
 		err = write(f)
 	} else {

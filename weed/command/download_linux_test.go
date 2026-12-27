@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -79,4 +81,22 @@ func TestDownloadToFileConcurrentChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDownloadToFileInterrupted(t *testing.T) {
+	if dir := os.Getenv("DOWNLOAD_INTERRUPT_DIR"); dir != "" {
+		saveDownload(filepath.Join(dir, "file"), func(f *os.File) error {
+			f.WriteString("partial")
+			syscall.Kill(os.Getpid(), syscall.SIGINT)
+			time.Sleep(time.Minute)
+			return nil
+		})
+		return
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDownloadToFileInterrupted$")
+	cmd.Env = append(os.Environ(), "DOWNLOAD_INTERRUPT_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	requireDownloads(t, dir, nil)
 }
