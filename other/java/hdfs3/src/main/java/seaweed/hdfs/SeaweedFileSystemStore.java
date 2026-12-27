@@ -183,7 +183,7 @@ public class SeaweedFileSystemStore {
      * Returns whether the closest existing path above the given one is a file. The
      * filer would turn that file into a directory.
      */
-    boolean isBelowFile(Path path) {
+    boolean isBelowFile(Path path) throws IOException {
         for (Path parent = path.getParent(); parent != null && !parent.isRoot(); parent = parent.getParent()) {
             FilerProto.Entry entry = lookupEntry(parent);
             if (entry != null) {
