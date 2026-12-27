@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -118,6 +119,8 @@ func TestValidateLifecycleRules(t *testing.T) {
 		return "<Rule><ID>" + id + "</ID><Status>" + status + "</Status><Filter/>" + action + "</Rule>"
 	}
 	enabled := func(action string) string { return rule("a", "Enabled", action) }
+	filtered := func(filter string) string { return "<Rule><Status>Enabled</Status>" + filter + expire + "</Rule>" }
+	const tagA, tagB = `<Tag><Key>a</Key><Value>1</Value></Tag>`, `<Tag><Key>b</Key><Value>2</Value></Tag>`
 
 	for _, tc := range []struct {
 		name, rules string
@@ -152,12 +155,48 @@ func TestValidateLifecycleRules(t *testing.T) {
 		{"too many noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>101</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
 		{"negative noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>-1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
 		{"zero days after initiation", enabled(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), s3err.ErrInvalidArgument},
+
+		{"empty filter", filtered(`<Filter></Filter>`), s3err.ErrNone},
+		{"empty filter prefix", filtered(`<Filter><Prefix/></Filter>`), s3err.ErrNone},
+		{"rule prefix without a filter", filtered(`<Prefix>logs/</Prefix>`), s3err.ErrNone},
+		{"one tag", filtered(`<Filter>` + tagA + `</Filter>`), s3err.ErrNone},
+		{"size above zero", filtered(`<Filter><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></Filter>`), s3err.ErrNone},
+		{"and", filtered(`<Filter><And><Prefix>logs/</Prefix>` + tagA + tagB + `<ObjectSizeGreaterThan>1</ObjectSizeGreaterThan><ObjectSizeLessThan>9</ObjectSizeLessThan></And></Filter>`), s3err.ErrNone},
+		{"prefix and tag without and", filtered(`<Filter><Prefix>logs/</Prefix>` + tagA + `</Filter>`), s3err.ErrMalformedXML},
+		{"two tags without and", filtered(`<Filter>` + tagA + tagB + `</Filter>`), s3err.ErrMalformedXML},
+		{"prefix next to and", filtered(`<Filter><Prefix>logs/</Prefix><And>` + tagA + `</And></Filter>`), s3err.ErrMalformedXML},
+		{"size bounds without and", filtered(`<Filter><ObjectSizeGreaterThan>1</ObjectSizeGreaterThan><ObjectSizeLessThan>9</ObjectSizeLessThan></Filter>`), s3err.ErrMalformedXML},
+		{"two filters", filtered(`<Filter><Prefix>logs/</Prefix></Filter><Filter></Filter>`), s3err.ErrMalformedXML},
+		{"negative size", filtered(`<Filter><ObjectSizeGreaterThan>-1</ObjectSizeGreaterThan></Filter>`), s3err.ErrMalformedXML},
+		{"size below zero", filtered(`<Filter><ObjectSizeLessThan>0</ObjectSizeLessThan></Filter>`), s3err.ErrMalformedXML},
+		{"size below zero in and", filtered(`<Filter><And><Prefix>logs/</Prefix><ObjectSizeLessThan>0</ObjectSizeLessThan></And></Filter>`), s3err.ErrMalformedXML},
+		{"empty size range", filtered(`<Filter><And><ObjectSizeGreaterThan>9</ObjectSizeGreaterThan><ObjectSizeLessThan>9</ObjectSizeLessThan></And></Filter>`), s3err.ErrMalformedXML},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var config lifecycle_xml.Lifecycle
 			require.NoError(t, xml.Unmarshal([]byte("<LifecycleConfiguration>"+tc.rules+"</LifecycleConfiguration>"), &config))
 			assert.Equal(t, tc.want, validateLifecycleRules(config.Rules))
 		})
+	}
+}
+
+// The admin UI and the rules GET returns are written in the canonical form.
+func TestValidateLifecycleRulesTakesCanonicalFilters(t *testing.T) {
+	for name, rule := range map[string]s3lifecycle.Rule{
+		"no filter":   {},
+		"prefix":      {Prefix: "logs/"},
+		"one tag":     {FilterTags: map[string]string{"a": "1"}},
+		"one bound":   {FilterSizeLessThan: 9},
+		"everything":  {Prefix: "logs/", FilterTags: map[string]string{"a": "1", "b": "2"}, FilterSizeGreaterThan: 1, FilterSizeLessThan: 9},
+		"size range":  {FilterSizeGreaterThan: 1, FilterSizeLessThan: 9},
+		"prefix, tag": {Prefix: "logs/", FilterTags: map[string]string{"a": "1"}},
+	} {
+		rule.ID, rule.Status, rule.ExpirationDays = "r", s3lifecycle.StatusEnabled, 1
+		body, err := lifecycle_xml.MarshalCanonical([]*s3lifecycle.Rule{&rule})
+		require.NoError(t, err, name)
+		var config lifecycle_xml.Lifecycle
+		require.NoError(t, xml.Unmarshal(body, &config), name)
+		assert.Equal(t, s3err.ErrNone, validateLifecycleRules(config.Rules), "%s: %s", name, body)
 	}
 }
 
