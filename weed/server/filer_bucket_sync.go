@@ -174,7 +174,7 @@ func (c *bucketCopies) giveUpCopies(bucket string, shard *master_pb.BucketShard,
 // changesBucket reports whether the answer to req has to wait for copies.
 func changesBucket(req any) bool {
 	switch req.(type) {
-	case *filer_pb.LookupDirectoryEntryRequest, *filer_pb.LookupDirectoryEntriesRequest, *filer_pb.TouchAccessTimeRequest, *filer_pb.KvGetRequest:
+	case *filer_pb.LookupDirectoryEntryRequest, *filer_pb.LookupDirectoryEntriesRequest, *filer_pb.TouchAccessTimeRequest, *filer_pb.KvGetRequest, *filer_pb.LookupInodeRequest:
 		return false
 	}
 	return true
