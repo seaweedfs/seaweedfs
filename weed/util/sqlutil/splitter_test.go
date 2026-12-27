@@ -38,8 +38,8 @@ func TestSplitStatements(t *testing.T) {
 		},
 		{
 			name:     "Backslash-escaped quote in an escape string",
-			input:    `SELECT E'it\'s; one' FROM users; SELECT e'a\\'; SELECT 'b\'; SELECT date'2020-01-01';`,
-			expected: []string{`SELECT E'it\'s; one' FROM users`, `SELECT e'a\\'`, `SELECT 'b\'`, `SELECT date'2020-01-01'`},
+			input:    "SELECT E'it\\'s; one' FROM users; SELECT e'a\\\\'; SELECT 'b\\'; SELECT date'2020-01-01'; SELECT cafe\u0301e'c\\';",
+			expected: []string{"SELECT E'it\\'s; one' FROM users", "SELECT e'a\\\\'", "SELECT 'b\\'", "SELECT date'2020-01-01'", "SELECT cafe\u0301e'c\\'"},
 		},
 		{
 			name:     "Escaped quotes in identifiers",

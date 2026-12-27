@@ -3,6 +3,7 @@ package sqlutil
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // SplitStatements splits a query string into individual SQL statements.
@@ -152,6 +153,9 @@ func isEscapeStringPrefix(runes []rune, i int) bool {
 	if i == 1 {
 		return true
 	}
-	prev := runes[i-2]
-	return !(prev == '_' || prev == '$' || unicode.IsLetter(prev) || unicode.IsDigit(prev))
+	return !isIdentifierRune(runes[i-2])
+}
+
+func isIdentifierRune(r rune) bool {
+	return r == '_' || r == '$' || r >= utf8.RuneSelf || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
