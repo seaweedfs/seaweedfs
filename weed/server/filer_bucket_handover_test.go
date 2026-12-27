@@ -131,6 +131,9 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 	require.NoError(t, create(home, "alone"))
 	require.Error(t, home.handOver(t.Context(), "b", other.option.Host, ""))
 	require.Equal(t, string(home.option.Host), owner())
+	spent, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, home.handOver(spent, "b", other.option.Host, ""), context.Canceled)
 	require.NoError(t, create(home, "still served"))
 }
 

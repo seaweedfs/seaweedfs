@@ -137,6 +137,9 @@ func (fs *FilerServer) handOver(ctx context.Context, bucket string, to pb.Server
 		glog.V(0).Infof("bucket %s goes to %s while requests still run", bucket, to)
 	}
 	waitFor(ctx, time.Second, func() bool { return fs.bucketCopies.deletions.isStored(bucket) })
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	db.FollowLog() // no change after this one
 	isOver := false
 	defer func() {
