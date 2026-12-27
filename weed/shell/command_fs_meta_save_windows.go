@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"errors"
 	"os"
 	"unsafe"
 
@@ -34,9 +35,25 @@ func createMetaReplacement(name string) (*os.File, error) {
 }
 
 func setMetaAccess(f, old *os.File, mode os.FileMode) error {
-	sd, err := windows.GetSecurityInfo(windows.Handle(old.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	sd, err := windows.GetSecurityInfo(windows.Handle(old.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
+	}
+	// OWNER RIGHTS entries are relative to the owner of the replacement.
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	staged, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	newOwner, _, err := staged.Owner()
+	if err != nil {
+		return err
+	}
+	if !owner.Equals(newOwner) {
+		return errors.New("cannot replace backup with a different Windows owner")
 	}
 	acl, _, err := sd.DACL()
 	if err != nil {

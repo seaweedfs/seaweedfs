@@ -8,10 +8,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func setMetaAccess(f, _ *os.File, mode os.FileMode) error {
-	return f.Chmod(mode)
-}
-
 func metaPermissionsChanged(before, after os.FileInfo) bool {
 	uid, gid := util.GetFileUidGid(before)
 	newUID, newGID := util.GetFileUidGid(after)

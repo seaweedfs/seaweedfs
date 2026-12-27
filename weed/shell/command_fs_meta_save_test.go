@@ -116,3 +116,19 @@ func TestFsMetaSaveDoesNotOverwriteConcurrentCreation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "other backup", string(data))
 }
+
+func TestFsMetaSaveRejectsNewHardLink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "copy.meta")
+	alias := filepath.Join(dir, "alias")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0600))
+	err := saveMetaFile(path, func(w io.Writer) error {
+		require.NoError(t, os.Link(path, alias))
+		_, err := io.WriteString(w, "new")
+		return err
+	})
+	require.ErrorContains(t, err, "hard link")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(data))
+}

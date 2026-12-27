@@ -22,15 +22,15 @@ func TestFsMetaSavePreservesProtectedDACL(t *testing.T) {
 	require.NoError(t, windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
 
-	readDACL := func() string {
-		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	readSecurity := func() string {
+		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 		require.NoError(t, err)
 		return sd.String()
 	}
-	before := readDACL()
+	before := readSecurity()
 	require.NoError(t, saveMetaFile(path, func(w io.Writer) error {
 		_, err := io.WriteString(w, "new")
 		return err
 	}))
-	require.Equal(t, before, readDACL())
+	require.Equal(t, before, readSecurity())
 }

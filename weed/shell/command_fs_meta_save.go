@@ -47,6 +47,7 @@ func (c *commandFsMetaSave) Help() string {
 	fs.meta.save                 # save from current directory
 
 	The meta data will be saved into a local <filer_host>-<port>-<time>.meta.gz file.
+	Replacing a regular backup requires permission to create and rename files in its directory.
 	These meta data can be later loaded by fs.meta.load command
 
 `
@@ -187,6 +188,14 @@ func openMetaOutput(name string) (output, original *os.File, err error) {
 }
 
 func preserveMetaPermissions(f, old *os.File, dest os.FileInfo) error {
+	// A hard link added during traversal would be left pointing at the old backup.
+	linked, err := metaFileHasLinks(old, dest)
+	if err != nil {
+		return err
+	}
+	if linked {
+		return fmt.Errorf("destination %s acquired a hard link during export", old.Name())
+	}
 	current, err := f.Stat()
 	if err != nil {
 		return err
