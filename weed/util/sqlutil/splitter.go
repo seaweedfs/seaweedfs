@@ -65,13 +65,10 @@ func SplitStatements(query string) []string {
 		if char == '$' && (i == 0 || !isIdentifierRune(runes[i-1])) {
 			if tagEnd := dollarTagEnd(runes, i); tagEnd > 0 {
 				tag := string(runes[i : tagEnd+1])
-				tagLen := tagEnd + 1 - i
+				rest := string(runes[tagEnd+1:])
 				end := len(runes)
-				for j := tagEnd + 1; j+tagLen <= len(runes); j++ {
-					if string(runes[j:j+tagLen]) == tag {
-						end = j + tagLen
-						break
-					}
+				if at := strings.Index(rest, tag); at >= 0 {
+					end = tagEnd + 1 + utf8.RuneCountInString(rest[:at]) + tagEnd + 1 - i
 				}
 				current.WriteString(string(runes[i:end]))
 				i = end
