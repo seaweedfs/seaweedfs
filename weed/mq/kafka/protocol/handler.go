@@ -349,7 +349,7 @@ func NewHandler() *Handler {
 func NewTestHandlerWithMock(mockHandler SeaweedMQHandlerInterface) *Handler {
 	return &Handler{
 		seaweedMQHandler:      mockHandler,
-		consumerOffsetStorage: nil, // Unit tests don't need offset storage
+		consumerOffsetStorage: newOffsetStorageAdapter(consumer_offset.NewMemoryStorage()),
 		groupCoordinator:      consumer.NewGroupCoordinator(),
 		registeredSchemas:     make(map[string]bool),
 		topicSchemaConfigs:    make(map[string]*TopicSchemaConfig),

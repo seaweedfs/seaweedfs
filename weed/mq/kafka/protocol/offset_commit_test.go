@@ -136,3 +136,16 @@ func TestOffsetCommitThatCannotBeParsedClosesTheConnection(t *testing.T) {
 		t.Errorf("expected the connection to be closed, got %x (%v)", reply[:n], err)
 	}
 }
+
+// The handler of the test gateway stores commits, or every commit to it is refused.
+func TestOffsetCommitIsStoredByTheTestHandler(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	key := ConsumerOffsetKey{Topic: "a", ConsumerGroup: "g"}
+	if err := h.commitOffsetToSMQ(key, 5, ""); err != nil {
+		t.Fatal(err)
+	}
+	if offset, _, err := h.fetchOffsetFromSMQ(key); err != nil || offset != 5 {
+		t.Errorf("committed offset %d (%v), want 5", offset, err)
+	}
+}
