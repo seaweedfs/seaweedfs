@@ -21,7 +21,6 @@ public class SeaweedRead {
 
     static ChunkCache chunkCache = new ChunkCache(4);
     static VolumeIdCache volumeIdCache = new VolumeIdCache(4 * 1024);
-    private static final byte[] ZEROS = new byte[64 * 1024];
 
     // returns bytesRead
     public static long read(FilerClient filerClient, List<VisibleInterval> visibleIntervals,
@@ -99,13 +98,6 @@ public class SeaweedRead {
         }
 
         return readCount;
-    }
-
-    // the buffer may hold what an earlier read left in it
-    private static void putZeros(ByteBuffer buf, long count) {
-        for (; count > 0; count -= ZEROS.length) {
-            buf.put(ZEROS, 0, (int) Math.min(count, ZEROS.length));
-        }
     }
 
     private static int readChunkView(FilerClient filerClient, long startOffset, ByteBuffer buf, ChunkView chunkView,
@@ -243,6 +235,15 @@ public class SeaweedRead {
 
         return data;
 
+    }
+
+    private static final byte[] ZEROS = new byte[64 * 1024];
+
+    // the buffer may hold what an earlier read left in it
+    private static void putZeros(ByteBuffer buf, long count) {
+        for (; count > 0; count -= ZEROS.length) {
+            buf.put(ZEROS, 0, (int) Math.min(count, ZEROS.length));
+        }
     }
 
     protected static List<ChunkView> viewFromVisibles(List<VisibleInterval> visibleIntervals, long offset, long size) {
