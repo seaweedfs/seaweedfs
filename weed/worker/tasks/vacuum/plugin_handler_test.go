@@ -274,7 +274,7 @@ func TestVacuumFiltersVolumeState(t *testing.T) {
 		{VolumeID: 1, FullnessRatio: 0.5},  // active
 		{VolumeID: 2, FullnessRatio: 1.5},  // full
 		{VolumeID: 3, FullnessRatio: 0.9},  // active
-		{VolumeID: 4, FullnessRatio: 1.01}, // full (at threshold)
+		{VolumeID: 4, FullnessRatio: 1.01}, // full
 	}
 
 	tests := []struct {
