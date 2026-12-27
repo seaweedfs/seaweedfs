@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -96,7 +97,7 @@ func TestListOffsetsWithoutABroker(t *testing.T) {
 
 func testListOffsetsLookupError(t *testing.T, lookupErr error) {
 	h := &Handler{seaweedMQHandler: &offsetErrorMQHandler{err: lookupErr}}
-	for _, timestamp := range []int64{-2, -1} {
+	for _, timestamp := range []int64{-2, -1, 1000} {
 		request := binary.BigEndian.AppendUint32(nil, 0) // replica_id
 		request = binary.BigEndian.AppendUint32(request, 1)
 		request = binary.BigEndian.AppendUint16(request, uint16(len("events")))
@@ -104,7 +105,7 @@ func testListOffsetsLookupError(t *testing.T, lookupErr error) {
 		request = binary.BigEndian.AppendUint32(request, 1)
 		request = binary.BigEndian.AppendUint32(request, 0) // partition
 		request = binary.BigEndian.AppendUint64(request, uint64(timestamp))
-		response, err := h.handleListOffsets(1, 1, request)
+		response, err := h.handleListOffsets(context.Background(), 1, 1, request)
 		if err != nil {
 			t.Fatal(err)
 		}
