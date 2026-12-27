@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"sync"
 	"time"
@@ -28,7 +29,7 @@ var (
 	logBeganKey = []byte("\x00began")
 	// chunks to delete once the copies have the change that let go of them
 	deletionsPrefix = []byte("\x00del")
-	// only in records, which delete these to tell what their changes are of
+	// only in records, which put these to tell what their changes are of
 	changedDirPrefix = []byte("\x00dir")
 	handedOverKey    = []byte("\x00over")
 )
@@ -146,15 +147,24 @@ func (d *DB) HandOverLog() error {
 	return nil
 }
 
-// ChangedDirKey is written, without a value, beside the changes in a directory.
-// Their own keys only have its hash.
+// ChangedDirKey is written, with the directory as its value, beside the changes
+// in a directory. Their own keys only have its hash. It is shorter than any key
+// of a store, so that it is never taken for one.
 func ChangedDirKey(dir string) []byte {
-	return append(changedDirPrefix[:len(changedDirPrefix):len(changedDirPrefix)], dir...)
+	h := fnv.New64a()
+	h.Write([]byte(dir))
+	return h.Sum(changedDirPrefix[:len(changedDirPrefix):len(changedDirPrefix)])
 }
 
-func ToChangedDir(key []byte) (dir string, found bool) {
-	name, found := bytes.CutPrefix(key, changedDirPrefix)
-	return string(name), found
+func ToChangedDir(key, value []byte) (dir string, found bool) {
+	if !isChangedDir(key) {
+		return "", false
+	}
+	return string(value), true
+}
+
+func isChangedDir(key []byte) bool {
+	return len(key) == len(changedDirPrefix)+8 && bytes.HasPrefix(key, changedDirPrefix)
 }
 
 func IsHandedOver(key []byte) bool {
@@ -163,7 +173,7 @@ func IsHandedOver(key []byte) bool {
 
 // isForLog has commitMu held.
 func (d *DB) isForLog(key []byte) bool {
-	return d.log.term != 0 || !bytes.HasPrefix(key, changedDirPrefix)
+	return d.log.term != 0 || !isChangedDir(key)
 }
 
 // FormerLog hands on the last records from before StartLog, those of the time
@@ -327,8 +337,14 @@ type storedChanges struct {
 	*leveldb.Batch
 }
 
+func (s storedChanges) Put(key, value []byte) {
+	if !isChangedDir(key) {
+		s.Batch.Put(key, value)
+	}
+}
+
 func (s storedChanges) Delete(key []byte) {
-	if !bytes.HasPrefix(key, changedDirPrefix) && !IsHandedOver(key) {
+	if !IsHandedOver(key) {
 		s.Batch.Delete(key)
 	}
 }
