@@ -483,13 +483,18 @@ Rerun the snapshot with the same name and a larger `--timeout`: a name already i
 snapshot it names, so a rerun never takes a second one. A rerun keeps what a timed-out request already
 uploaded: it finds those chunks and sends only the rest. A large change can need more than one 5-minute
 request. With a
-`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot`, `cut` and `detach` repeat
-the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
+`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot` and a `detach` without
+`--plain` repeat the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
 answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour).
+
+A checkpoint started by hand (`sw-block ops chunk cut`) has no 5-minute bound and no total bound. Its `--timeout`,
+60 s by default, is a no-progress window: the checkpoint runs as long as it needs while its uploads and checks
+complete, and gives up with `cut_stalled` when none has completed for that long. Give a slow store a longer
+`--timeout`. `--deadline` sets a total bound.
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
 default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk
-already stored is not. A cut or snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
+already stored is not. A snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
 rerun it, and each rerun sends only the chunks not yet stored. In 1.0.0 the pacing was charged for stored chunks too,
 so such a rerun did not finish either.
 
