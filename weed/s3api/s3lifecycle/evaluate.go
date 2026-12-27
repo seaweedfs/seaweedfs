@@ -105,6 +105,10 @@ func filterMatches(rule *Rule, info *ObjectInfo) bool {
 	if rule.FilterSizeGreaterThan > 0 && info.Size <= rule.FilterSizeGreaterThan {
 		return false
 	}
+	// an upload in progress has no size yet
+	if rule.FilterSizeGreaterThanZero && info.Size == 0 && !info.IsMPUInit {
+		return false
+	}
 	if rule.FilterSizeLessThan > 0 && info.Size >= rule.FilterSizeLessThan {
 		return false
 	}

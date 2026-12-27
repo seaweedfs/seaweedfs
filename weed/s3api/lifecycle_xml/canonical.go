@@ -58,6 +58,7 @@ func ruleToCanonical(r *Rule) *s3lifecycle.Rule {
 		out.FilterTags = tags
 	}
 	out.FilterSizeGreaterThan = sizeGT
+	out.FilterSizeGreaterThanZero = r.Filter.hasGreaterThan && sizeGT == 0
 	out.FilterSizeLessThan = sizeLT
 
 	if r.Expiration.set {
@@ -121,7 +122,7 @@ func ruleFromCanonical(r *s3lifecycle.Rule) Rule {
 	out := Rule{
 		ID:     r.ID,
 		Status: RuleStatus(r.Status),
-		Filter: filterFromCanonical(r.Prefix, r.FilterTags, r.FilterSizeGreaterThan, r.FilterSizeLessThan),
+		Filter: filterFromCanonical(r.Prefix, r.FilterTags, r.FilterSizeGreaterThan, r.FilterSizeGreaterThanZero, r.FilterSizeLessThan),
 	}
 
 	if r.ExpirationDays > 0 || !r.ExpirationDate.IsZero() || r.ExpiredObjectDeleteMarker {
@@ -159,8 +160,9 @@ func ruleFromCanonical(r *s3lifecycle.Rule) Rule {
 // narrowest Filter shape that represents the given prefix/tags/size bounds,
 // matching what Filter.MarshalXML (single Prefix|Tag branch plus optional
 // size bounds) and its And branch can each express.
-func filterFromCanonical(prefix string, tags map[string]string, sizeGT, sizeLT int64) Filter {
-	hasSize := sizeGT > 0 || sizeLT > 0
+func filterFromCanonical(prefix string, tags map[string]string, sizeGT int64, sizeGTZero bool, sizeLT int64) Filter {
+	hasGT := sizeGT > 0 || sizeGTZero
+	hasSize := hasGT || sizeLT > 0
 
 	// <Filter> holds exactly one predicate; anything more goes under <And>,
 	// two size bounds included, which is the form AWS documents for a range.
@@ -169,14 +171,14 @@ func filterFromCanonical(prefix string, tags map[string]string, sizeGT, sizeLT i
 		discriminants++
 	}
 	discriminants += len(tags)
-	if sizeGT > 0 {
+	if hasGT {
 		discriminants++
 	}
 	if sizeLT > 0 {
 		discriminants++
 	}
 
-	f := Filter{set: true, ObjectSizeGreaterThan: sizeGT, ObjectSizeLessThan: sizeLT}
+	f := Filter{set: true, ObjectSizeGreaterThan: sizeGT, ObjectSizeLessThan: sizeLT, hasGreaterThan: hasGT}
 
 	switch {
 	case discriminants > 1:

@@ -122,6 +122,9 @@ func filterAllows(rule *s3lifecycle.Rule, ev *Event) bool {
 	if rule.FilterSizeGreaterThan > 0 && ev.Size <= rule.FilterSizeGreaterThan {
 		return false
 	}
+	if rule.FilterSizeGreaterThanZero && ev.Size == 0 && !ev.IsMPUInit {
+		return false
+	}
 	if rule.FilterSizeLessThan > 0 && ev.Size >= rule.FilterSizeLessThan {
 		return false
 	}
