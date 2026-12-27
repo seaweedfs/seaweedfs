@@ -31,6 +31,10 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 
 	recorded := newTopology()
 	(&StateMachine{topo: recorded}).Apply(change("f1", 0, 0))
+	for version, set := range []topology.BucketAssignment{{Assignment: topology.AssignAuto}, {Bucket: "b", Assignment: topology.AssignNever}, {Bucket: "c", Assignment: topology.AssignNever}, {Bucket: "c"}} {
+		entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketAssignment: &set, BucketShardsVersion: uint64(version + 1)})
+		(&StateMachine{topo: recorded}).Apply(&hashicorpRaft.Log{Data: entry})
+	}
 	snapshot, err := StateMachine{topo: recorded}.Save()
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +44,14 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, topo := range []*topology.Topology{recorded, restored} {
-		(&StateMachine{topo: topo}).Apply(change("f2", 1, 1))
+		(&StateMachine{topo: topo}).Apply(change("f2", 1, 5))
+		shard, _ := topo.BucketShards.Get("", "b")
+		require.Equal(t, "f2", shard.Owner)
+		require.Equal(t, map[string]string{"": "auto", "b": "never"}, topo.BucketShards.Assignments(""))
+		require.Equal(t, "never", topo.BucketShards.Assignment("", "b"))
+		require.Equal(t, "auto", topo.BucketShards.Assignment("", "c"))
+		require.Equal(t, "never", topo.BucketShards.Assignment("another group", "c"))
+		require.Equal(t, []string{""}, topo.BucketShards.AutoGroups())
 	}
 	if got, want := restored.BucketShards.Table(), recorded.BucketShards.Table(); want == nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("restored %+v, want %+v", got, want)

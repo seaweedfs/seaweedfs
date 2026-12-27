@@ -55,6 +55,9 @@ func (t *bucketShardTable) enter(bucket string) bool {
 		return false
 	}
 	use.running++
+	if t.requests != nil {
+		t.requests[bucket]++
+	}
 	return true
 }
 

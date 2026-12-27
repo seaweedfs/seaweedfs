@@ -34,6 +34,7 @@ type bucketLogStore interface {
 	filer.BucketLogStore
 	SetBucketLogs(logs map[string]uint64, onRecord func(bucket string, position uint64), hasLease func() bool)
 	BucketLog(bucket string) (*leveldb_handle.DB, error)
+	BucketSize(bucket string) (size int64, isBucket bool)
 	CopyBucket(ctx context.Context, bucket string, each func(changes []byte) error) (leveldb_handle.LogRecord, error)
 	ReplaceBucket(ctx context.Context, bucket string, fill func(add func(changes []byte) error) (leveldb_handle.LogRecord, error)) error
 	ApplyBucketLog(ctx context.Context, bucket string, record leveldb_handle.LogRecord) error
