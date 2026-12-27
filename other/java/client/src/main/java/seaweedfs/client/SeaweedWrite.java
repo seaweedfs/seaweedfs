@@ -35,12 +35,18 @@ public class SeaweedWrite {
             final long bytesOffset, final long bytesLength,
             final String path) throws IOException {
 
+        // the filer drops an expired entry and leaves its chunks to a volume with the same TTL
+        int ttlSec;
+        synchronized (entry) {
+            ttlSec = entry.getAttributes().getTtlSec();
+        }
+
         IOException lastException = null;
         boolean reassigned = false;
         for (long waitTime = 1000L; waitTime < 10 * 1000; waitTime += waitTime / 2) {
             try {
                 FilerProto.FileChunk.Builder chunkBuilder = writeChunk(
-                        replication, collection, filerClient, offset, bytes, bytesOffset, bytesLength, path);
+                        replication, collection, ttlSec, filerClient, offset, bytes, bytesOffset, bytesLength, path);
                 lastException = null;
                 synchronized (entry) {
                     entry.addChunks(chunkBuilder);
@@ -80,6 +86,18 @@ public class SeaweedWrite {
             final long bytesOffset,
             final long bytesLength,
             final String path) throws IOException {
+        return writeChunk(replication, collection, 0, filerClient, offset, bytes, bytesOffset, bytesLength, path);
+    }
+
+    private static FilerProto.FileChunk.Builder writeChunk(final String replication,
+            final String collection,
+            final int ttlSec,
+            final FilerClient filerClient,
+            final long offset,
+            final byte[] bytes,
+            final long bytesOffset,
+            final long bytesLength,
+            final String path) throws IOException {
 
         // Retry assignVolume call for transient network/server errors
         FilerProto.AssignVolumeResponse response = null;
@@ -95,7 +113,7 @@ public class SeaweedWrite {
                                 .setReplication(
                                         Strings.isNullOrEmpty(replication) ? filerClient.getReplication() : replication)
                                 .setDataCenter("")
-                                .setTtlSec(0)
+                                .setTtlSec(ttlSec)
                                 .setPath(path)
                                 .build());
                 break; // Success, exit retry loop

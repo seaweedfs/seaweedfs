@@ -89,6 +89,13 @@ public class SeaweedOutputStream extends OutputStream {
     }
 
     /**
+     * Lets the file and its data expire this many seconds after the file was created. Set it before the first write.
+     */
+    public synchronized void setTtlSec(int ttlSec) {
+        entry.getAttributesBuilder().setTtlSec(ttlSec);
+    }
+
+    /**
      * Get the current position in the output stream.
      * This returns the total position including both flushed and buffered data.
      * 
