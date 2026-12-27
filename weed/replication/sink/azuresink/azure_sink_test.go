@@ -2,11 +2,14 @@ package azuresink
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 )
 
 // MockConfiguration for testing
@@ -472,5 +475,15 @@ func TestAzureSinkInvalidCredentials(t *testing.T) {
 	err = sink.CreateEntry("/test.txt", entry, nil)
 	if err == nil {
 		t.Log("Expected error with invalid credentials, but got none (might be cached)")
+	}
+}
+
+// The refusal comes before any request: an older blob would be deleted to be
+// written again. The sink here has no client to send one.
+func TestAzureSinkRefusesSSECBeforeTouchingTheBlob(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "secret", Content: []byte("ciphertext"), Attributes: &filer_pb.FuseAttributes{FileSize: 10},
+		Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}}
+	if err := new(AzureSink).CreateEntry("/secret", entry, nil); !errors.Is(err, s3_sse.ErrSSECNotDecryptable) {
+		t.Errorf("CreateEntry = %v, want the SSE-C refusal", err)
 	}
 }

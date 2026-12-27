@@ -331,7 +331,12 @@ func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, si
 	if entry.Attributes != nil {
 		mTime = entry.Attributes.Mtime
 	}
-	return sink.CreateEntryLatest(f.dataSink, destKey(f.dataSink, f.targetPath, f.sourcePath, objectKey, mTime), entry, signatures)
+	err = sink.CreateEntryLatest(f.dataSink, destKey(f.dataSink, f.targetPath, f.sourcePath, objectKey, mTime), entry, signatures)
+	if skipSSEC(string(sourceKey), err) {
+		// here, and not at the event, whose other key may still need a copy
+		return nil
+	}
+	return err
 }
 
 // isExcludedObject applies the source scope and exclusion rules to the

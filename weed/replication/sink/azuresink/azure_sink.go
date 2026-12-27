@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -131,6 +132,12 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
 		return err
+	}
+	// Refused before an older blob is deleted to be written again.
+	if sseType, err := s3_sse.DetectSSEType(entry); err != nil {
+		return err
+	} else if sseType == filer_pb.SSEType_SSE_C {
+		return s3_sse.ErrSSECNotDecryptable
 	}
 
 	totalSize := filer.FileSize(entry)

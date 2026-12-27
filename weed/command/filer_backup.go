@@ -609,9 +609,6 @@ func runInitialSnapshot(
 				// Seed only the version the pointer names; every other version
 				// file is skipped by the check above.
 				err := flattener.applyLatest(parentPath.Child(entry.Name), entry, true, nil)
-				if skipSSEC(source, err) {
-					return nil
-				}
 				if err != nil && ignore404Error {
 					if isIgnorable404(err) {
 						glog.V(0).Infof("initialSnapshot: versions dir %s moved on, ignore it: %s", sourceKey, err.Error())
