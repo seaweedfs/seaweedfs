@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strings"
 	"testing"
 	"time"
 
@@ -804,11 +805,11 @@ func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, _, rc, err := DownloadFile(server.URL+"/3,01637037d6", ""); err == nil {
+	if _, _, rc, err := DownloadFile(server.URL+"/3,01637037d6", ""); err == nil || !strings.Contains(err.Error(), "301") {
 		CloseResponse(rc)
-		t.Error("DownloadFile returned a redirect body as the file")
+		t.Errorf("DownloadFile: got %v, want the 301", err)
 	}
-	if _, _, err := GetAuthenticated(context.Background(), server.URL+"/3,01637037d6", ""); err == nil {
-		t.Error("GetAuthenticated returned a redirect body as the content")
+	if _, retryable, err := GetAuthenticated(context.Background(), server.URL+"/3,01637037d6", ""); err == nil || !strings.Contains(err.Error(), "301") || !retryable {
+		t.Errorf("GetAuthenticated: got %v retryable %v, want a retryable 301", err, retryable)
 	}
 }

@@ -131,7 +131,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	progress.answer()
 
 	if response.StatusCode >= http.StatusMultipleChoices {
-		retryable := response.StatusCode >= 500
+		retryable := response.StatusCode >= 500 || response.StatusCode < 400
 		if response.StatusCode == http.StatusNotFound {
 			// same text as before; errors.Is(err, ErrNotFound) now holds, as
 			// it does on the unencrypted read paths
