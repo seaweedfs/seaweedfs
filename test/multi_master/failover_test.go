@@ -129,6 +129,32 @@ func TestLeaderDownSlowRecover(t *testing.T) {
 	assertTopologyIdConsistent(t, mc, topologyId)
 }
 
+// TestStoppedLeaderIsReplacedSoon verifies that a leader that stops and stays
+// away is replaced long before the default election timeout.
+func TestStoppedLeaderIsReplacedSoon(t *testing.T) {
+	mc := NewMasterCluster(t, false)
+	mc.electionTimeout = 10 * time.Second
+	for i := range 3 {
+		mc.StartNode(i)
+	}
+	if _, err := mc.WaitForTopologyId(waitTimeout); err != nil {
+		mc.DumpLogs()
+		t.Fatalf("TopologyId not generated: %v", err)
+	}
+	// Masters hurry only when their peers have not changed for this long.
+	time.Sleep(mc.electionTimeout)
+
+	leaderIdx, leaderAddr := mc.FindLeader()
+	stopped := time.Now()
+	mc.StopNode(leaderIdx)
+	newLeaderIdx, _, err := mc.WaitForNewLeader(leaderAddr, mc.electionTimeout/2)
+	if err != nil {
+		mc.DumpLogs()
+		t.Fatalf("stopped leader not replaced soon: %v", err)
+	}
+	t.Logf("node %d took over from node %d in %v", newLeaderIdx, leaderIdx, time.Since(stopped))
+}
+
 // TestTwoMastersDownAndRestart verifies that when 2 of 3 masters go down
 // (losing quorum), the cluster cannot elect a leader. When both restart,
 // a leader is elected and TopologyId is preserved.
