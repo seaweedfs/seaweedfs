@@ -1034,7 +1034,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 			m.State = consumer.MemberStateStable
 		}
 		glog.V(2).Infof("[SYNCGROUP] Leader assignments processed successfully, group now STABLE")
-	} else if request.MemberID != group.Leader && len(request.GroupAssignments) == 0 {
+	} else if request.MemberID != group.Leader {
 		// Non-leader member requesting its assignment. Real Kafka blocks this
 		// call until the leader's SyncGroup arrives; the gateway doesn't hold the
 		// request, so if the leader hasn't published assignments for the current

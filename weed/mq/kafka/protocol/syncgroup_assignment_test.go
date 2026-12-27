@@ -107,13 +107,8 @@ func TestSyncGroup_FixVerification(t *testing.T) {
 				memberID = "consumer-2"
 			}
 
-			groupAssignmentsCount := 0
-			if tc.hasAssignments {
-				groupAssignmentsCount = 2 // Leader provides assignments for 2 members
-			}
-
-			// THE FIX: Check if non-leader with no assignments
-			isNonLeaderWaiting := (memberID != leaderID) && (groupAssignmentsCount == 0)
+			// THE FIX: a non-leader waits for the leader, whatever it sends
+			isNonLeaderWaiting := memberID != leaderID
 
 			if tc.shouldWait && !isNonLeaderWaiting {
 				t.Errorf("%s: Expected to wait, but logic says no", tc.description)
@@ -303,6 +298,13 @@ func TestSyncGroupReturnsTheLeadersAssignmentUnchanged(t *testing.T) {
 				if want := append([]byte{0, 0}, blob([]byte(tc.assignment))...); !bytes.Equal(response, want) {
 					t.Errorf("member %s got %q, want %q", id, response, want)
 				}
+			}
+
+			// assignments from a member that is not the leader are ignored, as in Kafka
+			resp, err := handler.handleSyncGroup(1, 0, bytes.Join([][]byte{str("g"), binary.BigEndian.AppendUint32(nil, 3), str("b"),
+				binary.BigEndian.AppendUint32(nil, 1), str("b"), blob([]byte("mine"))}, nil))
+			if want := append([]byte{0, 0}, blob([]byte(tc.assignment))...); err != nil || !bytes.Equal(resp, want) {
+				t.Errorf("member b sending assignments got %q, %v, want %q", resp, err, want)
 			}
 
 			// a leader that sends no assignments leaves them to the gateway, here none
