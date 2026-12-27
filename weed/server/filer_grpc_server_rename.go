@@ -39,22 +39,18 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 // refuse a create; "/dir/" stands for what the folder "/dir" will hold. Moving
 // or deleting out of such a place stays possible.
 func (fs *FilerServer) checkRenameTarget(target util.FullPath) error {
-	if fs.filer.FilerConf.MatchStorageRule(string(target)).ReadOnly {
+	rule := fs.filer.FilerConf.MatchStorageRule(string(target))
+	if rule.ReadOnly {
 		return status.Errorf(codes.FailedPrecondition, "%s: %v", strings.TrimSuffix(string(target), "/"), filer_pb.ErrReadOnly)
 	}
-	if target.IsLongerFileName(fs.maxFileNameLength(target)) {
+	maxFileNameLength := rule.MaxFileNameLength
+	if maxFileNameLength == 0 {
+		maxFileNameLength = fs.filer.MaxFilenameLength
+	}
+	if target.IsLongerFileName(maxFileNameLength) {
 		return status.Errorf(codes.InvalidArgument, "%s: %v", target, filer_pb.ErrEntryNameTooLong)
 	}
 	return nil
-}
-
-// maxFileNameLength is the longest name a create may have at path: that of its
-// storage rule, or else the filer's own.
-func (fs *FilerServer) maxFileNameLength(path util.FullPath) uint32 {
-	if limit := fs.filer.FilerConf.MatchStorageRule(string(path)).MaxFileNameLength; limit != 0 {
-		return limit
-	}
-	return fs.filer.MaxFilenameLength
 }
 
 // lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
