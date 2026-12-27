@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/consumer_offset"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	mqschema "github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -2023,11 +2024,12 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 				}
 				responseTimestamp = 0 // No specific timestamp for latest
 			default: // the first record stamped at or after timestamp
+				var end int64
 				var err error
-				responseOffset, responseTimestamp, err = h.offsetForTimestamp(searchCtx, string(topicName), int32(partitionID), timestamp)
+				responseOffset, responseTimestamp, end, err = h.offsetForTimestamp(searchCtx, string(topicName), int32(partitionID), timestamp)
 				// v0 asks for offsets before the time: with no record that late, the end of the log
 				if err == nil && apiVersion == 0 && responseOffset < 0 {
-					responseOffset, err = h.seaweedMQHandler.GetLatestOffset(string(topicName), int32(partitionID))
+					responseOffset = end
 				}
 				if err != nil {
 					errorCode = ErrorCodeNotLeaderOrFollower
@@ -2084,29 +2086,30 @@ func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, a
 const listOffsetsLookupTimeout = 5 * time.Second
 
 // offsetForTimestamp returns the offset and time (ms) of the first record stamped at or after
-// timestamp, or -1 and -1 when there is none. The broker stamps records in offset order, so it
-// halves the log, reading one record at a time.
-func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (int64, int64, error) {
+// timestamp, or -1 and -1 when there is none before end, the end of the log it searched. The
+// broker stamps records in offset order, so it halves the log, reading one record at a time.
+func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (offset, recordTime, end int64, err error) {
 	if err := ctx.Err(); err != nil {
-		return -1, -1, err
+		return -1, -1, -1, err
 	}
 	low, err := h.seaweedMQHandler.GetEarliestOffset(topic, partition)
 	if err != nil {
-		return -1, -1, err
+		return -1, -1, -1, err
 	}
-	high, err := h.seaweedMQHandler.GetLatestOffset(topic, partition)
+	end, err = h.seaweedMQHandler.GetLatestOffset(topic, partition)
 	if err != nil {
-		return -1, -1, err
+		return -1, -1, -1, err
 	}
-	offset, recordTime := int64(-1), int64(-1)
+	offset, recordTime = -1, -1
+	high := end
 	for low < high {
 		mid := low + (high-low)/2
 		records, err := h.seaweedMQHandler.GetStoredRecords(ctx, topic, partition, mid, 1)
 		if err != nil {
-			return -1, -1, err
+			return -1, -1, -1, err
 		}
 		if len(records) == 0 {
-			return -1, -1, fmt.Errorf("no record at offset %d of %s[%d], below its high water mark", mid, topic, partition)
+			return -1, -1, -1, fmt.Errorf("no record at offset %d of %s[%d], below its high water mark", mid, topic, partition)
 		}
 		if ms := records[0].GetTimestamp() / 1000000; ms < timestamp {
 			low = records[0].GetOffset() + 1
@@ -2114,7 +2117,7 @@ func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partitio
 			offset, recordTime, high = records[0].GetOffset(), ms, mid
 		}
 	}
-	return offset, recordTime, nil
+	return offset, recordTime, end, nil
 }
 
 func (h *Handler) handleCreateTopics(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
@@ -4065,6 +4068,10 @@ func (h *Handler) ensureTopic(topicName string, partitions int32) error {
 // This function creates topics with schema support when schema management is enabled
 // With validateOnly it checks the schema, and creates nothing.
 func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int32, validateOnly bool) error {
+	// the limit of the broker, which a dry run does not ask
+	if partitions < 1 || partitions > pub_balancer.MaxPartitionCount {
+		return fmt.Errorf("partition count %d is not between 1 and %d", partitions, pub_balancer.MaxPartitionCount)
+	}
 
 	// For system topics like _schemas, __consumer_offsets, etc., use default schema
 	if isSystemTopic(topicName) {
