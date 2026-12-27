@@ -651,7 +651,11 @@ fn server_identities(
         for name in &san.value.general_names {
             match name {
                 GeneralName::DNSName(dns) => names.push(dns.to_string()),
-                GeneralName::URI(uri) => uris.push(uri.to_string()),
+                // Go's url.Parse lowercases the scheme.
+                GeneralName::URI(uri) => uris.push(match uri.split_once(':') {
+                    Some((scheme, rest)) => format!("{}:{rest}", scheme.to_ascii_lowercase()),
+                    None => uri.to_string(),
+                }),
                 _ => {}
             }
         }
@@ -968,6 +972,16 @@ mod tests {
         const TWO_CN_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBpjCCAU2gAwIBAgIUWUgoi3RI9VxYnXr/TjJLYddd+9gwCgYIKoZIzj0EAwIw\nKDEPMA0GA1UEAwwGbGVnYWN5MRUwEwYDVQQDDAxtYXN0ZXIwMS5kZXYwIBcNMjYx\nMjI3MTcxOTI1WhgPMjEyNjEyMDMxNzE5MjVaMCgxDzANBgNVBAMMBmxlZ2FjeTEV\nMBMGA1UEAwwMbWFzdGVyMDEuZGV2MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nVSXMsHoCDv1jAwtlQwHBOqB4PsdCpAuA7GsnVJT6xq/lXAc5cJ/Ji7zAXi2GMe61\nEOgDKTpoYDpm3MHZAdQoWqNTMFEwHQYDVR0OBBYEFOqyu0yrywWwcwvo/fYVt8cx\n7CINMB8GA1UdIwQYMBaAFOqyu0yrywWwcwvo/fYVt8cx7CINMA8GA1UdEwEB/wQF\nMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIhAPPry63ccT/QHTrjl0mSP2xucxd2YyBU\nGYNqRvsxNSsjAh8tGGmoEjqWR1b/7Laf0Ojp+7go5Grs6Oig27TmIus2\n-----END CERTIFICATE-----\n";
         let cert = CertificateDer::from(leaf_der(TWO_CN_PEM));
         assert_eq!(server_identities(&cert).unwrap().0, vec!["master01.dev"]);
+    }
+
+    #[test]
+    fn test_server_identity_uri_scheme_is_lowercased() {
+        const URI_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBoTCCAUegAwIBAgIUNtvtiGnyBE0olwkGz4P0wGZfTuEwCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIdm9sdW1lMDEwIBcNMjYxMjI3MTczMjQ4WhgPMjEyNjEyMDMx\nNzMyNDhaMBMxETAPBgNVBAMMCHZvbHVtZTAxMFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAE9DOpRS8RuIPnV3OgZbawGn9mqRYx16df9xC+F3Ggp3THsd9WFf0UFG/l\nzz+elSg1VhGGaZIVMqi6LkC3VsDoBqN3MHUwHQYDVR0OBBYEFIOvWQKFgyDnI+Qa\nY5moKLDE5dnGMB8GA1UdIwQYMBaAFIOvWQKFgyDnI+QaY5moKLDE5dnGMA8GA1Ud\nEwEB/wQFMAMBAf8wIgYDVR0RBBswGYYXU1BJRkZFOi8vY2x1c3Rlci9NYXN0ZXIw\nCgYIKoZIzj0EAwIDSAAwRQIhAMghuYkBNrnvFLu49Eyh6cUsj+CgEfhsXTz3MppU\nE39OAiANOUy/rxowmnmXDF+6vnxkO51mpN4fTFSQFprMv6RZ3Q==\n-----END CERTIFICATE-----\n";
+        let cert = CertificateDer::from(leaf_der(URI_PEM));
+        assert_eq!(
+            server_identities(&cert).unwrap().1,
+            vec!["spiffe://cluster/Master"]
+        );
     }
 
     fn leaf_der(pem: &str) -> Vec<u8> {
