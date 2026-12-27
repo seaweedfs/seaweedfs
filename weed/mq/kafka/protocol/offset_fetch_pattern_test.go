@@ -3,7 +3,9 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -221,6 +223,47 @@ func TestLongPollWithOffsetCommit(t *testing.T) {
 
 		t.Logf("✅ Long-poll not confused with throttling")
 	})
+}
+
+// unlistableStorage fails every listing of a group's offsets, after calling onList
+type unlistableStorage struct {
+	ConsumerOffsetStorage
+	onList func()
+}
+
+func (s unlistableStorage) FetchAllOffsets(string) (map[TopicPartition]OffsetMetadata, error) {
+	s.onList()
+	return nil, errors.New("filer unavailable")
+}
+
+// The stored offsets are listed without the group's lock, and a listing that fails is answered with a
+// retriable group error, not with no offsets.
+func TestOffsetFetchOfAllTopicsWhenListingFails(t *testing.T) {
+	handler := &Handler{groupCoordinator: consumer.NewGroupCoordinator()}
+	t.Cleanup(handler.groupCoordinator.Close)
+	group := handler.groupCoordinator.GetOrCreateGroup("g")
+	handler.consumerOffsetStorage = unlistableStorage{onList: func() {
+		if !group.Mu.TryLock() {
+			t.Error("the group is locked while its offsets are listed")
+			return
+		}
+		group.Mu.Unlock()
+	}}
+
+	request := append(binary.BigEndian.AppendUint16(nil, 1), 'g')
+	request = binary.BigEndian.AppendUint32(request, math.MaxUint32) // every topic
+	for version := uint16(2); version <= 5; version++ {
+		var want []byte
+		if version >= 3 {
+			want = make([]byte, 4) // throttle_time_ms
+		}
+		want = binary.BigEndian.AppendUint32(want, 0) // no topics
+		want = binary.BigEndian.AppendUint16(want, uint16(ErrorCodeOffsetLoadInProgress))
+		got, err := handler.handleOffsetFetch(1, version, request)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("OffsetFetch v%d: %v, got %x, want %x", version, err, got, want)
+		}
+	}
 }
 
 // OffsetFetch with a null topic array asks for every offset the group has, stored or in memory.

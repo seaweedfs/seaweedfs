@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -220,11 +221,22 @@ func (h *Handler) handleOffsetFetch(correlationID uint32, apiVersion uint16, req
 	// Kafka allows offset fetches for groups that haven't joined yet (e.g., simple consumers).
 	group := h.groupCoordinator.GetOrCreateGroup(request.GroupID)
 
+	// Listing every stored offset reads the filer for a while: do it before the group is locked,
+	// so that its heartbeats and commits do not wait
+	var stored map[TopicPartition]OffsetMetadata
+	if request.AllTopics && h.consumerOffsetStorage != nil {
+		if stored, err = h.consumerOffsetStorage.FetchAllOffsets(request.GroupID); err != nil {
+			glog.Warningf("[OFFSET_FETCH] listing the stored offsets of group %s: %v", request.GroupID, err)
+			// an empty answer would say that the group has no offsets; the client asks again
+			return h.buildOffsetFetchResponse(OffsetFetchResponse{ErrorCode: ErrorCodeOffsetLoadInProgress}, apiVersion), nil
+		}
+	}
+
 	group.Mu.RLock()
 	defer group.Mu.RUnlock()
 
 	if request.AllTopics {
-		request.Topics = h.committedTopics(group, request.GroupID)
+		return h.buildOffsetFetchResponse(OffsetFetchResponse{Topics: committedOffsets(group, stored)}, apiVersion), nil
 	}
 
 	glog.V(4).Infof("[OFFSET_FETCH] Request: group=%s topics=%d", request.GroupID, len(request.Topics))
@@ -549,33 +561,28 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 	}, nil
 }
 
-// committedTopics lists every partition the group has a committed offset for, stored or in memory.
-func (h *Handler) committedTopics(group *consumer.ConsumerGroup, groupID string) []OffsetFetchTopic {
-	committed := make(map[string]map[int32]bool)
-	add := func(topic string, partition int32) {
-		if committed[topic] == nil {
-			committed[topic] = make(map[int32]bool)
-		}
-		committed[topic][partition] = true
-	}
-	if h.consumerOffsetStorage != nil {
-		stored, err := h.consumerOffsetStorage.FetchAllOffsets(groupID)
-		if err != nil {
-			glog.Warningf("[OFFSET_FETCH] listing the stored offsets of group %s: %v", groupID, err)
-		}
-		for tp := range stored {
-			add(tp.Topic, tp.Partition)
-		}
-	}
+// committedOffsets answers for every partition the group has a committed offset for. One committed
+// in memory wins over the stored one.
+func committedOffsets(group *consumer.ConsumerGroup, stored map[TopicPartition]OffsetMetadata) []OffsetFetchTopicResponse {
+	committed := make(map[TopicPartition]OffsetMetadata, len(stored))
+	maps.Copy(committed, stored)
 	for topic, partitions := range group.OffsetCommits {
-		for partition := range partitions {
-			add(topic, partition)
+		for partition, commit := range partitions {
+			if commit.Offset >= 0 {
+				committed[TopicPartition{Topic: topic, Partition: partition}] = OffsetMetadata{Offset: commit.Offset, Metadata: commit.Metadata}
+			}
 		}
 	}
 
-	var topics []OffsetFetchTopic
-	for _, name := range slices.Sorted(maps.Keys(committed)) {
-		topics = append(topics, OffsetFetchTopic{Name: name, Partitions: slices.Sorted(maps.Keys(committed[name]))})
+	var topics []OffsetFetchTopicResponse
+	for _, tp := range slices.SortedFunc(maps.Keys(committed), func(a, b TopicPartition) int {
+		return cmp.Or(cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Partition, b.Partition))
+	}) {
+		if len(topics) == 0 || topics[len(topics)-1].Name != tp.Topic {
+			topics = append(topics, OffsetFetchTopicResponse{Name: tp.Topic})
+		}
+		topic := &topics[len(topics)-1]
+		topic.Partitions = append(topic.Partitions, OffsetFetchPartitionResponse{Index: tp.Partition, Offset: committed[tp].Offset, Metadata: committed[tp].Metadata})
 	}
 	return topics
 }
