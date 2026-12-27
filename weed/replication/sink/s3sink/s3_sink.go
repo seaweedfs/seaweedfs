@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3iface"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/pquerna/cachecontrol/cacheobject"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -324,6 +325,13 @@ func storedHeader(extended map[string][]byte, name string, budget *int) *string 
 	}
 	if !found {
 		return nil
+	}
+	// CopyObject stores a Cache-Control that a SeaweedFS PutObject refuses
+	if name == "Cache-Control" {
+		if _, err := cacheobject.ParseRequestCacheControl(string(value)); err != nil {
+			glog.Warningf("skip Cache-Control %q: %v", value, err)
+			return nil
+		}
 	}
 	size := len(name) + len(value)
 	if !isPrintableASCII(value) || size > *budget {

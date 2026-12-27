@@ -179,6 +179,10 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 			want:   map[string]string{"Content-Encoding": "gzip"},
 		},
 		"only aws-chunked": {stored: map[string]string{"Content-Encoding": "aws-chunked"}},
+		"Cache-Control a SeaweedFS PutObject refuses": {
+			stored: map[string]string{"Cache-Control": "max-age=soon", "Content-Language": "de"},
+			want:   map[string]string{"Content-Language": "de"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sink, rt := newCapturingS3Sink(t)
