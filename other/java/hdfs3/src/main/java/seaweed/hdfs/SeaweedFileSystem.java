@@ -112,6 +112,9 @@ public class SeaweedFileSystem extends FileSystem {
             // This ensures proper position tracking for positioned reads (critical for
             // Parquet)
             return new FSDataInputStream(new BufferedFSInputStream(inputStream, 4 * seaweedBufferSize));
+        } catch (IOException ex) {
+            // callers tell a FileNotFoundException from other failures
+            throw ex;
         } catch (Exception ex) {
             LOG.error("Failed to open file: {} bufferSize:{}", path, bufferSize, ex);
             throw new IOException("Failed to open file: " + path, ex);

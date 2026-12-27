@@ -94,7 +94,12 @@ public class SeaweedFileSystemStore {
 
         List<FileStatus> fileStatuses = new ArrayList<FileStatus>();
 
-        List<FilerProto.Entry> entries = filerClient.listEntries(path.toUri().getPath());
+        List<FilerProto.Entry> entries;
+        try {
+            entries = filerClient.listEntries(path.toUri().getPath());
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to list " + path + ": " + e.getMessage(), e);
+        }
 
         for (FilerProto.Entry entry : entries) {
 
@@ -154,9 +159,14 @@ public class SeaweedFileSystemStore {
                 modification_time, access_time, permission, owner, group, null, path);
     }
 
-    public FilerProto.Entry lookupEntry(Path path) {
+    /** Returns null for a missing path; a filer that cannot tell is an IOException. */
+    public FilerProto.Entry lookupEntry(Path path) throws IOException {
 
-        return filerClient.lookupEntry(getParentDirectory(path), path.getName());
+        try {
+            return filerClient.lookupEntry(getParentDirectory(path), path.getName());
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to look up " + path + ": " + e.getMessage(), e);
+        }
 
     }
 
@@ -168,7 +178,7 @@ public class SeaweedFileSystemStore {
             return;
         }
 
-        FilerProto.Entry entry = lookupEntry(source);
+        FilerProto.Entry entry = filerClient.lookupEntry(getParentDirectory(source), source.getName());
         if (entry == null) {
             LOG.warn("rename non-existing source: {}", source);
             return;
@@ -237,6 +247,9 @@ public class SeaweedFileSystemStore {
         if (entry == null) {
             throw new FileNotFoundException("read non-exist file " + path);
         }
+        if (entry.getIsDirectory()) {
+            throw new FileNotFoundException(path + " is a directory");
+        }
 
         return new SeaweedHadoopInputStream(filerClient,
                 statistics,
@@ -244,7 +257,7 @@ public class SeaweedFileSystemStore {
                 entry);
     }
 
-    public void setOwner(Path path, String owner, String group) {
+    public void setOwner(Path path, String owner, String group) throws IOException {
 
         LOG.debug("setOwner path:{} owner:{} group:{}", path, owner, group);
 
@@ -273,7 +286,7 @@ public class SeaweedFileSystemStore {
 
     }
 
-    public void setPermission(Path path, FsPermission permission) {
+    public void setPermission(Path path, FsPermission permission) throws IOException {
 
         LOG.debug("setPermission path:{} permission:{}", path, permission);
 

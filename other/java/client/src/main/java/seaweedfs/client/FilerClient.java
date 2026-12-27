@@ -1,6 +1,8 @@
 package seaweedfs.client;
 
 import com.google.common.base.Strings;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -119,10 +121,12 @@ public class FilerClient extends FilerGrpcClient {
 
         mkdirs(parent, mode, uid, gid, userName, groupNames);
 
-        FilerProto.Entry existingEntry = lookupEntry(parent, name);
-
-        if (existingEntry != null) {
-            return true;
+        try {
+            if (lookupEntry(parent, name) != null) {
+                return true;
+            }
+        } catch (StatusRuntimeException e) {
+            return false;
         }
 
         return createEntry(
@@ -184,7 +188,12 @@ public class FilerClient extends FilerGrpcClient {
         String parent = dirAndName[0];
         String name = dirAndName[1];
 
-        FilerProto.Entry entry = lookupEntry(parent, name);
+        FilerProto.Entry entry;
+        try {
+            entry = lookupEntry(parent, name);
+        } catch (StatusRuntimeException e) {
+            return false; // creating the file now could replace one that is there
+        }
         if (entry == null) {
             return createEntry(
                     parent,
@@ -283,6 +292,10 @@ public class FilerClient extends FilerGrpcClient {
         return entries;
     }
 
+    /**
+     * @return the entry, or null if there is none of that name
+     * @throws StatusRuntimeException if the filer could not tell
+     */
     public FilerProto.Entry lookupEntry(String directory, String entryName) {
         try {
             FilerProto.Entry entry = this.getBlockingStub().lookupDirectoryEntry(
@@ -294,13 +307,19 @@ public class FilerClient extends FilerGrpcClient {
                 return null;
             }
             return afterEntryDeserialization(entry);
-        } catch (Exception e) {
-            if (e.getMessage().indexOf("filer: no entry is found in filer store") > 0) {
+        } catch (StatusRuntimeException e) {
+            if (isLookupMiss(e.getStatus())) {
                 return null;
             }
             LOG.warn("lookupEntry {}/{}: {}", directory, entryName, e);
-            return null;
+            throw e;
         }
+    }
+
+    // The text on any other status is a failed read, as in the Go client.
+    private static boolean isLookupMiss(Status status) {
+        return status.getCode() == Status.Code.NOT_FOUND || status.getCode() == Status.Code.UNKNOWN
+                && String.valueOf(status.getDescription()).contains("filer: no entry is found in filer store");
     }
 
     public boolean createEntry(String parent, FilerProto.Entry entry) {
