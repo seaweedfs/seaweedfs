@@ -118,8 +118,8 @@ func TestFetchFramesKeysWithTheKeySchema(t *testing.T) {
 	}
 
 	h.storeTopicSchemaConfig("events", 2, schema.FormatAvro)
-	if got := h.decodeRecordValueToKafkaMessage("events", stored, true); len(got) > 0 && got[0] == 0 {
-		t.Errorf("key framed as %q without a key schema", got)
+	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true), []byte(`{"name":"a"}`); !bytes.Equal(got, want) {
+		t.Errorf("key fetched as %q without a key schema, want %q", got, want)
 	}
 	h.storeTopicKeySchemaConfig("events", 3, schema.FormatAvro)
 	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
