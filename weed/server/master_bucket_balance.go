@@ -145,6 +145,7 @@ func (ms *MasterServer) isMoving(ctx context.Context, b *bucketBalance, filerGro
 		if !s.Starting && now.Sub(since) >= bucketMoveLimit && ms.Topo.BucketShards.Assignment(filerGroup, s.Bucket) == topology.AssignAuto {
 			glog.Warningf("bucket %s does not get to %s, and stays at %s", s.Bucket, s.Home, s.Owner)
 			ms.changeCopies(ctx, s, s.Copies, "")
+			b.moved[filerGroup+"/"+s.Bucket] = now
 		}
 	}
 	b.pending[filerGroup] = pending

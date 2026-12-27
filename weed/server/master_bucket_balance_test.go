@@ -64,6 +64,20 @@ func TestCopiesOfAFilerThatIsGone(t *testing.T) {
 	require.Equal(t, three.Copies, next(three, later), "another filer takes over first")
 }
 
+func TestMoveThatIsGivenUpWaits(t *testing.T) {
+	const f1, f2, f3 = "f1:8888", "f2:8888", "f3:8888"
+	ms := &MasterServer{Cluster: cluster.NewCluster(), Topo: topology.NewTopology("topo", sequence.NewMemorySequencer(), 1024, 5, false)}
+	ms.Topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketAssignment: &topology.BucketAssignment{Assignment: topology.AssignAuto}})
+	b, now := newBucketBalance(), time.Now()
+	shards := []topology.BucketShard{{Bucket: "b", Owner: f1, Copies: []string{f2, f3}, Home: f3}}
+	require.True(t, ms.isMoving(t.Context(), b, "", shards, []string{f1, f2, f3}, now))
+	require.True(t, ms.isMoving(t.Context(), b, "", shards, []string{f1, f2, f3}, now.Add(bucketMoveLimit-time.Second)))
+	require.NotContains(t, b.moved, "/b")
+	later := now.Add(bucketMoveLimit)
+	ms.isMoving(t.Context(), b, "", shards, []string{f1, f2, f3}, later)
+	require.Equal(t, later, b.moved["/b"], "another bucket moves first")
+}
+
 func TestBucketToMove(t *testing.T) {
 	const f1, f2, f3 = "f1:8888", "f2:8888", "f3:8888"
 	shard := func(bucket, owner string, upToDate ...string) topology.BucketShard {
