@@ -99,3 +99,28 @@ func TestRowIngestIntoRegisteredTable(t *testing.T) {
 		t.Fatalf("result %+v, want 3 rows committed", result)
 	}
 }
+
+// A client can point the table at a metadata file without giving a version, which
+// leaves the version the catalog holds. The worker commits against that version.
+func TestWorkerCommitsAfterLocationOnlyUpdate(t *testing.T) {
+	f := newClaimFixture(t)
+	f.registerTable(t, "v1.metadata.json")
+	moved := "00007-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json"
+	if err := f.catalog("UpdateTable", &s3tables.UpdateTableRequest{TableBucketARN: f.arn, Namespace: []string{"ns"}, Name: "reg",
+		MetadataLocation: "s3://" + claimTestBucket + "/ns/reg/metadata/" + moved}); err != nil {
+		t.Fatalf("UpdateTable: %v", err)
+	}
+	if got := f.recordedVersion(t, "reg"); got != 1 {
+		t.Fatalf("version %d after the location update, want 1", got)
+	}
+	err := NewHandler(nil).commitWithRetry(t.Context(), f.fs.Client, claimTestBucket, "ns/reg", moved, Config{MaxCommitRetries: 1},
+		func(_ table.Metadata, builder *table.MetadataBuilder) error {
+			return builder.SetProperties(iceberg.Properties{"maintained": "yes"})
+		})
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if got := f.recordedVersion(t, "reg"); got != 2 {
+		t.Fatalf("version %d after the commit, want 2", got)
+	}
+}

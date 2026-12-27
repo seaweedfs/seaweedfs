@@ -57,6 +57,9 @@ type tableMetadataEnvelope struct {
 type tableState struct {
 	Metadata         table.Metadata
 	MetadataFileName string
+	// MetadataVersion is the version the record holds, which a commit must
+	// still find there.
+	MetadataVersion int
 	// MetadataLocation is the record's metadata file pointer, and the only
 	// copy for a commit that outgrew the request-size limit.
 	MetadataLocation string
@@ -122,6 +125,7 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	return &tableState{
 		Metadata:         meta,
 		MetadataFileName: metadataFileName,
+		MetadataVersion:  envelope.MetadataVersion,
 		MetadataLocation: envelope.MetadataLocation,
 		DataPath:         tableDataPath(bucketName, tablePath, envelope.MetadataLocation),
 		PlanningIndex:    index,
