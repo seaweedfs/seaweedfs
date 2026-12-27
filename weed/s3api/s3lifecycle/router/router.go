@@ -351,6 +351,9 @@ func routePointerTransitionDisplaced(ctx context.Context, snap *engine.Snapshot,
 //     gates on count: the version at exactly that rank just crossed
 //     from kept to expired.
 //
+// Ranks count from the version this flip made current. That is not the
+// newest one when the pass replays the flip after later writes.
+//
 // Emitting every eligible noncurrent on every PUT would push
 // O(versions) heap entries per flip — Schedule.Add doesn't dedup, so
 // identity-CAS at dispatch only stops the wasted RPC, not the heap
@@ -416,7 +419,6 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 		glog.V(2).Infof("lifecycle router: pointer transition %s/%s: new id %s not found in listing", ev.Bucket, logical, newID)
 		return nil
 	}
-	noncurrentCount := len(siblings) - 1
 
 	// Collect the target noncurrent ranks: 0 (the freshly displaced)
 	// plus N for each active count-gated rule.
@@ -441,14 +443,9 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 
 	var matches []Match
 	for _, rank := range ranks {
-		if rank >= noncurrentCount {
+		i := latestPos + 1 + rank
+		if i >= len(siblings) {
 			continue
-		}
-		// Convert noncurrent rank to position in the sorted slice,
-		// skipping the latest's slot.
-		i := rank
-		if rank >= latestPos {
-			i = rank + 1
 		}
 		s := siblings[i]
 		// Successor mtime: the entry directly newer than this one in
@@ -467,7 +464,8 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 		if stamp := s3lifecycle.SuccessorFromEntryStamp(s.entry); !stamp.IsZero() {
 			thisSuccessor = stamp
 		}
-		idx := rank
+		// noncurrent versions newer than this one as of now
+		idx := i - 1
 		info := &s3lifecycle.ObjectInfo{
 			Key:              logical,
 			ModTime:          time.Unix(s.entry.Attributes.Mtime, int64(s.entry.Attributes.MtimeNs)),

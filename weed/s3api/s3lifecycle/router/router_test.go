@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -1587,6 +1589,62 @@ func TestRoutePointerTransitionExpansionEmitsOnlyThresholdCrossing(t *testing.T)
 		if contains(versionIDs, id) {
 			t.Fatalf("retained %s must not fire, matches=%v", id, versionIDs)
 		}
+	}
+}
+
+// The daily pass replays a flip after later writes have happened, so the flip's
+// new version is not the newest one any more.
+func TestRoutePointerTransitionRanksFromTheFlipsVersion(t *testing.T) {
+	noncurrent := func(id, prefix string, keep int) *s3lifecycle.Rule {
+		return &s3lifecycle.Rule{ID: id, Status: s3lifecycle.StatusEnabled, Prefix: prefix,
+			NoncurrentVersionExpirationDays: 1, NewerNoncurrentVersions: keep}
+	}
+	keep1 := []*s3lifecycle.Rule{noncurrent("keep1", "", 1)}
+	keep1and3 := []*s3lifecycle.Rule{noncurrent("keep1", "", 1), noncurrent("keep3", "", 3)}
+	daysBesideKeep := []*s3lifecycle.Rule{noncurrent("days", "logs/", 0), noncurrent("keep", "tmp/", 5)}
+
+	for _, tc := range []struct {
+		name         string
+		rules        []*s3lifecycle.Rule
+		listed       []string // newest first
+		oldID, newID string
+		want         []string
+	}{
+		{"flip of the newest write", keep1, []string{"v3", "v2", "v1"}, "v2", "v3", []string{"v1"}},
+		{"replayed after two writes", keep1, []string{"v4", "v3", "v2", "v1"}, "v1", "v2", []string{"v1"}},
+		{"replayed after two writes, two to expire", keep1, []string{"v5", "v4", "v3", "v2", "v1"}, "v2", "v3", []string{"v2", "v1"}},
+		{"displaced version deleted, an older one expires", keep1, []string{"v4", "v3", "v1"}, "v2", "v3", []string{"v1"}},
+		{"displaced version deleted, the older one is kept", keep1, []string{"v3", "v1"}, "v2", "v3", nil},
+		{"two keep counts", keep1and3, []string{"v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"}, "v5", "v6", []string{"v5", "v4", "v2"}},
+		{"days rule beside a keep count elsewhere", daysBesideKeep, []string{"v4", "v3", "v2", "v1"}, "v1", "v2", []string{"v1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := map[s3lifecycle.ActionKey]engine.PriorState{}
+			for _, rule := range tc.rules {
+				maps.Copy(prior, activatedPrior(rule))
+			}
+			snap := engine.New().Compile([]engine.CompileInput{{Bucket: "bk", Rules: tc.rules, Versioned: true}},
+				engine.CompileOptions{PriorStates: prior})
+
+			now := time.Now()
+			lister := &recordingLister{}
+			for i, id := range tc.listed {
+				lister.listVersions = append(lister.listVersions, displacedVersionEntry(id, now.AddDate(0, 0, -10-i).Unix()))
+			}
+			ev := versionsContainerEvent("bk", "logs/foo", tc.oldID, tc.newID, now.AddDate(0, 0, -10).Unix())
+
+			var got []string
+			for _, m := range Route(context.Background(), snap, ev, now, lister) {
+				if !contains(got, m.VersionID) {
+					got = append(got, m.VersionID)
+				}
+			}
+			slices.Sort(got)
+			slices.Sort(tc.want)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("expired %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
