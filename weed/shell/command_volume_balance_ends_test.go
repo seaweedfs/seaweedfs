@@ -30,18 +30,34 @@ func TestBalanceEndsWithVolumesJustUnderTheSizeLimit(t *testing.T) {
 	assert.ElementsMatch(t, []int{3, 3, 2}, []int{volCount(nodes[0]), volCount(nodes[1]), volCount(nodes[2])})
 }
 
+// The fullest server can have only a move that would not even things out while
+// another has one that does.
+func TestBalanceMovesFromTheNextServerWhenTheFullestCannot(t *testing.T) {
+	nodes := []*Node{
+		makeByteNode("a", 2, 0, 0, mkByteVolumes(1, 1, 100)),
+		makeByteNode("b", 20, 0, 0, mkByteVolumes(100, 16, 50)),
+		makeByteNode("c", 20, 0, 0, mkByteVolumes(200, 12, 50)),
+	}
+	c := &commandVolumeBalance{volumeSizeLimitMb: 100, volumesPerExec: 100}
+
+	runBalance(t, c, nodes)
+
+	assert.Equal(t, []int{1, 14, 14}, []int{volCount(nodes[0]), volCount(nodes[1]), volCount(nodes[2])})
+}
+
 // Every run on random clusters ends, and none returns to a layout it has left.
 func TestBalanceNeverReturnsToAnEarlierLayout(t *testing.T) {
 	for seed := int64(0); seed < 500; seed++ {
 		r := rand.New(rand.NewSource(seed))
 		nodes, volumeReplicas := randomBalanceCluster(r)
 		c := &commandVolumeBalance{volumeSizeLimitMb: 100, volumesPerExec: 200, byDiskUsage: r.Intn(4) == 0}
-		seen := map[string]bool{}
+		seen, last := map[string]bool{}, ""
 		err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, func(volumes []*master_pb.VolumeInformationMessage) {
 			sortWritableVolumes(volumes)
-			layout := balanceLayout(nodes)
-			require.False(t, seen[layout], "seed %d: back at a layout it has left", seed)
-			seen[layout] = true
+			if layout := balanceLayout(nodes); layout != last {
+				require.False(t, seen[layout], "seed %d: back at a layout it has left", seed)
+				seen[layout], last = true, layout
+			}
 		})
 		require.NoError(t, err)
 		require.Less(t, c.movedCount, 200, "seed %d: moves", seed)

@@ -651,64 +651,63 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 		return nil
 	}
 
-	var fullNode *Node
-	var fullNodeIndex int
-	for fullNodeIndex = len(nodesWithCapacity) - 1; fullNodeIndex >= 0; fullNodeIndex-- {
-		fullNode = nodesWithCapacity[fullNodeIndex]
-		if len(fullNode.selectedVolumes) == 0 {
+	// Fullest first. When a source only has moves that don't even out, the next
+	// one is tried.
+	for fullNodeIndex := len(nodesWithCapacity) - 1; fullNodeIndex >= 0; fullNodeIndex-- {
+		fullNode := nodesWithCapacity[fullNodeIndex]
+		if len(fullNode.selectedVolumes) == 0 || fullNode.isOneVolumeOnly() {
 			continue
-		}
-		if !fullNode.isOneVolumeOnly() {
-			break
-		}
-	}
-	if fullNodeIndex == -1 {
-		return nil
-	}
-
-	var candidateVolumes []*master_pb.VolumeInformationMessage
-	for _, v := range fullNode.selectedVolumes {
-		if v.RemoteStorageName != "" {
-			continue
-		}
-		candidateVolumes = append(candidateVolumes, v)
-	}
-	sortCandidatesFn(candidateVolumes)
-
-	for _, emptyNode := range nodesWithCapacity[:fullNodeIndex] {
-		if _, failed := failedTargets[emptyNode.info.Id]; failed {
-			continue
-		}
-		if c.byDiskUsage && !emptyNode.hasFreeVolumeSlot(diskType) {
-			continue
-		}
-		if c.targetDiskTooFull(emptyNode, diskType, volumeSizeLimitMb) {
-			if c.commandEnv != nil && c.commandEnv.verbose {
-				fmt.Fprintf(os.Stdout, "skip target %s: disk used%% >= %d%%\n", emptyNode.info.Id, c.diskUsageHighWaterPercent)
-			}
-			continue
-		}
-		if !(fullNode.localVolumeDensityNextRatio(capacityFunc) > idealVolumeRatio && emptyNode.localVolumeDensityNextRatio(capacityFunc) <= idealVolumeRatio) {
-			if c.commandEnv != nil && c.commandEnv.verbose {
-				fmt.Printf("no more volume servers with empty slots %s, idealVolumeRatio %f\n", emptyNode.info.Id, idealVolumeRatio)
-			}
-			break
 		}
 
-		for _, v := range candidateVolumes {
-			if _, found := emptyNode.selectedVolumes[v.Id]; found {
+		var candidateVolumes []*master_pb.VolumeInformationMessage
+		for _, v := range fullNode.selectedVolumes {
+			if v.RemoteStorageName != "" {
 				continue
 			}
-			if !evensOut(loadFunc, fullNode, emptyNode, v.Size) {
+			candidateVolumes = append(candidateVolumes, v)
+		}
+		sortCandidatesFn(candidateVolumes)
+
+		uneven := false
+		for _, emptyNode := range nodesWithCapacity[:fullNodeIndex] {
+			if _, failed := failedTargets[emptyNode.info.Id]; failed {
 				continue
 			}
-			if v.ReplicaPlacement > 0 {
-				replicaPlacement, _ := super_block.NewReplicaPlacementFromByte(byte(v.ReplicaPlacement))
-				if !isGoodMove(replicaPlacement, volumeReplicas[v.Id], fullNode, emptyNode) {
+			if c.byDiskUsage && !emptyNode.hasFreeVolumeSlot(diskType) {
+				continue
+			}
+			if c.targetDiskTooFull(emptyNode, diskType, volumeSizeLimitMb) {
+				if c.commandEnv != nil && c.commandEnv.verbose {
+					fmt.Fprintf(os.Stdout, "skip target %s: disk used%% >= %d%%\n", emptyNode.info.Id, c.diskUsageHighWaterPercent)
+				}
+				continue
+			}
+			if !(fullNode.localVolumeDensityNextRatio(capacityFunc) > idealVolumeRatio && emptyNode.localVolumeDensityNextRatio(capacityFunc) <= idealVolumeRatio) {
+				if c.commandEnv != nil && c.commandEnv.verbose {
+					fmt.Printf("no more volume servers with empty slots %s, idealVolumeRatio %f\n", emptyNode.info.Id, idealVolumeRatio)
+				}
+				break
+			}
+
+			for _, v := range candidateVolumes {
+				if _, found := emptyNode.selectedVolumes[v.Id]; found {
 					continue
 				}
+				if !evensOut(loadFunc, fullNode, emptyNode, v.Size) {
+					uneven = true
+					continue
+				}
+				if v.ReplicaPlacement > 0 {
+					replicaPlacement, _ := super_block.NewReplicaPlacementFromByte(byte(v.ReplicaPlacement))
+					if !isGoodMove(replicaPlacement, volumeReplicas[v.Id], fullNode, emptyNode) {
+						continue
+					}
+				}
+				return &volumeBalanceMove{volume: v, source: fullNode, target: emptyNode}
 			}
-			return &volumeBalanceMove{volume: v, source: fullNode, target: emptyNode}
+		}
+		if !uneven {
+			break
 		}
 	}
 	return nil
