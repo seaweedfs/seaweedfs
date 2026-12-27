@@ -1014,6 +1014,12 @@ fn is_stale_connection_error(err: &reqwest::Error) -> bool {
         {
             return true;
         }
+        // The close came as an end of the stream: Go's transport calls it EOF.
+        if let Some(http) = e.downcast_ref::<hyper::Error>()
+            && http.is_incomplete_message()
+        {
+            return true;
+        }
         source = e.source();
     }
     false
@@ -7254,6 +7260,68 @@ pub(crate) mod tests {
         .await;
         sent.expect("the resend reaches the replica on a new connection");
         assert_eq!(receipts.try_recv(), Ok(body.len()));
+    }
+
+    /// A replica that closes a pooled connection as the forward comes in on it,
+    /// at its idle timeout, ends the stream without a reset.
+    #[tokio::test]
+    async fn test_replicated_write_resends_after_an_idle_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (accepted, mut accepts) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for first in [true, false] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = accepted.send(());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut served = 0;
+                    loop {
+                        // Each request ends with its body of three bytes. It is read
+                        // to its end: closing with bytes unread resets the connection.
+                        while !request.ends_with(b"\r\n\r\nabc") {
+                            let mut part = [0u8; 1024];
+                            match socket.read(&mut part).await {
+                                Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                                _ => return,
+                            }
+                        }
+                        request.clear();
+                        if first && served == 1 {
+                            return;
+                        }
+                        served += 1;
+                        let created = b"HTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n";
+                        socket.write_all(created).await.unwrap();
+                    }
+                });
+            }
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        for write in 1..=2 {
+            let sent = do_replicated_request(
+                &state,
+                1,
+                axum::http::Method::POST,
+                "/1,01ab",
+                "",
+                &axum::http::HeaderMap::new(),
+                Some(bytes::Bytes::from_static(b"abc")),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                sent.is_ok(),
+                "write {}: {}",
+                write,
+                sent.unwrap_err().message
+            );
+        }
+        assert_eq!(accepts.try_recv(), Ok(()));
+        assert_eq!(accepts.try_recv(), Ok(()), "sent again on a new connection");
     }
 
     #[tokio::test]
