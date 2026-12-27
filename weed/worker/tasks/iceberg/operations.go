@@ -802,7 +802,7 @@ func (h *Handler) commitWithOptions(
 		// Update the table entry's xattr with new metadata (CAS on version)
 		tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 		newMetadataLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", newMetadataFileName)
-		err = updateTableMetadataXattrWith(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation, opts)
+		err = updateTableMetadataXattrWith(ctx, filerClient, tableDir, currentVersion, state.VersionToken, metadataBytes, newMetadataLocation, opts)
 		if err != nil {
 			// Use a detached context for cleanup so staged files are removed
 			// even if the original context was canceled.

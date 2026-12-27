@@ -124,3 +124,31 @@ func TestWorkerCommitsAfterLocationOnlyUpdate(t *testing.T) {
 		t.Fatalf("version %d after the commit, want 2", got)
 	}
 }
+
+// An update that keeps the version but lands between the worker's read and its commit
+// sends the worker back to read the table again, instead of being written over.
+func TestWorkerRereadsAfterVersionKeepingUpdate(t *testing.T) {
+	f := newClaimFixture(t)
+	f.registerTable(t, "v1.metadata.json")
+	attempts := 0
+	opts := commitOptions{beforeUpdate: func() error {
+		if attempts++; attempts > 1 {
+			return nil
+		}
+		return f.catalog("UpdateTable", &s3tables.UpdateTableRequest{TableBucketARN: f.arn, Namespace: []string{"ns"}, Name: "reg",
+			MetadataLocation: "s3://" + claimTestBucket + "/ns/reg/metadata/00008-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json"})
+	}}
+	err := NewHandler(nil).commitWithOptions(t.Context(), f.fs.Client, claimTestBucket, "ns/reg", "v1.metadata.json", Config{MaxCommitRetries: 2}, opts,
+		func(_ table.Metadata, builder *table.MetadataBuilder) error {
+			return builder.SetProperties(iceberg.Properties{"maintained": "yes"})
+		})
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("committed in %d attempts, want a second one after the update", attempts)
+	}
+	if got := f.recordedVersion(t, "reg"); got != 2 {
+		t.Fatalf("version %d after the commit, want 2", got)
+	}
+}

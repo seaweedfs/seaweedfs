@@ -46,7 +46,7 @@ func (f *rowIngestFixture) evolve(t *testing.T, hold *s3tables.FenceHold) *icebe
 		if err := hold.Publish(entry.Extended); err != nil {
 			return err
 		}
-		return setTableMetadata(entry, version, full, location)
+		return setTableMetadata(entry, version, state.VersionToken, full, location)
 	})
 	if err != nil {
 		t.Fatalf("publish the schema change: %v", err)
