@@ -122,6 +122,9 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 		return localDeleteError(key, oldEntry, err)
 	}
 	defer root.Close()
+	if replayed, err := localsink.replayedUnderLink(root, rel); err != nil || replayed {
+		return err
+	}
 	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
 	if oldEntry != nil {
 		if _, statErr := root.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
@@ -246,6 +249,9 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	}
 	defer root.Close()
 
+	if replayed, err := localsink.replayedUnderLink(root, rel); err != nil || replayed {
+		return err
+	}
 	rel = localsink.resolveInsideDir(rel)
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, 0755); err != nil {
@@ -362,6 +368,9 @@ func (localsink *LocalSink) removeReplacedLink(key string) error {
 		return err
 	}
 	defer root.Close()
+	if replayed, err := localsink.replayedUnderLink(root, rel); err != nil || replayed {
+		return err
+	}
 	rel = localsink.resolveInsideDir(rel)
 	if util.ToShortFileName(rel) != rel {
 		// no file is written under a name this long, and its short name may
@@ -379,6 +388,52 @@ func (localsink *LocalSink) removeReplacedLink(key string) error {
 		return err
 	}
 	return nil
+}
+
+// replayedUnderLink reports an event under a parent the backup holds as a link
+// where the source has no folder. The source has no entries under a file or
+// link, so the event was replayed from before that folder was replaced, and
+// following the link would change the files it points to.
+func (localsink *LocalSink) replayedUnderLink(root *os.Root, rel string) (bool, error) {
+	if localsink.filerSource == nil || localsink.isIncremental {
+		return false, nil
+	}
+	parent := ""
+	for _, name := range strings.Split(filepath.Dir(rel), string(filepath.Separator)) {
+		if name == "." {
+			return false, nil
+		}
+		parent = filepath.Join(parent, name)
+		info, err := root.Lstat(parent)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			continue
+		}
+		sourcePath, ok := localsink.sourcePath(filepath.Join(localsink.Dir, parent))
+		if !ok {
+			return false, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
+		defer cancel()
+		live, _, _, err := filer_pb.GetEntry(ctx, localsink.filerSource, sourcePath)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("look up source %s: %w", sourcePath, err)
+		}
+		if live != nil && !live.IsDirectory {
+			glog.V(1).Infof("local sink: skip %s, the source replaced folder %s", rel, sourcePath)
+			return true, nil
+		}
+		return false, nil
+	}
+	return false, nil
 }
 
 func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

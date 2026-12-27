@@ -69,7 +69,8 @@ func TestLocalSinkDoesNotFollowSymlinksOutOfDir(t *testing.T) {
 	}
 	sink := &LocalSink{}
 	sink.initialize(dir, false)
-	sink.SetSourceFiler(&source.FilerSource{})
+	// the source has folders where the backup has links
+	sink.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{live: &filer_pb.Entry{IsDirectory: true}}))
 
 	entry := &filer_pb.Entry{
 		Name:       "marker.txt",
@@ -119,7 +120,8 @@ func TestLocalSinkFollowsAbsoluteSymlinksInsideDir(t *testing.T) {
 	}
 	sink := &LocalSink{}
 	sink.initialize(dir, false)
-	sink.SetSourceFiler(&source.FilerSource{})
+	// the source has folders where the backup has links
+	sink.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{live: &filer_pb.Entry{IsDirectory: true}}))
 
 	entry := &filer_pb.Entry{
 		Name:       "marker.txt",

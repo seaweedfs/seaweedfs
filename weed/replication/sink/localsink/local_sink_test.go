@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -225,5 +228,79 @@ func TestLocalSinkFolderReplacesLink(t *testing.T) {
 	}
 	if _, err := os.Lstat(short); err != nil {
 		t.Fatalf("link %s after the long folder: %v, want it kept", filepath.Base(short), err)
+	}
+}
+
+// a restart replays events from before the source replaced a folder with a link
+func TestLocalSinkReplayUnderLink(t *testing.T) {
+	folder := &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	link := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "run-005"}}
+	file := &filer_pb.Entry{Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	for _, tc := range []struct {
+		name   string
+		live   *filer_pb.Entry
+		lookup error
+		want   string
+	}{
+		{"source link", link, nil, "keep"},
+		{"source folder", folder, nil, "old"},
+		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "keep"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
+			sink := &LocalSink{}
+			sink.initialize(t.TempDir(), false)
+			sink.SetSourceFiler(startLiveSourceFiler(t, src))
+
+			model := filepath.Join(sink.Dir, "run-005", "model")
+			if err := os.MkdirAll(filepath.Dir(model), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(model, []byte("keep"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg := filepath.Join(sink.Dir, "run-005", "cfg")
+			latest := filepath.Join(sink.Dir, "latest")
+			if err := os.Symlink("model", cfg); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+			if err := os.Symlink("run-005", latest); err != nil {
+				t.Fatal(err)
+			}
+
+			err := sink.CreateEntry(filepath.Join(latest, "model"), file, nil)
+			if (err != nil) != (tc.lookup != nil) {
+				t.Fatalf("write: %v", err)
+			}
+			if got, err := os.ReadFile(model); err != nil || string(got) != tc.want {
+				t.Fatalf("run-005/model = %q, %v, want %q", got, err, tc.want)
+			}
+			if got := src.asked.Load(); got != "/src/latest" {
+				t.Fatalf("looked up %v, want /src/latest", got)
+			}
+			if tc.live == nil || tc.live.IsDirectory {
+				return
+			}
+
+			old := stampedEntry("model", 100, 10, false)
+			if err := sink.DeleteEntryVersion(filepath.Join(latest, "model"), old, 100, false, nil); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if err := sink.DeleteEntry(filepath.Join(latest, "model"), false, false, nil); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if got, err := os.ReadFile(model); err != nil || string(got) != "keep" {
+				t.Fatalf("run-005/model after deletes = %q, %v, want it kept", got, err)
+			}
+			if err := sink.CreateEntry(filepath.Join(latest, "cfg"), folder, nil); err != nil {
+				t.Fatalf("folder: %v", err)
+			}
+			if _, err := os.Lstat(cfg); err != nil {
+				t.Fatalf("run-005/cfg after a folder event: %v, want the link kept", err)
+			}
+			if info, err := os.Lstat(latest); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("latest = %v, %v, want the link", info, err)
+			}
+		})
 	}
 }
