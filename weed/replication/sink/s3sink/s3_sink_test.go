@@ -317,6 +317,11 @@ func TestS3SinkObjectsHeldByFolders(t *testing.T) {
 		return entry
 	}
 
+	remoteAt := func(etag string) *filer_pb.Entry {
+		entry := folder("", "object", s3_constants.SeaweedFSPrefixObject)
+		entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: etag, RemoteSize: 6}
+		return entry
+	}
 	create := func(entry *filer_pb.Entry) func(*S3Sink) error {
 		return func(s *S3Sink) error { return s.CreateEntry("/dir/a", entry, nil) }
 	}
@@ -345,6 +350,7 @@ func TestS3SinkObjectsHeldByFolders(t *testing.T) {
 		"folder object becomes \"a\"":    {update(marker, under), []string{"PUT /bucket/dir/a", "DELETE /bucket/dir/a/"}},
 		"folder object times saved":      {update(marker, touched(marker)), nil},
 		"object beside its keys touched": {update(under, touched(under)), nil},
+		"remote object replaced":         {update(remoteAt("old"), remoteAt("new")), []string{"PUT /bucket/dir/a"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, rt := newCapturingS3Sink(t)

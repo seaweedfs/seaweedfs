@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -90,15 +89,6 @@ func IsSameData(a, b *filer_pb.Entry) bool {
 	}
 
 	return isSameChunks(a.Chunks, b.Chunks)
-}
-
-// IsSameObject reports whether two entries hold the same object: the same data,
-// content type, digest and extended attributes, whatever their times.
-func IsSameObject(a, b *filer_pb.Entry) bool {
-	return IsSameData(a, b) &&
-		a.GetAttributes().GetMime() == b.GetAttributes().GetMime() &&
-		bytes.Equal(a.GetAttributes().GetMd5(), b.GetAttributes().GetMd5()) &&
-		maps.EqualFunc(a.Extended, b.Extended, bytes.Equal)
 }
 
 func isSameChunks(a, b []*filer_pb.FileChunk) bool {

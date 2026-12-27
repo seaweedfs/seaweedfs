@@ -1,9 +1,11 @@
 package S3Sink
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"mime"
 	"net/url"
 	"strconv"
@@ -293,7 +295,7 @@ func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileC
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
 	// a mount saves a folder's times while files under it change
-	if !newEntry.IsDirectory || !filer.IsSameObject(oldEntry, newEntry) {
+	if !newEntry.IsDirectory || !sameObject(oldEntry, newEntry) {
 		if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
 			return true, err
 		}
@@ -303,6 +305,18 @@ func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParen
 		return true, s3sink.DeleteEntry(old, false, deleteIncludeChunks, signatures)
 	}
 	return true, nil
+}
+
+// sameObject reports whether two entries hold the same object: the same data,
+// remote object, content type, digest and extended attributes, whatever their times.
+func sameObject(a, b *filer_pb.Entry) bool {
+	if (a.RemoteEntry == nil) != (b.RemoteEntry == nil) || a.RemoteEntry != nil && !filer.SameRemoteObject(a.RemoteEntry, b.RemoteEntry) {
+		return false
+	}
+	return filer.IsSameData(a, b) &&
+		a.GetAttributes().GetMime() == b.GetAttributes().GetMime() &&
+		bytes.Equal(a.GetAttributes().GetMd5(), b.GetAttributes().GetMd5()) &&
+		maps.EqualFunc(a.Extended, b.Extended, bytes.Equal)
 }
 
 func cleanKey(key string) string {
