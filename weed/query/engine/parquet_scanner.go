@@ -16,6 +16,8 @@ func convertSchemaValueToSQL(value *schema_pb.Value) sqltypes.Value {
 	}
 
 	switch v := value.Kind.(type) {
+	case nil:
+		return sqltypes.NULL
 	case *schema_pb.Value_BoolValue:
 		if v.BoolValue {
 			return sqltypes.NewInt32(1)

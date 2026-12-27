@@ -877,7 +877,7 @@ func (e *SQLEngine) computeAggregations(results []HybridScanResult, aggregations
 			var min interface{}
 			var minValue *schema_pb.Value
 			for _, result := range results {
-				if value := e.findColumnValue(result, spec.Column); value != nil {
+				if value := e.findColumnValue(result, spec.Column); value != nil && !e.isNullValue(value) {
 					if minValue == nil || e.compareValues(value, minValue) < 0 {
 						minValue = value
 						min = e.extractRawValue(value)
@@ -890,7 +890,7 @@ func (e *SQLEngine) computeAggregations(results []HybridScanResult, aggregations
 			var max interface{}
 			var maxValue *schema_pb.Value
 			for _, result := range results {
-				if value := e.findColumnValue(result, spec.Column); value != nil {
+				if value := e.findColumnValue(result, spec.Column); value != nil && !e.isNullValue(value) {
 					if maxValue == nil || e.compareValues(value, maxValue) > 0 {
 						maxValue = value
 						max = e.extractRawValue(value)
@@ -908,7 +908,8 @@ func (e *SQLEngine) computeAggregations(results []HybridScanResult, aggregations
 func (e *SQLEngine) canUseParquetStatsForAggregation(spec AggregationSpec) bool {
 	switch spec.Function {
 	case FuncCOUNT:
-		return spec.Column == "*" || e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column)
+		// statistics count rows, so counting a column, which may hold NULLs, needs a scan
+		return spec.Column == "*" || e.isSystemColumn(spec.Column)
 	case FuncMIN, FuncMAX:
 		return e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column)
 	case FuncSUM, FuncAVG:

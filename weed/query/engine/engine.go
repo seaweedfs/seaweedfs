@@ -2963,6 +2963,8 @@ func (e *SQLEngine) isValueNull(value *schema_pb.Value) bool {
 	case *schema_pb.Value_BytesValue:
 		// Bytes could be null if empty, but for now treat as not null
 		return false
+	case *schema_pb.Value_RecordValue, *schema_pb.Value_ListValue:
+		return false // a union's value, a nested record or a list
 	case *schema_pb.Value_TimestampValue:
 		// Check if timestamp is zero/uninitialized
 		return kind.TimestampValue == nil
@@ -3951,7 +3953,7 @@ func (e *SQLEngine) computeFileMinMax(filerClient filer_pb.FilerClient, filePath
 			}
 		}
 
-		if columnValue == nil {
+		if e.isNullValue(columnValue) {
 			return nil // Skip this record
 		}
 

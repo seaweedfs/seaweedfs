@@ -119,9 +119,7 @@ func (jsd *JSONSchemaDecoder) mapToRecordValueWithSchema(m map[string]interface{
 // goValueToSchemaValueWithType converts a Go value to SchemaValue using schema type hints
 func (jsd *JSONSchemaDecoder) goValueToSchemaValueWithType(value interface{}, schemaDoc map[string]interface{}) *schema_pb.Value {
 	if value == nil {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: ""},
-		}
+		return &schema_pb.Value{} // unset: a null
 	}
 
 	schemaType, _ := schemaDoc["type"].(string)

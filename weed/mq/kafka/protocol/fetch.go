@@ -1072,8 +1072,8 @@ func (h *Handler) isValidRecordValue(recordValue *schema_pb.RecordValue, origina
 			return false
 		}
 
-		// Field value should not be nil
-		if fieldValue == nil || fieldValue.Kind == nil {
+		// Field value should not be nil; one with no kind set is a null
+		if fieldValue == nil {
 			return false
 		}
 	}
