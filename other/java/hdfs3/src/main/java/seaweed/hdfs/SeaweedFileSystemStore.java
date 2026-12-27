@@ -217,7 +217,9 @@ public class SeaweedFileSystemStore {
                         .setEntry(entry)
                         .setOExcl(!overwrite)
                         .build());
-        if (response.getErrorCode() == FilerProto.FilerError.ENTRY_ALREADY_EXISTS) {
+        // filers before the error codes send only the text
+        if (response.getErrorCode() == FilerProto.FilerError.ENTRY_ALREADY_EXISTS
+                || response.getError().startsWith("EEXIST: ")) {
             throw new FileAlreadyExistsException(path + " already exists");
         }
         if (response.getErrorCode() == FilerProto.FilerError.EXISTING_IS_DIRECTORY) {
@@ -248,10 +250,11 @@ public class SeaweedFileSystemStore {
 
         // content the filer keeps in the entry moves into the first chunk
         byte[] content = existingEntry.getContent().toByteArray();
-        SeaweedHadoopOutputStream outputStream = new SeaweedHadoopOutputStream(filerClient, path.toString(), entry,
-                content.length == 0 ? SeaweedRead.fileSize(existingEntry) : 0, bufferSize, "");
-        outputStream.write(content);
-        return outputStream;
+        if (content.length > 0) {
+            SeaweedWrite.writeData(entry, "", "", filerClient, 0, content, 0, content.length, path.toUri().getPath());
+        }
+        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry,
+                SeaweedRead.fileSize(existingEntry), bufferSize, "");
 
     }
 

@@ -10,6 +10,7 @@ import org.apache.hadoop.fs.contract.AbstractFSContract;
 import org.apache.hadoop.fs.contract.ContractTestUtils;
 import org.junit.Test;
 import seaweedfs.client.FilerClient;
+import seaweedfs.client.FilerProto;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -28,13 +29,20 @@ public class SeaweedAppendContractTest extends AbstractContractAppendTest {
 
     @Test
     public void testAppendKeepsContentStoredInTheEntry() throws Throwable {
+        assertEquals("first second", appendToContentInTheEntry("content", 6));
+        // extended by another client: the size goes past the content
+        assertEquals("first \0\0\0\0second", appendToContentInTheEntry("extended", 10));
+    }
+
+    private String appendToContentInTheEntry(String name, int size) throws Exception {
         FileSystem fs = getFileSystem();
-        Path file = path("testAppendKeepsContentStoredInTheEntry");
+        Path file = path(name);
         FilerClient filerClient = new FilerClient("localhost", 18888);
         try {
-            assertTrue(filerClient.createEntry(file.getParent().toUri().getPath(),
-                    filerClient.newFileEntry(file.getName(), 1, 0644, 0, 0, "", new String[0])
-                            .setContent(ByteString.copyFromUtf8("first ")).build()));
+            FilerProto.Entry.Builder entry = filerClient.newFileEntry(name, 1, 0644, 0, 0, "", new String[0])
+                    .setContent(ByteString.copyFromUtf8("first "));
+            entry.getAttributesBuilder().setFileSize(size);
+            assertTrue(filerClient.createEntry(file.getParent().toUri().getPath(), entry.build()));
         } finally {
             filerClient.shutdown();
         }
@@ -42,7 +50,6 @@ public class SeaweedAppendContractTest extends AbstractContractAppendTest {
         try (FSDataOutputStream out = fs.append(file)) {
             out.write("second".getBytes());
         }
-
-        assertEquals("first second", ContractTestUtils.readUTF8(fs, file, 12));
+        return ContractTestUtils.readUTF8(fs, file, (int) fs.getFileStatus(file).getLen());
     }
 }
