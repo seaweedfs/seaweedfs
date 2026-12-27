@@ -103,8 +103,8 @@ systemd and root access.
    sleep 10; ss -ltn | grep -c -E ':(9333|8888|18888) '   # 3: master, filer HTTP, filer gRPC (6 with appendix B's -ip=<A-IP>)
    ```
 
-   `linux_amd64.tar.gz` is the plain build; the `_full` and `_large_disk` variants also work. The filer's gRPC
-   address is then `127.0.0.1:18888`.
+   `linux_amd64.tar.gz` is the plain build; the `_full` and `_large_disk` variants also work. On an arm64 host take
+   `linux_arm64.tar.gz` and its `.md5` in all four lines. The filer's gRPC address is then `127.0.0.1:18888`.
 
 3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
    `/var/lib/sw-block-volume/<volume>`, its durable root. That is on the root disk by default. Put it on
@@ -140,7 +140,8 @@ roots, segments, lists), which are stored under the same path. A crash of a Seaw
 acknowledged; a power loss or kernel crash of a volume server or filer host can lose recent chunks or roll a volume's
 HEAD back.
 
-Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`) in `weed shell`:
+Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`). The `fs.configure` lines below go
+into the prompt that the command `weed shell` opens on the SeaweedFS host:
 - Copies on hosts that do not lose power together:
   `fs.configure -locationPrefix=/swblock/chunks -replication=010 -apply` (one more copy on another rack). Choose a
   replication your cluster can place: when it cannot, chunk uploads wait for a volume and every cut fails with
@@ -476,10 +477,13 @@ with its size and home placement. A volume's record comes from the cluster spec:
 
    ```sh
    sudo systemctl enable --now sw-blockmaster
-   sudo journalctl -u sw-blockmaster -n 20   # "new cluster: format level 1 (no prior authority state ...)"
+   sudo journalctl -u sw-blockmaster -n 20 --no-pager   # "new cluster: format level 1 (no prior authority state ...)"
    sw-block cluster format-level --master 127.0.0.1:9180               # format level 1
    sw-block ops workspace show --master 127.0.0.1:9180 --volume v1    # exit 0
    ```
+
+   blockmaster may need some seconds after its start: while the last two commands answer `connection refused` (exit 1
+   and exit 75), repeat them.
 
 blockmaster reads the cluster spec only when it starts. After editing the spec, run
 `sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
@@ -1471,7 +1475,11 @@ local copy are intact, start the volume by name there instead:** it restarts on 
 3. On the new host start the volume's process on a **fresh `--durable-root`** with the arguments shown:
    `--named-volume NAME --restore ID,GENERATION,HISTORY --restore-from OLD_HOST --restore-fenced off|links` (never
    together with `--at`). Without the fence statement it is refused before anything is read. The start line and the
-   last-exit record of every exit print these arguments, the statement among them.
+   last-exit record of every exit print these arguments, the statement among them. Every start of a named volume, a
+   restore included, prints
+   `level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1`:
+   that line needs no action, because a named volume has no blockmaster that assigns a level and its record is always
+   on v1.1. Read every other WARN.
 4. **Cold boot the guest.** After a restore no memory image of the guest is valid.
 5. If the start ends with `opening_stopped`, start it again with the same arguments **on the same
    `--durable-root`**: that start decides from the record. **The same root is a rule for the operator; the product
@@ -1862,9 +1870,11 @@ In every v1.1.x:
     `/status/durable`, `Chunk.Stats.LastCutFailure` holds `Repeats` and names the same address, and `UnprotectedBytes`
     beside it grows with every guest write. An upload that happens to go to another volume can still succeed, so
     checkpoints may fail only some of the time.
-  - **What is safe:** guest I/O goes on, and what the volume acknowledged stays in its local data on this host, while
-    there is local space for it. The last committed checkpoint stays valid. A read of data that is not local yet (a
-    volume started from an image, or restored) still needs the store, so it can wait or fail.
+  - **What is safe:** guest I/O goes on, while there is local space for it. What a completed flush (or a FUA write)
+    covers stays in the local data of this host, also after a crash of the host; a plain write that was answered since
+    the last flush can be lost by one, as on any disk with a volatile cache. The last committed checkpoint stays
+    valid. A read of data that is not local yet (a volume started from an image, or restored) still needs the store,
+    so it can wait or fail.
   - **What is at risk:** everything acknowledged after the last committed checkpoint exists on this host only. While
     checkpoints fail, that loss window grows without a bound: a lost host or disk loses all of it.
   - **What to do:** keep the volume's host and its disk running. Do not stop, detach, move or restore the volume: a
@@ -1922,6 +1932,14 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
      { test -z "$units" && echo "nothing runs" || echo "still running: $units"; }
    ```
 
+   If you set the I/O caps of section 8, take them back now, with one name for each volume you capped. This also
+   removes every other drop-in of these units, and `/etc/systemd/system.control/` keeps nothing of them. For a
+   SeaweedFS that you keep, `sudo systemctl set-property seaweedfs IOWriteBandwidthMax=` clears only the cap:
+
+   ```sh
+   sudo systemctl revert sw-blockmaster sw-blockvolume@v1
+   ```
+
 3. **Remove sw-block.** The removal runs only after the same check succeeds in the same command. A failed query
    removes nothing. If section 1 put blockmaster's state on its own filesystem, empty and unmount it first, then
    delete its persistent mount configuration (its `/etc/fstab` line): `rm -rf` cannot remove a mount point, so
@@ -1977,6 +1995,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```sh
    sudo systemctl disable --now seaweedfs &&
      state=$(systemctl show -p ActiveState --value seaweedfs) && test "$state" = inactive &&
+     sudo systemctl revert seaweedfs &&           # section 8's I/O cap, if you set it
      sudo rm -rf /data/weed && sudo rm -f /etc/systemd/system/seaweedfs.service /usr/local/bin/weed &&
      sudo systemctl daemon-reload
    sudo rmdir /data 2>/dev/null || true         # if section 0 created it and it is now empty
@@ -1984,9 +2003,13 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
 ## Appendix A. Build from source
 
-Build in the clone from section 1, step 1. The Go version depends on the release you cloned, so read it from that
-clone's `go.mod`. The `go` line is the oldest Go that builds it. Use the version that the `toolchain` line names; if
-there is no such line, use a release that is not older than the `go` line.
+Build in a clone of its own, in another directory: from section 1, step 1, run only the lines `TAG=` and `git clone`.
+The lines after them download the release's files into the clone. git does not ignore these files, and a build beside
+them says `modified=true`.
+
+The Go version depends on the release you cloned, so read it from that clone's `go.mod`. The `go` line is the oldest
+Go that builds it. Use the version that the `toolchain` line names; if there is no such line, use a release that is
+not older than the `go` line.
 
 | Release | `go` line | `toolchain` line |
 |---|---|---|
@@ -1999,13 +2022,15 @@ Take that Linux archive from https://go.dev/dl/ and check its sha256 against the
 grep -E '^(go|toolchain) ' go.mod                    # the table's line for your release
 GOVER=1.27.5                                         # 1.2's; for another release, the version chosen above
 ARCH=amd64                                           # arm64 on an arm64 host
-curl -fsSLO https://go.dev/dl/go$GOVER.linux-$ARCH.tar.gz
-sha256sum go$GOVER.linux-$ARCH.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
-mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-$ARCH.tar.gz   # leaves any other Go alone
+GOTGZ="$HOME/go$GOVER.linux-$ARCH.tar.gz"            # not in the clone: a new file there makes the build modified=true
+curl -fsSL -o "$GOTGZ" https://go.dev/dl/go$GOVER.linux-$ARCH.tar.gz
+sha256sum "$GOTGZ"                                   # must equal the sha256 shown on https://go.dev/dl/
+mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf "$GOTGZ"   # leaves any other Go alone
 export PATH="$HOME/go$GOVER/go/bin:$PATH"            # this Go first
 go version                                           # must print go$GOVER
+# To build again in this clone, first: rm sw-block   (git does not ignore it, and the build then says modified=true)
 for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
-./blockvolume --version                              # revision=<the tag's commit>
+./blockvolume --version                              # revision=<the tag's commit> modified=false
 ```
 
 Then install them as in section 1, step 2.
