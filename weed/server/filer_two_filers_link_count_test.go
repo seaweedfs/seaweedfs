@@ -542,3 +542,66 @@ func TestCancelledRequestStopsWaitingForALink(t *testing.T) {
 	}
 	unlock()
 }
+
+// refusingStore fails updates while refuse is set.
+type refusingStore struct {
+	filer.FilerStore
+	refuse atomic.Pointer[func()]
+}
+
+func (s *refusingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
+	if refuse := s.refuse.Load(); refuse != nil {
+		(*refuse)()
+		return errors.New("refused")
+	}
+	return s.FilerStore.UpdateEntry(ctx, entry)
+}
+
+// Once the lock is lost, a rename keeps its target, and a name the store did
+// not take is not counted off: another filer may have counted since.
+func TestLostLinkLockUndoesNothing(t *testing.T) {
+	store := &refusingStore{FilerStore: newMapStore(t)}
+	h := newLinkingFilers(t, store)
+	r := h.newRound()
+	var lost atomic.Bool
+	h.fsA.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return !lost.Load() }, nil
+	})
+	target, z := r.nameOwnedBy("t", h.addrA), r.nameOwnedBy("z", h.addrA)
+	for _, name := range []string{target, z} {
+		if err := r.create(h.addrA, &filer_pb.Entry{Name: name, Attributes: raceFileAttributes(), Content: []byte(name)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lost.Store(true)
+	if err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: "x", NewDirectory: r.dir, NewName: target})
+		return err
+	}); err == nil {
+		t.Error("renamed without the lock")
+	}
+	for _, name := range []string{"x", target} {
+		if _, err := r.lookup(h.addrA, name); err != nil {
+			t.Errorf("%s after a refused rename: %v", name, err)
+		}
+	}
+
+	lost.Store(false)
+	linked, err := r.lookup(h.addrA, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 2
+	lose := func() { lost.Store(true) }
+	store.refuse.Store(&lose)
+	if err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: linked})
+		return err
+	}); err == nil {
+		t.Fatal("the store refused the name")
+	}
+	if _, err := store.KvGet(context.Background(), append([]byte("names."), linked.HardLinkId...)); err != nil {
+		t.Errorf("the names were deleted without the lock: %v", err)
+	}
+}

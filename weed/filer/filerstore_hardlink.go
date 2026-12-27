@@ -137,7 +137,7 @@ func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, jo
 			return nil, err
 		}
 	}
-	if err = checkLinkHeld(ctx, entry.HardLinkId); err != nil {
+	if err = CheckLinkHeld(ctx, entry.HardLinkId); err != nil {
 		return nil, err
 	}
 	return names, fsw.setHardLink(ctx, entry)
@@ -248,7 +248,7 @@ func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId Hard
 }
 
 func (fsw *FilerStoreWrapper) writeLinkNames(ctx context.Context, hardLinkId HardLinkId, count int32) error {
-	if err := checkLinkHeld(ctx, hardLinkId); err != nil {
+	if err := CheckLinkHeld(ctx, hardLinkId); err != nil {
 		return err
 	}
 	value := make([]byte, 4)
@@ -331,6 +331,9 @@ func (fsw *FilerStoreWrapper) storeCountedName(ctx context.Context, entry *Entry
 			added -= names.recorded
 		}
 		if count -= added; count <= 0 && names.recorded < 0 {
+			if err := CheckLinkHeld(ctx, names.id); err != nil {
+				return err
+			}
 			return fsw.KvDelete(ctx, linkNamesKey(names.id)) // none were recorded before
 		}
 		if count < 0 {
@@ -695,7 +698,7 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx context.Context, hardLinkId Har
 			entry.HardLinkCounter = names
 		}
 	}
-	if err = checkLinkHeld(ctx, hardLinkId); err != nil {
+	if err = CheckLinkHeld(ctx, hardLinkId); err != nil {
 		return err
 	}
 	if entry.HardLinkCounter <= 0 {
