@@ -3,7 +3,6 @@ package shell
 import (
 	"compress/gzip"
 	"context"
-	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -47,7 +46,7 @@ func (c *commandFsMetaSave) Help() string {
 	fs.meta.save                 # save from current directory
 
 	The meta data will be saved into a local <filer_host>-<port>-<time>.meta.gz file.
-	Replacing a regular backup requires permission to create and rename files in its directory.
+	The output is staged in a temporary file beside it until the export completes.
 	These meta data can be later loaded by fs.meta.load command
 
 `
@@ -95,124 +94,45 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	return nil
 }
 
-// saveMetaFile publishes a regular file only after all buffered data and the
-// file itself have been closed successfully.
+// saveMetaFile stages the export beside name and copies it over name only once
+// it is complete, so a failed export leaves the previous backup intact.
+// Writing in place keeps the owner, permissions, ACLs and links of name.
 func saveMetaFile(name string, write func(io.Writer) error) error {
-	f, old, err := openMetaOutput(name)
-	if err != nil {
-		return err
-	}
-	staged := f.Name() != name
-	if staged {
-		defer os.Remove(f.Name())
-	}
-
-	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gzip") {
-		gw := gzip.NewWriter(f)
-		err = errors.Join(write(gw), gw.Close())
-	} else {
-		err = write(f)
-	}
-	// Read ownership and access policy from the same file we opened for writing.
-	var dest os.FileInfo
-	if old != nil {
-		if err == nil {
-			dest, err = old.Stat()
-		}
-		if err == nil {
-			err = preserveMetaPermissions(f, old, dest)
-		}
-		err = errors.Join(err, old.Close())
-	}
-	if err := errors.Join(err, f.Close()); err != nil || !staged {
-		return err
-	}
-	if dest == nil {
-		return publishNewMetaFile(f.Name(), name)
-	}
-	// Recheck after the permission handoff and both closes, just before rename.
-	latest, err := os.Lstat(name)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(dest, latest) || metaPermissionsChanged(dest, latest) {
-		return fmt.Errorf("destination %s changed during export", name)
-	}
-	return os.Rename(f.Name(), name)
-}
-
-// The second file is the original backup, kept open only for a staged replacement.
-func openMetaOutput(name string) (output, original *os.File, err error) {
-	info, err := os.Lstat(name)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, nil, err
-	}
-	// Replacing a link or device would detach the path from its destination.
-	if info != nil && !info.Mode().IsRegular() {
-		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-		return f, nil, err
-	}
-
-	dir, _ := filepath.Split(name)
-	tmp := dir + ".fs.meta.save-" + rand.Text()
-	if info == nil {
-		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-		return f, nil, err
-	}
-
-	old, err := os.OpenFile(name, os.O_WRONLY, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() {
+	if info, err := os.Stat(name); err == nil && !info.Mode().IsRegular() {
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_TRUNC, 0)
 		if err != nil {
-			old.Close()
-		}
-	}()
-	opened, err := old.Stat()
-	if err != nil {
-		return nil, nil, err
-	}
-	if !os.SameFile(info, opened) {
-		return nil, nil, fmt.Errorf("destination %s changed while opening", name)
-	}
-	linked, err := metaFileHasLinks(old, opened)
-	if err != nil {
-		return nil, nil, err
-	}
-	if linked {
-		return old, nil, old.Truncate(0)
-	}
-	f, err := createMetaReplacement(tmp)
-	return f, old, err
-}
-
-func preserveMetaPermissions(f, old *os.File, dest os.FileInfo) error {
-	// A hard link added during traversal would be left pointing at the old backup.
-	linked, err := metaFileHasLinks(old, dest)
-	if err != nil {
-		return err
-	}
-	if linked {
-		return fmt.Errorf("destination %s acquired a hard link during export", old.Name())
-	}
-	current, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	uid, gid := util.GetFileUidGid(dest)
-	currentUID, currentGID := util.GetFileUidGid(current)
-	if uid != currentUID || gid != currentGID {
-		if err := f.Chown(int(uid), int(gid)); err != nil {
 			return err
 		}
+		return errors.Join(writeMetaOutput(name, f, write), f.Close())
 	}
-	// As with an in-place write, do not reinstate set-ID execution privileges.
-	mode := dest.Mode() & (os.ModePerm | os.ModeSticky)
-	if mode&0010 == 0 {
-		mode |= dest.Mode() & os.ModeSetgid
+
+	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".*.tmp")
+	if err != nil {
+		return err
 	}
-	return setMetaAccess(f, old, mode)
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err = writeMetaOutput(name, tmp, write); err != nil {
+		return err
+	}
+	if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	dst, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, tmp)
+	return errors.Join(err, dst.Close())
+}
+
+func writeMetaOutput(name string, f io.Writer, write func(io.Writer) error) error {
+	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gzip") {
+		gw := gzip.NewWriter(f)
+		return errors.Join(write(gw), gw.Close())
+	}
+	return write(f)
 }
 
 func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, verbose bool, cipherKey util.CipherKey, dst io.Writer) error {

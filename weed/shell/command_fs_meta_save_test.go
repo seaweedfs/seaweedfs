@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -63,72 +62,44 @@ func TestFsMetaSaveReplacesGzipBackup(t *testing.T) {
 	require.Equal(t, "new backup", string(data))
 }
 
-func TestFsMetaSavePublicationErrors(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "copy.meta")
-	t.Run("file close", func(t *testing.T) {
-		err := saveMetaFile(path, func(w io.Writer) error {
-			return w.(*os.File).Close()
-		})
-		require.ErrorIs(t, err, os.ErrClosed)
-		require.NoFileExists(t, path)
-	})
-
-	t.Run("gzip close", func(t *testing.T) {
-		name := path + ".gz"
-		require.NoError(t, os.WriteFile(name, []byte("previous"), 0600))
-		err := saveMetaFile(name, func(w io.Writer) error {
-			// The first compressed write will happen during Close.
-			reader, writer := io.Pipe()
-			require.NoError(t, reader.Close())
-			w.(*gzip.Writer).Reset(writer)
-			return nil
-		})
-		require.ErrorIs(t, err, io.ErrClosedPipe)
-		data, err := os.ReadFile(name)
-		require.NoError(t, err)
-		require.Equal(t, "previous", string(data))
-	})
-
-	t.Run("rename", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("cannot unlink an open file on Windows")
-		}
-		require.NoError(t, os.WriteFile(path, []byte("previous"), 0600))
-		err := saveMetaFile(path, func(w io.Writer) error {
-			return os.Remove(w.(*os.File).Name())
-		})
-		var linkErr *os.LinkError
-		require.ErrorAs(t, err, &linkErr)
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		require.Equal(t, "previous", string(data))
-	})
-}
-
-func TestFsMetaSaveDoesNotOverwriteConcurrentCreation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "copy.meta")
+func TestFsMetaSaveGzipCloseFailureKeepsBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "copy.meta.gz")
+	require.NoError(t, os.WriteFile(path, []byte("previous"), 0600))
 	err := saveMetaFile(path, func(w io.Writer) error {
-		return os.WriteFile(path, []byte("other backup"), 0600)
+		// The first compressed write will happen during Close.
+		reader, writer := io.Pipe()
+		require.NoError(t, reader.Close())
+		w.(*gzip.Writer).Reset(writer)
+		return nil
 	})
-	require.ErrorIs(t, err, os.ErrExist)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, "other backup", string(data))
+	require.Equal(t, "previous", string(data))
 }
 
-func TestFsMetaSaveRejectsNewHardLink(t *testing.T) {
+func TestFsMetaSaveWritesBackupInPlace(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "copy.meta")
 	alias := filepath.Join(dir, "alias")
-	require.NoError(t, os.WriteFile(path, []byte("old"), 0600))
-	err := saveMetaFile(path, func(w io.Writer) error {
-		require.NoError(t, os.Link(path, alias))
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0640))
+	require.NoError(t, os.Link(path, alias))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+
+	require.NoError(t, saveMetaFile(path, func(w io.Writer) error {
 		_, err := io.WriteString(w, "new")
 		return err
-	})
-	require.ErrorContains(t, err, "hard link")
-	data, err := os.ReadFile(path)
+	}))
+
+	after, err := os.Stat(path)
 	require.NoError(t, err)
-	require.Equal(t, "old", string(data))
+	require.True(t, os.SameFile(before, after))
+	require.Equal(t, before.Mode(), after.Mode())
+	data, err := os.ReadFile(alias)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(data))
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 2)
 }
