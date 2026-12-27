@@ -27,6 +27,9 @@ const (
 // LookupBucketLogs is asked by the other copies of a bucket without an owner.
 // A copy without a lease can not take over, so it does not hold them back.
 func (fs *FilerServer) LookupBucketLogs(ctx context.Context, req *filer_pb.LookupBucketLogsRequest) (*filer_pb.LookupBucketLogsResponse, error) {
+	if req.HeardSinceNs != 0 {
+		return &filer_pb.LookupBucketLogsResponse{Heard: fs.heardPaths(req.Buckets, req.HeardSinceNs)}, nil
+	}
 	store := fs.bucketLogStore()
 	if store == nil {
 		return nil, status.Error(codes.Unimplemented, "the filer store has no bucket logs")

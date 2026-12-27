@@ -19,14 +19,14 @@ import (
 func TestLastEventsOfADeadOwnerAreSentAgain(t *testing.T) {
 	master := &shardMaster{leaseMs: 60_000}
 	address := startFakeMasterServerForLeaderLookup(t, master)
-	filers := make([]*FilerServer, 2)
+	filers := make([]*FilerServer, 3)
 	for i := range filers {
 		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
 		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
 		fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, fs.option.Host, fs.grpcDialOption)
-		filers[i] = fs
+		filers[i], master.filers = fs, append(master.filers, string(fs.option.Host))
 	}
-	first, next := filers[0], filers[1]
+	first, next, third := filers[0], filers[1], filers[2]
 	create := func(fs *FilerServer, name string) {
 		t.Helper()
 		_, err := fs.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", SkipCheckParentDirectory: true, Entry: &filer_pb.Entry{Name: name, Attributes: raceFileAttributes()}})
@@ -48,7 +48,7 @@ func TestLastEventsOfADeadOwnerAreSentAgain(t *testing.T) {
 	}
 	isRepeated := func(fs *FilerServer) bool { return len(fs.bucketCopies.toRepeat()) == 0 }
 	master.move(first.option.Host, next.option.Host)
-	for _, fs := range filers {
+	for _, fs := range filers[:2] {
 		fs.startBucketLease(fs.masterCtx)
 		go fs.followBucketOwners(fs.masterCtx)
 		go fs.keepBucketCopies(fs.masterCtx)
@@ -70,11 +70,13 @@ func TestLastEventsOfADeadOwnerAreSentAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return master.isUpToDate(first) }, 20*time.Second, 20*time.Millisecond)
 	require.Eventually(t, func() bool { return len(bucketContents(t, first)) == len(bucketContents(t, next)) }, 5*time.Second, 20*time.Millisecond)
-	heard, err := proto.Marshal(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "lost"}, NewParentPath: "/buckets/b"}, TsNs: time.Now().UnixNano()})
-	require.NoError(t, err)
-	require.NoError(t, first.filer.MetaAggregator.MetaLogBuffer.AddDataToBuffer([]byte("/buckets/b"), heard, time.Now().UnixNano()))
+	for fs, name := range map[*FilerServer]string{first: "lost", third: "lost elsewhere"} {
+		heard, err := proto.Marshal(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: name}, NewParentPath: "/buckets/b"}, TsNs: time.Now().UnixNano()})
+		require.NoError(t, err)
+		require.NoError(t, fs.filer.MetaAggregator.MetaLogBuffer.AddDataToBuffer([]byte("/buckets/b"), heard, time.Now().UnixNano()))
+	}
 	master.move(first.option.Host, next.option.Host)
 	require.NoError(t, first.renewBucketLease(t.Context()))
 	require.Eventually(t, func() bool { return isRepeated(first) }, 5*time.Second, 20*time.Millisecond)
-	require.Equal(t, []string{"one", "-lost", "three", "-two"}, events(first))
+	require.Equal(t, []string{"one", "-lost", "-lost elsewhere", "three", "-two"}, events(first))
 }

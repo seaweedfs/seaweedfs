@@ -1157,9 +1157,11 @@ message FollowBucketsResponse {
 
 message LookupBucketLogsRequest {
     repeated string buckets = 1;
+    int64 heard_since_ns = 2; // only tell what this filer got events of since then
 }
 message LookupBucketLogsResponse {
     map<string, BucketLogRecord> last = 1; // without their changes, none for a bucket this filer has no log of
+    repeated string heard = 2; // the paths of the entries
 }
 message CopyBucketRequest {
     string filer = 1; // that will have the copy

@@ -2,10 +2,15 @@ package filer
 
 import (
 	"container/heap"
+	"math"
+	"slices"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 // waitingPeerEvent is an event a peer delivered that is not in the aggregated
@@ -144,6 +149,38 @@ func (ma *MetaAggregator) FirstWaitingEventTsNs() int64 {
 		return 0
 	}
 	return ma.waitingEvents[0].tsNs
+}
+
+// EventsSince hands on what the peers have delivered since then, as far as it is
+// in memory.
+func (ma *MetaAggregator) EventsSince(sinceNs int64, each func(*filer_pb.SubscribeMetadataResponse)) error {
+	// The waiting events first: they move on to the log.
+	ma.peerWatermarksLock.Lock()
+	waiting := slices.Clone(ma.waitingEvents)
+	ma.peerWatermarksLock.Unlock()
+	read := func(data []byte) error {
+		event := &filer_pb.SubscribeMetadataResponse{}
+		if err := proto.Unmarshal(data, event); err != nil {
+			return err
+		}
+		each(event)
+		return nil
+	}
+	for _, event := range waiting {
+		if event.tsNs < sinceNs {
+			continue
+		}
+		if err := read(event.data); err != nil {
+			return err
+		}
+	}
+	if earliest := ma.MetaLogBuffer.GetEarliestTime(); !earliest.IsZero() {
+		sinceNs = max(sinceNs, earliest.UnixNano())
+	}
+	from := log_buffer.NewMessagePosition(sinceNs-1, -1)
+	_, _, err := ma.MetaLogBuffer.LoopProcessLogData("EventsSince", from, math.MaxInt64, func() bool { return false },
+		func(logEntry *filer_pb.LogEntry) (bool, error) { return false, read(logEntry.Data) })
+	return err
 }
 
 // appendPeerEvent appends an event to the aggregated log and wakes the
