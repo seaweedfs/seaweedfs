@@ -108,7 +108,7 @@ func (h *Handler) handleOffsetCommit(correlationID uint32, apiVersion uint16, re
 	req, err := h.parseOffsetCommitRequest(requestBody, apiVersion)
 	if err != nil {
 		// no partition is known to carry an error code, and a reply that names none reads as success
-		return nil, fmt.Errorf("parse OffsetCommit v%d: %w", apiVersion, err)
+		return nil, fmt.Errorf("%w: parse OffsetCommit v%d: %v", errCloseConnection, apiVersion, err)
 	}
 
 	// Validate request
@@ -164,24 +164,17 @@ func (h *Handler) handleOffsetCommit(correlationID uint32, apiVersion uint16, re
 				ConsumerGroupInstance: req.GroupInstanceID,
 			}
 
-			// Commit offset synchronously for immediate consistency
+			// The offset is stored before it counts: one kept in memory alone is lost with the
+			// gateway, so the client is asked to commit again
 			var errCode int16 = ErrorCodeNone
-			// Store in in-memory map for immediate response
-			// This is the primary committed offset position for consumers
-			if err := h.commitOffset(group, t.Name, p.Index, p.Offset, p.Metadata); err != nil {
+			if err := h.commitOffsetToSMQ(key, p.Offset, p.Metadata); err != nil {
+				errCode = ErrorCodeCoordinatorNotAvailable
+				glog.Warningf("[OFFSET_COMMIT] storing offset %d of group %s, %s[%d]: %v", p.Offset, req.GroupID, t.Name, p.Index, err)
+			} else if err := h.commitOffset(group, t.Name, p.Index, p.Offset, p.Metadata); err != nil {
 				errCode = ErrorCodeOffsetMetadataTooLarge
 				glog.V(2).Infof("[OFFSET_COMMIT] Failed to commit offset: group=%s topic=%s partition=%d offset=%d err=%v",
 					req.GroupID, t.Name, p.Index, p.Offset, err)
 			} else {
-				// Also persist to SMQ storage for durability across broker restarts
-				// This is done synchronously to ensure offset is not lost
-				if err := h.commitOffsetToSMQ(key, p.Offset, p.Metadata); err != nil {
-					// Log the error but don't fail the commit
-					// In-memory commit is the source of truth for active consumers
-					// SMQ persistence is best-effort for crash recovery
-					glog.V(3).Infof("[OFFSET_COMMIT] SMQ persist failed (non-fatal): group=%s topic=%s partition=%d offset=%d err=%v",
-						req.GroupID, t.Name, p.Index, p.Offset, err)
-				}
 				glog.V(3).Infof("[OFFSET_COMMIT] Committed: group=%s topic=%s partition=%d offset=%d gen=%d",
 					req.GroupID, t.Name, p.Index, p.Offset, group.Generation)
 			}
@@ -360,11 +353,11 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 	}
 
 	// Topics array
-	var topicsCount uint32
-	if len(data) >= offset+4 {
-		topicsCount = binary.BigEndian.Uint32(data[offset : offset+4])
-		offset += 4
+	if len(data) < offset+4 {
+		return nil, fmt.Errorf("missing topics")
 	}
+	topicsCount := binary.BigEndian.Uint32(data[offset : offset+4])
+	offset += 4
 
 	topics := make([]OffsetCommitTopic, 0)
 
@@ -417,16 +410,18 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 			}
 
 			// Parse metadata (string)
+			if len(data) < offset+2 {
+				break
+			}
 			var metadata string = ""
-			if len(data) >= offset+2 {
-				metadataLength := int16(binary.BigEndian.Uint16(data[offset : offset+2]))
-				offset += 2
-				if metadataLength == -1 {
-					metadata = ""
-				} else if metadataLength >= 0 && len(data) >= offset+int(metadataLength) {
-					metadata = string(data[offset : offset+int(metadataLength)])
-					offset += int(metadataLength)
+			metadataLength := int16(binary.BigEndian.Uint16(data[offset : offset+2]))
+			offset += 2
+			if metadataLength > 0 {
+				if len(data) < offset+int(metadataLength) {
+					break
 				}
+				metadata = string(data[offset : offset+int(metadataLength)])
+				offset += int(metadataLength)
 			}
 
 			partitions = append(partitions, OffsetCommitPartition{
@@ -436,10 +431,16 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 				Metadata:    metadata,
 			})
 		}
+		if uint32(len(partitions)) != partitionsCount {
+			return nil, fmt.Errorf("topic %s ends after %d of %d partitions", topicName, len(partitions), partitionsCount)
+		}
 		topics = append(topics, OffsetCommitTopic{
 			Name:       topicName,
 			Partitions: partitions,
 		})
+	}
+	if uint32(len(topics)) != topicsCount {
+		return nil, fmt.Errorf("request ends after %d of %d topics", len(topics), topicsCount)
 	}
 
 	return &OffsetCommitRequest{
