@@ -124,6 +124,34 @@ func (wfs *WFS) sendInodesToIndex(items []*filer_pb.IndexInodesRequest_Item) err
 	})
 }
 
+// findOtherName gives an inode of an exported mount, which the kernel still has,
+// a path again after the last one known here went: the handle that an NFS client
+// has of a hard-linked file is good while the file has any name.
+func (wfs *WFS) findOtherName(ctx context.Context, inode uint64) (util.FullPath, fuse.Status) {
+	if !wfs.option.NfsExport || !wfs.inodeToPath.HasInode(inode) {
+		return "", fuse.ENOENT
+	}
+	path, code := wfs.exportedPath(ctx, inode)
+	if code != fuse.OK {
+		return "", handleStatus(code)
+	}
+	// a path that an earlier mount recorded can be gone by now
+	entry, _, code := wfs.maybeLoadEntry(ctx, path)
+	if code != fuse.OK {
+		return "", handleStatus(code)
+	}
+	dir, _ := path.DirAndName()
+	if !sameFile(inode, path, filer.FromPbEntry(dir, entry)) {
+		return "", fuse.Status(syscall.ESTALE)
+	}
+	if !wfs.inodeToPath.AddAlias(inode, path) {
+		if holder, _ := wfs.inodeToPath.GetInode(path); holder != inode {
+			return "", fuse.Status(syscall.ESTALE)
+		}
+	}
+	return path, fuse.OK
+}
+
 // exportedPath returns the path of a file that this mount does not remember, by
 // the filer's index, or by the record a mount left there while it had it open.
 func (wfs *WFS) exportedPath(ctx context.Context, inode uint64) (util.FullPath, fuse.Status) {

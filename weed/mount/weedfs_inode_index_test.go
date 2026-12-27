@@ -143,6 +143,59 @@ func TestHandleFromTheInodeIndex(t *testing.T) {
 	}
 }
 
+// An NFS client's handle of a hard-linked file outlives the only name of it that
+// the mount knew.
+func TestHandleOfAFileWithAnotherName(t *testing.T) {
+	for _, c := range []struct{ export, open bool }{{true, false}, {true, true}, {false, true}} {
+		t.Run(fmt.Sprintf("export %v open %v", c.export, c.open), func(t *testing.T) {
+			wfs, fake := newInodeIndexMount(t, c.export, false)
+			id := []byte("0123456789abcdef\x01")
+			for _, name := range []string{"known", "other"} {
+				fake.store(&filer_pb.Entry{Name: name, HardLinkId: id, HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: 42, FileMode: 0o600, Uid: 1000, Crtime: 1, Mtime: 1, FileSize: 7, Indexed: true}})
+			}
+			var out fuse.EntryOut
+			if code := wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, "known", &out); code != fuse.OK {
+				t.Fatalf("lookup: %v", code)
+			}
+			if c.open {
+				_, id, code := wfs.AcquireHandle(context.Background(), out.NodeId, syscall.O_RDWR, 1000, 20)
+				if code != fuse.OK {
+					t.Fatalf("open: %v", code)
+				}
+				defer wfs.ReleaseHandle(id)
+			}
+			attr := func() (uint32, fuse.Status) {
+				var attr fuse.AttrOut
+				code := wfs.GetAttr(nil, &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: out.NodeId}}, &attr)
+				return attr.Nlink, code
+			}
+			unlinkInRoot(t, wfs, "known")
+			links, code := attr()
+			if !c.export {
+				if code != fuse.OK || links != 0 {
+					t.Fatalf("not exported: %d links, %v", links, code)
+				}
+				return
+			}
+			if code != fuse.OK || links != 1 {
+				t.Fatalf("one name left: %d links, %v", links, code)
+			}
+			if path, code := wfs.inodeToPath.GetPath(out.NodeId); code != fuse.OK || path != "/other" {
+				t.Fatalf("the file is at %q, %v", path, code)
+			}
+			unlinkInRoot(t, wfs, "other")
+			links, code = attr()
+			if c.open && (code != fuse.OK || links != 0) || !c.open && code == fuse.OK {
+				t.Fatalf("no name left: %d links, %v", links, code)
+			}
+			fake.failLookup = status.Error(codes.Unavailable, "no filer")
+			if _, code = attr(); !c.open && code != fuse.Status(syscall.ETIMEDOUT) {
+				t.Fatalf("filer failure: %v, want ETIMEDOUT", code)
+			}
+		})
+	}
+}
+
 func TestExportedHandlesNotRecordedWhenIndexed(t *testing.T) {
 	for _, c := range []struct {
 		root string
