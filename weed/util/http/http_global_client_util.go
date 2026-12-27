@@ -130,7 +130,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	defer CloseResponse(response)
 	progress.answer()
 
-	if response.StatusCode >= 400 {
+	if response.StatusCode >= http.StatusMultipleChoices {
 		retryable := response.StatusCode >= 500
 		if response.StatusCode == http.StatusNotFound {
 			// same text as before; errors.Is(err, ErrNotFound) now holds, as
@@ -315,8 +315,8 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		}
 	}
 
-	// the body of an error status is not the file
-	if response.StatusCode >= http.StatusBadRequest {
+	// the body of an error status, or of a redirect the client did not follow, is not the file
+	if response.StatusCode >= http.StatusMultipleChoices {
 		CloseResponse(response)
 		if response.StatusCode == http.StatusNotFound {
 			return "", nil, nil, fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)

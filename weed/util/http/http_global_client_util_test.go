@@ -795,3 +795,20 @@ func TestRetriedFetchChunkDataNotFoundEverywhere(t *testing.T) {
 		})
 	}
 }
+
+func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path, http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+
+	if _, _, rc, err := DownloadFile(server.URL+"/3,01637037d6", ""); err == nil {
+		CloseResponse(rc)
+		t.Error("DownloadFile returned a redirect body as the file")
+	}
+	if _, _, err := GetAuthenticated(context.Background(), server.URL+"/3,01637037d6", ""); err == nil {
+		t.Error("GetAuthenticated returned a redirect body as the content")
+	}
+}
