@@ -385,6 +385,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			existingSnapshot = existingEntry.ToProtoEntry()
 			entry = cloneEntryForAppend(existingEntry)
+			// the new chunks are on volumes with this TTL, so the file gets it too
+			if entry.TtlSec == 0 {
+				entry.ApplyStorageTtl(so.TtlSeconds)
+			}
 		}
 	}
 

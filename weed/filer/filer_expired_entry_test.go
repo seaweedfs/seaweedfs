@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -291,5 +292,42 @@ func TestDeleteEmptyParentDirectoriesKeepsADirectoryHoldingAnObject(t *testing.T
 	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day2", "/buckets")
 	if stub.getEntry("/buckets/cam/day2") != nil {
 		t.Fatal("an empty directory holding no object is still stored")
+	}
+}
+
+// An overwrite keeps the creation time a TTL counts from.
+func TestCreateEntryOverAFileKeepsItFromExpiringAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		age              time.Duration
+		oldTtl, ttl      int32
+		extended         map[string][]byte
+		fromOtherCluster bool
+		want             int32
+	}{
+		{name: "a file without a TTL counts it from this write", age: time.Hour, ttl: 60, want: 3660},
+		{name: "also a young one", age: 30 * time.Second, ttl: 60, want: 90},
+		{name: "a file with a TTL counts it from its creation", age: 30 * time.Second, oldTtl: 60, ttl: 60, want: 60},
+		{name: "a write that would have expired keeps the file's TTL", age: time.Hour, oldTtl: 3660, ttl: 60, want: 3660},
+		{name: "a shorter TTL that would have expired counts from this write", age: time.Hour, oldTtl: 86400, ttl: 60, want: 3660},
+		{name: "no TTL", age: time.Hour},
+		{name: "an S3 expiry counts from the mtime", age: time.Hour, ttl: 60, want: 60,
+			extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}},
+		{name: "a replicated entry keeps its source's TTL", age: time.Hour, ttl: 60, want: 60, fromOtherCluster: true},
+		{name: "no overflow", age: time.Hour, ttl: math.MaxInt32 - 10, want: math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store := newTestFilerWithStubStore(t)
+			p := util.FullPath("/logs/current")
+			putSweepTestEntry(t, store, string(p), false, tc.oldTtl, time.Now().Add(-tc.age))
+
+			entry := &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: tc.ttl}, Extended: tc.extended}
+			if err := f.CreateEntry(context.Background(), entry, nil, false, tc.fromOtherCluster, nil, false, f.MaxFilenameLength); err != nil {
+				t.Fatal(err)
+			}
+			if got := store.getEntry(string(p)).TtlSec; got < tc.want || int64(got) > int64(tc.want)+2 {
+				t.Fatalf("TtlSec = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

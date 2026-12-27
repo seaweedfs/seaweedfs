@@ -810,6 +810,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 				}
 			}
 		}
+		// a replicated entry keeps the TTL its source gave it
+		if !isFromOtherCluster {
+			entry.countTtlFromWrite(oldEntry)
+		}
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
