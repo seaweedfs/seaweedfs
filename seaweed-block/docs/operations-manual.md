@@ -887,9 +887,11 @@ A deleted name is never created again. To delete the restored volume `v2`:
    sw-block ops chunk detach --plain --volume v2 --status-addr 127.0.0.1:9213 --timeout 120s
    ```
 
-   After a successful plain detach, the same running holder may return retryable `cut_busy` (`detach_in_progress`)
-   for the original `--timeout` plus 5 s from completion. That refusal changes nothing. Busy alone does not prove a
-   seal.
+   You may repeat the command while the same holder runs: an ended detach does not hold up the next one, and once
+   the volume is sealed the repeat publishes nothing and answers the seal from a fresh read. Retryable `cut_busy`
+   (`detach_in_progress`) means that a detach is running now; it names that detach's `cutID`. Reason `handles_full`
+   means that the holder still keeps the answers of 64 ended detaches, each for its own `--timeout` plus 5 s: try
+   again later. Either refusal changes nothing, and busy alone does not prove a seal.
 
 2. **Revoke its lease and wait for the holder's acknowledgement.** Do not stop the holder yourself: it acknowledges
    and exits 0 on its own. Repeat `show` until it prints `recorded ACK: r1@E HEAD generation G`, with
@@ -1829,8 +1831,8 @@ In every v1.1.x:
     - The volume host settles the detach, with one of three outcomes:
       - It proves that nothing was published, resumes serving and logs
         `durable: detach of volume=V aborted, nothing published; serving resumed`. This is a log-confirmed abort, as in
-        [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach). After the outage, wait
-        for the old handle's retention to expire, repeat steps 1 and 2 and detach again.
+        [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach). After the outage,
+        repeat steps 1 and 2 and detach again.
       - It finds that the detach was published and logs `durable: unknown stop of volume=V resolved: detached`; it
         reports no seal. Check the sealed HEAD with `ops chunk show` and continue the hand-over as that section
         describes.

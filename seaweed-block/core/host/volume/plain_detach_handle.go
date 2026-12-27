@@ -12,9 +12,11 @@ import (
 // handleKindDetach marks an observed plain detach's handle (CutTime r7).
 const handleKindDetach = "detach"
 
-// detachHandleLimit is the detach slot reserved outside the manual cut
-// handles, so handles_full never refuses a stop.
-const detachHandleLimit = 1
+// detachHandleLimit bounds the detach handles kept per volume: at most one
+// running, the rest ended and kept until their own window and slack are over.
+// They are counted apart from the manual cut handles, so those never refuse
+// a stop.
+const detachHandleLimit = 64
 
 // mirrorPoll is how often a waiting detach looks for the window of a manual
 // cut still in its admission, to link to it.
@@ -24,7 +26,7 @@ type cutPreempter interface {
 	PreemptScheduledCapture(volumeID string) bool
 }
 
-// handlesOfKindLocked counts the live handles of kind ("" = manual cut).
+// handlesOfKindLocked counts the kept handles, running or ended, of kind ("" = manual cut).
 func (c *chunkControl) handlesOfKindLocked(kind string) int {
 	n := 0
 	for _, h := range c.cuts {
@@ -35,8 +37,22 @@ func (c *chunkControl) handlesOfKindLocked(kind string) int {
 	return n
 }
 
-// startPlainDetach admits an observed plain detach under a handle in the
-// reserved detach slot (CutTime r7). Its window starts at admission. A
+// runningDetachLocked returns the plain detach that has not ended, or nil.
+func (c *chunkControl) runningDetachLocked() *manualCutHandle {
+	for _, h := range c.cuts {
+		if h.kind == handleKindDetach && h.ended.IsZero() {
+			return h
+		}
+	}
+	return nil
+}
+
+// startPlainDetach admits an observed plain detach under a handle of its own
+// (CutTime r7). One runs at a time: another is refused, naming the running
+// one. An ended detach refuses nothing; its handle keeps its answer beside
+// the new one, and the new one asks the provider again. At detachHandleLimit
+// kept handles a new detach is refused and none is removed early. Its window
+// starts at admission. A
 // running scheduled cut is preempted (its staged uploads are reused by the
 // detach's final cut); a running manual cut is never preempted: the detach
 // queues behind it, and its sequence rises with each of that cut's completed
@@ -49,9 +65,13 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 		return nil, storage.ErrChunkLayerClosed
 	}
 	c.retireManualCutsLocked(time.Now())
+	if d := c.runningDetachLocked(); d != nil {
+		c.opMu.Unlock()
+		return nil, &storage.CutBusyError{CutID: d.id, Reason: "detach_in_progress"}
+	}
 	if c.handlesOfKindLocked(handleKindDetach) >= detachHandleLimit {
 		c.opMu.Unlock()
-		return nil, &storage.CutBusyError{Reason: "detach_in_progress"}
+		return nil, &storage.CutBusyError{Reason: "handles_full"}
 	}
 	var blocker *manualCutHandle
 	for _, h := range c.cuts {

@@ -653,8 +653,11 @@ same holder and epoch with a granted lease (step 1) and the same HEAD claim
 proof that the writer is stopped; the operator must stop it independently.
 If the volume already sealed, the repeat publishes nothing and answers that
 sealed HEAD from a fresh read; otherwise it can complete the intended seal.
-A retained handle may first return `cut_busy`; wait for its retention to
-expire and recheck the preconditions. Check the resulting seal with
+An ended detach does not hold up the repeat. While the holder still settles
+the first attempt, the repeat may answer `outcome_unknown` too; keep the
+writer stopped, recheck the preconditions and repeat again. `cut_busy` with
+reason `detach_in_progress` means that a detach is running now and names its
+`cutID`: wait for that one. Check the resulting seal with
 `ops chunk show` before proceeding to revoke.
 
 The repeat completes the intended operation but does not establish what the
@@ -689,8 +692,8 @@ read-only checks:
   holder process; an old line or a live HEAD alone is not confirmation. Check
   `ops workspace show` still names that holder and epoch.
 
-After either a status-confirmed or log-confirmed abort, wait for the old
-handle's retention to expire, then immediately before a new detach repeat
+After either a status-confirmed or log-confirmed abort, a new detach is
+possible at once. Immediately before it, repeat
 steps 1 and 2: require `lease state:` `granted` for that same holder and epoch
 and save its current HEAD claim. Matching holder/epoch with an expired lease
 is not enough; do not detach while the lease is expired or the assignment
@@ -714,7 +717,7 @@ running; restore filer connectivity if its logs say it is waiting for the filer.
 | You see | It means | Do |
 |---|---|---|
 | `sw-block ops chunk detach: plain_detach_busy: durable: plain detach requires idle frontend I/O` | I/O was in flight; nothing changed | Stop the writer, retry step 3 |
-| detach answers `detach_aborted` | Nothing was published; the volume serves here again | Wait for the retained handle to expire before a new step 3 attempt; `cut_busy` means wait |
+| detach answers `detach_aborted` | Nothing was published; the volume serves here again | Repeat steps 1 and 2, then step 3; no wait is needed. `cut_busy` (`detach_in_progress`) means that another detach is running now |
 | detach answers `outcome_unknown` | The CLI has not established the original outcome; I/O may still be stopped | Keep the writer stopped and follow [Recover an unknown plain detach](#recover-an-unknown-plain-detach); do not retry step 3 as an outcome query |
 | volume-delete Reserve: `not_admitted` (non-retryable, exit 1): `stop the volume first: ... deletion refused before persistence: ... live until <time>: ...` | A live-holder reservation was refused; nothing was persisted. Waiting alone cannot stop a serving holder renewing its horizon. | "Delete a volume", stop procedure first. If the holder is already stopped, keep it stopped and resume the same request after the printed horizon. |
 | volume-delete final barrier: `not_admitted` (retryable, exit 75), `retry the same --request-id after <time>` | The reservation is committed and blocks new grants; waiting out the remaining lease is sufficient. | Repeat the same request ID after the printed horizon. |
