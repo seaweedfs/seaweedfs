@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -80,6 +81,8 @@ func TestRunFilerCat(t *testing.T) {
 		entry, cached *filer_pb.Entry
 		want          string
 		wantFailure   bool
+		grpcPortInUrl bool
+		scheme        string
 	}{
 		{name: "chunks", entry: chunked, want: "chunk!"},
 		{name: "inline content", entry: inline(3), want: "abc"},
@@ -90,6 +93,8 @@ func TestRunFilerCat(t *testing.T) {
 		{name: "remote file answered uncached", entry: remoteOnly, cached: remoteOnly, wantFailure: true},
 		{name: "remote file replaced by a longer one", entry: remoteOnly, cached: longer, want: "chunk!chunk!"},
 		{name: "remote file replaced by inline content", entry: remoteOnly, cached: sameSize, want: "abcdef"},
+		{name: "address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true},
+		{name: "https url", entry: inline(3), want: "abc", scheme: "https"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var listener net.Listener
@@ -109,7 +114,12 @@ func TestRunFilerCat(t *testing.T) {
 			defer func() { *filerCat.output = oldOutput }()
 			*filerCat.output = output
 
-			url := "http://127.0.0.1:" + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port-10000) + "/d/f"
+			grpcPort := listener.Addr().(*net.TCPAddr).Port
+			address := "127.0.0.1:" + strconv.Itoa(grpcPort-10000)
+			if tc.grpcPortInUrl {
+				address = "127.0.0.1:8888." + strconv.Itoa(grpcPort)
+			}
+			url := cmp.Or(tc.scheme, "http") + "://" + address + "/d/f"
 			require.Equal(t, !tc.wantFailure, runFilerCat(cmdFilerCat, []string{url}))
 			got, err := os.ReadFile(output)
 			require.NoError(t, err)

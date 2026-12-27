@@ -69,7 +69,13 @@ func runFilerCat(cmd *Command, args []string) bool {
 	}
 	filerSource := args[len(args)-1]
 
-	filerUrl, err := url.Parse(filerSource)
+	// url.Parse refuses the port.grpcPort form of a filer address, so give it
+	// the path alone
+	filerAddress, filerPath, err := pb.ParseUrl(strings.Replace(filerSource, "https://", "http://", 1))
+	var filerUrl *url.URL
+	if err == nil {
+		filerUrl, err = url.Parse("http://filer" + filerPath)
+	}
 	if err != nil {
 		fmt.Printf("The last argument should be a URL on filer: %v\n", err)
 		return false
@@ -80,7 +86,7 @@ func runFilerCat(cmd *Command, args []string) bool {
 		return false
 	}
 
-	filerCat.filerAddress = pb.ServerAddress(filerUrl.Host)
+	filerCat.filerAddress = filerAddress
 	filerCat.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
 	dir, name := util.FullPath(urlPath).DirAndName()
