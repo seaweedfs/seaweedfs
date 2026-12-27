@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -11,16 +13,27 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
-// bucketCopyGone is longer than a filer takes to restart or to be upgraded.
-const bucketCopyGone = 15 * time.Minute
+const (
+	// bucketCopyGone is longer than a filer takes to restart or to be upgraded.
+	bucketCopyGone  = 15 * time.Minute
+	bucketMovePause = time.Minute
+	bucketMoveLimit = 30 * time.Minute
+	// filerBusyRate is a quarter of what one filer did on a laptop.
+	filerBusyRate = 6000.0
+)
 
 // bucketBalance is used by assignBuckets only.
 type bucketBalance struct {
-	gone map[string]time.Time // since when, by group and filer
+	gone    map[string]time.Time            // since when, by group and filer
+	pending map[string]map[string]time.Time // moves since when, by group and bucket
+	settled map[string]time.Time            // by group, when a move was pending last
+	moved   map[string]time.Time            // by group and bucket
+	told    map[string]time.Time            // by group and filer
 }
 
 func newBucketBalance() *bucketBalance {
-	return &bucketBalance{gone: make(map[string]time.Time)}
+	return &bucketBalance{gone: make(map[string]time.Time), pending: make(map[string]map[string]time.Time), settled: make(map[string]time.Time),
+		moved: make(map[string]time.Time), told: make(map[string]time.Time)}
 }
 
 // connectedFilers also notes which filers of buckets are gone.
@@ -113,4 +126,98 @@ func (ms *MasterServer) changeCopies(ctx context.Context, s topology.BucketShard
 		glog.V(0).Infof("bucket %s of %s: copies %v, were %v, moves to %q", s.Bucket, s.Owner, copies, s.Copies, home)
 	}
 	return !resp.Conflict
+}
+
+// isMoving also gives up moves that take too long. A new leader has them start
+// again.
+func (ms *MasterServer) isMoving(ctx context.Context, b *bucketBalance, filerGroup string, shards []topology.BucketShard, connected []string, now time.Time) (isMoving bool) {
+	pending := make(map[string]time.Time)
+	for _, s := range shards {
+		if !s.Starting && !slices.ContainsFunc(connected, func(f string) bool { return topology.FilerKey(f) == topology.FilerKey(s.Home) }) {
+			continue
+		}
+		isMoving = true
+		since, found := b.pending[filerGroup][s.Bucket]
+		if !found {
+			since = now
+		}
+		pending[s.Bucket] = since
+		if !s.Starting && now.Sub(since) >= bucketMoveLimit && ms.Topo.BucketShards.Assignment(filerGroup, s.Bucket) == topology.AssignAuto {
+			glog.Warningf("bucket %s does not get to %s, and stays at %s", s.Bucket, s.Home, s.Owner)
+			ms.changeCopies(ctx, s, s.Copies, "")
+		}
+	}
+	b.pending[filerGroup] = pending
+	return isMoving
+}
+
+// balanceBuckets moves one bucket at a time away from a filer that is busy.
+func (ms *MasterServer) balanceBuckets(ctx context.Context, b *bucketBalance, filerGroup string, now time.Time) {
+	filers, shards := ms.filersWithBucketLogs(filerGroup), ms.Topo.BucketShards.Group(filerGroup)
+	if len(filers) < bucketAssignFilers {
+		return
+	}
+	if ms.isMoving(ctx, b, filerGroup, shards, filers, now) {
+		b.settled[filerGroup] = now
+		return
+	}
+	if now.Sub(b.settled[filerGroup]) < bucketMovePause { // the loads are of before
+		return
+	}
+	busy, loads := ms.bucketLoads.busiest(filerGroup, now)
+	if busy == "" {
+		return
+	}
+	owned := make(map[string]int)
+	for _, s := range shards {
+		owned[topology.FilerKey(s.Owner)]++
+	}
+	maps.DeleteFunc(b.moved, func(_ string, at time.Time) bool { return now.Sub(at) >= bucketAssignQuiet })
+	to := leastLoaded(filers, loads, owned)
+	s := bucketToMove(shards, busy, to, loads[busy], loads[topology.FilerKey(to)], func(s topology.BucketShard) (rate float64, mayMove, mayCopy bool) {
+		_, isBack := b.moved[filerGroup+"/"+s.Bucket]
+		rate, bytes := ms.bucketLoads.of(filerGroup, s.Bucket)
+		return rate, !isBack && ms.Topo.BucketShards.Assignment(filerGroup, s.Bucket) == topology.AssignAuto, bytes <= bucketAssignMaxBytes
+	})
+	if s == nil {
+		if key := filerGroup + "/" + busy; now.Sub(b.told[key]) >= bucketAssignQuiet {
+			b.told[key] = now
+			glog.V(0).Infof("filer %s serves %.0f requests a second, and has no bucket to move to %s", busy, loads[busy], to)
+		}
+		return
+	}
+	copies := s.Copies
+	if i := slices.IndexFunc(copies, func(f string) bool { return topology.FilerKey(f) == topology.FilerKey(to) }); i >= 0 {
+		to = copies[i]
+	} else {
+		copies = append(slices.Clone(copies), to)
+	}
+	if ms.changeCopies(ctx, *s, copies, to) {
+		b.settled[filerGroup], b.moved[filerGroup+"/"+s.Bucket] = now, now
+	}
+}
+
+// bucketToMove chooses the bucket that makes both filers about equally busy,
+// first of those the other filer has all changes of.
+func bucketToMove(shards []topology.BucketShard, from, to string, fromLoad, toLoad float64, ask func(s topology.BucketShard) (rate float64, mayMove, mayCopy bool)) (found *topology.BucketShard) {
+	gap := fromLoad - toLoad
+	if gap < fromLoad/4 {
+		return nil
+	}
+	isCopy, off := false, 0.0
+	for _, s := range shards {
+		if topology.FilerKey(s.Owner) != from {
+			continue
+		}
+		rate, mayMove, mayCopy := ask(s)
+		hasAll := slices.ContainsFunc(s.UpToDate, func(f string) bool { return topology.FilerKey(f) == topology.FilerKey(to) })
+		if !mayMove || !hasAll && !mayCopy || rate < filerLoadStep || rate > gap*3/4 {
+			continue
+		}
+		thisOff := math.Abs(gap/2 - rate)
+		if found == nil || hasAll && !isCopy || hasAll == isCopy && thisOff < off {
+			found, isCopy, off = &s, hasAll, thisOff
+		}
+	}
+	return found
 }

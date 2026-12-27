@@ -63,3 +63,62 @@ func TestCopiesOfAFilerThatIsGone(t *testing.T) {
 	leave(f1)
 	require.Equal(t, three.Copies, next(three, later), "another filer takes over first")
 }
+
+func TestBucketToMove(t *testing.T) {
+	const f1, f2, f3 = "f1:8888", "f2:8888", "f3:8888"
+	shard := func(bucket, owner string, upToDate ...string) topology.BucketShard {
+		return topology.BucketShard{Bucket: bucket, Owner: owner + ".18888", UpToDate: upToDate}
+	}
+	for _, test := range []struct {
+		name         string
+		from, to     float64
+		rates        map[string]float64
+		shards       []topology.BucketShard
+		stays, large string
+		want         string
+	}{
+		{"half of the difference", 9000, 1000, map[string]float64{"a": 500, "b": 3500, "c": 5000}, []topology.BucketShard{shard("a", f1, f2), shard("b", f1, f2), shard("c", f1, f2)}, "", "", "b"},
+		{"the others leave the busy one", 9000, 1000, map[string]float64{"a": 7000, "b": 200, "c": 900}, []topology.BucketShard{shard("a", f1, f2), shard("b", f1, f2), shard("c", f1, f2)}, "", "", "c"},
+		{"only the busy one", 9000, 1000, map[string]float64{"a": 9000, "b": 10}, []topology.BucketShard{shard("a", f1, f2), shard("b", f1, f2)}, "", "", ""},
+		{"a copy first", 9000, 1000, map[string]float64{"a": 4000, "b": 2000}, []topology.BucketShard{shard("a", f1, f3), shard("b", f1, f2)}, "", "", "b"},
+		{"no copy", 9000, 1000, map[string]float64{"a": 4000}, []topology.BucketShard{shard("a", f1, f3)}, "", "", "a"},
+		{"too large to copy", 9000, 1000, map[string]float64{"a": 4000}, []topology.BucketShard{shard("a", f1, f3)}, "", "a", ""},
+		{"large but copied", 9000, 1000, map[string]float64{"a": 4000}, []topology.BucketShard{shard("a", f1, f2)}, "", "a", "a"},
+		{"chosen by hand", 9000, 1000, map[string]float64{"a": 4000, "b": 1000}, []topology.BucketShard{shard("a", f1, f2), shard("b", f1, f2)}, "a", "", "b"},
+		{"of another filer", 9000, 1000, map[string]float64{"a": 4000}, []topology.BucketShard{shard("a", f3, f2)}, "", "", ""},
+		{"all are busy", 9000, 7000, map[string]float64{"a": 1000}, []topology.BucketShard{shard("a", f1, f2)}, "", "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			found := bucketToMove(test.shards, f1, f2+".18888", test.from, test.to, func(s topology.BucketShard) (float64, bool, bool) {
+				return test.rates[s.Bucket], s.Bucket != test.stays, s.Bucket != test.large
+			})
+			if test.want == "" {
+				require.Nil(t, found)
+				return
+			}
+			require.NotNil(t, found)
+			require.Equal(t, test.want, found.Bucket)
+		})
+	}
+}
+
+func TestBusiestFiler(t *testing.T) {
+	var l bucketLoads
+	now := time.Now()
+	busiest := func(at time.Duration, requests map[string]uint64) string {
+		for filer, perSecond := range requests {
+			l.report(&master_pb.LeaseBucketShardsRequest{Filer: filer, LoadsMs: 1000, Loads: map[string]*master_pb.BucketLoad{"b": {Requests: perSecond}}}, now.Add(at))
+		}
+		busy, loads := l.busiest("", now.Add(at))
+		require.Len(t, loads, 2)
+		return busy
+	}
+	busy := map[string]uint64{"f1:8888": filerBusyRate + 1, "f2:8888": filerBusyRate + 2}
+	require.Empty(t, busiest(0, busy))
+	require.Empty(t, busiest(20*time.Second, busy))
+	require.Empty(t, busiest(40*time.Second, map[string]uint64{"f1:8888": filerBusyRate + 1, "f2:8888": 5}))
+	require.Equal(t, "f1:8888", busiest(bucketAssignSeen, busy), "the other one was not busy in between")
+	require.Equal(t, "f1:8888", busiest(bucketAssignSeen+20*time.Second, busy))
+	require.Equal(t, "f1:8888", busiest(bucketAssignSeen+40*time.Second, busy))
+	require.Equal(t, "f2:8888", busiest(2*bucketAssignSeen, busy))
+}
