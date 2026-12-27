@@ -243,8 +243,6 @@ func (ms *MasterServer) unknownFilers(current, next topology.BucketShard) (unkno
 // bucketCopyCount is how many filers have a bucket besides its owner.
 const bucketCopyCount = 2
 
-// chooseBucketCopies takes filers on other machines first, then those that have
-// the fewest buckets.
 func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string) (copies []string) {
 	buckets := make(map[string]int)
 	for _, s := range ms.Topo.BucketShards.Group(filerGroup) {
@@ -252,22 +250,43 @@ func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string) (copies []s
 			buckets[topology.FilerKey(filer)]++
 		}
 	}
+	var chosen, others []*cluster.ClusterNode
 	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(filerGroup), cluster.FilerType) {
-		filer := string(node.Address)
-		if known := ms.bucketLeases.known(filerGroup, filer); known != nil && known.HasBucketLogs && topology.FilerKey(filer) != topology.FilerKey(owner) {
-			copies = append(copies, filer)
+		known := ms.bucketLeases.known(filerGroup, string(node.Address))
+		if topology.FilerKey(string(node.Address)) == topology.FilerKey(owner) {
+			chosen = append(chosen, node)
+		} else if known != nil && known.HasBucketLogs {
+			others = append(others, node)
 		}
 	}
-	isNear := func(filer string) int {
-		if pb.ServerAddress(filer).ToHost() == pb.ServerAddress(owner).ToHost() {
+	for len(chosen) > 0 && len(others) > 0 && len(copies) < bucketCopyCount {
+		next := slices.MinFunc(others, func(a, b *cluster.ClusterNode) int { return compareForCopy(chosen, buckets, a, b) })
+		others = slices.DeleteFunc(others, func(node *cluster.ClusterNode) bool { return node == next })
+		chosen, copies = append(chosen, next), append(copies, string(next.Address))
+	}
+	return copies
+}
+
+// compareForCopy prefers other machines, then the owner's data center for the
+// first copy and another one for the second, then other racks, then the filer
+// with the fewest buckets. chosen begins with the owner.
+func compareForCopy(chosen []*cluster.ClusterNode, buckets map[string]int, a, b *cluster.ClusterNode) int {
+	shares := func(node *cluster.ClusterNode, same func(a, b *cluster.ClusterNode) bool) int {
+		if slices.ContainsFunc(chosen, func(c *cluster.ClusterNode) bool { return same(node, c) }) {
 			return 1
 		}
 		return 0
 	}
-	slices.SortFunc(copies, func(a, b string) int {
-		return cmp.Or(isNear(a)-isNear(b), buckets[topology.FilerKey(a)]-buckets[topology.FilerKey(b)], strings.Compare(a, b))
-	})
-	return copies[:min(len(copies), bucketCopyCount)]
+	compare := func(same func(a, b *cluster.ClusterNode) bool) int { return shares(a, same) - shares(b, same) }
+	sameMachine := func(a, b *cluster.ClusterNode) bool { return a.Address.ToHost() == b.Address.ToHost() }
+	sameDataCenter := func(a, b *cluster.ClusterNode) bool { return a.DataCenter == b.DataCenter }
+	sameRack := func(a, b *cluster.ClusterNode) bool { return sameDataCenter(a, b) && a.Rack == b.Rack }
+	byDataCenter := compare(sameDataCenter)
+	if len(chosen) == 1 {
+		byDataCenter = -byDataCenter
+	}
+	key := func(node *cluster.ClusterNode) string { return topology.FilerKey(string(node.Address)) }
+	return cmp.Or(compare(sameMachine), byDataCenter, compare(sameRack), buckets[key(a)]-buckets[key(b)], strings.Compare(key(a), key(b)))
 }
 
 // isReady reports whether every filer of the group knows of the owner of s, and
