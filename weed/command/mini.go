@@ -2475,27 +2475,27 @@ func printWelcomeMessage() {
 	sb.WriteString("║                      SeaweedFS Mini - All-in-One Mode                         ║\n")
 	sb.WriteString("╚═══════════════════════════════════════════════════════════════════════════════╝\n\n")
 	sb.WriteString("  All enabled components are running and ready to use:\n\n")
-	fmt.Fprintf(&sb, "    Master UI:       http://%s:%d\n", *miniIp, *miniMasterOptions.port)
-	fmt.Fprintf(&sb, "    Volume Server:   http://%s:%d\n", *miniIp, *miniOptions.v.port)
-	fmt.Fprintf(&sb, "    Filer UI:        http://%s:%d\n", *miniIp, *miniFilerOptions.port)
+	fmt.Fprintf(&sb, "    Master UI:       http://%s\n", util.JoinHostPort(*miniIp, *miniMasterOptions.port))
+	fmt.Fprintf(&sb, "    Volume Server:   http://%s\n", util.JoinHostPort(*miniIp, *miniOptions.v.port))
+	fmt.Fprintf(&sb, "    Filer UI:        http://%s\n", util.JoinHostPort(*miniIp, *miniFilerOptions.port))
 	if *miniEnableWebDAV {
 		webDavIP := *miniIp
 		if isLoopbackIp(*miniWebDavOptions.ipBind) {
 			webDavIP = *miniWebDavOptions.ipBind
 		}
-		fmt.Fprintf(&sb, "    WebDAV:          http://%s:%d\n", webDavIP, *miniWebDavOptions.port)
+		fmt.Fprintf(&sb, "    WebDAV:          http://%s\n", util.JoinHostPort(webDavIP, *miniWebDavOptions.port))
 	}
 	if *miniEnableS3 {
 		scheme := "http"
 		if miniS3Options.catalogTLS() {
 			scheme = "https"
 		}
-		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s:%d\n", scheme, *miniIp, *miniS3Options.port)
+		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s\n", scheme, util.JoinHostPort(*miniIp, *miniS3Options.port))
 		if miniS3Options.portIceberg != nil && *miniS3Options.portIceberg > 0 {
-			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portIceberg)
+			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s\n", scheme, util.JoinHostPort(*miniIp, *miniS3Options.portIceberg))
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
-			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portLance)
+			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s\n", scheme, util.JoinHostPort(*miniIp, *miniS3Options.portLance))
 		}
 		if addr := miniMqBrokerAddress(); addr != "" {
 			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)

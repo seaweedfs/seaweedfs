@@ -21,7 +21,7 @@ func TestWebDavListensOnAnIPv6Address(t *testing.T) {
 
 	filerAddress, _ := startFiler(t, &configurationFiler{})
 	filer, ip, root, empty, cacheDir := string(filerAddress), "::1", "/", "", t.TempDir()
-	cacheMB, maxMB := int64(1), 4
+	cacheMB, maxMB := int64(0), 4
 	ctx, cancel := context.WithCancel(context.Background())
 	webdav := WebDavOption{
 		filer: &filer, ipBind: &ip, port: &port, filerRootPath: &root,

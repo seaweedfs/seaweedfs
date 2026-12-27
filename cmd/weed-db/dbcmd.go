@@ -266,7 +266,7 @@ func runWithOptions(opts *Options) bool {
 			break
 		}
 	}
-	fmt.Printf("  postgresql://%s:%d/%s\n", opts.Host, opts.Port, opts.Database)
+	fmt.Printf("  postgresql://%s/%s\n", util.JoinHostPort(opts.Host, opts.Port), opts.Database)
 
 	fmt.Printf("\nSupported Operations:\n")
 	fmt.Printf("  - SELECT queries on MQ topics\n")
