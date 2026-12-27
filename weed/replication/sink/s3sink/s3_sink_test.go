@@ -183,6 +183,13 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 			stored: map[string]string{"Cache-Control": "max-age=soon", "Content-Language": "de"},
 			want:   map[string]string{"Content-Language": "de"},
 		},
+		"Expires without the Cache-Control that was left out": {
+			stored: map[string]string{"Cache-Control": "no-store, max-age=soon", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+		},
+		"Expires over the limit": {
+			stored: map[string]string{"Content-Encoding": strings.Repeat("x", maxMetadataSize-len("Content-Encoding")-20), "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+			want:   map[string]string{"Content-Encoding": strings.Repeat("x", maxMetadataSize-len("Content-Encoding")-20)},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sink, rt := newCapturingS3Sink(t)

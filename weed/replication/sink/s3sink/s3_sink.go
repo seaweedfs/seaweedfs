@@ -224,12 +224,14 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if entry.Attributes.Mime != "" {
 		budget -= len("Content-Type" + entry.Attributes.Mime)
 	}
-	if expires, parseErr := http.ParseTime(string(entry.Extended["Expires"])); parseErr == nil {
+	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
+	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
+	// an Expires without its stored Cache-Control, such as no-store, would let caches keep the copy
+	_, hasCacheControl := entry.Extended["Cache-Control"]
+	if expires, parseErr := http.ParseTime(string(entry.Extended["Expires"])); parseErr == nil && (uploadInput.CacheControl != nil || !hasCacheControl) && len("Expires"+http.TimeFormat) <= budget {
 		budget -= len("Expires" + http.TimeFormat)
 		uploadInput.Expires = aws.Time(expires)
 	}
-	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
-	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
 	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
 	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition", &budget)
 	metadata := toMetadata(entry.Extended)
