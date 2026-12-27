@@ -37,6 +37,11 @@ func TestSplitStatements(t *testing.T) {
 			expected: []string{`SELECT 'don''t split; here' FROM users`, "SELECT * FROM orders"},
 		},
 		{
+			name:     "Backslash-escaped quote in an escape string",
+			input:    `SELECT E'it\'s; one' FROM users; SELECT e'a\\'; SELECT 'b\'; SELECT date'2020-01-01';`,
+			expected: []string{`SELECT E'it\'s; one' FROM users`, `SELECT e'a\\'`, `SELECT 'b\'`, `SELECT date'2020-01-01'`},
+		},
+		{
 			name:     "Escaped quotes in identifiers",
 			input:    `SELECT "column""name" FROM users; SELECT * FROM orders;`,
 			expected: []string{`SELECT "column""name" FROM users`, "SELECT * FROM orders"},

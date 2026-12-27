@@ -2,6 +2,7 @@ package sqlutil
 
 import (
 	"strings"
+	"unicode"
 )
 
 // SplitStatements splits a query string into individual SQL statements.
@@ -62,6 +63,7 @@ func SplitStatements(query string) []string {
 
 		// Handle single-quoted strings
 		if char == '\'' {
+			escapeString := isEscapeStringPrefix(runes, i)
 			current.WriteRune(char)
 			i++
 
@@ -69,7 +71,10 @@ func SplitStatements(query string) []string {
 				char = runes[i]
 				current.WriteRune(char)
 
-				if char == '\'' {
+				if escapeString && char == '\\' && i+1 < len(runes) {
+					i++
+					current.WriteRune(runes[i])
+				} else if char == '\'' {
 					// Check if it's an escaped quote
 					if i+1 < len(runes) && runes[i+1] == '\'' {
 						i++ // Skip the next quote (it's escaped)
@@ -137,4 +142,16 @@ func SplitStatements(query string) []string {
 		return []string{}
 	}
 	return statements
+}
+
+// isEscapeStringPrefix reports whether the quote at runes[i] opens an E'...' string, where a backslash escapes
+func isEscapeStringPrefix(runes []rune, i int) bool {
+	if i == 0 || (runes[i-1] != 'E' && runes[i-1] != 'e') {
+		return false
+	}
+	if i == 1 {
+		return true
+	}
+	prev := runes[i-2]
+	return !(prev == '_' || prev == '$' || unicode.IsLetter(prev) || unicode.IsDigit(prev))
 }
