@@ -946,19 +946,19 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 		// Check with -value suffix (standard pattern for value schemas)
 		latestSchemaValue, err := h.schemaManager.GetLatestSchema(topicName + "-value")
 		if err == nil {
-			h.recordLatestSchema(topicName, topicName+"-value", false)
-			h.recordLatestSchema(topicName, topicName+"-key", true)
 			// Since we retrieved schema from registry, ensure topic config is updated
 			h.ensureTopicSchemaFromLatestSchema(topicName, latestSchemaValue)
+			h.recordLatestSchema(topicName, topicName+"-value", false)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 			return true
 		}
 
 		// Check with -key suffix (for key schemas)
 		latestSchemaKey, err := h.schemaManager.GetLatestSchema(topicName + "-key")
 		if err == nil {
-			h.recordLatestSchema(topicName, topicName+"-key", true)
 			// Since we retrieved key schema from registry, ensure topic config is updated
 			h.ensureTopicKeySchemaFromLatestSchema(topicName, latestSchemaKey)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 			return true
 		}
 	}

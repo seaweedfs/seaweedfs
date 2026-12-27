@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -18,11 +19,11 @@ import (
 // brokers, which a test must not reach
 type offlineMock struct {
 	FastMockHandler
-	brokerLookups int
+	brokerLookups atomic.Int32
 }
 
 func (m *offlineMock) GetBrokerAddresses() []string {
-	m.brokerLookups++
+	m.brokerLookups.Add(1)
 	return nil
 }
 
@@ -220,21 +221,21 @@ func TestFetchLeavesSubjectNamedTopicsUnconfigured(t *testing.T) {
 	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, true), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
 		t.Errorf("key fetched as %q, want %q", got, want)
 	}
-	if broker.brokerLookups != 0 {
-		t.Errorf("fetch went to the broker %d times to configure the topic", broker.brokerLookups)
+	if got := broker.brokerLookups.Load(); got != 0 {
+		t.Errorf("fetch went to the broker %d times to configure the topic", got)
 	}
 
 	// the first produce after a restart still tries to register its key and value schemas
 	h.produceSchemaBasedRecord(context.Background(), "total-value", 0, []byte{0, 0, 0, 0, 3, 2, 'a'}, []byte{0, 0, 0, 0, 2, 2, 'a'})
-	if broker.brokerLookups != 2 {
-		t.Errorf("produce made %d attempts to register the key and value schemas, want 2", broker.brokerLookups)
+	if got := broker.brokerLookups.Load(); got != 2 {
+		t.Errorf("produce made %d attempts to register the key and value schemas, want 2", got)
 	}
 }
 
 // Fetch asks the registry for a key subject only while the topic has no key schema recorded.
 func TestFetchSkipsTheKeySubjectOnceAKeySchemaIsRecorded(t *testing.T) {
 	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
-	keyLookups := 0
+	var keyLookups atomic.Int32
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/subjects":
@@ -244,7 +245,7 @@ func TestFetchSkipsTheKeySubjectOnceAKeySchemaIsRecorded(t *testing.T) {
 		case "/schemas/ids/2":
 			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
 		case "/subjects/events-key/versions/latest":
-			keyLookups++
+			keyLookups.Add(1)
 			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
@@ -259,7 +260,42 @@ func TestFetchSkipsTheKeySubjectOnceAKeySchemaIsRecorded(t *testing.T) {
 
 	h.storeTopicKeySchemaConfig("events", 3, schema.FormatAvro) // a keyed produce
 	h.isSchematizedTopic("events")
-	if keyLookups != 0 {
-		t.Errorf("fetch looked up the key subject %d times with a key schema recorded", keyLookups)
+	if got := keyLookups.Load(); got != 0 {
+		t.Errorf("fetch looked up the key subject %d times with a key schema recorded", got)
+	}
+}
+
+// Fetch registers the value schema it looked up before it asks for the key subject, so a slow key lookup
+// does not hold an older schema back while a produce registers a newer one.
+func TestFetchRegistersTheValueSchemaBeforeTheKeyLookup(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	broker := &offlineMock{}
+	var registeredBefore atomic.Int32
+	registeredBefore.Store(-1)
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/subjects/events-value/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "schema": valueSchema})
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		case "/subjects/events-key/versions/latest":
+			registeredBefore.Store(broker.brokerLookups.Load())
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(broker)
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.isSchematizedTopic("events")
+	if got := registeredBefore.Load(); got != 1 {
+		t.Errorf("%d registration attempts before the key subject lookup, want 1", got)
 	}
 }
