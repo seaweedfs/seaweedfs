@@ -137,6 +137,9 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 	ver := needle.Version(stats.Version)
 
 	// Create or load the volume
+	if err := storage.ReconcileCompactState(*s.dir, *s.collection, vid); err != nil {
+		return fmt.Errorf("finishing an interrupted commit: %w", err), false
+	}
 	v, err := storage.NewVolume(*s.dir, *s.dir, *s.collection, vid, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
 	if err != nil {
 		return fmt.Errorf("creating or reading volume: %w", err), false

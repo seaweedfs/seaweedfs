@@ -164,3 +164,42 @@ func TestBackupRebuildKeepsLocalCopyUntilComplete(t *testing.T) {
 		})
 	}
 }
+
+// A crash between the two renames of a rebuild leaves the new .dat with the
+// old .idx; the next run finishes the move before it loads the volume.
+func TestBackupFinishesInterruptedRebuild(t *testing.T) {
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	base := setBackupTestFlags(t)
+	vs, address := startBackupTestVolumeServer(t)
+
+	vs.set(backupTestDat(t, 1, 6), false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+	oldIdx := readBackupTestFile(t, base+".idx")
+
+	newDat := backupTestDat(t, 7, 2)
+	vs.set(newDat, false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	newIdx := readBackupTestFile(t, base+".idx")
+
+	if err := os.Rename(base+".idx", base+".cpx"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".idx", oldIdx, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".cpc", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("backup after the interrupted rebuild: %v", err)
+	}
+	if !bytes.Equal(readBackupTestFile(t, base+".dat"), newDat) || !bytes.Equal(readBackupTestFile(t, base+".idx"), newIdx) {
+		t.Fatalf("the interrupted rebuild was not finished")
+	}
+	assertNoRebuildLeftovers(t, base)
+}
