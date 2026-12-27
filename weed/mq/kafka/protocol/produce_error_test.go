@@ -84,8 +84,9 @@ func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
 			fetching.isSchematizedTopic("events") // as Fetch does first
 			key := fetching.decodeRecordValueToKafkaMessage("events", stored.key)
 			value := fetching.decodeRecordValueToKafkaMessage("events", stored.value)
-			if !bytes.Equal(key, tc.key) || !bytes.Equal(value, tc.value) {
-				t.Errorf("%s: fetched %q=%q, produced %q=%q", tc.name, key, value, tc.key, tc.value)
+			// bytes.Equal takes an empty value for a null one, which is a tombstone
+			if !bytes.Equal(key, tc.key) || !bytes.Equal(value, tc.value) || (value == nil) != (tc.value == nil) {
+				t.Errorf("%s: fetched %q=%q (null: %v), produced %q=%q", tc.name, key, value, value == nil, tc.key, tc.value)
 			}
 		}
 	}
