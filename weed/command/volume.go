@@ -219,12 +219,13 @@ func (v *VolumeServerOptions) applyDiskIOProbeConfig() {
 		*v.diskRecoveryCoef = config.GetFloat64("volume.disk.io.recovery.coef")
 	}
 	if *v.diskIOProbe && !v.diskIOWindowHoldsItsSamples() {
-		glog.Warningf("volume.disk.io: slow or failing IO never marks a disk, since a window of %v does not hold min.samples = %d probes with an interval of %v and a timeout of %v", *v.diskIOWindow, *v.diskIOMinSamples, *v.diskIOInterval, *v.diskIOTimeout)
+		glog.Warningf("volume.disk.io: a window of %v may not hold min.samples = %d probes with an interval of %v and a timeout of %v, and then slow or failing IO does not mark a disk", *v.diskIOWindow, *v.diskIOMinSamples, *v.diskIOInterval, *v.diskIOTimeout)
 	}
 }
 
-// diskIOWindowHoldsItsSamples reports whether a disk whose probes all time out
-// gets the samples that a verdict takes.
+// diskIOWindowHoldsItsSamples reports whether a disk gets the samples that a
+// verdict takes however slow it is: a probe can take its whole timeout, and the
+// next one waits for it.
 func (v *VolumeServerOptions) diskIOWindowHoldsItsSamples() bool {
 	apart := max(*v.diskIOInterval, *v.diskIOTimeout)
 	return *v.diskIOInterval > 0 && *v.diskIOWindow > time.Duration(*v.diskIOMinSamples-1)*apart
