@@ -693,13 +693,17 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 		var lost []string
 		require.Eventually(t, func() bool {
 			lost = nil
-			there := c.only(next).list(t, dir)
+			there := map[string]bool{}
+			err := filer_pb.SeaweedList(context.Background(), c.only(next).client, dir, "", func(entry *filer_pb.Entry, _ bool) error {
+				there[entry.Name] = true
+				return nil
+			}, "", false, 100000)
 			for _, name := range all {
-				if there[name] == nil {
+				if !there[name] {
 					lost = append(lost, name)
 				}
 			}
-			return len(there) > 0
+			return err == nil && len(there) > 0 // it may not know yet that it is the owner
 		}, 20*time.Second, 100*time.Millisecond)
 		t.Logf("round %d: %d answered, %d lost at %s", round, len(all), len(lost), next.name)
 		require.Greater(t, len(all), 100)
