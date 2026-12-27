@@ -3130,6 +3130,11 @@ func (e *SQLEngine) evaluateComparison(fieldValue *schema_pb.Value, operator str
 	// This is a simplified implementation
 	// A full implementation would handle type coercion and all comparison operators
 
+	// bytes, such as _key, compare as the text they hold
+	if b, ok := fieldValue.GetKind().(*schema_pb.Value_BytesValue); ok {
+		fieldValue = &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: string(b.BytesValue)}}
+	}
+
 	switch operator {
 	case "=":
 		return e.valuesEqual(fieldValue, compareValue)
