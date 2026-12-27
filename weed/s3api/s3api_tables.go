@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -72,6 +73,11 @@ func (st *S3TablesApiServer) SetEncryptionChecker(fn func() bool) {
 	st.handler.SetEncryptionChecker(fn)
 }
 
+// SetMetadataReader sets the handler's reader of table metadata files.
+func (st *S3TablesApiServer) SetMetadataReader(fn func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)) {
+	st.handler.SetMetadataReader(fn)
+}
+
 // SetTrustedIssuerSource injects the configured OIDC issuer set for S3 Tables
 // legacy-owner checks of federated STS sessions.
 func (st *S3TablesApiServer) SetTrustedIssuerSource(fn func(context.Context) []string) {
@@ -94,6 +100,9 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	// Create S3 Tables handler
 	s3TablesApi := NewS3TablesApiServer(s3a)
 	s3TablesApi.SetEncryptionChecker(GetSSES3KeyManager().IsConfigured)
+	s3TablesApi.SetMetadataReader(func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error) {
+		return iceberg.MetadataAtLocation(ctx, s3a, bucketName, metadataLocation)
+	})
 	if s3a.iam != nil {
 		s3TablesApi.SetLocalAccountChecker(s3a.iam.isConfiguredAccountID)
 		s3TablesApi.SetIAMPolicyEvaluator(s3a)
@@ -168,6 +177,9 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("RenameTable", buildRenameTableRequest)), "S3Tables-RenameTable"))
 	router.Methods(http.MethodGet).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/metadata-location").
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("GetTableMetadataLocation", buildGetTableMetadataLocationRequest)), "S3Tables-GetTableMetadataLocation"))
+
+	router.Methods(http.MethodPut).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/metadata-location").
+		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("UpdateTableMetadataLocation", buildUpdateTableMetadataLocationRequest)), "S3Tables-UpdateTableMetadataLocation"))
 
 	router.Methods(http.MethodPut).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/policy").
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("PutTablePolicy", buildPutTablePolicyRequest)), "S3Tables-PutTablePolicy"))
@@ -491,6 +503,19 @@ func buildDeleteNamespaceRequest(r *http.Request) (interface{}, error) {
 		TableBucketARN: tableBucketARN,
 		Namespace:      namespace,
 	}, nil
+}
+
+func buildUpdateTableMetadataLocationRequest(r *http.Request) (interface{}, error) {
+	var req s3tables.UpdateTableRequest
+	if err := readS3TablesJSONBody(r, &req); err != nil {
+		return nil, err
+	}
+	tableBucketARN, namespace, name, err := maintenanceTableTarget(r)
+	if err != nil {
+		return nil, err
+	}
+	req.TableBucketARN, req.Namespace, req.Name = tableBucketARN, namespace, name
+	return &req, nil
 }
 
 func buildCreateTableRequest(r *http.Request) (interface{}, error) {

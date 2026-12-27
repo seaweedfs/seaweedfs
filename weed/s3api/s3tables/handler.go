@@ -88,6 +88,7 @@ type S3TablesHandler struct {
 	localAccountIDs func(string) bool
 	oidcIssuers     func(context.Context) []string
 	canEncrypt      func() bool
+	readMetadata    func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
 }
 
 // NewS3TablesHandler creates a new S3 Tables handler
@@ -142,6 +143,12 @@ func (h *S3TablesHandler) SetTrustedIssuerSource(fn func(context.Context) []stri
 // applies is not created where every write would then fail.
 func (h *S3TablesHandler) SetEncryptionChecker(fn func() bool) {
 	h.canEncrypt = fn
+}
+
+// SetMetadataReader injects the reader of a metadata file in a table bucket,
+// which UpdateTableMetadataLocation checks before taking it.
+func (h *S3TablesHandler) SetMetadataReader(fn func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)) {
+	h.readMetadata = fn
 }
 
 // FilerClient interface for filer operations
@@ -216,8 +223,8 @@ func (h *S3TablesHandler) HandleRequest(w http.ResponseWriter, r *http.Request, 
 		err = h.handleGetTableMetadataLocation(w, r, filerClient)
 	case "ListTables":
 		err = h.handleListTables(w, r, filerClient)
-	case "UpdateTable":
-		err = h.handleUpdateTable(w, r, filerClient)
+	case "UpdateTable", "UpdateTableMetadataLocation":
+		err = h.handleUpdateTable(w, r, filerClient, operation)
 	case "DeleteTable":
 		err = h.handleDeleteTable(w, r, filerClient)
 	case "RenameTable":

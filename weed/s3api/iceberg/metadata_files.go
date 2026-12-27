@@ -336,6 +336,12 @@ func (s *Server) metadataAtLocation(ctx context.Context, bucketName, metadataLoc
 	return s.loadMetadataFile(ctx, bucketName, tablePath, path.Base(metadataLocation))
 }
 
+// MetadataAtLocation reads the metadata file at an s3:// location in a table
+// bucket, as a load of a table recorded there does.
+func MetadataAtLocation(ctx context.Context, filerClient FilerClient, bucketName, metadataLocation string) ([]byte, error) {
+	return (&Server{filerClient: filerClient}).metadataAtLocation(ctx, bucketName, metadataLocation)
+}
+
 // currentMetadataBytes returns the Iceberg metadata a table serves: the copy
 // kept in its catalog record or, for a record that holds only a metadata
 // location, the file at that location (metadataAtLocation: confined to the
