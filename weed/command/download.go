@@ -49,6 +49,10 @@ var cmdDownload = &Command{
 
   Choose a writable directory. Downloads need permission to create and rename files
   in the destination directory, including when following a symbolic link.
+  Replacing a file owned by another user or group may require permission to
+  restore its ownership. On Windows, the staged file must have the same owner,
+  group and DACL as the destination. On macOS and BSD, use a private directory
+  for sensitive downloads because replacement does not preserve file-specific ACLs.
   A successful download replaces the directory entry. Other hard links and open
   file descriptors keep the old contents. Reopen the downloaded path to read the
   new file, and coordinate writers to avoid concurrent replacements.
@@ -181,7 +185,10 @@ func writeReplacement(target string, info os.FileInfo, f *os.File, write func(*o
 	if err != nil {
 		return err
 	}
-	err = write(f)
+	err = checkDownloadAccess(current, f)
+	if err == nil {
+		err = write(f)
+	}
 	if err == nil {
 		err = restoreDownloadAccess(current, f, info)
 	}
@@ -213,7 +220,7 @@ func restoreDownloadAccess(current, f *os.File, info os.FileInfo) error {
 	if err := copyDownloadACL(current, f); err != nil {
 		return err
 	}
-	return f.Chmod(info.Mode().Perm())
+	return f.Chmod(info.Mode() & (os.ModePerm | os.ModeSticky))
 }
 
 func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId string) (filename string, content []byte, e error) {

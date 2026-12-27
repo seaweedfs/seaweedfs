@@ -36,6 +36,20 @@ func TestDownloadToFilePreservesACL(t *testing.T) {
 	requireDownloads(t, dir, map[string]string{"file": "download"})
 }
 
+func TestDownloadToFilePreservesStickyBit(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
+	mode := os.ModeSticky | 0600
+	require.NoError(t, os.Chmod(target, mode))
+	require.NoError(t, saveDownload(target, func(f *os.File) error {
+		_, err := f.WriteString("download")
+		return err
+	}))
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	require.Equal(t, mode, info.Mode())
+}
+
 func TestDownloadToFileConcurrentChange(t *testing.T) {
 	for _, change := range []string{"replace", "chmod"} {
 		t.Run(change, func(t *testing.T) {
@@ -58,6 +72,11 @@ func TestDownloadToFileConcurrentChange(t *testing.T) {
 			})
 			require.ErrorContains(t, err, "changed during download")
 			requireDownloads(t, dir, map[string]string{"file": want})
+			if change == "chmod" {
+				info, err := os.Stat(target)
+				require.NoError(t, err)
+				require.Equal(t, os.FileMode(0400), info.Mode().Perm())
+			}
 		})
 	}
 }
