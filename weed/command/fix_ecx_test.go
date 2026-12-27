@@ -439,3 +439,32 @@ func TestFixEcxFromShardsVifWriteFails(t *testing.T) {
 		t.Fatalf(".vif not written: found=%v err=%v", found, err)
 	}
 }
+
+// Shard 0 is one of those parity can rebuild, so the volume is found by the
+// shards that are left.
+func TestFixEcxFromShardsInDirWithoutShardZero(t *testing.T) {
+	dir := t.TempDir()
+	base, canonical, _, _ := buildAndEncodeTestEcVolume(t, dir, "7", 12, 200)
+	for _, ext := range []string{".ecx", ".idx", ".dat", erasure_coding.ToExt(0)} {
+		if err := os.Remove(base + ext); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fixEcxFromShardsInDir(dir, files) {
+		t.Fatal("fixEcxFromShardsInDir failed")
+	}
+	got, err := os.ReadFile(base + ".ecx")
+	if err != nil {
+		t.Fatalf(".ecx not rebuilt: %v", err)
+	}
+	if !bytes.Equal(canonical, got) {
+		t.Fatalf(".ecx differs: %d bytes, want %d", len(got), len(canonical))
+	}
+	if _, err := os.Stat(base + erasure_coding.ToExt(0)); err != nil {
+		t.Fatalf("shard 0 not reconstructed: %v", err)
+	}
+}
