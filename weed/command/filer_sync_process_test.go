@@ -552,6 +552,16 @@ func TestGenProcessFunctionKeepsDeletesOffFolderTimesOut(t *testing.T) {
 	}{
 		"times saved":         {folder(s3_constants.FolderMimeType, 2), nil},
 		"folder object added": {folder("text/plain", 1), []string{"/dest/dir/a"}},
+		"mode changed": {func() *filer_pb.Entry {
+			entry := folder(s3_constants.FolderMimeType, 2)
+			entry.Attributes.FileMode = 0700
+			return entry
+		}(), []string{"/dest/dir/a"}},
+		"remote object changed": {func() *filer_pb.Entry {
+			entry := folder(s3_constants.FolderMimeType, 1)
+			entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: "new", RemoteSize: 4}
+			return entry
+		}(), []string{"/dest/dir/a"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dataSink := &recordingSyncSink{}
