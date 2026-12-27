@@ -91,7 +91,13 @@ func (ms *MasterServer) nextCopies(b *bucketBalance, s topology.BucketShard, con
 		return s.Copies
 	}
 	staying := slices.DeleteFunc(slices.Clone(s.Copies), func(f string) bool { return b.isGone(s.FilerGroup, f, now) })
-	if len(staying) < bucketCopyCount {
+	free := len(connected) - 1
+	for _, f := range staying {
+		if connected[topology.FilerKey(f)] {
+			free--
+		}
+	}
+	if len(staying) < bucketCopyCount && free > 0 {
 		if chosen := ms.chooseBucketCopies(s.FilerGroup, s.Owner, staying, nil); len(chosen) > len(staying) {
 			return append(slices.Clone(s.Copies), chosen[len(staying):]...)
 		}
