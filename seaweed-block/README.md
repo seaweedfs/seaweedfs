@@ -431,7 +431,9 @@ root and segments, and shares the chunks.
 - **Every checkpoint uploads whole 4 MiB chunks.** Measured: 12.8 times the bytes written for scattered 4 KiB
   writes; about 1.6 times for a busy agent on a file system (a trace estimate).
 - **Exactly one filer**, for the whole life of the deployment, and nothing in front of it that replays requests.
-  The store must run SeaweedFS 4.57 or later on every node; `blockvolume` does not check the version.
+  The store must run SeaweedFS 4.57 or later on every node; `blockvolume` does not check the version. When you
+  upgrade a running store, upgrade every SeaweedFS master before any filer: with the filers first, an acknowledged
+  chunk can be lost ([prerequisites](docs/operations-manual.md#0-prerequisites), item 2).
 - **The store's sync rule is required for named volumes**, at the chunk path and everything under it, from before
   the first volume is created. Without it a power cut of the filer's host can lose a checkpoint or roll back an
   answered switch of a volume's record. See the operations manual's

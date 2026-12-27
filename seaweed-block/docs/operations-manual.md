@@ -79,7 +79,11 @@ systemd and root access.
    gRPC port (18888 by default). You need one master and one filer; a second filer is refused. **Named volumes of
    1.2 need SeaweedFS 4.57 or later on every node** ([what you accept with 1.2](../README.md#what-you-accept-with-12)):
    for them take that release in the lines below; 4.53 is what volumes started with a `blockmaster` were tested
-   with. For a single-host trial, install `weed` and run it as a systemd unit:
+   with. **When you upgrade a running SeaweedFS cluster, upgrade every master to 4.57 or later before any filer.** A
+   filer from 4.58 on takes file ids from the master in batches. When an older master takes over the lead, it can
+   hand the same ids out a second time, and a chunk whose upload was acknowledged can then be lost: nothing reports
+   it, and it reads normally until SeaweedFS vacuums its volume. No SeaweedFS release up to 4.59 prevents this in
+   the filer, so the order is the protection. For a single-host trial, install `weed` and run it as a systemd unit:
 
    ```sh
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
