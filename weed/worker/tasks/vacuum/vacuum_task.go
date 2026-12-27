@@ -193,31 +193,41 @@ func (t *VacuumTask) vacuumTimeout(base time.Duration) time.Duration {
 // producing divergence the moment that replica comes back.
 //
 // Returns the subset of servers whose garbage is at or above the
-// configured threshold, alongside a per-server ratio map for logging.
+// configured threshold, without the copies kept read-only, alongside a
+// per-server ratio map for logging.
 func (t *VacuumTask) checkVacuumEligibility(ctx context.Context) ([]string, map[string]float64, error) {
 	ratios := make(map[string]float64, len(t.servers))
+	keptReadOnly := make(map[string]bool, len(t.servers))
 	for _, server := range t.servers {
-		ratio, err := t.checkOneVacuumEligibility(ctx, server)
+		ratio, readOnly, err := t.checkOneVacuumEligibility(ctx, server)
 		if err != nil {
 			return nil, ratios, fmt.Errorf("vacuum check on %s for volume %d: %w (aborting; refusing to vacuum subset of replicas)", server, t.volumeID, err)
 		}
 		ratios[server] = ratio
+		keptReadOnly[server] = readOnly
 		glog.V(1).Infof("Volume %d on %s garbage ratio: %.2f%%, threshold: %.2f%%",
 			t.volumeID, server, ratio*100, t.garbageThreshold*100)
 	}
 
 	eligible := make([]string, 0, len(ratios))
 	for _, server := range t.servers {
-		if ratios[server] >= t.garbageThreshold {
-			eligible = append(eligible, server)
+		if ratios[server] < t.garbageThreshold {
+			continue
 		}
+		if keptReadOnly[server] {
+			glog.V(0).Infof("skip vacuuming read-only volume %d on %s", t.volumeID, server)
+			continue
+		}
+		eligible = append(eligible, server)
 	}
 	return eligible, ratios, nil
 }
 
-func (t *VacuumTask) checkOneVacuumEligibility(ctx context.Context, server string) (float64, error) {
-	var garbageRatio float64
-	err := operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
+// checkOneVacuumEligibility returns a replica's garbage ratio and whether it has
+// to stay as it is: as in the master's sweep, a read-only copy is compacted only
+// when low disk space is the one cause or it still takes deletes.
+func (t *VacuumTask) checkOneVacuumEligibility(ctx context.Context, server string) (garbageRatio float64, keptReadOnly bool, err error) {
+	err = operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
 			checkCtx, cancel := context.WithTimeout(ctx, t.vacuumTimeout(time.Minute))
 			defer cancel()
@@ -228,9 +238,19 @@ func (t *VacuumTask) checkOneVacuumEligibility(ctx context.Context, server strin
 				return fmt.Errorf("failed to check volume vacuum status: %v", err)
 			}
 			garbageRatio = resp.GarbageRatio
+			if resp.DiskSpaceLow || resp.CanDeleteMark {
+				return nil
+			}
+			status, err := client.VolumeStatus(checkCtx, &volume_server_pb.VolumeStatusRequest{
+				VolumeId: t.volumeID,
+			})
+			if err != nil {
+				return fmt.Errorf("failed to read volume status: %v", err)
+			}
+			keptReadOnly = status.IsReadOnly
 			return nil
 		})
-	return garbageRatio, err
+	return garbageRatio, keptReadOnly, err
 }
 
 // performVacuum runs the three-phase vacuum protocol that mirrors
