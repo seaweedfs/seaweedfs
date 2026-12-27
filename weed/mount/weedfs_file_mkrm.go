@@ -1183,13 +1183,10 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 		for st == fuse.EAGAIN { // renamed again and again meanwhile
 			now, unlock, st = wfs.lockCreateDir(dirInode, requestEntry.Name)
 		}
-		exclusive := false
 		if st == fuse.OK {
 			if moved := now.Child(requestEntry.Name); moved != entryPath {
-				// The filer moved the directory without the node, so a file
-				// at the new name is another's.
 				wfs.inodeToPath.MovePathOf(inode, entryPath, moved)
-				dirFullPath, entryPath, exclusive = now, moved, true
+				dirFullPath, entryPath = now, moved
 			}
 		} else { // the kernel forgot it: held by the name it had
 			unlock, _ = filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", entryPath)
@@ -1201,13 +1198,16 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			Entry:                    requestEntry,
 			Signatures:               []int32{wfs.signature},
 			SkipCheckParentDirectory: true,
-			OExcl:                    exclusive,
+			OExcl:                    true,
 		}
-		var answerLost atomic.Bool
 		err := retryMetadataFlushIf(context.Background(), func() error {
-			resp, createErr := wfs.streamCreateEntry(context.Background(), request, &answerLost)
-			if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
-				if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, requestEntry); stored != nil {
+			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
+			if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) {
+				stored, tsNs := wfs.lookupRefusedEntry(context.Background(), dir, requestEntry.Name)
+				if stored == nil { // removed again, or no answer
+					return fmt.Errorf("create %s: what refused it is not there", entryPath)
+				}
+				if stored.GetAttributes().GetInode() == inode { // an earlier send, or a flush of the file
 					resp, createErr = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirFullPath, stored, tsNs)}, nil
 				}
 			}
@@ -1234,8 +1234,8 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			if cached, _, findErr := wfs.metaCache.FindEntry(context.Background(), entryPath); findErr == nil && cached.Attr.Inode == inode {
 				wfs.metaCache.DeleteEntry(context.Background(), entryPath)
 			}
-			// The file the filer has at the new name is another's.
-			if exclusive && errors.Is(err, filer_pb.ErrEntryAlreadyExists) && wfs.inodeToPath.RemovePathOf(inode, entryPath) {
+			// The file the filer has at the name is another's.
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && wfs.inodeToPath.RemovePathOf(inode, entryPath) {
 				wfs.invalidateKernelEntrySoon(entryPath)
 			}
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)

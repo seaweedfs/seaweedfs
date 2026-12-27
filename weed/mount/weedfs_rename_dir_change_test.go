@@ -334,3 +334,51 @@ func TestWritebackCreateRefusedAfterARenameGivesTheNameUp(t *testing.T) {
 		t.Errorf("a lookup of the other file is answered with the refused node %d", node)
 	}
 }
+
+// writebackMknod makes run/new while the filer holds its create, and lets the
+// filer get stored at the name first.
+func writebackMknod(t *testing.T, stored func(node uint64) *filer_pb.Entry) (wfs *WFS, fake *renameRaceFiler, node uint64) {
+	wfs, fake, _, _ = newRenameRaceWFS(t)
+	wfs.option.WritebackCache = true
+	runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	arrived, release := fake.holdCreate(t, "new")
+	out := &fuse.EntryOut{}
+	if st := wfs.Mknod(nil, &fuse.MknodIn{InHeader: fuse.InHeader{NodeId: runInode}, Mode: 0o644}, "new", out); st != fuse.OK {
+		t.Fatalf("Mknod = %v, want OK", st)
+	}
+	waitFor(t, "the create reaching the filer", arrived)
+	fake.swapEntries(map[util.FullPath]*filer_pb.Entry{"/checkpoints/run/new": stored(out.NodeId)})
+	release()
+	for deadline := time.Now().Add(5 * time.Second); wfs.asyncCreates.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the background create did not finish")
+		}
+	}
+	return wfs, fake, out.NodeId
+}
+
+func TestWritebackMknodKeepsAnotherClientsFile(t *testing.T) {
+	const other = 987654321
+	wfs, fake, node := writebackMknod(t, func(uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "new", Content: []byte("theirs"), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}
+	})
+	if stored := fake.stored("/checkpoints/run/new"); string(stored.GetContent()) != "theirs" {
+		t.Errorf("the create replaced the other file (writes %+v)", fake.recorded())
+	}
+	if inode, found := wfs.inodeToPath.GetInode("/checkpoints/run/new"); found && inode == node {
+		t.Error("the refused node still has the name")
+	}
+}
+
+// A flush can store the file before the create that is still on its way.
+func TestWritebackMknodKeepsWhatItsFlushStored(t *testing.T) {
+	wfs, fake, node := writebackMknod(t, func(node uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "new", Content: []byte("written"), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: node}}
+	})
+	if stored := fake.stored("/checkpoints/run/new"); string(stored.GetContent()) != "written" {
+		t.Errorf("the create emptied the file (writes %+v)", fake.recorded())
+	}
+	if inode, found := wfs.inodeToPath.GetInode("/checkpoints/run/new"); !found || inode != node {
+		t.Errorf("the name leads to %d (%v), want the node %d", inode, found, node)
+	}
+}
