@@ -4983,14 +4983,17 @@ func (x *VolumeGrowResponse) GetWritableCount() uint32 {
 // BucketShard says which filer owns the metadata of a bucket, and which filers
 // hold a copy of it.
 type BucketShard struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`
-	Version       uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"` // of the last change
-	Term          uint64                 `protobuf:"varint,3,opt,name=term,proto3" json:"term,omitempty"`       // rises with every change of the owner
-	Owner         string                 `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
-	Copies        []string               `protobuf:"bytes,5,rep,name=copies,proto3" json:"copies,omitempty"`
-	UpToDate      []string               `protobuf:"bytes,6,rep,name=up_to_date,json=upToDate,proto3" json:"up_to_date,omitempty"` // the copies that may take over
-	Home          string                 `protobuf:"bytes,7,opt,name=home,proto3" json:"home,omitempty"`                           // the copy that gets the bucket back once it is up to date
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Bucket   string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`
+	Version  uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"` // of the last change
+	Term     uint64                 `protobuf:"varint,3,opt,name=term,proto3" json:"term,omitempty"`       // rises with every change of the owner
+	Owner    string                 `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
+	Copies   []string               `protobuf:"bytes,5,rep,name=copies,proto3" json:"copies,omitempty"`
+	UpToDate []string               `protobuf:"bytes,6,rep,name=up_to_date,json=upToDate,proto3" json:"up_to_date,omitempty"` // the copies that may take over
+	Home     string                 `protobuf:"bytes,7,opt,name=home,proto3" json:"home,omitempty"`                           // the copy that gets the bucket back once it is up to date
+	// starting is set until the first owner has every change that was made without
+	// one. Requests for the bucket wait.
+	Starting      bool `protobuf:"varint,8,opt,name=starting,proto3" json:"starting,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5074,10 +5077,17 @@ func (x *BucketShard) GetHome() string {
 	return ""
 }
 
+func (x *BucketShard) GetStarting() bool {
+	if x != nil {
+		return x.Starting
+	}
+	return false
+}
+
 type LookupBucketShardRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FilerGroup    string                 `protobuf:"bytes,1,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
-	Buckets       []string               `protobuf:"bytes,2,rep,name=buckets,proto3" json:"buckets,omitempty"`
+	Buckets       []string               `protobuf:"bytes,2,rep,name=buckets,proto3" json:"buckets,omitempty"` // none for all
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5174,7 +5184,8 @@ type UpdateBucketShardRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	FilerGroup string                 `protobuf:"bytes,1,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
 	// version is the one the change was made from, 0 for a bucket without an
-	// owner. An empty owner removes the shard.
+	// owner. An empty owner removes the shard. The master chooses the copies of a
+	// new one that names none.
 	Shard *BucketShard `protobuf:"bytes,2,opt,name=shard,proto3" json:"shard,omitempty"`
 	// filer is the one asking. Only the owner hands a bucket over while it still
 	// has its lease, and it must have stopped serving the bucket before it asks.
@@ -5299,7 +5310,9 @@ type LeaseBucketShardsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FilerGroup    string                 `protobuf:"bytes,1,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
 	Filer         string                 `protobuf:"bytes,2,opt,name=filer,proto3" json:"filer,omitempty"`
-	TableVersion  uint64                 `protobuf:"varint,3,opt,name=table_version,json=tableVersion,proto3" json:"table_version,omitempty"` // of the shards the filer knows
+	TableVersion  uint64                 `protobuf:"varint,3,opt,name=table_version,json=tableVersion,proto3" json:"table_version,omitempty"`      // of the shards the filer knows
+	BusyBuckets   []string               `protobuf:"bytes,4,rep,name=busy_buckets,json=busyBuckets,proto3" json:"busy_buckets,omitempty"`          // that start, while requests from before run
+	HasBucketLogs bool                   `protobuf:"varint,5,opt,name=has_bucket_logs,json=hasBucketLogs,proto3" json:"has_bucket_logs,omitempty"` // the store can have copies of buckets
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5355,12 +5368,27 @@ func (x *LeaseBucketShardsRequest) GetTableVersion() uint64 {
 	return 0
 }
 
+func (x *LeaseBucketShardsRequest) GetBusyBuckets() []string {
+	if x != nil {
+		return x.BusyBuckets
+	}
+	return nil
+}
+
+func (x *LeaseBucketShardsRequest) GetHasBucketLogs() bool {
+	if x != nil {
+		return x.HasBucketLogs
+	}
+	return false
+}
+
 type LeaseBucketShardsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LeaseMs       int64                  `protobuf:"varint,1,opt,name=lease_ms,json=leaseMs,proto3" json:"lease_ms,omitempty"` // counted from before the request was sent
 	TableVersion  uint64                 `protobuf:"varint,2,opt,name=table_version,json=tableVersion,proto3" json:"table_version,omitempty"`
 	Shards        []*BucketShard         `protobuf:"bytes,3,rep,name=shards,proto3" json:"shards,omitempty"`                                 // all of the group, when table_version changed
 	LapsedOwners  []string               `protobuf:"bytes,4,rep,name=lapsed_owners,json=lapsedOwners,proto3" json:"lapsed_owners,omitempty"` // of the group, whose lease has run out
+	ReadyBuckets  []string               `protobuf:"bytes,5,rep,name=ready_buckets,json=readyBuckets,proto3" json:"ready_buckets,omitempty"` // of this filer, that start, and that no filer serves any more
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5419,6 +5447,13 @@ func (x *LeaseBucketShardsResponse) GetShards() []*BucketShard {
 func (x *LeaseBucketShardsResponse) GetLapsedOwners() []string {
 	if x != nil {
 		return x.LapsedOwners
+	}
+	return nil
+}
+
+func (x *LeaseBucketShardsResponse) GetReadyBuckets() []string {
+	if x != nil {
+		return x.ReadyBuckets
 	}
 	return nil
 }
@@ -6290,7 +6325,7 @@ const file_master_proto_rawDesc = "" +
 	"new_leader\x18\x02 \x01(\tR\tnewLeader\"V\n" +
 	"\x12VolumeGrowResponse\x12\x19\n" +
 	"\bavg_fill\x18\x01 \x01(\x02R\aavgFill\x12%\n" +
-	"\x0ewritable_count\x18\x02 \x01(\rR\rwritableCount\"\xb3\x01\n" +
+	"\x0ewritable_count\x18\x02 \x01(\rR\rwritableCount\"\xcf\x01\n" +
 	"\vBucketShard\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x04R\aversion\x12\x12\n" +
@@ -6299,7 +6334,8 @@ const file_master_proto_rawDesc = "" +
 	"\x06copies\x18\x05 \x03(\tR\x06copies\x12\x1c\n" +
 	"\n" +
 	"up_to_date\x18\x06 \x03(\tR\bupToDate\x12\x12\n" +
-	"\x04home\x18\a \x01(\tR\x04home\"U\n" +
+	"\x04home\x18\a \x01(\tR\x04home\x12\x1a\n" +
+	"\bstarting\x18\b \x01(\bR\bstarting\"U\n" +
 	"\x18LookupBucketShardRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +
@@ -6314,17 +6350,20 @@ const file_master_proto_rawDesc = "" +
 	"\x05force\x18\x04 \x01(\bR\x05force\"e\n" +
 	"\x19UpdateBucketShardResponse\x12,\n" +
 	"\x05shard\x18\x01 \x01(\v2\x16.master_pb.BucketShardR\x05shard\x12\x1a\n" +
-	"\bconflict\x18\x02 \x01(\bR\bconflict\"v\n" +
+	"\bconflict\x18\x02 \x01(\bR\bconflict\"\xc1\x01\n" +
 	"\x18LeaseBucketShardsRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x14\n" +
 	"\x05filer\x18\x02 \x01(\tR\x05filer\x12#\n" +
-	"\rtable_version\x18\x03 \x01(\x04R\ftableVersion\"\xb0\x01\n" +
+	"\rtable_version\x18\x03 \x01(\x04R\ftableVersion\x12!\n" +
+	"\fbusy_buckets\x18\x04 \x03(\tR\vbusyBuckets\x12&\n" +
+	"\x0fhas_bucket_logs\x18\x05 \x01(\bR\rhasBucketLogs\"\xd5\x01\n" +
 	"\x19LeaseBucketShardsResponse\x12\x19\n" +
 	"\blease_ms\x18\x01 \x01(\x03R\aleaseMs\x12#\n" +
 	"\rtable_version\x18\x02 \x01(\x04R\ftableVersion\x12.\n" +
 	"\x06shards\x18\x03 \x03(\v2\x16.master_pb.BucketShardR\x06shards\x12#\n" +
-	"\rlapsed_owners\x18\x04 \x03(\tR\flapsedOwners2\xfc\x15\n" +
+	"\rlapsed_owners\x18\x04 \x03(\tR\flapsedOwners\x12#\n" +
+	"\rready_buckets\x18\x05 \x03(\tR\freadyBuckets2\xfc\x15\n" +
 	"\aSeaweed\x12I\n" +
 	"\rSendHeartbeat\x12\x14.master_pb.Heartbeat\x1a\x1c.master_pb.HeartbeatResponse\"\x00(\x010\x01\x12X\n" +
 	"\rKeepConnected\x12\x1f.master_pb.KeepConnectedRequest\x1a .master_pb.KeepConnectedResponse\"\x00(\x010\x01\x12Q\n" +

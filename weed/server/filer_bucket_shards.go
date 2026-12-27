@@ -34,6 +34,8 @@ type bucketShardTable struct {
 	mu       sync.RWMutex
 	version  uint64
 	shards   map[string]*master_pb.BucketShard
+	starting map[string]*master_pb.BucketShard // not in shards yet
+	ready    []string                          // of starting
 	leaseEnd time.Time
 	lapsed   []string // owners whose lease has run out
 	refused  bool     // the master has shards that this filer may not read
@@ -49,6 +51,12 @@ func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, lea
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.shards[bucket], time.Now().Before(t.leaseEnd), t.version
+}
+
+func (t *bucketShardTable) isStarting(bucket string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.starting[bucket] != nil
 }
 
 func (t *bucketShardTable) hasLease() bool {
@@ -86,12 +94,17 @@ func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, ask
 	if end := asked.Add(time.Duration(resp.LeaseMs) * time.Millisecond); end.After(t.leaseEnd) {
 		t.leaseEnd = end
 	}
-	t.lapsed = resp.LapsedOwners
+	t.lapsed, t.ready = resp.LapsedOwners, resp.ReadyBuckets
 	if resp.TableVersion == t.version {
 		return
 	}
 	t.version, t.shards = resp.TableVersion, make(map[string]*master_pb.BucketShard, len(resp.Shards))
+	t.starting = make(map[string]*master_pb.BucketShard)
 	for _, shard := range resp.Shards {
+		if shard.Starting {
+			t.starting[shard.Bucket] = shard
+			continue
+		}
 		t.shards[shard.Bucket] = shard
 	}
 }
@@ -116,6 +129,9 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			FilerGroup:   fs.option.FilerGroup,
 			Filer:        string(fs.option.Host),
 			TableVersion: version,
+
+			BusyBuckets:   t.busyStarting(),
+			HasBucketLogs: fs.bucketLogStore() != nil,
 		})
 		if status.Code(err) == codes.PermissionDenied {
 			t.refuse(true)
@@ -206,8 +222,13 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 	deadline := time.Now().Add(notWriteOwnerRetryLimit)
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		shard, leased, version := fs.bucketShards.get(bucket)
-		if bucket == "" || shard == nil && !isForwarded && !fs.bucketShards.isRefused() {
+		if bucket == "" || shard == nil && ctx.Value(servedBucketKey{}) == bucket {
 			return here()
+		}
+		if shard == nil && !isForwarded && !fs.bucketShards.isRefused() {
+			if served, err := fs.serve(bucket, here); served {
+				return err
+			}
 		}
 		owner := pb.ServerAddress(shard.GetOwner())
 		isOwner := shard != nil && owner.Equals(fs.option.Host)

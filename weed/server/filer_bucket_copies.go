@@ -169,6 +169,9 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 		}
 	}
 	for _, shard := range shards {
+		if shard.Starting {
+			continue
+		}
 		isOwner := fs.option.Host.Equals(pb.ServerAddress(shard.Owner))
 		ofOthers[shard.Bucket] = !isOwner
 		switch {

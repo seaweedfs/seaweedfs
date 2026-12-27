@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,8 +33,9 @@ type bucketLeases struct {
 	term   uint64
 	since  time.Time
 	ends   map[string]time.Time
-	change sync.Mutex // one change of a shard at a time
-	start  sync.Mutex // one raft command to start a term
+	knows  map[string]*master_pb.LeaseBucketShardsRequest // the last one of each filer
+	change sync.Mutex                                     // one change of a shard at a time
+	start  sync.Mutex                                     // one raft command to start a term
 }
 
 func (l *bucketLeases) leads(term uint64) bool {
@@ -47,6 +49,7 @@ func (l *bucketLeases) lead(term uint64) {
 	defer l.mu.Unlock()
 	if l.ends == nil || l.term != term {
 		l.term, l.since, l.ends = term, time.Now(), make(map[string]time.Time)
+		l.knows = make(map[string]*master_pb.LeaseBucketShardsRequest)
 	}
 }
 
@@ -66,6 +69,19 @@ func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left tim
 		l.ends[key] = end
 	}
 	return time.Until(l.ends[key])
+}
+
+func (l *bucketLeases) heard(req *master_pb.LeaseBucketShardsRequest) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.knows[req.FilerGroup+"/"+topology.FilerKey(req.Filer)] = req
+}
+
+// known returns nil for a filer this leader has not heard from.
+func (l *bucketLeases) known(filerGroup, filer string) *master_pb.LeaseBucketShardsRequest {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.knows[filerGroup+"/"+topology.FilerKey(filer)]
 }
 
 func (l *bucketLeases) left(filerGroup, filer string) time.Duration {
@@ -110,6 +126,11 @@ func (ms *MasterServer) LookupBucketShard(ctx context.Context, req *master_pb.Lo
 		return nil, err
 	}
 	resp := &master_pb.LookupBucketShardResponse{}
+	if len(req.Buckets) == 0 {
+		for _, s := range ms.Topo.BucketShards.Group(req.FilerGroup) {
+			resp.Shards = append(resp.Shards, toBucketShardPb(s))
+		}
+	}
 	for _, bucket := range req.Buckets {
 		if s, found := ms.Topo.BucketShards.Get(req.FilerGroup, bucket); found {
 			resp.Shards = append(resp.Shards, toBucketShardPb(s))
@@ -144,6 +165,17 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		Home:       req.Shard.GetHome(),
 	}
 	current, found := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
+	for _, filer := range append([]string{next.Owner}, next.Copies...) {
+		if known := ms.bucketLeases.known(next.FilerGroup, filer); known != nil && !known.HasBucketLogs && len(next.Copies) > 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "the store of %s can not copy buckets", filer)
+		}
+	}
+	owner := topology.FilerKey(current.Owner)
+	isOwner, keepsOwner := topology.FilerKey(req.Filer) == owner, topology.FilerKey(next.Owner) == owner
+	if !found && next.Owner != "" && len(next.Copies) == 0 {
+		next.Copies = ms.chooseBucketCopies(next.FilerGroup, next.Owner)
+	}
+	next.Starting = next.Owner != "" && (!found || current.Starting && (req.Shard.GetStarting() || !isOwner || !keepsOwner))
 	tableVersion, err := ms.Topo.BucketShards.Check(next, req.Force)
 	if errors.Is(err, topology.ErrBucketShardChanged) {
 		return &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(current), Conflict: true}, nil
@@ -153,15 +185,12 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	if unknown := ms.unknownFilers(current, next); len(unknown) > 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "no filers of group %q: %v", next.FilerGroup, unknown)
 	}
-	owner := topology.FilerKey(current.Owner)
-	isOwner, keepsOwner := topology.FilerKey(req.Filer) == owner, topology.FilerKey(next.Owner) == owner
-	if found && next.Owner == "" && !isOwner && !req.Force {
+	left := ms.bucketLeases.left(next.FilerGroup, current.Owner)
+	if found && next.Owner == "" && !isOwner && !req.Force && (!current.Starting || left > 0) {
 		return nil, status.Errorf(codes.FailedPrecondition, "bucket %s is owned by %s", next.Bucket, current.Owner)
 	}
-	if found && !keepsOwner && !isOwner {
-		if left := ms.bucketLeases.left(next.FilerGroup, current.Owner); left > 0 {
-			return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
-		}
+	if found && !keepsOwner && !isOwner && left > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
 	}
 
 	if found && next.Owner != "" && !isOwner {
@@ -171,7 +200,8 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		for _, copy := range current.UpToDate {
 			upToDate[topology.FilerKey(copy)] = true
 		}
-		claimed := keepsOwner && !slices.Equal(next.UpToDate, current.UpToDate) ||
+		dropped := func(copy string) bool { return !slices.Contains(next.Copies, copy) }
+		claimed := keepsOwner && !slices.Equal(next.UpToDate, slices.DeleteFunc(slices.Clone(current.UpToDate), dropped)) ||
 			!keepsOwner && len(next.UpToDate) > 0 && !upToDate[topology.FilerKey(next.Owner)]
 		for _, copy := range next.UpToDate {
 			claimed = claimed || !upToDate[topology.FilerKey(copy)]
@@ -210,6 +240,48 @@ func (ms *MasterServer) unknownFilers(current, next topology.BucketShard) (unkno
 	return unknown
 }
 
+// bucketCopyCount is how many filers have a bucket besides its owner.
+const bucketCopyCount = 2
+
+// chooseBucketCopies takes filers on other machines first, then those that have
+// the fewest buckets.
+func (ms *MasterServer) chooseBucketCopies(filerGroup, owner string) (copies []string) {
+	buckets := make(map[string]int)
+	for _, s := range ms.Topo.BucketShards.Group(filerGroup) {
+		for _, filer := range append([]string{s.Owner}, s.Copies...) {
+			buckets[topology.FilerKey(filer)]++
+		}
+	}
+	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(filerGroup), cluster.FilerType) {
+		filer := string(node.Address)
+		if known := ms.bucketLeases.known(filerGroup, filer); known != nil && known.HasBucketLogs && topology.FilerKey(filer) != topology.FilerKey(owner) {
+			copies = append(copies, filer)
+		}
+	}
+	isNear := func(filer string) int {
+		if pb.ServerAddress(filer).ToHost() == pb.ServerAddress(owner).ToHost() {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(copies, func(a, b string) int {
+		return cmp.Or(isNear(a)-isNear(b), buckets[topology.FilerKey(a)]-buckets[topology.FilerKey(b)], strings.Compare(a, b))
+	})
+	return copies[:min(len(copies), bucketCopyCount)]
+}
+
+// isReady reports whether every filer of the group knows of the owner of s, and
+// has ended the requests it ran without one.
+func (ms *MasterServer) isReady(s topology.BucketShard) bool {
+	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(s.FilerGroup), cluster.FilerType) {
+		known := ms.bucketLeases.known(s.FilerGroup, string(node.Address))
+		if known == nil || known.TableVersion < s.Version || slices.Contains(known.BusyBuckets, s.Bucket) {
+			return false
+		}
+	}
+	return true
+}
+
 // sameFiler also compares the gRPC ports, which are where the requests go.
 func sameFiler(a, b pb.ServerAddress) bool {
 	return a.Equals(b) && a.ToGrpcAddress() == b.ToGrpcAddress()
@@ -241,21 +313,25 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	}
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
-	for _, owner := range ms.Topo.BucketShards.Owners(req.FilerGroup) {
-		if ms.bucketLeases.left(req.FilerGroup, owner) <= 0 {
-			resp.LapsedOwners = append(resp.LapsedOwners, owner)
+	ms.bucketLeases.heard(req)
+	shards, owners := ms.Topo.BucketShards.Group(req.FilerGroup), make(map[string]bool)
+	for _, s := range shards {
+		if !owners[s.Owner] && ms.bucketLeases.left(req.FilerGroup, s.Owner) <= 0 {
+			resp.LapsedOwners = append(resp.LapsedOwners, s.Owner)
+		}
+		owners[s.Owner] = true
+		if s.Starting && topology.FilerKey(s.Owner) == topology.FilerKey(req.Filer) && ms.isReady(s) {
+			resp.ReadyBuckets = append(resp.ReadyBuckets, s.Bucket)
 		}
 	}
 	if ms.Topo.BucketShards.Version() == req.TableVersion {
 		return resp, nil
 	}
 	// masters that lost their state have none to tell: a filer keeps what it knows
-	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version > 0 {
-		resp.TableVersion = table.Version
-		for _, s := range table.Shards {
-			if s.FilerGroup == req.FilerGroup {
-				resp.Shards = append(resp.Shards, toBucketShardPb(s))
-			}
+	if version := ms.Topo.BucketShards.Version(); version > 0 {
+		resp.TableVersion = version
+		for _, s := range shards {
+			resp.Shards = append(resp.Shards, toBucketShardPb(s))
 		}
 	}
 	return resp, nil
@@ -294,5 +370,6 @@ func toBucketShardPb(s topology.BucketShard) *master_pb.BucketShard {
 		Copies:   s.Copies,
 		UpToDate: s.UpToDate,
 		Home:     s.Home,
+		Starting: s.Starting,
 	}
 }

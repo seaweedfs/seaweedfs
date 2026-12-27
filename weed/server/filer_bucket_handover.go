@@ -95,13 +95,14 @@ func (t *bucketShardTable) isIdle(bucket string) bool {
 	return use == nil || use.running == 0
 }
 
-// serve runs here unless the bucket is paused or no longer this filer's.
+// serve runs here unless the bucket is paused, starts, or is another filer's.
 func (fs *FilerServer) serve(bucket string, here func() error) (served bool, err error) {
 	if !fs.bucketShards.enter(bucket) {
 		return false, nil
 	}
 	defer fs.bucketShards.leave(bucket)
-	if shard, leased, _ := fs.bucketShards.get(bucket); !leased || !fs.option.Host.Equals(pb.ServerAddress(shard.GetOwner())) {
+	shard, leased, _ := fs.bucketShards.get(bucket)
+	if fs.bucketShards.isStarting(bucket) || shard != nil && (!leased || !fs.option.Host.Equals(pb.ServerAddress(shard.Owner))) {
 		return false, nil
 	}
 	return true, here()

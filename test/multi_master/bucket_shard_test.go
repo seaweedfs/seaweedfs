@@ -80,9 +80,9 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	}
 	// a filer names itself with its gRPC port, and a shard may not
 	fullName := func(filer string) string { return filer + ".2" + filer[len(filer)-4:] }
-	lease := func(filer string, known uint64) (resp *master_pb.LeaseBucketShardsResponse) {
+	lease := func(filer string, known uint64, busy ...string) (resp *master_pb.LeaseBucketShardsResponse) {
 		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) (err error) {
-			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: fullName(filer), TableVersion: known})
+			resp, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: fullName(filer), TableVersion: known, BusyBuckets: busy, HasBucketLogs: true})
 			if err == nil && resp.LeaseMs <= 1000 {
 				err = fmt.Errorf("lease of %d ms", resp.LeaseMs)
 			}
@@ -132,6 +132,28 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 		return err
 	})
 	require.Equal(t, first.Version, first.Term)
+
+	// the first owner starts once no filer serves the bucket any more
+	require.True(t, first.Starting)
+	require.Empty(t, lease(f1, first.Version).ReadyBuckets, "the others may not know yet")
+	lease(f2, first.Version)
+	lease(f3, first.Version, "b")
+	require.Empty(t, lease(f1, first.Version).ReadyBuckets, "one still serves it")
+	lease(f3, first.Version)
+	require.Empty(t, lease(f2, first.Version).ReadyBuckets, "not the owner")
+	require.Equal(t, []string{"b"}, lease(f1, first.Version).ReadyBuckets)
+	started, err := update(f2, first)
+	require.NoError(t, err)
+	require.True(t, started.Shard.Starting)
+	started.Shard.Starting = false
+	started, err = update(f2, started.Shard)
+	require.NoError(t, err)
+	require.True(t, started.Shard.Starting, "only the owner knows")
+	started.Shard.Starting = false
+	started, err = update(f1, started.Shard)
+	require.NoError(t, err)
+	require.False(t, started.Shard.Starting)
+	first.Version = started.Shard.Version
 	resp, err := update(f2, &master_pb.BucketShard{Bucket: "b", Owner: f2})
 	require.NoError(t, err)
 	require.True(t, resp.Conflict)
