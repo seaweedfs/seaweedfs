@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -64,15 +63,9 @@ func (c *commandRemoteUncache) Do(args []string, commandEnv *CommandEnv, writer 
 		return listErr
 	}
 	if *dir != "" {
-		var localMountedDir string
-		for k := range mappings.Mappings {
-			if strings.HasPrefix(*dir, k) {
-				localMountedDir = k
-			}
-		}
-		if localMountedDir == "" {
+		if _, _, notMounted := filer.FindMountedRemoteMapping(mappings, *dir); notMounted != nil {
 			jsonPrintln(writer, mappings)
-			return fmt.Errorf("%s is not mounted", *dir)
+			return notMounted
 		}
 
 		// pull content from remote
@@ -128,8 +121,8 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 
 		return true
 	})
-	if err == nil && failed > 0 {
-		err = fmt.Errorf("failed to uncache %d file(s) under %s", failed, dirToCache)
+	if failed > 0 {
+		err = errors.Join(err, fmt.Errorf("failed to uncache %d file(s) under %s", failed, dirToCache))
 	}
 	return err
 }
