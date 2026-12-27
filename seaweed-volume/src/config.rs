@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::ffi::OsString;
 use std::net::UdpSocket;
 use std::path::PathBuf;
@@ -116,7 +116,15 @@ pub struct Cli {
     pub tags: String,
 
     /// Adjust jpg orientation when uploading.
-    #[arg(long = "images.fix.orientation", default_value_t = false)]
+    #[arg(
+        long = "images.fix.orientation",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub fix_jpg_orientation: bool,
 
     /// [local|proxy|redirect] how to deal with non-local volume.
@@ -168,7 +176,15 @@ pub struct Cli {
     pub concurrent_download_limit_mb: u32,
 
     /// Enable pprof-equivalent HTTP handlers. Precludes --memprofile and --cpuprofile.
-    #[arg(long = "pprof", default_value_t = false)]
+    #[arg(
+        long = "pprof",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub pprof: bool,
 
     /// Prometheus metrics listen port.
@@ -232,7 +248,15 @@ pub struct Cli {
 
     /// <experimental> if true, prevents slow reads from blocking other requests,
     /// but large file read P99 latency will increase.
-    #[arg(long = "hasSlowRead", default_value_t = true)]
+    #[arg(
+        long = "hasSlowRead",
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub has_slow_read: bool,
 
     /// <experimental> larger values can optimize query performance but will increase memory usage.
@@ -246,7 +270,15 @@ pub struct Cli {
     pub ldb_timeout: i64,
 
     /// Serves runtime profiling data on the port specified by --debug.port.
-    #[arg(long = "debug", default_value_t = false)]
+    #[arg(
+        long = "debug",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub debug: bool,
 
     /// HTTP port for debugging.
@@ -260,7 +292,15 @@ pub struct Cli {
     /// If true, FetchAndWriteNeedle accepts arbitrary remote S3 endpoints
     /// including loopback / link-local hosts. Default rejects internal /
     /// metadata endpoints.
-    #[arg(long = "volume.allowUntrustedRemoteEndpoints", default_value_t = false)]
+    #[arg(
+        long = "volume.allowUntrustedRemoteEndpoints",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub allow_untrusted_remote_endpoints: bool,
 
     /// Minimum bytes an fsync batch gathers before a drained queue flushes
@@ -570,6 +610,10 @@ fn merge_options_file(args: Vec<String>) -> Vec<String> {
             continue;
         }
 
+        if !value.is_empty() && takes_value_after_equals(&name) {
+            extra_args.push(format!("--{}={}", name, value));
+            continue;
+        }
         extra_args.push(format!("--{}", name));
         if !value.is_empty() {
             extra_args.push(value);
@@ -579,6 +623,14 @@ fn merge_options_file(args: Vec<String>) -> Vec<String> {
     let mut merged = args;
     merged.extend(extra_args);
     merged
+}
+
+/// Whether an option is a boolean one: as in Go, `--name` alone sets it, and a
+/// value counts only as `--name=value`.
+fn takes_value_after_equals(name: &str) -> bool {
+    Cli::command()
+        .get_arguments()
+        .any(|arg| arg.get_long() == Some(name) && arg.is_require_equals_set())
 }
 
 /// Extract the options file path from args (looks for --options or -options).
@@ -595,6 +647,15 @@ fn find_options_arg(args: &[String]) -> String {
         }
     }
     String::new()
+}
+
+/// Go's `strconv.ParseBool`, which reads the value of a boolean flag.
+fn parse_go_bool(s: &str) -> Result<bool, String> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err(format!("invalid boolean value {:?}", s)),
+    }
 }
 
 /// Parse a duration with Go's `time.ParseDuration` grammar, as Go's
@@ -2453,6 +2514,48 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
             cfg.tls_policy.cipher_suites,
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
         );
+    }
+
+    #[test]
+    fn test_boolean_options_take_a_value_as_in_go() {
+        let parse = |args: &[&str]| {
+            let args = std::iter::once("bin").chain(args.iter().copied());
+            Cli::try_parse_from(normalize_args_vec(args.map(String::from).collect()))
+        };
+        let cli = parse(&[
+            "-hasSlowRead=false",
+            "-images.fix.orientation=true",
+            "-pprof=1",
+            "-debug=F",
+            "--volume.allowUntrustedRemoteEndpoints",
+            "-port",
+            "9999",
+        ])
+        .unwrap();
+        assert!(!cli.has_slow_read);
+        assert!(cli.fix_jpg_orientation);
+        assert!(cli.pprof);
+        assert!(!cli.debug);
+        assert!(cli.allow_untrusted_remote_endpoints);
+        assert_eq!(cli.port, 9999);
+
+        let cli = parse(&[]).unwrap();
+        assert!(cli.has_slow_read && !cli.pprof && !cli.fix_jpg_orientation);
+        assert!(parse(&["-pprof=maybe"]).is_err());
+    }
+
+    #[test]
+    fn test_merge_options_file_boolean() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "hasSlowRead=false\npprof true\ndebug\n").unwrap();
+        let cli = Cli::parse_from(merge_options_file(vec![
+            "bin".into(),
+            "--options".into(),
+            tmp.path().to_str().unwrap().into(),
+        ]));
+        assert!(!cli.has_slow_read);
+        assert!(cli.pprof);
+        assert!(cli.debug);
     }
 
     #[test]
