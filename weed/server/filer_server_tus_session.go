@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
@@ -31,6 +32,10 @@ const (
 	TusConcatPartial        = "partial"
 	TusConcatFinalPrefix    = "final;"
 )
+
+// tusChunkInfoKey is the attribute of a chunk record that says how the chunk is
+// read back. Its prefix keeps it out of the filer's HTTP responses.
+const tusChunkInfoKey = s3_constants.SeaweedFSInternalPrefix + "tus-chunk"
 
 // ErrWormEnforced marks a TUS completion rejected because the target entry is
 // WORM-protected. It shares the message the normal write path uses so it maps to
@@ -160,7 +165,7 @@ func (fs *FilerServer) tusChunkPath(uploadID string, offset, size int64, fileId 
 }
 
 // parseTusChunkPath parses chunk info from a chunk entry: the range and file id
-// from its name, the rest from its content.
+// from its name, the rest from its attributes.
 // The entry's Crtime is used for the UploadAt timestamp to preserve the actual upload time
 func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 	name := entry.Name()
@@ -192,9 +197,9 @@ func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 		return nil, fmt.Errorf("invalid fileId encoding in chunk file %q: %w", name, err)
 	}
 	chunk := &TusChunkInfo{}
-	if len(entry.Content) > 0 {
-		if err := json.Unmarshal(entry.Content, chunk); err != nil {
-			return nil, fmt.Errorf("invalid content in chunk file %q: %w", name, err)
+	if info := entry.Extended[tusChunkInfoKey]; len(info) > 0 {
+		if err := json.Unmarshal(info, chunk); err != nil {
+			return nil, fmt.Errorf("invalid attributes of chunk file %q: %w", name, err)
 		}
 	}
 	chunk.Offset, chunk.Size, chunk.FileId, chunk.UploadAt = offset, size, string(fileIdBytes), entry.Crtime.UnixNano()
@@ -410,7 +415,7 @@ func (fs *FilerServer) saveTusChunk(ctx context.Context, uploadID string, chunk 
 	// Store chunk info as a separate file entry (atomic operation)
 	// Range and file id are encoded in the filename; Crtime is used for UploadAt when reading back
 	chunkPath := util.FullPath(fs.tusChunkPath(uploadID, chunk.Offset, chunk.Size, chunk.FileId))
-	content, err := json.Marshal(chunk)
+	info, err := json.Marshal(chunk)
 	if err != nil {
 		return fmt.Errorf("marshal chunk info: %w", err)
 	}
@@ -424,7 +429,7 @@ func (fs *FilerServer) saveTusChunk(ctx context.Context, uploadID string, chunk 
 			Uid:    OS_UID,
 			Gid:    OS_GID,
 		},
-		Content: content,
+		Extended: map[string][]byte{tusChunkInfoKey: info},
 	}, nil, false, false, nil, false, fs.filer.MaxFilenameLength); err != nil {
 		return fmt.Errorf("save chunk info: %w", err)
 	}
