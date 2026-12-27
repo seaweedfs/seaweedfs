@@ -245,7 +245,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 	}()
 	// A failed reply never reaches the kernel: the attributes recorded for its
-	// entries stay unknown.
+	// entries stay unknown, and their references are not the kernel's to forget.
 	var replied []uint64
 	// The names this reply carries, and the offset of the first: what a later
 	// request resumes after when its handle no longer holds, or never held,
@@ -256,6 +256,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		if code != fuse.OK {
 			for _, inode := range replied {
 				wfs.distrustKernelAttr(inode)
+				if takesLookupRef {
+					wfs.Forget(inode, 1)
+				}
 			}
 			return
 		}
@@ -386,6 +389,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				dh.entryStream = append(dh.entryStream, entry)
 				return true, nil
 			})
+			if errors.Is(loadErr, meta_cache.ErrDirectoryNotCached) {
+				return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+			}
 			dh.lastListedName = storeLastName
 			if loadErr != nil {
 				return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
@@ -469,6 +475,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				}
 				return true, nil
 			})
+			if errors.Is(loadErr, meta_cache.ErrDirectoryNotCached) {
+				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
+			}
 			if loadErr != nil {
 				return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
 			}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/maphash"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/syndtr/goleveldb/leveldb"
@@ -24,8 +23,15 @@ var readSeed = maphash.MakeSeed()
 type txn struct {
 	mu      sync.Mutex
 	buckets map[string]*bucketTxn
+	runs    []writeRun // the writes in the order they were made
 	sync    bool
 	done    bool
+}
+
+// writeRun holds writes made one after another to one db.
+type writeRun struct {
+	bucket string
+	writes map[string][]byte // the last value of each key, nil deletes it
 }
 
 type bucketTxn struct {
@@ -106,8 +112,12 @@ func (store *LevelDB3Store) write(ctx context.Context, db *leveldb_handle.DB, bu
 		}
 		t.sync = t.sync || filer.SyncWrite(ctx)
 		b := t.bucket(bucket, db)
+		if len(keys) > 0 && (len(t.runs) == 0 || t.runs[len(t.runs)-1].bucket != bucket) {
+			t.runs = append(t.runs, writeRun{bucket: bucket, writes: make(map[string][]byte)})
+		}
 		for i, key := range keys {
 			b.writes[string(key)] = values[i]
+			t.runs[len(t.runs)-1].writes[string(key)] = values[i]
 		}
 		return nil
 	}
@@ -224,10 +234,12 @@ func (store *LevelDB3Store) endTxn(ctx context.Context) *txn {
 	return t
 }
 
-// CommitTransaction writes each bucket's part in one batch. The parts of several
-// buckets are not one write: those that add something go first, so a crash
-// between them leaves a renamed file under both names, not under none. The row
-// that says where a link record is, in the default db, outlives the record.
+// CommitTransaction writes the transaction's writes in the order it made them,
+// those made one after another to one db in one batch: all of them when they
+// went to one bucket. Across dbs a commit is not one write, and a stop in
+// between leaves what the filer's writes left before there were transactions:
+// a renamed file under its new name before the old one goes, a name removed
+// before a hard link record counts one name less.
 func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 	t := store.endTxn(ctx)
 	if t == nil {
@@ -264,38 +276,17 @@ func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 		}
 	}
 
-	adds := func(name string) int {
-		for _, value := range t.buckets[name].writes {
-			if value != nil {
-				return 0
-			}
-		}
-		return 1
-	}
-	slices.SortFunc(names, func(a, b string) int {
-		if d := adds(a) - adds(b); d != 0 {
-			return d
-		}
-		if (a == DEFAULT) != (b == DEFAULT) {
-			if (a == DEFAULT) == (adds(a) == 0) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a, b)
-	})
 	options := writeOptions(ctx)
 	if t.sync {
 		options = syncWriteOptions
 	}
-	for _, name := range names {
-		b := t.buckets[name]
+	for _, run := range t.runs {
 		batch := new(leveldb.Batch)
-		for key, value := range b.writes {
+		for key, value := range run.writes {
 			putOrDelete(batch, []byte(key), value)
 		}
-		if err := b.db.Write(batch, options); err != nil {
-			return fmt.Errorf("commit to %s: %w", name, err)
+		if err := t.buckets[run.bucket].db.Write(batch, options); err != nil {
+			return fmt.Errorf("commit to %s: %w", run.bucket, err)
 		}
 	}
 	return nil

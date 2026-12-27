@@ -240,7 +240,7 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 			got.renamedTsNs.Load() != want.renamedTsNs.Load() {
 			t.Fatalf("inode %d: entry version or the stamp of its rename differs", inode)
 		}
-		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
+		if got.lastKnownPath() != want.lastKnownPath() || got.contentType != want.contentType ||
 			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) || got.linkedAt != want.linkedAt ||
 			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
@@ -799,8 +799,8 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
-			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
-			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
+			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedPath": "crosses",
+			"isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt",

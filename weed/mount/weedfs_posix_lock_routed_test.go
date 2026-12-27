@@ -54,6 +54,10 @@ func TestPosixPollAcquireError(t *testing.T) {
 	if st := posixPollAcquire(nil, func() (bool, error) { return false, syscall.EIO }); st != fuse.EIO {
 		t.Fatalf("error should map to EIO, got %v", st)
 	}
+	cancel := make(chan struct{})
+	if st := posixPollAcquire(cancel, func() (bool, error) { close(cancel); return false, syscall.EIO }); st != fuse.EINTR {
+		t.Fatalf("error of an interrupted wait should map to EINTR, got %v", st)
+	}
 }
 
 func TestPosixPollAcquireCancel(t *testing.T) {

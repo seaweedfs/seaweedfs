@@ -276,3 +276,130 @@ func TestLinkRecordsWithAnotherBucketsFolder(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 }
+
+// Taking a name off a record still in the default db, the name goes before the
+// record counts one name less: a commit stopped in between leaves the count
+// too high, never lower than the names left.
+func TestCommitDropsTheNameBeforeTheCount(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	record, err := linkedName("/buckets/x/a", id, 2).EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	require.NoError(t, store.KvPut(ctx, id, record))
+	for _, name := range []util.FullPath{"/buckets/x/a", "/buckets/x/b"} {
+		require.NoError(t, store.InsertEntry(ctx, linkedName(name, id, 2)))
+	}
+
+	txCtx, err := store.BeginTransaction(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
+	dropped, err := linkedName("/buckets/x/a", id, 1).EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	require.NoError(t, store.KvPut(filer.WithKvPath(txCtx, "/buckets/x/a"), id, dropped))
+	require.NoError(t, store.dbs["x"].Close())
+	require.Error(t, store.CommitTransaction(txCtx))
+
+	value, err := store.dbs[DEFAULT].Get(id, nil)
+	require.NoError(t, err)
+	require.Equal(t, record, value)
+}
+
+// A name written over in another bucket does not start a second record of a
+// file whose record is in its bucket.
+func TestLinkRecordStaysInItsBucket(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := newLinkingFiler(t, store)
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
+
+	require.Error(t, f.Store.InsertEntry(ctx, linkedName("/buckets/y/b", id, 2)))
+	_, err := store.dbs["y"].Get(id, nil)
+	require.Error(t, err)
+	bucket, err := store.dbs[DEFAULT].Get(linkBucketKey(id), nil)
+	require.NoError(t, err)
+	require.Equal(t, "x", string(bucket))
+	_, err = f.FindEntry(ctx, "/buckets/y/b")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	entry, err := f.FindEntry(ctx, "/buckets/x/a")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
+}
+
+// A filer started again with another buckets_folder still finds the records
+// kept in a bucket, so their names keep their chunks. A record it writes moves
+// to the default db: a name outside the bucket keeps it when the bucket goes.
+func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
+	dir := t.TempDir()
+	store := openLevelDB3(t, dir)
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	require.NoError(t, newLinkingFiler(t, store).Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
+	require.NoError(t, newLinkingFiler(t, store).Store.InsertEntry(ctx, linkedName("/buckets/x/b", id, 2)))
+	store.Shutdown()
+
+	store = &LevelDB3Store{}
+	require.NoError(t, store.Initialize(fakeConfiguration{"dir": dir, "filer.options.buckets_folder": "/b"}, ""))
+	defer store.Shutdown()
+	f := newLinkingFiler(t, store)
+	_, err := f.Store.KvGet(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
+	entry, err := f.FindEntry(ctx, "/buckets/x/b")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
+
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/c", id, 2)))
+	for _, key := range [][]byte{id, filer.LinkNamesKey(id)} {
+		_, err = store.dbs["x"].Get(key, nil)
+		require.Error(t, err, "%s", key)
+	}
+	_, err = store.dbs[DEFAULT].Get(linkBucketKey(id), nil)
+	require.Error(t, err)
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/b"))
+	require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/x"))
+	_, err = f.Store.KvGet(ctx, id)
+	require.NoError(t, err)
+	entry, err = f.FindEntry(ctx, "/c")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
+}
+
+// Writes that go to a bucket, elsewhere and to the bucket again are stored in
+// that order: an old name removed after its new one is kept when the new one
+// could not be stored.
+func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx := context.Background()
+	require.NoError(t, store.InsertEntry(ctx, namedFile("/buckets/x/a", 1)))
+
+	txCtx, err := store.BeginTransaction(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/b", 2)))
+	require.NoError(t, store.InsertEntry(txCtx, namedFile("/moved", 1)))
+	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
+	require.NoError(t, store.dbs[DEFAULT].Close())
+	require.Error(t, store.CommitTransaction(txCtx))
+
+	_, err = store.dbs["x"].Get(genKey("/", "a"), nil)
+	require.NoError(t, err)
+	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
+	require.NoError(t, err)
+}
+
+func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx, err := store.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	for size := range uint64(10) {
+		require.NoError(t, store.InsertEntry(ctx, namedFile("/buckets/x/a", size)))
+	}
+	runs := store.txnOf(ctx).runs
+	require.Len(t, runs, 1)
+	require.Len(t, runs[0].writes, 1)
+	require.NoError(t, store.CommitTransaction(ctx))
+	entry, err := store.FindEntry(context.Background(), "/buckets/x/a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), entry.FileSize)
+}

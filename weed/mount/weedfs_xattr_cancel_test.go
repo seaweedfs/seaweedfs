@@ -29,10 +29,20 @@ func (s *stalledLookupFiler) LookupDirectoryEntry(ctx context.Context, req *file
 	return nil, status.Error(codes.Canceled, ctx.Err().Error())
 }
 
+// endInterrupted sets how long the requests of a test may go on once they are
+// interrupted.
+func endInterrupted(t *testing.T, after time.Duration) {
+	t.Helper()
+	grace := interruptGrace
+	interruptGrace = after
+	t.Cleanup(func() { interruptGrace = grace })
+}
+
 // A FUSE interrupt must unwind a metadata lookup stuck on the filer; without
 // it the op waits on the RPC forever and the caller — Samba issuing
 // listxattr — never sees an answer.
 func TestListXAttrCanceledWhileFilerStalled(t *testing.T) {
+	endInterrupted(t, 0)
 	wfs := newInvalidateTestWFS(t)
 	fake := &stalledLookupFiler{lookupStarted: make(chan struct{})}
 	startFakeFiler(t, wfs, fake)

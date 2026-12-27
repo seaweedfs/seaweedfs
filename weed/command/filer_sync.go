@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type SyncOptions struct {
@@ -721,6 +722,20 @@ func setOffset(grpcDialOption grpc.DialOption, filer pb.ServerAddress, tokenSour
 	})
 }
 
+// onlyTimesChanged reports an update that changed nothing but the entry's
+// times. CommitTsNs is the filer's, new on every stored update.
+func onlyTimesChanged(oldEntry, newEntry *filer_pb.Entry) bool {
+	oldEntry, newEntry = proto.Clone(oldEntry).(*filer_pb.Entry), proto.Clone(newEntry).(*filer_pb.Entry)
+	for _, entry := range []*filer_pb.Entry{oldEntry, newEntry} {
+		entry.CommitTsNs = 0
+		if attr := entry.Attributes; attr != nil {
+			attr.Mtime, attr.MtimeNs, attr.Ctime, attr.CtimeNs, attr.Atime, attr.AtimeNs = 0, 0, 0, 0, 0, 0
+		}
+		filer_pb.BeforeEntrySerialization(entry.Chunks)
+	}
+	return proto.Equal(oldEntry, newEntry)
+}
+
 func genProcessFunction(sourcePath string, targetPath string, excludePaths []string, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, dataSink sink.ReplicationSink, doDeleteFiles bool, debug bool) func(resp *filer_pb.SubscribeMetadataResponse) error {
 	// process function
 	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -858,6 +873,9 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 							return fmt.Errorf("delete old entry %v: %w", oldKey, err)
 						}
 					}
+				} else if message.OldEntry.IsDirectory && message.NewEntry.IsDirectory && onlyTimesChanged(message.OldEntry, message.NewEntry) {
+					// a mount saves a folder's times while files under it change
+					return nil
 				}
 				newKey := buildKey(dataSink, message, targetPath, sourceNewKey, sourcePath)
 				if err := dataSink.CreateEntry(newKey, message.NewEntry, message.Signatures); err != nil {
