@@ -77,7 +77,7 @@ public class FileChunkManifest {
         if (chunkData == null) {
             LOG.debug("doFetchFullChunkData:{}", chunkView);
             chunkData = SeaweedRead.doFetchFullChunkData(filerClient, chunkView,
-                    SeaweedRead.locate(filerClient, chunkView.fileId));
+                    SeaweedRead.locate(filerClient, chunkView.fileId, false));
         }
         if (chunk.getIsChunkManifest()){
             LOG.debug("chunk {} size {}", chunkView.fileId, chunkData.length);

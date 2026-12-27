@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 public class SeaweedRead {
 
@@ -69,13 +70,17 @@ public class SeaweedRead {
         return readCount;
     }
 
-    // locate returns where the volume of fileId is, asking the filer when the client does not know.
-    static FilerProto.Locations locate(FilerClient filerClient, String fileId) throws IOException {
+    // locate returns where the volume of fileId is, as the client remembers it or, with refresh, as the filer has it now.
+    static FilerProto.Locations locate(FilerClient filerClient, String fileId, boolean refresh) throws IOException {
         String volumeId = parseVolumeId(fileId);
-        FilerProto.Locations locations = filerClient.volumeIdCache.getLocations(volumeId);
+        FilerProto.Locations locations = refresh ? null : filerClient.volumeIdCache.getLocations(volumeId);
         if (locations == null) {
+            SeaweedFilerGrpc.SeaweedFilerBlockingStub filer = filerClient.getBlockingStub();
+            if (refresh) {
+                filer = filer.withDeadlineAfter(10, TimeUnit.SECONDS); // the known locations are still worth a retry
+            }
             try {
-                locations = filerClient.getBlockingStub().lookupVolume(
+                locations = filer.lookupVolume(
                         FilerProto.LookupVolumeRequest.newBuilder().addVolumeIds(volumeId).build())
                         .getLocationsMapMap().get(volumeId);
             } catch (StatusRuntimeException e) {
@@ -95,7 +100,7 @@ public class SeaweedRead {
         byte[] chunkData = chunkCache.getChunk(chunkView.fileId);
 
         if (chunkData == null) {
-            chunkData = doFetchFullChunkData(filerClient, chunkView, locate(filerClient, chunkView.fileId));
+            chunkData = doFetchFullChunkData(filerClient, chunkView, locate(filerClient, chunkView.fileId, false));
             chunkCache.setChunk(chunkView.fileId, chunkData);
         }
 
@@ -121,7 +126,8 @@ public class SeaweedRead {
 
         byte[] data = null;
         IOException lastException = null;
-        for (long waitTime = 1000L; waitTime < 10 * 1000; waitTime += waitTime / 2) {
+        Set<FilerProto.Location> tried = new HashSet<>();
+        for (long waitTime = 1000L; waitTime < 10 * 1000; ) {
             for (FilerProto.Location location : locations.getLocationsList()) {
                 String url = filerClient.getChunkUrl(chunkView.fileId, location.getUrl(), location.getPublicUrl());
                 try {
@@ -144,11 +150,10 @@ public class SeaweedRead {
             if (data != null) {
                 break;
             }
-            // the volume may have moved
-            Set<FilerProto.Location> tried = new HashSet<>(locations.getLocationsList());
-            filerClient.volumeIdCache.clearLocations(parseVolumeId(chunkView.fileId));
+            // the volume may have moved: another location is tried at once
+            tried.addAll(locations.getLocationsList());
             try {
-                locations = locate(filerClient, chunkView.fileId);
+                locations = locate(filerClient, chunkView.fileId, true);
             } catch (IOException ioe) {
                 LOG.debug("doFetchFullChunkData {}", chunkView.fileId, ioe);
             }
@@ -159,6 +164,7 @@ public class SeaweedRead {
                 Thread.sleep(waitTime);
             } catch (InterruptedException e) {
             }
+            waitTime += waitTime / 2;
         }
 
         if (lastException != null) {
