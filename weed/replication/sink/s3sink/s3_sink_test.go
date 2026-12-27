@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestBuildTaggingString_ShouldStripTagPrefix(t *testing.T) {
@@ -310,6 +311,11 @@ func TestS3SinkObjectsHeldByFolders(t *testing.T) {
 	marker := folder(s3_constants.FolderMimeType, "marker")           // the key "dir/a/"
 	under := folder("", "object", s3_constants.SeaweedFSPrefixObject) // "dir/a", with "dir/a/b" beside it
 	plain := folder("", "")
+	touched := func(entry *filer_pb.Entry) *filer_pb.Entry {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.Attributes.Mtime++
+		return entry
+	}
 
 	create := func(entry *filer_pb.Entry) func(*S3Sink) error {
 		return func(s *S3Sink) error { return s.CreateEntry("/dir/a", entry, nil) }
@@ -335,8 +341,10 @@ func TestS3SinkObjectsHeldByFolders(t *testing.T) {
 		"delete plain folder":            {remove(plain), nil},
 		"folder object removed":          {update(marker, plain), []string{"DELETE /bucket/dir/a/"}},
 		"object removed beside its keys": {update(under, plain), []string{"DELETE /bucket/dir/a"}},
-		"folder object rewritten":        {update(marker, marker), []string{"PUT /bucket/dir/a/"}},
+		"folder object rewritten":        {update(marker, folder(s3_constants.FolderMimeType, "rewritten")), []string{"PUT /bucket/dir/a/"}},
 		"folder object becomes \"a\"":    {update(marker, under), []string{"PUT /bucket/dir/a", "DELETE /bucket/dir/a/"}},
+		"folder object times saved":      {update(marker, touched(marker)), nil},
+		"object beside its keys touched": {update(under, touched(under)), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, rt := newCapturingS3Sink(t)

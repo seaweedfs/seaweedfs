@@ -292,8 +292,11 @@ func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileC
 
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
-	if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
-		return true, err
+	// a mount saves a folder's times while files under it change
+	if !newEntry.IsDirectory || !filer.IsSameObject(oldEntry, newEntry) {
+		if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
+			return true, err
+		}
 	}
 	// a folder can lose its object and stay a folder
 	if old := objectKey(key, oldEntry); old != "" && old != objectKey(key, newEntry) {
