@@ -298,8 +298,9 @@ message FuseAttributes {
 message InodeRow {
     bytes path = 1; // from the bucket, where the store keeps the row with it
     bytes hard_link_id = 2; // instead of the path of a hard-linked file
-    bool from_root = 3; // a row outside the bucket leads here
-    fixed64 bucket_inode = 4; // set in that one instead: the inode of the bucket's directory
+    // The inode of the bucket's directory, for an entry with indexed_from_root.
+    // A row outside the buckets has nothing else, and leads to the bucket's row.
+    fixed64 bucket_inode = 3;
 }
 
 message CreateEntryRequest {

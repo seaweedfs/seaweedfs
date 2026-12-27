@@ -1186,17 +1186,7 @@ func (m *InodeRow) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= 8
 		binary.LittleEndian.PutUint64(dAtA[i:], uint64(m.BucketInode))
 		i--
-		dAtA[i] = 0x21
-	}
-	if m.FromRoot {
-		i--
-		if m.FromRoot {
-			dAtA[i] = 1
-		} else {
-			dAtA[i] = 0
-		}
-		i--
-		dAtA[i] = 0x18
+		dAtA[i] = 0x19
 	}
 	if len(m.HardLinkId) > 0 {
 		i -= len(m.HardLinkId)
@@ -8118,9 +8108,6 @@ func (m *InodeRow) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
-	if m.FromRoot {
-		n += 2
-	}
 	if m.BucketInode != 0 {
 		n += 9
 	}
@@ -13924,26 +13911,6 @@ func (m *InodeRow) UnmarshalVT(dAtA []byte) error {
 			}
 			iNdEx = postIndex
 		case 3:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field FromRoot", wireType)
-			}
-			var v int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return protohelpers.ErrIntOverflow
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				v |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			m.FromRoot = bool(v != 0)
-		case 4:
 			if wireType != 1 {
 				return fmt.Errorf("proto: wrong wireType = %d for field BucketInode", wireType)
 			}

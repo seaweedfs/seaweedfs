@@ -60,14 +60,17 @@ func (fsw *FilerStoreWrapper) putInodeRow(ctx context.Context, entry, existing *
 	if existing != nil && existing.Indexed && existing.IndexedFromRoot == entry.IndexedFromRoot && existing.Inode == entry.Inode && bytes.Equal(existing.HardLinkId, entry.HardLinkId) {
 		return nil
 	}
-	ctx, base := fsw.inodeRowPlace(ctx, entry.FullPath)
-	row := &filer_pb.InodeRow{HardLinkId: entry.HardLinkId, FromRoot: entry.IndexedFromRoot && base != ""}
+	rowCtx, base := fsw.inodeRowPlace(ctx, entry.FullPath)
+	row := &filer_pb.InodeRow{HardLinkId: entry.HardLinkId}
 	if len(entry.HardLinkId) == 0 {
 		row.Path = []byte(entry.FullPath[len(base):])
 	}
-	err := fsw.writeInodeRow(ctx, entry.Inode, row)
-	if err == nil && row.FromRoot {
-		err = fsw.putInodePointer(ctx, entry.Inode, util.FullPath(base))
+	var err error
+	if entry.IndexedFromRoot && base != "" {
+		row.BucketInode, err = fsw.putInodePointer(ctx, entry.Inode, util.FullPath(base))
+	}
+	if err == nil {
+		err = fsw.writeInodeRow(rowCtx, entry.Inode, row)
 	}
 	if err != nil {
 		return fmt.Errorf("index inode %d of %s: %w", entry.Inode, entry.FullPath, err)
@@ -84,23 +87,24 @@ func (fsw *FilerStoreWrapper) writeInodeRow(ctx context.Context, inode uint64, r
 }
 
 // putInodePointer stores, outside the bucket, the row that leads to the one the
-// bucket has for the inode. It names the bucket by the inode of its directory:
-// it then never leads into a later bucket of the same name.
-func (fsw *FilerStoreWrapper) putInodePointer(ctx context.Context, inode uint64, bucket util.FullPath) error {
+// bucket has for the inode. It names the bucket by the inode of its directory,
+// which it returns: it then never leads into a later bucket of the same name.
+func (fsw *FilerStoreWrapper) putInodePointer(ctx context.Context, inode uint64, bucket util.FullPath) (bucketInode uint64, err error) {
 	ctx = WithKvPath(ctx, "")
 	dir, err := fsw.defaultStore.FindEntry(ctx, bucket)
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
+	bucketInode = dir.ShownInode()
 	if !dir.Indexed {
-		if err = fsw.writeInodeRow(ctx, dir.ShownInode(), &filer_pb.InodeRow{Path: []byte(bucket)}); err != nil {
-			return err
+		if err = fsw.writeInodeRow(ctx, bucketInode, &filer_pb.InodeRow{Path: []byte(bucket)}); err != nil {
+			return 0, err
 		}
 	}
-	return fsw.writeInodeRow(ctx, inode, &filer_pb.InodeRow{BucketInode: dir.ShownInode()})
+	return bucketInode, fsw.writeInodeRow(ctx, inode, &filer_pb.InodeRow{BucketInode: bucketInode})
 }
 
 // dropInodePointers removes what putInodePointer stored for the files of a
@@ -134,8 +138,8 @@ func (fsw *FilerStoreWrapper) dropInodeRow(ctx context.Context, entry *Entry) {
 	row, err := fsw.readInodeRow(ctx, key)
 	if err == nil && row != nil && bytes.Equal(row.HardLinkId, entry.HardLinkId) &&
 		(len(row.HardLinkId) > 0 || base+string(row.Path) == string(entry.FullPath)) {
-		if err = fsw.KvDelete(ctx, key); err == nil && row.FromRoot {
-			err = fsw.dropInodePointer(ctx, key, util.FullPath(base))
+		if err = fsw.KvDelete(ctx, key); err == nil && row.BucketInode != 0 {
+			err = fsw.dropInodePointer(ctx, key, row.BucketInode)
 		}
 	}
 	if err != nil {
@@ -143,17 +147,10 @@ func (fsw *FilerStoreWrapper) dropInodeRow(ctx context.Context, entry *Entry) {
 	}
 }
 
-func (fsw *FilerStoreWrapper) dropInodePointer(ctx context.Context, key []byte, bucket util.FullPath) error {
+func (fsw *FilerStoreWrapper) dropInodePointer(ctx context.Context, key []byte, bucketInode uint64) error {
 	ctx = WithKvPath(ctx, "")
 	pointer, err := fsw.readInodeRow(ctx, key)
-	if err != nil || pointer.GetBucketInode() == 0 {
-		return err
-	}
-	dir, err := fsw.defaultStore.FindEntry(ctx, bucket)
-	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && dir.ShownInode() != pointer.BucketInode {
-		return nil
-	}
-	if err != nil {
+	if err != nil || pointer.GetBucketInode() != bucketInode {
 		return err
 	}
 	return fsw.KvDelete(ctx, key)
@@ -191,7 +188,7 @@ func (fsw *FilerStoreWrapper) inodePaths(ctx context.Context, inode uint64, dir 
 		if err != nil {
 			return nil, err
 		}
-		if row.GetBucketInode() != 0 {
+		if base == "" && row.GetBucketInode() != 0 {
 			bucket, err := fsw.bucketOfInode(rowCtx, row.BucketInode)
 			if err != nil || !bucket.IsUnder(dir) {
 				return nil, err

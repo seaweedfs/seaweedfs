@@ -55,7 +55,7 @@ func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_uti
 	var failed error
 	err = store.scan(ctx, db, bucket, leveldb_util.BytesPrefix([]byte("i.")), func(key, value []byte) bool {
 		row := &filer_pb.InodeRow{}
-		if !filer.IsInodeRowKey(key) || proto.Unmarshal(value, row) != nil || !row.FromRoot {
+		if !filer.IsInodeRowKey(key) || proto.Unmarshal(value, row) != nil || row.BucketInode == 0 {
 			return true
 		}
 		var found []byte

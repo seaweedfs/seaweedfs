@@ -23,7 +23,11 @@ func TestDropInodePointersOfManyFiles(t *testing.T) {
 	const files = 2500
 	for i := uint64(1); i <= files; i++ {
 		key := filer.InodeRowKey(i)
-		require.NoError(t, store.KvPut(inBucket, key, marshal(&filer_pb.InodeRow{Path: []byte("/f"), FromRoot: i != 3})))
+		row := &filer_pb.InodeRow{Path: []byte("/f"), BucketInode: 7}
+		if i == 3 {
+			row.BucketInode = 0
+		}
+		require.NoError(t, store.KvPut(inBucket, key, marshal(row)))
 		switch i {
 		case 1:
 			require.NoError(t, store.KvPut(outside, key, other))

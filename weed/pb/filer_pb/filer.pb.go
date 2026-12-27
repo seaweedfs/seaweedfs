@@ -1567,11 +1567,12 @@ func (x *FuseAttributes) GetIndexedFromRoot() bool {
 // InodeRow leads from an inode number to its file. The filer stores it as a
 // key-value record, for entries that are indexed.
 type InodeRow struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          []byte                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`                                    // from the bucket, where the store keeps the row with it
-	HardLinkId    []byte                 `protobuf:"bytes,2,opt,name=hard_link_id,json=hardLinkId,proto3" json:"hard_link_id,omitempty"`    // instead of the path of a hard-linked file
-	FromRoot      bool                   `protobuf:"varint,3,opt,name=from_root,json=fromRoot,proto3" json:"from_root,omitempty"`           // a row outside the bucket leads here
-	BucketInode   uint64                 `protobuf:"fixed64,4,opt,name=bucket_inode,json=bucketInode,proto3" json:"bucket_inode,omitempty"` // set in that one instead: the inode of the bucket's directory
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Path       []byte                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`                                 // from the bucket, where the store keeps the row with it
+	HardLinkId []byte                 `protobuf:"bytes,2,opt,name=hard_link_id,json=hardLinkId,proto3" json:"hard_link_id,omitempty"` // instead of the path of a hard-linked file
+	// The inode of the bucket's directory, for an entry with indexed_from_root.
+	// A row outside the buckets has nothing else, and leads to the bucket's row.
+	BucketInode   uint64 `protobuf:"fixed64,3,opt,name=bucket_inode,json=bucketInode,proto3" json:"bucket_inode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1618,13 +1619,6 @@ func (x *InodeRow) GetHardLinkId() []byte {
 		return x.HardLinkId
 	}
 	return nil
-}
-
-func (x *InodeRow) GetFromRoot() bool {
-	if x != nil {
-		return x.FromRoot
-	}
-	return false
 }
 
 func (x *InodeRow) GetBucketInode() uint64 {
@@ -8524,13 +8518,12 @@ const file_filer_proto_rawDesc = "" +
 	"\x05atime\x18\x16 \x01(\x03R\x05atime\x12\x19\n" +
 	"\batime_ns\x18\x17 \x01(\x05R\aatimeNs\x12\x18\n" +
 	"\aindexed\x18\x18 \x01(\bR\aindexed\x12*\n" +
-	"\x11indexed_from_root\x18\x19 \x01(\bR\x0findexedFromRoot\"\x80\x01\n" +
+	"\x11indexed_from_root\x18\x19 \x01(\bR\x0findexedFromRoot\"c\n" +
 	"\bInodeRow\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\fR\x04path\x12 \n" +
 	"\fhard_link_id\x18\x02 \x01(\fR\n" +
-	"hardLinkId\x12\x1b\n" +
-	"\tfrom_root\x18\x03 \x01(\bR\bfromRoot\x12!\n" +
-	"\fbucket_inode\x18\x04 \x01(\x06R\vbucketInode\"\xb0\x05\n" +
+	"hardLinkId\x12!\n" +
+	"\fbucket_inode\x18\x03 \x01(\x06R\vbucketInode\"\xb0\x05\n" +
 	"\x12CreateEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x15\n" +
