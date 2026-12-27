@@ -65,15 +65,15 @@ func TestListingLeavesOutChunks(t *testing.T) {
 }
 
 func TestSqliteDSN(t *testing.T) {
-	if got, want := sqliteDSN("/data/filer.db"), "/data/filer.db?_pragma=busy_timeout(10000)"; got != want {
+	if got, want := sqliteDSN("/data/filer.db"), "/data/filer.db?_pragma=busy_timeout(10000)&_txlock=immediate"; got != want {
 		t.Errorf("sqliteDSN = %q, want %q", got, want)
 	}
-	if got, want := sqliteDSN("file:/data/filer.db?cache=shared"), "file:/data/filer.db?cache=shared&_pragma=busy_timeout(10000)"; got != want {
+	if got, want := sqliteDSN("file:/data/filer.db?cache=shared"), "file:/data/filer.db?cache=shared&_pragma=busy_timeout(10000)&_txlock=immediate"; got != want {
 		t.Errorf("sqliteDSN with options = %q, want %q", got, want)
 	}
 	memory := sqliteDSN(":memory:")
 	if !strings.HasPrefix(memory, "file:seaweedfs") || !strings.Contains(memory, "mode=memory&cache=shared") ||
-		!strings.HasSuffix(memory, "&_pragma=busy_timeout(10000)") {
+		!strings.HasSuffix(memory, "&_pragma=busy_timeout(10000)&_txlock=immediate") {
 		t.Errorf("sqliteDSN(:memory:) = %q, want a named shared-memory URI carrying the busy timeout", memory)
 	}
 }
@@ -108,4 +108,50 @@ func TestForeignTable(t *testing.T) {
 	}
 	defer store.Shutdown()
 	store_test.TestForeignTable(t, store, store.DB)
+}
+
+// A transaction that reads before it writes is not refused because a key-value
+// write came in between on the other pool.
+func TestTransactionWritesAfterAKvWrite(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	entry := &filer.Entry{FullPath: "/dir/f", Attr: filer.Attr{Mode: 0644, Mtime: time.Now(), Crtime: time.Now()}}
+	if err := store.InsertEntry(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+
+	txCtx, err := store.BeginTransaction(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.RollbackTransaction(txCtx)
+	if _, err := store.FindEntry(txCtx, entry.FullPath); err != nil {
+		t.Fatal(err)
+	}
+	put := make(chan error, 1)
+	go func() {
+		_, err := store.KvDB.ExecContext(ctx, `INSERT INTO "filemeta"(dirhash,name,directory,meta) VALUES (1,'k','d','v')`)
+		put <- err
+	}()
+	select {
+	case err := <-put:
+		if err != nil {
+			t.Fatal(err)
+		}
+		put <- nil
+	case <-time.After(200 * time.Millisecond): // waits for the transaction
+	}
+	if err := store.DeleteEntry(txCtx, entry.FullPath); err != nil {
+		t.Fatalf("write after a read in one transaction: %v", err)
+	}
+	if err := store.CommitTransaction(txCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-put; err != nil {
+		t.Fatal(err)
+	}
 }
