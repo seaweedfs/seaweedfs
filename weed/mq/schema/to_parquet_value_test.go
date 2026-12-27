@@ -168,15 +168,27 @@ func TestToParquetValue_TimestampValue(t *testing.T) {
 	}
 }
 
-// A column takes a value it can hold as it is, and refuses one it could only write as zero, false,
-// empty or something else
+// A column takes a value of its kind, a float column in its precision, and refuses one it could only
+// write as zero, false, empty or something else
 func TestToParquetValueForTypeRefusesLoss(t *testing.T) {
-	str := func(s string) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: s}} }
-	raw := func(s string) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_BytesValue{BytesValue: []byte(s)}} }
-	i32 := func(i int32) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_Int32Value{Int32Value: i}} }
-	i64 := func(i int64) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: i}} }
-	f32 := func(f float32) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_FloatValue{FloatValue: f}} }
-	f64 := func(f float64) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_DoubleValue{DoubleValue: f}} }
+	str := func(s string) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: s}}
+	}
+	raw := func(s string) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_BytesValue{BytesValue: []byte(s)}}
+	}
+	i32 := func(i int32) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_Int32Value{Int32Value: i}}
+	}
+	i64 := func(i int64) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: i}}
+	}
+	f32 := func(f float32) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_FloatValue{FloatValue: f}}
+	}
+	f64 := func(f float64) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_DoubleValue{DoubleValue: f}}
+	}
 	timestamp := &schema_pb.Value{Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 5}}}
 	date := &schema_pb.Value{Kind: &schema_pb.Value_DateValue{DateValue: &schema_pb.DateValue{DaysSinceEpoch: 19723}}}
 	clock := &schema_pb.Value{Kind: &schema_pb.Value_TimeValue{TimeValue: &schema_pb.TimeValue{TimeMicros: 7}}}
@@ -198,10 +210,10 @@ func TestToParquetValueForTypeRefusesLoss(t *testing.T) {
 		{schema_pb.ScalarType_INT64, raw("1"), lost},
 		{schema_pb.ScalarType_INT64, f64(1 << 63), lost},
 		{schema_pb.ScalarType_FLOAT, i32(3), parquet.FloatValue(3)},
-		{schema_pb.ScalarType_FLOAT, f64(0.1), lost},
-		{schema_pb.ScalarType_FLOAT, i64(1<<40 + 1), lost},
+		{schema_pb.ScalarType_FLOAT, f64(0.1), parquet.FloatValue(0.1)},
+		{schema_pb.ScalarType_FLOAT, f64(1e300), lost},
 		{schema_pb.ScalarType_DOUBLE, f32(1.5), parquet.DoubleValue(1.5)},
-		{schema_pb.ScalarType_DOUBLE, i64(1<<53 + 1), lost},
+		{schema_pb.ScalarType_DOUBLE, i64(1<<53 + 1), parquet.DoubleValue(1 << 53)},
 		{schema_pb.ScalarType_DOUBLE, str("x"), lost},
 		{schema_pb.ScalarType_STRING, i64(5), parquet.ByteArrayValue([]byte("5"))},
 		{schema_pb.ScalarType_STRING, timestamp, lost},

@@ -555,7 +555,9 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 		{Name: "tags", Type: list(schema.TypeString)}, {Name: "items", Type: list(record)}, {Name: "addr", Type: record},
 	}}).WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).RecordTypeEnd()
 
-	str := func(v string) *schema_pb.Value { return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: v}} }
+	str := func(v string) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: v}}
+	}
 	rec := func(fields map[string]*schema_pb.Value) *schema_pb.Value {
 		return &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{Fields: fields}}}
 	}

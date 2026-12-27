@@ -228,17 +228,14 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			case *schema_pb.Value_FloatValue:
 				return parquet.FloatValue(v.FloatValue), nil
 			case *schema_pb.Value_DoubleValue:
-				if f := float32(v.DoubleValue); float64(f) == v.DoubleValue || math.IsNaN(v.DoubleValue) {
+				// rounded as the column asks: SQL and JSON schema give every number as a double
+				if f := float32(v.DoubleValue); !math.IsInf(float64(f), 0) || math.IsInf(v.DoubleValue, 0) {
 					return parquet.FloatValue(f), nil
 				}
 			case *schema_pb.Value_Int32Value:
-				if f := float32(v.Int32Value); int64(f) == int64(v.Int32Value) {
-					return parquet.FloatValue(f), nil
-				}
+				return parquet.FloatValue(float32(v.Int32Value)), nil
 			case *schema_pb.Value_Int64Value:
-				if f := float32(v.Int64Value); int64(f) == v.Int64Value {
-					return parquet.FloatValue(f), nil
-				}
+				return parquet.FloatValue(float32(v.Int64Value)), nil
 			case *schema_pb.Value_StringValue:
 				if f, err := strconv.ParseFloat(v.StringValue, 32); err == nil {
 					return parquet.FloatValue(float32(f)), nil
@@ -252,9 +249,7 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			case *schema_pb.Value_FloatValue:
 				return parquet.DoubleValue(float64(v.FloatValue)), nil
 			case *schema_pb.Value_Int64Value:
-				if f := float64(v.Int64Value); f < math.MaxInt64 && int64(f) == v.Int64Value {
-					return parquet.DoubleValue(f), nil
-				}
+				return parquet.DoubleValue(float64(v.Int64Value)), nil
 			case *schema_pb.Value_Int32Value:
 				return parquet.DoubleValue(float64(v.Int32Value)), nil
 			case *schema_pb.Value_StringValue:
