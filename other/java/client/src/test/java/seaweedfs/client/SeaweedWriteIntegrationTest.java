@@ -100,8 +100,9 @@ public class SeaweedWriteIntegrationTest {
             server.assertAssigned(1, "/buckets/b/f", "010");
 
             FilerProto.FileChunk chunk = FilerProto.FileChunk.newBuilder().setFileId("7,100000000").build();
-            FileChunkManifest.maybeManifestize(server.client, Collections.nCopies(1001, chunk), "/buckets/b");
-            server.assertAssigned(2, "/buckets/b/", "");
+            SeaweedWrite.writeMeta(server.client, "/buckets/b", FilerProto.Entry.newBuilder().setName("f")
+                    .addAllChunks(Collections.nCopies(1001, chunk)));
+            server.assertAssigned(2, "/buckets/b/f", "");
         }
     }
 

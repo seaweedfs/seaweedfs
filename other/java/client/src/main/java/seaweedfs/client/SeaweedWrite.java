@@ -151,7 +151,7 @@ public class SeaweedWrite {
 
         synchronized (entry) {
             List<FilerProto.FileChunk> chunks = FileChunkManifest.maybeManifestize(filerClient, entry.getChunksList(),
-                    parentDirectory);
+                    ("/".equals(parentDirectory) ? "" : parentDirectory) + "/" + entry.getName());
 
             entry.clearChunks();
             entry.addAllChunks(chunks);
