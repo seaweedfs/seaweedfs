@@ -85,13 +85,15 @@ func TestDownloadToFileConcurrentChange(t *testing.T) {
 
 func TestDownloadToFileInterrupted(t *testing.T) {
 	if dir := os.Getenv("DOWNLOAD_INTERRUPT_DIR"); dir != "" {
-		saveDownload(filepath.Join(dir, "file"), func(f *os.File) error {
-			f.WriteString("partial")
+		err := saveDownload(filepath.Join(dir, "file"), func(f *os.File) error {
+			if _, err := f.WriteString("partial"); err != nil {
+				return err
+			}
 			syscall.Kill(os.Getpid(), syscall.SIGINT)
 			time.Sleep(time.Minute)
 			return nil
 		})
-		return
+		t.Fatalf("saveDownload returned %v before the interrupt exited", err)
 	}
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDownloadToFileInterrupted$")
