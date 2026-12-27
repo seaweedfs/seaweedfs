@@ -47,6 +47,12 @@ var cmdDownload = &Command{
   What's more, if you use "weed upload -maxMB=..." option to upload a big file divided into chunks, you can
   use this tool to download the chunks and merge them automatically.
 
+  Choose a writable directory. Downloads need permission to create and rename files
+  in the destination directory, including when following a symbolic link.
+  A successful download replaces the directory entry. Other hard links and open
+  file descriptors keep the old contents. Reopen the downloaded path to read the
+  new file, and coordinate writers to avoid concurrent replacements.
+
   `,
 }
 
@@ -129,14 +135,6 @@ func saveDownload(target string, write func(*os.File) error) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("download target %s is not a regular file", target)
 		}
-		// Rename only checks directory permissions. Check the file without truncating it.
-		current, err := os.OpenFile(target, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-		if err := current.Close(); err != nil {
-			return err
-		}
 		mode = 0600
 	}
 
@@ -146,9 +144,10 @@ func saveDownload(target string, write func(*os.File) error) error {
 		return err
 	}
 	defer os.Remove(tmp)
-	err = write(f)
-	if err == nil && info != nil {
-		err = f.Chmod(info.Mode().Perm())
+	if info == nil {
+		err = write(f)
+	} else {
+		err = writeReplacement(target, info, f, write)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -156,7 +155,65 @@ func saveDownload(target string, write func(*os.File) error) error {
 	if err != nil {
 		return err
 	}
+	// Check again after the transfer. Rename itself is not a compare-and-swap.
+	latest, err := os.Lstat(target)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if !sameDownloadTarget(info, latest) {
+		return fmt.Errorf("download target %s changed during download", target)
+	}
 	return os.Rename(tmp, target)
+}
+
+func sameDownloadTarget(before, after os.FileInfo) bool {
+	if before == nil || after == nil {
+		return before == after
+	}
+	return os.SameFile(before, after) && before.Mode() == after.Mode() &&
+		before.Size() == after.Size() && before.ModTime().Equal(after.ModTime()) &&
+		sameDownloadMetadata(before, after)
+}
+
+func writeReplacement(target string, info os.FileInfo, f *os.File, write func(*os.File) error) error {
+	// Rename only checks directory permissions. Check the file without truncating it.
+	current, err := os.OpenFile(target, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	err = write(f)
+	if err == nil {
+		err = restoreDownloadAccess(current, f, info)
+	}
+	if closeErr := current.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func restoreDownloadAccess(current, f *os.File, info os.FileInfo) error {
+	latest, err := current.Stat()
+	if err != nil {
+		return err
+	}
+	if !sameDownloadTarget(info, latest) {
+		return fmt.Errorf("download target %s changed during download", current.Name())
+	}
+	staged, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	uid, gid := util.GetFileUidGid(info)
+	newUID, newGID := util.GetFileUidGid(staged)
+	if uid != newUID || gid != newGID {
+		if err := f.Chown(int(uid), int(gid)); err != nil {
+			return err
+		}
+	}
+	if err := copyDownloadACL(current, f); err != nil {
+		return err
+	}
+	return f.Chmod(info.Mode().Perm())
 }
 
 func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId string) (filename string, content []byte, e error) {
