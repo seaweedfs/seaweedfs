@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,16 +36,25 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 }
 
 // checkRenameTarget refuses a rename onto a path where its storage rule would
-// refuse a create. Moving or deleting out of such a place stays possible.
+// refuse a create; "/dir/" stands for what the folder "/dir" will hold. Moving
+// or deleting out of such a place stays possible.
 func (fs *FilerServer) checkRenameTarget(target util.FullPath) error {
-	rule := fs.filer.FilerConf.MatchStorageRule(string(target))
-	if rule.ReadOnly {
-		return status.Errorf(codes.FailedPrecondition, "%s: %v", target, filer_pb.ErrReadOnly)
+	if fs.filer.FilerConf.MatchStorageRule(string(target)).ReadOnly {
+		return status.Errorf(codes.FailedPrecondition, "%s: %v", strings.TrimSuffix(string(target), "/"), filer_pb.ErrReadOnly)
 	}
-	if target.IsLongerFileName(rule.MaxFileNameLength) {
+	if target.IsLongerFileName(fs.maxFileNameLength(target)) {
 		return status.Errorf(codes.InvalidArgument, "%s: %v", target, filer_pb.ErrEntryNameTooLong)
 	}
 	return nil
+}
+
+// maxFileNameLength is the longest name a create may have at path: that of its
+// storage rule, or else the filer's own.
+func (fs *FilerServer) maxFileNameLength(path util.FullPath) uint32 {
+	if limit := fs.filer.FilerConf.MatchStorageRule(string(path)).MaxFileNameLength; limit != 0 {
+		return limit
+	}
+	return fs.filer.MaxFilenameLength
 }
 
 // lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
@@ -132,6 +142,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName) + "/"); err != nil {
+				return false, err
+			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
 				return false, err
 			}
@@ -265,6 +278,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName) + "/"); err != nil {
+				return false, err
+			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
 				return false, err
 			}
@@ -875,7 +891,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, fs.filer.MaxFilenameLength)
+		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, fs.maxFileNameLength(newEntry.FullPath))
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
@@ -886,7 +902,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return replaceErr
 		}
 	} else if skipTargetLookup {
-		if newEntry.FullPath.IsLongerFileName(fs.filer.MaxFilenameLength) {
+		if newEntry.FullPath.IsLongerFileName(fs.maxFileNameLength(newEntry.FullPath)) {
 			return filer_pb.ErrEntryNameTooLong
 		}
 		fs.filer.StampEntryCommitTsNs(newEntry)
@@ -896,7 +912,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, fs.filer.MaxFilenameLength)
+		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, fs.maxFileNameLength(newEntry.FullPath))
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {

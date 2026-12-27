@@ -852,6 +852,7 @@ func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
 	rules := []*filer_pb.FilerConf_PathConf{
 		{LocationPrefix: "/frozen/", ReadOnly: true},
 		{LocationPrefix: "/short/", MaxFileNameLength: 8},
+		{LocationPrefix: "/long/", MaxFileNameLength: 64},
 	}
 	cases := []struct {
 		name, from, to string
@@ -860,9 +861,12 @@ func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
 		{"into a read-only folder", "/open/a", "/frozen/a", filer_pb.ErrReadOnly},
 		{"over a file in a read-only folder", "/open/a", "/frozen/kept", filer_pb.ErrReadOnly},
 		{"within a read-only folder", "/frozen/kept", "/frozen/renamed", filer_pb.ErrReadOnly},
+		{"a folder onto a read-only one", "/open/dir", "/frozen", filer_pb.ErrReadOnly},
 		{"out of a read-only folder", "/frozen/kept", "/open/kept", nil},
 		{"a longer name than the rule allows", "/open/a", "/short/a-long-name", filer_pb.ErrEntryNameTooLong},
 		{"a name the rule allows", "/open/a", "/short/a", nil},
+		{"a longer name than the filer allows", "/open/a", "/open/a-name-of-24-characters", filer_pb.ErrEntryNameTooLong},
+		{"a name only the rule allows", "/open/a", "/long/a-name-of-24-characters", nil},
 	}
 	renames := map[string]func(*FilerServer, util.FullPath, util.FullPath) error{
 		"atomic": func(fs *FilerServer, from, to util.FullPath) error {
@@ -881,13 +885,14 @@ func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(kind+" "+tc.name, func(t *testing.T) {
 				store := newRenameTestStore()
-				for i, dir := range []string{"/open", "/frozen", "/short"} {
+				for i, dir := range []string{"/open", "/open/dir", "/frozen", "/short", "/long"} {
 					store.entries[dir] = newDirectoryEntry(dir, uint64(10+i))
 				}
 				store.entries["/open/a"] = newFileEntry("/open/a", 101)
 				store.entries["/frozen/kept"] = newFileEntry("/frozen/kept", 102)
 				swapNotificationQueue(t, &captureQueue{})
 				fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+				fs.filer.MaxFilenameLength = 16
 				for _, rule := range rules {
 					if err := fs.filer.FilerConf.SetLocationConf(rule); err != nil {
 						t.Fatal(err)
