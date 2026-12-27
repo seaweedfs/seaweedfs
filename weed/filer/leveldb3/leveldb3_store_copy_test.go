@@ -245,3 +245,58 @@ func TestBucketSizeLeavesAnUnusedBucketClosed(t *testing.T) {
 	require.True(t, isBucket)
 	require.False(t, db.IsOpen())
 }
+
+func TestChangesOfTheFormerOwner(t *testing.T) {
+	ctx, owner, next := context.Background(), &LevelDB3Store{}, &LevelDB3Store{}
+	for _, store := range []*LevelDB3Store{owner, next} {
+		require.NoError(t, store.initialize(t.TempDir()))
+		defer store.Shutdown()
+	}
+	insert := func(store *LevelDB3Store, path weed_util.FullPath) {
+		t.Helper()
+		require.NoError(t, store.InsertEntry(ctx, &filer.Entry{FullPath: path}))
+	}
+	insert(owner, "/buckets/one/before it had an owner")
+	owner.SetBucketLogs(map[string]uint64{"one": 3}, ignoreRecord, nil)
+	next.SetBucketLogs(map[string]uint64{"one": 0}, ignoreRecord, nil)
+	last := copyBucket(t, owner, next, "one")
+	insert(owner, "/buckets/one/long ago")
+	time.Sleep(60 * time.Millisecond)
+	for _, path := range []weed_util.FullPath{"/buckets/one/a", "/buckets/one/d/e/f", "/buckets/one/d/e/g", "/buckets/one/gone"} {
+		insert(owner, path)
+	}
+	require.NoError(t, owner.DeleteEntry(ctx, "/buckets/one/gone"))
+	txn, err := owner.BeginTransaction(ctx)
+	require.NoError(t, err)
+	require.NoError(t, owner.InsertEntry(txn, &filer.Entry{FullPath: "/buckets/one/x/new"}))
+	require.NoError(t, owner.DeleteEntry(txn, "/buckets/one/a"))
+	require.NoError(t, owner.CommitTransaction(txn))
+	require.NoError(t, owner.DeleteFolderChildren(ctx, "/buckets/one/d/e"))
+	changed := map[weed_util.FullPath]bool{"/buckets/one/a": true, "/buckets/one/d/e/f": true, "/buckets/one/d/e/g": true, "/buckets/one/gone": true, "/buckets/one/x/new": true}
+	former := func(store *LevelDB3Store, within time.Duration) map[weed_util.FullPath]bool {
+		t.Helper()
+		paths, _, err := store.FormerChanges("one", within)
+		require.NoError(t, err)
+		return paths
+	}
+	last = follow(t, owner, next, "one", last)
+	requireSameBucket(t, owner, next, "one")
+
+	next.SetBucketLogs(map[string]uint64{"one": 4}, ignoreRecord, nil)
+	require.Equal(t, changed, former(next, 50*time.Millisecond))
+	insert(next, "/buckets/one/its own")
+	require.Equal(t, changed, former(next, 50*time.Millisecond))
+	require.Contains(t, former(next, time.Hour), weed_util.FullPath("/buckets/one/long ago"))
+	require.NotContains(t, former(next, time.Hour), weed_util.FullPath("/buckets/one/before it had an owner"))
+
+	// handed over, there is nothing left to tell
+	db, err := next.BucketLog("one")
+	require.NoError(t, err)
+	require.NoError(t, db.HandOverLog())
+	require.ErrorIs(t, next.InsertEntry(ctx, &filer.Entry{FullPath: "/buckets/one/late"}), filer.ErrFollowsLog)
+	owner.SetBucketLogs(map[string]uint64{"one": 0}, ignoreRecord, nil)
+	follow(t, next, owner, "one", last)
+	owner.SetBucketLogs(map[string]uint64{"one": 5}, ignoreRecord, nil)
+	require.Empty(t, former(owner, time.Hour))
+	requireSameBucket(t, owner, next, "one")
+}

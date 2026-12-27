@@ -57,6 +57,9 @@ type changeLog struct {
 	last   LogRecord
 	lastOf *leveldb.DB // that last was read from, nil if unknown
 
+	former    uint64 // position of the last record from before StartLog
+	hasFormer bool   // false until the first record after it
+
 	onRecord func(position uint64)
 	hasLease func() bool // nil for always
 }
@@ -119,6 +122,11 @@ func (d *DB) setLog(term uint64, follows bool) {
 }
 
 func (d *DB) setLogLocked(term uint64, follows bool) {
+	d.log.mu.Lock()
+	defer d.log.mu.Unlock()
+	if term != d.log.term {
+		d.log.hasFormer = false
+	}
 	d.log.term, d.log.follows = term, follows
 }
 
@@ -156,6 +164,37 @@ func IsHandedOver(key []byte) bool {
 // isForLog has commitMu held.
 func (d *DB) isForLog(key []byte) bool {
 	return d.log.term != 0 || !bytes.HasPrefix(key, changedDirPrefix)
+}
+
+// FormerLog hands on the last records from before StartLog, those of the time
+// within, and returns the position they start at.
+func (d *DB) FormerLog(within time.Duration, each func(LogRecord) error) (from uint64, err error) {
+	last, err := d.LastLog()
+	if err != nil {
+		return 0, err
+	}
+	d.log.mu.Lock()
+	former := last.Position
+	if d.log.hasFormer {
+		former = d.log.former
+	}
+	d.log.mu.Unlock()
+	if former == 0 {
+		return 0, nil
+	}
+	from = former - min(former, uint64(within))
+	iter := d.NewIterator(&leveldb_util.Range{Start: logKey(from), Limit: logKey(former + 1)}, nil)
+	defer iter.Release()
+	for iter.Next() {
+		record, err := toLogRecord(iter.Key(), iter.Value())
+		if err == nil && record.Term != 0 {
+			err = each(record)
+		}
+		if err != nil {
+			return from, err
+		}
+	}
+	return from, iter.Error()
 }
 
 // LastLog returns the last record without its changes, a zero one for none.
@@ -273,6 +312,9 @@ func (d *DB) writeNextRecord(wo *opt.WriteOptions, next func(last LogRecord) (Lo
 			return err
 		}
 		record.Changes = nil
+		if d.log.term != 0 && !d.log.hasFormer {
+			d.log.former, d.log.hasFormer = last.Position, true
+		}
 		d.log.last, d.log.lastOf = record, db
 		position = record.Position
 		return nil
