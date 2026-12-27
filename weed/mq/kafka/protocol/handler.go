@@ -2833,6 +2833,15 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 
 // buildUnsupportedVersionResponse creates a proper Kafka error response
 func (h *Handler) buildUnsupportedVersionResponse(correlationID uint32, apiKey, apiVersion uint16) ([]byte, error) {
+	// A client newer than the gateway opens with an ApiVersions version unknown here and can only
+	// read the v0 layout then: the error and the versions there are, to ask again (KIP-511)
+	if APIKey(apiKey) == APIKeyApiVersions {
+		response, err := h.handleApiVersions(correlationID, 0)
+		if err == nil {
+			binary.BigEndian.PutUint16(response, uint16(ErrorCodeUnsupportedVersion))
+		}
+		return response, err
+	}
 	errorMsg := fmt.Sprintf("Unsupported version %d for API key", apiVersion)
 	return BuildErrorResponseWithMessage(correlationID, ErrorCodeUnsupportedVersion, errorMsg), nil
 }
