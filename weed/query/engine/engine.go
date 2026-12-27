@@ -2674,7 +2674,7 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 		column.Name = stringValue(name)
 		return err
 	}
-	// an alias, and what WHERE reads for it
+	// an alias, and the first column it was given to, "" when only to expressions
 	aliases := make(map[string]string)
 	for _, expr := range stmt.SelectExprs {
 		if aliased, ok := expr.(*AliasedExpr); ok {
@@ -2682,9 +2682,11 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 				return err
 			}
 			if aliased.As != nil && !aliased.As.IsEmpty() {
-				aliases[aliased.As.String()] = aliased.As.String()
-				if column, ok := aliased.Expr.(*ColName); ok {
-					aliases[aliased.As.String()] = column.Name.String()
+				alias := aliased.As.String()
+				if column, ok := aliased.Expr.(*ColName); ok && aliases[alias] == "" {
+					aliases[alias] = column.Name.String()
+				} else if _, taken := aliases[alias]; !taken {
+					aliases[alias] = ""
 				}
 			}
 		}
@@ -2693,24 +2695,32 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 		return nil
 	}
 	return walkColumns(stmt.Where.Expr, func(column *ColName) error {
-		// WHERE may name a SELECT alias, spelled as it was given, which stands for its column. It is
-		// replaced here and not again: a field that differs from an alias in case stays that field
-		if name, ok := aliases[column.Name.String()]; ok {
-			column.Name = stringValue(name)
+		// WHERE may name a SELECT alias, spelled as it was given, quoted or not, which stands for its
+		// column. It is replaced here and not again: a field that differs from an alias in case stays
+		// that field
+		if name, ok := aliases[unquoteName(column.Name.String())]; ok {
+			if name != "" {
+				column.Name = stringValue(name)
+			}
 			return nil
 		}
 		return rename(column)
 	})
 }
 
+// unquoteName is a column name without the quotes a quoted one still carries
+func unquoteName(name string) string {
+	if len(name) > 1 && name[0] == '"' && name[len(name)-1] == '"' {
+		return strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
+	}
+	return name
+}
+
 // fieldName is the field a column name means: the one spelled so, else the only one that differs in
 // case, as the parser folds unquoted names to lower case. Quoted names still carry their quotes. A
 // name of no field is returned as it is.
 func fieldName(fields []*schema_pb.Field, name string) (string, error) {
-	bare := name
-	if len(name) > 1 && name[0] == '"' && name[len(name)-1] == '"' {
-		bare = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
-	}
+	bare := unquoteName(name)
 	var others []string
 	for _, field := range fields {
 		if field.Name == bare {
