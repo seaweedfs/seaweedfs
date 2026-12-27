@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -334,11 +335,11 @@ func TestFetchAndWriteRejectsZeroByteSource(t *testing.T) {
 		err    error
 	}, 1)
 	go func() {
-		gotFileId, gotErr := fs.fetchAndWrite(sourceChunk, "/dst/index.bin", nil, "")
+		stored, gotErr := fs.fetchAndWrite(sourceChunk, "/dst/index.bin", nil, "")
 		done <- struct {
 			fileId string
 			err    error
-		}{gotFileId, gotErr}
+		}{stored.GetFileId(), gotErr}
 	}()
 
 	select {
@@ -850,6 +851,141 @@ func TestReplicateManifestClearsItsVolumeWait(t *testing.T) {
 	}
 	if _, found := fs.missingVolumes.Load("5"); !found {
 		t.Error("a failed read must keep its volume's wait")
+	}
+}
+
+// memoryVolume is a volume server that keeps what is uploaded to it.
+type memoryVolume struct {
+	mu      sync.Mutex
+	data    map[string][]byte
+	gzipped map[string]bool
+}
+
+func (v *memoryVolume) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fid := strings.TrimPrefix(r.URL.Path, "/")
+	if r.Method == http.MethodGet {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write(v.data[fid])
+		return
+	}
+	form, err := r.MultipartReader()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	part, err := form.NextPart()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, _ := io.ReadAll(part)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.data[fid], v.gzipped[fid] = data, part.Header.Get("Content-Encoding") == "gzip"
+	w.WriteHeader(http.StatusCreated)
+	fmt.Fprintf(w, `{"size":%d}`, len(data))
+}
+
+// open returns the bytes a reader of chunk gets.
+func (v *memoryVolume) open(t *testing.T, chunk *filer_pb.FileChunk) []byte {
+	t.Helper()
+	v.mu.Lock()
+	data, gzipped := v.data[chunk.GetFileIdString()], v.gzipped[chunk.GetFileIdString()]
+	v.mu.Unlock()
+	var err error
+	if len(chunk.CipherKey) > 0 {
+		data, err = util.Decrypt(data, chunk.CipherKey)
+		require.NoError(t, err)
+		gzipped = chunk.IsCompressed
+	}
+	if gzipped {
+		data, err = util.DecompressData(data)
+		require.NoError(t, err)
+	}
+	return data
+}
+
+type cipherTargetFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	cipher   bool
+	volume   string
+	assigned atomic.Int32
+}
+
+func (f *cipherTargetFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Cipher: f.cipher}, nil
+}
+
+func (f *cipherTargetFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{
+		FileId:   fmt.Sprintf("9,%02x637037d6", f.assigned.Add(1)),
+		Count:    1,
+		Location: &filer_pb.Location{Url: f.volume, PublicUrl: f.volume},
+	}, nil
+}
+
+// Every chunk the sink uploads is encrypted if the target filer encrypts, and
+// ciphertext copied from an encrypted source is kept as it is either way.
+func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
+	plain := bytes.Repeat([]byte("text that compresses well. "), 1000)
+	sourceKey := util.GenCipherKey()
+	sealed, err := util.Encrypt(plain, sourceKey)
+	require.NoError(t, err)
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: uint64(len(plain))}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	require.NoError(t, err)
+
+	for name, encrypts := range map[string]bool{"plain target": false, "encrypting target": true} {
+		t.Run(name, func(t *testing.T) {
+			volume := &memoryVolume{
+				data:    map[string][]byte{"5,01637037d6": plain, "5,02637037d6": sealed, "6,03637037d6": manifest},
+				gzipped: map[string]bool{},
+			}
+			server := httptest.NewServer(volume)
+			defer server.Close()
+			volumeAddress := strings.TrimPrefix(server.URL, "http://")
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			target := grpc.NewServer()
+			filer_pb.RegisterSeaweedFilerServer(target, &cipherTargetFiler{cipher: encrypts, volume: volumeAddress})
+			go target.Serve(listener)
+			t.Cleanup(func() { target.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+
+			chunks := []*filer_pb.FileChunk{
+				{FileId: "5,01637037d6", Size: uint64(len(plain))},
+				{FileId: "5,02637037d6", Size: uint64(len(plain)), CipherKey: sourceKey},
+				{FileId: "6,03637037d6", Size: uint64(len(plain)), IsChunkManifest: true},
+			}
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, &filer_pb.Entry{Chunks: chunks}, volumeAddress, "5", "6"),
+				grpcAddress:    listener.Addr().String(),
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				dir:            "/dst",
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			copied, err := fs.replicateChunks(context.Background(), chunks, "/dst/x.txt", &filer_pb.Entry{Chunks: chunks}, "")
+			require.NoError(t, err)
+
+			require.Equal(t, plain, volume.open(t, copied[0]))
+			require.Equal(t, encrypts, len(copied[0].CipherKey) > 0, "data chunk key")
+
+			require.Equal(t, sealed, volume.data[copied[1].FileId], "ciphertext must be copied as it is")
+			require.Equal(t, []byte(sourceKey), copied[1].CipherKey)
+
+			require.Equal(t, encrypts, len(copied[2].CipherKey) > 0, "manifest chunk key")
+			listed := &filer_pb.FileChunkManifest{}
+			require.NoError(t, proto.Unmarshal(volume.open(t, copied[2]), listed))
+			require.Len(t, listed.Chunks, 1)
+			filer_pb.AfterEntryDeserialization(listed.Chunks)
+			require.Equal(t, encrypts, len(listed.Chunks[0].CipherKey) > 0, "listed chunk key")
+			require.Equal(t, plain, volume.open(t, listed.Chunks[0]))
+		})
 	}
 }
 
