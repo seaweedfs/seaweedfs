@@ -16,9 +16,10 @@ import (
 // streamCreateEntry routes a CreateEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors, and
 // when the filer could not reach the entry's write owner (writeOwnerDown).
-// answerLost, when not nil, is set when a send ended without the filer's
-// answer, or with one the attempt's deadline dropped: the filer may have
-// stored the entry all the same. So may a write owner that went away.
+// answerLost, when not nil, is set when a send before the last one may have
+// stored the entry: it got no answer, or failed at the filer, for example
+// because the entry's write owner went away. One that was refused
+// (createRefused) or never went out (errStreamNotSent) has stored nothing.
 func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, answerLost *atomic.Bool) (*filer_pb.CreateEntryResponse, error) {
 	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Entry.Name))()
 	wfs.checkDirectoryOn(ctx, req)
@@ -27,23 +28,49 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return resp, err // success or application error — don't retry
 		}
-		if answerLost != nil {
+		if answerLost != nil && !errors.Is(err, errStreamNotSent) && !createRefused(err) {
 			answerLost.Store(true)
 		}
 		glog.V(1).Infof("streamCreateEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Entry.Name, err)
 	}
 	var resp *filer_pb.CreateEntryResponse
-	var sends atomic.Int32
+	var sendErr error
+	sent := false
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		// The walk sends again only after a send that brought no verdict.
-		if sends.Add(1) > 1 && answerLost != nil {
+		// The walk sends again after a send that brought no verdict. That one
+		// may have stored the entry, unless the filer refused it.
+		if sent && answerLost != nil && !createRefused(sendErr) {
 			answerLost.Store(true)
 		}
-		var err error
-		resp, err = filer_pb.CreateEntryWithResponse(ctx, client, req)
-		return err
+		sent = true
+		resp, sendErr = filer_pb.CreateEntryWithResponse(ctx, client, req)
+		return sendErr
 	})
 	return resp, err
+}
+
+// createRefused reports whether err is a filer's refusal of a create, which has
+// stored nothing: it does not take the mount's token, or is not the entry's
+// write owner. After any other failure, also one that the filer answers, the
+// store may have the entry.
+func createRefused(err error) bool {
+	st, answered := util.ServerStatus(err)
+	return answered && (st.Code() == codes.PermissionDenied || st.Code() == codes.Unauthenticated) || filer_pb.IsNotWriteOwner(err)
+}
+
+// createUnanswered reports whether the last send of a create, which failed with
+// err, got no answer: the filer may still store the entry. A failure the filer
+// answers comes without a status, or with one that no broken connection has.
+func createUnanswered(err error) bool {
+	var streamErr *streamMutateError
+	if errors.As(err, &streamErr) {
+		return streamErr.unanswered
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	_, hasStatus := util.ServerStatus(err)
+	return hasStatus && renameAnswerLost(err) && !createRefused(err)
 }
 
 // writeOwnerDown reports an answer over the stream that passes on a failure to
@@ -79,17 +106,26 @@ func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 
 // streamDeleteEntry routes a DeleteEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
-func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+// answerLost is as with streamCreateEntry: the answer is then that to a delete
+// sent again, after the first one may have removed the entry.
+func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, answerLost *atomic.Bool) (*filer_pb.DeleteEntryResponse, error) {
 	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.DeleteEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return resp, err
 		}
+		if answerLost != nil {
+			answerLost.Store(true)
+		}
 		glog.V(1).Infof("streamDeleteEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Name, err)
 	}
 	var resp *filer_pb.DeleteEntryResponse
+	var sends atomic.Int32
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		if sends.Add(1) > 1 && answerLost != nil {
+			answerLost.Store(true)
+		}
 		var err error
 		resp, err = client.DeleteEntry(ctx, req)
 		if err != nil {

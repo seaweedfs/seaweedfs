@@ -320,6 +320,9 @@ func (store *AbstractSqlStore) scanOneTable(ctx context.Context, tx *sql.Tx, t s
 			if store.KvSqlGenerator == nil && r.dirHash != util.HashStringToLong(r.dir) {
 				continue // a key-value record, see GenDirAndName
 			}
+			if store.KvSqlGenerator != nil && r.dir != "" && r.dir[0] != '/' {
+				continue // an inode row, see kvTableOf
+			}
 			fullPath := util.NewFullPath(t.base+r.dir, r.name)
 			if !isStrictlyBelow(fullPath, dirPath) {
 				continue

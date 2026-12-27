@@ -90,7 +90,7 @@ filer's gRPC address: by default the filer's HTTP port plus 10000, unless `weed 
 
 | Operation | Command | What happens | Measured once |
 |---|---|---|---|
-| Create | `sw-block ops chunk named-create --name N --size-bytes BYTES --chunk-filer F` | One exclusive create of the volume's record: detached, no holder, generation 1. The size is fixed from here. | 3.39 s from the create to a device on the host (through the start and the attach; a 2 GiB volume). Most of it is the store's FIRST write after its start: the first create took 3.1 s and 7.2 s in two runs, a later create answered in under 0.1 s, and a start by name served in about 0.3 s |
+| Create | `sw-block ops chunk named-create --name N --size-bytes BYTES --chunk-filer F` | One exclusive create of the volume's record: detached, no holder, generation 1. The size is fixed from here. | 3.39 s from the create to a device on the host (through the start and the attach; a 2 GiB volume). Most of it is the store's FIRST write after its start: the first create took 3.1 s, 7.2 s and about 10 s in three runs, a later create answered in under 0.1 s, and a start by name served in about 0.3 s |
 | Start | `blockvolume --named-volume N --at ID,GEN`, with the flags of the [quick start](#quick-start) | The process claims the record (a first start, or a start after a detach) or restarts on its own local copy, and serves the guest over NVMe/TCP. | a microVM's boot to its first write on the volume: 3.14 s |
 | Checkpoint | `sw-block ops chunk cut --volume N --status-addr HOST:PORT --at ID,EPOCH` | The changed 4 MiB chunks are uploaded; one conditional write switches the record to the new image. | after 100 files: 41,943,040 bytes uploaded (10 chunks); after a small change: 20,971,520 bytes (5 chunks) |
 | Stop | a polite stop (TERM) of the volume's process | Guest admission closes, one final checkpoint runs, and the process exits 0 (`stop_covered`) only when everything it acknowledged is in the store. The final checkpoint has 20 s from the signal: if it does not fit, the process exits 75 and says not committed (`stop_not_committed`) or outcome unknown (`stop_outcome_unknown`). A successful Flush covers prior writes; successful FUA covers that write. If a write or sync of the local store failed or may have, nothing is started for the volume in this host boot ([the manual](docs/operations-manual.md#after-a-local-write-or-sync-error)). With much unpublished data, cut first, then stop; never discard the disk after an exit that is not 0. The record stays live on this host. If the local store did not fail, start it again by name on the same disk. | started again on the same host: 2.85 s from the start line to reading the file back |
@@ -110,8 +110,9 @@ Four things about `--at` and the store's path, as the run showed them:
   same host with the same local data keeps it. It identifies the holder, not the process. `start`, `claim`,
   `publish` and `delete` take `--at ID,GEN`, the record's generation; after a detach that is the seal the detach
   answered.
-- Only a detached volume can be deleted. A live one is refused, and the message says the way out: pause it first,
-  then delete at the generation the pause answers.
+- Only a detached volume can be deleted; a live one is refused. Detach it first, then delete at the seal the detach
+  answers. A pause in place is not enough: after a polite stop the record still reads live, and the delete is refused
+  again. The refusal's own message in 1.2 says "pause it first"; do the detach instead.
 - A start again on the same host after a polite stop takes `--at ID,GEN` as `named-restore-show` prints it AFTER
   the stop (the record still reads live, its holder unchanged) and the same `--durable-root`.
 - `named-restore-show`, `named-publish` and `named-start-from` work without `--chunk-path`; its default is
@@ -161,31 +162,57 @@ the file read back. This sequence ran once on one volume, typed from this page b
 page. Step 1's `mkdir`, its `fs.configure` sync rule and the notes about that run were added afterwards. Step 1's
 wait line and step 5's two command blocks were added later as well. The whole page then ran once more, steps 1 to
 11, from a script with these lines, in a fresh virtual machine (Linux 6.8, arm64) with a second NVMe disk attached;
-that disk was unchanged at the end. It is a trial, not a deployment:
-nothing here is for data you keep. Run it in a virtual machine you can throw away, with no disk attached that you
-keep.
+that disk was unchanged at the end. A third whole run, in another fresh virtual machine (Linux 6.8, arm64) with a
+second NVMe disk, had each block of the page pasted by a driver program into terminals, one per process. It used
+SeaweedFS 4.59 and programs built from source, not the release tarball. The file read back equal, and the second
+disk was unchanged. The commands of steps 1 to 11 were the ones on this page now. The first `nvme connect` of that
+run, for the second disk, failed for lack of the kernel module named below; after its install the run went on.
+
+It is a trial, not a deployment: nothing here is for data you keep. Run it in a virtual machine you can throw away,
+with no disk attached that you keep.
 
 `N` is a name you choose, `DIR` a directory for the volume's local data (it need not exist), `NQN` an NVMe
 subsystem name you choose, `ID` and `G` what the answers print.
+
+**The programs.** `blockvolume` and `sw-block` come from the linux-amd64 tarball of a 1.2 release, one whose version
+starts with `v1.2` on the [Releases page](https://github.com/seaweedfs/seaweedfs/releases), or from your own build
+([appendix A](docs/operations-manual.md#appendix-a-build-from-source) of the operations manual), which is the only way
+on an arm64 host: the tarball holds amd64 programs. `weed` comes from a
+released SeaweedFS 4.57 or later, and `nvme` from your distribution's `nvme-cli` package. All four must be on your
+`PATH`, also as root. Step 4 also needs the kernel module `nvme-tcp`. The Ubuntu 24.04 cloud images we
+tested, arm64 (kernel 6.8.0-147) and amd64 (kernel 6.8.0-155), did not have it, and `nvme connect` failed with
+`Failed to write to /dev/nvme-fabrics: Invalid argument`. There, as root, this fixed it:
+`apt-get update && apt-get install linux-modules-extra-$(uname -r)`, then `modprobe nvme-tcp`.
 
 **Before you start.** `blockvolume`, `nvme connect`, making the file system and the mount ran as root. The
 store's three processes and the volume's process stay in the foreground: give each its own terminal, or put them
 in the background. The store's directories `m`, `v` and `f` are relative to the directory you start it in.
 
-**1. The store.** Three SeaweedFS processes. Make the volume server's directory first: it ends at once without
-it (the master and the filer make theirs).
+**1. The store.** Three SeaweedFS processes. Each stays in the foreground, so each block below goes into its own
+terminal, all three started in the same directory. First the master:
+
+```bash
+weed master -ip=127.0.0.1 -port=9333 -mdir=m -volumeSizeLimitMB=256 -defaultReplication=000
+```
+
+In a second terminal the volume server. Its directory comes first: it ends at once without it (the master and the
+filer make theirs).
 
 ```bash
 mkdir v
-weed master -ip=127.0.0.1 -port=9333 -mdir=m -volumeSizeLimitMB=256 -defaultReplication=000
 weed volume -ip=127.0.0.1 -port=8080 -dir=v -master=127.0.0.1:9333 -max=32
+```
+
+In a third terminal the filer:
+
+```bash
 weed filer -ip=127.0.0.1 -port=8888 -master=127.0.0.1:9333 -defaultStoreDir=f
 ```
 
 The block commands take the filer's gRPC address in `--chunk-filer`. Its default is the filer's HTTP port plus
-10000 (8888 gives 18888) unless `weed filer -port.grpc` sets another: here `127.0.0.1:18888`. Wait until
-the filer answers there before the next line. In bash, this ends when it does (1 s to 10.5 s after the
-start in three runs):
+10000 (8888 gives 18888) unless `weed filer -port.grpc` sets another: here `127.0.0.1:18888`. In a fourth
+terminal, wait until the filer answers there before the next line. In bash, this ends when it does (1 s to 10.5 s
+after the start in three runs):
 
 ```bash
 until (exec 3<>/dev/tcp/127.0.0.1/18888) 2>/dev/null; do sleep 1; done
@@ -212,8 +239,8 @@ sw-block ops chunk named-create --chunk-filer 127.0.0.1:18888 --chunk-path /swbl
 ```
 
 It answers `{"outcome":"CREATED","name":N,"id":ID,"state":"detached","gen":1,"size_bytes":2147483648,"block_size":4096,"chunk_bytes":4194304}`,
-one JSON line among its log lines. Keep `ID`. The first create on a store that has just started is slow (it is
-the store's first write): 3.1 s and 7.2 s in two runs.
+one JSON line among its log lines. Keep `ID`. The first create on a store that has just started can
+take about 10 s (it is the store's first write): 3.1 s, 7.2 s and about 10 s in three runs, 0.05 s in a fourth.
 
 **3. Start it by name.**
 
@@ -227,6 +254,11 @@ blockvolume --named-volume N --at ID,1 --server-id s1 --replica-id r1 \
 
 It serves when it prints `{"component":"blockvolume","phase":"nvme-listening","nvme_addr":"127.0.0.1:4600","subsys_nqn":NQN}`
 (0.3 s in that run). Before it, it prints `incarnation ID,1`: that `1` is the holder's epoch, which step 6 needs.
+
+Every start of a named volume also prints this line, and it needs no action:
+`level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1`.
+A named volume has no `blockmaster` that assigns a format level, and its record is always on v1.1. This is about that
+line only: read every other WARN.
 
 **4. Attach.** `NQN` must be a name that no connected device has: `nvme list-subsys` must not show it before this
 step. If the connect fails, stop here: step 5 would then look at another device with that name.
@@ -267,15 +299,15 @@ part opens the device first and holds it open while it checks the NQN and the de
 meanwhile. Do not reconnect the NQN or attach other disks while the trial runs.
 
 ```bash
-[ -n "$DEV" ] && [ -d "$MNT" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
-  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the volume's namespace
-  read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 4194304 ] &&           # 2 GiB in 512-byte sectors
-  read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
-  HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
+[ -n "$DEV" ] && [ -d "$MNT" ] && DEVNAME=${DEV#/dev/} && [ -b "$DEV" ] &&
+  read -r n < "/sys/block/$DEVNAME/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the volume's namespace
+  read -r SECTORS < "/sys/block/$DEVNAME/size" && [ "$SECTORS" = 4194304 ] &&           # 2 GiB in 512-byte sectors
+  read -r MODEL < "/sys/block/$DEVNAME/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
+  HOLDERS=/sys/block/$DEVNAME/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
   HOLDERS=$(ls -A "$HOLDERS") && [ -z "$HOLDERS" ] &&
-  E=$(ls -A "/sys/block/$N") &&                                                    # no partitions:
-  printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
-  read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&        # mounts by device number
+  E=$(ls -A "/sys/block/$DEVNAME") &&                                                    # no partitions:
+  printf '%s\n' "$E" | awk -v n="$DEVNAME" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  read -r MAJMIN < "/sys/block/$DEVNAME/dev" && MI=$(cat /proc/self/mountinfo) &&        # mounts by device number
   printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
   FSUUID=$(cat /proc/sys/kernel/random/uuid) && [ -n "$FSUUID" ] &&               # chosen before the format
   sh -c 'exec 3< "$1" && B=$(lsblk -dnr -o MAJ:MIN "$1") && [ "$B" = "$3" ] &&
@@ -309,9 +341,9 @@ before its final checkpoint: a file system still mounted across the stop can han
 from the host's cache would not be a read of the volume.
 
 **8. Stop politely.** Send TERM to the `blockvolume` process and WAIT UNTIL IT HAS ENDED. Its last line, in its
-own output and not in the shell that sent the signal, must be
-`blockvolume: exiting status=0 reason=stop_covered`: everything it acknowledged is in the store. Any other exit:
-do not go on.
+own output and not in the shell that sent the signal, must begin with
+`blockvolume: exiting status=0 reason=stop_covered` (it goes on with `cure`, `cause` and `record`): everything it
+acknowledged is in the store. Any other exit: do not go on.
 
 **9. Look at the record, after the stop.**
 

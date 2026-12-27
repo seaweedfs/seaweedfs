@@ -341,7 +341,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	fullpath := newEntry.FullPath
 	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
 	defer unlock()
-	defer fs.lockLinkWrite("CreateEntry", req.Entry.HardLinkId)()
+	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "CreateEntry", req.Entry.HardLinkId, fullpath)
+	if err != nil {
+		return &filer_pb.CreateEntryResponse{}, err
+	}
+	defer unlockLink()
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
 	// no listing would show the entry.
@@ -456,7 +460,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		// Another name for a hard-linked file. Its record keeps the chunks it
 		// has, so of those sent none is folded and none is garbage. A caller
 		// that demands something of the entry it sends has that one stored.
-		ctx = filer.WithAddedLink(ctx)
+		ctx = filer.WithAddedLink(ctx, req.LinkMustExist)
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
 	}
@@ -1829,7 +1833,11 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	lockPath := util.FullPath(fullpath)
 	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
 	defer unlock()
-	defer fs.lockLinkWrite("UpdateEntry", req.Entry.HardLinkId)()
+	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "UpdateEntry", req.Entry.HardLinkId, lockPath)
+	if err != nil {
+		return &filer_pb.UpdateEntryResponse{}, err
+	}
+	defer unlockLink()
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.
@@ -2494,7 +2502,7 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
-	} else if len(req.ExpectedExtended) > 0 {
+	} else if len(req.ExpectedExtended) > 0 || req.IsDeleteData && !req.IsRecursive && fs.deletesAtOwner(ctx, fullpath) {
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
 		}

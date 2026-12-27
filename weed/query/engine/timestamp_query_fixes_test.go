@@ -66,9 +66,17 @@ func TestTimestampQueryFixes(t *testing.T) {
 		selectStmt := stmt.(*SelectStatement)
 		startTimeNs, stopTimeNs := engine.extractTimeFilters(selectStmt.Where.Expr)
 
-		// Should be treated like an equality query to avoid premature termination
-		assert.NotEqual(t, int64(0), startTimeNs, "Range with equal boundaries should set startTimeNs")
-		assert.Equal(t, int64(0), stopTimeNs, "Range with equal boundaries should NOT set stopTimeNs")
+		assert.Equal(t, largeTimestamp3-1, startTimeNs, "Range with equal boundaries should start just before the bound")
+		assert.Equal(t, largeTimestamp3, stopTimeNs, "Range with equal boundaries should stop at the bound")
+	})
+
+	t.Run("InclusiveBoundAtMinimumTime", func(t *testing.T) {
+		stmt, err := ParseSQL("SELECT * FROM test WHERE _ts_ns >= '1677-09-21T00:12:43.145224192Z'")
+		assert.NoError(t, err)
+
+		startTimeNs, stopTimeNs := engine.extractTimeFilters(stmt.(*SelectStatement).Where.Expr)
+		assert.Equal(t, int64(0), startTimeNs, "the earliest time should leave the scan unbounded")
+		assert.Equal(t, int64(0), stopTimeNs)
 	})
 
 	t.Run("Fix4_DifferentRangeBoundaries", func(t *testing.T) {
@@ -81,7 +89,7 @@ func TestTimestampQueryFixes(t *testing.T) {
 		selectStmt := stmt.(*SelectStatement)
 		startTimeNs, stopTimeNs := engine.extractTimeFilters(selectStmt.Where.Expr)
 
-		assert.Equal(t, largeTimestamp1, startTimeNs, "Range query should set correct startTimeNs")
+		assert.Equal(t, largeTimestamp1-1, startTimeNs, "Range query should start just before the inclusive bound")
 		assert.Equal(t, largeTimestamp2, stopTimeNs, "Range query should set correct stopTimeNs")
 	})
 

@@ -182,7 +182,9 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 	created := path
 	var followed uint64
 	for {
-		wfs.releaseDeletedName(path)
+		if path == created {
+			wfs.releaseDeletedName(path)
+		}
 		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
 		if followed != 0 {
 			// The file's inode, held so far, has the new name still unless the
@@ -578,19 +580,23 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return csiEncryptedWriteError(err)
 		}
 	}
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
+	var answerLost atomic.Bool
+	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq, &answerLost)
 	if err != nil {
 		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
 		return fuse.EIO
 	}
+	wfs.noteAnswer(resp)
 	if !isHardLink || !wfs.keepOtherName(openHandle, entryFullPath, entry.HardLinkId) {
 		// By the filer's count, not the cached one: a peer may have linked the
 		// file since.
 		old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
 		link := openHandle.hardLinkIdIn(old)
 		last := bytes.Equal(old.GetHardLinkId(), link) && old.GetHardLinkCounter() <= 1
-		if last || !wfs.leaveLastName(openHandle, link) {
+		if len(link) == 0 && wfs.removedAnother(openHandle, resp, answerLost.Load()) {
+			wfs.noteTakenName(openHandle, entryFullPath)
+		} else if last || !wfs.leaveLastName(openHandle, link) {
 			deleteEpoch = markDeleted()
 		}
 	}
@@ -663,7 +669,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	fileMode := toOsFileMode(mode)
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
-	inode = wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
+	inode = wfs.inodeToPath.AllocateInode()
 
 	newEntry = &filer_pb.Entry{
 		Name:        name,
@@ -682,6 +688,8 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 			Inode:    inode,
 		},
 	}
+
+	wfs.markIndexed(newEntry.Attributes)
 
 	if deferFilerCreate || wfs.option.WritebackCache {
 		// Insert a local placeholder into the metadata cache so that
@@ -728,6 +736,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	glog.V(1).Infof("createFile: %s", entryFullPath)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	wfs.noteAnswer(resp)
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("createFile %s: %v, but the file is this create's own: its answer was lost", entryFullPath, err)
@@ -1176,13 +1185,10 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 		for st == fuse.EAGAIN { // renamed again and again meanwhile
 			now, unlock, st = wfs.lockCreateDir(dirInode, requestEntry.Name)
 		}
-		exclusive := false
 		if st == fuse.OK {
 			if moved := now.Child(requestEntry.Name); moved != entryPath {
-				// The filer moved the directory without the node, so a file
-				// at the new name is another's.
 				wfs.inodeToPath.MovePathOf(inode, entryPath, moved)
-				dirFullPath, entryPath, exclusive = now, moved, true
+				dirFullPath, entryPath = now, moved
 			}
 		} else { // the kernel forgot it: held by the name it had
 			unlock, _ = filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", entryPath)
@@ -1194,13 +1200,16 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			Entry:                    requestEntry,
 			Signatures:               []int32{wfs.signature},
 			SkipCheckParentDirectory: true,
-			OExcl:                    exclusive,
+			OExcl:                    true,
 		}
-		var answerLost atomic.Bool
 		err := retryMetadataFlushIf(context.Background(), func() error {
-			resp, createErr := wfs.streamCreateEntry(context.Background(), request, &answerLost)
-			if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
-				if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, requestEntry); stored != nil {
+			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
+			if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) {
+				stored, tsNs := wfs.lookupRefusedEntry(context.Background(), dir, requestEntry.Name)
+				if stored == nil { // removed again, or no answer
+					return fmt.Errorf("create %s: what refused it is not there", entryPath)
+				}
+				if stored.GetAttributes().GetInode() == inode { // an earlier send, or a flush of the file
 					resp, createErr = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirFullPath, stored, tsNs)}, nil
 				}
 			}
@@ -1227,8 +1236,8 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			if cached, _, findErr := wfs.metaCache.FindEntry(context.Background(), entryPath); findErr == nil && cached.Attr.Inode == inode {
 				wfs.metaCache.DeleteEntry(context.Background(), entryPath)
 			}
-			// The file the filer has at the new name is another's.
-			if exclusive && errors.Is(err, filer_pb.ErrEntryAlreadyExists) && wfs.inodeToPath.RemovePathOf(inode, entryPath) {
+			// The file the filer has at the name is another's.
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && wfs.inodeToPath.RemovePathOf(inode, entryPath) {
 				wfs.invalidateKernelEntrySoon(entryPath)
 			}
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)

@@ -446,6 +446,13 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	var chunksToDelete, fsyncChunksToDelete []*filer_pb.FileChunk
 	// the children behind those chunks, for a store that fails half way
 	var chunkOwners []chunkOwner
+	// the children whose inode rows the store does not delete with them
+	var indexed []*Entry
+	noteIndexed := func(sub *Entry) {
+		if sub.Indexed {
+			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
+		}
+	}
 	lastFileName := ""
 	includeLastFile := false
 	// A store that keeps each bucket apart drops a deleted bucket whole, so
@@ -475,6 +482,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 				}
 				if sub.IsDirectory() {
 					subIsDeletingBucket := f.IsBucket(sub)
+					noteIndexed(sub)
 					err = f.doBatchDeleteFolderMetaAndData(ctx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
 				} else {
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
@@ -512,6 +520,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						// DeleteFolderChildren below takes the other children
 						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks)
 					} else {
+						noteIndexed(sub)
 						if shouldDeleteChunks && !subRule.DisableChunkDeletion {
 							*subChunksToDelete = append(*subChunksToDelete, sub.GetChunks()...)
 							chunkOwners = append(chunkOwners, chunkOwner{sub.FullPath, sub.GetChunks(), subRule.GetFsync()})
@@ -540,6 +549,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			}
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
+		f.Store.DropInodeRows(ctx, indexed)
 	}
 
 	if children == nil {

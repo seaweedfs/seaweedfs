@@ -3,13 +3,18 @@ package leveldb
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	weed_util "github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/syndtr/goleveldb/leveldb"
+	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
+	"google.golang.org/protobuf/proto"
 )
 
 var _ filer.BucketLinkStore = (*LevelDB3Store)(nil)
@@ -18,8 +23,66 @@ func (store *LevelDB3Store) KeepsLinksInBucket() bool {
 	return !store.linksInDefaultDB
 }
 
-// kvDB returns the db for key: the default one, or for a hard link record the
-// one of its bucket. A record already in the default db stays there, since
+var _ filer.InodeRowStore = (*LevelDB3Store)(nil)
+
+func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
+	bucketAndObject, found := strings.CutPrefix(string(path), "/buckets/")
+	bucket, _, below := strings.Cut(bucketAndObject, "/")
+	if !found || !below || !isBucketFolder(bucket) {
+		return ""
+	}
+	return "/buckets/" + bucket
+}
+
+// DropInodePointers finds in the bucket's rows what their pointers hold. It
+// commits in batches: the rows stay until the last one, so a filer that stops
+// half way finds the rest when it deletes the bucket again.
+func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_util.FullPath, _ []byte) error {
+	const batch = 1000
+	defaultDB, _, _, err := store.findDB("", false)
+	if err != nil {
+		return err
+	}
+	db, _, _, err := store.findDB(path, true)
+	if err != nil {
+		return err
+	}
+	var keys [][]byte
+	drop := func() error {
+		defer func() { keys = keys[:0] }()
+		return store.Write(ctx, defaultDB, keys, make([][]byte, len(keys)))
+	}
+	var failed error
+	err = store.Scan(ctx, db, leveldb_util.BytesPrefix([]byte("i.")), func(key, value []byte) bool {
+		row := &filer_pb.InodeRow{}
+		if !filer.IsInodeRowKey(key) || proto.Unmarshal(value, row) != nil || row.BucketInode == 0 {
+			return true
+		}
+		var found []byte
+		if found, failed = store.Get(ctx, defaultDB, key); failed == nil {
+			pointer := &filer_pb.InodeRow{}
+			if proto.Unmarshal(found, pointer) != nil || pointer.BucketInode != row.BucketInode {
+				return true
+			}
+			if keys = append(keys, bytes.Clone(key)); len(keys) == batch {
+				failed = drop()
+			}
+		} else if errors.Is(failed, leveldb.ErrNotFound) {
+			failed = nil
+		}
+		return failed == nil
+	})
+	if err == nil {
+		err = failed
+	}
+	if err == nil && len(keys) > 0 {
+		err = drop()
+	}
+	return err
+}
+
+// kvDB returns the db for key: the default one, or for a hard link record or
+// an inode row the one of its bucket. A record already in the default db stays there, since
 // names in several buckets may share it.
 func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_handle.DB, string, error) {
 	defaultDB, _, _, err := store.findDB("", false)
@@ -27,6 +90,10 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 		return defaultDB, DEFAULT, err
 	}
 	record, path := filer.LinkRecordKey(key), filer.KvPath(ctx)
+	if filer.IsInodeRowKey(key) {
+		db, bucket, _, err := store.findDB(path, false)
+		return db, bucket, err
+	}
 	if store.linksInDefaultDB {
 		// records a filer with the default buckets_folder kept in a bucket
 		if filer.IsHardLinkId(record) {
@@ -161,7 +228,7 @@ func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte)
 		value = []byte{}
 	}
 
-	if store.linksInDefaultDB && bucket != DEFAULT {
+	if store.linksInDefaultDB && bucket != DEFAULT && !filer.IsInodeRowKey(key) {
 		err = store.moveLinkRecord(ctx, db, key, value)
 	} else {
 		if bucket != DEFAULT && filer.IsHardLinkId(key) {
@@ -211,7 +278,7 @@ func (store *LevelDB3Store) KvDelete(ctx context.Context, key []byte) (err error
 		return fmt.Errorf("kv delete: %w", err)
 	}
 
-	if store.linksInDefaultDB && bucket != DEFAULT {
+	if store.linksInDefaultDB && bucket != DEFAULT && !filer.IsInodeRowKey(key) {
 		err = store.moveLinkRecord(ctx, db, key, nil)
 	} else {
 		err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})

@@ -63,6 +63,7 @@ const defaultMetaLogCollection = "_meta"
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
+	inodes              util.InodeRun
 	Store               VirtualFilerStore
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
@@ -1202,12 +1203,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {
 		entry.Attr.Crtime = oldEntry.Attr.Crtime
-		if oldEntry.Attr.Inode != 0 {
-			// Object identity must not change on in-place updates.
-			entry.Attr.Inode = oldEntry.Attr.Inode
-		} else {
-			f.ensureEntryInode(entry)
-		}
+		f.inheritInode(oldEntry, entry)
 		// A type conflict is reported through the sentinel, and callers act on it -
 		// an S3 write of a key other keys are nested under retries as a prefix object -
 		// so it is the caller's outcome that decides whether anything went wrong.

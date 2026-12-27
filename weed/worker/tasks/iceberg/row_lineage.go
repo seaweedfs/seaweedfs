@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -67,6 +68,12 @@ func checkCommitPlan(currentMeta table.Metadata, snapshotID int64, version int, 
 		return nil, err
 	}
 	return cs, nil
+}
+
+// commitTimestamp dates a snapshot by its commit, not by the start of the run: AddSnapshot refuses one more than a minute
+// older than the table's last change, and a change of the metadata alone during a long run leaves the plan valid.
+func commitTimestamp(currentMeta table.Metadata) int64 {
+	return max(time.Now().UnixMilli(), currentMeta.LastUpdatedMillis())
 }
 
 // writeManifestList writes the snapshot's manifest list and returns its added-rows for a v3 table (nil below v3): the row
