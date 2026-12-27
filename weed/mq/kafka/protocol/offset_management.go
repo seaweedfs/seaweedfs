@@ -3,6 +3,9 @@ package protocol
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -70,6 +73,7 @@ type OffsetFetchRequest struct {
 	GroupID         string
 	GroupInstanceID string // Optional static membership ID
 	Topics          []OffsetFetchTopic
+	AllTopics       bool // topics is null: every partition with a committed offset
 	RequireStable   bool // Only fetch stable offsets
 }
 
@@ -218,6 +222,10 @@ func (h *Handler) handleOffsetFetch(correlationID uint32, apiVersion uint16, req
 
 	group.Mu.RLock()
 	defer group.Mu.RUnlock()
+
+	if request.AllTopics {
+		request.Topics = h.committedTopics(group, request.GroupID)
+	}
 
 	glog.V(4).Infof("[OFFSET_FETCH] Request: group=%s topics=%d", request.GroupID, len(request.Topics))
 
@@ -475,6 +483,10 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 	topicsCount := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
 
+	allTopics := topicsCount == math.MaxUint32 // a null array, from v2
+	if allTopics {
+		topicsCount = 0
+	}
 	topics := make([]OffsetFetchTopic, 0)
 
 	for i := uint32(0); i < topicsCount && offset < len(data); i++ {
@@ -532,8 +544,40 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 	return &OffsetFetchRequest{
 		GroupID:       groupID,
 		Topics:        topics,
+		AllTopics:     allTopics,
 		RequireStable: requireStable,
 	}, nil
+}
+
+// committedTopics lists every partition the group has a committed offset for, stored or in memory.
+func (h *Handler) committedTopics(group *consumer.ConsumerGroup, groupID string) []OffsetFetchTopic {
+	committed := make(map[string]map[int32]bool)
+	add := func(topic string, partition int32) {
+		if committed[topic] == nil {
+			committed[topic] = make(map[int32]bool)
+		}
+		committed[topic][partition] = true
+	}
+	if h.consumerOffsetStorage != nil {
+		stored, err := h.consumerOffsetStorage.FetchAllOffsets(groupID)
+		if err != nil {
+			glog.Warningf("[OFFSET_FETCH] listing the stored offsets of group %s: %v", groupID, err)
+		}
+		for tp := range stored {
+			add(tp.Topic, tp.Partition)
+		}
+	}
+	for topic, partitions := range group.OffsetCommits {
+		for partition := range partitions {
+			add(topic, partition)
+		}
+	}
+
+	var topics []OffsetFetchTopic
+	for _, name := range slices.Sorted(maps.Keys(committed)) {
+		topics = append(topics, OffsetFetchTopic{Name: name, Partitions: slices.Sorted(maps.Keys(committed[name]))})
+	}
+	return topics
 }
 
 func (h *Handler) commitOffset(group *consumer.ConsumerGroup, topic string, partition int32, offset int64, metadata string) error {
