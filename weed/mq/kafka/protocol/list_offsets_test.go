@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 )
@@ -87,5 +88,31 @@ func testListOffsetsByTimestamp(t *testing.T, log *loggedPartition, timestamp, w
 	offset := int64(binary.BigEndian.Uint64(partition[10:]))
 	if code != ErrorCodeNone || offset != wantOffset || ms != wantMs {
 		t.Errorf("timestamp %d: got error %d offset %d time %d, want offset %d time %d", timestamp, code, offset, ms, wantOffset, wantMs)
+	}
+}
+
+// boundedReads is a log that checks every read is bounded, as a broker can stall while still connected.
+type boundedReads struct {
+	loggedPartition
+	t     *testing.T
+	reads int
+}
+
+func (p *boundedReads) GetStoredRecords(ctx context.Context, topic string, partition int32, from int64, max int) ([]integration.SMQRecord, error) {
+	p.reads++
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > listOffsetsReadTimeout {
+		p.t.Errorf("read at offset %d is not bounded by %v", from, listOffsetsReadTimeout)
+	}
+	return p.loggedPartition.GetStoredRecords(ctx, topic, partition, from, max)
+}
+
+func TestListOffsetsByTimestampBoundsEachRead(t *testing.T) {
+	log := &boundedReads{loggedPartition: loggedPartition{records: []loggedRecord{{0, 1000}, {1, 2000}, {2, 3000}}}, t: t}
+	h := &Handler{seaweedMQHandler: log}
+	if offset, ms, err := h.offsetForTimestamp(context.Background(), "events", 0, 2500); err != nil || offset != 2 || ms != 3000 {
+		t.Fatalf("got offset %d time %d err %v, want offset 2 time 3000", offset, ms, err)
+	}
+	if log.reads == 0 {
+		t.Fatal("the lookup read no records")
 	}
 }
