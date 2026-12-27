@@ -52,7 +52,7 @@ func TestFetchFramesValuesAfterRestart(t *testing.T) {
 	want := []byte{0, 0, 0, 0, 2, 2, 'a'}
 	for _, topic := range []string{"events", "total-value"} {
 		h.isSchematizedTopic(topic) // as Fetch does first
-		if got := h.decodeRecordValueToKafkaMessage(topic, stored); !bytes.Equal(got, want) {
+		if got := h.decodeRecordValueToKafkaMessage(topic, stored, false); !bytes.Equal(got, want) {
 			t.Errorf("%s: fetched %q, want %q", topic, got, want)
 		}
 	}
@@ -85,5 +85,44 @@ func TestFetchKeepsTheSchemaAProduceRecorded(t *testing.T) {
 	h.isSchematizedTopic("events")
 	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 1 {
 		t.Errorf("recorded schema %+v (%v), want ID 1", config, err)
+	}
+}
+
+// A stored key is framed with the topic's key schema, never with its value schema.
+func TestFetchFramesKeysWithTheKeySchema(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	const keySchema = `{"type":"record","name":"K","fields":[{"name":"name","type":"string"}]}`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		case "/schemas/ids/3":
+			json.NewEncoder(w).Encode(map[string]string{"schema": keySchema})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&offlineMock{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"name": {Kind: &schema_pb.Value_StringValue{StringValue: "a"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.storeTopicSchemaConfig("events", 2, schema.FormatAvro)
+	if got := h.decodeRecordValueToKafkaMessage("events", stored, true); len(got) > 0 && got[0] == 0 {
+		t.Errorf("key framed as %q without a key schema", got)
+	}
+	h.storeTopicKeySchemaConfig("events", 3, schema.FormatAvro)
+	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
+		t.Errorf("key fetched as %q, want %q", got, want)
 	}
 }

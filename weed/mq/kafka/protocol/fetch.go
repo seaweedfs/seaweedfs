@@ -843,7 +843,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey())
+		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), true)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -852,7 +852,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue())
+		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), false)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
@@ -1040,7 +1040,7 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 }
 
 // decodeRecordValueToKafkaMessage decodes a RecordValue back to the original Kafka message bytes
-func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte) []byte {
+func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, isKey bool) []byte {
 	if recordValueBytes == nil {
 		return nil
 	}
@@ -1077,7 +1077,7 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
 	if h.IsSchemaEnabled() {
-		if encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue); err == nil {
+		if encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue, isKey); err == nil {
 			return encodedMsg
 		} else {
 		}
@@ -1142,7 +1142,7 @@ func (h *Handler) isValidRecordValue(recordValue *schema_pb.RecordValue, origina
 }
 
 // encodeRecordValueToConfluentFormat re-encodes a RecordValue back to Confluent format
-func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordValue *schema_pb.RecordValue) ([]byte, error) {
+func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordValue *schema_pb.RecordValue, isKey bool) ([]byte, error) {
 	if recordValue == nil {
 		return nil, fmt.Errorf("RecordValue is nil")
 	}
@@ -1152,9 +1152,16 @@ func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordVal
 	if err != nil {
 		return nil, fmt.Errorf("failed to get topic schema config: %w", err)
 	}
+	schemaID, schemaFormat := schemaConfig.ValueSchemaID, schemaConfig.ValueSchemaFormat
+	if isKey {
+		if !schemaConfig.HasKeySchema {
+			return nil, fmt.Errorf("no key schema recorded for topic %s", topicName)
+		}
+		schemaID, schemaFormat = schemaConfig.KeySchemaID, schemaConfig.KeySchemaFormat
+	}
 
 	// Use schema manager to encode RecordValue back to original format
-	encodedBytes, err := h.schemaManager.EncodeMessage(recordValue, schemaConfig.ValueSchemaID, schemaConfig.ValueSchemaFormat)
+	encodedBytes, err := h.schemaManager.EncodeMessage(recordValue, schemaID, schemaFormat)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode RecordValue: %w", err)
 	}
