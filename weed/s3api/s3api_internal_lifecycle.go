@@ -148,6 +148,9 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 			return s3a.lifecycleDeleteNullVersion(req, nullEntry, metadataOnly), nil
 		default:
+			if entry.IsPrefixObject() {
+				return s3a.lifecycleDeletePrefixObject(ctx, req, entry), nil
+			}
 			err := s3a.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
 				return s3a.deleteUnversionedObjectWithClient(ctx, c, req.Bucket, req.ObjectPath, metadataOnly)
 			})
@@ -337,6 +340,31 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 	}
 	if code != s3err.ErrNone {
 		return retryLater("TRANSPORT_ERROR: deleteDirectoryMarker: " + s3err.GetAPIError(code).Code)
+	}
+	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
+	return done()
+}
+
+// lifecycleDeletePrefixObject removes an object that other keys are nested under
+// as DeleteObject does, the directory staying for them. It commits only on the
+// entry that was checked.
+func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, entry *filer_pb.Entry) *s3_lifecycle_pb.LifecycleDeleteResponse {
+	unchanged := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+		Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+		ExpectedEntry: entry,
+	}}}
+	var err error
+	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
+		_, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, true)
+		return s3err.ErrNone
+	})
+	switch {
+	case code != s3err.ErrNone:
+		return retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code)
+	case errors.Is(err, errObjectPrecondition):
+		return noopResolved("STALE_IDENTITY")
+	case err != nil:
+		return retryLater("TRANSPORT_ERROR: deleteObjectKey: " + err.Error())
 	}
 	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
 	return done()

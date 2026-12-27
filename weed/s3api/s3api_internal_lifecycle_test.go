@@ -982,6 +982,56 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	}
 }
 
+// The object "a" stays on the directory entry "a" once "a/b" is written. Expiring
+// it takes the data off the entry and leaves the directory to "a/b".
+func TestLifecycleDelete_ExpiresObjectWithKeysUnderIt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rewrite bool
+		outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{"expired", false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{"written again before the delete", true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{
+				Name:        "a",
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+				Content:     []byte("abc"),
+				Extended:    map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+			}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/a":   proto.Clone(entry).(*filer_pb.Entry),
+				"/buckets/b/a/b": {Name: "b", Attributes: &filer_pb.FuseAttributes{}},
+			}}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				if tc.rewrite {
+					fake.entries["/buckets/b/a"].Attributes.Mtime++
+				}
+				return nil, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "a",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(entry),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			require.Contains(t, fake.entries, "/buckets/b/a/b")
+			left := fake.entries["/buckets/b/a"]
+			require.NotNil(t, left)
+			require.Equal(t, tc.rewrite, left.IsPrefixObject())
+			require.Equal(t, tc.rewrite, len(left.Content) > 0)
+		})
+	}
+}
+
 // A timed-out attempt can still be running when its retry writes the marker;
 // the stale attempt's commit then finds the pointer moved and adds no second one.
 func TestLifecycleDelete_OverlappingAttemptWritesOneMarker(t *testing.T) {

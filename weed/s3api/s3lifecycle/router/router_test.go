@@ -83,6 +83,21 @@ func TestRouteFolderObject(t *testing.T) {
 	}
 }
 
+// The object "a" stays on the entry "a" once "a/b" is written under it.
+func TestRouteObjectWithKeysUnderIt(t *testing.T) {
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
+	snap := compileWith(rule, activatedPrior(rule))
+
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	ev := eventCreate("bk", "logs/a", old.Unix(), 3, old.UnixNano())
+	ev.NewEntry.IsDirectory = true
+	ev.NewEntry.Extended = map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+	if got := Route(context.Background(), snap, ev, now, nil); len(got) != 1 || got[0].ObjectKey != "logs/a" {
+		t.Fatalf("want logs/a expired, got %v", got)
+	}
+}
+
 func TestRouteInactiveSkipped(t *testing.T) {
 	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
 	// PriorStates omitted => BootstrapComplete=false => action stays inactive.

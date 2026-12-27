@@ -210,13 +210,18 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 			if err := walkBucketTree(ctx, client, full, bucketRoot, entryPos, inner, versioned, prefixes, cb); err != nil {
 				return err
 			}
-			if !router.IsFolderObject(key, e) {
+			path := key
+			switch {
+			case router.IsFolderObject(key, e):
+				path += "/"
+			case !e.IsPrefixObject() || skipBare[key]:
+				// a plain directory, or a null version its .versions group listed
 				return nil
 			}
-			// The object "<key>/" comes after what is under it, so that a
-			// directory they leave empty goes with it.
+			// The object comes after what is under it, so that a directory they
+			// leave empty goes with it.
 			return cb(&bootstrap.Entry{
-				Path:     key + "/",
+				Path:     path,
 				ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
 				Size:     int64(e.Attributes.FileSize),
 				IsLatest: true,
