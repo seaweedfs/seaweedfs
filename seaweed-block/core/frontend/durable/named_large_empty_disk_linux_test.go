@@ -54,9 +54,14 @@ func (f *largeFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Ent
 
 func newLargeVolume(t *testing.T, size uint64) *largeVolume {
 	t.Helper()
+	return newLargeVolumeWithin(t, size, 5*time.Minute)
+}
+
+func newLargeVolumeWithin(t *testing.T, size uint64, limit time.Duration) *largeVolume {
+	t.Helper()
 	t.Setenv("SWBLOCK_ALLOCATION", "sparse")
 	t.Cleanup(SetRootFreeForTest(1 << 50)) // a create needs room for the full size
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	t.Cleanup(cancel)
 	f := &largeFiler{openAtFiler: &openAtFiler{MemFiler: chunkstore.NewMemFiler()}}
 	cat, err := chunkstore.NewBCatalog(f, &kzLayoutBlobs{b: map[string][]byte{}}, "/large")
@@ -312,12 +317,34 @@ func TestNamedVolumeOfEverySizeOpensOnAnEmptyDisk(t *testing.T) {
 	}
 }
 
+// stoppedBeforeItsClaim: a host brings its empty copy under root to the
+// record's position and stops before its claim. It returns the next host over
+// root, which has not claimed the volume.
+func (v *largeVolume) stoppedBeforeItsClaim(root string) *DurableProvider {
+	v.t.Helper()
+	stopped, first, seed := errors.New("the host stops before its claim"), v.record(), seedTargetCopy
+	seedTargetCopy = func(ws *storage.WALStore, p uint64) error { return errors.Join(seed(ws, p), stopped) }
+	before := sentCount(v.f.openAtFiler)
+	p := v.host(root, "srv-t")
+	err := p.OpenAt(v.ctx, "v1", v.at())
+	seedTargetCopy = seed
+	if !errors.Is(err, stopped) || sentCount(v.f.openAtFiler) != before {
+		v.t.Fatalf("setup: the opening that stops: %v, %d record writes; want a stop and none", err, sentCount(v.f.openAtFiler)-before)
+	}
+	_ = p.Close()
+	p = v.host(root, "srv-t")
+	ws := p.volumes["v1"].storage.(*storage.WALStore)
+	if position, _, _ := ws.Boundaries(); position != first.Position || !localFresh(v.t, p) || localMarked(v.t, p) {
+		v.t.Fatalf("the stopped copy is at %d, fresh %t, marked %t; want %d, fresh, not marked (%v)", position, localFresh(v.t, p), localMarked(v.t, p), first.Position, err)
+	}
+	return p
+}
+
 // A host stops after its empty copy was brought to the record's position and
 // before its claim. The same command opens the volume with one claim and
 // brings the copy nowhere again; if the volume was opened elsewhere and
 // detached at a later position in between, the copy is brought there first.
 func TestNamedLargeVolumeOpensAfterAStopBeforeItsClaim(t *testing.T) {
-	stopped := errors.New("the host stops before its claim")
 	for _, size := range largeSizes {
 		for _, moved := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d GiB/opened elsewhere in between %t", size/gib, moved), func(t *testing.T) {
@@ -327,22 +354,8 @@ func TestNamedLargeVolumeOpensAfterAStopBeforeItsClaim(t *testing.T) {
 				v.write(a, v.last(), 0xe7)
 				v.detach(a)
 				seeds := seedsOf(t)
-				first, root := v.record(), t.TempDir()
-				seed := seedTargetCopy
-				seedTargetCopy = func(ws *storage.WALStore, p uint64) error { return errors.Join(seed(ws, p), stopped) }
-				before := sentCount(v.f.openAtFiler)
-				p := v.host(root, "srv-t")
-				err := p.OpenAt(v.ctx, "v1", v.at())
-				seedTargetCopy = seed
-				if !errors.Is(err, stopped) || sentCount(v.f.openAtFiler) != before {
-					t.Fatalf("setup: the opening that stops: %v, %d record writes; want a stop and none", err, sentCount(v.f.openAtFiler)-before)
-				}
-				_ = p.Close()
-				p = v.host(root, "srv-t")
-				ws := p.volumes["v1"].storage.(*storage.WALStore)
-				if position, _, _ := ws.Boundaries(); position != first.Position || !localFresh(t, p) || localMarked(t, p) {
-					t.Fatalf("the stopped copy is at %d, fresh %t, marked %t; want %d, fresh, not marked (%v)", position, localFresh(t, p), localMarked(t, p), first.Position, err)
-				}
+				root := t.TempDir()
+				p := v.stoppedBeforeItsClaim(root)
 				want := 1
 				if moved {
 					q := v.opened("setup: the opening elsewhere", t.TempDir(), "srv-u", v.at())
@@ -351,7 +364,7 @@ func TestNamedLargeVolumeOpensAfterAStopBeforeItsClaim(t *testing.T) {
 					want = 3 // this copy, the one elsewhere, this one again
 				}
 				at, h := v.at(), v.record()
-				before = sentCount(v.f.openAtFiler)
+				before := sentCount(v.f.openAtFiler)
 				if err := p.OpenAt(v.ctx, "v1", at); err != nil {
 					t.Fatalf("the same command again: %v", err)
 				}
@@ -478,4 +491,28 @@ func TestNamedLargeVolumeOpensAfterItsDiskWasFull(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A copy that an earlier process of the host brought to the position is
+// compared as a whole before its first checkpoint. The volume can leave that
+// disk afterwards: it makes a checkpoint, is detached, and opens on another
+// empty disk with every block in place. (About 8 minutes: only on request.)
+func TestNamedLargeVolumeLeavesTheDiskOfAStoppedOpening(t *testing.T) {
+	if os.Getenv("SWBLOCK_LARGE_COMPARE") != "1" {
+		t.Skip("compares 257 GiB, about 8 minutes: set SWBLOCK_LARGE_COMPARE=1")
+	}
+	v := newLargeVolumeWithin(t, 257*gib, 25*time.Minute)
+	a := v.opened("setup: the first start", t.TempDir(), "srv-a", v.at())
+	v.write(a, 0, 0x5a)
+	v.write(a, v.last(), 0xe7)
+	v.detach(a)
+	at, root := v.at(), t.TempDir()
+	p := v.stoppedBeforeItsClaim(root)
+	open := func(p *DurableProvider) error { return p.OpenAt(v.ctx, "v1", at) }
+	if err := open(p); err != nil {
+		t.Fatalf("the same command again: %v", err)
+	}
+	began := time.Now()
+	v.goesOn(p, root, open)
+	t.Logf("from the opening to every block on another disk: %s", time.Since(began).Round(time.Second))
 }
