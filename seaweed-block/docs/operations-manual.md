@@ -1384,7 +1384,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `named_record_absent` (exit 75) | A named volume's process started again on this host (its local copy is here) read its record ABSENT: an unknown, not a refusal. Nothing was created, seeded or claimed. | 1.2 ships no unit for a named volume: your platform starts it again by name, and spaces and bounds its own attempts. Nothing else to do if the store comes back: the next start reads again, and the last exit names the last read. A first opening (no local copy) with an absent record is `named_open_refused` instead.
 | `binding_lost` (exit 75) | A named volume's process lost its binding while it ran (a store answer refused its write, or the record was taken). | 1.2 ships no unit for a named volume: your platform starts it again by name, and spaces and bounds its own attempts. The opening serves only where the record still names this host and copy and the local copy is not behind, else it ends with `opening_refused`. If it repeats, read the last exit's reason (section 8).
 | `stop_not_committed`, `stop_outcome_unknown` (exit 75) | A named volume's polite stop (TERM): its final cut has 20 s from the signal and did not commit everything it acknowledged (not committed), or its answer is unknown. A successful Flush covers prior writes; successful FUA covers that write. | Start it again by name on this disk, unless a write or sync of its local store has failed or may have: a polite stop after such a failure can end this way too, and then nothing is started in this host boot ([After a local write or sync error](#after-a-local-write-or-sync-error)). Never discard the disk after an exit that is not 0. With much unpublished data, cut first (`sw-block ops chunk cut`), then stop. What is not yet in the store: see [What is not yet in the store](#what-is-not-yet-in-the-store). |
-| `opening_refused` (exit 78) | A named volume's opening is refused for good: the record is not at the version this start names, or it names another copy of this host (a replaced disk). | The unit does not restart it. Start it again with the version the record holds now (a fresh authorization); a record naming another host or another copy means the volume is held there: leave it there, or pause it where it is held and start it with the paused version. **Another holder alone never justifies a restore**: a restore is only for a holder that is gone and fenced ("A named volume whose holder is gone: the restore", below). A root that IS the record's copy under another host name is told so and is started by name as the record's host; a published image never opens. |
+| `opening_refused` (exit 78) | A named volume's opening is refused for good: the record is not at the version this start names, or it names another copy of this host (a replaced disk, or a copy made while the data disk was not mounted: [look for it first](#a-named-volume-on-its-own-data-disk-is-the-disk-mounted)). | The unit does not restart it. Start it again with the version the record holds now (a fresh authorization); a record naming another host or another copy means the volume is held there: leave it there, or pause it where it is held and start it with the paused version. **Another holder alone never justifies a restore**: a restore is only for a holder that is gone and fenced ("A named volume whose holder is gone: the restore", below). A root that IS the record's copy under another host name is told so and is started by name as the record's host; a published image never opens. |
 
 Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-exit-record.md) in the resolved state directory, with the same fields on the unit's final journal line. It is best effort within one second, never fsynced, and never used by startup; a missing or stale record gives no reason for the current invocation.
 
@@ -1465,10 +1465,55 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 - **75** transient (retry);
 - **78** final (do not retry).
 
+### A named volume on its own data disk: is the disk mounted?
+
+A data disk that is not mounted looks like an empty one, and the product does not check it: it makes a missing
+durable root itself.
+
+- **A paused (detached) volume started then is created on the system disk**, under the mount point, and serves. Its
+  new writes are there. When the data disk is mounted later, it hides them.
+- **A live volume started then is refused** (`named_open_refused`, exit 78): there is no local copy to be seen.
+
+So, in the unit your platform writes for a volume whose durable root is on its own disk, wait for the mount and
+check it, and list the disk in `/etc/fstab` (the first line only waits for mounts the system knows). For a disk
+mounted at `/data`:
+
+```ini
+[Unit]
+RequiresMountsFor=/data
+
+[Service]
+ExecStartPre=/usr/bin/mountpoint -q /data
+```
+
+**A start says that there is no local copy, or that this is not the record's copy: look before you restore.**
+
+1. Stop the volume's unit and keep it from starting again, also after a reboot, until you are done. Check that its
+   process is gone.
+2. Show the record: `sw-block ops chunk named-restore-show --name NAME --chunk-filer FILER`. It writes nothing. Note
+   `id`, `holder` and `copy_id`. The copy is a directory named `id` below the durable root of that holder.
+3. Compare this host with it: is this the holder's host, is the `--durable-root` the one the volume always had, is
+   its disk mounted, and is it the right disk (`findmnt /data`, `lsblk -f`)?
+4. Look under the mount point as well: a copy is there if the volume was started while the disk was not mounted.
+   Unmount the disk for this only after you have stopped everything else that uses it, other volumes included, and
+   only when it can be unmounted normally: never by force and never with `umount -l`.
+
+**A copy you did not find is not proved lost.** Another disk, another durable root, or a disk that was moved to
+another machine leaves all these places empty while the copy is intact. Restore only when you have confirmed in
+another way that the disk or the host is lost, or that the copy has a known local fault, and the holder is fenced
+(next section).
+
+If you find it, start the volume by name on it, with the same `--durable-root`: the record's copy starts and another
+one is refused. A copy under the mount point holds the newest writes. To bring it back to the data disk, start it
+there, pause it (`sw-block ops chunk detach`), which answers with the paused version `ID,GEN`, stop its unit, mount
+the data disk, and start the volume by name with `--at ID,GEN` of that answer on a fresh `--durable-root`.
+
 ### A named volume whose holder is gone: the restore
 
 Use this only when the holder's host or its disk is lost, or its local copy has a known fault. **If the host and its
 local copy are intact, start the volume by name there instead:** it restarts on its own copy and nothing is given up.
+A copy that seems to be missing may only be out of sight, and not finding it proves nothing: check that first
+([is the disk mounted?](#a-named-volume-on-its-own-data-disk-is-the-disk-mounted)).
 
 1. **Fence the old holder first.** Either its machine is powered off and stays off, or you have checked that its
    process has exited and it is kept from restarting (`off`); or its links to the guests and to the store are both cut
@@ -1484,7 +1529,8 @@ local copy are intact, start the volume by name there instead:** it restarts on 
    at the record's position: **all acknowledged writes of the old holder after that position may be lost; no bound
    is promised.** The stamp printed for the current root was set by the holder that uploaded it, from its own clock,
    before its commit: it is an indication of when the image last changed, not a measurement, and decides nothing.
-3. On the new host start the volume's process on a **fresh `--durable-root`** with the arguments shown:
+3. On the new host check that the disk of the durable root is mounted. Then start the volume's process on a
+   **fresh `--durable-root`** with the arguments shown:
    `--named-volume NAME --restore ID,GENERATION,HISTORY --restore-from OLD_HOST --restore-fenced off|links` (never
    together with `--at`). Without the fence statement it is refused before anything is read. The start line and the
    last-exit record of every exit print these arguments, the statement among them.

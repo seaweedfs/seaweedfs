@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// WhereACopyMayBe: where a local copy that a start does not see can still be.
+// A refusal names it before it names a restore, which gives writes up.
+const WhereACopyMayBe = "its disk may not be mounted, another disk or another --durable-root may be in its place, or the copy may lie under a mount point that was empty when the volume was last started (look there only when nothing uses the mount); keep the volume's unit stopped meanwhile. Not finding it there does not prove that it is lost"
+
 // Restore is what an operator was shown of a Live record and typed back to
 // recover the volume on another copy (Block 1.2, the named restore): the
 // record's id and generation, its history number, the holder's host it gives
