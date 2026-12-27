@@ -116,21 +116,79 @@ type mapCoverageRefusal string
 func (r mapCoverageRefusal) Error() string { return ErrMapCoverageStale.Error() + ": " + string(r) }
 func (r mapCoverageRefusal) Unwrap() error { return ErrMapCoverageStale }
 
+// LocalWriteStatus is whether the store can write its local files: it tells a
+// full disk, which clears by itself once there is space, from a failure that
+// this open does not come back from. State is one of:
+//
+//   - ok: the last flush of the local log had no write error
+//   - disk_full: the last flush failed for want of space or quota; it is tried
+//     again until it succeeds
+//   - retrying: the last flush failed for another cause; it is tried again
+//   - failed: a write or sync of the local log or its metadata failed; the
+//     open store refuses writes and flushes from then on
+type LocalWriteStatus struct {
+	State string    // ok, disk_full (tried again, clears once there is space or quota), retrying (another cause, tried again) or failed (for good in this open: writes and flushes are refused)
+	Since time.Time `json:",omitzero"`  // disk_full and retrying: when the first flush of this run of failures failed
+	Cause string    `json:",omitempty"` // the error; empty when ok
+}
+
+const (
+	localWritesOK       = "ok"
+	localWritesDiskFull = "disk_full"
+	localWritesRetrying = "retrying"
+	localWritesFailed   = "failed"
+)
+
+// LocalWrites reads atomics only, so it answers while a flush holds a lock.
+func (s *WALStore) LocalWrites() LocalWriteStatus {
+	if f := s.ioFault.Load(); f != nil {
+		return LocalWriteStatus{State: localWritesFailed, Cause: f.Error()}
+	}
+	if s.flusher != nil {
+		if st := s.flusher.instr.localWrites.Load(); st != nil {
+			return *st
+		}
+	}
+	return LocalWriteStatus{State: localWritesOK}
+}
+
+// recordLocalWrites keeps the outcome of the run loop's latest cycle. A stale
+// map coverage defers the checkpoint and is no write error.
+func (i *flusherInstrumentation) recordLocalWrites(err error, now time.Time) {
+	if err == nil || errors.Is(err, ErrMapCoverageStale) {
+		i.localWrites.Store(nil)
+		return
+	}
+	st := &LocalWriteStatus{State: localWritesRetrying, Since: now, Cause: err.Error()}
+	if IsNoSpace(err) {
+		st.State = localWritesDiskFull
+	}
+	if old := i.localWrites.Load(); old != nil && old.State == st.State {
+		st.Since = old.Since
+	}
+	i.localWrites.Store(st)
+}
+
+// IsNoSpace reports a full local disk: no space left, or the quota used up.
+func IsNoSpace(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+}
+
 // Owned exclusively by the flusher run loop; no storage lock or I/O ordering
-// changes. Terminal errors are never rate limited; a retried ENOSPC is.
+// changes. Terminal errors are never rate limited; a retried full disk is.
 type checkpointLogLimiter struct {
 	last       time.Time
 	suppressed uint64
-	// A full local disk fails every retry with ENOSPC; one line per 30 s.
+	// A full local disk or quota fails every retry; one line per 30 s.
 	noSpaceLast       time.Time
 	noSpaceSuppressed uint64
 }
 
 func (l *checkpointLogLimiter) report(err error, now time.Time) {
-	// A latched store fault is terminal even when ENOSPC is its cause: it is
-	// logged every time. Only a retried ENOSPC (no RecoveryFailure) is limited.
+	// A latched store fault is terminal even when a full disk is its cause: it is
+	// logged every time. Only a retried one (no RecoveryFailure) is limited.
 	var terminal *RecoveryFailure
-	if errors.Is(err, syscall.ENOSPC) && !errors.As(err, &terminal) {
+	if IsNoSpace(err) && !errors.As(err, &terminal) {
 		if !l.noSpaceLast.IsZero() && now.Sub(l.noSpaceLast) < 30*time.Second {
 			l.noSpaceSuppressed++
 			return

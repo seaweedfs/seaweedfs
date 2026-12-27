@@ -265,6 +265,10 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes{}` | uint64 | bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots) (omitted when empty) |
 | `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 1 MiB slice after its data sync |
 | `Volumes[].CheckpointPersistence.FenceSkips` | uint64 | recovery fences skipped: the same range was fenced in this open with no WAL write since |
+| `Volumes[].LocalWrites` | object | LocalWrites is whether the store can write its local files. (omitted when empty) |
+| `Volumes[].LocalWrites.State` | string | ok, disk_full (tried again, clears once there is space or quota), retrying (another cause, tried again) or failed (for good in this open: writes and flushes are refused) |
+| `Volumes[].LocalWrites.Since` | time (RFC 3339) | disk_full and retrying: when the first flush of this run of failures failed |
+| `Volumes[].LocalWrites.Cause` | string | the error; empty when ok (omitted when empty) |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
 | `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |

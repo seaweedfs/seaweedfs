@@ -190,6 +190,7 @@ func (f *flusher) BytesFlushed() uint64 { return f.bytesOut.Load() }
 // starts the next one at the oldest dirty entry.
 func (f *flusher) cycle() error {
 	r, err := f.flushCycle(false, f.pass)
+	f.instr.recordLocalWrites(err, time.Now())
 	f.pass = flushPass{limit: math.MaxUint64}
 	if err == nil && r.more {
 		f.pass = r.next(math.MaxUint64)

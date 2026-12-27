@@ -634,7 +634,7 @@ snapshot lifetime; local persistence does not bypass it.
   expiry answer. Permanent storage faults win over pressure/refusal timing.
 - Every frontend I/O error completion uses one shared retry class
   (`INV-FE-ERROR-RETRY-CLASS-001`, the shared backend-error classification rule): (a) a known permanent
-  cause anywhere in the wrapped/joined tree wins: EIO, ENOSPC, EROFS, counter
+  cause anywhere in the wrapped/joined tree wins: EIO, ENOSPC, EDQUOT, EROFS, counter
   exhaustion, WAL integrity, prior fsync/append failure, invalid chunk maps, or
   RecoveryFailure with SubstrateIO/WALIntegrity kind (any cause). Bare short-read
   EOF is not permanent evidence; local faults carry an integrity/I/O envelope;

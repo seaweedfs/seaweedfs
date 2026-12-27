@@ -1619,7 +1619,8 @@ hosts. No check after the fact replaces the checks before the guest's first I/O.
 A write or sync of the volume's local store can fail while the volume runs or while it starts. Warning signs include
 write errors on the volume's disk in the kernel log, guest I/O errors on the volume, and `io_error` in the volume
 status. A write or sync failure while serving may occur without an `io_error` status: that reason is set only when a
-start fails.
+start fails. While the volume serves, `LocalWrites.State` in `GET /status/durable` reads `failed`, with the error in
+`LocalWrites.Cause`. `disk_full` there is not this case: the volume tries again, and it clears once there is space.
 
 **Do not restart the volume during the same host boot**, even if the disk looks healthy again. A failed metadata
 update may still look current in the host cache. If the store is reopened during the same host boot, recovery can
@@ -1643,7 +1644,7 @@ Otherwise:
 
 **A named volume.** After a failed write or sync of its local store the process does not exit. It stays up and
 refuses writes and flushes, and the guest sees I/O errors; reads can still succeed. Its status can still read
-`Operational`, so watch the guest's errors, not only the status. Nothing in 1.2 refuses a reopen of a named volume
+`Operational`, so watch `LocalWrites.State` (`failed`) and the guest's errors. Nothing in 1.2 refuses a reopen of a named volume
 in the same host boot, and 1.2 ships no unit for it, so the rule above is yours to keep: stop the guest, and start
 nothing for this volume in this boot (if your platform restarts volumes, take this one out of its restart loop).
 Then either reboot the host and start the volume by name, or restore it by name from its last cut onto a fresh
