@@ -497,14 +497,32 @@ func (e *SQLEngine) executeAggregationQueryWithPlan(ctx context.Context, hybridS
 		fmt.Printf("Using full table scan for aggregation (parquet optimization not applicable)\n")
 	}
 
-	// Build scan options for full table scan (aggregations need all data during scanning).
-	// No columns are named: the scan matches names exactly, and the query's are folded to lower case
+	// Extract columns needed for aggregations
+	columnsNeeded := make(map[string]bool)
+	for _, spec := range aggregations {
+		if spec.Column != "*" {
+			columnsNeeded[spec.Column] = true
+		}
+	}
+
+	// Convert to slice
+	var scanColumns []string
+	if len(columnsNeeded) > 0 {
+		scanColumns = make([]string, 0, len(columnsNeeded))
+		for col := range columnsNeeded {
+			scanColumns = append(scanColumns, col)
+		}
+	}
+	// If no specific columns needed (COUNT(*) only), don't specify columns (scan all)
+
+	// Build scan options for full table scan (aggregations need all data during scanning)
 	hybridScanOptions := HybridScanOptions{
 		StartTimeNs: startTimeNs,
 		StopTimeNs:  stopTimeNs,
 		Limit:       -1, // Use -1 to mean "no limit" - need all data for aggregation
 		Offset:      0,  // No offset during scanning - OFFSET applies to final results
 		Predicate:   predicate,
+		Columns:     scanColumns, // Include columns needed for aggregation functions
 	}
 
 	// DEBUG: Log scan options for aggregation

@@ -104,3 +104,18 @@ func TestCountOfAColumnIgnoresTheNamesCase(t *testing.T) {
 		t.Errorf("%s = %v, want 2 2 2 1", query, got)
 	}
 }
+
+func TestProjectColumnsKeepsOnlyTheNamedOnes(t *testing.T) {
+	fields := map[string]*schema_pb.Value{
+		"UserID":                 {Kind: &schema_pb.Value_Int64Value{Int64Value: 1}},
+		"payload":                {Kind: &schema_pb.Value_BytesValue{BytesValue: make([]byte, 64<<10)}},
+		SW_COLUMN_NAME_TIMESTAMP: {Kind: &schema_pb.Value_Int64Value{Int64Value: 2}},
+	}
+	got := projectColumns(fields, []string{"userid"})
+	if len(got) != 1 || got["UserID"].GetInt64Value() != 1 {
+		t.Fatalf("projectColumns(userid) = %v, want only UserID", got)
+	}
+	if all := projectColumns(fields, nil); len(all) != 2 || all[SW_COLUMN_NAME_TIMESTAMP] != nil {
+		t.Fatalf("projectColumns(nil) = %v, want UserID and payload", all)
+	}
+}
