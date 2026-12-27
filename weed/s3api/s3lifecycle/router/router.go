@@ -399,6 +399,11 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 		if mi != mj {
 			return mi > mj
 		}
+		// "null" carries no time: at the flip that made it current, nothing of
+		// the same mtime can be told to be newer.
+		if newID == "null" && (siblings[i].id == "null") != (siblings[j].id == "null") {
+			return siblings[i].id == "null"
+		}
 		return s3lifecycle.CompareVersionIds(siblings[i].id, siblings[j].id) < 0
 	})
 	// Resolve latestPos by finding newID. Default to -1 so a missing

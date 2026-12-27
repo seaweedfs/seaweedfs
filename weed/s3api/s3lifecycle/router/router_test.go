@@ -1608,15 +1608,18 @@ func TestRoutePointerTransitionRanksFromTheFlipsVersion(t *testing.T) {
 		rules        []*s3lifecycle.Rule
 		listed       []string // newest first
 		oldID, newID string
-		want         []string
+		sameMtime    bool
+		want         []string // rule:version
 	}{
-		{"flip of the newest write", keep1, []string{"v3", "v2", "v1"}, "v2", "v3", []string{"v1"}},
-		{"replayed after two writes", keep1, []string{"v4", "v3", "v2", "v1"}, "v1", "v2", []string{"v1"}},
-		{"replayed after two writes, two to expire", keep1, []string{"v5", "v4", "v3", "v2", "v1"}, "v2", "v3", []string{"v2", "v1"}},
-		{"displaced version deleted, an older one expires", keep1, []string{"v4", "v3", "v1"}, "v2", "v3", []string{"v1"}},
-		{"displaced version deleted, the older one is kept", keep1, []string{"v3", "v1"}, "v2", "v3", nil},
-		{"two keep counts", keep1and3, []string{"v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"}, "v5", "v6", []string{"v5", "v4", "v2"}},
-		{"days rule beside a keep count elsewhere", daysBesideKeep, []string{"v4", "v3", "v2", "v1"}, "v1", "v2", []string{"v1"}},
+		{"flip of the newest write", keep1, []string{"v3", "v2", "v1"}, "v2", "v3", false, []string{"keep1:v1"}},
+		{"replayed after two writes", keep1, []string{"v4", "v3", "v2", "v1"}, "v1", "v2", false, []string{"keep1:v1"}},
+		{"replayed after two writes, two to expire", keep1, []string{"v5", "v4", "v3", "v2", "v1"}, "v2", "v3", false, []string{"keep1:v2", "keep1:v1"}},
+		{"displaced version deleted, an older one expires", keep1, []string{"v4", "v3", "v1"}, "v2", "v3", false, []string{"keep1:v1"}},
+		{"displaced version deleted, the older one is kept", keep1, []string{"v3", "v1"}, "v2", "v3", false, nil},
+		{"two keep counts", keep1and3, []string{"v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"}, "v5", "v6", false,
+			[]string{"keep1:v5", "keep1:v4", "keep3:v4", "keep1:v2", "keep3:v2"}},
+		{"days rule beside a keep count elsewhere", daysBesideKeep, []string{"v4", "v3", "v2", "v1"}, "v1", "v2", false, []string{"days:v1"}},
+		{"null delete marker written in the second of the others", keep1, []string{"null", "v2", "v1"}, "v2", "null", true, []string{"keep1:v1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prior := map[s3lifecycle.ActionKey]engine.PriorState{}
@@ -1629,15 +1632,16 @@ func TestRoutePointerTransitionRanksFromTheFlipsVersion(t *testing.T) {
 			now := time.Now()
 			lister := &recordingLister{}
 			for i, id := range tc.listed {
+				if tc.sameMtime {
+					i = 0
+				}
 				lister.listVersions = append(lister.listVersions, displacedVersionEntry(id, now.AddDate(0, 0, -10-i).Unix()))
 			}
 			ev := versionsContainerEvent("bk", "logs/foo", tc.oldID, tc.newID, now.AddDate(0, 0, -10).Unix())
 
 			var got []string
 			for _, m := range Route(context.Background(), snap, ev, now, lister) {
-				if !contains(got, m.VersionID) {
-					got = append(got, m.VersionID)
-				}
+				got = append(got, m.Result.RuleID+":"+m.VersionID)
 			}
 			slices.Sort(got)
 			slices.Sort(tc.want)
