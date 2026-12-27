@@ -65,3 +65,38 @@ func TestDateTruncHourKeepsRepeatedHour(t *testing.T) {
 		t.Errorf("DATE_TRUNC('hour', %v) = %v, want %v", in, got, want)
 	}
 }
+
+// TestDateTruncHourAcrossHalfHourDSTChange checks Lord Howe Island, whose
+// clocks move by 30 minutes: the second 01:45 after the fall-back truncates to
+// 01:00, and truncating the result again leaves it unchanged. It must not run
+// in parallel: it changes time.Local.
+func TestDateTruncHourAcrossHalfHourDSTChange(t *testing.T) {
+	zone, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Skipf("time zone data unavailable: %v", err)
+	}
+	saved := time.Local
+	t.Cleanup(func() { time.Local = saved })
+	time.Local = zone
+
+	engine := NewTestSQLEngine()
+	trunc := func(in time.Time) time.Time {
+		result, err := engine.DateTrunc("hour", &schema_pb.Value{
+			Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: in.UnixMicro()}},
+		})
+		if err != nil {
+			t.Fatalf("DateTrunc failed: %v", err)
+		}
+		return time.UnixMicro(result.GetTimestampValue().GetTimestampMicros()).In(zone)
+	}
+
+	// 2023-04-02 01:45 +10:30 is the second 01:45 of that night.
+	in := time.Date(2023, 4, 1, 15, 15, 0, 0, time.UTC)
+	got := trunc(in)
+	if got.Hour() != 1 || got.Minute() != 0 || got.After(in) {
+		t.Errorf("DATE_TRUNC('hour', %v) = %v, want 01:00 local", in.In(zone), got)
+	}
+	if again := trunc(got); !again.Equal(got) {
+		t.Errorf("DATE_TRUNC('hour', %v) = %v, want it unchanged", got, again)
+	}
+}
