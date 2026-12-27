@@ -832,6 +832,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		Quota:              entry.Quota,
 		WORMEnforcedAtTsNs: entry.WORMEnforcedAtTsNs,
 	}
+	newEntry.Attr.Inode = sourceEntry.ShownInode()
 	defer func() {
 		// On failure no covering event adopts the insert's stamp.
 		if retErr != nil {

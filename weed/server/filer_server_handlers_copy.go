@@ -273,6 +273,7 @@ func (fs *FilerServer) copyEntry(ctx context.Context, srcEntry *filer.Entry, dst
 			a.Md5 = append([]byte(nil), a.Md5...)
 			a.Crtime = now
 			a.Mtime = now
+			a.Inode = 0
 			return a
 		}(srcEntry.Attr),
 		Quota: srcEntry.Quota,
