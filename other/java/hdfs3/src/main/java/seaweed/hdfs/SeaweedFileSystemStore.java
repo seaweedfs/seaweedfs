@@ -294,9 +294,6 @@ public class SeaweedFileSystemStore {
      */
     private void changeAttributes(Path path, BiConsumer<FilerProto.FuseAttributes.Builder, Boolean> change)
             throws IOException {
-        if (lookupEntry(path) == null) {
-            throw new FileNotFoundException("File does not exist: " + path);
-        }
         String directory = getParentDirectory(path);
         for (int attempt = 1;; attempt++) {
             try {
@@ -315,6 +312,9 @@ public class SeaweedFileSystemStore {
                         .build());
                 return;
             } catch (StatusRuntimeException e) {
+                if (lookupEntry(path) == null) {
+                    throw new FileNotFoundException("File does not exist: " + path);
+                }
                 if (e.getStatus().getCode() != Status.Code.FAILED_PRECONDITION || attempt == 100) {
                     throw new IOException("Failed to update " + path + ": " + e.getMessage(), e);
                 }
