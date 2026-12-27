@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/spf13/viper"
 
@@ -247,6 +248,11 @@ func (vp *ViperProxy) GetInt(key string) int {
 func (vp *ViperProxy) GetStringSlice(key string) []string {
 	vp.Lock()
 	defer vp.Unlock()
+	// a WEED_ environment variable holds a list as one string, which viper
+	// splits at spaces only
+	if s, ok := vp.v.Get(key).(string); ok {
+		return append([]string(nil), strings.FieldsFunc(s, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })...)
+	}
 	// a []string value comes back uncast — the same shared subtree issue
 	// GetStringMap has, so hand the caller a copy
 	return append([]string(nil), vp.v.GetStringSlice(key)...)
