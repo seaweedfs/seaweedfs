@@ -1768,6 +1768,25 @@ func (s3a *S3ApiServer) copyChunks(ctx context.Context, entry *filer_pb.Entry, d
 	})
 }
 
+// keepChunkPrecedence makes dstChunks, the copies of srcChunks in the same
+// order, resolve overlaps the way the source does. Reads resolve them by
+// ModifiedTsNs, and the copies were stamped as they were made, in any order.
+// They keep times of now, by which volume.fsck spares a chunk that no entry
+// holds yet.
+func keepChunkPrecedence(dstChunks, srcChunks []*filer_pb.FileChunk) {
+	order := make([]int, len(dstChunks))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(srcChunks[a].ModifiedTsNs, srcChunks[b].ModifiedTsNs)
+	})
+	now := time.Now().UnixNano()
+	for rank, i := range order {
+		dstChunks[i].ModifiedTsNs = now + int64(rank)
+	}
+}
+
 // copySingleChunk copies a single chunk from source to destination, preserving
 // the source's SSE tagging (the same-key copy fast path reuses the source
 // ciphertext as-is, so the destination chunk must keep the source's SSE_C /
@@ -2018,23 +2037,8 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 		return nil, nil, err
 	}
 
-	// Reads resolve overlapping chunks by ModifiedTsNs, and the concurrent
-	// copies stamped arbitrary finish times: rank the destination chunks by
-	// the source's timestamps so the part resolves overlaps the way the
-	// source did (and the way copiedRangeMd5 hashed it).
-	if len(dstChunks) > 1 {
-		order := make([]int, len(dstChunks))
-		for i := range order {
-			order[i] = i
-		}
-		slices.SortStableFunc(order, func(a, b int) int {
-			return cmp.Compare(originalChunks[a].ModifiedTsNs, originalChunks[b].ModifiedTsNs)
-		})
-		now := time.Now().UnixNano()
-		for rank, i := range order {
-			dstChunks[i].ModifiedTsNs = now + int64(rank)
-		}
-	}
+	// The part resolves overlaps the way copiedRangeMd5 hashed them.
+	keepChunkPrecedence(dstChunks, originalChunks)
 
 	if partMd5Ch != nil {
 		if res := <-partMd5Ch; res.err != nil {

@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -290,4 +292,42 @@ func TestRouting_RenameObject(t *testing.T) {
 	queries, err := match.Route.GetQueriesTemplates()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"renameObject="}, queries)
+}
+
+// A key that others are nested under is renamed by a copy of its data. The
+// chunks of a large object are in manifests, which are not data themselves, and
+// they may overlap when the object was written through a mount.
+func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	filerImpl := &ambiguousPutFiler{volume: volume, apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	util_http.InitGlobalHttpClient()
+
+	volume.stored["3,6500000001"] = []byte("newer")
+	volume.stored["3,6600000001"] = []byte("older")
+	held := []*filer_pb.FileChunk{
+		{FileId: "3,6500000001", Offset: 0, Size: 5, ModifiedTsNs: 20},
+		{FileId: "3,6600000001", Offset: 3, Size: 5, ModifiedTsNs: 10},
+	}
+	filer_pb.BeforeEntrySerialization(held)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: held})
+	require.NoError(t, err)
+	volume.stored["3,6700000001"] = manifest
+
+	src := &filer_pb.Entry{
+		Name:       "src",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 8},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,6700000001", Size: 8, IsChunkManifest: true}},
+	}
+	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+
+	dst := filerImpl.entries["/buckets/b/dst"]
+	require.Len(t, dst.GetChunks(), len(held))
+	volume.mu.Lock()
+	defer volume.mu.Unlock()
+	for i, data := range []string{"newer", "older"} {
+		fid := dst.Chunks[i].Fid
+		require.Contains(t, string(volume.stored[fmt.Sprintf("3,%016x%08x", fid.FileKey, fid.Cookie)]), data)
+	}
+	require.Greater(t, dst.Chunks[0].ModifiedTsNs, dst.Chunks[1].ModifiedTsNs)
 }
