@@ -929,13 +929,6 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 	// - topicName-key (for message keys)
 	// - topicName (direct topic name as subject)
 
-	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" {
-		return true
-	}
-	if len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
-		return true
-	}
-
 	// Check if the topic has registered schema subjects in Schema Registry
 	// Use standard Kafka naming convention: <topic>-value and <topic>-key
 	if h.schemaManager != nil {
@@ -956,6 +949,14 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 		}
 	}
 
+	// a topic named like a subject counts as schematized even with none of its own
+	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" {
+		return true
+	}
+	if len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
+		return true
+	}
+
 	return false
 }
 
@@ -964,6 +965,14 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSchema *schema.CachedSubject) {
 	if latestSchema == nil {
 		return
+	}
+
+	// Only a produce records which schema a topic's values were written with, and without it Fetch
+	// returns them as JSON. A gateway that has seen none, as after a restart, takes the latest
+	if config, err := h.getTopicSchemaConfig(topicName); err != nil || config.ValueSchemaID == 0 {
+		if latest, err := h.schemaManager.GetSchemaByID(latestSchema.LatestID); err == nil {
+			h.storeTopicSchemaConfig(topicName, latest.ID, latest.Format)
+		}
 	}
 
 	// Convert CachedSubject to CachedSchema format for reuse
