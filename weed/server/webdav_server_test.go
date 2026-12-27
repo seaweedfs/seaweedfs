@@ -1366,6 +1366,7 @@ func TestCopyMoveGuardHandler_PutStatus(t *testing.T) {
 func TestPutContentRange(t *testing.T) {
 	for _, c := range []struct {
 		contentRange string
+		emptyBody    bool
 		chunked      bool
 		status       int
 	}{
@@ -1381,13 +1382,21 @@ func TestPutContentRange(t *testing.T) {
 		{contentRange: "bytes 0-2/*", status: http.StatusBadRequest},
 		{contentRange: "bytes 0-2/*", chunked: true, status: http.StatusBadRequest},
 		{contentRange: "bytes */3", status: http.StatusBadRequest},
+		{contentRange: "bytes 0--6/-5", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 0--1/0", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 0--1/0", emptyBody: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/abc", chunked: true, status: http.StatusBadRequest},
 	} {
 		filer := newUploadFiler(t)
 		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}}
 		filer.files = map[string]bool{"/f": true}
 		fs := newTestDavFS(t, filer)
 		fs.option.MaxMB = 1
-		req := httptest.NewRequest("PUT", "/f", strings.NewReader("abc"))
+		body := "abc"
+		if c.emptyBody {
+			body = ""
+		}
+		req := httptest.NewRequest("PUT", "/f", strings.NewReader(body))
 		if c.chunked {
 			req.ContentLength = -1
 		}
