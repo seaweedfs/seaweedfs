@@ -838,6 +838,54 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 	}
 }
 
+// The object "dir/" is not versioned: expiring it removes it, as DeleteObject
+// does, also over a history an earlier delete marker left. A plain directory
+// is left alone.
+func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
+	for _, tc := range []struct {
+		name, mime string
+		history    bool
+		outcome    s3_lifecycle_pb.LifecycleDeleteOutcome
+		object     bool // "dir/" is still an object afterwards
+	}{
+		{"folder object", s3_constants.FolderMimeType, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object under a delete marker", s3_constants.FolderMimeType, true, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"plain directory", "", false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{"/buckets/b/dir": proto.Clone(entry).(*filer_pb.Entry)}}
+			if tc.history {
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				}}
+				fake.entries["/buckets/b/dir/.versions/v_m1"] = &filer_pb.Entry{Name: "v_m1", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("m1"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				}}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "dir/",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(entry),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			left := fake.entries["/buckets/b/dir"]
+			require.Equal(t, tc.object, left != nil && left.IsDirectoryKeyObject())
+			if tc.mime == "" {
+				require.Len(t, fake.entries, 1, "no delete marker is written")
+			}
+		})
+	}
+}
+
 // A timed-out attempt can still be running when its retry writes the marker;
 // the stale attempt's commit then finds the pointer moved and adds no second one.
 func TestLifecycleDelete_OverlappingAttemptWritesOneMarker(t *testing.T) {

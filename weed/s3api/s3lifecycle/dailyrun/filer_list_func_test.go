@@ -167,6 +167,25 @@ func TestFilerListFunc_RecursesIntoSubdirs(t *testing.T) {
 	assert.Equal(t, []string{"logs/2026/b.log", "logs/a.log", "root.txt"}, paths)
 }
 
+func TestFilerListFunc_ListsFolderObjects(t *testing.T) {
+	// PutObject keeps the object "dir/" in the directory itself. A plain
+	// directory, as a mount or the filer makes it, is no object.
+	mtime := time.Now().Add(-7 * 24 * time.Hour)
+	folder := dir("dir")
+	folder.Attributes.Mime = s3_constants.FolderMimeType
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt":       {folder, dir("plain")},
+		"/buckets/bkt/dir":   {file("f", mtime, 1)},
+		"/buckets/bkt/plain": {file("g", mtime, 1)},
+	}}
+	var paths []string
+	require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{"dir/f", "dir/", "plain/g"}, paths)
+}
+
 func TestFilerListFunc_MPUInitEmitsWithDestKey(t *testing.T) {
 	// .uploads/<id>/ with ExtMultipartObjectKey is the MPU init record.
 	// One Entry per init, IsMPUInit=true, DestKey = the user's path.

@@ -62,6 +62,25 @@ func TestRouteMissingBucketNoMatches(t *testing.T) {
 	}
 }
 
+// The object "dir/" is kept in the directory itself; a plain directory is none.
+func TestRouteFolderObject(t *testing.T) {
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
+	snap := compileWith(rule, activatedPrior(rule))
+
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	ev := eventCreate("bk", "logs/dir", old.Unix(), 0, old.UnixNano())
+	ev.NewEntry.IsDirectory = true
+	ev.NewEntry.Attributes.Mime = "httpd/unix-directory"
+	if got := Route(context.Background(), snap, ev, now, nil); len(got) != 1 || got[0].ObjectKey != "logs/dir/" {
+		t.Fatalf("want logs/dir/ expired, got %v", got)
+	}
+	ev.NewEntry.Attributes.Mime = ""
+	if got := Route(context.Background(), snap, ev, now, nil); len(got) != 0 {
+		t.Fatalf("a plain directory must stay, got %v", got)
+	}
+}
+
 func TestRouteInactiveSkipped(t *testing.T) {
 	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
 	// PriorStates omitted => BootstrapComplete=false => action stays inactive.
