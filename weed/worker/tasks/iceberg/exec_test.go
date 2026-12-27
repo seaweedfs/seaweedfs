@@ -1005,8 +1005,17 @@ func TestExpireSnapshotsRejectsPlanWhenAManifestListChanges(t *testing.T) {
 }
 
 func TestExpireSnapshotsDeletesOnlyForTheCommittedRegistration(t *testing.T) {
-	for _, registeredAgain := range []bool{false, true} {
-		t.Run(fmt.Sprintf("registeredAgain=%v", registeredAgain), func(t *testing.T) {
+	for _, tc := range []struct {
+		change   string
+		wantErr  error
+		wantKept bool
+	}{
+		{change: "none"},
+		{change: "registered again before the commit", wantErr: errStalePlan, wantKept: true},
+		{change: "registered again after the commit", wantKept: true},
+		{change: "dropped after the commit", wantKept: true},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
 			fs, client := startFakeFiler(t)
 			now := time.Now().Add(-10 * time.Second).UnixMilli()
 			setup := tableSetup{
@@ -1036,28 +1045,42 @@ func TestExpireSnapshotsDeletesOnlyForTheCommittedRegistration(t *testing.T) {
 			}
 			setCreatedAt(fs, "2026-01-01T00:00:00Z")
 
-			var committed, replaced bool
+			var committed bool
 			fs.beforeUpdate = func(_ *fakeFilerServer, req *filer_pb.UpdateEntryRequest) error {
 				committed = req.Entry.Name == setup.TableName
 				return nil
 			}
+			lookups, changed := 0, false
 			fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
-				if registeredAgain && committed && !replaced && req.Name == setup.TableName {
-					replaced = true
+				if req.Name != setup.TableName || changed {
+					return
+				}
+				lookups++
+				switch {
+				case tc.change == "registered again before the commit" && lookups == 2,
+					tc.change == "registered again after the commit" && committed:
+					changed = true
 					setCreatedAt(f, "2026-02-01T00:00:00Z")
+				case tc.change == "dropped after the commit" && committed:
+					changed = true
+					f.mu.Lock()
+					delete(f.entries[nsPath], setup.TableName)
+					f.mu.Unlock()
 				}
 			}
 
 			config := Config{SnapshotRetentionMs: hoursToMs(0), MaxSnapshotsToKeep: 1, MaxCommitRetries: 1, Operations: "expire_snapshots"}
-			if _, _, err := NewHandler(nil).expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config); err != nil {
-				t.Fatalf("expireSnapshots: %v", err)
-			}
-			if !committed {
-				t.Fatal("the expiration was not committed")
+			_, _, err := NewHandler(nil).expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || committed {
+					t.Fatalf("expireSnapshots() error = %v, committed = %v, want %v and no commit", err, committed, tc.wantErr)
+				}
+			} else if err != nil || !committed {
+				t.Fatalf("expireSnapshots() error = %v, committed = %v", err, committed)
 			}
 			dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
-			if kept := fs.getEntry(dataDir, "snap-1-data.parquet") != nil; kept != registeredAgain {
-				t.Errorf("expired snapshot's data file kept = %v, want %v", kept, registeredAgain)
+			if kept := fs.getEntry(dataDir, "snap-1-data.parquet") != nil; kept != tc.wantKept {
+				t.Errorf("expired snapshot's data file kept = %v, want %v", kept, tc.wantKept)
 			}
 		})
 	}
