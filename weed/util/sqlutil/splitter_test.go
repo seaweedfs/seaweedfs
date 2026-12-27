@@ -43,8 +43,8 @@ func TestSplitStatements(t *testing.T) {
 		},
 		{
 			name:     "Dollar-quoted strings",
-			input:    "SELECT $$ E'abc\\'$$; SELECT $t$a;b$$c$t$ FROM users; SELECT $1; SELECT 2",
-			expected: []string{"SELECT $$ E'abc\\'$$", "SELECT $t$a;b$$c$t$ FROM users", "SELECT $1", "SELECT 2"},
+			input:    "SELECT $$ E'abc\\'$$; SELECT $t$a;b$$c$t$ FROM users; SELECT $1; SELECT $\u0661$a;b$\u0661$; SELECT 2",
+			expected: []string{"SELECT $$ E'abc\\'$$", "SELECT $t$a;b$$c$t$ FROM users", "SELECT $1", "SELECT $\u0661$a;b$\u0661$", "SELECT 2"},
 		},
 		{
 			name:     "Escaped quotes in identifiers",

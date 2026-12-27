@@ -181,7 +181,7 @@ func dollarTagEnd(runes []rune, i int) int {
 		if r == '$' {
 			return j
 		}
-		if !isIdentifierRune(r) || (j == i+1 && unicode.IsDigit(r)) {
+		if !isIdentifierRune(r) || (j == i+1 && r >= '0' && r <= '9') {
 			return -1
 		}
 	}
