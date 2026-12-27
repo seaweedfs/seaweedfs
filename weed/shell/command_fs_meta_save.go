@@ -3,6 +3,7 @@ package shell
 import (
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -78,34 +79,99 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	var dst io.Writer
-
-	f, openErr := os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if openErr != nil {
-		return fmt.Errorf("failed to create file %s: %v", fileName, openErr)
-	}
-	defer f.Close()
-
-	dst = f
-
-	if strings.HasSuffix(fileName, ".gz") || strings.HasSuffix(fileName, ".gzip") {
-		gw := gzip.NewWriter(dst)
-		defer func() {
-			err1 := gw.Close()
-			if err == nil {
-				err = err1
-			}
-		}()
-
-		dst = gw
-	}
-
 	var cipherKey util.CipherKey
 	if *isObfuscate {
 		cipherKey = util.GenCipherKey()
 	}
 
-	err = doTraverseBfsAndSaving(commandEnv, writer, path, *verbose, true, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
+	err = saveMetaFile(fileName, func(dst io.Writer) error {
+		return writeMetaEntries(commandEnv, writer, path, *verbose, cipherKey, dst)
+	})
+	if err != nil {
+		return fmt.Errorf("save metadata to %s: %w", fileName, err)
+	}
+	fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.FilerAddress().ToHttpAddress(), path, fileName)
+	return nil
+}
+
+// saveMetaFile publishes a regular file only after all buffered data and the
+// file itself have been closed successfully.
+func saveMetaFile(name string, write func(io.Writer) error) error {
+	info, err := os.Lstat(name)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := openMetaOutput(name, info)
+	if err != nil {
+		return err
+	}
+	staged := f.Name() != name
+	if staged {
+		defer os.Remove(f.Name())
+	}
+
+	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gzip") {
+		gw := gzip.NewWriter(f)
+		err = errors.Join(write(gw), gw.Close())
+	} else {
+		err = write(f)
+	}
+	if err == nil && staged && info != nil {
+		err = preserveMetaPermissions(f, info)
+	}
+	if err := errors.Join(err, f.Close()); err != nil || !staged {
+		return err
+	}
+	return os.Rename(f.Name(), name)
+}
+
+func openMetaOutput(name string, info os.FileInfo) (*os.File, error) {
+	// Replacing a link or device would detach the path from its destination.
+	if info != nil && !info.Mode().IsRegular() {
+		return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	}
+	mode := os.FileMode(0644)
+	if info != nil {
+		// Check write access before replacing an existing backup.
+		old, err := os.OpenFile(name, os.O_WRONLY, 0)
+		if err != nil {
+			return nil, err
+		}
+		linked, err := metaFileHasLinks(old, info)
+		if err == nil && linked {
+			err = old.Truncate(0)
+			if err == nil {
+				return old, nil
+			}
+		}
+		if err := errors.Join(err, old.Close()); err != nil {
+			return nil, err
+		}
+		// Keep the replacement private until it has the original owner and group.
+		mode = 0600
+	}
+
+	dir, _ := filepath.Split(name)
+	return os.OpenFile(dir+".fs.meta.save-"+rand.Text(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+}
+
+func preserveMetaPermissions(f *os.File, original os.FileInfo) error {
+	current, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	uid, gid := util.GetFileUidGid(original)
+	currentUID, currentGID := util.GetFileUidGid(current)
+	if uid != currentUID || gid != currentGID {
+		if err := f.Chown(int(uid), int(gid)); err != nil {
+			return err
+		}
+	}
+	return f.Chmod(original.Mode().Perm())
+}
+
+func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, verbose bool, cipherKey util.CipherKey, dst io.Writer) error {
+	return doTraverseBfsAndSaving(commandEnv, writer, path, verbose, true, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 		if !entry.Entry.IsDirectory {
 			ext := filepath.Ext(entry.Entry.Name)
 			if encrypted, encErr := util.Encrypt([]byte(entry.Entry.Name), cipherKey); encErr == nil {
@@ -141,13 +207,6 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 		return nil
 	})
-
-	if err == nil {
-		fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.FilerAddress().ToHttpAddress(), path, fileName)
-	}
-
-	return err
-
 }
 
 // skipSystemLog excludes the metadata-log subtree (SystemLogDir) from the
@@ -282,10 +341,19 @@ func doTraverseSnapshotAndSaving(filerClient filer_pb.FilerClient, writer io.Wri
 	return used, err
 }
 
-func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, forMetaSave bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	e, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path))
+	if getErr != nil && !errors.Is(getErr, filer_pb.ErrNotFound) {
+		// A backup missing the starting directory would be incomplete.
+		if forMetaSave {
+			return fmt.Errorf("get entry %s: %w", path, getErr)
+		}
+		fmt.Fprintf(writer, "failed to get entry %s: %v\n", path, getErr)
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -305,13 +373,8 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	var firstErr error
 	var hasErr atomic.Bool
 
-	// also save the directory itself (path) if it exists in the filer
-	if e, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path)); getErr != nil {
-		// Entry not found is expected and can be ignored; log other errors.
-		if !errors.Is(getErr, filer_pb.ErrNotFound) {
-			fmt.Fprintf(writer, "failed to get entry %s: %v\n", path, getErr)
-		}
-	} else if e != nil {
+	// Also save the directory itself if it exists in the filer.
+	if getErr == nil && e != nil {
 		parentDir, _ := util.FullPath(path).DirAndName()
 		protoMessage := &filer_pb.FullEntry{
 			Dir:   parentDir,
@@ -340,7 +403,7 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	systemLogChildPrefix := filer.SystemLogDir + "/"
 	err := filer_pb.TraverseBfs(ctx, filerClient, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
-		if skipSystemLog {
+		if forMetaSave {
 			parent := string(parentPath)
 			if parent == filer.SystemLogDir || strings.HasPrefix(parent, systemLogChildPrefix) {
 				return nil
