@@ -2,7 +2,9 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -10,7 +12,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -33,12 +38,15 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 	}
 	master.move(home.option.Host, other.option.Host)
 	for _, fs := range filers {
+		// the name is too short for a bucket that is made on the way
+		require.NoError(t, fs.filer.Store.InsertEntry(t.Context(), &filer.Entry{FullPath: "/buckets/b", Attr: filer.Attr{Mode: os.ModeDir | 0o755}}))
 		fs.startBucketLease(fs.masterCtx)
 		go fs.followBucketOwners(fs.masterCtx)
 		go fs.keepBucketCopies(fs.masterCtx)
 		go fs.keepBucketDeletions(fs.masterCtx)
 	}
 	require.NoError(t, create(home, "first"))
+	require.NoError(t, create(home, "old"))
 	require.Eventually(t, func() bool { return master.isUpToDate(other) }, 20*time.Second, 20*time.Millisecond)
 	owner := func() string {
 		master.mu.Lock()
@@ -66,9 +74,9 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 			}
 		}()
 	}
-	// two began before and do not end in time
+	// these began before and do not end in time
 	started, release := make(chan struct{}), make(chan struct{})
-	slow := make(chan error, 2)
+	slow := make(chan error, 4)
 	go func() {
 		_, err := home.bucketUnary(t.Context(), &filer_pb.DeleteEntryRequest{Directory: "/buckets/b", Name: "first"}, &grpc.UnaryServerInfo{FullMethod: filer_pb.SeaweedFiler_DeleteEntry_FullMethodName}, func(ctx context.Context, req any) (any, error) {
 			started <- struct{}{}
@@ -86,16 +94,49 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 		})
 		slow <- err
 	}()
-	<-started
-	<-started
+	go func() {
+		rename := &renameRequestStream{ctx: t.Context(), req: &filer_pb.StreamRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "old", NewDirectory: "/buckets/b", NewName: "new"}}
+		slow <- home.bucketStream(nil, rename, &grpc.StreamServerInfo{FullMethod: filer_pb.SeaweedFiler_StreamRenameEntry_FullMethodName}, func(_ any, stream grpc.ServerStream) error {
+			req := &filer_pb.StreamRenameEntryRequest{}
+			if err := stream.RecvMsg(req); err != nil {
+				return err
+			}
+			started <- struct{}{}
+			<-release
+			typed := &grpc.GenericServerStream[filer_pb.StreamRenameEntryRequest, filer_pb.StreamRenameEntryResponse]{ServerStream: stream}
+			if err := sendRenameKeepAlive(typed); err != nil {
+				return err
+			}
+			return home.StreamRenameEntry(req, typed)
+		})
+	}()
+	go func() {
+		put := func(name string) *filer_pb.ObjectMutation {
+			return &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: "/buckets/b", Entry: &filer_pb.Entry{Name: name, Attributes: raceFileAttributes()}}
+		}
+		request := &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/put1", RequestId: "slow", Mutations: []*filer_pb.ObjectMutation{put("put1"), put("put2")}}
+		resp, err := home.bucketUnary(t.Context(), request, &grpc.UnaryServerInfo{FullMethod: filer_pb.SeaweedFiler_ObjectTransaction_FullMethodName}, func(ctx context.Context, req any) (any, error) {
+			started <- struct{}{}
+			<-release
+			return home.ObjectTransaction(ctx, req.(*filer_pb.ObjectTransactionRequest))
+		})
+		if err == nil && resp.(*filer_pb.ObjectTransactionResponse).Error != "" {
+			err = errors.New(resp.(*filer_pb.ObjectTransactionResponse).Error)
+		}
+		slow <- err
+	}()
+	for range cap(slow) {
+		<-started
+	}
 
 	began := time.Now()
 	require.NoError(t, home.handOver(t.Context(), "b", other.option.Host, string(home.option.Host)))
 	require.Greater(t, time.Since(began), handoverRunningWait)
 	require.Equal(t, string(other.option.Host), owner())
 	close(release)
-	require.NoError(t, <-slow)
-	require.NoError(t, <-slow)
+	for range cap(slow) {
+		require.NoError(t, <-slow)
+	}
 
 	go other.returnBuckets(other.masterCtx)
 	require.Eventually(t, func() bool { return owner() == string(home.option.Host) }, 20*time.Second, 20*time.Millisecond)
@@ -115,10 +156,14 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 			require.NoError(t, err, "%s of %v, at the other filer: %v", name, written, otherErr)
 		}
 	}
-	_, err := home.filer.Store.FindEntry(t.Context(), "/buckets/b/slow")
-	require.NoError(t, err)
-	_, err = home.filer.Store.FindEntry(t.Context(), "/buckets/b/first")
-	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	for _, name := range []string{"slow", "new", "put1", "put2"} {
+		_, err := home.filer.Store.FindEntry(t.Context(), util.FullPath("/buckets/b").Child(name))
+		require.NoError(t, err, name)
+	}
+	for _, name := range []string{"first", "old"} {
+		_, err := home.filer.Store.FindEntry(t.Context(), util.FullPath("/buckets/b").Child(name))
+		require.ErrorIs(t, err, filer_pb.ErrNotFound, name)
+	}
 	require.Eventually(t, func() bool { return len(bucketContents(t, other)) == len(want) }, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, want, bucketContents(t, other))
 	for _, fs := range filers {
@@ -135,6 +180,22 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, home.handOver(spent, "b", other.option.Host, ""), context.Canceled)
 	require.NoError(t, create(home, "still served"))
+}
+
+type renameRequestStream struct {
+	grpc.ServerStream
+	ctx context.Context
+	req *filer_pb.StreamRenameEntryRequest
+}
+
+func (s *renameRequestStream) Context() context.Context     { return s.ctx }
+func (s *renameRequestStream) SetHeader(metadata.MD) error  { return nil }
+func (s *renameRequestStream) SendHeader(metadata.MD) error { return nil }
+func (s *renameRequestStream) SetTrailer(metadata.MD)       {}
+func (s *renameRequestStream) SendMsg(any) error            { return nil }
+func (s *renameRequestStream) RecvMsg(m any) error {
+	proto.Merge(m.(proto.Message), s.req)
+	return nil
 }
 
 func TestBucketGoesToACopyThatFollows(t *testing.T) {
