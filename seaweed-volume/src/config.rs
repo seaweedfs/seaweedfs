@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 
-use crate::security::tls::TlsPolicy;
+use crate::security::tls::{GrpcServerAuthPolicy, TlsPolicy};
 use crate::storage::dat_read_mode::DatReadMode;
 
 /// How this module reads the environment.
@@ -358,6 +358,8 @@ pub struct VolumeServerConfig {
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
     pub grpc_health_check_common_names: Vec<String>,
+    /// The servers accepted when dialing out, from [grpc.volume] and [grpc].
+    pub grpc_server_auth: GrpcServerAuthPolicy,
     pub tls_policy: TlsPolicy,
     /// Path to security.toml — stored for SIGHUP reload.
     pub security_file: String,
@@ -1103,6 +1105,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         grpc_allowed_wildcard_domain: sec.grpc_allowed_wildcard_domain,
         grpc_volume_allowed_common_names: sec.grpc_volume_allowed_common_names,
         grpc_health_check_common_names: sec.grpc_health_check_common_names,
+        grpc_server_auth: sec.grpc_volume_server_auth.or(sec.grpc_server_auth),
         tls_policy: sec.tls_policy,
         security_file: cli.security_file,
         allow_untrusted_remote_endpoints: cli.allow_untrusted_remote_endpoints,
@@ -1143,6 +1146,8 @@ pub struct SecurityConfig {
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
     pub grpc_health_check_common_names: Vec<String>,
+    pub grpc_server_auth: GrpcServerAuthPolicy,
+    pub grpc_volume_server_auth: GrpcServerAuthPolicy,
     pub tls_policy: TlsPolicy,
     pub access_ui: bool,
     /// The file was read; otherwise only defaults and WEED_ overrides are set.
@@ -1270,6 +1275,13 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     let flag = |name: &str| text(name).parse().unwrap_or(false);
     let expires =
         |name: &str, default: i64| setting(name).map_or(0, |v| v.parse().unwrap_or(default));
+    let server_auth = |section: &str| GrpcServerAuthPolicy {
+        verify_host: flag(&format!("{section}.verify_server_host")),
+        allowed_common_names: parse_common_names(&text(&format!(
+            "{section}.allowed_server_commonNames"
+        ))),
+        allowed_wildcard_domain: text(&format!("{section}.allowed_server_wildcard_domain")),
+    };
 
     let mut cfg = SecurityConfig {
         jwt_signing_key: text("jwt.signing.key").into_bytes(),
@@ -1285,6 +1297,8 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         grpc_ca_file: text("grpc.ca"),
         grpc_allowed_wildcard_domain: text("grpc.allowed_wildcard_domain"),
         grpc_health_check_common_names: parse_common_names(&text("grpc.health_check_commonNames")),
+        grpc_server_auth: server_auth("grpc"),
+        grpc_volume_server_auth: server_auth("grpc.volume"),
         https_cert_file: text("https.volume.cert"),
         https_key_file: text("https.volume.key"),
         https_ca_file: text("https.volume.ca"),
@@ -1577,6 +1591,20 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
     }
     if let Some(v) = env_string(env, "WEED_GRPC_HEALTH_CHECK_COMMONNAMES") {
         cfg.grpc_health_check_common_names = parse_common_names(&v);
+    }
+    for (section, auth) in [
+        ("WEED_GRPC", &mut cfg.grpc_server_auth),
+        ("WEED_GRPC_VOLUME", &mut cfg.grpc_volume_server_auth),
+    ] {
+        if let Some(v) = env_string(env, &format!("{section}_VERIFY_SERVER_HOST")) {
+            auth.verify_host = v == "true" || v == "1";
+        }
+        if let Some(v) = env_string(env, &format!("{section}_ALLOWED_SERVER_COMMONNAMES")) {
+            auth.allowed_common_names = parse_common_names(&v);
+        }
+        if let Some(v) = env_string(env, &format!("{section}_ALLOWED_SERVER_WILDCARD_DOMAIN")) {
+            auth.allowed_wildcard_domain = v;
+        }
     }
     if let Some(v) = env_string(env, "WEED_TLS_MIN_VERSION") {
         cfg.tls_policy.min_version = v;
@@ -2452,6 +2480,36 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
         assert_eq!(
             cfg.tls_policy.cipher_suites,
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        );
+    }
+
+    #[test]
+    fn test_grpc_server_auth_of_the_component_comes_first() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            "[grpc]\nverify_server_host = true\n\
+             allowed_server_commonNames = \"master01.dev, volume01.dev\"\n\
+             allowed_server_wildcard_domain = \".dev\"\n\
+             [grpc.volume]\nallowed_server_commonNames = \"master02.dev\"\n",
+        )
+        .unwrap();
+        let auth = |vars: &[(&str, &str)]| {
+            let sec = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(vars));
+            sec.grpc_volume_server_auth.or(sec.grpc_server_auth)
+        };
+        let want = |names: &[&str], domain: &str| GrpcServerAuthPolicy {
+            verify_host: true,
+            allowed_common_names: names.iter().map(|name| name.to_string()).collect(),
+            allowed_wildcard_domain: domain.to_string(),
+        };
+        assert_eq!(auth(&[]), want(&["master02.dev"], ".dev"));
+        assert_eq!(
+            auth(&[
+                ("WEED_GRPC_VOLUME_ALLOWED_SERVER_COMMONNAMES", "a.dev,b.dev"),
+                ("WEED_GRPC_ALLOWED_SERVER_WILDCARD_DOMAIN", ".prod"),
+            ]),
+            want(&["a.dev", "b.dev"], ".prod")
         );
     }
 
