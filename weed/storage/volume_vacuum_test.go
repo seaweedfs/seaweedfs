@@ -261,9 +261,9 @@ func TestCommitCompactKeepsEmptyNeedleWrittenDuringCompaction(t *testing.T) {
 	}
 }
 
-// A commit that looked the volume up just before it was unloaded must not swap
-// the files: they can belong to another mount of the volume by then.
-func TestCommitCompactRefusesAClosedVolume(t *testing.T) {
+// A commit or a cleanup that looked the volume up just before it was unloaded
+// must leave the files alone: another mount of the volume may use them by then.
+func TestVacuumStepsRefuseAClosedVolume(t *testing.T) {
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
@@ -275,17 +275,24 @@ func TestCommitCompactRefusesAClosedVolume(t *testing.T) {
 	if err := v.CompactByIndex(nil); err != nil {
 		t.Fatalf("compact: %v", err)
 	}
-	before, err := os.Stat(v.FileName(".dat"))
-	if err != nil {
-		t.Fatal(err)
+	before := map[string]os.FileInfo{}
+	for _, ext := range []string{".dat", ".idx", ".cpd", ".cpx"} {
+		if before[ext], err = os.Stat(v.FileName(ext)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	v.Close()
 
+	if err := v.cleanupCompact(); !errors.Is(err, ErrVolumeNotFound) {
+		t.Errorf("cleanup on a closed volume returned %v", err)
+	}
 	if err := v.CommitCompact(); !errors.Is(err, ErrVolumeNotFound) {
 		t.Errorf("commit on a closed volume returned %v", err)
 	}
-	if after, err := os.Stat(v.FileName(".dat")); err != nil || !os.SameFile(before, after) {
-		t.Errorf("the .dat was replaced (%v)", err)
+	for ext, was := range before {
+		if is, err := os.Stat(v.FileName(ext)); err != nil || !os.SameFile(was, is) {
+			t.Errorf("the %s was replaced or removed (%v)", ext, err)
+		}
 	}
 	if v.DataBackend != nil {
 		v.DataBackend.Close()

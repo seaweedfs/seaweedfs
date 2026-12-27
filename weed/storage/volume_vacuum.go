@@ -253,6 +253,16 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 	return v.copyDataBasedOnIndexFile(opts)
 }
 
+// checkStillMounted refuses a step of a compaction on a volume that was unloaded
+// after the caller looked it up: another mount of it may use the files by then.
+// Callers hold the locks doClose needs.
+func (v *Volume) checkStillMounted(step string) error {
+	if v.closed.Load() {
+		return fmt.Errorf("volume %d was closed before the %s of its compaction: %w", v.Id, step, ErrVolumeNotFound)
+	}
+	return nil
+}
+
 func (v *Volume) CommitCompact() error {
 	if v.MemoryMapMaxSizeMb != 0 { //it makes no sense to compact in memory
 		return nil
@@ -272,10 +282,8 @@ func (v *Volume) CommitCompact() error {
 	defer releaseStatus()
 
 	glog.V(3).Infof("Got volume %d committing lock...", v.Id)
-	// The volume can have been unloaded since the caller looked it up, and its
-	// files be in use by another mount of it.
-	if v.closed.Load() {
-		return fmt.Errorf("volume %d was closed before the commit of its compaction: %w", v.Id, ErrVolumeNotFound)
+	if err := v.checkStillMounted("commit"); err != nil {
+		return err
 	}
 	if v.HasRemoteFile() {
 		// The volume was tiered after the copy started: the reload would read
@@ -594,6 +602,9 @@ func (v *Volume) cleanupCompact() error {
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
+	if err := v.checkStillMounted("cleanup"); err != nil {
+		return err
+	}
 	if util.FileExists(v.FileName(".cpc")) {
 		return fmt.Errorf("volume %d: refusing cleanup while commit marker present", v.Id)
 	}
