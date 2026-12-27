@@ -175,3 +175,40 @@ func TestLocalSinkWritesSymlinks(t *testing.T) {
 		t.Fatalf("link target = %q, %v, want it untouched", got, err)
 	}
 }
+
+func TestLocalSinkFolderReplacesLink(t *testing.T) {
+	sink := &LocalSink{}
+	sink.initialize(t.TempDir(), false)
+	sink.SetSourceFiler(&source.FilerSource{})
+
+	model := filepath.Join(sink.Dir, "run-005", "model")
+	if err := os.MkdirAll(filepath.Dir(model), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(model, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	latest := filepath.Join(sink.Dir, "latest")
+	if err := os.Symlink("run-005", latest); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+
+	// the source removed the link and made a folder; the backup kept the link
+	folder := &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	if err := sink.CreateEntry(latest, folder, nil); err != nil {
+		t.Fatal(err)
+	}
+	file := &filer_pb.Entry{Content: []byte("new"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	if err := sink.CreateEntry(filepath.Join(latest, "model"), file, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(latest); err != nil || !info.IsDir() {
+		t.Fatalf("latest = %v, %v, want a folder", info, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(latest, "model")); err != nil || string(got) != "new" {
+		t.Fatalf("latest/model = %q, %v, want %q", got, err, "new")
+	}
+	if got, err := os.ReadFile(model); err != nil || string(got) != "old" {
+		t.Fatalf("run-005/model = %q, %v, want it untouched", got, err)
+	}
+}

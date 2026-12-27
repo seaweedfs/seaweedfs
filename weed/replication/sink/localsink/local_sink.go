@@ -224,7 +224,10 @@ func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullP
 
 func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renameSource util.FullPath) error {
 	key = sanitizeFsKey(key)
-	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
+	if entry.IsDirectory {
+		return localsink.replaceLinkWithDir(key)
+	}
+	if localsink.isMultiPartEntry(key) {
 		return nil
 	}
 	rel, ok := localsink.isInsideDir(key)
@@ -338,6 +341,35 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 		return err
 	}
 
+	return nil
+}
+
+// replaceLinkWithDir makes a folder where the backup holds a link. A link the
+// source replaced with a folder stays when deletes are off, and the folder's
+// files would otherwise be written where the link points.
+func (localsink *LocalSink) replaceLinkWithDir(key string) error {
+	rel, ok := localsink.isInsideDir(key)
+	if !ok || rel == "." {
+		return nil
+	}
+	root, err := os.OpenRoot(localsink.Dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rel = localsink.resolveInsideDir(rel)
+	if info, statErr := root.Lstat(rel); statErr != nil || info.Mode()&fs.ModeSymlink == 0 {
+		return nil
+	}
+	if err := root.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := root.Mkdir(rel, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
 	return nil
 }
 
