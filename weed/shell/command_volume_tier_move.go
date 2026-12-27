@@ -271,8 +271,12 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 		allLocations = filterLocationsByDataCenter(allLocations, opts.ToDataCenter)
 	}
 	keepDataNodesSorted(allLocations, opts.ToDiskType)
+	reportMaintenanceServers(writer, topologyInfo)
 	if len(allLocations) == 0 {
 		return nil, fmt.Errorf("no volume server found with disk type %s%s", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
+	}
+	if !slices.ContainsFunc(allLocations, func(l location) bool { return !l.dataNode.Maintenance }) {
+		return nil, fmt.Errorf("every volume server with disk type %s%s is in maintenance mode", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
 	}
 
 	var movedLock sync.Mutex
@@ -843,7 +847,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(ctx context.Context, 
 		var spare []location
 		for _, l := range allLocations {
 			d := l.dataNode.DiskInfos[string(toDiskType)]
-			if d != nil && d.VolumeCount < d.MaxVolumeCount && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
+			if d != nil && d.VolumeCount < d.MaxVolumeCount && !l.dataNode.Maintenance && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
 				spare = append(spare, l)
 			}
 		}

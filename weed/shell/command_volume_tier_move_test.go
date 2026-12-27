@@ -437,6 +437,17 @@ func coldNode(id string, freeSlots int64) *master_pb.DataNodeInfo {
 	}}
 }
 
+func TestTierMoveFailsWhenEveryTargetIsInMaintenance(t *testing.T) {
+	cold := coldNode("a", 10)
+	cold.Maintenance = true
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		Id: "dc1", RackInfos: []*master_pb.RackInfo{{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{cold}}},
+	}}}
+
+	_, err := MoveVolumesToTier(context.Background(), nil, io.Discard, topo, nil, TierMoveOptions{ToDiskType: types.ToDiskType("cold")})
+	require.ErrorContains(t, err, "is in maintenance mode")
+}
+
 func TestTierMoveExtraReplicaLeavesRoomForTheLastCopy(t *testing.T) {
 	rp, err := super_block.NewReplicaPlacementFromString("111")
 	require.NoError(t, err)
