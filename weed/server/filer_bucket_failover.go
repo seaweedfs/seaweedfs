@@ -102,6 +102,7 @@ func (fs *FilerServer) takeOverBuckets(ctx context.Context) {
 				delete(since, owner)
 			}
 		}
+		silent := make(map[string]bool)
 		for owner, shards := range lapsed {
 			if fs.isLeaving.Load() {
 				return
@@ -111,7 +112,7 @@ func (fs *FilerServer) takeOverBuckets(ctx context.Context) {
 			}
 			isPatient := time.Since(since[owner]) < failoverCopyWait
 			for batch := range slices.Chunk(shards, failoverBatch) {
-				fs.takeOver(ctx, batch, isPatient)
+				fs.takeOver(ctx, batch, isPatient, silent)
 			}
 			if err := fs.renewBucketLease(ctx); err != nil {
 				glog.V(1).Infof("renew bucket lease: %v", err)
@@ -121,12 +122,15 @@ func (fs *FilerServer) takeOverBuckets(ctx context.Context) {
 }
 
 // takeOver leaves alone what another copy should take, and while it isPatient
-// also what a copy that does not answer may have more of.
-func (fs *FilerServer) takeOver(ctx context.Context, shards []*master_pb.BucketShard, isPatient bool) {
+// also what a copy that does not answer may have more of. The copies in silent
+// are not asked, and those that do not answer are added.
+func (fs *FilerServer) takeOver(ctx context.Context, shards []*master_pb.BucketShard, isPatient bool, silent map[string]bool) {
 	asks := make(map[string][]string)
 	for _, shard := range shards {
 		for _, copied := range shard.UpToDate {
-			asks[copied] = append(asks[copied], shard.Bucket)
+			if !silent[copied] {
+				asks[copied] = append(asks[copied], shard.Bucket)
+			}
 		}
 	}
 	var mu sync.Mutex
@@ -149,12 +153,13 @@ func (fs *FilerServer) takeOver(ctx context.Context, shards []*master_pb.BucketS
 					return err
 				})
 			}
-			if err != nil {
-				glog.V(0).Infof("ask %s for its copies of %d buckets: %v", copied, len(buckets), err)
-				return
-			}
 			mu.Lock()
 			defer mu.Unlock()
+			if err != nil {
+				glog.V(0).Infof("ask %s for its copies of %d buckets: %v", copied, len(buckets), err)
+				silent[copied] = true
+				return
+			}
 			answers[copied] = resp.Last
 			if resp.Last == nil {
 				answers[copied] = map[string]*filer_pb.BucketLogRecord{}
