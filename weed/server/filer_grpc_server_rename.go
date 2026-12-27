@@ -743,16 +743,10 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		return nil
 	}
 
-	// The target of the rename has passed checkRenameTarget. What a moved folder
-	// holds keeps its names, so a rule stricter than the filer does not stop the
-	// move halfway.
-	maxNameLength := fs.filer.MaxFilenameLength
-	if limit := fs.maxFileNameLength(newPath); maxNameLength != 0 && limit > maxNameLength {
-		maxNameLength = limit
-	}
-	if newPath.IsLongerFileName(maxNameLength) {
-		return filer_pb.ErrEntryNameTooLong
-	}
+	// The target of the rename has passed checkRenameTarget, and what a moved
+	// folder holds keeps names the filer took once, so no name limit applies
+	// here: one would stop the move halfway.
+	const maxNameLength = 0
 
 	sourceEntry := entry.ShallowClone()
 	sourceEntry.FullPath = oldPath

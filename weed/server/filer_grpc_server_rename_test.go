@@ -868,6 +868,7 @@ func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
 		{"a longer name than the filer allows", "/open/a", "/open/a-name-of-24-characters", filer_pb.ErrEntryNameTooLong},
 		{"a name only the rule allows", "/open/a", "/long/a-name-of-24-characters", nil},
 		{"a folder with a longer name in it", "/open/dir", "/short/dir", nil},
+		{"a folder holding a name only its rule allows", "/long/dir", "/open/moved", nil},
 	}
 	renames := map[string]func(*FilerServer, util.FullPath, util.FullPath) error{
 		"atomic": func(fs *FilerServer, from, to util.FullPath) error {
@@ -886,12 +887,13 @@ func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(kind+" "+tc.name, func(t *testing.T) {
 				store := newRenameTestStore()
-				for i, dir := range []string{"/open", "/open/dir", "/frozen", "/short", "/long"} {
+				for i, dir := range []string{"/open", "/open/dir", "/frozen", "/short", "/long", "/long/dir"} {
 					store.entries[dir] = newDirectoryEntry(dir, uint64(10+i))
 				}
 				store.entries["/open/a"] = newFileEntry("/open/a", 101)
 				store.entries["/open/dir/a-long-name"] = newFileEntry("/open/dir/a-long-name", 103)
 				store.entries["/frozen/kept"] = newFileEntry("/frozen/kept", 102)
+				store.entries["/long/dir/a-name-of-24-characters"] = newFileEntry("/long/dir/a-name-of-24-characters", 104)
 				swapNotificationQueue(t, &captureQueue{})
 				fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
 				fs.filer.MaxFilenameLength = 16
