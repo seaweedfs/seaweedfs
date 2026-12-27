@@ -153,6 +153,8 @@ type Config struct {
 	// SpatialOpenPartitionGrace has passed (spatial_open.go).
 	SpatialHoldOpenPartitions bool
 	SpatialOpenPartitionGrace time.Duration
+	// registration is the CreatedAt of the table record the job planned for
+	registration *time.Time
 }
 
 // ParseConfig extracts an iceberg maintenance Config from plugin config values.

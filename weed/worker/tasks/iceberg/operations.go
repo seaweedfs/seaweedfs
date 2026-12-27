@@ -23,6 +23,17 @@ import (
 // advanced since planning. The caller should not retry the same plan.
 var errStalePlan = errors.New("stale plan: table head changed since planning")
 
+// bindRegistration ties config to the registration state was read from; a
+// state of another registration is a stale plan.
+func (c *Config) bindRegistration(state *tableState) error {
+	if c.registration == nil {
+		c.registration = &state.CreatedAt
+	} else if !state.CreatedAt.Equal(*c.registration) {
+		return fmt.Errorf("%w: table registered again", errStalePlan)
+	}
+	return nil
+}
+
 // errMetadataVersionConflict is returned when the xattr update detects a
 // concurrent metadata version change (compare-and-swap failure).
 var errMetadataVersionConflict = errors.New("metadata version conflict")
@@ -48,6 +59,9 @@ func (h *Handler) expireSnapshots(
 	state, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
+	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
 	}
 	meta, dataPath := state.Metadata, state.DataPath
 
@@ -103,7 +117,7 @@ func (h *Handler) expireSnapshots(
 	}
 
 	// Use MetadataBuilder to remove snapshots and create new metadata
-	err = h.commitWithOptions(ctx, filerClient, bucketName, tablePath, state.MetadataFileName, config, commitOptions{createdAt: &state.CreatedAt}, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
+	err = h.commitWithRetry(ctx, filerClient, bucketName, tablePath, state.MetadataFileName, config, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
 		// Guard: verify table head hasn't changed since we planned
 		cs := currentMeta.CurrentSnapshot()
 		if (cs == nil) != (currentSnapID == 0) || (cs != nil && cs.SnapshotID != currentSnapID) {
@@ -725,9 +739,6 @@ type commitOptions struct {
 	// catalog changes the catalog entry in the same write as the metadata
 	// pointer; its error stops the commit
 	catalog func(entry *filer_pb.Entry) error
-	// createdAt is the registration the caller planned against; a table
-	// registered again since refuses the commit
-	createdAt *time.Time
 }
 
 // errTableLockLost is a table update the filer refused because the caller's
@@ -769,8 +780,10 @@ func (h *Handler) commitWithOptions(
 		if err != nil {
 			return fmt.Errorf("load metadata (attempt %d): %w", attempt, err)
 		}
-		if opts.createdAt != nil && !state.CreatedAt.Equal(*opts.createdAt) {
-			return errStalePlan
+		if config.registration != nil {
+			if err := config.bindRegistration(state); err != nil {
+				return err
+			}
 		}
 		meta, metaFileName, dataPath := state.Metadata, state.MetadataFileName, state.DataPath
 

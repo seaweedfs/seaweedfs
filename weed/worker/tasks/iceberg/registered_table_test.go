@@ -3,12 +3,16 @@ package iceberg
 import (
 	"encoding/json"
 	"path"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // registerTable registers ns/reg with the catalog from the metadata file fileName, as a
@@ -177,5 +181,44 @@ func TestWorkerLogsRegisteredMetadataFile(t *testing.T) {
 	}
 	if want := "s3://" + claimTestBucket + "/ns/reg/metadata/" + fileName; len(logged) == 0 || logged[len(logged)-1] != want {
 		t.Fatalf("metadata log %v, want it to end with %s", logged, want)
+	}
+}
+
+// A job maintains the registration whose settings it read, not one registered
+// at the name before an operation starts.
+func TestMaintenanceStaysOnTheRegistrationItRead(t *testing.T) {
+	for _, op := range []string{"expire_snapshots"} {
+		t.Run(op, func(t *testing.T) {
+			f := newClaimFixture(t)
+			f.registerTable(t, "00000-a.metadata.json")
+			var replaced bool
+			sender := &stageSender{onStage: func(stage string) {
+				if stage != op || replaced {
+					return
+				}
+				replaced = true
+				if err := f.delete("reg"); err != nil {
+					t.Fatal(err)
+				}
+				f.registerTable(t, "00000-b.metadata.json")
+			}}
+			if err := NewHandler(grpc.WithTransportCredentials(insecure.NewCredentials())).Execute(t.Context(), &plugin_pb.ExecuteJobRequest{
+				Job: &plugin_pb.JobSpec{JobId: "j1", JobType: jobType, Parameters: map[string]*plugin_pb.ConfigValue{
+					"bucket_name":   stringValue(claimTestBucket),
+					"namespace":     stringValue("ns"),
+					"table_name":    stringValue("reg"),
+					"filer_address": stringValue(f.fs.Address),
+				}},
+				WorkerConfigValues: map[string]*plugin_pb.ConfigValue{"operations": stringValue(op)},
+			}, sender); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if !replaced {
+				t.Fatal("precondition: the operation did not start")
+			}
+			if c := sender.completed; c == nil || c.Success || !strings.Contains(c.ErrorMessage, errStalePlan.Error()) {
+				t.Errorf("completed = %v, want a stale plan", c)
+			}
+		})
 	}
 }
