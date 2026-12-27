@@ -117,3 +117,16 @@ func TestRunDownload(t *testing.T) {
 		})
 	}
 }
+
+func TestReadJwtSignsBaseFileId(t *testing.T) {
+	security.SetVolumeReadTokenProvider(func(_ context.Context, fid string) string { return fid })
+	t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
+	for fid, want := range map[string]string{
+		"3,01637037d6":       "3,01637037d6",
+		"3,01637037d6_1":     "3,01637037d6",
+		"3,01637037d6.jpg":   "3,01637037d6",
+		"3,01637037d6_1.jpg": "3,01637037d6",
+	} {
+		require.Equal(t, want, readJwt(fid), fid)
+	}
+}

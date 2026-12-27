@@ -123,10 +123,15 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 }
 
 // readJwt is the token for reading fileId where jwt.signing.read is set. A
-// volume server checks it against the id without its "_n" suffix.
+// volume server checks it against the id without its extension and "_n" suffix.
 func readJwt(fileId string) string {
-	baseId, _, _ := strings.Cut(fileId, "_")
-	return filer.JwtForVolumeServer(baseId)
+	if dot := strings.LastIndex(fileId, "."); dot > 0 {
+		fileId = fileId[:dot]
+	}
+	if sep := strings.LastIndex(fileId, "_"); sep > 0 {
+		fileId = fileId[:sep]
+	}
+	return filer.JwtForVolumeServer(fileId)
 }
 
 func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId string) (filename string, content []byte, e error) {
