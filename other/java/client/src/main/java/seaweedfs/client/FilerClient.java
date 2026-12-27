@@ -119,7 +119,9 @@ public class FilerClient extends FilerGrpcClient {
         String parent = dirAndName[0];
         String name = dirAndName[1];
 
-        mkdirs(parent, mode, uid, gid, userName, groupNames);
+        if (!mkdirs(parent, mode, uid, gid, userName, groupNames)) {
+            return false;
+        }
 
         try {
             if (lookupEntry(parent, name) != null) {

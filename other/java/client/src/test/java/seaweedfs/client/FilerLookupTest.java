@@ -25,6 +25,7 @@ public class FilerLookupTest {
 
     private final List<String> created = new CopyOnWriteArrayList<>();
     private volatile Status lookupStatus;
+    private volatile boolean failOnlyFirst;
     private Server filer;
     private FilerClient client;
 
@@ -42,6 +43,9 @@ public class FilerLookupTest {
             public void lookupDirectoryEntry(FilerProto.LookupDirectoryEntryRequest request,
                     StreamObserver<FilerProto.LookupDirectoryEntryResponse> observer) {
                 observer.onError(lookupStatus.asRuntimeException());
+                if (failOnlyFirst) {
+                    lookupStatus = Status.NOT_FOUND;
+                }
             }
 
             @Override
@@ -82,6 +86,10 @@ public class FilerLookupTest {
             assertFalse(client.touch("/f", 0644));
             assertFalse(client.mkdirs("/d", 0755));
         }
+        // a parent that could not be checked is not left to the filer, which would not know the mode
+        failOnlyFirst = true;
+        lookupStatus = Status.UNAVAILABLE;
+        assertFalse(client.mkdirs("/parent/child", 0755));
         assertTrue("created " + created, created.isEmpty());
     }
 }
