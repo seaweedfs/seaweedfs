@@ -341,7 +341,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	fullpath := newEntry.FullPath
 	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
 	defer unlock()
-	ctx, unlockLink, err := fs.lockLinkWrite(ctx, "CreateEntry", req.Entry.HardLinkId)
+	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "CreateEntry", req.Entry.HardLinkId, fullpath)
 	if err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
@@ -1819,7 +1819,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	lockPath := util.FullPath(fullpath)
 	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
 	defer unlock()
-	ctx, unlockLink, err := fs.lockLinkWrite(ctx, "UpdateEntry", req.Entry.HardLinkId)
+	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "UpdateEntry", req.Entry.HardLinkId, lockPath)
 	if err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}

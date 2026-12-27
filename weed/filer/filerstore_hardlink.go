@@ -137,6 +137,9 @@ func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, jo
 			return nil, err
 		}
 	}
+	if err = checkLinkHeld(ctx, entry.HardLinkId); err != nil {
+		return nil, err
+	}
 	return names, fsw.setHardLink(ctx, entry)
 }
 
@@ -688,6 +691,9 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx context.Context, hardLinkId Har
 			// the names counted here outlast a count a client left too low
 			entry.HardLinkCounter = names
 		}
+	}
+	if err = checkLinkHeld(ctx, hardLinkId); err != nil {
+		return err
 	}
 	if entry.HardLinkCounter <= 0 {
 		glog.V(4).InfofCtx(ctx, "DeleteHardLink KvDelete HardLinkId %x counter reached %d",
