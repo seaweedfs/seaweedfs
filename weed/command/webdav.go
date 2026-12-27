@@ -186,7 +186,7 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	idleTimeout := idleTimeoutSeconds(wo.idleTimeout)
 
-	listenAddress := fmt.Sprintf("%s:%d", *wo.ipBind, *wo.port)
+	listenAddress := util.JoinHostPort(*wo.ipBind, *wo.port)
 	webDavListener, err := util.NewListener(listenAddress, idleTimeout)
 	if err != nil {
 		glog.Fatalf("WebDav Server listener on %s error: %v", listenAddress, err)

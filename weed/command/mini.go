@@ -882,7 +882,7 @@ func isPortOpenOnIP(ip string, port int) bool {
 	if port <= 0 || port > 65535 {
 		return false
 	}
-	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", ip, port))
+	listener, err := net.Listen("tcp", util.JoinHostPort(ip, port))
 	if err != nil {
 		return false
 	}
