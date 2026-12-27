@@ -315,6 +315,7 @@ func (d *DB) TrimLog(before uint64, maxSize int64) error {
 		iter := d.NewIterator(slice, nil)
 		for batch.Len() < trimBatchSize && iter.Next() {
 			batch.Delete(iter.Key())
+			slice.Start = append(slices.Clone(iter.Key()), 0) // not over the deleted ones again
 		}
 		err := iter.Error()
 		iter.Release()
