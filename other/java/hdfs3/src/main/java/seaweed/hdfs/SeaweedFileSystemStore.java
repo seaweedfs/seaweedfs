@@ -160,21 +160,37 @@ public class SeaweedFileSystemStore {
 
     }
 
-    public void rename(Path source, Path destination) {
+    /** Returns whether the filer renamed source. An existing destination is not replaced. */
+    public boolean rename(Path source, Path destination) {
 
         LOG.debug("rename source: {} destination:{}", source, destination);
 
         if (source.isRoot()) {
-            return;
+            return false;
         }
 
         FilerProto.Entry entry = lookupEntry(source);
         if (entry == null) {
             LOG.warn("rename non-existing source: {}", source);
-            return;
+            return false;
         }
 
-        filerClient.mv(source.toUri().getPath(), destination.toUri().getPath());
+        return filerClient.atomicRenameEntry(getParentDirectory(source), source.getName(),
+                getParentDirectory(destination), destination.getName(), true);
+    }
+
+    /**
+     * Returns whether the closest existing path above the given one is a file. The
+     * filer would turn that file into a directory.
+     */
+    boolean isBelowFile(Path path) {
+        for (Path parent = path.getParent(); parent != null && !parent.isRoot(); parent = parent.getParent()) {
+            FilerProto.Entry entry = lookupEntry(parent);
+            if (entry != null) {
+                return !entry.getIsDirectory();
+            }
+        }
+        return false;
     }
 
     public OutputStream createFile(final Path path,
