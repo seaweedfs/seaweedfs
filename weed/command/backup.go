@@ -41,7 +41,7 @@ func init() {
 	cmdBackup.Run = runBackup // break init cycle
 	s.master = cmdBackup.Flag.String("master", "localhost:9333", "SeaweedFS master location")
 	s.server = cmdBackup.Flag.String("server", "", "SeaweedFS master location (deprecated, use -master instead)")
-	s.collection = cmdBackup.Flag.String("collection", "", "collection name")
+	s.collection = cmdBackup.Flag.String("collection", "", "collection name, default is the same with origin")
 	s.dir = cmdBackup.Flag.String("dir", ".", "directory to store volume data files")
 	s.volumeId = cmdBackup.Flag.Int("volumeId", -1, "a volume id. The volume .dat and .idx files should already exist in the dir.")
 	s.ttl = cmdBackup.Flag.String("ttl", "", `backup volume's time to live, format: 
@@ -139,15 +139,22 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 
 	ver := needle.Version(stats.Version)
 
+	// Without -collection the files are named for the volume's own collection,
+	// unless an earlier run left a copy named by the id alone.
+	collection := *s.collection
+	if collection == "" && !util.FileExists(storage.VolumeFileName(*s.dir, "", int(vid))+".dat") {
+		collection = stats.Collection
+	}
+
 	// Create or load the volume
-	if err := storage.ReconcileCompactState(*s.dir, *s.collection, vid); err != nil {
+	if err := storage.ReconcileCompactState(*s.dir, collection, vid); err != nil {
 		return fmt.Errorf("finishing an interrupted commit: %w", err), false
 	}
-	base := storage.VolumeFileName(*s.dir, *s.collection, int(vid))
+	base := storage.VolumeFileName(*s.dir, collection, int(vid))
 	if err := removeRebuildDir(base+".rebuild", filepath.Base(base)); err != nil {
 		glog.Warningf("clearing an interrupted rebuild: %v", err)
 	}
-	v, err := storage.NewVolume(*s.dir, *s.dir, *s.collection, vid, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
+	v, err := storage.NewVolume(*s.dir, *s.dir, collection, vid, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
 	if err != nil {
 		return fmt.Errorf("creating or reading volume: %w", err), false
 	}

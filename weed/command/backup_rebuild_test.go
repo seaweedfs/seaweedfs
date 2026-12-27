@@ -26,10 +26,11 @@ import (
 // or refuses the local copy when diverged.
 type backupTestVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	mu        sync.Mutex
-	dat       []byte
-	diverged  bool
-	failAfter int
+	mu         sync.Mutex
+	dat        []byte
+	diverged   bool
+	failAfter  int
+	collection string
 }
 
 func (vs *backupTestVolumeServer) set(dat []byte, diverged bool, failAfter int) {
@@ -43,6 +44,7 @@ func (vs *backupTestVolumeServer) VolumeSyncStatus(_ context.Context, req *volum
 	defer vs.mu.Unlock()
 	return &volume_server_pb.VolumeSyncStatusResponse{
 		VolumeId:    req.VolumeId,
+		Collection:  vs.collection,
 		Replication: "000",
 		Version:     uint32(needle.GetCurrentVersion()),
 		TailOffset:  uint64(len(vs.dat)),
@@ -376,4 +378,43 @@ func TestBackupClearsInterruptedScratchOnResume(t *testing.T) {
 		t.Fatalf("resumed backup: %v", err)
 	}
 	assertNoRebuildLeftovers(t, base)
+}
+
+// Without -collection the copy is named for the volume's collection, and one
+// that an earlier run named by the id alone goes on being used.
+func TestBackupNamesTheCopyForTheCollection(t *testing.T) {
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	for _, tc := range []struct {
+		name, flag, earlier, want string
+	}{
+		{"first backup", "", "", "c_1"},
+		{"earlier copy named by the id", "", "1", "1"},
+		{"collection given", "other", "", "other_1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setBackupTestFlags(t)
+			vs, address := startBackupTestVolumeServer(t)
+			dat := backupTestDat(t, 1, 3)
+			vs.set(dat, false, 0)
+			if tc.earlier != "" {
+				if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+					t.Fatalf("earlier backup: %v", err)
+				}
+			}
+			vs.collection, *s.collection = "c", tc.flag
+			if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+				t.Fatalf("backup: %v", err)
+			}
+			copies, err := filepath.Glob(filepath.Join(*s.dir, "*.dat"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(copies) != 1 || copies[0] != filepath.Join(*s.dir, tc.want+".dat") {
+				t.Fatalf("copies %v, want only %s.dat", copies, tc.want)
+			}
+			if !bytes.Equal(readBackupTestFile(t, copies[0]), dat) {
+				t.Errorf("%s.dat differs from the source", tc.want)
+			}
+		})
+	}
 }
