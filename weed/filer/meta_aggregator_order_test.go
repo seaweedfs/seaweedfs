@@ -346,6 +346,49 @@ func TestAggregatedLogIsCompleteThroughTheLowWatermark(t *testing.T) {
 	}
 }
 
+// The buckets of a dead filer have new owners, which sent its last events again.
+// Nothing waits for it, and what it brings later of these buckets is left out.
+func TestNoEventWaitsForAReplacedPeer(t *testing.T) {
+	now := time.Now()
+	heardAt, at := now.Add(-20*time.Second).UnixNano(), now.Add(-10*time.Second).UnixNano()
+	dead := &backlogPeer{through: now.Add(time.Minute).UnixNano(), backlog: []*filer_pb.SubscribeMetadataResponse{
+		deleteEvent("/buckets/taken/dir", "file", heardAt+1),
+		deleteEvent("/buckets/other", "file", heardAt+2),
+		deleteEvent("/buckets/taken", "file", now.Add(time.Minute).UnixNano()),
+	}}
+	a, b := pb.ServerAddress("a:8888"), serveTestPeer(t, dead)
+	ma := newOrderTestAggregator(t, a, b)
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.filer.DirBucketsPath = "/buckets"
+	stop := make(chan struct{})
+	ma.peerChans[b] = stop
+	ma.advancePeerWatermark(b, heardAt)
+	deliver(t, ma, a, at)
+
+	taken := map[string]bool{"taken": true}
+	if ma.DropDeadPeer(b, taken) {
+		t.Fatal("dropped a peer that answers")
+	}
+	expectAppended(t, ma, "while the peer answers")
+	ma.notePeerUnreachable(b, stop, now.UnixNano())
+	if !ma.DropDeadPeer(b, taken) {
+		t.Fatal("still waits for a peer that is gone")
+	}
+	expectAppended(t, ma, "once the buckets have new owners", at)
+	if through := ma.PeerLowWatermarkTsNs(); through != at {
+		t.Fatalf("the log is complete through %d, want %d", through, at)
+	}
+
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", b, heardAt, stop); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	ma.advancePeerWatermark(a, now.Add(2*time.Minute).UnixNano())
+	got := appended(t, ma)
+	if len(got) != 3 || got[0] != at || got[1] <= at || got[2] != now.Add(time.Minute).UnixNano() {
+		t.Fatalf("the aggregated log has %v after the peer is back, want the late event of the other bucket and the new one behind %d", got, at)
+	}
+}
+
 func TestEventsSinceHasTheWaitingOnes(t *testing.T) {
 	now := time.Now().UnixNano()
 	a, b := pb.ServerAddress("a:8888"), pb.ServerAddress("b:8888")

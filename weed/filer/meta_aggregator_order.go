@@ -9,7 +9,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
@@ -191,4 +193,55 @@ func (ma *MetaAggregator) appendPeerEvent(event waitingPeerEvent) (int64, error)
 		ma.MetaLogBuffer.NotifySubscribers([]byte(event.target))
 	}
 	return tsNs, err
+}
+
+// supersededEvents are those of the buckets, up to the time through.
+type supersededEvents struct {
+	through int64
+	buckets map[string]bool
+}
+
+// DropDeadPeer has no event wait for a peer any more that can not be reached and
+// whose buckets have new owners. These sent its last events in them again, so
+// what it still brings of them once it is back is left out. It returns false
+// while the peer answers.
+func (ma *MetaAggregator) DropDeadPeer(peer pb.ServerAddress, buckets map[string]bool) bool {
+	ma.peerChansLock.Lock()
+	for followed := range ma.peerChans {
+		if _, isUnreachable := ma.peerUnreachableSinceNs[followed]; !isUnreachable && followed.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.peerChansLock.Unlock()
+			return false
+		}
+	}
+	ma.peerWatermarksLock.Lock()
+	now := time.Now().UnixNano()
+	for known := range ma.peerWatermarks {
+		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.superseded[known] = supersededEvents{through: now, buckets: buckets}
+			ma.peerRemovedAtNs[known] = now - int64(peerWatermarkRemovalGrace) - 1
+		}
+	}
+	ma.dropExpiredRemovedPeersLocked()
+	ma.peerWatermarksLock.Unlock()
+	ma.peerChansLock.Unlock()
+	ma.appendWaitingEvents()
+	return true
+}
+
+func (ma *MetaAggregator) isSuperseded(peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) bool {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	superseded, found := ma.superseded[peer]
+	if !found {
+		return false
+	}
+	if event.TsNs > superseded.through {
+		delete(ma.superseded, peer)
+		return false
+	}
+	path := filer_pb.MetadataEventSourceFullPath(event)
+	if event.GetEventNotification().GetOldEntry() == nil {
+		path = filer_pb.MetadataEventTargetFullPath(event)
+	}
+	return superseded.buckets[ma.filer.DetectBucket(util.FullPath(path))]
 }
