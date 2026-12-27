@@ -51,6 +51,7 @@ type FilerStoreWrapper struct {
 	// the ctime it is given.
 	countsLinks bool
 	linkLocks   [64]sync.Mutex
+	linkLock    func(ctx context.Context, hardLinkId HardLinkId) (release func(), err error) // SetLinkLock
 }
 
 func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
