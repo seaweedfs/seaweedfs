@@ -209,3 +209,25 @@ func TestRequiredEmptyObjectStays(t *testing.T) {
 		t.Errorf("got %s (%v)", got, err)
 	}
 }
+
+// A property left out reads back as null; whether the schema takes that null is decided by every
+// constraint on it, a $ref included, not only by its type.
+func TestOmittedPropertiesWithoutATypeAreLeftOut(t *testing.T) {
+	decoder, err := NewJSONSchemaDecoder(`{"type":"object","definitions":{"name":{"type":"string"},"maybe":{"type":["null","string"]},` +
+		`"addr":{"type":"object","properties":{"city":{"$ref":"#/definitions/name"}}}},"properties":{` +
+		`"ref":{"$ref":"#/definitions/name"},"maybe":{"$ref":"#/definitions/maybe"},"enum":{"enum":["a","b"]},` +
+		`"const":{"const":"x"},"allOf":{"allOf":[{"type":"string"}]},"any":{},"addr":{"$ref":"#/definitions/addr"}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]*schema_pb.Value{}
+	for _, name := range []string{"ref", "maybe", "enum", "const", "allOf", "any"} {
+		fields[name] = &schema_pb.Value{}
+	}
+	fields["addr"] = &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{
+		Fields: map[string]*schema_pb.Value{"city": {}}}}}
+	got, err := decoder.EncodeFromRecordValue(&schema_pb.RecordValue{Fields: fields})
+	if err != nil || string(got) != `{"any":null,"maybe":null}` {
+		t.Errorf("got %s (%v)", got, err)
+	}
+}

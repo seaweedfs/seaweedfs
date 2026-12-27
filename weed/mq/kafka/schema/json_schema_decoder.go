@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -390,7 +391,7 @@ func (jsd *JSONSchemaDecoder) isArrayType(schemaDoc map[string]interface{}) bool
 func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.RecordValue) ([]byte, error) {
 	// Convert RecordValue back to Go map
 	goMap := recordValueToMap(recordValue)
-	omitRejectedNulls(goMap, jsd.schemaDoc)
+	omitRejectedNulls(goMap, jsd.schemaDoc, jsd.schemaDoc)
 
 	// Encode to JSON
 	jsonData, err := json.Marshal(goMap)
@@ -408,21 +409,22 @@ func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.Recor
 
 // omitRejectedNulls drops the null properties the schema does not accept. A property a message left
 // out is NULL in compaction's columns and reads back as null
-func omitRejectedNulls(object, schema map[string]interface{}) {
+func omitRejectedNulls(object, schema, root map[string]interface{}) {
+	schema = resolveRef(schema, root)
 	properties, _ := schema["properties"].(map[string]interface{})
 	required, _ := schema["required"].([]interface{})
 	for name, value := range object {
 		property, _ := properties[name].(map[string]interface{})
 		switch v := value.(type) {
 		case nil:
-			if !acceptsNull(property) {
+			if !acceptsNull(property, root) {
 				delete(object, name)
 			}
 		case map[string]interface{}:
 			if n := len(v); n > 0 {
 				// an object left out reads back with nothing but nulls, and so does an empty one, which is
 				// what a required object must have been
-				if omitRejectedNulls(v, property); len(v) == 0 && !slices.Contains(required, any(name)) {
+				if omitRejectedNulls(v, property, root); len(v) == 0 && !slices.Contains(required, any(name)) {
 					delete(object, name)
 				}
 			}
@@ -430,24 +432,61 @@ func omitRejectedNulls(object, schema map[string]interface{}) {
 	}
 }
 
-// acceptsNull reports whether a schema may take a null, by its type or one of its anyOf or oneOf
-// branches. One that names no type takes anything
-func acceptsNull(schema map[string]interface{}) bool {
+// acceptsNull reports whether a schema may take a null: its type, enum, const, allOf and one of its
+// anyOf or oneOf branches must all allow it. One with none of these takes anything
+func acceptsNull(schema, root map[string]interface{}) bool {
+	schema = resolveRef(schema, root)
+	branchAccepts := func(branch interface{}) bool {
+		s, _ := branch.(map[string]interface{})
+		return acceptsNull(s, root)
+	}
+	if values, ok := schema["enum"].([]interface{}); ok && !slices.Contains(values, nil) {
+		return false
+	}
+	if value, ok := schema["const"]; ok && value != nil {
+		return false
+	}
+	if branches, ok := schema["allOf"].([]interface{}); ok &&
+		slices.ContainsFunc(branches, func(branch interface{}) bool { return !branchAccepts(branch) }) {
+		return false
+	}
 	switch t := schema["type"].(type) {
 	case string:
-		return t == "null"
+		if t != "null" {
+			return false
+		}
 	case []interface{}:
-		return slices.Contains(t, any("null"))
+		if !slices.Contains(t, any("null")) {
+			return false
+		}
 	}
 	for _, key := range []string{"anyOf", "oneOf"} {
-		if branches, ok := schema[key].([]interface{}); ok {
-			return slices.ContainsFunc(branches, func(branch interface{}) bool {
-				s, _ := branch.(map[string]interface{})
-				return acceptsNull(s)
-			})
+		if branches, ok := schema[key].([]interface{}); ok && !slices.ContainsFunc(branches, branchAccepts) {
+			return false
 		}
 	}
 	return true
+}
+
+// resolveRef returns the schema a local $ref such as "#/definitions/name" points to, or schema itself
+func resolveRef(schema, root map[string]interface{}) map[string]interface{} {
+	for range 32 { // a $ref can point to another; a loop of them ends here
+		ref, ok := schema["$ref"].(string)
+		if !ok || (ref != "#" && !strings.HasPrefix(ref, "#/")) {
+			return schema
+		}
+		var target interface{} = root
+		for _, token := range strings.Split(ref[1:], "/")[1:] {
+			object, _ := target.(map[string]interface{})
+			target = object[strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")]
+		}
+		next, ok := target.(map[string]interface{})
+		if !ok {
+			return schema
+		}
+		schema = next
+	}
+	return schema
 }
 
 // GetSchemaInfo returns information about the JSON Schema
