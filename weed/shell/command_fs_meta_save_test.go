@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,12 +37,15 @@ func TestFsMetaSavePreservesBackupOnFailure(t *testing.T) {
 
 func TestFsMetaSaveReplacesGzipBackup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "copy.meta.gz")
-	require.NoError(t, os.WriteFile(path, []byte("previous"), 0600))
-	before, err := os.Stat(path)
-	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("previous"), 0644))
+	var before os.FileInfo
 
 	require.NoError(t, saveMetaFile(path, func(w io.Writer) error {
-		_, err := io.WriteString(w, "new backup")
+		require.NoError(t, os.Chmod(path, 0600))
+		var err error
+		before, err = os.Stat(path)
+		require.NoError(t, err)
+		_, err = io.WriteString(w, "new backup")
 		return err
 	}))
 
@@ -57,4 +61,47 @@ func TestFsMetaSaveReplacesGzipBackup(t *testing.T) {
 	data, err := io.ReadAll(r)
 	require.NoError(t, err)
 	require.Equal(t, "new backup", string(data))
+}
+
+func TestFsMetaSavePublicationErrors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "copy.meta")
+	t.Run("file close", func(t *testing.T) {
+		err := saveMetaFile(path, func(w io.Writer) error {
+			return w.(*os.File).Close()
+		})
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.NoFileExists(t, path)
+	})
+
+	t.Run("gzip close", func(t *testing.T) {
+		name := path + ".gz"
+		require.NoError(t, os.WriteFile(name, []byte("previous"), 0600))
+		err := saveMetaFile(name, func(w io.Writer) error {
+			// The first compressed write will happen during Close.
+			reader, writer := io.Pipe()
+			require.NoError(t, reader.Close())
+			w.(*gzip.Writer).Reset(writer)
+			return nil
+		})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		data, err := os.ReadFile(name)
+		require.NoError(t, err)
+		require.Equal(t, "previous", string(data))
+	})
+
+	t.Run("rename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("cannot unlink an open file on Windows")
+		}
+		require.NoError(t, os.WriteFile(path, []byte("previous"), 0600))
+		err := saveMetaFile(path, func(w io.Writer) error {
+			return os.Remove(w.(*os.File).Name())
+		})
+		var linkErr *os.LinkError
+		require.ErrorAs(t, err, &linkErr)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "previous", string(data))
+	})
 }

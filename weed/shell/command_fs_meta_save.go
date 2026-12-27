@@ -117,7 +117,7 @@ func saveMetaFile(name string, write func(io.Writer) error) error {
 		err = write(f)
 	}
 	if err == nil && staged && info != nil {
-		err = preserveMetaPermissions(f, info)
+		err = preserveMetaPermissions(f, name, info)
 	}
 	if err := errors.Join(err, f.Close()); err != nil || !staged {
 		return err
@@ -155,19 +155,27 @@ func openMetaOutput(name string, info os.FileInfo) (*os.File, error) {
 	return os.OpenFile(dir+".fs.meta.save-"+rand.Text(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 }
 
-func preserveMetaPermissions(f *os.File, original os.FileInfo) error {
+func preserveMetaPermissions(f *os.File, name string, original os.FileInfo) error {
+	// Permissions may have changed during a long traversal.
+	dest, err := os.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, dest) {
+		return fmt.Errorf("destination %s changed during export", name)
+	}
 	current, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	uid, gid := util.GetFileUidGid(original)
+	uid, gid := util.GetFileUidGid(dest)
 	currentUID, currentGID := util.GetFileUidGid(current)
 	if uid != currentUID || gid != currentGID {
 		if err := f.Chown(int(uid), int(gid)); err != nil {
 			return err
 		}
 	}
-	return f.Chmod(original.Mode().Perm())
+	return setMetaAccess(f, name, dest.Mode().Perm())
 }
 
 func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, verbose bool, cipherKey util.CipherKey, dst io.Writer) error {
