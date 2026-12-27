@@ -69,9 +69,13 @@ func runFilerCat(cmd *Command, args []string) bool {
 	}
 	filerSource := args[len(args)-1]
 
+	// pb.ParseUrl takes http only; the connection does not depend on the scheme
+	if scheme, rest, found := strings.Cut(filerSource, "://"); found && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")) {
+		filerSource = "http://" + rest
+	}
 	// url.Parse refuses the port.grpcPort form of a filer address, so give it
 	// the path alone
-	filerAddress, filerPath, err := pb.ParseUrl(strings.Replace(filerSource, "https://", "http://", 1))
+	filerAddress, filerPath, err := pb.ParseUrl(filerSource)
 	var filerUrl *url.URL
 	if err == nil {
 		filerUrl, err = url.Parse("http://filer" + filerPath)

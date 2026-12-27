@@ -94,7 +94,7 @@ func TestRunFilerCat(t *testing.T) {
 		{name: "remote file replaced by a longer one", entry: remoteOnly, cached: longer, want: "chunk!chunk!"},
 		{name: "remote file replaced by inline content", entry: remoteOnly, cached: sameSize, want: "abcdef"},
 		{name: "address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true},
-		{name: "https url", entry: inline(3), want: "abc", scheme: "https"},
+		{name: "https url", entry: inline(3), want: "abc", scheme: "HTTPS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var listener net.Listener
