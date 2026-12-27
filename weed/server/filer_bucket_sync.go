@@ -22,6 +22,10 @@ import (
 // defaultFilerCopies is how many copies have a change when its request returns.
 const defaultFilerCopies = 1
 
+// bucketCopyFirstWait is what copies have to follow a filer that has just begun
+// to serve their bucket.
+const bucketCopyFirstWait = 5 * time.Second
+
 type filerCopiesKey struct{}
 
 // filerCopies is what the request asks for with ?filerCopies= or in its
@@ -160,6 +164,9 @@ func (c *bucketCopies) giveUpCopies(bucket string, shard *master_pb.BucketShard,
 	defer c.mu.Unlock()
 	for _, copied := range silent {
 		state := c.bucket(bucket).of(pb.ServerAddress(copied))
+		if !state.caughtUp && state.reached == 0 && time.Since(state.caughtUpAt) < bucketCopyFirstWait {
+			continue
+		}
 		state.caughtUp, state.caughtUpAt = false, time.Time{}
 	}
 }

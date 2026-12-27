@@ -17,8 +17,8 @@ import (
 
 const (
 	concurrentBucketCopies = 2
-	bucketFollowRetryWait  = 5 * time.Second
-	bucketFollowOldFiler   = time.Minute // has no FollowBuckets
+	bucketFollowRetryWait  = 2 * time.Second // below bucketCopyFirstWait
+	bucketFollowOldFiler   = time.Minute     // has no FollowBuckets
 )
 
 // ownerFollower keeps the copies of the buckets that one filer owns.

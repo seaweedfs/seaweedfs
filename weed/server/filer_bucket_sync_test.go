@@ -115,6 +115,42 @@ func TestAnswerWaitsForCopies(t *testing.T) {
 	require.True(t, master.isUpToDate())
 }
 
+func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
+	copied := pb.ServerAddress("127.0.0.1:2")
+	master := &shardMaster{leaseMs: 60_000}
+	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+	master.move(fs.option.Host, copied)
+	master.upToDate = []string{string(copied)}
+	fs.startBucketLease(fs.masterCtx)
+	go fs.keepBucketCopies(fs.masterCtx)
+	named := func() []string {
+		master.mu.Lock()
+		defer master.mu.Unlock()
+		return master.upToDate
+	}
+	c, done := &fs.bucketCopies, make(chan error, 1)
+	go func() {
+		done <- pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := client.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: &filer_pb.Entry{Name: "x", Attributes: raceFileAttributes()}})
+			return err
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("answered too early: %v", err)
+	case <-time.After(3500 * time.Millisecond):
+	}
+	require.Equal(t, []string{string(copied)}, named())
+	s := &followStream{filer: copied, wake: make(chan struct{}, 1), sent: map[string]sentLog{"b": {}}, pending: map[string]bool{}}
+	c.mu.Lock()
+	c.streams = map[*followStream]struct{}{s: {}}
+	last := c.bucket("b").last
+	c.mu.Unlock()
+	c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Last: &filer_pb.BucketLogRecord{Position: last}})
+	require.NoError(t, <-done)
+	require.Equal(t, []string{string(copied)}, named())
+}
+
 func TestAnswerIsAnErrorWhileNoCopyHasTheChange(t *testing.T) {
 	serve := func(await error, handler http.HandlerFunc) *httptest.ResponseRecorder {
 		recorder, r := httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/buckets/b/x", nil)
