@@ -621,14 +621,20 @@ func TestS3BucketAdoptFinishesMovedDirectory(t *testing.T) {
 }
 
 func TestSameMovedEntry(t *testing.T) {
-	source := &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}
-	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}))
-	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}),
-		"the filer gives an entry without an inode one when it stores it")
-	numbered := &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 4}}
-	assert.False(t, sameMovedEntry(numbered, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}))
-	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000001}}))
-	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}))
+	const from, to = util.FullPath("/mydata"), util.FullPath("/buckets/mydata")
+	dir := func(crtime int64, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: crtime, Inode: inode}}
+	}
+	same := func(source, moved *filer_pb.Entry) bool { return sameMovedEntry(source, moved, from, to) }
+	source := dir(1700000000, 0)
+	assert.True(t, same(source, dir(1700000000, 0)))
+	assert.True(t, same(source, dir(1700000000, from.AsInode(1700000000))))
+	assert.True(t, same(source, dir(1700000000, to.AsInode(1700000000))), "moved by an older filer")
+	assert.False(t, same(source, dir(1700000000, 5)), "another directory made in the same second")
+	assert.True(t, same(dir(1700000000, 4), dir(1700000000, 4)))
+	assert.False(t, same(dir(1700000000, 4), dir(1700000000, 5)))
+	assert.False(t, same(source, dir(1700000001, 0)))
+	assert.False(t, same(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}))
 }
 
 func TestS3BucketAdoptChecksWormRetentionOfRulesSavedMeanwhile(t *testing.T) {
