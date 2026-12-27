@@ -929,6 +929,21 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 	// - topicName-key (for message keys)
 	// - topicName (direct topic name as subject)
 
+	// a topic named like a subject counts as schematized even with none of its own; Fetch records its
+	// schemas for framing only and leaves its broker configuration alone
+	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" ||
+		len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
+		if h.schemaManager != nil {
+			if latest, err := h.schemaManager.GetLatestSchema(topicName + "-value"); err == nil {
+				h.recordLatestSchema(topicName, latest.LatestID, false)
+			}
+			if latest, err := h.schemaManager.GetLatestSchema(topicName + "-key"); err == nil {
+				h.recordLatestSchema(topicName, latest.LatestID, true)
+			}
+		}
+		return true
+	}
+
 	// Check if the topic has registered schema subjects in Schema Registry
 	// Use standard Kafka naming convention: <topic>-value and <topic>-key
 	if h.schemaManager != nil {
@@ -950,14 +965,6 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 			h.ensureTopicKeySchemaFromLatestSchema(topicName, latestSchemaKey)
 			return true
 		}
-	}
-
-	// a topic named like a subject counts as schematized even with none of its own
-	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" {
-		return true
-	}
-	if len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
-		return true
 	}
 
 	return false

@@ -15,9 +15,15 @@ import (
 
 // offlineMock is FastMockHandler without a broker address: the gateway registers topic schemas with
 // brokers, which a test must not reach
-type offlineMock struct{ FastMockHandler }
+type offlineMock struct {
+	FastMockHandler
+	brokerLookups int
+}
 
-func (*offlineMock) GetBrokerAddresses() []string { return nil }
+func (m *offlineMock) GetBrokerAddresses() []string {
+	m.brokerLookups++
+	return nil
+}
 
 // A gateway that has not seen a produce returns a stored record framed with the topic's latest
 // value schema, not as JSON.
@@ -166,5 +172,54 @@ func TestFetchFramesKeysAfterRestart(t *testing.T) {
 		if got := h.decodeRecordValueToKafkaMessage(topic, stored, true); !bytes.Equal(got, want) {
 			t.Errorf("%s: key fetched as %q, want %q", topic, got, want)
 		}
+	}
+}
+
+// A Fetch frames a topic named like a subject with that subject's schemas, but never configures the
+// topic on the broker.
+func TestFetchLeavesSubjectNamedTopicsUnconfigured(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	const keySchema = `{"type":"record","name":"K","fields":[{"name":"name","type":"string"}]}`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/subjects/total-value-value/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "schema": valueSchema})
+		case "/subjects/total-value-key/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 3, "schema": keySchema})
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		case "/schemas/ids/3":
+			json.NewEncoder(w).Encode(map[string]string{"schema": keySchema})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	broker := &offlineMock{}
+	h := NewTestHandlerWithMock(broker)
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"name": {Kind: &schema_pb.Value_StringValue{StringValue: "a"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !h.isSchematizedTopic("total-value") {
+		t.Fatal("total-value not taken as schematized")
+	}
+	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, false), []byte{0, 0, 0, 0, 2, 2, 'a'}; !bytes.Equal(got, want) {
+		t.Errorf("value fetched as %q, want %q", got, want)
+	}
+	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, true), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
+		t.Errorf("key fetched as %q, want %q", got, want)
+	}
+	if broker.brokerLookups != 0 {
+		t.Errorf("fetch went to the broker %d times to configure the topic", broker.brokerLookups)
 	}
 }
