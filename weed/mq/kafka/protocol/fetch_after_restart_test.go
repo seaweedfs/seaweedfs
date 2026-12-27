@@ -135,6 +135,21 @@ func TestFetchFramesKeysWithTheKeySchema(t *testing.T) {
 	}
 }
 
+// A stored record returned as JSON, such as a key without a key schema, keeps its strings escaped.
+func TestFetchReturnsStoredRecordsAsValidJSON(t *testing.T) {
+	got := (&Handler{}).recordValueToJSON(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		`na"me`: {Kind: &schema_pb.Value_StringValue{StringValue: `a"b\c`}},
+		"raw":   {Kind: &schema_pb.Value_BytesValue{BytesValue: []byte("x\ny")}},
+	}})
+	var decoded map[string]string
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatalf("record returned as %q, which is not valid JSON: %v", got, err)
+	}
+	if decoded[`na"me`] != `a"b\c` || decoded["raw"] != "x\ny" {
+		t.Errorf("record returned as %q, want the stored strings", got)
+	}
+}
+
 // A gateway that has not seen a produce frames a stored key with the topic's latest key schema.
 func TestFetchFramesKeysAfterRestart(t *testing.T) {
 	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`

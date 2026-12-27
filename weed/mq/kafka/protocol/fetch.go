@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/crc32"
 	"strings"
@@ -1218,13 +1219,16 @@ func (h *Handler) recordValueToJSON(recordValue *schema_pb.RecordValue) []byte {
 		}
 		first = false
 
-		jsonStr += fmt.Sprintf(`"%s":`, fieldName)
+		name, _ := json.Marshal(fieldName)
+		jsonStr += string(name) + ":"
 
 		switch v := fieldValue.Kind.(type) {
 		case *schema_pb.Value_StringValue:
-			jsonStr += fmt.Sprintf(`"%s"`, v.StringValue)
+			quoted, _ := json.Marshal(v.StringValue)
+			jsonStr += string(quoted)
 		case *schema_pb.Value_BytesValue:
-			jsonStr += fmt.Sprintf(`"%s"`, string(v.BytesValue))
+			quoted, _ := json.Marshal(string(v.BytesValue))
+			jsonStr += string(quoted)
 		case *schema_pb.Value_Int32Value:
 			jsonStr += fmt.Sprintf(`%d`, v.Int32Value)
 		case *schema_pb.Value_Int64Value:
