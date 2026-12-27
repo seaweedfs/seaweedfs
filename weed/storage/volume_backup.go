@@ -12,8 +12,10 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -53,7 +55,8 @@ slave volume.
 Step 0: // implemented in command/backup.go, to avoid dat file size overflow.
 0.1 If slave compact version is less than the master, do a local compaction, and set
 local compact version the same as the master.
-0.2 If the slave size is still bigger than the master, discard local copy and do a full copy.
+0.2 If the slave size is still bigger than the master, do a full copy beside the local copy,
+and replace the local copy with it once it is complete.
 
 Step 1:
 The slave volume ask the master by the last modification time t.
@@ -176,6 +179,53 @@ func (v *Volume) IncrementalBackup(volumeServer pb.ServerAddress, grpcDialOption
 	// add to needle map
 	return ScanVolumeFileFrom(v.Version(), v.DataBackend, int64(startFromOffset), &VolumeFileScanner4GenIdx{v: v})
 
+}
+
+// ReplaceWith closes rebuilt, a complete copy of v made in another directory
+// on the same file system, moves its files over those of v and reloads v. The
+// move goes through the compaction commit, so ReconcileCompactState finishes
+// it after a crash, and v stays as it was if the move fails before that.
+func (v *Volume) ReplaceWith(rebuilt *Volume) error {
+	rebuilt.Close()
+
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return v.compactingError()
+	}
+	defer v.isCompactionInProgress.Store(false)
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+
+	if err := os.Rename(rebuilt.FileName(".dat"), v.FileName(".cpd")); err != nil {
+		return err
+	}
+	if err := os.Rename(rebuilt.FileName(".idx"), v.FileName(".cpx")); err != nil {
+		return err
+	}
+
+	if v.nm != nil {
+		v.nm.Close()
+		v.nm = nil
+	}
+	if v.DataBackend != nil {
+		if err := v.DataBackend.Close(); err != nil {
+			glog.V(0).Infof("failed to close volume %d", v.Id)
+		}
+		v.DataBackend = nil
+		stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Dec()
+	}
+
+	if err := v.writeCompactCommitMarker(); err != nil {
+		return err
+	}
+	if err := v.applyCompactSwap(); err != nil {
+		return err
+	}
+	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return v.load(true, false, v.needleMapKind, 0, rebuilt.Version())
 }
 
 // backupCursor identifies the last record of the local copy: its index
