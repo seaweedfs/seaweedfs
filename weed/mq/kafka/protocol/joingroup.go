@@ -107,6 +107,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 			// pre-eviction partitions to a rejoiner.
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			for _, m := range group.Members {
 				m.State = consumer.MemberStatePending
 				m.Assignment = nil
@@ -188,6 +189,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 			(memberID == group.Leader && request.GroupInstanceID == "" || protocolsChanged(group.Members[memberID], request.GroupProtocols)) {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			// non-leaders wait for the new assignment instead of syncing the old one
 			for _, m := range group.Members {
 				m.State = consumer.MemberStatePending
@@ -215,6 +217,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 		if isNewMember {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			// Clear prior-generation assignments. The non-leader SyncGroup
 			// path in handleSyncGroup only returns REBALANCE_IN_PROGRESS
 			// when `member.Assignment` is empty; without clearing, a
@@ -274,34 +277,6 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	connContext.ConsumerGroup = request.GroupID
 	connContext.MemberID = memberID
 
-	// Store protocol metadata for leader
-	if len(request.GroupProtocols) > 0 {
-		if len(request.GroupProtocols[0].Metadata) == 0 {
-			// Generate subscription metadata for available topics
-			availableTopics := h.getAvailableTopics()
-
-			metadata := make([]byte, 0, 64)
-			// Version (2 bytes) - use version 0
-			metadata = append(metadata, 0, 0)
-			// Topics count (4 bytes)
-			topicsCount := make([]byte, 4)
-			binary.BigEndian.PutUint32(topicsCount, uint32(len(availableTopics)))
-			metadata = append(metadata, topicsCount...)
-			// Topics (string array)
-			for _, topic := range availableTopics {
-				topicLen := make([]byte, 2)
-				binary.BigEndian.PutUint16(topicLen, uint16(len(topic)))
-				metadata = append(metadata, topicLen...)
-				metadata = append(metadata, []byte(topic)...)
-			}
-			// UserData length (4 bytes) - empty
-			metadata = append(metadata, 0, 0, 0, 0)
-			member.Metadata = metadata
-		} else {
-			member.Metadata = request.GroupProtocols[0].Metadata
-		}
-	}
-
 	// Add member to group
 	group.Members[memberID] = member
 
@@ -318,17 +293,26 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	if groupProtocol != group.Protocol && len(group.Members) > 1 && group.Generation == generation {
 		group.State = consumer.GroupStatePreparingRebalance
 		group.Generation++
+		group.RebalanceStartedAt = time.Now()
 		for _, m := range group.Members {
 			m.State = consumer.MemberStatePending
 			m.Assignment = nil
 		}
 	}
 	group.Protocol, group.ProtocolType = groupProtocol, request.ProtocolType
-	// the leader is sent each member's metadata for the chosen protocol
+	// the leader is sent each member's metadata for the chosen protocol; one who sends none is
+	// taken to subscribe to every topic. Protocols keeps what was sent, for protocolsChanged
+	var allTopics []byte
 	for _, m := range group.Members {
 		for _, p := range m.Protocols {
-			if p.Name == groupProtocol && len(p.Metadata) > 0 {
-				m.Metadata = p.Metadata
+			if p.Name != groupProtocol {
+				continue
+			}
+			if m.Metadata = p.Metadata; len(p.Metadata) == 0 {
+				if allTopics == nil {
+					allTopics = h.subscriptionToAllTopics()
+				}
+				m.Metadata = allTopics
 			}
 		}
 	}
@@ -369,6 +353,18 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 
 	resp := h.buildJoinGroupResponse(response)
 	return resp, nil
+}
+
+// subscriptionToAllTopics is consumer protocol metadata, version 0, for every available topic
+func (h *Handler) subscriptionToAllTopics() []byte {
+	availableTopics := h.getAvailableTopics()
+	metadata := binary.BigEndian.AppendUint16(nil, 0)
+	metadata = binary.BigEndian.AppendUint32(metadata, uint32(len(availableTopics)))
+	for _, topic := range availableTopics {
+		metadata = binary.BigEndian.AppendUint16(metadata, uint16(len(topic)))
+		metadata = append(metadata, topic...)
+	}
+	return binary.BigEndian.AppendUint32(metadata, 0) // no user data
 }
 
 func (h *Handler) parseJoinGroupRequest(data []byte, apiVersion uint16) (*JoinGroupRequest, error) {
@@ -996,6 +992,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 					request.MemberID, mid)
 				group.State = consumer.GroupStatePreparingRebalance
 				group.Generation++
+				group.RebalanceStartedAt = time.Now()
 				// Clear prior-generation assignments so the non-leader
 				// SyncGroup path (which only returns REBALANCE_IN_PROGRESS
 				// when member.Assignment is empty) doesn't serve stale

@@ -217,6 +217,7 @@ func (h *Handler) handleLeaveGroup(correlationID uint32, apiVersion uint16, requ
 		} else {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			if leaderLeft {
 				for memberID := range group.Members {
 					group.Leader = memberID

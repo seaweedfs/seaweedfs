@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/consumer"
 )
@@ -61,6 +62,108 @@ func joinGroup(t *testing.T, h *Handler, group, conn, memberID, protocolType str
 		reply.metadata[id] = text(int(size))
 	}
 	return reply
+}
+
+// A new protocol type is taken only by a group without members, and the leader gets each member's
+// metadata for the chosen protocol, the default subscription where a member sends none
+func TestJoinGroupProtocolTypeAndEmptyMetadata(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{topics: []string{"t"}})
+	t.Cleanup(h.groupCoordinator.Close)
+
+	sole := joinGroup(t, h, "p", "a", "", "consumer", "range")
+	if again := joinGroup(t, h, "p", "a", sole.memberID, "connect", "range"); again.errorCode != ErrorCodeInconsistentGroupProtocol {
+		t.Errorf("the only member joining again as connect answered %d", again.errorCode)
+	}
+	if group := h.groupCoordinator.GetGroup("p"); group.ProtocolType != "consumer" {
+		t.Errorf("protocol type became %q", group.ProtocolType)
+	}
+
+	a := joinGroup(t, h, "m", "a", "", "consumer", "sticky", "range=")
+	joinGroup(t, h, "m", "b", "", "consumer", "range")
+	a = joinGroup(t, h, "m", "a", a.memberID, "consumer", "sticky", "range=")
+	subscribeT := "\x00\x00\x00\x00\x00\x01\x00\x01t\x00\x00\x00\x00"
+	if a.protocol != "range" || a.metadata[a.memberID] != subscribeT {
+		t.Errorf("chose %q and sent the leader %q for itself, want range and %q", a.protocol, a.metadata[a.memberID], subscribeT)
+	}
+}
+
+// Each way a rebalance starts gives the members the rebalance timeout from then, however long ago
+// they joined
+func TestJoinGroupRebalanceTimeoutStartsWithTheRebalance(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	cleanup := consumer.NewRebalanceTimeoutManager(h.groupCoordinator).CheckRebalanceTimeouts
+	hourAgo := time.Now().Add(-time.Hour)
+
+	// old puts a, the leader, and b in a group they joined an hour ago
+	old := func(name string, state consumer.GroupState) (a, b joinReply, group *consumer.ConsumerGroup) {
+		a = joinGroup(t, h, name, "a", "", "consumer", "range", "roundrobin")
+		b = joinGroup(t, h, name, "b", "", "consumer", "range", "roundrobin")
+		group = h.groupCoordinator.GetGroup(name)
+		group.State, group.RebalanceStartedAt = state, hourAgo
+		for _, m := range group.Members {
+			m.JoinedAt = hourAgo
+		}
+		return
+	}
+	stable, preparing, completing := consumer.GroupStateStable, consumer.GroupStatePreparingRebalance, consumer.GroupStateCompletingRebalance
+
+	for _, path := range []struct {
+		name      string
+		state     consumer.GroupState
+		rebalance func(a, b joinReply, group *consumer.ConsumerGroup)
+		members   int
+	}{
+		{"a member joins", stable, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			joinGroup(t, h, g.ID, "c", "", "consumer", "range")
+		}, 3},
+		{"the leader joins again", stable, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			joinGroup(t, h, g.ID, "a", a.memberID, "consumer", "range", "roundrobin")
+		}, 2},
+		{"an expired member is found at a join", stable, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			g.Members[b.memberID].LastHeartbeat = hourAgo
+			joinGroup(t, h, g.ID, "a", a.memberID, "consumer", "range", "roundrobin")
+		}, 1},
+		{"a member joins before the leader syncs", completing, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			joinGroup(t, h, g.ID, "c", "", "consumer", "range")
+		}, 3},
+		{"the protocol changes", preparing, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			joinGroup(t, h, g.ID, "c", "", "consumer", "roundrobin")
+		}, 3},
+		{"the leader's assignment misses a member", completing, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			request := buildSyncGroupV5Request(g.ID, g.Generation, a.memberID, "consumer", "range", []GroupAssignment{{MemberID: a.memberID}})
+			if _, err := h.handleSyncGroup(1, 5, request); err != nil {
+				t.Fatal(err)
+			}
+		}, 2},
+		{"a member leaves", stable, func(a, b joinReply, g *consumer.ConsumerGroup) {
+			str := func(s string) []byte { return append(binary.BigEndian.AppendUint16(nil, uint16(len(s))), s...) }
+			if _, err := h.handleLeaveGroup(1, 2, append(str(g.ID), str(b.memberID)...)); err != nil {
+				t.Fatal(err)
+			}
+		}, 1},
+	} {
+		a, b, group := old(path.name, path.state)
+		path.rebalance(a, b, group)
+		cleanup()
+		if len(group.Members) != path.members {
+			t.Errorf("%s: %d members after the cleanup, want %d", path.name, len(group.Members), path.members)
+		}
+	}
+
+	// one that does not join again is evicted once the timeout has passed since the rebalance started
+	a, b, group := old("late", stable)
+	group.Members[b.memberID].RebalanceTimeout = 1000
+	joinGroup(t, h, "late", "a", a.memberID, "consumer", "range", "roundrobin")
+	cleanup()
+	if len(group.Members) != 2 {
+		t.Fatalf("%d members right after the rebalance started, want 2", len(group.Members))
+	}
+	time.Sleep(1100 * time.Millisecond)
+	cleanup()
+	if len(group.Members) != 1 || group.Members[a.memberID] == nil {
+		t.Errorf("%d members after the timeout, want the one that joined again", len(group.Members))
+	}
 }
 
 // The protocol is one that every member offers, chosen by their votes; a member that shares none, or

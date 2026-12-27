@@ -106,6 +106,9 @@ type ConsumerGroup struct {
 	CreatedAt        time.Time                         // Group creation time
 	LastActivity     time.Time                         // Last activity (join, heartbeat, etc.)
 
+	// RebalanceStartedAt is set wherever members are marked pending for a new generation
+	RebalanceStartedAt time.Time
+
 	Mu sync.RWMutex // Protects group state
 }
 
@@ -372,6 +375,7 @@ func (gc *GroupCoordinator) performCleanup() {
 			}
 			group.State = GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = now
 			for _, m := range group.Members {
 				m.State = MemberStatePending
 				m.Assignment = nil

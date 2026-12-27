@@ -189,12 +189,16 @@ func ExtractTopicsFromMetadata(protocols []GroupProtocol, fallbackTopics []strin
 // supportsProtocols is Kafka's test for a joining member: beside the others it must have the group's
 // protocol type and offer a protocol that all of them offer
 func supportsProtocols(group *consumer.ConsumerGroup, memberID, protocolType string, protocols []GroupProtocol) bool {
+	// only a group without members takes a new protocol type
+	if len(group.Members) > 0 && protocolType != group.ProtocolType {
+		return false
+	}
 	others := maps.Clone(group.Members)
 	delete(others, memberID)
 	if len(others) == 0 {
 		return len(protocols) > 0
 	}
-	return protocolType == group.ProtocolType && slices.ContainsFunc(protocols, func(p GroupProtocol) bool {
+	return slices.ContainsFunc(protocols, func(p GroupProtocol) bool {
 		return offeredByAll(others, p.Name)
 	})
 }
