@@ -17,8 +17,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.SecureRandom;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.List;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
 
 public class SeaweedWrite {
 
@@ -137,11 +139,14 @@ public class SeaweedWrite {
 
         String etag = multipartUpload(filerClient, targetUrl, auth, bytes, bytesOffset, bytesLength, cipherKey);
 
+        // where chunks overlap the latest one counts, so this has to be the time of day, as other clients set it
+        Instant now = Instant.now();
+
         return FilerProto.FileChunk.newBuilder()
                 .setFileId(fileId)
                 .setOffset(offset)
                 .setSize(bytesLength)
-                .setModifiedTsNs(System.nanoTime())
+                .setModifiedTsNs(TimeUnit.SECONDS.toNanos(now.getEpochSecond()) + now.getNano())
                 .setETag(etag)
                 .setCipherKey(cipherKeyString);
     }

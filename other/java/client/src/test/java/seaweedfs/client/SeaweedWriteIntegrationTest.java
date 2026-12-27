@@ -31,10 +31,13 @@ public class SeaweedWriteIntegrationTest {
     public void testProvenRefusalReassignsOnce() throws Exception {
         for (boolean cipher : new boolean[]{false, true}) {
             try (UploadServer server = new UploadServer(cipher, 1, 409, PROOF, false)) {
+                long before = System.currentTimeMillis();
                 FilerProto.Entry.Builder entry = server.write();
                 server.assertAttempts(2);
                 assertEquals(1, entry.getChunksCount());
                 FilerProto.FileChunk chunk = entry.getChunks(0);
+                long written = TimeUnit.NANOSECONDS.toMillis(chunk.getModifiedTsNs());
+                assertTrue("chunk time " + written, before <= written && written <= System.currentTimeMillis());
                 assertEquals("7,200000000", chunk.getFileId());
                 assertEquals(23, chunk.getOffset());
                 assertEquals(PAYLOAD.length, chunk.getSize());
