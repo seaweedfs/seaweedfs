@@ -46,7 +46,7 @@ public class SeaweedOutputStream extends OutputStream {
 
         this.filerClient = filerClient;
         this.replication = replication;
-        this.path = path;
+        this.path = pathOf(path);
         this.position = position;
         this.closed = false;
         this.lastError = null;
@@ -104,16 +104,19 @@ public class SeaweedOutputStream extends OutputStream {
         return position + buffer.position();
     }
 
-    public static String getParentDirectory(String path) {
-        int protoIndex = path.indexOf("://");
-        if (protoIndex >= 0) {
-            int pathStart = path.indexOf("/", protoIndex + 3);
-            if (pathStart < 0) {
-                // No path segment; treat as root (e.g., "seaweedfs://host")
-                return "/";
-            }
-            path = path.substring(pathStart);
+    // The path of a location such as "seaweedfs://host:port/dir/file", which is how Hadoop names a file.
+    private static String pathOf(String location) {
+        int protoIndex = location.indexOf("://");
+        if (protoIndex < 0 || location.startsWith("/")) {
+            return location;
         }
+        int pathStart = location.indexOf("/", protoIndex + 3);
+        // No path segment; treat as root (e.g., "seaweedfs://host")
+        return pathStart < 0 ? "/" : location.substring(pathStart);
+    }
+
+    public static String getParentDirectory(String path) {
+        path = pathOf(path);
         if (path.equals("/")) {
             return path;
         }

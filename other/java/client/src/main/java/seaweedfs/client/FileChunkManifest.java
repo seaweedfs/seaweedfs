@@ -141,11 +141,11 @@ public class FileChunkManifest {
         }
 
         FilerProto.FileChunk.Builder manifestChunk = SeaweedWrite.writeChunk(
-                filerClient.getReplication(),
-                filerClient.getCollection(),
+                "",
+                "",
                 filerClient,
                 minOffset,
-                data, 0, data.length, parentDirectory);
+                data, 0, data.length, "/".equals(parentDirectory) ? "/" : parentDirectory + "/");
         manifestChunk.setIsChunkManifest(true);
         manifestChunk.setSize(maxOffset - minOffset);
         return manifestChunk.build();

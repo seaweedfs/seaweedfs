@@ -88,12 +88,11 @@ public class SeaweedWrite {
 
         for (int attempt = 0; attempt < maxRetries; attempt++) {
             try {
+                // the filer has a default for what is empty, after its rules for the path
                 response = filerClient.getBlockingStub().assignVolume(
                         FilerProto.AssignVolumeRequest.newBuilder()
-                                .setCollection(
-                                        Strings.isNullOrEmpty(collection) ? filerClient.getCollection() : collection)
-                                .setReplication(
-                                        Strings.isNullOrEmpty(replication) ? filerClient.getReplication() : replication)
+                                .setCollection(Strings.nullToEmpty(collection))
+                                .setReplication(Strings.nullToEmpty(replication))
                                 .setDataCenter("")
                                 .setTtlSec(0)
                                 .setPath(path)

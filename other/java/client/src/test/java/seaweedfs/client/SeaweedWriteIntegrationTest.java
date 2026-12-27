@@ -85,8 +85,29 @@ public class SeaweedWriteIntegrationTest {
         }
     }
 
+    // The filer has rules for paths, so it gets the path and only what the caller asked for.
+    @Test(timeout = 30000)
+    public void testFilerChoosesPlacementByPath() throws Exception {
+        try (UploadServer server = new UploadServer(false, 0, 0, null, false)) {
+            try (SeaweedOutputStream out = new SeaweedOutputStream(server.client, "seaweedfs://localhost:8888/buckets/b/f")) {
+                out.write(PAYLOAD);
+            }
+            server.assertAssigned(0, "/buckets/b/f", "");
+
+            try (SeaweedOutputStream out = new SeaweedOutputStream(server.client, "/buckets/b/f", "010")) {
+                out.write(PAYLOAD);
+            }
+            server.assertAssigned(1, "/buckets/b/f", "010");
+
+            FilerProto.FileChunk chunk = FilerProto.FileChunk.newBuilder().setFileId("7,100000000").build();
+            FileChunkManifest.maybeManifestize(server.client, Collections.nCopies(1001, chunk), "/buckets/b");
+            server.assertAssigned(2, "/buckets/b/", "");
+        }
+    }
+
     private static final class UploadServer implements AutoCloseable {
         private final AtomicInteger assignments = new AtomicInteger();
+        private final List<FilerProto.AssignVolumeRequest> assigned = Collections.synchronizedList(new ArrayList<>());
         private final AtomicInteger uploads = new AtomicInteger();
         private final List<byte[]> payloads = Collections.synchronizedList(new ArrayList<>());
         private final List<String> paths = Collections.synchronizedList(new ArrayList<>());
@@ -105,7 +126,8 @@ public class SeaweedWriteIntegrationTest {
                 @Override
                 public void getFilerConfiguration(FilerProto.GetFilerConfigurationRequest request,
                         StreamObserver<FilerProto.GetFilerConfigurationResponse> observer) {
-                    observer.onNext(FilerProto.GetFilerConfigurationResponse.newBuilder().setCipher(cipher).build());
+                    observer.onNext(FilerProto.GetFilerConfigurationResponse.newBuilder().setCipher(cipher)
+                            .setCollection("default").setReplication("001").build());
                     observer.onCompleted();
                 }
 
@@ -113,6 +135,7 @@ public class SeaweedWriteIntegrationTest {
                 public void assignVolume(FilerProto.AssignVolumeRequest request,
                         StreamObserver<FilerProto.AssignVolumeResponse> observer) {
                     int attempt = assignments.incrementAndGet();
+                    assigned.add(request);
                     observer.onNext(FilerProto.AssignVolumeResponse.newBuilder()
                             .setFileId("7," + attempt + "00000000")
                             .setAuth("token-" + attempt)
@@ -121,8 +144,22 @@ public class SeaweedWriteIntegrationTest {
                             .build());
                     observer.onCompleted();
                 }
+
+                @Override
+                public void createEntry(FilerProto.CreateEntryRequest request,
+                        StreamObserver<FilerProto.CreateEntryResponse> observer) {
+                    observer.onNext(FilerProto.CreateEntryResponse.getDefaultInstance());
+                    observer.onCompleted();
+                }
             }).build().start();
             client = new FilerClient("127.0.0.1", filer.getPort());
+        }
+
+        private void assertAssigned(int index, String path, String replication) {
+            FilerProto.AssignVolumeRequest request = assigned.get(index);
+            assertEquals(path, request.getPath());
+            assertEquals("", request.getCollection());
+            assertEquals(replication, request.getReplication());
         }
 
         private void upload(HttpExchange exchange, int refusals, int status, String outcome, boolean truncated)
