@@ -3,14 +3,18 @@ package leveldb
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	weed_util "github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/syndtr/goleveldb/leveldb"
+	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
+	"google.golang.org/protobuf/proto"
 )
 
 var _ filer.BucketLinkStore = (*LevelDB3Store)(nil)
@@ -28,6 +32,49 @@ func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
 		return ""
 	}
 	return "/buckets/" + bucket
+}
+
+// DropInodePointers commits in batches: the bucket's rows stay until the last
+// one, so a filer that stops half way finds the rest when it deletes the bucket
+// again.
+func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_util.FullPath, pointer []byte) error {
+	const batch = 1000
+	defaultDB, _, _, err := store.findDB("", false)
+	if err != nil {
+		return err
+	}
+	db, bucket, _, err := store.findDB(path, true)
+	if err != nil {
+		return err
+	}
+	var keys [][]byte
+	drop := func() error {
+		defer func() { keys = keys[:0] }()
+		return store.write(ctx, defaultDB, DEFAULT, keys, make([][]byte, len(keys)))
+	}
+	var failed error
+	err = store.scan(ctx, db, bucket, leveldb_util.BytesPrefix([]byte("i.")), func(key, value []byte) bool {
+		row := &filer_pb.InodeRow{}
+		if !filer.IsInodeRowKey(key) || proto.Unmarshal(value, row) != nil || !row.FromRoot {
+			return true
+		}
+		var found []byte
+		if found, failed = store.get(ctx, defaultDB, DEFAULT, key); failed == nil && bytes.Equal(found, pointer) {
+			if keys = append(keys, bytes.Clone(key)); len(keys) == batch {
+				failed = drop()
+			}
+		} else if errors.Is(failed, leveldb.ErrNotFound) {
+			failed = nil
+		}
+		return failed == nil
+	})
+	if err == nil {
+		err = failed
+	}
+	if err == nil && len(keys) > 0 {
+		err = drop()
+	}
+	return err
 }
 
 // kvDB returns the db for key: the default one, or for a hard link record or

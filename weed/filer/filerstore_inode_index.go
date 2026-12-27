@@ -22,6 +22,9 @@ type InodeRowStore interface {
 	// InodeRowBase returns the bucket directory whose store holds the entry at
 	// path, and the rows used under WithKvPath(path), or "".
 	InodeRowBase(path util.FullPath) string
+	// DropInodePointers deletes, outside the bucket, each row whose key the
+	// bucket has a row for and whose value is pointer.
+	DropInodePointers(ctx context.Context, bucket util.FullPath, pointer []byte) error
 }
 
 // InodeRowKey ends with the lowest byte of the number and has the next ones in
@@ -54,22 +57,69 @@ func (fsw *FilerStoreWrapper) putInodeRow(ctx context.Context, entry, existing *
 	if !fsw.countsLinks || !entry.Indexed || entry.Inode == 0 {
 		return nil
 	}
-	if existing != nil && existing.Indexed && existing.Inode == entry.Inode && bytes.Equal(existing.HardLinkId, entry.HardLinkId) {
+	if existing != nil && existing.Indexed && existing.IndexedFromRoot == entry.IndexedFromRoot && existing.Inode == entry.Inode && bytes.Equal(existing.HardLinkId, entry.HardLinkId) {
 		return nil
 	}
 	ctx, base := fsw.inodeRowPlace(ctx, entry.FullPath)
-	row := &filer_pb.InodeRow{HardLinkId: entry.HardLinkId}
+	row := &filer_pb.InodeRow{HardLinkId: entry.HardLinkId, FromRoot: entry.IndexedFromRoot && base != ""}
 	if len(entry.HardLinkId) == 0 {
 		row.Path = []byte(entry.FullPath[len(base):])
 	}
+	err := fsw.writeInodeRow(ctx, entry.Inode, row)
+	if err == nil && row.FromRoot {
+		err = fsw.putInodePointer(ctx, entry.Inode, util.FullPath(base))
+	}
+	if err != nil {
+		return fmt.Errorf("index inode %d of %s: %w", entry.Inode, entry.FullPath, err)
+	}
+	return nil
+}
+
+func (fsw *FilerStoreWrapper) writeInodeRow(ctx context.Context, inode uint64, row *filer_pb.InodeRow) error {
 	value, err := proto.Marshal(row)
 	if err != nil {
 		return err
 	}
-	if err = fsw.KvPut(ctx, InodeRowKey(entry.Inode), value); err != nil {
-		return fmt.Errorf("index inode %d of %s: %w", entry.Inode, entry.FullPath, err)
+	return fsw.KvPut(ctx, InodeRowKey(inode), value)
+}
+
+// putInodePointer stores, outside the bucket, the row that leads to the one the
+// bucket has for the inode. It names the bucket by the inode of its directory:
+// it then never leads into a later bucket of the same name.
+func (fsw *FilerStoreWrapper) putInodePointer(ctx context.Context, inode uint64, bucket util.FullPath) error {
+	ctx = WithKvPath(ctx, "")
+	dir, err := fsw.defaultStore.FindEntry(ctx, bucket)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if !dir.Indexed {
+		if err = fsw.writeInodeRow(ctx, dir.ShownInode(), &filer_pb.InodeRow{Path: []byte(bucket)}); err != nil {
+			return err
+		}
+	}
+	return fsw.writeInodeRow(ctx, inode, &filer_pb.InodeRow{BucketInode: dir.ShownInode()})
+}
+
+// dropInodePointers removes what putInodePointer stored for the files of a
+// bucket that is about to be dropped whole.
+func (fsw *FilerStoreWrapper) dropInodePointers(ctx context.Context, bucket util.FullPath) {
+	store, ok := fsw.defaultStore.(InodeRowStore)
+	if !ok || !fsw.countsLinks || store.InodeRowBase(bucket+"/") != string(bucket) {
+		return
+	}
+	dir, err := fsw.defaultStore.FindEntry(ctx, bucket)
+	if err == nil {
+		var pointer []byte
+		if pointer, err = proto.Marshal(&filer_pb.InodeRow{BucketInode: dir.ShownInode()}); err == nil {
+			err = store.DropInodePointers(ctx, bucket, pointer)
+		}
+	}
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		glog.WarningfCtx(ctx, "remove the inodes of %s from the index: %v", bucket, err)
+	}
 }
 
 // dropInodeRow removes the row of entry, which the store no longer has at its
@@ -84,11 +134,29 @@ func (fsw *FilerStoreWrapper) dropInodeRow(ctx context.Context, entry *Entry) {
 	row, err := fsw.readInodeRow(ctx, key)
 	if err == nil && row != nil && bytes.Equal(row.HardLinkId, entry.HardLinkId) &&
 		(len(row.HardLinkId) > 0 || base+string(row.Path) == string(entry.FullPath)) {
-		err = fsw.KvDelete(ctx, key)
+		if err = fsw.KvDelete(ctx, key); err == nil && row.FromRoot {
+			err = fsw.dropInodePointer(ctx, key, util.FullPath(base))
+		}
 	}
 	if err != nil {
 		glog.WarningfCtx(ctx, "remove inode %d of %s from the index: %v", entry.Inode, entry.FullPath, err)
 	}
+}
+
+func (fsw *FilerStoreWrapper) dropInodePointer(ctx context.Context, key []byte, bucket util.FullPath) error {
+	ctx = WithKvPath(ctx, "")
+	pointer, err := fsw.readInodeRow(ctx, key)
+	if err != nil || pointer.GetBucketInode() == 0 {
+		return err
+	}
+	dir, err := fsw.defaultStore.FindEntry(ctx, bucket)
+	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && dir.ShownInode() != pointer.BucketInode {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fsw.KvDelete(ctx, key)
 }
 
 // DropInodeRows removes the rows of entries that DeleteFolderChildren deleted.
@@ -123,6 +191,13 @@ func (fsw *FilerStoreWrapper) inodePaths(ctx context.Context, inode uint64, dir 
 		if err != nil {
 			return nil, err
 		}
+		if row.GetBucketInode() != 0 {
+			bucket, err := fsw.bucketOfInode(rowCtx, row.BucketInode)
+			if err != nil || !bucket.IsUnder(dir) {
+				return nil, err
+			}
+			return fsw.inodePaths(ctx, inode, bucket)
+		}
 		if row != nil && len(row.HardLinkId) == 0 {
 			paths = append(paths, util.FullPath(base+string(row.Path)))
 		} else if row != nil {
@@ -139,6 +214,20 @@ func (fsw *FilerStoreWrapper) inodePaths(ctx context.Context, inode uint64, dir 
 		}
 	}
 	return paths, nil
+}
+
+// bucketOfInode returns the directory of the bucket with the number, or "".
+func (fsw *FilerStoreWrapper) bucketOfInode(ctx context.Context, inode uint64) (util.FullPath, error) {
+	row, err := fsw.readInodeRow(ctx, InodeRowKey(inode))
+	if err != nil || len(row.GetPath()) == 0 {
+		return "", err
+	}
+	bucket := util.FullPath(row.Path)
+	dir, err := fsw.defaultStore.FindEntry(ctx, bucket)
+	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && dir.ShownInode() != inode {
+		return "", nil
+	}
+	return bucket, err
 }
 
 // FindEntryByInode returns the indexed entry below dir that has the number.

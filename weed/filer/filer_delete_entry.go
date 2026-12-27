@@ -450,7 +450,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	var indexed []*Entry
 	noteIndexed := func(sub *Entry) {
 		if sub.Indexed {
-			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true}})
+			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
 		}
 	}
 	lastFileName := ""

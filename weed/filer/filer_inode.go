@@ -46,6 +46,7 @@ func (f *Filer) inheritInode(oldEntry, entry *Entry) {
 		}
 		if oldEntry.Attr.Indexed && entry.Attr.Inode == oldEntry.Attr.Inode {
 			entry.Attr.Indexed = true // whoever wrote entry may not know the flag
+			entry.Attr.IndexedFromRoot = entry.Attr.IndexedFromRoot || oldEntry.Attr.IndexedFromRoot
 		}
 	case len(entry.HardLinkId) == 0 && entry.Attr.Inode == old:
 		entry.Attr.Inode = 0

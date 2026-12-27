@@ -28,6 +28,8 @@ type Attr struct {
 	Rdev          uint32
 	Inode         uint64
 	Indexed       bool // the filer keeps a row that leads from Inode to the entry
+	// IndexedFromRoot has it lead there without the bucket being known.
+	IndexedFromRoot bool
 }
 
 func (attr Attr) IsDirectory() bool {
