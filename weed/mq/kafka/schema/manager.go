@@ -521,9 +521,28 @@ func (m *Manager) encodeJSONSchemaMessage(recordValue *schema_pb.RecordValue, sc
 	return envelope, nil
 }
 
+// isUnset reports whether value is what a field that a message left out reads back as from parquet: a
+// null, or an object with nothing but those
+func isUnset(value interface{}) bool {
+	object, ok := value.(map[string]interface{})
+	if !ok || len(object) == 0 {
+		return value == nil
+	}
+	for _, v := range object {
+		if !isUnset(v) {
+			return false
+		}
+	}
+	return true
+}
+
 // populateProtobufMessage populates a Protobuf message from a Go map
 func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[string]interface{}, desc protoreflect.MessageDescriptor) error {
 	for key, value := range data {
+		if isUnset(value) {
+			continue // Protobuf has no null
+		}
+
 		// Find the field descriptor
 		fieldDesc := desc.Fields().ByName(protoreflect.Name(key))
 		if fieldDesc == nil {

@@ -2,6 +2,9 @@ package schema
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -148,5 +151,28 @@ func TestJSONSchemaNullableFieldIsOptional(t *testing.T) {
 		if want := field.Name == "b"; field.IsRequired != want {
 			t.Errorf("%s: required %v, want %v", field.Name, field.IsRequired, want)
 		}
+	}
+}
+
+// A Protobuf field that a message leaves out is NULL in parquet too, and a nested message reads back
+// with nothing but nulls. Protobuf has no null, so both are left out again; an empty message stays.
+func TestOmittedProtobufFieldsAreLeftOut(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]string{"schema": `syntax = "proto3"; message M { message N { string x = 1; } string a = 1; int32 b = 2; N c = 3; N d = 4; }`, "schemaType": "PROTOBUF"})
+	}))
+	defer server.Close()
+	manager, err := NewManager(ManagerConfig{RegistryURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := func(fields map[string]*schema_pb.Value) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{Fields: fields}}}
+	}
+	record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"a": {}, "b": {Kind: &schema_pb.Value_Int32Value{Int32Value: 3}}, "c": object(map[string]*schema_pb.Value{"x": {}}), "d": object(nil),
+	}}
+	got, err := manager.EncodeMessage(record, 1, FormatProtobuf)
+	if want := []byte{0, 0, 0, 0, 1, 0x10, 3, 0x22, 0}; err != nil || !bytes.Equal(got, want) {
+		t.Errorf("got %x (%v), want %x", got, err, want)
 	}
 }
