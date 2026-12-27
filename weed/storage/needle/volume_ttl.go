@@ -3,7 +3,6 @@ package needle
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strconv"
 )
 
@@ -256,20 +255,15 @@ func SecondsToTTL(seconds int32) string {
 	if seconds <= 0 {
 		return ""
 	}
-	units := []struct {
+	best, ttl := int64(math.MaxInt64), ""
+	for _, unit := range []struct {
 		name string
 		size int64
-	}{{"y", 3600 * 24 * 365}, {"M", 3600 * 24 * 30}, {"w", 3600 * 24 * 7}, {"d", 3600 * 24}, {"h", 3600}, {"m", 60}}
-	for _, unit := range units {
-		if count := int64(seconds) / unit.size; int64(seconds)%unit.size == 0 && count < 256 {
-			return fmt.Sprintf("%d%s", count, unit.name)
+	}{{"y", 3600 * 24 * 365}, {"M", 3600 * 24 * 30}, {"w", 3600 * 24 * 7}, {"d", 3600 * 24}, {"h", 3600}, {"m", 60}} {
+		count := (int64(seconds) + unit.size - 1) / unit.size
+		if lasts := count * unit.size; count < 256 && lasts < best {
+			best, ttl = lasts, fmt.Sprintf("%d%s", count, unit.name)
 		}
 	}
-	// the smallest unit that can count so far is the closest
-	for _, unit := range slices.Backward(units) {
-		if count := (int64(seconds) + unit.size - 1) / unit.size; count < 256 {
-			return fmt.Sprintf("%d%s", count, unit.name)
-		}
-	}
-	return ""
+	return ttl
 }

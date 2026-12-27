@@ -122,7 +122,7 @@ func TestReadTTLSeconds(t *testing.T) {
 func TestSecondsToTTLDoesNotEndEarly(t *testing.T) {
 	for seconds, want := range map[int32]string{
 		0: "", -1: "", 1: "1m", 59: "1m", 60: "1m", 61: "2m", 5400: "90m", 3600: "1h", 255 * 60: "255m", 255*60 + 1: "5h",
-		100000: "28h", 86400: "1d", 1000000: "12d", 7 * 86400: "1w", 30 * 86400: "1M", 365 * 86400: "1y", 366 * 86400: "53w", math.MaxInt32: "69y",
+		100000: "28h", 86400: "1d", 1000000: "12d", 7 * 86400: "1w", 30 * 86400: "1M", 365 * 86400: "1y", 366 * 86400: "53w", 269*86400 + 1: "9M", math.MaxInt32: "69y",
 	} {
 		got := SecondsToTTL(seconds)
 		if got != want {
