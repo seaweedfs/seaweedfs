@@ -1,6 +1,7 @@
 package sqlutil
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -64,12 +65,7 @@ func SplitStatements(query string) []string {
 
 		if char == '$' && (i == 0 || !isIdentifierRune(runes[i-1])) {
 			if tagEnd := dollarTagEnd(runes, i); tagEnd > 0 {
-				tag := string(runes[i : tagEnd+1])
-				rest := string(runes[tagEnd+1:])
-				end := len(runes)
-				if at := strings.Index(rest, tag); at >= 0 {
-					end = tagEnd + 1 + utf8.RuneCountInString(rest[:at]) + tagEnd + 1 - i
-				}
+				end := dollarQuoteEnd(runes, runes[i:tagEnd+1], tagEnd+1)
 				current.WriteString(string(runes[i:end]))
 				i = end
 				continue
@@ -196,6 +192,17 @@ func stringContinuation(runes []rune, i int) int {
 
 func isIdentifierRune(r rune) bool {
 	return r == '_' || r == '$' || r >= utf8.RuneSelf || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// dollarQuoteEnd returns the index just past the first tag at or after runes[from], or len(runes).
+// The tag has no $ between its delimiters, so candidate matches never overlap and the scan is linear.
+func dollarQuoteEnd(runes, tag []rune, from int) int {
+	for j := from; j+len(tag) <= len(runes); j++ {
+		if runes[j] == '$' && slices.Equal(runes[j:j+len(tag)], tag) {
+			return j + len(tag)
+		}
+	}
+	return len(runes)
 }
 
 // dollarTagEnd returns the index of the $ that closes a $tag$ opening at runes[i], or -1

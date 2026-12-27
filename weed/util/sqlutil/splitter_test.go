@@ -2,7 +2,9 @@ package sqlutil
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplitStatements(t *testing.T) {
@@ -168,5 +170,25 @@ func TestSplitStatements_EdgeCases(t *testing.T) {
 				t.Errorf("SplitStatements() = %v, expected %v", result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestSplitStatementsDollarQuotesLinear(t *testing.T) {
+	inputs := map[string]string{
+		"many short quotes":       "SELECT " + strings.Repeat("$$x$$ ", 50000),
+		"long tag over dollars":   "SELECT $" + strings.Repeat("a", 50000) + "$" + strings.Repeat("$", 250000),
+		"long tag over near tags": "SELECT $" + strings.Repeat("a", 1000) + "$" + strings.Repeat("$"+strings.Repeat("a", 999), 250),
+	}
+	for name, input := range inputs {
+		done := make(chan struct{})
+		go func() {
+			SplitStatements(input)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: splitting %d bytes took over 5s", name, len(input))
+		}
 	}
 }
