@@ -333,6 +333,8 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
 	ms.bucketLeases.heard(req)
+	// the version is read first: shards of a later one are sent again
+	version := ms.Topo.BucketShards.Version()
 	shards, owners := ms.Topo.BucketShards.Group(req.FilerGroup), make(map[string]bool)
 	for _, s := range shards {
 		if !owners[s.Owner] && ms.bucketLeases.left(req.FilerGroup, s.Owner) <= 0 {
@@ -343,11 +345,11 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 			resp.ReadyBuckets = append(resp.ReadyBuckets, s.Bucket)
 		}
 	}
-	if ms.Topo.BucketShards.Version() == req.TableVersion {
+	if version == req.TableVersion {
 		return resp, nil
 	}
 	// masters that lost their state have none to tell: a filer keeps what it knows
-	if version := ms.Topo.BucketShards.Version(); version > 0 {
+	if version > 0 {
 		resp.TableVersion = version
 		for _, s := range shards {
 			resp.Shards = append(resp.Shards, toBucketShardPb(s))
