@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"slices"
 	"testing"
 )
 
@@ -92,10 +93,8 @@ func TestOffsetCommitOffersOnlyTheLayoutItReads(t *testing.T) {
 			t.Errorf("OffsetCommit v%d: %v", v, err)
 		}
 	}
-	for _, api := range SupportedApiKeys {
-		if api.ApiKey == APIKeyOffsetCommit && (api.MinVersion != 2 || api.MaxVersion != 2) {
-			t.Errorf("OffsetCommit advertised as v%d-v%d", api.MinVersion, api.MaxVersion)
-		}
+	if !slices.Contains(SupportedApiKeys, ApiKeyInfo{APIKeyOffsetCommit, 2, 2}) {
+		t.Error("OffsetCommit is not advertised as v2")
 	}
 }
 
