@@ -36,7 +36,8 @@ func (c *commandS3BucketFiler) Help() string {
 
 	Filers with leveldb3 each keep a store of their own. Without an owner every
 	filer serves the bucket, and changes reach the other ones a moment later. An
-	owner serves it alone, and two other filers have copies to take over.
+	owner serves it alone, and two other filers have copies to take over. If a
+	filer with copies is gone for 15 minutes, the master gives them to another one.
 
 	s3.bucket.filer -assign=auto                             # the master chooses owners, by default it does not
 	s3.bucket.filer -bucket=<bucket_name> -assign=auto|never|default
@@ -44,8 +45,8 @@ func (c *commandS3BucketFiler) Help() string {
 	With auto, a bucket gets the least loaded filer as its owner a minute after it
 	was first used. It takes three or more filers, all with leveldb3. A bucket with
 	more requests than one filer should serve, or with much metadata, is left
-	without an owner. The master never takes an owner away. A bucket that is given
-	to a filer here is set to never.
+	without an owner. The master never takes an owner away, but moves buckets off
+	a filer that stays busy. A bucket that is given to a filer here is set to never.
 
 	A bucket moves while it is in use. The new owner first copies what it does not
 	have. The move goes on if this command is stopped.
