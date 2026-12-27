@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 //go:embed jobs
@@ -222,9 +223,19 @@ func TestMountJobsAsFilersGo(t *testing.T) {
 // What an NFS client has open, or has a handle of, is there after the mount
 // and the owner of the bucket were restarted.
 func TestNFSHandlesOutliveTheMount(t *testing.T) {
+	for _, root := range []string{"/buckets/one", "/buckets"} {
+		t.Run(root, func(t *testing.T) { testNFSHandlesOutliveTheMount(t, root) })
+	}
+}
+
+func testNFSHandlesOutliveTheMount(t *testing.T, root string) {
 	c := bucketOnOwner(t, "leveldb3", 3)
-	m := c.mount("mount", "/buckets/one")
-	dir := m.overNFS(t, "4.2")
+	m := c.mount("mount", root)
+	dir := filepath.Join(m.overNFS(t, "4.2"), strings.TrimPrefix("/buckets/one", root))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "closed"), []byte("nobody has it open"), 0o644))
+	closed, err := os.OpenFile(filepath.Join(dir, "closed"), unix.O_PATH, 0) // a handle only
+	require.NoError(t, err)
+	defer closed.Close()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), []byte("content"), 0o644))
 	require.NoError(t, os.Link(filepath.Join(dir, "file"), filepath.Join(dir, "linked")))
 	open, err := os.OpenFile(filepath.Join(dir, "file"), os.O_RDWR, 0)
@@ -261,6 +272,9 @@ func TestNFSHandlesOutliveTheMount(t *testing.T) {
 	m.export(t)
 	require.NoError(t, startServer())
 
+	info, err := closed.Stat()
+	require.NoError(t, err)
+	require.EqualValues(t, len("nobody has it open"), info.Size())
 	is, links = inode(open)
 	require.Equal(t, was, is)
 	require.EqualValues(t, 2, links)
