@@ -858,6 +858,9 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 							return fmt.Errorf("delete old entry %v: %w", oldKey, err)
 						}
 					}
+				} else if message.OldEntry.IsDirectory && message.NewEntry.IsDirectory && filer.IsSameObject(message.OldEntry, message.NewEntry) {
+					// a mount saves a folder's times while files under it change
+					return nil
 				}
 				newKey := buildKey(dataSink, message, targetPath, sourceNewKey, sourcePath)
 				if err := dataSink.CreateEntry(newKey, message.NewEntry, message.Signatures); err != nil {
