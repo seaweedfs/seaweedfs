@@ -290,6 +290,8 @@ type fileSystemParams struct {
 	// the application's close returns, so nothing that reads through the
 	// filer can race an unflushed close.
 	eagerFilerCreate bool
+
+	bucketRootPath string
 }
 
 func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS {
@@ -308,6 +310,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		FilerSigningExpiresAfterSec: util.GetViper().GetInt("jwt.filer_signing.expires_after_seconds"),
 		FilerTokenSource:            mountFilerTokenSource(option),
 		FilerMountRootPath:          p.mountRoot,
+		FilerBucketsPath:            p.bucketRootPath,
 		VolumeReadAuth:              option.volumeReadAuth != nil && *option.volumeReadAuth,
 		Collection:                  *option.collection,
 		Replication:                 *option.replication,

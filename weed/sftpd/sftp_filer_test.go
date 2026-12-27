@@ -1,6 +1,7 @@
 package sftpd
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -326,6 +327,37 @@ func TestUploadFileMode(t *testing.T) {
 	}
 }
 
+type captureCmd struct{ request *sftp.Request }
+
+func (c *captureCmd) Filecmd(r *sftp.Request) error {
+	c.request = r
+	return nil
+}
+
+// setstatRequest returns the request pkg/sftp makes of an SSH_FXP_SETSTAT
+// packet. A Request built by hand cannot carry attribute flags: AttrFlags and
+// Attributes read an unexported field that only a parsed packet sets.
+func setstatRequest(t *testing.T, name string, flags uint32, attrs ...uint32) *sftp.Request {
+	t.Helper()
+	packet := binary.BigEndian.AppendUint32([]byte{9, 0, 0, 0, 1}, uint32(len(name))) // SSH_FXP_SETSTAT, id 1
+	packet = binary.BigEndian.AppendUint32(append(packet, name...), flags)
+	for _, a := range attrs {
+		packet = binary.BigEndian.AppendUint32(packet, a)
+	}
+	packet = append(binary.BigEndian.AppendUint32(nil, uint32(len(packet))), packet...)
+
+	var c captureCmd
+	replies := struct {
+		io.Writer
+		io.Closer
+	}{io.Discard, io.NopCloser(nil)}
+	err := sftp.NewRequestServer(pipeStream{bytes.NewReader(packet), replies}, sftp.Handlers{FileCmd: &c}).Serve()
+	if c.request == nil {
+		t.Fatalf("setstat packet not served: %v", err)
+	}
+	return c.request
+}
+
 // An fsetstat on an upload's handle, as "put -p" sends before closing, finds
 // no entry yet: it has to wait for the upload and apply then, even when the
 // upload took the bucket's default retention.
@@ -358,12 +390,8 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	const mtime = 1700000000
-	setstat := sftp.NewRequest("Setstat", "/plain/new")
-	setstat.Flags = 0x1 | 0x4 | 0x8 // size, permissions, times
-	setstat.Attrs = binary.BigEndian.AppendUint64(nil, 5)
-	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, 0100600)
-	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
-	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+	// size (64 bits), permissions, times
+	setstat := setstatRequest(t, "/plain/new", 0x1|0x4|0x8, 0, 5, 0100600, mtime, mtime)
 	if err := fs.dispatchCmd(setstat); err != nil {
 		t.Fatalf("setstat before close: %v", err)
 	}
@@ -404,12 +432,7 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
 	const uidGid, permissions = 0x2, 0x4
 	setstat := func(name string, flags uint32, attrs ...uint32) *sftp.Request {
-		r := sftp.NewRequest("Setstat", "/b/"+name)
-		r.Flags = flags
-		for _, a := range attrs {
-			r.Attrs = binary.BigEndian.AppendUint32(r.Attrs, a)
-		}
-		return r
+		return setstatRequest(t, "/b/"+name, flags, attrs...)
 	}
 	tests := []struct {
 		name    string
