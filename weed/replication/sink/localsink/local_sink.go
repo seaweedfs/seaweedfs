@@ -380,8 +380,8 @@ func removeEmptyFolders(root *os.Root, path string) {
 	_ = root.Remove(path)
 }
 
-func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
-	key = sanitizeFsKey(key)
+func (localsink *LocalSink) UpdateEntry(sourceKey string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
+	key := sanitizeFsKey(sourceKey)
 	if localsink.isMultiPartEntry(key) {
 		return true, nil
 	}
@@ -391,6 +391,6 @@ func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, ne
 	glog.V(4).Infof("Update Entry key: %s", key)
 	// do delete and create
 	foundExistingEntry = util.FileExists(key)
-	err = localsink.CreateEntry(key, newEntry, signatures)
+	err = localsink.CreateEntry(sourceKey, newEntry, signatures)
 	return
 }
