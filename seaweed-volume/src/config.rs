@@ -1293,7 +1293,14 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     );
     let setting = |name: &str| toml_setting(&table, name);
     let text = |name: &str| setting(name).unwrap_or_default();
-    let flag = |name: &str| is_true(&text(name));
+    let flag = |name: &str| {
+        let lower = name.to_lowercase();
+        match toml_entry(&table, &lower.split('.').collect::<Vec<_>>()) {
+            Some(toml::Value::Integer(number)) => *number != 0,
+            Some(toml::Value::Float(number)) => *number != 0.0,
+            _ => is_true(&text(name)),
+        }
+    };
     let expires =
         |name: &str, default: i64| setting(name).map_or(0, |v| v.parse().unwrap_or(default));
     let server_auth = |section: &str| GrpcServerAuthPolicy {
@@ -2784,6 +2791,11 @@ previous_key = "read-old"
             let text = format!("[grpc.volume]\nverify_server_host = \"{value}\"\n");
             std::fs::write(tmp.path(), text).unwrap();
             assert!(auth(&[]).verify_host, "{value}");
+        }
+        for (value, on) in [("2", true), ("0", false), ("0.5", true), ("0.0", false)] {
+            let text = format!("[grpc]\nverify_server_host = {value}\n");
+            std::fs::write(tmp.path(), text).unwrap();
+            assert_eq!(auth(&[]).verify_host, on, "{value}");
         }
     }
 
