@@ -110,9 +110,9 @@ func TestForeignTable(t *testing.T) {
 	store_test.TestForeignTable(t, store, store.DB)
 }
 
-// A transaction that reads before it writes is not refused because a key-value
-// write came in between on the other pool.
-func TestTransactionWritesAfterAKvWrite(t *testing.T) {
+// No key-value write begins between a transaction's reads and its first write,
+// which SQLite would then refuse at once.
+func TestTransactionLocksOutKvWrites(t *testing.T) {
 	store := &SqliteStore{}
 	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
 		t.Fatal(err)
@@ -121,6 +121,9 @@ func TestTransactionWritesAfterAKvWrite(t *testing.T) {
 	ctx := context.Background()
 	entry := &filer.Entry{FullPath: "/dir/f", Attr: filer.Attr{Mode: 0644, Mtime: time.Now(), Crtime: time.Now()}}
 	if err := store.InsertEntry(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.KvDB.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -132,26 +135,16 @@ func TestTransactionWritesAfterAKvWrite(t *testing.T) {
 	if _, err := store.FindEntry(txCtx, entry.FullPath); err != nil {
 		t.Fatal(err)
 	}
-	put := make(chan error, 1)
-	go func() {
-		_, err := store.KvDB.ExecContext(ctx, `INSERT INTO "filemeta"(dirhash,name,directory,meta) VALUES (1,'k','d','v')`)
-		put <- err
-	}()
-	select {
-	case err := <-put:
-		if err != nil {
-			t.Fatal(err)
-		}
-		put <- nil
-	case <-time.After(200 * time.Millisecond): // waits for the transaction
+	if _, err := store.KvDB.ExecContext(ctx, "BEGIN IMMEDIATE"); err == nil || !strings.Contains(err.Error(), "database is locked") {
+		t.Errorf("a key-value write began inside the transaction: %v", err)
 	}
 	if err := store.DeleteEntry(txCtx, entry.FullPath); err != nil {
-		t.Fatalf("write after a read in one transaction: %v", err)
+		t.Fatal(err)
 	}
 	if err := store.CommitTransaction(txCtx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-put; err != nil {
+	if err := store.KvPut(ctx, []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
 }
