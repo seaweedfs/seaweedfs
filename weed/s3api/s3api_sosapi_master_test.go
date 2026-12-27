@@ -62,4 +62,8 @@ func TestCollectBucketUsageFromTopology(t *testing.T) {
 	}
 	rack.DataNodeInfos = append(rack.DataNodeInfos, &master_pb.DataNodeInfo{DiskInfos: map[string]*master_pb.DiskInfo{"": peer}})
 	check(590)
+
+	// A replica without size information must not erase the known size of shard 2.
+	peer.EcShardInfos[0].ShardSizes[0] = 0
+	check(590)
 }

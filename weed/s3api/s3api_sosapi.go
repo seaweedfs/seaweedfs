@@ -212,10 +212,16 @@ func collectBucketUsageFromTopology(t *master_pb.TopologyInfo, collectionName st
 							continue
 						}
 						shards := erasure_coding.ShardsInfoFromVolumeEcShardInformationMessage(ec)
-						if existing := ecVolumes[ec.Id]; existing != nil {
-							existing.Add(shards)
-						} else {
+						existing := ecVolumes[ec.Id]
+						if existing == nil {
 							ecVolumes[ec.Id] = shards
+							continue
+						}
+						// A replica may report a shard before its size is known.
+						for _, shard := range shards.AsSlice() {
+							if shard.Size != 0 {
+								existing.Set(shard)
+							}
 						}
 					}
 				}
