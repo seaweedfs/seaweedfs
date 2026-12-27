@@ -2240,7 +2240,7 @@ func (e *SQLEngine) extractTimeFromComparison(comp *ComparisonExpr, startTimeNs,
 		}
 	case GreaterEqualStr: // timestamp >= value
 		// the scan starts after its start time, so start just before the bound
-		if *startTimeNs == 0 || timeValue-1 > *startTimeNs {
+		if timeValue != math.MinInt64 && (*startTimeNs == 0 || timeValue-1 > *startTimeNs) {
 			*startTimeNs = timeValue - 1
 		}
 	case LessThanStr: // timestamp < value

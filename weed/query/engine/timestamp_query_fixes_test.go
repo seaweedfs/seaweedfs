@@ -70,6 +70,15 @@ func TestTimestampQueryFixes(t *testing.T) {
 		assert.Equal(t, largeTimestamp3, stopTimeNs, "Range with equal boundaries should stop at the bound")
 	})
 
+	t.Run("InclusiveBoundAtMinimumTime", func(t *testing.T) {
+		stmt, err := ParseSQL("SELECT * FROM test WHERE _ts_ns >= '1677-09-21T00:12:43.145224192Z'")
+		assert.NoError(t, err)
+
+		startTimeNs, stopTimeNs := engine.extractTimeFilters(stmt.(*SelectStatement).Where.Expr)
+		assert.Equal(t, int64(0), startTimeNs, "the earliest time should leave the scan unbounded")
+		assert.Equal(t, int64(0), stopTimeNs)
+	})
+
 	t.Run("Fix4_DifferentRangeBoundaries", func(t *testing.T) {
 		// Test that normal range queries still work correctly
 		rangeSQL := "SELECT * FROM test WHERE _ts_ns >= " + strconv.FormatInt(largeTimestamp1, 10) +
