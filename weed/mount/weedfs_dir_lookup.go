@@ -31,6 +31,9 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 
+	if name == "." || name == ".." {
+		defer func() { code = handleStatus(code) }()
+	}
 	var fullFilePath, dirPath util.FullPath
 	var possibleInode uint64
 	if name == "." || name == ".." {
@@ -131,6 +134,17 @@ func (wfs *WFS) hardLinkInode(inode uint64, hardLinkId []byte) uint64 {
 
 func linkIdInode(hardLinkId []byte) uint64 {
 	return util.NormalizeInode(uint64(util.HashStringToLong(string(hardLinkId))))
+}
+
+// handleStatus gives a failure to find a file by its handle the one status that
+// the kernel's NFS server has its clients try again on. It passes any other on
+// as ESTALE, and they give the file up.
+func handleStatus(status fuse.Status) fuse.Status {
+	switch status {
+	case fuse.OK, fuse.ENOENT, fuse.Status(syscall.ESTALE):
+		return status
+	}
+	return fuse.Status(syscall.ETIMEDOUT)
 }
 
 // resolveDotName answers the lookups the kernel sends to decode a file
