@@ -64,6 +64,7 @@ type VolumeLayout struct {
 	owner         *Collection
 	growRequest   atomic.Bool
 	lastGrowCount atomic.Uint32
+	assigned      atomic.Bool // since the last periodic growth scan
 	rp            *super_block.ReplicaPlacement
 	ttl           *needle.TTL
 	diskType      types.DiskType
@@ -962,14 +963,26 @@ func (vl *VolumeLayout) DoneGrowRequest() {
 	vl.growRequest.Store(false)
 }
 
+// SetLastGrowCount records an assign on this layout and the writableVolumeCount
+// the client asked for, 0 when it named none.
 func (vl *VolumeLayout) SetLastGrowCount(count uint32) {
 	if vl.lastGrowCount.Load() != count && count != 0 {
 		vl.lastGrowCount.Store(count)
+	}
+	// Last, so that a scan that takes the mark reads this count.
+	if !vl.assigned.Load() {
+		vl.assigned.Store(true)
 	}
 }
 
 func (vl *VolumeLayout) GetLastGrowCount() uint32 {
 	return vl.lastGrowCount.Load()
+}
+
+// TakeAssigned reports whether a client has assigned from this layout since the
+// last call.
+func (vl *VolumeLayout) TakeAssigned() bool {
+	return vl.assigned.Swap(false)
 }
 
 func (vl *VolumeLayout) ShouldGrowVolumes() bool {

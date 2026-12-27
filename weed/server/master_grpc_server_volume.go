@@ -111,6 +111,45 @@ func resetLeaderLayoutGauges(diskSeries writableDiskSeries) {
 	clear(diskSeries)
 }
 
+// growAhead is the periodic scan's growth of one layout, before writes use up
+// its volumes. A layout that no client has assigned from since the last scan is
+// left alone: more volumes would only take slots, and replace the empty ones
+// that volume.deleteEmpty has just removed.
+func (ms *MasterServer) growAhead(ctx context.Context, vl *topology.VolumeLayout, vgr *master_pb.VolumeGrowRequest, dcs map[topology.NodeId][]topology.NodeId) {
+	if ms.option.VolumeGrowthDisabled || !vl.TakeAssigned() {
+		return
+	}
+	var err error
+	lastGrowCount := vl.GetLastGrowCount()
+	writable, crowded := vl.GetWritableVolumeCount()
+	growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)
+	switch {
+	case mustGrow:
+		if rp, rpErr := super_block.NewReplicaPlacementFromString(vgr.Replication); rpErr != nil {
+			glog.V(0).Infof("failed to parse replica placement %s: %v", vgr.Replication, rpErr)
+		} else {
+			vgr.WritableVolumeCount = growCount
+			if ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) >= int64(vgr.WritableVolumeCount*uint32(rp.GetCopyCount())) {
+				_, err = ms.VolumeGrow(ctx, vgr)
+			}
+		}
+	case growCount > 0:
+		vgr.WritableVolumeCount = growCount
+		_, err = ms.VolumeGrow(ctx, vgr)
+	}
+	if err != nil {
+		glog.V(0).Infof("volume grow request failed: %+v", err)
+	}
+	for _, plan := range vl.PlanRackAwareGrowth(dcs, lastGrowCount, volumeGrowStepCount) {
+		vgr.DataCenter = plan.DataCenter
+		vgr.Rack = plan.Rack
+		vgr.WritableVolumeCount = plan.WritableVolumeCount
+		if _, err = ms.VolumeGrow(ctx, vgr); err != nil {
+			glog.V(0).Infof("volume grow request for dc:%s rack:%s failed: %+v", plan.DataCenter, plan.Rack, err)
+		}
+	}
+}
+
 func (ms *MasterServer) ProcessGrowRequest() {
 	go func() {
 		ctx := context.Background()
@@ -130,9 +169,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			layouts := ms.Topo.ListVolumeLayoutCollections()
 			diskSeries.retain(layouts)
 			for _, vlc := range layouts {
-				var err error
 				vl := vlc.VolumeLayout
-				lastGrowCount := vl.GetLastGrowCount()
 				if vl.HasGrowRequest() {
 					continue
 				}
@@ -144,35 +181,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
-				if ms.option.VolumeGrowthDisabled {
-					continue
-				}
-				growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)
-				switch {
-				case mustGrow:
-					if rp, rpErr := super_block.NewReplicaPlacementFromString(vgr.Replication); rpErr != nil {
-						glog.V(0).Infof("failed to parse replica placement %s: %v", vgr.Replication, rpErr)
-					} else {
-						vgr.WritableVolumeCount = growCount
-						if ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) >= int64(vgr.WritableVolumeCount*uint32(rp.GetCopyCount())) {
-							_, err = ms.VolumeGrow(ctx, vgr)
-						}
-					}
-				case growCount > 0:
-					vgr.WritableVolumeCount = growCount
-					_, err = ms.VolumeGrow(ctx, vgr)
-				}
-				if err != nil {
-					glog.V(0).Infof("volume grow request failed: %+v", err)
-				}
-				for _, plan := range vl.PlanRackAwareGrowth(dcs, lastGrowCount, volumeGrowStepCount) {
-					vgr.DataCenter = plan.DataCenter
-					vgr.Rack = plan.Rack
-					vgr.WritableVolumeCount = plan.WritableVolumeCount
-					if _, err = ms.VolumeGrow(ctx, vgr); err != nil {
-						glog.V(0).Infof("volume grow request for dc:%s rack:%s failed: %+v", plan.DataCenter, plan.Rack, err)
-					}
-				}
+				ms.growAhead(ctx, vl, vgr, dcs)
 			}
 		}
 	}()
