@@ -31,6 +31,42 @@ func TestFileCreatedAgainGetsAnotherInode(t *testing.T) {
 	require.NotEqual(t, first, create())
 }
 
+func TestInheritInode(t *testing.T) {
+	crtime := time.Unix(1700000000, 0)
+	x, y := NewHardLinkId(), NewHardLinkId()
+	hashed := util.FullPath("/a").AsInode(crtime.Unix())
+	for _, tc := range []struct {
+		name             string
+		oldLink, newLink HardLinkId
+		old, sent, want  uint64 // want 0 is a number of its own
+	}{
+		{"overwrite", nil, nil, 7, 0, 7},
+		{"overwrite by a client with a number of its own", nil, nil, 7, 8, 7},
+		{"write through a name", x, x, 7, 0, 7},
+		{"first link", nil, x, 7, 7, 7},
+		{"first link by a client that sends no number", nil, x, 7, 0, 7},
+		{"another file takes a linked name", x, nil, 7, 0, 0},
+		{"another file takes a linked name with the old number", x, nil, 7, 7, 0},
+		{"another file takes a linked name with its number", x, nil, 7, 8, 8},
+		{"a name of another linked file", x, y, 7, 8, 8},
+		{"a name of a linked file over a plain one", nil, x, 7, 8, 8},
+		{"from before numbers were stored", nil, nil, 0, 0, hashed},
+		{"from before numbers were stored, sent with one", nil, nil, 0, 8, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldEntry := &Entry{FullPath: "/a", Attr: Attr{Crtime: crtime, Inode: tc.old}, HardLinkId: tc.oldLink}
+			entry := &Entry{FullPath: "/a", Attr: Attr{Crtime: crtime, Inode: tc.sent}, HardLinkId: tc.newLink}
+			(&Filer{}).inheritInode(oldEntry, entry)
+			if tc.want != 0 {
+				require.Equal(t, tc.want, entry.Attr.Inode)
+				return
+			}
+			require.NotZero(t, entry.Attr.Inode)
+			require.NotEqual(t, tc.old, entry.Attr.Inode)
+		})
+	}
+}
+
 func TestEnsureEntryInodeSharesAcrossHardLinks(t *testing.T) {
 	f := &Filer{}
 	hardLinkId := NewHardLinkId()
