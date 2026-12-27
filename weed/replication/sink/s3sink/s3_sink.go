@@ -218,7 +218,8 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
-	budget := maxMetadataSize
+	// the content type and Expires count as well
+	budget := maxMetadataSize - len("Content-Type"+entry.Attributes.Mime) - len("Expires"+http.TimeFormat)
 	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
 	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
 	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
