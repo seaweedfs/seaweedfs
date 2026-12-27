@@ -270,18 +270,18 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	tmpName := filepath.Join(dir, fmt.Sprintf(".seaweedfs-tmp-%d", rand.Uint64()))
 
 	if target := entry.Attributes.SymlinkTarget; mode&os.ModeSymlink != 0 && target != "" {
-		if err := root.Symlink(target, tmpName); err != nil {
-			if !symlinkUnsupported(err) {
-				return err
+		err := root.Symlink(target, tmpName)
+		if err == nil {
+			if err = root.Rename(tmpName, shortFileName); err != nil {
+				root.Remove(tmpName)
 			}
-			glog.Warningf("local sink: skip symlink %s: %v", key, err)
-			return nil
-		}
-		if err := root.Rename(tmpName, shortFileName); err != nil {
-			root.Remove(tmpName)
 			return err
 		}
-		return nil
+		if !symlinkUnsupported(err) {
+			return err
+		}
+		// a rename deletes the old name once the new one is written
+		glog.Warningf("local sink: write symlink %s as a file: %v", key, err)
 	}
 
 	totalSize := filer.FileSize(entry)
