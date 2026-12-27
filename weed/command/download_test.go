@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -128,5 +129,52 @@ func TestReadJwtSignsBaseFileId(t *testing.T) {
 		"3,01637037d6_1.jpg": "3,01637037d6",
 	} {
 		require.Equal(t, want, readJwt(fid), fid)
+	}
+}
+
+func TestDownloadKeepsFileInSaveDir(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fid    string
+		served string
+		saveAs string
+	}{
+		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "escaped.txt"},
+		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "escaped.txt"},
+		{name: "dot dot", fid: "53,01deadbeef", served: "..", saveAs: "53,01deadbeef"},
+		{name: "plain name", fid: "54,01deadbeef", served: "photo.jpg", saveAs: "photo.jpg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vid, _, _ := strings.Cut(tc.fid, ",")
+			operation.InvalidateVolumeIdLocationCache(vid)
+			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
+			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": tc.served}))
+				w.Write([]byte("content"))
+			}))
+			defer volumeServer.Close()
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			grpcServer := grpc.NewServer()
+			master_pb.RegisterSeaweedServer(grpcServer, &lookupMaster{volumeServer: strings.TrimPrefix(volumeServer.URL, "http://")})
+			go grpcServer.Serve(listener)
+			defer grpcServer.Stop()
+			master := pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "save")
+			require.NoError(t, os.Mkdir(dir, 0755))
+
+			require.NoError(t, downloadToFile(func(context.Context) pb.ServerAddress { return master },
+				grpc.WithTransportCredentials(insecure.NewCredentials()), tc.fid, dir))
+
+			got, err := os.ReadFile(filepath.Join(dir, tc.saveAs))
+			require.NoError(t, err)
+			require.Equal(t, "content", string(got))
+			entries, err := os.ReadDir(parent)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "files written outside the save dir")
+		})
 	}
 }

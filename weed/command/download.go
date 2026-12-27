@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -80,7 +81,9 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	if filename == "" {
+	// the name comes from the server: keep the file in saveDir
+	filename = filepath.Base(filename)
+	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
 		filename = fileId
 	}
 	isFileList := false
