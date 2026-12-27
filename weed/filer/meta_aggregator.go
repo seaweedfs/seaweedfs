@@ -1110,10 +1110,11 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			return NewChunkStreamReaderFromLookup(ctx, lookupFn, chunks), nil
 		}
 
+		sinceNs := lastTsNs
 		stream, err := client.SubscribeLocalMetadata(ma.filer.peerSubscriptionContext(ctx), &filer_pb.SubscribeMetadataRequest{
 			ClientName:                   "filer:" + string(self),
 			PathPrefix:                   "/",
-			SinceNs:                      lastTsNs,
+			SinceNs:                      sinceNs,
 			ClientId:                     ma.filer.UniqueFilerId,
 			ClientEpoch:                  int64(atomic.LoadInt32(&ma.filer.UniqueFilerEpoch)),
 			ClientSupportsBatching:       true,
@@ -1137,6 +1138,11 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			default:
 			}
 			peerTsNs := event.TsNs
+			// A read from the peer's memory starts with the event at sinceNs,
+			// which was applied before sinceNs was saved.
+			if peerTsNs <= sinceNs {
+				return nil
+			}
 			if err := processEventFn(event); err != nil {
 				glog.V(0).Infof("SubscribeLocalMetadata process %s -> %s ts_ns=%d: %v", filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event), event.TsNs, err)
 				return fmt.Errorf("process %s -> %s ts_ns=%d: %w", filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event), event.TsNs, err)

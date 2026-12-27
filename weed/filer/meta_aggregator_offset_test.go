@@ -1,0 +1,97 @@
+package filer
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+)
+
+// resumingPeer is a filer with a store of its own. It streams its responses
+// from wherever it is asked to, then holds the stream until hold closes.
+type resumingPeer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	responses []*filer_pb.SubscribeMetadataResponse
+	hold      chan struct{}
+}
+
+func (p *resumingPeer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Signature: 7}, nil
+}
+
+func (p *resumingPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+	for _, resp := range p.responses {
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	if p.hold != nil {
+		select {
+		case <-p.hold:
+		case <-stream.Context().Done():
+		}
+	}
+	return status.Error(codes.Unavailable, "the test peer stops here")
+}
+
+// follow returns a filer with a store of its own that last saved savedTsNs as
+// its position in p's log, and its subscription to p.
+func (p *resumingPeer) follow(t *testing.T, savedTsNs int64) (f *Filer, savedOffset func() int64, subscribe func(stop chan struct{}) error) {
+	address := serveTestPeer(t, p)
+	f = newReplayTestFiler(newStubFilerStore())
+	ma := newTestAggregator()
+	ma.filer = f
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	ma.MetaLogBuffer = log_buffer.NewLogBuffer("aggregated", time.Minute, nil, nil, nil)
+	t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
+	if err := ma.updateOffset(f, address, 7, savedTsNs); err != nil {
+		t.Fatalf("save offset: %v", err)
+	}
+	savedOffset = func() int64 {
+		tsNs, err := ma.readOffset(f, address, 7)
+		if err != nil {
+			t.Fatalf("read offset: %v", err)
+		}
+		return tsNs
+	}
+	return f, savedOffset, func(stop chan struct{}) error {
+		_, err := ma.doSubscribeToOneFiler(f, "self:8888", address, 0, stop)
+		return err
+	}
+}
+
+func createEvent(dir, name string, tsNs int64) *filer_pb.SubscribeMetadataResponse {
+	return &filer_pb.SubscribeMetadataResponse{
+		Directory:         dir,
+		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: name}},
+		TsNs:              tsNs,
+	}
+}
+
+// The peer's log read from memory starts with the event at the saved offset.
+// It was applied before the offset was saved, and the entry it created may
+// have been deleted through another filer since.
+func TestPeerResumeSkipsTheEventAtTheSavedOffset(t *testing.T) {
+	savedTsNs := time.Now().Add(-time.Minute).UnixNano()
+	f, _, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{
+		createEvent("/dir", "deleted", savedTsNs),
+		createEvent("/dir", "created", savedTsNs+1),
+	}}).follow(t, savedTsNs)
+	if err := subscribe(make(chan struct{})); err == nil {
+		t.Fatal("the subscription did not end")
+	}
+	if _, err := f.Store.FindEntry(context.Background(), "/dir/deleted"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the event at the saved offset was applied again: %v", err)
+	}
+	if _, err := f.Store.FindEntry(context.Background(), "/dir/created"); err != nil {
+		t.Fatalf("the event after the saved offset was not applied: %v", err)
+	}
+}
