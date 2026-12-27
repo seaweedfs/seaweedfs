@@ -238,7 +238,7 @@ func removeRebuildDir(dir, name string) error {
 	}
 	for _, e := range entries {
 		n := e.Name()
-		if n != name+".dat" && n != name+".idx" && n != name+".vif" && !strings.HasPrefix(n, name+".vif.tmp.") {
+		if !e.Type().IsRegular() || n != name+".dat" && n != name+".idx" && n != name+".vif" && !strings.HasPrefix(n, name+".vif.tmp.") {
 			return fmt.Errorf("%s holds %s, which a rebuild does not make", dir, n)
 		}
 	}

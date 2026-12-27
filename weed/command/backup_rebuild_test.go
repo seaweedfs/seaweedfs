@@ -273,37 +273,51 @@ func TestBackupRebuildsQuarantinedCopy(t *testing.T) {
 	assertNoRebuildLeftovers(t, base)
 }
 
-// A rebuild leaves alone a scratch directory holding files it did not make.
+// A rebuild leaves alone a scratch directory holding entries it did not make.
 func TestBackupRebuildKeepsUnknownFiles(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
-	base := setBackupTestFlags(t)
-	vs, address := startBackupTestVolumeServer(t)
+	for _, unknown := range []struct {
+		name string
+		dir  bool
+	}{{"keep", false}, {"1.vif.tmp.keep", true}} {
+		t.Run(unknown.name, func(t *testing.T) {
+			base := setBackupTestFlags(t)
+			vs, address := startBackupTestVolumeServer(t)
 
-	vs.set(backupTestDat(t, 1, 6), false, 0)
-	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
-		t.Fatalf("first backup: %v", err)
-	}
-	oldDat := readBackupTestFile(t, base+".dat")
-	if err := os.Mkdir(base+".rebuild", 0755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"1.dat", "keep"} {
-		if err := os.WriteFile(filepath.Join(base+".rebuild", name), []byte(name), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
+			vs.set(backupTestDat(t, 1, 6), false, 0)
+			if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+				t.Fatalf("first backup: %v", err)
+			}
+			oldDat := readBackupTestFile(t, base+".dat")
+			if err := os.Mkdir(base+".rebuild", 0755); err != nil {
+				t.Fatal(err)
+			}
+			scratchDat, unknownPath := filepath.Join(base+".rebuild", "1.dat"), filepath.Join(base+".rebuild", unknown.name)
+			if err := os.WriteFile(scratchDat, []byte("1.dat"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if unknown.dir {
+				if err := os.Mkdir(unknownPath, 0755); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(unknownPath, []byte(unknown.name), 0644); err != nil {
+				t.Fatal(err)
+			}
 
-	vs.set(backupTestDat(t, 7, 2), false, 0)
-	if err, _ := backupFromLocation(address, dialOption, 1); err == nil {
-		t.Fatalf("rebuild over a directory with other files succeeded")
-	}
-	for _, name := range []string{"1.dat", "keep"} {
-		if !bytes.Equal(readBackupTestFile(t, filepath.Join(base+".rebuild", name)), []byte(name)) {
-			t.Fatalf("%s in the scratch directory was changed", name)
-		}
-	}
-	if !bytes.Equal(readBackupTestFile(t, base+".dat"), oldDat) {
-		t.Fatalf("a failed rebuild changed the local copy")
+			vs.set(backupTestDat(t, 7, 2), false, 0)
+			if err, _ := backupFromLocation(address, dialOption, 1); err == nil {
+				t.Fatalf("rebuild over a directory with other entries succeeded")
+			}
+			if !bytes.Equal(readBackupTestFile(t, scratchDat), []byte("1.dat")) {
+				t.Fatalf("1.dat in the scratch directory was changed")
+			}
+			if _, err := os.Stat(unknownPath); err != nil {
+				t.Fatalf("%s in the scratch directory was removed: %v", unknown.name, err)
+			}
+			if !bytes.Equal(readBackupTestFile(t, base+".dat"), oldDat) {
+				t.Fatalf("a failed rebuild changed the local copy")
+			}
+		})
 	}
 }
 
