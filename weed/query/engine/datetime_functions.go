@@ -158,10 +158,12 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 		truncated = t.Add(-(time.Duration(t.Minute())*time.Minute +
 			time.Duration(t.Second())*time.Second +
 			time.Duration(t.Nanosecond())))
-		// A 30-minute offset change inside the hour (Lord Howe Island) moves
-		// the subtraction off the hour; use the wall-clock start then.
-		if truncated.Hour() != t.Hour() || truncated.Minute() != 0 {
-			truncated = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, t.Location())
+		// If the offset changed inside the hour (a 30-minute DST change, or a
+		// zone dropping a seconds offset), the hour starts when the current
+		// offset took effect. This keeps the result at or before t, and
+		// truncating it again returns it unchanged.
+		if start, _ := t.ZoneBounds(); !start.IsZero() && truncated.Before(start) {
+			truncated = start
 		}
 	case "day", "days":
 		truncated = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
