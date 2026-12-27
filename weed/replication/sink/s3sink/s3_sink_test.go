@@ -13,8 +13,10 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestBuildTaggingString_ShouldStripTagPrefix(t *testing.T) {
@@ -57,9 +59,11 @@ func TestBuildTaggingString_ShouldURLEncodeValues(t *testing.T) {
 // so the SDK is satisfied without making a real network call.
 type capturePutRoundTripper struct {
 	uploadReq *http.Request
+	requests  []string
 }
 
 func (c *capturePutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.requests = append(c.requests, req.Method+" "+req.URL.Path)
 	if req.Method == http.MethodPut {
 		c.uploadReq = req.Clone(req.Context())
 	}
@@ -288,5 +292,70 @@ func TestS3SinkCreateEntryForwardsOnlyMd5DigestsAsContentMd5(t *testing.T) {
 		} else {
 			require.NotEqual(t, forwarded, rt.uploadReq.Header.Get("Content-Md5"), "a sha256 digest must not go out as Content-MD5")
 		}
+	}
+}
+
+func TestS3SinkObjectsHeldByFolders(t *testing.T) {
+	folder := func(mime, content string, extended ...string) *filer_pb.Entry {
+		entry := &filer_pb.Entry{
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{Mime: mime},
+			Content:     []byte(content),
+			Extended:    map[string][]byte{},
+		}
+		for _, k := range extended {
+			entry.Extended[k] = []byte("true")
+		}
+		return entry
+	}
+	marker := folder(s3_constants.FolderMimeType, "marker")           // the key "dir/a/"
+	under := folder("", "object", s3_constants.SeaweedFSPrefixObject) // "dir/a", with "dir/a/b" beside it
+	plain := folder("", "")
+	touched := func(entry *filer_pb.Entry) *filer_pb.Entry {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.Attributes.Mtime++
+		return entry
+	}
+
+	remoteAt := func(etag string) *filer_pb.Entry {
+		entry := folder("", "object", s3_constants.SeaweedFSPrefixObject)
+		entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: etag, RemoteSize: 6}
+		return entry
+	}
+	create := func(entry *filer_pb.Entry) func(*S3Sink) error {
+		return func(s *S3Sink) error { return s.CreateEntry("/dir/a", entry, nil) }
+	}
+	remove := func(entry *filer_pb.Entry) func(*S3Sink) error {
+		return func(s *S3Sink) error { return sink.DeleteEntryVersion(s, "/dir/a", entry, 0, true, false, nil) }
+	}
+	update := func(old, new *filer_pb.Entry) func(*S3Sink) error {
+		return func(s *S3Sink) error {
+			_, err := s.UpdateEntry("/dir/a", old, "/dir", new, true, nil)
+			return err
+		}
+	}
+	for name, tc := range map[string]struct {
+		do   func(*S3Sink) error
+		want []string
+	}{
+		"folder object":                  {create(marker), []string{"PUT /bucket/dir/a/"}},
+		"object with keys under it":      {create(under), []string{"PUT /bucket/dir/a"}},
+		"plain folder":                   {create(plain), nil},
+		"delete folder object":           {remove(marker), []string{"DELETE /bucket/dir/a/"}},
+		"delete object with keys under":  {remove(under), []string{"DELETE /bucket/dir/a"}},
+		"delete plain folder":            {remove(plain), nil},
+		"folder object removed":          {update(marker, plain), []string{"DELETE /bucket/dir/a/"}},
+		"object removed beside its keys": {update(under, plain), []string{"DELETE /bucket/dir/a"}},
+		"folder object rewritten":        {update(marker, folder(s3_constants.FolderMimeType, "rewritten")), []string{"PUT /bucket/dir/a/"}},
+		"folder object becomes \"a\"":    {update(marker, under), []string{"PUT /bucket/dir/a", "DELETE /bucket/dir/a/"}},
+		"folder object times saved":      {update(marker, touched(marker)), nil},
+		"object beside its keys touched": {update(under, touched(under)), nil},
+		"remote object replaced":         {update(remoteAt("old"), remoteAt("new")), []string{"PUT /bucket/dir/a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, rt := newCapturingS3Sink(t)
+			require.NoError(t, tc.do(s))
+			require.Equal(t, tc.want, rt.requests)
+		})
 	}
 }

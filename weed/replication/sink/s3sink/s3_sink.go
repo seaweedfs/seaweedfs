@@ -1,9 +1,11 @@
 package S3Sink
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"mime"
 	"net/url"
 	"strconv"
@@ -164,10 +166,29 @@ func (s3sink *S3Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks b
 
 }
 
-func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
-	key = cleanKey(key)
+// DeleteEntryVersion deletes the object the removed entry held.
+func (s3sink *S3Sink) DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error {
+	if key = objectKey(key, oldEntry); key == "" {
+		return nil
+	}
+	return s3sink.DeleteEntry(key, false, deleteIncludeChunks, signatures)
+}
 
-	if entry.IsDirectory {
+// objectKey is the key of the object an entry holds. A folder holds "dir/" (a
+// folder object), "dir" (an object with other keys under it), or nothing, for
+// which the key is empty.
+func objectKey(key string, entry *filer_pb.Entry) string {
+	switch {
+	case !entry.IsDirectory, entry.IsPrefixObject():
+		return key
+	case entry.GetAttributes().GetMime() != "":
+		return key + "/"
+	}
+	return ""
+}
+
+func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
+	if key = objectKey(cleanKey(key), entry); key == "" {
 		return nil
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
@@ -273,7 +294,29 @@ func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileC
 
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
-	return true, s3sink.CreateEntry(key, newEntry, signatures)
+	// a mount saves a folder's times while files under it change
+	if !newEntry.IsDirectory || !sameObject(oldEntry, newEntry) {
+		if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
+			return true, err
+		}
+	}
+	// a folder can lose its object and stay a folder
+	if old := objectKey(key, oldEntry); old != "" && old != objectKey(key, newEntry) {
+		return true, s3sink.DeleteEntry(old, false, deleteIncludeChunks, signatures)
+	}
+	return true, nil
+}
+
+// sameObject reports whether two entries hold the same object: the same data,
+// remote object, content type, digest and extended attributes, whatever their times.
+func sameObject(a, b *filer_pb.Entry) bool {
+	if (a.RemoteEntry == nil) != (b.RemoteEntry == nil) || a.RemoteEntry != nil && !filer.SameRemoteObject(a.RemoteEntry, b.RemoteEntry) {
+		return false
+	}
+	return filer.IsSameData(a, b) &&
+		a.GetAttributes().GetMime() == b.GetAttributes().GetMime() &&
+		bytes.Equal(a.GetAttributes().GetMd5(), b.GetAttributes().GetMd5()) &&
+		maps.EqualFunc(a.Extended, b.Extended, bytes.Equal)
 }
 
 func cleanKey(key string) string {
