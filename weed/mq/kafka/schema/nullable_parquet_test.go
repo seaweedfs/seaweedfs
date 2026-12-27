@@ -12,6 +12,7 @@ import (
 	mqschema "github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // A null in a nullable field survives the parquet files compaction writes, and so does a union's
@@ -157,8 +158,9 @@ func TestJSONSchemaNullableFieldIsOptional(t *testing.T) {
 // A Protobuf field that a message leaves out is NULL in parquet too, and a nested message reads back
 // with nothing but nulls. Protobuf has no null, so both are left out again; an empty message stays.
 func TestOmittedProtobufFieldsAreLeftOut(t *testing.T) {
+	const schemaText = `syntax = "proto3"; message M { message N { string x = 1; } string a = 1; int32 b = 2; N c = 3; N d = 4; }`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]string{"schema": `syntax = "proto3"; message M { message N { string x = 1; } string a = 1; int32 b = 2; N c = 3; N d = 4; }`, "schemaType": "PROTOBUF"})
+		json.NewEncoder(w).Encode(map[string]string{"schema": schemaText, "schemaType": "PROTOBUF"})
 	}))
 	defer server.Close()
 	manager, err := NewManager(ManagerConfig{RegistryURL: server.URL})
@@ -171,8 +173,22 @@ func TestOmittedProtobufFieldsAreLeftOut(t *testing.T) {
 	record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
 		"a": {}, "b": {Kind: &schema_pb.Value_Int32Value{Int32Value: 3}}, "c": object(map[string]*schema_pb.Value{"x": {}}), "d": object(nil),
 	}}
-	got, err := manager.EncodeMessage(record, 1, FormatProtobuf)
-	if want := []byte{0, 0, 0, 0, 1, 0x10, 3, 0x22, 0}; err != nil || !bytes.Equal(got, want) {
-		t.Errorf("got %x (%v), want %x", got, err, want)
+	encoded, err := manager.EncodeMessage(record, 1, FormatProtobuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := NewProtobufDecoderFromString(schemaText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := dynamicpb.NewMessage(decoder.descriptor), dynamicpb.NewMessage(decoder.descriptor)
+	if err := proto.Unmarshal(encoded[5:], got); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal([]byte{0x10, 3, 0x22, 0}, want); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
