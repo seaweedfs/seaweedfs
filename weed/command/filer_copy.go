@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -568,7 +569,12 @@ func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks 
 	return manifested, nil
 }
 
+// detectMimeType goes by the file name, as the filer does for a file stored
+// without a type, and looks at the content when the name says nothing.
 func detectMimeType(f *os.File) string {
+	if byName := mime.TypeByExtension(filepath.Ext(f.Name())); byName != "" && byName != "application/octet-stream" {
+		return byName
+	}
 	head := make([]byte, 512)
 	f.Seek(0, io.SeekStart)
 	n, err := f.Read(head)
