@@ -1134,7 +1134,7 @@ func (h *Handler) processRequestSync(req *kafkaRequest) ([]byte, error) {
 		response, err = h.handleMetadata(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyListOffsets:
-		response, err = h.handleListOffsets(req.correlationID, req.apiVersion, req.requestBody)
+		response, err = h.handleListOffsets(req.ctx, req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyCreateTopics:
 		response, err = h.handleCreateTopics(req.correlationID, req.apiVersion, req.requestBody)
@@ -1883,7 +1883,7 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	return topics
 }
 
-func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 
 	// Parse minimal request to understand what's being asked (header already stripped)
 	offset := 0
@@ -2014,17 +2014,14 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 					}
 				}
 				responseTimestamp = 0 // No specific timestamp for latest
-			default: // specific timestamp - find offset by timestamp
-				// For timestamp-based lookup, we need to implement this properly
-				// For now, return 0 as fallback
-				responseOffset = 0
-				responseTimestamp = timestamp
+			default: // the first record stamped at or after timestamp
+				var err error
+				responseOffset, responseTimestamp, err = h.offsetForTimestamp(ctx, string(topicName), int32(partitionID), timestamp)
+				if err != nil {
+					errorCode = ErrorCodeNotLeaderOrFollower
+				}
 			}
 
-			// Ensure we never return a timestamp as offset - this was the bug!
-			if responseOffset > 1000000000 { // If offset looks like a timestamp
-				responseOffset = 0
-			}
 			if errorCode != ErrorCodeNone {
 				responseTimestamp, responseOffset = -1, -1
 				binary.BigEndian.PutUint16(response[errorCodeOffset:], uint16(errorCode))
@@ -2058,6 +2055,37 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 	}
 	return response, nil
 
+}
+
+// offsetForTimestamp returns the offset and time (ms) of the first record stamped at or after
+// timestamp, or -1 and -1 when there is none. The broker stamps records in offset order, so it
+// halves the log, reading one record at a time.
+func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (int64, int64, error) {
+	low, err := h.seaweedMQHandler.GetEarliestOffset(topic, partition)
+	if err != nil {
+		return -1, -1, err
+	}
+	high, err := h.seaweedMQHandler.GetLatestOffset(topic, partition)
+	if err != nil {
+		return -1, -1, err
+	}
+	offset, recordTime := int64(-1), int64(-1)
+	for low < high {
+		mid := low + (high-low)/2
+		records, err := h.seaweedMQHandler.GetStoredRecords(ctx, topic, partition, mid, 1)
+		if err != nil {
+			return -1, -1, err
+		}
+		if len(records) == 0 {
+			return -1, -1, fmt.Errorf("no record at offset %d of %s[%d], below its high water mark", mid, topic, partition)
+		}
+		if ms := records[0].GetTimestamp() / 1000000; ms < timestamp {
+			low = records[0].GetOffset() + 1
+		} else {
+			offset, recordTime, high = records[0].GetOffset(), ms, mid
+		}
+	}
+	return offset, recordTime, nil
 }
 
 func (h *Handler) handleCreateTopics(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {

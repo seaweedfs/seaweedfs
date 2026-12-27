@@ -1,0 +1,91 @@
+package protocol
+
+import (
+	"context"
+	"encoding/binary"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
+)
+
+type loggedRecord struct{ offset, ms int64 }
+
+func (r loggedRecord) GetKey() []byte      { return nil }
+func (r loggedRecord) GetValue() []byte    { return []byte("v") }
+func (r loggedRecord) GetTimestamp() int64 { return r.ms * 1000000 }
+func (r loggedRecord) GetOffset() int64    { return r.offset }
+
+// loggedPartition is one partition's log as the brokers serve it.
+type loggedPartition struct {
+	FastMockHandler
+	records []loggedRecord
+}
+
+func (p *loggedPartition) GetEarliestOffset(string, int32) (int64, error) {
+	if len(p.records) == 0 {
+		return 0, nil
+	}
+	return p.records[0].offset, nil
+}
+
+func (p *loggedPartition) GetLatestOffset(string, int32) (int64, error) {
+	if len(p.records) == 0 {
+		return 0, nil
+	}
+	return p.records[len(p.records)-1].offset + 1, nil
+}
+
+func (p *loggedPartition) GetStoredRecords(_ context.Context, _ string, _ int32, from int64, max int) (records []integration.SMQRecord, err error) {
+	for _, record := range p.records {
+		if record.offset >= from && len(records) < max {
+			records = append(records, record)
+		}
+	}
+	return records, nil
+}
+
+func TestListOffsetsByTimestamp(t *testing.T) {
+	// a gap in the offsets, as retention or compaction leaves, and two records of the same time,
+	// once from offset 0 and once past 2^32
+	for _, base := range []int64{0, 1 << 32} {
+		log := &loggedPartition{records: []loggedRecord{{base + 5, 1000}, {base + 6, 2000}, {base + 8, 2000}, {base + 9, 4000}}}
+		for _, tc := range []struct{ timestamp, offset, ms int64 }{
+			{0, base + 5, 1000},
+			{1000, base + 5, 1000},
+			{1001, base + 6, 2000},
+			{2000, base + 6, 2000},
+			{2001, base + 9, 4000},
+			{4000, base + 9, 4000},
+			{4001, -1, -1},
+		} {
+			testListOffsetsByTimestamp(t, log, tc.timestamp, tc.offset, tc.ms)
+		}
+	}
+	testListOffsetsByTimestamp(t, &loggedPartition{}, 1000, -1, -1)
+}
+
+func testListOffsetsByTimestamp(t *testing.T, log *loggedPartition, timestamp, wantOffset, wantMs int64) {
+	t.Helper()
+	h := &Handler{seaweedMQHandler: log}
+	// ListOffsets v1: replica_id, topics[name, partitions[index, timestamp]]
+	request := binary.BigEndian.AppendUint32(nil, 0xffffffff)
+	request = binary.BigEndian.AppendUint32(request, 1)
+	request = binary.BigEndian.AppendUint16(request, uint16(len("events")))
+	request = append(request, "events"...)
+	request = binary.BigEndian.AppendUint32(request, 1)
+	request = binary.BigEndian.AppendUint32(request, 0)
+	request = binary.BigEndian.AppendUint64(request, uint64(timestamp))
+
+	response, err := h.handleListOffsets(context.Background(), 1, 1, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the partition is last: error(2) timestamp(8) offset(8)
+	partition := response[len(response)-18:]
+	code := int16(binary.BigEndian.Uint16(partition))
+	ms := int64(binary.BigEndian.Uint64(partition[2:]))
+	offset := int64(binary.BigEndian.Uint64(partition[10:]))
+	if code != ErrorCodeNone || offset != wantOffset || ms != wantMs {
+		t.Errorf("timestamp %d: got error %d offset %d time %d, want offset %d time %d", timestamp, code, offset, ms, wantOffset, wantMs)
+	}
+}
