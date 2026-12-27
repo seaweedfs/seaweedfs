@@ -3296,7 +3296,11 @@ impl VolumeServer for VolumeGrpcService {
                         let _ = tx.blocking_send(Err(failed_read(status)));
                         return;
                     }
-                    Err(None) => return, // receiver dropped
+                    Err(None) => {
+                        // receiver dropped
+                        crate::metrics::FILE_READ_FAILURES.inc();
+                        return;
+                    }
                 }
             }
         });
