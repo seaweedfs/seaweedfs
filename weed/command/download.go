@@ -24,8 +24,9 @@ import (
 var (
 	d DownloadOptions
 
-	stagedDownloads    sync.Map
-	stagedDownloadHook sync.Once
+	stagedDownloads     = map[string]*os.File{}
+	stagedDownloadsLock sync.Mutex
+	stagedDownloadHook  sync.Once
 )
 
 type DownloadOptions struct {
@@ -147,31 +148,11 @@ func saveDownload(target string, write func(*os.File) error) error {
 		mode = 0600
 	}
 
-	// An interrupt exits without running deferred calls.
-	stagedDownloadHook.Do(func() {
-		grace.OnInterrupt(func() {
-			stagedDownloads.Range(func(name, f any) bool {
-				// Windows cannot remove a file that is still open.
-				if f, ok := f.(*os.File); ok {
-					f.Close()
-				}
-				os.Remove(name.(string))
-				return true
-			})
-		})
-	})
-	tmp := filepath.Join(filepath.Dir(target), ".download-"+rand.Text())
-	stagedDownloads.Store(tmp, nil)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	f, err := createStagedDownload(filepath.Dir(target), mode)
 	if err != nil {
-		stagedDownloads.Delete(tmp)
 		return err
 	}
-	stagedDownloads.Store(tmp, f)
-	defer func() {
-		os.Remove(tmp)
-		stagedDownloads.Delete(tmp)
-	}()
+	defer removeStagedDownload(f)
 	if info == nil {
 		err = write(f)
 	} else {
@@ -191,7 +172,36 @@ func saveDownload(target string, write func(*os.File) error) error {
 	if !sameDownloadTarget(info, latest) {
 		return fmt.Errorf("download target %s changed during download", target)
 	}
-	return os.Rename(tmp, target)
+	return os.Rename(f.Name(), target)
+}
+
+// An interrupt exits without running deferred calls. The hook keeps the lock,
+// so no new file is staged after it starts.
+func createStagedDownload(dir string, mode os.FileMode) (*os.File, error) {
+	stagedDownloadHook.Do(func() {
+		grace.OnInterrupt(func() {
+			stagedDownloadsLock.Lock()
+			for _, f := range stagedDownloads {
+				// Windows cannot remove a file that is still open.
+				f.Close()
+				os.Remove(f.Name())
+			}
+		})
+	})
+	stagedDownloadsLock.Lock()
+	defer stagedDownloadsLock.Unlock()
+	f, err := os.OpenFile(filepath.Join(dir, ".download-"+rand.Text()), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err == nil {
+		stagedDownloads[f.Name()] = f
+	}
+	return f, err
+}
+
+func removeStagedDownload(f *os.File) {
+	stagedDownloadsLock.Lock()
+	defer stagedDownloadsLock.Unlock()
+	os.Remove(f.Name())
+	delete(stagedDownloads, f.Name())
 }
 
 func sameDownloadTarget(before, after os.FileInfo) bool {
