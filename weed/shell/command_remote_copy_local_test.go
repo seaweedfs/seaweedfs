@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -423,4 +424,66 @@ func TestFileFilter_matchesName(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A lazy mount lists only what has been asked for, so -delete would remove the
+// remote files the filer never saw. Pulling the whole mount lists them.
+func TestRemoteCopyLocalDeleteWaitsForTheMetadataOfALazyMount(t *testing.T) {
+	fake, conf, _ := newMountFiler(t, nil, map[string]string{"/a": "v1", "/b": "v1"})
+	content, err := proto.Marshal(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.write(filer.DirectoryEtcRemote+"/"+conf.Name+filer.REMOTE_STORAGE_CONF_SUFFIX, &filer_pb.Entry{Content: content})
+	env := newFsDuTestCommandEnv(t, fake)
+
+	run := func(command interface {
+		Do([]string, *CommandEnv, io.Writer) error
+	}, args ...string) (string, error) {
+		var out strings.Builder
+		err := command.Do(args, env, &out)
+		return out.String(), err
+	}
+	must := func(out string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	mount := func(args ...string) {
+		t.Helper()
+		must(run(&commandRemoteMount{}, append([]string{"-dir=/mnt", "-remote=" + conf.Name + "/b", "-nonempty"}, args...)...))
+	}
+	wantRefused := func(step string) {
+		t.Helper()
+		if _, err := run(&commandRemoteCopyLocal{}, "-dir=/mnt", "-delete", "-dryRun"); err == nil || !strings.Contains(err.Error(), "remote.meta.sync -dir=/mnt") {
+			t.Fatalf("%s: -delete error %v, want one that names remote.meta.sync", step, err)
+		}
+	}
+	wantAllowed := func(step string) {
+		t.Helper()
+		if out := must(run(&commandRemoteCopyLocal{}, "-dir=/mnt", "-delete", "-dryRun")); !strings.Contains(out, "Files to delete from remote: 0") {
+			t.Fatalf("%s: %s", step, out)
+		}
+	}
+
+	mount("-metadataStrategy=lazy")
+	wantRefused("lazy mount")
+	must(run(&commandRemoteMetaSync{}, "-dir=/mnt/sub"))
+	wantRefused("one folder pulled")
+
+	// remounted while the metadata is pulled: the new mount is left alone
+	fake.remote.beforeListing = func() {
+		fake.remote.beforeListing = nil
+		mount("-metadataStrategy=lazy", "-listingCacheTTL=60")
+	}
+	must(run(&commandRemoteMetaSync{}, "-dir=/mnt"))
+	wantRefused("remounted during the pull")
+
+	must(run(&commandRemoteMetaSync{}, "-dir=/mnt"))
+	wantAllowed("whole mount pulled")
+
+	mount("-metadataStrategy=eager")
+	wantAllowed("eager mount")
 }

@@ -60,6 +60,7 @@ func (c *commandRemoteCopyLocal) Help() string {
 	- You want scheduled one-shot backups that also propagate local deletions (with -delete)
 
 	Notes on -delete:
+	- a -metadataStrategy=lazy mount refuses it until remote.meta.sync has pulled the whole mount
 	- only remote files under -dir are considered; paths outside it are never deleted
 	- -include/-exclude patterns also limit which remote files are deleted
 	- size/age filters only apply to copying, not to deletion
@@ -102,6 +103,10 @@ func (c *commandRemoteCopyLocal) Do(args []string, commandEnv *CommandEnv, write
 	if detectErr != nil {
 		jsonPrintln(writer, mappings)
 		return detectErr
+	}
+	// -delete takes what the filer does not list as deleted
+	if *deleteExtraneous && remoteStorageMountedLocation.LazyMetadata {
+		return fmt.Errorf("%s was mounted with -metadataStrategy=lazy, so the filer may not list every remote file and -delete would remove the others: run remote.meta.sync -dir=%s first", localMountedDir, localMountedDir)
 	}
 
 	// perform local to remote copy

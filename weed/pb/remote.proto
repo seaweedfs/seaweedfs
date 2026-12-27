@@ -90,4 +90,5 @@ message RemoteStorageLocation {
   int32 listing_cache_ttl_seconds = 4; // 0 = disabled; >0 enables on-demand directory listing with this TTL in seconds
   optional int32 cache_wait_ms = 5; // unset = size based default; 0 = read straight from the remote without caching
   string if_match_etag = 6; // on a read: the ETag the object must still have, empty = read whatever is there
+  bool lazy_metadata = 7; // mounted lazy and not yet pulled whole: the filer may not list every remote file
 }

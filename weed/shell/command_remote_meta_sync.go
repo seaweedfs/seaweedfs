@@ -83,6 +83,21 @@ func (c *commandRemoteMetaSync) Do(args []string, commandEnv *CommandEnv, writer
 		return fmt.Errorf("cache meta data: %w", err)
 	}
 
+	// With a lazy mount pulled as a whole, the filer lists what the remote has.
+	if remoteStorageMountedLocation.LazyMetadata && strings.TrimSuffix(*dir, "/") == strings.TrimSuffix(localMountedDir, "/") {
+		// read again: the mount may have changed while the metadata was pulled
+		current, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
+		if err != nil {
+			return err
+		}
+		if location := current.Mappings[localMountedDir]; proto.Equal(location, remoteStorageMountedLocation) {
+			location.LazyMetadata = false
+			if err = filer.InsertMountMapping(commandEnv, localMountedDir, location); err != nil {
+				return fmt.Errorf("save mount mapping: %w", err)
+			}
+		}
+	}
+
 	return nil
 }
 
