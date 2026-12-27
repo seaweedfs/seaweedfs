@@ -394,9 +394,11 @@ func (localsink *LocalSink) removeReplacedLink(sourceKey, key string) error {
 }
 
 // replayedUnderLink reports an event under a parent the backup holds as a link
-// where the source has no folder. The source has no entries under a file or
-// link, so the event is a replay of one from before that folder was replaced
-// or removed, and following the link would change the files it points to.
+// where the source has no folder, or where the link points to the copy of
+// another source entry. The source has no entries under a file or link, so the
+// event is a replay of one from before that folder was replaced or removed; a
+// folder made again in its place keeps the link until its own event, and
+// following the link would change the files it points to.
 func (localsink *LocalSink) replayedUnderLink(sourceKey, rel string) (bool, error) {
 	if localsink.filerSource == nil || localsink.isIncremental {
 		return false, nil
@@ -412,7 +414,8 @@ func (localsink *LocalSink) replayedUnderLink(sourceKey, rel string) (bool, erro
 		if name == "." {
 			return false, nil
 		}
-		info, err := os.Lstat(filepath.Join(append([]string{localsink.Dir}, names[:i+1]...)...))
+		link := filepath.Join(append([]string{localsink.Dir}, names[:i+1]...)...)
+		info, err := os.Lstat(link)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return false, nil
 		}
@@ -426,16 +429,53 @@ func (localsink *LocalSink) replayedUnderLink(sourceKey, rel string) (bool, erro
 		if !ok {
 			return false, nil
 		}
-		isFolder, err := localsink.sourceIsFolder(sourcePath)
+		live, err := localsink.sourceEntry(sourcePath)
 		if err != nil {
 			return false, err
 		}
-		if !isFolder {
+		if live == nil || !live.IsDirectory {
 			glog.V(1).Infof("local sink: skip %s, the source has no folder %s", sourceKey, sourcePath)
 			return true, nil
 		}
+		targetPath, ok := localsink.linkTargetSourcePath(link)
+		if !ok {
+			continue
+		}
+		if targetPath != "" {
+			target, err := localsink.sourceEntry(targetPath)
+			if err != nil {
+				return false, err
+			}
+			if target == nil {
+				continue
+			}
+		}
+		glog.V(1).Infof("local sink: skip %s, the backup link %s points to the copy of a source entry", sourceKey, link)
+		return true, nil
 	}
 	return false, nil
+}
+
+// linkTargetSourcePath maps the folder a backup link points to back to the
+// source path it holds the copy of; an empty path is the source root. It is
+// not ok for a link that does not resolve inside the sink directory.
+func (localsink *LocalSink) linkTargetSourcePath(link string) (util.FullPath, bool) {
+	base, err := filepath.EvalSymlinks(localsink.Dir)
+	if err != nil {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		return "", false
+	}
+	inside, err := filepath.Rel(base, resolved)
+	if err != nil || !filepath.IsLocal(inside) {
+		return "", false
+	}
+	if inside == "." {
+		return "", true
+	}
+	return localsink.sourcePath(filepath.Join(localsink.Dir, inside))
 }
 
 // removeDatedParentLink removes a link among the parents of an incremental
@@ -474,17 +514,17 @@ func (localsink *LocalSink) removeDatedParentLink(root *os.Root, rel string) err
 	return nil
 }
 
-func (localsink *LocalSink) sourceIsFolder(sourcePath util.FullPath) (bool, error) {
+func (localsink *LocalSink) sourceEntry(sourcePath util.FullPath) (*filer_pb.Entry, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
 	defer cancel()
 	live, _, _, err := filer_pb.GetEntry(ctx, localsink.filerSource, sourcePath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("look up source %s: %w", sourcePath, err)
+		return nil, fmt.Errorf("look up source %s: %w", sourcePath, err)
 	}
-	return live != nil && live.IsDirectory, nil
+	return live, nil
 }
 
 func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

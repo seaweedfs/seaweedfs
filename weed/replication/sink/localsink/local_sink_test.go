@@ -238,17 +238,20 @@ func TestLocalSinkReplayUnderLink(t *testing.T) {
 	file := &filer_pb.Entry{Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
 	for _, tc := range []struct {
 		name   string
-		live   *filer_pb.Entry
+		live   map[string]*filer_pb.Entry
 		lookup error
 		want   string
+		asked  string
 	}{
-		{"source link", link, nil, "keep"},
-		{"source folder", folder, nil, "old"},
-		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "keep"},
-		{"source gone", nil, nil, "keep"},
+		{"source link", map[string]*filer_pb.Entry{"/src/latest": link}, nil, "keep", "/src/latest"},
+		// the source made a folder again in place of the link
+		{"source folder again", map[string]*filer_pb.Entry{"/src/latest": folder, "/src/run-005": folder}, nil, "keep", "/src/run-005"},
+		{"user link", map[string]*filer_pb.Entry{"/src/latest": folder}, nil, "old", "/src/run-005"},
+		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "keep", "/src/latest"},
+		{"source gone", map[string]*filer_pb.Entry{}, nil, "keep", "/src/latest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
+			src := &liveSourceFiler{byPath: tc.live, err: tc.lookup}
 			sink := &LocalSink{}
 			sink.initialize(t.TempDir(), false)
 			sink.SetSourceFiler(startLiveSourceFiler(t, src))
@@ -276,8 +279,8 @@ func TestLocalSinkReplayUnderLink(t *testing.T) {
 			if got, err := os.ReadFile(model); err != nil || string(got) != tc.want {
 				t.Fatalf("run-005/model = %q, %v, want %q", got, err, tc.want)
 			}
-			if got := src.asked.Load(); got != "/src/latest" {
-				t.Fatalf("looked up %v, want /src/latest", got)
+			if got := src.asked.Load(); got != tc.asked {
+				t.Fatalf("looked up %v, want %s", got, tc.asked)
 			}
 			if tc.want != "keep" || tc.lookup != nil {
 				return
