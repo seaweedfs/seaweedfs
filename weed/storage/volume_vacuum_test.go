@@ -261,6 +261,38 @@ func TestCommitCompactKeepsEmptyNeedleWrittenDuringCompaction(t *testing.T) {
 	}
 }
 
+// A commit that looked the volume up just before it was unloaded must not swap
+// the files: they can belong to another mount of the volume by then.
+func TestCommitCompactRefusesAClosedVolume(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	before, err := os.Stat(v.FileName(".dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	if err := v.CommitCompact(); !errors.Is(err, ErrVolumeNotFound) {
+		t.Errorf("commit on a closed volume returned %v", err)
+	}
+	if after, err := os.Stat(v.FileName(".dat")); err != nil || !os.SameFile(before, after) {
+		t.Errorf("the .dat was replaced (%v)", err)
+	}
+	if v.DataBackend != nil {
+		v.DataBackend.Close()
+		t.Error("the closed volume has its files open again")
+	}
+}
+
 // A second vacuum must not take a running compaction as its own: reporting
 // success would let it commit or delete the other run's .cpd/.cpx.
 func TestCompactionInProgressRefusesOtherVacuumSteps(t *testing.T) {

@@ -272,6 +272,11 @@ func (v *Volume) CommitCompact() error {
 	defer releaseStatus()
 
 	glog.V(3).Infof("Got volume %d committing lock...", v.Id)
+	// The volume can have been unloaded since the caller looked it up, and its
+	// files be in use by another mount of it.
+	if v.closed.Load() {
+		return fmt.Errorf("volume %d was closed before the commit of its compaction: %w", v.Id, ErrVolumeNotFound)
+	}
 	if v.HasRemoteFile() {
 		// The volume was tiered after the copy started: the reload would read
 		// the remote object through the compacted index. Drop the copy and its
