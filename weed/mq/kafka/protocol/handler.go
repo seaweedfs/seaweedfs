@@ -1134,7 +1134,7 @@ func (h *Handler) processRequestSync(req *kafkaRequest) ([]byte, error) {
 		response, err = h.handleMetadata(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyListOffsets:
-		response, err = h.handleListOffsets(req.correlationID, req.apiVersion, req.requestBody)
+		response, err = h.handleListOffsets(req.ctx, req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyCreateTopics:
 		response, err = h.handleCreateTopics(req.correlationID, req.apiVersion, req.requestBody)
@@ -1225,8 +1225,8 @@ var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyOffsetFetch, 0, 5},     // OffsetFetch
 	{APIKeyHeartbeat, 0, 4},       // Heartbeat
 	{APIKeyLeaveGroup, 0, 4},      // LeaveGroup
-	{APIKeyDescribeGroups, 0, 5},  // DescribeGroups
-	{APIKeyListGroups, 0, 4},      // ListGroups
+	{APIKeyDescribeGroups, 0, 4},  // DescribeGroups: v5 is flexible, which the handler does not speak
+	{APIKeyListGroups, 0, 2},      // ListGroups: v3+ is flexible
 	{APIKeyDescribeConfigs, 0, 4}, // DescribeConfigs
 	{APIKeyInitProducerId, 0, 4},  // InitProducerId - support up to v4 for transactional producers
 	{APIKeyDescribeCluster, 0, 1}, // DescribeCluster - for AdminClient compatibility (KIP-919)
@@ -1883,7 +1883,9 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	return topics
 }
 
-func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+	searchCtx, cancelSearch := context.WithTimeout(ctx, listOffsetsLookupTimeout)
+	defer cancelSearch()
 
 	// Parse minimal request to understand what's being asked (header already stripped)
 	offset := 0
@@ -2014,17 +2016,14 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 					}
 				}
 				responseTimestamp = 0 // No specific timestamp for latest
-			default: // specific timestamp - find offset by timestamp
-				// For timestamp-based lookup, we need to implement this properly
-				// For now, return 0 as fallback
-				responseOffset = 0
-				responseTimestamp = timestamp
+			default: // the first record stamped at or after timestamp
+				var err error
+				responseOffset, responseTimestamp, err = h.offsetForTimestamp(searchCtx, string(topicName), int32(partitionID), timestamp)
+				if err != nil {
+					errorCode = ErrorCodeNotLeaderOrFollower
+				}
 			}
 
-			// Ensure we never return a timestamp as offset - this was the bug!
-			if responseOffset > 1000000000 { // If offset looks like a timestamp
-				responseOffset = 0
-			}
 			if errorCode != ErrorCodeNone {
 				responseTimestamp, responseOffset = -1, -1
 				binary.BigEndian.PutUint16(response[errorCodeOffset:], uint16(errorCode))
@@ -2058,6 +2057,44 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 	}
 	return response, nil
 
+}
+
+// listOffsetsLookupTimeout bounds the timestamp lookups of one ListOffsets request, which run
+// on the connection's control worker ahead of its heartbeats and commits.
+const listOffsetsLookupTimeout = 5 * time.Second
+
+// offsetForTimestamp returns the offset and time (ms) of the first record stamped at or after
+// timestamp, or -1 and -1 when there is none. The broker stamps records in offset order, so it
+// halves the log, reading one record at a time.
+func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (int64, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, -1, err
+	}
+	low, err := h.seaweedMQHandler.GetEarliestOffset(topic, partition)
+	if err != nil {
+		return -1, -1, err
+	}
+	high, err := h.seaweedMQHandler.GetLatestOffset(topic, partition)
+	if err != nil {
+		return -1, -1, err
+	}
+	offset, recordTime := int64(-1), int64(-1)
+	for low < high {
+		mid := low + (high-low)/2
+		records, err := h.seaweedMQHandler.GetStoredRecords(ctx, topic, partition, mid, 1)
+		if err != nil {
+			return -1, -1, err
+		}
+		if len(records) == 0 {
+			return -1, -1, fmt.Errorf("no record at offset %d of %s[%d], below its high water mark", mid, topic, partition)
+		}
+		if ms := records[0].GetTimestamp() / 1000000; ms < timestamp {
+			low = records[0].GetOffset() + 1
+		} else {
+			offset, recordTime, high = records[0].GetOffset(), ms, mid
+		}
+	}
+	return offset, recordTime, nil
 }
 
 func (h *Handler) handleCreateTopics(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
@@ -2812,8 +2849,8 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 		APIKeyOffsetFetch:     {0, 5}, // OffsetFetch: v0-v5 (updated to match implementation)
 		APIKeyHeartbeat:       {0, 4}, // Heartbeat: v0-v4
 		APIKeyLeaveGroup:      {0, 4}, // LeaveGroup: v0-v4
-		APIKeyDescribeGroups:  {0, 5}, // DescribeGroups: v0-v5
-		APIKeyListGroups:      {0, 4}, // ListGroups: v0-v4
+		APIKeyDescribeGroups:  {0, 4}, // DescribeGroups: v0-v4
+		APIKeyListGroups:      {0, 2}, // ListGroups: v0-v2
 		APIKeyDescribeConfigs: {0, 4}, // DescribeConfigs: v0-v4
 		APIKeyInitProducerId:  {0, 4}, // InitProducerId: v0-v4
 		APIKeyDescribeCluster: {0, 1}, // DescribeCluster: v0-v1 (KIP-919, AdminClient compatibility)
@@ -2833,6 +2870,15 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 
 // buildUnsupportedVersionResponse creates a proper Kafka error response
 func (h *Handler) buildUnsupportedVersionResponse(correlationID uint32, apiKey, apiVersion uint16) ([]byte, error) {
+	// A client newer than the gateway opens with an ApiVersions version unknown here and can only
+	// read the v0 layout then: the error and the versions there are, to ask again (KIP-511)
+	if APIKey(apiKey) == APIKeyApiVersions {
+		response, err := h.handleApiVersions(correlationID, 0)
+		if err == nil {
+			binary.BigEndian.PutUint16(response, uint16(ErrorCodeUnsupportedVersion))
+		}
+		return response, err
+	}
 	errorMsg := fmt.Sprintf("Unsupported version %d for API key", apiVersion)
 	return BuildErrorResponseWithMessage(correlationID, ErrorCodeUnsupportedVersion, errorMsg), nil
 }

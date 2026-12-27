@@ -154,10 +154,9 @@ func ReplicateRename(dst sink.ReplicationSink, oldKey, newKey string, sourcePath
 
 	// File sinks skip uncached remote content without an error. Skip the
 	// whole rename in that case so we keep the copy under its old name.
-	if !event.NewEntry.IsDirectory {
-		if skip, err := repl_util.SkipRemoteOnly(newKey, event.NewEntry); skip || err != nil {
-			return err
-		}
+	// Whether a folder's object fails the copy is for the sink to say: some skip folders.
+	if skip, err := repl_util.SkipRemoteOnly(newKey, event.NewEntry); skip || err != nil && !event.NewEntry.IsDirectory {
+		return err
 	}
 
 	// Publish the new name first so an interrupted copy leaves the old one intact.
