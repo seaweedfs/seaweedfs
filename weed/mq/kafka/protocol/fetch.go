@@ -934,12 +934,8 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" ||
 		len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
 		if h.schemaManager != nil {
-			if latest, err := h.schemaManager.GetLatestSchema(topicName + "-value"); err == nil {
-				h.recordLatestSchema(topicName, latest.LatestID, false)
-			}
-			if latest, err := h.schemaManager.GetLatestSchema(topicName + "-key"); err == nil {
-				h.recordLatestSchema(topicName, latest.LatestID, true)
-			}
+			h.recordLatestSchema(topicName, topicName+"-value", false)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 		}
 		return true
 	}
@@ -950,17 +946,17 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 		// Check with -value suffix (standard pattern for value schemas)
 		latestSchemaValue, err := h.schemaManager.GetLatestSchema(topicName + "-value")
 		if err == nil {
+			h.recordLatestSchema(topicName, topicName+"-value", false)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 			// Since we retrieved schema from registry, ensure topic config is updated
 			h.ensureTopicSchemaFromLatestSchema(topicName, latestSchemaValue)
-			if latestSchemaKey, keyErr := h.schemaManager.GetLatestSchema(topicName + "-key"); keyErr == nil {
-				h.recordLatestSchema(topicName, latestSchemaKey.LatestID, true)
-			}
 			return true
 		}
 
 		// Check with -key suffix (for key schemas)
 		latestSchemaKey, err := h.schemaManager.GetLatestSchema(topicName + "-key")
 		if err == nil {
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 			// Since we retrieved key schema from registry, ensure topic config is updated
 			h.ensureTopicKeySchemaFromLatestSchema(topicName, latestSchemaKey)
 			return true
@@ -977,8 +973,6 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 		return
 	}
 
-	h.recordLatestSchema(topicName, latestSchema.LatestID, false)
-
 	// Convert CachedSubject to CachedSchema format for reuse
 	// Note: CachedSubject has different field structure than expected
 	cachedSchema := &schema.CachedSchema{
@@ -994,9 +988,9 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 	h.ensureTopicSchemaFromRegistryCache(topicName, cachedSchema)
 }
 
-// recordLatestSchema records latestID as the schema of a topic's values, or keys, when no produce has
-// recorded one: without it Fetch returns them as JSON, as it did after a restart
-func (h *Handler) recordLatestSchema(topicName string, latestID uint32, isKey bool) {
+// recordLatestSchema records the latest schema of subject as the schema of a topic's values, or keys,
+// when none is recorded yet: without it Fetch returns them as JSON, as it did after a restart
+func (h *Handler) recordLatestSchema(topicName, subject string, isKey bool) {
 	recorded := func() bool {
 		config := h.topicSchemaConfigs[topicName]
 		if isKey {
@@ -1010,7 +1004,11 @@ func (h *Handler) recordLatestSchema(topicName string, latestID uint32, isKey bo
 	if known {
 		return
 	}
-	latest, err := h.schemaManager.GetSchemaByID(latestID)
+	latestSubject, err := h.schemaManager.GetLatestSchema(subject)
+	if err != nil {
+		return
+	}
+	latest, err := h.schemaManager.GetSchemaByID(latestSubject.LatestID)
 	if err != nil {
 		return
 	}
@@ -1040,8 +1038,6 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 	if latestSchema == nil {
 		return
 	}
-
-	h.recordLatestSchema(topicName, latestSchema.LatestID, true)
 
 	// Convert CachedSubject to CachedSchema format for reuse
 	// Note: CachedSubject has different field structure than expected

@@ -230,3 +230,36 @@ func TestFetchLeavesSubjectNamedTopicsUnconfigured(t *testing.T) {
 		t.Errorf("produce went to the broker %d times to register the key and value schemas, want 2", broker.brokerLookups)
 	}
 }
+
+// Fetch asks the registry for a key subject only while the topic has no key schema recorded.
+func TestFetchSkipsTheKeySubjectOnceAKeySchemaIsRecorded(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	keyLookups := 0
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/subjects/events-value/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "schema": valueSchema})
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		case "/subjects/events-key/versions/latest":
+			keyLookups++
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&offlineMock{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.storeTopicKeySchemaConfig("events", 3, schema.FormatAvro) // a keyed produce
+	h.isSchematizedTopic("events")
+	if keyLookups != 0 {
+		t.Errorf("fetch looked up the key subject %d times with a key schema recorded", keyLookups)
+	}
+}
