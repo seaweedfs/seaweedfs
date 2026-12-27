@@ -1477,11 +1477,7 @@ local copy are intact, start the volume by name there instead:** it restarts on 
 3. On the new host start the volume's process on a **fresh `--durable-root`** with the arguments shown:
    `--named-volume NAME --restore ID,GENERATION,HISTORY --restore-from OLD_HOST --restore-fenced off|links` (never
    together with `--at`). Without the fence statement it is refused before anything is read. The start line and the
-   last-exit record of every exit print these arguments, the statement among them. Every start of a named volume, a
-   restore included, prints
-   `level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1`:
-   that line needs no action, because a named volume has no blockmaster that assigns a level and its record is always
-   on v1.1. Read every other WARN.
+   last-exit record of every exit print these arguments, the statement among them.
 4. **Cold boot the guest.** After a restore no memory image of the guest is valid.
 5. If the start ends with `opening_stopped`, start it again with the same arguments **on the same
    `--durable-root`**: that start decides from the record. **The same root is a rule for the operator; the product

@@ -255,11 +255,6 @@ blockvolume --named-volume N --at ID,1 --server-id s1 --replica-id r1 \
 It serves when it prints `{"component":"blockvolume","phase":"nvme-listening","nvme_addr":"127.0.0.1:4600","subsys_nqn":NQN}`
 (0.3 s in that run). Before it, it prints `incarnation ID,1`: that `1` is the holder's epoch, which step 6 needs.
 
-Every start of a named volume also prints this line, and it needs no action:
-`level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1`.
-A named volume has no `blockmaster` that assigns a format level, and its record is always on v1.1. This is about that
-line only: read every other WARN.
-
 **4. Attach.** `NQN` must be a name that no connected device has: `nvme list-subsys` must not show it before this
 step. If the connect fails, stop here: step 5 would then look at another device with that name.
 
