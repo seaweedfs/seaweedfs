@@ -152,8 +152,8 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 		return fmt.Errorf("creating or reading volume: %w", err), false
 	}
 
-	// A quarantined local copy is not trusted, so it is copied again in full.
-	rebuild := v.UnavailableError() != nil
+	// A quarantined or partly copied local copy is not trusted, so it is copied again in full.
+	rebuild := v.UnavailableError() != nil || util.FileExists(base+".note")
 
 	// Handle compaction if needed
 	if !rebuild && v.SuperBlock.CompactionRevision < uint16(stats.CompactRevision) {

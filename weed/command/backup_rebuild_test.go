@@ -231,46 +231,50 @@ func TestBackupRebuildDropsMarkersOfOldCopy(t *testing.T) {
 }
 
 // A crash after a rebuild writes its commit marker but before it removes the
-// old copy's quarantine leaves the marker on the new copy; the next run
-// finishes the commit and copies the volume again.
+// old copy's quarantine or incomplete-copy note leaves the marker on the new
+// copy; the next run finishes the commit and copies the volume again.
 func TestBackupRebuildsQuarantinedCopy(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
-	base := setBackupTestFlags(t)
-	vs, address := startBackupTestVolumeServer(t)
+	for _, marker := range []string{".unavailable", ".note"} {
+		t.Run(marker, func(t *testing.T) {
+			base := setBackupTestFlags(t)
+			vs, address := startBackupTestVolumeServer(t)
 
-	vs.set(backupTestDat(t, 1, 6), false, 0)
-	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
-		t.Fatalf("first backup: %v", err)
-	}
-	oldDat, oldIdx := readBackupTestFile(t, base+".dat"), readBackupTestFile(t, base+".idx")
+			vs.set(backupTestDat(t, 1, 6), false, 0)
+			if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+				t.Fatalf("first backup: %v", err)
+			}
+			oldDat, oldIdx := readBackupTestFile(t, base+".dat"), readBackupTestFile(t, base+".idx")
 
-	newDat := backupTestDat(t, 7, 2)
-	vs.set(newDat, false, 0)
-	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
-		t.Fatalf("rebuild: %v", err)
-	}
+			newDat := backupTestDat(t, 7, 2)
+			vs.set(newDat, false, 0)
+			if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+				t.Fatalf("rebuild: %v", err)
+			}
 
-	for _, r := range [][2]string{{".dat", ".cpd"}, {".idx", ".cpx"}} {
-		if err := os.Rename(base+r[0], base+r[1]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for path, content := range map[string][]byte{base + ".dat": oldDat, base + ".idx": oldIdx, base + ".cpc": nil, base + ".unavailable": []byte("unverified")} {
-		if err := os.WriteFile(path, content, 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
+			for _, r := range [][2]string{{".dat", ".cpd"}, {".idx", ".cpx"}} {
+				if err := os.Rename(base+r[0], base+r[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for path, content := range map[string][]byte{base + ".dat": oldDat, base + ".idx": oldIdx, base + ".cpc": nil, base + marker: []byte("unverified")} {
+				if err := os.WriteFile(path, content, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
-		t.Fatalf("backup after the interrupted rebuild: %v", err)
+			if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+				t.Fatalf("backup after the interrupted rebuild: %v", err)
+			}
+			if _, err := os.Stat(base + marker); !os.IsNotExist(err) {
+				t.Fatalf("%s is left: %v", marker, err)
+			}
+			if !bytes.Equal(readBackupTestFile(t, base+".dat"), newDat) {
+				t.Fatalf("copied .dat differs from the source")
+			}
+			assertNoRebuildLeftovers(t, base)
+		})
 	}
-	if _, err := os.Stat(base + ".unavailable"); !os.IsNotExist(err) {
-		t.Fatalf(".unavailable is left: %v", err)
-	}
-	if !bytes.Equal(readBackupTestFile(t, base+".dat"), newDat) {
-		t.Fatalf("copied .dat differs from the source")
-	}
-	assertNoRebuildLeftovers(t, base)
 }
 
 // A rebuild leaves alone a scratch directory holding entries it did not make.
