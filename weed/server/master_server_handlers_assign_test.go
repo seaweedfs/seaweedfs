@@ -222,20 +222,20 @@ func TestPeriodicGrowthLeavesAnIdleCollectionAlone(t *testing.T) {
 	ms.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	ms.vg = topology.NewDefaultVolumeGrowth()
 
-	// The volume with the data is left, on one of two racks.
 	var stubs []*growingVolumeServer
+	var nodes []*topology.DataNode
 	for i := range 2 {
 		stub := &growingVolumeServer{volumes: make(map[uint32]string)}
 		grpcPort := serveGrpc(t, func(s *grpc.Server) {
 			volume_server_pb.RegisterVolumeServerServer(s, stub)
 		})
-		dn := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack(fmt.Sprintf("rack%d", i)).
-			GetOrCreateDataNode("127.0.0.1", grpcPort-10000, grpcPort, "", fmt.Sprintf("vs%d", i), map[string]uint32{"": 10})
-		if i == 0 {
-			topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 1, Collection: "c", Version: 3}}, dn)
-		}
 		stubs = append(stubs, stub)
+		nodes = append(nodes, topo.GetOrCreateDataCenter("dc1").GetOrCreateRack(fmt.Sprintf("rack%d", i)).
+			GetOrCreateDataNode("127.0.0.1", grpcPort-10000, grpcPort, "", fmt.Sprintf("vs%d", i), map[string]uint32{"": 10}))
 	}
+	// A volume with data, on one of the two racks.
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 1, Collection: "c", Version: 3}}, nodes[0])
+
 	scan := func() (created int) {
 		for _, vlc := range topo.ListVolumeLayoutCollections() {
 			ms.growAhead(context.Background(), vlc.VolumeLayout, vlc.ToVolumeGrowRequest(), topo.ListDCAndRacks())
@@ -248,11 +248,26 @@ func TestPeriodicGrowthLeavesAnIdleCollectionAlone(t *testing.T) {
 		return created
 	}
 
+	// deleteEmpty removes the volumes the scans created.
+	deleteEmpty := func() {
+		for i, stub := range stubs {
+			var deleted []*master_pb.VolumeShortInformationMessage
+			stub.mu.Lock()
+			for vid, collection := range stub.volumes {
+				deleted = append(deleted, &master_pb.VolumeShortInformationMessage{Id: vid, Collection: collection, Version: 3})
+			}
+			clear(stub.volumes)
+			stub.mu.Unlock()
+			topo.IncrementalSyncDataNodeRegistration(nil, deleted, nodes[i])
+		}
+	}
+
 	assert.Zero(t, scan(), "volumes created for an idle collection")
 
 	_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Collection: "c", Replication: "000"})
 	require.NoError(t, err)
-	grown := scan()
-	assert.NotZero(t, grown, "volumes created ahead of the next writes")
-	assert.Equal(t, grown, scan(), "volumes after a scan without another assign")
+	assert.NotZero(t, scan(), "volumes created ahead of the next writes")
+
+	deleteEmpty()
+	assert.Zero(t, scan(), "volumes created again although nobody has written since")
 }
