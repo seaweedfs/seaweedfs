@@ -231,14 +231,21 @@ func mtimeNs(entry *filer_pb.Entry) int64 {
 }
 
 func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
-	return localsink.createEntry(key, entry, "")
+	return localsink.createEntry(key, entry, "", false)
+}
+
+// CreateEntryLatest writes what the caller resolved as current, possibly at
+// another source path than the key's, as a flattened latest version is: a file
+// in the way is then no sign of an outdated event.
+func (localsink *LocalSink) CreateEntryLatest(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return localsink.createEntry(key, entry, "", true)
 }
 
 func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
-	return localsink.createEntry(key, entry, sourcePath)
+	return localsink.createEntry(key, entry, sourcePath, false)
 }
 
-func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry, renameSource util.FullPath) error {
+func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry, renameSource util.FullPath, latest bool) error {
 	key := sanitizeFsKey(sourceKey)
 	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
 		return nil
@@ -262,7 +269,7 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, 0755); err != nil {
 		// an event delivered again can name a path below what is a file by now
-		if (errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR)) && localsink.sourceGone(sourceKey) {
+		if !latest && (errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR)) && localsink.sourceGone(sourceKey) {
 			glog.V(0).Infof("skip %s, the source no longer has it: %v", key, err)
 			return nil
 		}

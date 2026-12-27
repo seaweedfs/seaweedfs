@@ -290,13 +290,21 @@ func TestReplayedEventsBelowAFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := &LocalSink{Dir: t.TempDir()}
-			dst.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{live: tc.live}))
+			src := &liveSourceFiler{live: tc.live}
+			dst.SetSourceFiler(startLiveSourceFiler(t, src))
 			if err := dst.CreateEntry(filepath.Join(dst.Dir, "d"), file, nil); err != nil {
 				t.Fatal(err)
 			}
 			below := filepath.Join(dst.Dir, "d", "a")
 			if err := dst.CreateEntry(below, file, nil); (err != nil) != tc.wantErr {
 				t.Fatalf("create below the file: %v, want error %v", err, tc.wantErr)
+			}
+			if asked := src.asked.Load(); asked != "/src/d/a" {
+				t.Fatalf("asked the source for %v, want /src/d/a", asked)
+			}
+			// a latest version resolved elsewhere at the source is never outdated
+			if err := sink.CreateEntryLatest(dst, below, file, nil); err == nil {
+				t.Fatal("reported a latest version below a file as written")
 			}
 			if err := dst.DeleteEntryVersion(below, file, 200, false, nil); err != nil {
 				t.Fatalf("delete below the file: %v", err)
