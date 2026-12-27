@@ -75,6 +75,8 @@ func (c *commandS3Configure) Do(args []string, commandEnv *CommandEnv, writer io
 	var identity *iam_pb.Identity
 	var isNewUser bool
 
+	deletesUser := *isDelete && *actions == "" && *accessKey == "" && *buckets == "" && *policies == ""
+
 	err = commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 
 		// Try to get existing user
@@ -92,7 +94,7 @@ func (c *commandS3Configure) Do(args []string, commandEnv *CommandEnv, writer io
 		} else {
 			st, ok := status.FromError(getErr)
 			if ok && st.Code() == codes.NotFound {
-				if *isDelete {
+				if *isDelete && !deletesUser {
 					return fmt.Errorf("user %s not found", *user)
 				}
 				isNewUser = true
@@ -124,8 +126,8 @@ func (c *commandS3Configure) Do(args []string, commandEnv *CommandEnv, writer io
 		}
 
 		// Apply changes
-		if *isDelete && *actions == "" && *accessKey == "" && *buckets == "" && *policies == "" {
-			// Delete User
+		if deletesUser {
+			// Delete User, which also clears what an interrupted delete left of one
 			_, err := client.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: *user})
 			return err
 		} else {
