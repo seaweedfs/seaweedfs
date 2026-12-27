@@ -344,6 +344,19 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 			tentativeReservation.releaseAllReservations()
 		}
 	}()
+	// freeDataNodes counts the rack's data nodes with a free slot, and tells
+	// whether the preferred data node is one of them.
+	freeDataNodes := func(rack Node) (count int, hasPreferred bool) {
+		hasPreferred = option.DataNode == ""
+		for _, n := range rack.Children() {
+			if availableSpaceFunc(n, option) >= 1 {
+				count++
+				hasPreferred = hasPreferred || n.Id() == NodeId(option.DataNode)
+			}
+		}
+		return
+	}
+
 	mainDataCenter, otherDataCenters, dc_err := topo.PickNodesByWeight(rp.DiffDataCenterCount+1, option, func(node Node) error {
 		if option.DataCenter != "" && node.IsDataCenter() && node.Id() != NodeId(option.DataCenter) {
 			return fmt.Errorf("Not matching preferred data center:%s", option.DataCenter)
@@ -356,20 +369,20 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		}
 		possibleRacksCount, possibleMainRacksCount := 0, 0
 		for _, rack := range node.Children() {
-			possibleDataNodesCount := 0
-			for _, n := range rack.Children() {
-				if availableSpaceFunc(n, option) >= 1 {
-					possibleDataNodesCount++
-				}
-			}
+			possibleDataNodesCount, hasPreferredDataNode := freeDataNodes(rack)
 			if possibleDataNodesCount >= 1 {
 				possibleRacksCount++
 			}
-			if possibleDataNodesCount >= rp.SameRackCount+1 {
+			// the preferred rack and data node bind the main rack
+			if possibleDataNodesCount >= rp.SameRackCount+1 && hasPreferredDataNode &&
+				(option.Rack == "" || rack.Id() == NodeId(option.Rack)) {
 				possibleMainRacksCount++
 			}
 		}
 		if possibleMainRacksCount == 0 {
+			if option.Rack != "" || option.DataNode != "" {
+				return fmt.Errorf("No rack has %d free data nodes for preferred rack:%s data node:%s", rp.SameRackCount+1, option.Rack, option.DataNode)
+			}
 			return fmt.Errorf("No rack has %d free data nodes.", rp.SameRackCount+1)
 		}
 		if possibleRacksCount < rp.DiffRackCount+1 {
@@ -393,11 +406,9 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 			// a bit faster way to test free racks
 			return fmt.Errorf("Only has %d data nodes, not enough for %d.", len(node.Children()), rp.SameRackCount+1)
 		}
-		possibleDataNodesCount := 0
-		for _, n := range node.Children() {
-			if availableSpaceFunc(n, option) >= 1 {
-				possibleDataNodesCount++
-			}
+		possibleDataNodesCount, hasPreferredDataNode := freeDataNodes(node)
+		if !hasPreferredDataNode {
+			return fmt.Errorf("Not matching preferred data node:%s", option.DataNode)
 		}
 		if possibleDataNodesCount < rp.SameRackCount+1 {
 			return fmt.Errorf("Only has %d data nodes with a slot, not enough for %d.", possibleDataNodesCount, rp.SameRackCount+1)
