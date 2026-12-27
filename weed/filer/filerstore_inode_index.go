@@ -228,6 +228,18 @@ func (fsw *FilerStoreWrapper) bucketOfInode(ctx context.Context, inode uint64) (
 	return bucket, err
 }
 
+// BucketOfInode returns the directory of the bucket that has the indexed file
+// with the number, or "" when this filer does not know of one.
+func (f *Filer) BucketOfInode(ctx context.Context, inode uint64) (util.FullPath, error) {
+	fsw := f.Store.(*FilerStoreWrapper)
+	ctx = WithKvPath(ctx, "")
+	row, err := fsw.readInodeRow(ctx, InodeRowKey(inode))
+	if err != nil || row.GetBucketInode() == 0 {
+		return "", err
+	}
+	return fsw.bucketOfInode(ctx, row.BucketInode)
+}
+
 // FindEntryByInode returns the indexed entry below dir that has the number.
 func (f *Filer) FindEntryByInode(ctx context.Context, inode uint64, dir util.FullPath) (*Entry, error) {
 	paths, err := f.Store.(*FilerStoreWrapper).inodePaths(ctx, inode, dir)

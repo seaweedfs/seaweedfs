@@ -51,6 +51,14 @@ func RequestPaths(req any) (paths []util.FullPath) {
 		return path(r.OldDirectory, r.OldName)
 	case *StreamRenameEntryRequest:
 		return path(r.OldDirectory, r.OldName)
+	case *LinkEntryRequest:
+		return append(path(r.OldDirectory, r.OldName), path(r.NewDirectory, r.NewName)...)
+	case *IndexInodesRequest:
+		for _, one := range r.Items {
+			paths = append(paths, path(one.GetDirectory(), one.GetName())...)
+		}
+	case *LookupInodeRequest:
+		return path(r.Under, "")
 	case *CacheRemoteObjectToLocalClusterRequest:
 		return path(r.Directory, r.Name)
 	case *KvGetRequest:
