@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -188,13 +189,14 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 // it only once it is complete, so v stays readable if the copy fails.
 func rebuildVolume(v *storage.Volume, volumeServer pb.ServerAddress, grpcDialOption grpc.DialOption, replication *super_block.ReplicaPlacement, ttl *needle.TTL, ver needle.Version, compactRevision uint16) error {
 	dir := v.DataFileName() + ".rebuild"
-	if err := os.RemoveAll(dir); err != nil {
+	name := filepath.Base(v.DataFileName())
+	if err := removeRebuildDir(dir, name); err != nil {
 		return err
 	}
 	if err := os.Mkdir(dir, 0755); err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer removeRebuildDir(dir, name)
 
 	rebuilt, err := storage.NewVolume(dir, dir, v.Collection, v.Id, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
 	if err != nil {
@@ -212,6 +214,24 @@ func rebuildVolume(v *storage.Volume, volumeServer pb.ServerAddress, grpcDialOpt
 		return fmt.Errorf("writing superblock: %w", err)
 	}
 	return v.ReplaceWith(rebuilt)
+}
+
+// removeRebuildDir removes dir and the files a rebuild leaves in it, and fails
+// rather than remove anything else.
+func removeRebuildDir(dir, name string) error {
+	if fi, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	for _, ext := range []string{".dat", ".idx", ".vif"} {
+		if err := os.Remove(filepath.Join(dir, name+ext)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return os.Remove(dir)
 }
 
 func runBackup(cmd *Command, args []string) bool {
