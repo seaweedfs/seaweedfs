@@ -66,6 +66,41 @@ func TestGatewayDroppedLocalCopyIsNotUploaded(t *testing.T) {
 	}
 }
 
+// TestGatewayUploadsAWholeEmptyFile: an upload of no bytes goes to the
+// remote, a create the data has to follow does not. The test has no filer, so
+// reaching the upload shows as its supersession lookup failing.
+func TestGatewayUploadsAWholeEmptyFile(t *testing.T) {
+	option, remote := gatewayTestOption("gatewaytest-empty")
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "gatewaytest-empty") })
+	process, err := option.makeBucketedEventProcessor(&source.FilerSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		extended map[string][]byte
+		uploads  bool
+	}{
+		"S3 upload":    {extended: map[string][]byte{s3_constants.ExtETagKey: []byte("d41d8cd98f00b204e9800998ecf8427e")}, uploads: true},
+		"mount create": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := process(&filer_pb.SubscribeMetadataResponse{
+				Directory: "/buckets/gold",
+				EventNotification: &filer_pb.EventNotification{
+					NewEntry:      &filer_pb.Entry{Name: "_SUCCESS", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096669}, Extended: tc.extended},
+					NewParentPath: "/buckets/gold",
+				},
+			})
+			if reached := err != nil && strings.Contains(err.Error(), "supersession lookup"); reached != tc.uploads {
+				t.Errorf("process = %v, want the upload reached: %v", err, tc.uploads)
+			}
+			if len(remote.writes) != 0 {
+				t.Errorf("writes = %+v, want none without a filer", remote.writes)
+			}
+		})
+	}
+}
+
 // TestGatewayUncachedRewriteWaitsForTheSupersessionLookup: a rewrite of an
 // uncached entry holds local data, so the dropped-copy skip does not apply
 // and the rewrite is an upload. The lookup that guards the upload cannot

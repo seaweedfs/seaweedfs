@@ -677,12 +677,13 @@ func processCreateEvent(
 		}
 		return nil
 	}
-	// A create reshaped from a rename into the mount (mustSend) writes an empty
+	// Without data a create uploads nothing, unless it is a whole empty file. A
+	// create reshaped from a rename into the mount (mustSend) writes an empty
 	// entry as a zero-byte object; a dropped local copy still skips since the
 	// rename already copied its object to the new key. A stamped entry whose
 	// size diverged since (a truncate) is not a dropped copy and sends its
 	// new content.
-	if !filer.HasData(message.NewEntry) && !(mustSend && !isDroppedLocalCopy(message.NewEntry)) {
+	if !filer.HasData(message.NewEntry) && !(mustSend && !isDroppedLocalCopy(message.NewEntry)) && !isWholeEmptyFile(message.NewEntry) {
 		return nil
 	}
 	glog.V(2).Infof("create: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
@@ -1119,6 +1120,15 @@ func isRemoteOnly(entry *filer_pb.Entry) bool {
 // of its content lives on the remote.
 func holdsRemoteContent(entry *filer_pb.Entry) bool {
 	return isRemoteOnly(entry) || !filer.HasData(entry) && len(entry.GetExtended()[filer.ExtRemoteRenameSourceKey]) > 0
+}
+
+// isWholeEmptyFile reports a new empty file that was written in one piece, as
+// by an S3 or HTTP upload, which record the digest of what they wrote. A mount
+// creates a file empty, writes it afterwards and records no digest: that
+// create is left to the update that brings the data.
+func isWholeEmptyFile(entry *filer_pb.Entry) bool {
+	return !entry.IsDirectory && entry.RemoteEntry == nil && filer.FileSize(entry) == 0 &&
+		(len(entry.GetAttributes().GetMd5()) > 0 || len(entry.GetExtended()[s3_constants.ExtETagKey]) > 0)
 }
 
 // isDroppedLocalCopy reports a remote-only entry whose size is still the

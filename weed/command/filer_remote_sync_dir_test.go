@@ -3077,6 +3077,47 @@ func TestRenameIntoMountWritesAnEmptyFile(t *testing.T) {
 	})
 }
 
+// TestCreateOfAnEmptyFile: an S3 or HTTP upload of no bytes is a whole object
+// and reaches the remote. A create that the data still has to follow, as a
+// mount's, does not.
+func TestCreateOfAnEmptyFile(t *testing.T) {
+	const mountedDir = "/buckets/mount"
+	mountLoc := &remote_pb.RemoteStorageLocation{Name: "b2", Bucket: "bucket", Path: "/"}
+	emptyMd5 := util.Md5(nil)
+	for name, tc := range map[string]struct {
+		md5      []byte
+		extended map[string][]byte
+		stamp    *filer_pb.RemoteEntry
+		want     int
+	}{
+		"S3 or HTTP upload":      {md5: emptyMd5, want: 1},
+		"empty multipart upload": {extended: map[string][]byte{s3_constants.ExtETagKey: []byte("d41d8cd98f00b204e9800998ecf8427e-1")}, want: 1},
+		"mount create":           {want: 0},
+		"imported from remote":   {md5: emptyMd5, stamp: &filer_pb.RemoteEntry{StorageName: "b2", RemoteMtime: 1786096669}, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entry := &filer_pb.Entry{
+				Name:        "_SUCCESS",
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 1786096669, Md5: tc.md5},
+				Extended:    tc.extended,
+				RemoteEntry: tc.stamp,
+			}
+			remote := &recordingRemote{}
+			filerClient := &stubFilerClient{entry: entry}
+			resp := &filer_pb.SubscribeMetadataResponse{
+				Directory:         mountedDir,
+				EventNotification: &filer_pb.EventNotification{NewEntry: entry, NewParentPath: mountedDir},
+			}
+			if err := processCreateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, resp, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			if len(remote.writes) != tc.want {
+				t.Errorf("writes = %+v, want %d", remote.writes, tc.want)
+			}
+		})
+	}
+}
+
 // TestSupersededRenameInRecoversTheCurrentEntry covers a rename into the
 // mount whose create event the sync reaches only after remote.uncache dropped
 // the moved file's chunks: the upload is superseded, and skipping it leaves
