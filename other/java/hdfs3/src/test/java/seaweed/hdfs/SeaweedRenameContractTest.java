@@ -10,6 +10,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class SeaweedRenameContractTest extends AbstractContractRenameTest {
 
@@ -30,6 +31,15 @@ public class SeaweedRenameContractTest extends AbstractContractRenameTest {
 
         assertIsFile(source);
         assertEquals("old", ContractTestUtils.readUTF8(fs, new Path(folder, "file"), 3));
+    }
+
+    @Test
+    public void testRenameToTheSameName() throws Throwable {
+        Path file = path("testRenameToTheSameName");
+        assertFalse("rename of a missing file", getFileSystem().rename(file, file));
+
+        ContractTestUtils.touch(getFileSystem(), file);
+        assertTrue("rename of a file to its own name", getFileSystem().rename(file, file));
     }
 
     @Test

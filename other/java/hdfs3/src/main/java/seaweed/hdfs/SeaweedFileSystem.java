@@ -207,7 +207,7 @@ public class SeaweedFileSystem extends FileSystem {
         }
 
         if (src.equals(dst)) {
-            return true;
+            return seaweedFileSystemStore.lookupEntry(src) != null;
         }
         FilerProto.Entry entry = seaweedFileSystemStore.lookupEntry(dst);
 
