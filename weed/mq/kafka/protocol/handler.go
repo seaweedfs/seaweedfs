@@ -1225,8 +1225,8 @@ var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyOffsetFetch, 0, 5},     // OffsetFetch
 	{APIKeyHeartbeat, 0, 4},       // Heartbeat
 	{APIKeyLeaveGroup, 0, 4},      // LeaveGroup
-	{APIKeyDescribeGroups, 0, 5},  // DescribeGroups
-	{APIKeyListGroups, 0, 4},      // ListGroups
+	{APIKeyDescribeGroups, 0, 4},  // DescribeGroups: v5 is flexible, which the handler does not speak
+	{APIKeyListGroups, 0, 2},      // ListGroups: v3+ is flexible
 	{APIKeyDescribeConfigs, 0, 4}, // DescribeConfigs
 	{APIKeyInitProducerId, 0, 4},  // InitProducerId - support up to v4 for transactional producers
 	{APIKeyDescribeCluster, 0, 1}, // DescribeCluster - for AdminClient compatibility (KIP-919)
@@ -2812,8 +2812,8 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 		APIKeyOffsetFetch:     {0, 5}, // OffsetFetch: v0-v5 (updated to match implementation)
 		APIKeyHeartbeat:       {0, 4}, // Heartbeat: v0-v4
 		APIKeyLeaveGroup:      {0, 4}, // LeaveGroup: v0-v4
-		APIKeyDescribeGroups:  {0, 5}, // DescribeGroups: v0-v5
-		APIKeyListGroups:      {0, 4}, // ListGroups: v0-v4
+		APIKeyDescribeGroups:  {0, 4}, // DescribeGroups: v0-v4
+		APIKeyListGroups:      {0, 2}, // ListGroups: v0-v2
 		APIKeyDescribeConfigs: {0, 4}, // DescribeConfigs: v0-v4
 		APIKeyInitProducerId:  {0, 4}, // InitProducerId: v0-v4
 		APIKeyDescribeCluster: {0, 1}, // DescribeCluster: v0-v1 (KIP-919, AdminClient compatibility)

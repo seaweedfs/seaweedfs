@@ -26,7 +26,7 @@ func (h *Handler) handleDescribeGroups(correlationID uint32, apiVersion uint16, 
 		response.Groups = append(response.Groups, group)
 	}
 
-	return h.buildDescribeGroupsResponse(response, correlationID, apiVersion), nil
+	return h.buildDescribeGroupsResponse(response, apiVersion), nil
 }
 
 // handleListGroups handles ListGroups API (key 16)
@@ -45,7 +45,7 @@ func (h *Handler) handleListGroups(correlationID uint32, apiVersion uint16, requ
 		Groups:         h.listAllGroups(request.StatesFilter),
 	}
 
-	return h.buildListGroupsResponse(response, correlationID, apiVersion), nil
+	return h.buildListGroupsResponse(response, apiVersion), nil
 }
 
 // describeGroup gets detailed information about a specific group
@@ -74,11 +74,9 @@ func (h *Handler) describeGroup(groupID string) DescribeGroupsGroup {
 	// Convert group to response format
 	members := make([]DescribeGroupsMember, 0, len(group.Members))
 	for memberID, member := range group.Members {
-		// Convert assignment to bytes (simplified)
 		var assignmentBytes []byte
 		if len(member.Assignment) > 0 {
-			// In a real implementation, this would serialize the assignment properly
-			assignmentBytes = []byte(fmt.Sprintf("assignment:%d", len(member.Assignment)))
+			assignmentBytes = h.serializeMemberAssignment(member.Assignment)
 		}
 
 		members = append(members, DescribeGroupsMember{
@@ -300,13 +298,8 @@ func (h *Handler) parseListGroupsRequest(data []byte, apiVersion uint16) (*ListG
 
 // Response building functions
 
-func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, correlationID uint32, apiVersion uint16) []byte {
+func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, apiVersion uint16) []byte {
 	buf := make([]byte, 0, 1024)
-
-	// Correlation ID
-	correlationIDBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(correlationIDBytes, correlationID)
-	buf = append(buf, correlationIDBytes...)
 
 	// Throttle time (v1+)
 	if apiVersion >= 1 {
@@ -408,13 +401,8 @@ func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, c
 	return buf
 }
 
-func (h *Handler) buildListGroupsResponse(response ListGroupsResponse, correlationID uint32, apiVersion uint16) []byte {
+func (h *Handler) buildListGroupsResponse(response ListGroupsResponse, apiVersion uint16) []byte {
 	buf := make([]byte, 0, 512)
-
-	// Correlation ID
-	correlationIDBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(correlationIDBytes, correlationID)
-	buf = append(buf, correlationIDBytes...)
 
 	// Throttle time (v1+)
 	if apiVersion >= 1 {
