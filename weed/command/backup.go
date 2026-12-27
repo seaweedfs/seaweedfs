@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -67,6 +68,10 @@ var cmdBackup = &Command{
 
 	The complexity comes when there are multiple addition, deletion and compaction.
 	This tool will handle them correctly and efficiently, avoiding unnecessary data transportation.
+
+	When the local copy has to be copied again in full, the new copy is made
+	next to it and replaces it only once it is complete, so this needs free
+	space for one more copy of the volume.
   `,
 }
 
@@ -156,55 +161,51 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 
 	datSize, _, _ := v.FileStat()
 
-	// If local volume is larger than remote, recreate it
-	rebuilt := false
+	// If local volume is larger than remote, rebuild it
 	if datSize > stats.TailOffset {
-		if err := v.Destroy(false, false, false); err != nil {
-			v.Close()
-			return fmt.Errorf("destroying volume: %w", err), false
-		}
-		// Destroy already closed v. Closing it again hangs, because Destroy
-		// leaves the compaction flag set.
-		// recreate an empty volume
-		v, err = storage.NewVolume(*s.dir, *s.dir, *s.collection, vid, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
-		if err != nil {
-			return fmt.Errorf("recreating volume: %w", err), false
-		}
-		rebuilt = true
-	}
-
-	// Perform the incremental backup
-	err = v.IncrementalBackup(volumeServer, grpcDialOption)
-	if err != nil && status.Code(err) == codes.FailedPrecondition {
-		// The local copy is not a prefix of this replica's records; rebuild it.
-		if err := v.Destroy(false, false, false); err != nil {
-			v.Close()
-			return fmt.Errorf("destroying volume: %w", err), false
-		}
-		v, err = storage.NewVolume(*s.dir, *s.dir, *s.collection, vid, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
-		if err != nil {
-			return fmt.Errorf("recreating volume: %w", err), false
-		}
+		err = rebuildVolume(v, volumeServer, grpcDialOption, replication, ttl, ver, uint16(stats.CompactRevision))
+	} else {
 		err = v.IncrementalBackup(volumeServer, grpcDialOption)
-		rebuilt = true
+		if err != nil && status.Code(err) == codes.FailedPrecondition {
+			// The local copy is not a prefix of this replica's records; rebuild it.
+			err = rebuildVolume(v, volumeServer, grpcDialOption, replication, ttl, ver, uint16(stats.CompactRevision))
+		}
 	}
+	v.Close()
 	if err != nil {
-		v.Close()
 		return fmt.Errorf("incremental backup: %w", err), false
 	}
+	return nil, false
+}
 
+// rebuildVolume makes a full copy of the volume beside v and replaces v with
+// it only once it is complete, so v stays readable if the copy fails.
+func rebuildVolume(v *storage.Volume, volumeServer pb.ServerAddress, grpcDialOption grpc.DialOption, replication *super_block.ReplicaPlacement, ttl *needle.TTL, ver needle.Version, compactRevision uint16) error {
+	dir := v.DataFileName() + ".rebuild"
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0755); err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	rebuilt, err := storage.NewVolume(dir, dir, v.Collection, v.Id, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
+	if err != nil {
+		return fmt.Errorf("creating volume: %w", err)
+	}
+	if err = rebuilt.IncrementalBackup(volumeServer, grpcDialOption); err != nil {
+		rebuilt.Close()
+		return err
+	}
 	// A rebuilt copy starts at compaction revision zero; adopt the source's
 	// revision or the next run compacts it in key order and diverges again.
-	if rebuilt {
-		v.SuperBlock.CompactionRevision = uint16(stats.CompactRevision)
-		if _, err = v.DataBackend.WriteAt(v.SuperBlock.Bytes(), 0); err != nil {
-			v.Close()
-			return fmt.Errorf("writing superblock: %w", err), false
-		}
+	rebuilt.SuperBlock.CompactionRevision = compactRevision
+	if _, err = rebuilt.DataBackend.WriteAt(rebuilt.SuperBlock.Bytes(), 0); err != nil {
+		rebuilt.Close()
+		return fmt.Errorf("writing superblock: %w", err)
 	}
-
-	v.Close()
-	return nil, false
+	return v.ReplaceWith(rebuilt)
 }
 
 func runBackup(cmd *Command, args []string) bool {
