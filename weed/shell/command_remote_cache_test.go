@@ -375,6 +375,19 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 	}
 }
 
+// The age filters go by the creation time, which for a file only the remote
+// has is its modification time there.
+func TestRemoteCacheSetsTheCreationTimeOfAnImportedFile(t *testing.T) {
+	fake, _, err := runRemoteCache(t, map[string]*filer_pb.Entry{}, map[string]string{"/f": "v1"}, "/mnt", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := fake.entries["/mnt/f"]
+	if entry == nil || entry.Attributes.Crtime != 100 {
+		t.Fatalf("imported entry %v, want creation time 100", entry)
+	}
+}
+
 // The fake filer imports nothing on lookup, as -remoteLazyFetch=false does.
 func TestRemoteCacheOfAFileOnlyTheRemoteHas(t *testing.T) {
 	for _, deleteLocalExtra := range []bool{true, false} {

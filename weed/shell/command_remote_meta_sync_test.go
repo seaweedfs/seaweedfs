@@ -99,6 +99,20 @@ func TestCreateRemoteEntryKeepsAnEntryCreatedSinceListed(t *testing.T) {
 	}
 }
 
+// The age filters of remote.cache and remote.uncache go by the creation time,
+// which for an imported file is its modification time on the remote.
+func TestCreateRemoteEntrySetsTheCreationTime(t *testing.T) {
+	child := &remoteChild{remoteEntry: &filer_pb.RemoteEntry{StorageName: "r", RemoteSize: 5, RemoteMtime: 20}}
+	fake := &exclusiveCreateFiler{resp: &filer_pb.CreateEntryResponse{}}
+	var out strings.Builder
+	if _, err := createRemoteEntry(context.Background(), fake, &out, util.FullPath("/buckets/b"), "f", child, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if attributes := fake.req.Entry.Attributes; attributes.Crtime != 20 || attributes.Mtime != 20 {
+		t.Fatalf("crtime %d mtime %d, want 20 for both", attributes.Crtime, attributes.Mtime)
+	}
+}
+
 type takenNameFiler struct {
 	stubFilerSvc
 	creates []string
