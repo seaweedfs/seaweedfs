@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
@@ -211,6 +212,14 @@ func (v *Volume) ReplaceWith(rebuilt *Volume) error {
 	// with the new files; the loader makes fresh ones if none are there.
 	for _, ext := range []string{".vif", ".sdx"} {
 		if err := os.Remove(v.FileName(ext)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := fsyncDir(filepath.Dir(v.FileName(".dat"))); err != nil {
+		return err
+	}
+	if v.dir != v.dirIdx {
+		if err := fsyncDir(filepath.Dir(v.FileName(".idx"))); err != nil {
 			return err
 		}
 	}
