@@ -151,7 +151,13 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 	case "minute", "minutes":
 		truncated = t.Truncate(time.Minute)
 	case "hour", "hours":
-		truncated = t.Truncate(time.Hour)
+		// t.Truncate(time.Hour) cuts on UTC hours, which fall on :30 or :45 in
+		// zones like +05:30. Subtract the local minutes instead, as day and the
+		// coarser precisions work in local time; unlike time.Date, this keeps
+		// the offset of a repeated hour at a DST change.
+		truncated = t.Add(-(time.Duration(t.Minute())*time.Minute +
+			time.Duration(t.Second())*time.Second +
+			time.Duration(t.Nanosecond())))
 	case "day", "days":
 		truncated = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 	case "week", "weeks":
