@@ -131,5 +131,55 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 	require.NoError(t, create(home, "alone"))
 	require.Error(t, home.handOver(t.Context(), "b", other.option.Host, ""))
 	require.Equal(t, string(home.option.Host), owner())
+	spent, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, home.handOver(spent, "b", other.option.Host, ""), context.Canceled)
 	require.NoError(t, create(home, "still served"))
+}
+
+func TestBucketGoesToACopyThatFollows(t *testing.T) {
+	var c bucketCopies
+	c.streams = map[*followStream]struct{}{{filer: "f3:8888"}: {}}
+	upToDate := []string{"f2:8888", "f3:8888"}
+	for start := range upToDate {
+		to, isFollowed := c.followedCopy(upToDate, start)
+		require.True(t, isFollowed)
+		require.Equal(t, pb.ServerAddress("f3:8888"), to, "f2 stopped following, so it may be down")
+	}
+	_, isFollowed := c.followedCopy([]string{"f2:8888"}, 0)
+	require.False(t, isFollowed)
+}
+
+// The copy never renews by itself: it has to be told of the new owner.
+func TestCopiesFollowTheNewOwnerAtOnce(t *testing.T) {
+	master := &shardMaster{leaseMs: 60_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	var filers []*FilerServer
+	for i := range 3 {
+		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
+		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
+		filers = append(filers, fs)
+	}
+	home, next, copied := filers[0], filers[1], filers[2]
+	create := func(fs *FilerServer, name string) error {
+		_, err := fs.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", SkipCheckParentDirectory: true, Entry: &filer_pb.Entry{Name: name, Attributes: raceFileAttributes()}})
+		return err
+	}
+	master.move(home.option.Host, next.option.Host, copied.option.Host)
+	for _, fs := range filers {
+		require.NoError(t, fs.renewBucketLease(fs.masterCtx))
+		go fs.followBucketOwners(fs.masterCtx)
+		go fs.keepBucketCopies(fs.masterCtx)
+	}
+	require.NoError(t, create(home, "first"))
+	require.Eventually(t, func() bool { return master.isUpToDate(next, copied) }, 20*time.Second, 20*time.Millisecond)
+
+	home.isLeaving.Store(true)
+	require.NoError(t, home.handOver(t.Context(), "b", next.option.Host, ""))
+	require.NoError(t, next.renewBucketLease(t.Context()))
+	require.NoError(t, create(next, "second"))
+	require.Eventually(t, func() bool {
+		_, err := copied.filer.Store.FindEntry(t.Context(), "/buckets/b/second")
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
 }
