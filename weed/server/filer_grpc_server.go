@@ -2488,7 +2488,7 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
-	} else if len(req.ExpectedExtended) > 0 {
+	} else if len(req.ExpectedExtended) > 0 || req.IsDeleteData && !req.IsRecursive && fs.deletesAtOwner(ctx, fullpath) {
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
 		}

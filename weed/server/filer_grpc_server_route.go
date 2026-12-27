@@ -78,6 +78,16 @@ func (fs *FilerServer) appendsAtOwner(fullpath util.FullPath) bool {
 	return takes
 }
 
+// deletesAtOwner reports whether the delete of a file goes to the filer on this
+// store that is its write owner. A link of the file is made there: a delete from
+// here could read the file before it got the link, and delete the chunks that
+// its new name has.
+func (fs *FilerServer) deletesAtOwner(ctx context.Context, fullpath util.FullPath) bool {
+	owner, ma := fs.writeOwner(entryRouteKey(fullpath)), fs.filer.MetaAggregator
+	return owner != "" && ma != nil && ma.SharesStore(owner) && fs.filer.DefaultStoreHolds(fullpath) &&
+		scopeAllowsMethod(ctx, filer_pb.SeaweedFiler_DeleteEntry_FullMethodName)
+}
+
 // forwardDeleteEntry sends the delete to its write owner. handled=false means
 // this filer is the owner and applies it.
 func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (*filer_pb.DeleteEntryResponse, bool, error) {
