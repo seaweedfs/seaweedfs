@@ -21,6 +21,11 @@ func OfEveryFiler(capability string) string {
 	return "every-filer:" + capability
 }
 
+// CapabilityInodeIndex is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it keeps rows for indexed
+// entries, and has IndexInodes and LookupInode.
+const CapabilityInodeIndex = "inode-index"
+
 // CapabilityLinkEntry is the capability a filer reports in
 // GetFilerConfigurationResponse.capabilities when it has LinkEntry and checks
 // link_must_exist of a CreateEntry.
