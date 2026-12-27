@@ -105,13 +105,12 @@ func (h *Handler) describeGroup(groupID string) DescribeGroupsGroup {
 	}
 
 	return DescribeGroupsGroup{
-		ErrorCode:     0,
-		GroupID:       groupID,
-		State:         stateStr,
-		ProtocolType:  "consumer", // Default protocol type
-		Protocol:      group.Protocol,
-		Members:       members,
-		AuthorizedOps: []int32{}, // Empty for now
+		ErrorCode:    0,
+		GroupID:      groupID,
+		State:        stateStr,
+		ProtocolType: "consumer", // Default protocol type
+		Protocol:     group.Protocol,
+		Members:      members,
 	}
 }
 
@@ -183,13 +182,12 @@ type DescribeGroupsResponse struct {
 }
 
 type DescribeGroupsGroup struct {
-	ErrorCode     int16
-	GroupID       string
-	State         string
-	ProtocolType  string
-	Protocol      string
-	Members       []DescribeGroupsMember
-	AuthorizedOps []int32
+	ErrorCode    int16
+	GroupID      string
+	State        string
+	ProtocolType string
+	Protocol     string
+	Members      []DescribeGroupsMember
 }
 
 type DescribeGroupsMember struct {
@@ -386,15 +384,8 @@ func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, a
 
 		// Authorized operations (v3+)
 		if apiVersion >= 3 {
-			opsCountBytes := make([]byte, 4)
-			binary.BigEndian.PutUint32(opsCountBytes, uint32(len(group.AuthorizedOps)))
-			buf = append(buf, opsCountBytes...)
-
-			for _, op := range group.AuthorizedOps {
-				opBytes := make([]byte, 4)
-				binary.BigEndian.PutUint32(opBytes, uint32(op))
-				buf = append(buf, opBytes...)
-			}
+			// a bit field, whose smallest value says that it is not known
+			buf = binary.BigEndian.AppendUint32(buf, 1<<31)
 		}
 	}
 

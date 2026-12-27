@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
 	"testing"
 
@@ -58,8 +59,8 @@ func TestGroupIntrospectionResponsesMatchTheProtocol(t *testing.T) {
 		want = bytes.Join([][]byte{want, str("c"), str("h"), blob([]byte("sub")), blob(assignment)}, nil)
 		request := append(i32(1), str("g")...)
 		if version >= 3 {
-			want = append(want, i32(0)...) // authorized_operations
-			request = append(request, 0)   // include_authorized_operations
+			want = append(want, i32(math.MinInt32)...) // authorized_operations
+			request = append(request, 0)               // include_authorized_operations
 		}
 		got, err := handler.handleDescribeGroups(7, version, request)
 		if err != nil || !bytes.Equal(got, want) {
