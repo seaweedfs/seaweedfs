@@ -318,6 +318,10 @@ func buildTaggingString(extended map[string][]byte) string {
 // printable ASCII can fail the request signature, so it is left out too.
 func storedHeader(extended map[string][]byte, name string, budget *int) *string {
 	value, found := extended[name]
+	if name == "Content-Encoding" {
+		value = storedContentEncoding(value)
+		found = len(value) > 0
+	}
 	if !found {
 		return nil
 	}
@@ -328,6 +332,25 @@ func storedHeader(extended map[string][]byte, name string, budget *int) *string 
 	}
 	*budget -= size
 	return aws.String(string(value))
+}
+
+// storedContentEncoding drops aws-chunked, which objects uploaded before the
+// S3 gateway stopped storing it can still carry, though their data is decoded.
+func storedContentEncoding(value []byte) []byte {
+	var kept []string
+	chunked := false
+	for _, encoding := range strings.Split(string(value), ",") {
+		switch encoding = strings.TrimSpace(encoding); {
+		case strings.EqualFold(encoding, "aws-chunked"):
+			chunked = true
+		case encoding != "":
+			kept = append(kept, encoding)
+		}
+	}
+	if !chunked {
+		return value
+	}
+	return []byte(strings.Join(kept, ", "))
 }
 
 func isPrintableASCII(value []byte) bool {

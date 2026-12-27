@@ -174,6 +174,11 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 			stored: map[string]string{"Content-Disposition": `attachment; filename="résumé.pdf"`, "Content-Language": "de"},
 			want:   map[string]string{"Content-Language": "de"},
 		},
+		"aws-chunked kept by an old upload": {
+			stored: map[string]string{"Content-Encoding": "gzip, aws-chunked"},
+			want:   map[string]string{"Content-Encoding": "gzip"},
+		},
+		"only aws-chunked": {stored: map[string]string{"Content-Encoding": "aws-chunked"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sink, rt := newCapturingS3Sink(t)
