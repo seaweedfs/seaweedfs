@@ -21,12 +21,23 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Base64;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class SeaweedWrite {
 
     private static final Logger LOG = LoggerFactory.getLogger(SeaweedWrite.class);
 
     private static final SecureRandom random = new SecureRandom();
+
+    private static final AtomicLong lastModifiedTsNs = new AtomicLong();
+
+    // Where chunks overlap the latest one counts. So this is the time of day, as other clients set it,
+    // and later than that of any chunk this process wrote before, also when the clock steps back.
+    static long nextModifiedTsNs() {
+        Instant now = Instant.now();
+        long nowNs = TimeUnit.SECONDS.toNanos(now.getEpochSecond()) + now.getNano();
+        return lastModifiedTsNs.updateAndGet(last -> Math.max(last + 1, nowNs));
+    }
 
     public static void writeData(FilerProto.Entry.Builder entry,
             final String replication,
@@ -139,14 +150,11 @@ public class SeaweedWrite {
 
         String etag = multipartUpload(filerClient, targetUrl, auth, bytes, bytesOffset, bytesLength, cipherKey);
 
-        // where chunks overlap the latest one counts, so this has to be the time of day, as other clients set it
-        Instant now = Instant.now();
-
         return FilerProto.FileChunk.newBuilder()
                 .setFileId(fileId)
                 .setOffset(offset)
                 .setSize(bytesLength)
-                .setModifiedTsNs(TimeUnit.SECONDS.toNanos(now.getEpochSecond()) + now.getNano())
+                .setModifiedTsNs(nextModifiedTsNs())
                 .setETag(etag)
                 .setCipherKey(cipherKeyString);
     }

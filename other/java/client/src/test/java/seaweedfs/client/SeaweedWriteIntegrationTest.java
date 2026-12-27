@@ -53,6 +53,16 @@ public class SeaweedWriteIntegrationTest {
         }
     }
 
+    @Test
+    public void testLaterChunkHasALaterTime() {
+        long last = 0;
+        for (int i = 0; i < 100000; i++) {
+            long time = SeaweedWrite.nextModifiedTsNs();
+            assertTrue(time + " after " + last, time > last);
+            last = time;
+        }
+    }
+
     @Test(timeout = 30000)
     public void testUnprovenConflictDoesNotRetry() throws Exception {
         for (String outcome : new String[]{null, "unknown", "REFUSED-BEFORE-APPEND"}) {
