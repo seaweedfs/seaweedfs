@@ -225,6 +225,17 @@ func (c *bucketCopies) isFollowedBy(filer pb.ServerAddress) bool {
 	return false
 }
 
+// followedCopy returns the first of copies, from start on, that follows this
+// filer now.
+func (c *bucketCopies) followedCopy(copies []string, start int) (pb.ServerAddress, bool) {
+	for k := range copies {
+		if filer := pb.ServerAddress(copies[(start+k)%len(copies)]); c.isFollowedBy(filer) {
+			return filer, true
+		}
+	}
+	return "", false
+}
+
 func (t *bucketShardTable) ownedBy(filer pb.ServerAddress) (owned []*master_pb.BucketShard) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -256,7 +267,8 @@ func (fs *FilerServer) handOverAll(ctx context.Context) (found bool) {
 	var running sync.WaitGroup
 	slots := make(chan struct{}, concurrentHandovers)
 	for i, shard := range fs.bucketShards.ownedBy(fs.option.Host) {
-		if len(shard.UpToDate) == 0 {
+		to, isFollowed := fs.bucketCopies.followedCopy(shard.UpToDate, i)
+		if !isFollowed {
 			continue
 		}
 		found = true
@@ -268,7 +280,6 @@ func (fs *FilerServer) handOverAll(ctx context.Context) (found bool) {
 			if home == "" {
 				home = shard.Owner
 			}
-			to := pb.ServerAddress(shard.UpToDate[i%len(shard.UpToDate)])
 			if to.Equals(pb.ServerAddress(home)) {
 				home = ""
 			}

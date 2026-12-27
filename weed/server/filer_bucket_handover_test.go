@@ -133,3 +133,16 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 	require.Equal(t, string(home.option.Host), owner())
 	require.NoError(t, create(home, "still served"))
 }
+
+func TestBucketGoesToACopyThatFollows(t *testing.T) {
+	var c bucketCopies
+	c.streams = map[*followStream]struct{}{{filer: "f3:8888"}: {}}
+	upToDate := []string{"f2:8888", "f3:8888"}
+	for start := range upToDate {
+		to, isFollowed := c.followedCopy(upToDate, start)
+		require.True(t, isFollowed)
+		require.Equal(t, pb.ServerAddress("f3:8888"), to, "f2 stopped following, so it may be down")
+	}
+	_, isFollowed := c.followedCopy([]string{"f2:8888"}, 0)
+	require.False(t, isFollowed)
+}
