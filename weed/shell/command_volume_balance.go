@@ -159,7 +159,7 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 	commandEnv.verbose = *f.verbose
 	c.commandEnv = commandEnv
 
-	if err = checkCollectionNames(commandEnv, *f.collection); err != nil {
+	if err = printCollectionsWithoutVolumes(commandEnv, writer, *f.collection); err != nil {
 		return err
 	}
 

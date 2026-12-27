@@ -1,13 +1,12 @@
 package shell
 
 import (
+	"bytes"
 	"context"
-	"io"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,36 +31,40 @@ func (s *oneCollectionMaster) VolumeList(context.Context, *master_pb.VolumeListR
 	}}}}, nil
 }
 
-// commandEnvWithBucket has that master, and a filer with the bucket "new-bucket".
-func commandEnvWithBucket(t *testing.T) *CommandEnv {
+// commandEnvWithFiler has that master and an empty filer.
+func commandEnvWithFiler(t *testing.T) *CommandEnv {
 	master := &oneCollectionMaster{}
 	master.leader = startFakeDiscoveryMaster(t, master)
 	commandEnv, cancel := discoveryEnv(master.leader, 3*time.Second)
 	t.Cleanup(cancel)
-	commandEnv.option.FilerAddress = newFsDuTestCommandEnv(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
-		"/buckets/new-bucket": {Name: "new-bucket", IsDirectory: true},
-	}}).FilerAddress()
+	commandEnv.option.FilerAddress = newFsDuTestCommandEnv(t, &stubFilerServer{}).FilerAddress()
 	return commandEnv
 }
 
-func TestVolumeFsckUnknownCollection(t *testing.T) {
-	commandEnv := commandEnvWithBucket(t)
+func TestVolumeFsckNamesACollectionWithoutVolumes(t *testing.T) {
+	commandEnv := commandEnvWithFiler(t)
 	commandEnv.SetNoLock(true)
 
-	for collection, unknown := range map[string]string{
+	for collection, named := range map[string]string{
 		"typo":       "typo",
 		"live,typo":  "typo",
-		"new-bucket": "",
 		"no-match-*": "",
 		"_default":   "",
 	} {
 		t.Run(collection, func(t *testing.T) {
-			err := (&commandVolumeFsck{}).Do([]string{"-collection=" + collection}, commandEnv, io.Discard)
-			if unknown == "" {
+			var out bytes.Buffer
+			err := (&commandVolumeFsck{}).Do([]string{"-collection=" + collection}, commandEnv, &out)
+			if collection == "live,typo" {
+				// the run goes on to the live volume, which this master cannot serve
+				require.Error(t, err)
+			} else {
 				require.NoError(t, err)
+			}
+			if named == "" {
+				assert.NotContains(t, out.String(), "no volume belongs to")
 				return
 			}
-			assert.EqualError(t, err, `collection "`+unknown+`" not found`)
+			assert.Contains(t, out.String(), `no volume belongs to collection "`+named+`"`)
 		})
 	}
 }
@@ -69,24 +72,30 @@ func TestVolumeFsckUnknownCollection(t *testing.T) {
 func TestVolumeBalanceUnknownNames(t *testing.T) {
 	for _, tt := range []struct {
 		args    []string
+		wantOut string
 		wantErr string
 	}{
-		{[]string{"-collection=typo"}, `collection "typo" not found`},
-		{[]string{"-dataCenter=typo"}, `data center "typo" not found`},
-		{[]string{"-racks=r,typo"}, `rack "typo" not found`},
-		{[]string{"-nodes=typo:8080"}, `node "typo:8080" not found`},
-		{[]string{"-collection=new-bucket"}, ""},
-		{[]string{"-collection=live", "-dataCenter=dc", "-racks=r", "-nodes=a:8080"}, ""},
+		{args: []string{"-collection=typo"}, wantOut: `no volume belongs to collection "typo"`},
+		{args: []string{"-dataCenter=typo"}, wantErr: `data center "typo" not found`},
+		{args: []string{"-racks=r,typo"}, wantErr: `rack "typo" not found`},
+		{args: []string{"-nodes=typo:8080"}, wantErr: `node "typo:8080" not found`},
+		{args: []string{"-collection=live", "-dataCenter=dc", "-racks=r", "-nodes=a:8080"}},
 	} {
 		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
 			// each run waits a few seconds for the topology
 			t.Parallel()
-			err := (&commandVolumeBalance{}).Do(append(tt.args, "-noLock"), commandEnvWithBucket(t), io.Discard)
-			if tt.wantErr == "" {
-				require.NoError(t, err)
+			var out bytes.Buffer
+			err := (&commandVolumeBalance{}).Do(append(tt.args, "-noLock"), commandEnvWithFiler(t), &out)
+			if tt.wantErr != "" {
+				assert.EqualError(t, err, tt.wantErr)
 				return
 			}
-			assert.EqualError(t, err, tt.wantErr)
+			require.NoError(t, err)
+			if tt.wantOut == "" {
+				assert.NotContains(t, out.String(), "no volume belongs to")
+				return
+			}
+			assert.Contains(t, out.String(), tt.wantOut)
 		})
 	}
 }
