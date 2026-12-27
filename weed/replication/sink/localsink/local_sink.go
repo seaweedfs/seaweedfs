@@ -351,7 +351,8 @@ func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, ne
 	}
 	glog.V(4).Infof("Update Entry key: %s", key)
 	// do delete and create
-	foundExistingEntry = util.FileExists(key)
+	_, statErr := os.Lstat(key)
+	foundExistingEntry = !errors.Is(statErr, fs.ErrNotExist)
 	err = localsink.CreateEntry(key, newEntry, signatures)
 	return
 }

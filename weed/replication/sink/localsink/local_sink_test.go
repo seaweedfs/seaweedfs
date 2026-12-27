@@ -157,6 +157,9 @@ func TestLocalSinkWritesSymlinks(t *testing.T) {
 			t.Fatalf("link = %q, %v, want %q", got, err, target)
 		}
 	}
+	if found, err := sink.UpdateEntry(key, nil, "", link("../nowhere"), false, nil); err != nil || !found {
+		t.Fatalf("update a dangling link: found %v, %v", found, err)
+	}
 
 	// a file that replaces the link does not write through it
 	if err := sink.CreateEntry(key, link(victim), nil); err != nil {
