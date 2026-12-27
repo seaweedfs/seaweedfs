@@ -153,7 +153,7 @@ func TestLocalSinkWritesSymlinks(t *testing.T) {
 		if err := sink.CreateEntry(key, link(target), nil); err != nil {
 			t.Fatalf("create link to %s: %v", target, err)
 		}
-		if got, err := os.Readlink(key); err != nil || got != target {
+		if got, err := os.Readlink(key); err != nil || got != filepath.FromSlash(target) {
 			t.Fatalf("link = %q, %v, want %q", got, err, target)
 		}
 	}
