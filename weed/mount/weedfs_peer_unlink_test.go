@@ -819,7 +819,7 @@ func TestOpenForWriteDuringALocalRenameKeepsTheNewName(t *testing.T) {
 
 // Another mount removed the inode's first name and put another file at its
 // other name. The open does not take that file for this inode: ESTALE has
-// the kernel look the name up again.
+// Linux look the name up again, the other systems get ENOENT.
 func TestOpenBeforePeerUnlinkEventSkipsAReplacedName(t *testing.T) {
 	for _, replacement := range []struct {
 		inode      uint64
@@ -841,8 +841,8 @@ func TestOpenBeforePeerUnlinkEventSkipsAReplacedName(t *testing.T) {
 		})
 		fake.mu.Unlock()
 		in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
-		if code := wfs.Open(make(chan struct{}), in, &fuse.OpenOut{}); code != fuse.Status(syscall.ESTALE) {
-			t.Fatalf("open through a name that holds another file (inode %d, link id %x): %v, want ESTALE", replacement.inode, replacement.hardLinkId, code)
+		if code := wfs.Open(make(chan struct{}), in, &fuse.OpenOut{}); code != staleStatus() {
+			t.Fatalf("open through a name that holds another file (inode %d, link id %x): %v, want %v", replacement.inode, replacement.hardLinkId, code, staleStatus())
 		}
 	}
 }
