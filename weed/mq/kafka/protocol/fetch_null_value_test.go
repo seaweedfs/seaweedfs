@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/linkedin/goavro/v2"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 )
 
@@ -43,6 +45,45 @@ func TestFetchKeepsProtobufThatParsesAsARecord(t *testing.T) {
 	message := []byte{0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}
 	if got := h.decodeRecordValueToKafkaMessage("raw", message); !bytes.Equal(got, message) {
 		t.Errorf("fetched %q, want %x", got, message)
+	}
+}
+
+// storedRecord is a record as the broker hands it to Fetch
+type storedRecord struct{ value []byte }
+
+func (r storedRecord) GetKey() []byte      { return nil }
+func (r storedRecord) GetValue() []byte    { return r.value }
+func (r storedRecord) GetTimestamp() int64 { return 0 }
+func (r storedRecord) GetOffset() int64    { return 0 }
+
+// Whether a topic has a schema is asked once for a batch of such messages: a registry that does not
+// answer costs its timeout each time, and its errors are not cached.
+func TestFetchAsksOncePerBatchForASchema(t *testing.T) {
+	var asked atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/subjects" {
+			w.Write([]byte("[]"))
+			return
+		}
+		asked.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	message := []byte{0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}
+	records := []integration.SMQRecord{storedRecord{message}, storedRecord{message}, storedRecord{message}}
+	for name, batch := range map[string]func() []byte{
+		"batch":       func() []byte { return h.constructRecordBatchFromSMQ("raw", 0, records) },
+		"multi-batch": func() []byte { return NewMultiBatchFetcher(h).constructSingleRecordBatch("raw", 0, records) },
+	} {
+		asked.Store(0)
+		if got := bytes.Count(batch(), message); got != len(records) || asked.Load() != 1 {
+			t.Errorf("%s: %d of %d messages as produced, registry asked %d times, want once", name, got, len(records), asked.Load())
+		}
 	}
 }
 

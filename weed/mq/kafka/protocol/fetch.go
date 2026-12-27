@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -825,6 +826,10 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 	binary.BigEndian.PutUint32(recordCountBytes, uint32(len(smqRecords)))
 	batch = append(batch, recordCountBytes...)
 
+	// whether the topic's values have a schema is asked once for the batch: a registry that does not
+	// answer costs its timeout each time
+	hasSchema := sync.OnceValue(func() bool { return h.hasValueSchema(topicName) })
+
 	// Add individual records from SMQ records
 	for _, smqRecord := range smqRecords {
 		// Build individual record
@@ -843,7 +848,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey())
+		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), hasSchema)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -852,7 +857,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue())
+		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), hasSchema)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
@@ -1003,7 +1008,7 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 }
 
 // decodeRecordValueToKafkaMessage decodes a RecordValue back to the original Kafka message bytes
-func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte) []byte {
+func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, hasSchema ...func() bool) []byte {
 	if recordValueBytes == nil {
 		return nil
 	}
@@ -1040,8 +1045,13 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 
 	// protobuf of the client's own can parse as a record with unset values, such as one whose
 	// first field is a message; only a topic with a schema has stored nulls
-	if hasUnsetValue(recordValue) && !h.hasValueSchema(topicName) {
-		return recordValueBytes
+	if hasUnsetValue(recordValue) {
+		if len(hasSchema) == 0 {
+			hasSchema = []func() bool{func() bool { return h.hasValueSchema(topicName) }}
+		}
+		if !hasSchema[0]() {
+			return recordValueBytes
+		}
 	}
 
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
