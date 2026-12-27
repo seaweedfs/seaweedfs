@@ -3,6 +3,7 @@ package schema
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/jhump/protoreflect/desc/protoparse"
 	"google.golang.org/protobuf/proto"
@@ -129,7 +130,25 @@ func (pd *ProtobufDecoder) DecodeToRecordValue(data []byte) (*schema_pb.RecordVa
 
 // InferRecordType infers a SeaweedMQ RecordType from the Protobuf descriptor
 func (pd *ProtobufDecoder) InferRecordType() (*schema_pb.RecordType, error) {
+	// a RecordType is a tree, which a message type that holds itself does not make
+	if holdsItself(pd.descriptor, nil) {
+		return nil, fmt.Errorf("message %s is recursive", pd.descriptor.FullName())
+	}
 	return pd.descriptorToRecordType(pd.descriptor), nil
+}
+
+// holdsItself reports whether the fields of desc, however deep, lead back to a message around them
+func holdsItself(desc protoreflect.MessageDescriptor, around []protoreflect.FullName) bool {
+	if slices.Contains(around, desc.FullName()) {
+		return true
+	}
+	around = append(around, desc.FullName())
+	for i := 0; i < desc.Fields().Len(); i++ {
+		if message := desc.Fields().Get(i).Message(); message != nil && holdsItself(message, around) {
+			return true
+		}
+	}
+	return false
 }
 
 // messageToMap converts a Protobuf message to a Go map
