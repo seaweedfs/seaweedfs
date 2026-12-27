@@ -59,6 +59,35 @@ pub static HANDLER_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+// ---- Failed requests (Go: VolumeServerFileReadFailures and the two after it) ----
+
+/// Reads that were answered 404 or 500, or failed over gRPC.
+pub static FILE_READ_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "SeaweedFS_volumeServer_file_read_failures",
+        "Counter of overall failed file read requests from clients.",
+    )
+    .expect("metric can be created")
+});
+
+/// Reads of a needle or a volume that this server does not have.
+pub static FILE_READ_INVALID_NEEDLES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "SeaweedFS_volumeServer_file_read_invalid_needles",
+        "Counter of failed file read requests due to invalid needle IDs from clients.",
+    )
+    .expect("metric can be created")
+});
+
+/// Writes and deletes that failed, over HTTP or gRPC.
+pub static FILE_WRITE_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "SeaweedFS_volumeServer_file_write_failures",
+        "Counter of overall failed file write requests from clients.",
+    )
+    .expect("metric can be created")
+});
+
 // ---- Vacuuming metrics (Go: VolumeServerVacuuming*) ----
 
 /// Vacuuming compact counter with label `success` (true/false).
@@ -590,6 +619,9 @@ pub fn register_metrics() {
             Box::new(REQUEST_COUNTER.clone()),
             Box::new(REQUEST_DURATION.clone()),
             Box::new(HANDLER_COUNTER.clone()),
+            Box::new(FILE_READ_FAILURES.clone()),
+            Box::new(FILE_READ_INVALID_NEEDLES.clone()),
+            Box::new(FILE_WRITE_FAILURES.clone()),
             Box::new(VACUUMING_COMPACT_COUNTER.clone()),
             Box::new(VACUUMING_COMMIT_COUNTER.clone()),
             Box::new(VACUUMING_HISTOGRAM.clone()),
