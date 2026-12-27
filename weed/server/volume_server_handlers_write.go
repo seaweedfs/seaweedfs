@@ -179,7 +179,11 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	n := new(needle.Needle)
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
-	volumeId, _ := needle.NewVolumeId(vid)
+	volumeId, vidErr := needle.NewVolumeId(vid)
+	if vidErr != nil {
+		writeJsonError(w, r, http.StatusBadRequest, vidErr)
+		return
+	}
 	if err := n.ParsePath(fid); err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, err)
 		return
