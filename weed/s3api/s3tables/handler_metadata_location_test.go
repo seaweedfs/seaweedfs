@@ -3,6 +3,7 @@ package s3tables
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -156,6 +157,9 @@ func TestUpdateTableMetadataLocation(t *testing.T) {
 		if data, ok := files[location]; ok {
 			return data, nil
 		}
+		if strings.HasSuffix(location, "/unreachable.metadata.json") {
+			return nil, errors.New("filer is unavailable")
+		}
 		return nil, filer_pb.ErrNotFound
 	})
 	put := func(location, tableLocation string, tableUUID uuid.UUID) string {
@@ -228,6 +232,7 @@ func TestUpdateTableMetadataLocation(t *testing.T) {
 		{"another table's directory", committed.VersionToken, outside, http.StatusBadRequest, ErrCodeInvalidRequest},
 		{"outside metadata/", committed.VersionToken, beside, http.StatusBadRequest, ErrCodeInvalidRequest},
 		{"no such file", committed.VersionToken, warehouse + "/metadata/absent.metadata.json", http.StatusBadRequest, ErrCodeInvalidRequest},
+		{"file that cannot be read", committed.VersionToken, warehouse + "/metadata/unreachable.metadata.json", http.StatusInternalServerError, ErrCodeInternalError},
 		{"not table metadata", committed.VersionToken, warehouse + "/metadata/00001-e.metadata.json", http.StatusBadRequest, ErrCodeInvalidRequest},
 		{"metadata of another location", committed.VersionToken, elsewhere, http.StatusBadRequest, ErrCodeInvalidRequest},
 		{"metadata of another table", committed.VersionToken, foreign, http.StatusBadRequest, ErrCodeInvalidRequest},

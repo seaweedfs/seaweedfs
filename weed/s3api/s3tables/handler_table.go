@@ -2344,9 +2344,8 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	}
 
 	if newLocation {
-		tableUUID, err := h.checkMetadataFile(r.Context(), target, req.MetadataLocation)
+		tableUUID, err := h.checkMetadataFile(w, r, target, req.MetadataLocation)
 		if err != nil {
-			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 			return err
 		}
 		// loads would serve a stored copy in place of the new file
@@ -2470,43 +2469,54 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 }
 
 // checkMetadataFile reads the file an UpdateTableMetadataLocation names and
-// returns its table UUID. It has to be metadata of this table, in the table's
-// metadata directory. A table that has no metadata file yet takes the UUID of
-// its first one, which its writer generates.
-func (h *S3TablesHandler) checkMetadataFile(ctx context.Context, target *updateTableTarget, metadataLocation string) (string, error) {
+// returns its table UUID, writing the error response itself. It has to be
+// metadata of this table, in the table's metadata directory. A table that has
+// no metadata file yet takes the UUID of its first one, which its writer
+// generates.
+func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Request, target *updateTableTarget, metadataLocation string) (string, error) {
+	invalid := func(err error) (string, error) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return "", err
+	}
 	current := target.metadata
 	if IsCatalogOnlyFormat(current.Format) {
-		return "", fmt.Errorf("table %s is a %s table, not an Iceberg table", target.tableName, current.Format)
+		return invalid(fmt.Errorf("table %s is a %s table, not an Iceberg table", target.tableName, current.Format))
 	}
 	location := TableLocation(GetTableResponse{MetadataLocation: current.MetadataLocation, WarehouseLocation: current.WarehouseLocation},
 		target.bucketName, []string{target.namespaceName}, target.tableName)
 	name, ok := strings.CutPrefix(metadataLocation, location+"/metadata/")
 	if !ok || strings.Contains(name, "/") || !strings.HasSuffix(name, ".metadata.json") {
-		return "", fmt.Errorf("metadataLocation must name a metadata file in %s/metadata/", location)
+		return invalid(fmt.Errorf("metadataLocation must name a metadata file in %s/metadata/", location))
 	}
 	if h.readMetadata == nil {
-		return "", errors.New("metadata files cannot be read here")
+		err := errors.New("metadata files cannot be read here")
+		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+		return "", err
 	}
-	data, err := h.readMetadata(ctx, target.bucketName, metadataLocation)
+	data, err := h.readMetadata(r.Context(), target.bucketName, metadataLocation)
 	if err != nil {
 		glog.V(1).Infof("S3Tables: read %s: %v", metadataLocation, err)
-		return "", fmt.Errorf("cannot read metadata at %s", metadataLocation)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return invalid(fmt.Errorf("cannot read metadata at %s", metadataLocation))
+		}
+		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to read metadata at %s", metadataLocation))
+		return "", err
 	}
 	metadata, err := table.ParseMetadataBytes(data)
 	if err != nil {
-		return "", fmt.Errorf("invalid metadata at %s: %w", metadataLocation, err)
+		return invalid(fmt.Errorf("invalid metadata at %s: %w", metadataLocation, err))
 	}
 	if got := strings.TrimSuffix(metadata.Location(), "/"); got != location {
-		return "", fmt.Errorf("the metadata's location %s is not %s", got, location)
+		return invalid(fmt.Errorf("the metadata's location %s is not %s", got, location))
 	}
 	if metadata.TableUUID() == uuid.Nil {
-		return "", fmt.Errorf("the metadata at %s has no table-uuid", metadataLocation)
+		return invalid(fmt.Errorf("the metadata at %s has no table-uuid", metadataLocation))
 	}
 	tableUUID := metadata.TableUUID().String()
 	if current.MetadataLocation != "" {
 		recorded := RecordTableUUID(&filer_pb.Entry{Extended: map[string][]byte{ExtendedKeyMetadata: target.storedMetadata}})
 		if recorded != "" && !SameTableUUID(recorded, tableUUID) {
-			return "", fmt.Errorf("the metadata is of table %s, not %s", tableUUID, recorded)
+			return invalid(fmt.Errorf("the metadata is of table %s, not %s", tableUUID, recorded))
 		}
 	}
 	return tableUUID, nil
