@@ -366,3 +366,26 @@ func TestContentMd5OnlyForWholeInlineContent(t *testing.T) {
 		}
 	}
 }
+
+// An ownCloud client sends the source's mtime on a server-side COPY, and
+// expects "accepted" back; rclone otherwise sends a PROPPATCH, which fails.
+func TestCopyKeepsOCMtime(t *testing.T) {
+	for dst, want := range map[string]int{"/buckets/b/new.txt": http.StatusCreated, "/buckets/b/keep.txt": http.StatusNoContent} {
+		fs, fake := newCopyFS(t)
+		rec := serveDav(davHandler(fs), "COPY", "/buckets/b/empty.txt", map[string]string{
+			"Destination": "http://x" + dst, "X-OC-Mtime": "1577836800",
+		})
+		if rec.Code != want {
+			t.Fatalf("COPY to %s = %d, want %d", dst, rec.Code, want)
+		}
+		if len(fake.creates) != 1 {
+			t.Fatalf("COPY to %s made %d creates", dst, len(fake.creates))
+		}
+		if got := fake.creates[0].Entry.Attributes.Mtime; got != 1577836800 {
+			t.Errorf("COPY to %s stored mtime %d, want the X-OC-Mtime", dst, got)
+		}
+		if got := rec.Header().Get("X-OC-Mtime"); got != "accepted" {
+			t.Errorf("COPY to %s answered X-OC-Mtime %q, want accepted", dst, got)
+		}
+	}
+}

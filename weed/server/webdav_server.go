@@ -232,8 +232,8 @@ func (w *putOutcomeWriter) WriteHeader(code int) {
 		code, w.noContent = http.StatusPreconditionFailed, true
 	}
 	// the X-OC-Mtime was applied when the entry was created or its content
-	// committed
-	if code == http.StatusCreated && w.outcome.mtime > 0 {
+	// committed; a COPY over an existing file answers 204
+	if (code == http.StatusCreated || code == http.StatusNoContent) && w.outcome.mtime > 0 {
 		w.Header().Set("X-OC-Mtime", "accepted")
 	}
 	if code == http.StatusCreated && w.outcome.committed {
@@ -683,10 +683,17 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// PUT replaces one, and an existing file destination stays until
 		// Close commits the copy
 		if r.Method == "COPY" {
-			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{
+			outcome := &putOutcome{
 				copying:     true,
 				noOverwrite: r.Header.Get("Overwrite") == "F",
-			}))
+			}
+			// ownCloud clients send the source file's mtime for the copy
+			if !fi.IsDir() {
+				if outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime")); outcome.mtime > 0 {
+					w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
+				}
+			}
+			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
 			next = h.moveHandler(r)
 		}
 	}
