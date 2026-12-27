@@ -432,8 +432,9 @@ func omitRejectedNulls(object, schema, root map[string]interface{}) {
 	}
 }
 
-// acceptsNull reports whether a schema may take a null: its type, enum, const, allOf and one of its
-// anyOf or oneOf branches must all allow it. One with none of these takes anything
+// acceptsNull reports whether a schema may take a null: its type, enum, const and allOf must allow
+// it, as must one of its anyOf branches and exactly one of its oneOf branches. One with none of these
+// takes anything
 func acceptsNull(schema, root map[string]interface{}) bool {
 	schema = resolveRef(schema, root)
 	branchAccepts := func(branch interface{}) bool {
@@ -460,8 +461,17 @@ func acceptsNull(schema, root map[string]interface{}) bool {
 			return false
 		}
 	}
-	for _, key := range []string{"anyOf", "oneOf"} {
-		if branches, ok := schema[key].([]interface{}); ok && !slices.ContainsFunc(branches, branchAccepts) {
+	if branches, ok := schema["anyOf"].([]interface{}); ok && !slices.ContainsFunc(branches, branchAccepts) {
+		return false
+	}
+	if branches, ok := schema["oneOf"].([]interface{}); ok {
+		accepting := 0
+		for _, branch := range branches {
+			if branchAccepts(branch) {
+				accepting++
+			}
+		}
+		if accepting != 1 {
 			return false
 		}
 	}
