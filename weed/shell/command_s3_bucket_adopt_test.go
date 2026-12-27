@@ -622,13 +622,13 @@ func TestS3BucketAdoptFinishesMovedDirectory(t *testing.T) {
 
 func TestSameMovedEntry(t *testing.T) {
 	source := &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}
-	target := util.FullPath("/buckets/mydata")
-	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
-	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: target.AsInode(1700000000)}}, target),
+	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}))
+	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}),
 		"the filer gives an entry without an inode one when it stores it")
-	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}, target))
-	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000001}}, target))
-	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
+	numbered := &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 4}}
+	assert.False(t, sameMovedEntry(numbered, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}))
+	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000001}}))
+	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}))
 }
 
 func TestS3BucketAdoptChecksWormRetentionOfRulesSavedMeanwhile(t *testing.T) {

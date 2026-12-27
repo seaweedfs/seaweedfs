@@ -6,11 +6,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// ensureEntryInode derives a stable inode the same way the FUSE mount does, so
-// the filer-stored value matches what a mount would otherwise compute and no
-// per-object reverse index is required. Hard links hash their shared
-// HardLinkId, so every link resolves to one inode; other entries hash the path
-// and creation time.
+// ensureEntryInode numbers an entry that came without an inode. The names of a
+// hard-linked file all get the one their link id gives.
 func (f *Filer) ensureEntryInode(entry *Entry) {
 	if entry == nil || entry.Attr.Inode != 0 {
 		return
@@ -22,5 +19,5 @@ func (f *Filer) ensureEntryInode(entry *Entry) {
 		entry.Attr.Inode = util.NormalizeInode(uint64(util.HashStringToLong(string(entry.HardLinkId))))
 		return
 	}
-	entry.Attr.Inode = entry.FullPath.AsInode(entry.Attr.Crtime.Unix())
+	entry.Attr.Inode = f.inodes.Next()
 }

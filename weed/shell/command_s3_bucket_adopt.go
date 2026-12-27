@@ -137,7 +137,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	switch {
 	case sourceEntry == nil && targetEntry == nil:
 		return fmt.Errorf("lookup %s: %w", source, filer_pb.ErrNotFound)
-	case sourceEntry != nil && targetEntry != nil && !sameMovedEntry(sourceEntry, targetEntry, target):
+	case sourceEntry != nil && targetEntry != nil && !sameMovedEntry(sourceEntry, targetEntry):
 		return fmt.Errorf("bucket %s already exists", name)
 	}
 
@@ -282,7 +282,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		switch {
 		case lookupErr != nil:
 			return fmt.Errorf("%w; look up %s: %v; its path rules stay in filer.conf", err, target, lookupErr)
-		case moved != nil && sameMovedEntry(sourceEntry, moved, target):
+		case moved != nil && sameMovedEntry(sourceEntry, moved):
 			return fmt.Errorf("%w; only part of %s moved, run the command again to move the rest", err, source)
 		}
 		if rulesSaved {
@@ -365,18 +365,13 @@ func lookupEntryIfExists(ctx context.Context, client filer_pb.SeaweedFilerClient
 	return resp.Entry, nil
 }
 
-// sameMovedEntry reports whether moved at movedPath is source as a rename
-// stores it under its new name: with source's attributes, and an inode
-// derived from the new path where source had none.
-func sameMovedEntry(source, moved *filer_pb.Entry, movedPath util.FullPath) bool {
+// sameMovedEntry reports whether moved is source as a rename stores it under
+// its new name: with source's attributes, and an inode where source had none.
+func sameMovedEntry(source, moved *filer_pb.Entry) bool {
 	if source.IsDirectory != moved.IsDirectory || source.Attributes.GetCrtime() != moved.Attributes.GetCrtime() {
 		return false
 	}
-	inode := source.Attributes.GetInode()
-	if inode == 0 && moved.Attributes.GetInode() != 0 {
-		inode = movedPath.AsInode(source.Attributes.GetCrtime())
-	}
-	if inode != moved.Attributes.GetInode() {
+	if inode := source.Attributes.GetInode(); inode != 0 && inode != moved.Attributes.GetInode() {
 		return false
 	}
 	return source.IsDirectory || proto.Equal(
@@ -410,7 +405,7 @@ func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, source, t
 				return fmt.Errorf("lookup %s: %w", to, err)
 			}
 			switch {
-			case moved != nil && !sameMovedEntry(child, moved, to),
+			case moved != nil && !sameMovedEntry(child, moved),
 				// deleting the old name would delete the remote object the new
 				// one reads, or count off the hard link the new one holds
 				child.RemoteEntry != nil,

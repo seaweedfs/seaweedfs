@@ -63,6 +63,7 @@ const defaultMetaLogCollection = "_meta"
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
+	inodes              util.InodeRun
 	Store               VirtualFilerStore
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue

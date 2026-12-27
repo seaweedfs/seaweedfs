@@ -16,22 +16,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEnsureEntryInodeMatchesFuseDerivation(t *testing.T) {
-	f := &Filer{}
+func TestFileCreatedAgainGetsAnotherInode(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	ctx := context.Background()
 	crtime := time.Unix(1700000000, 0)
-
-	entry := &Entry{
-		FullPath: util.FullPath("/dir/file.txt"),
-		Attr:     Attr{Crtime: crtime},
+	create := func() uint64 {
+		entry := &Entry{FullPath: "/dir/file.txt", Attr: Attr{Mode: 0o644, Crtime: crtime}}
+		require.NoError(t, f.CreateEntry(ctx, entry, nil, false, false, nil, false, f.MaxFilenameLength))
+		return entry.Attr.Inode
 	}
-	f.ensureEntryInode(entry)
-
-	// The filer stores exactly what the FUSE mount would compute for a
-	// non-hard-linked entry, and it is deterministic across calls.
-	assert.Equal(t, entry.FullPath.AsInode(crtime.Unix()), entry.Attr.Inode)
-	again := &Entry{FullPath: entry.FullPath, Attr: Attr{Crtime: crtime}}
-	f.ensureEntryInode(again)
-	assert.Equal(t, entry.Attr.Inode, again.Attr.Inode)
+	first := create()
+	require.Equal(t, first, create(), "an overwrite keeps the file")
+	require.NoError(t, store.DeleteEntry(ctx, "/dir/file.txt"))
+	require.NotEqual(t, first, create())
 }
 
 func TestEnsureEntryInodeSharesAcrossHardLinks(t *testing.T) {
