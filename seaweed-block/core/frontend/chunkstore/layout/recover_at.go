@@ -20,8 +20,10 @@ type Restore struct {
 }
 
 // The two forms of the fence an operator may state: the old
-// holder is powered off or its process is stopped; or its links to the guests
-// and to the store are cut and held until its process has been stopped.
+// holder is powered off and stays off, or its process has exited and is kept
+// from restarting; or its links to the guests and to the store are both cut and
+// stay cut until its process has exited and is kept from restarting. A stop
+// request or a suspended process is no exit.
 const (
 	FencedOff   = "off"
 	FencedLinks = "links"
@@ -30,7 +32,7 @@ const (
 var (
 	// ErrRestoreUnfenced: the restore carries no statement that the old
 	// holder is fenced; refused before anything is read.
-	ErrRestoreUnfenced = errors.New("layout: a restore needs the operator's statement that the old holder is fenced: off (powered off or its process stopped) or links (its links to the guests and to the store cut and held until its process has been stopped)")
+	ErrRestoreUnfenced = errors.New("layout: a restore needs the operator's statement that the old holder is fenced: off (powered off and staying off, or its process has exited and is kept from restarting) or links (its links to the guests and to the store both cut and staying cut until its process has exited and is kept from restarting)")
 	// ErrNotAtRestore: the record is not the Live record the restore names
 	// (its id, generation, history number or holder differ, or it is not
 	// Live): final, before any write.

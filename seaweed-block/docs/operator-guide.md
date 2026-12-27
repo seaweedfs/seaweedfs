@@ -489,8 +489,10 @@ answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 h
 
 A checkpoint started by hand (`sw-block ops chunk cut`) has no 5-minute bound and no total bound. Its `--timeout`,
 60 s by default, is a no-progress window: the checkpoint runs as long as it needs while its uploads and checks
-complete, and gives up with `cut_stalled` when none has completed for that long. Give a slow store a longer
-`--timeout`. `--deadline` sets a total bound.
+complete. When none has completed for that long, the holder ends it and answers `cut_stalled`, or the fuller cause
+it knows, such as `remote_full`. Give a slow store a longer `--timeout`. `--deadline` sets a total bound.
+`cut_stalled` is always the holder's own answer. When the command hears of no progress for that long and has no
+such answer, or `--deadline` ends, it says `outcome_unknown` (exit 3): the checkpoint may still have committed.
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
 default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk

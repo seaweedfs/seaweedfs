@@ -251,7 +251,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.namedAt, "at", "", "with --named-volume: the exact version to open, <id>,<generation> (the id from the create's answer, the generation from the create's or the last detach's)")
 	fs.StringVar(&f.namedRestoreVersion, "restore", "", "with --named-volume, instead of --at: the operator's restore of a LIVE record whose holder is gone, at exactly what the record shows: <id>,<generation>,<history> (sw-block ops chunk named-restore-show prints it); needs --restore-from and --restore-fenced and a fresh --durable-root; ALL acknowledged writes after the record's protected position may be lost")
 	fs.StringVar(&f.namedRestoreFrom, "restore-from", "", "with --restore: the host the record names as its holder, as shown")
-	fs.StringVar(&f.namedRestoreFenced, "restore-fenced", "", "with --restore, REQUIRED: the operator's statement of how the old holder was fenced BEFORE this command: off (its machine is powered off or its process is stopped) or links (its links to the guests and to the store are cut and held until its process has been stopped); the product cannot check it: if it is false there are two writers and the loss has no bound")
+	fs.StringVar(&f.namedRestoreFenced, "restore-fenced", "", "with --restore, REQUIRED: the operator's statement of how the old holder was fenced BEFORE this command: off (its machine is powered off and stays off, or its process has exited and is kept from restarting) or links (its links to the guests and to the store are both cut and stay cut until its process has exited and is kept from restarting); the product cannot check it: if it is false there are two writers and the loss has no bound")
 	fs.StringVar(&f.replicaID, "replica-id", "", "served replica (required)")
 	fs.StringVar(&f.dataAddr, "data-addr", "", "data-path address (required)")
 	fs.StringVar(&f.ctrlAddr, "ctrl-addr", "", "control-path address (required)")
@@ -1994,7 +1994,7 @@ func namedVersionFlags(f *flags) (layout.At, error) {
 		return at, nil
 	}
 	if f.namedRestoreFenced != layout.FencedOff && f.namedRestoreFenced != layout.FencedLinks {
-		return layout.At{}, fmt.Errorf("--restore-fenced is required with --restore and is %q: state how the old holder was fenced BEFORE this command: off (its machine is powered off or its process is stopped) or links (its links to the guests and to the store are cut and held until its process has been stopped); nothing was read and nothing was written", f.namedRestoreFenced)
+		return layout.At{}, fmt.Errorf("--restore-fenced is required with --restore and is %q: state how the old holder was fenced BEFORE this command: off (its machine is powered off and stays off, or its process has exited and is kept from restarting) or links (its links to the guests and to the store are both cut and stay cut until its process has exited and is kept from restarting); nothing was read and nothing was written", f.namedRestoreFenced)
 	}
 	if f.namedAt != "" {
 		return layout.At{}, errors.New("--restore is given instead of --at, never with it: --at starts a paused volume by name (or restarts this host's own copy); --restore takes a live record from a holder that is gone")
