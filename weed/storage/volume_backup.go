@@ -186,6 +186,10 @@ func (v *Volume) IncrementalBackup(volumeServer pb.ServerAddress, grpcDialOption
 // move goes through the compaction commit, so ReconcileCompactState finishes
 // it after a crash, and v stays as it was if the move fails before that.
 func (v *Volume) ReplaceWith(rebuilt *Volume) error {
+	if err := errors.Join(rebuilt.DataBackend.Sync(), rebuilt.nm.Sync()); err != nil {
+		rebuilt.Close()
+		return fmt.Errorf("sync rebuilt volume %d: %w", rebuilt.Id, err)
+	}
 	rebuilt.Close()
 
 	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
