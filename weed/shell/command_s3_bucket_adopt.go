@@ -50,7 +50,8 @@ func (c *commandS3BucketAdopt) Help() string {
 	If the command stops before it is done, run it again with the same flags:
 	it moves what is left of the directory and finishes the filer.conf
 	changes. A filer store with transactions, such as the SQL stores, moves
-	the whole directory or nothing.
+	the whole directory or nothing. leveldb3 does not: there the bucket has a
+	db of its own.
 
 	New S3 writes to a bucket go to a collection named after the bucket. The
 	adopted bucket gets a filer.conf rule that keeps them in the directory's

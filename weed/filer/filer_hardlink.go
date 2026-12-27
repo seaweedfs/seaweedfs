@@ -14,3 +14,7 @@ func NewHardLinkId() HardLinkId {
 	bytes := append(util.RandomBytes(16), HARD_LINK_MARKER)
 	return bytes
 }
+
+func IsHardLinkId(key []byte) bool {
+	return len(key) == 17 && key[16] == HARD_LINK_MARKER
+}

@@ -277,6 +277,7 @@ func readS3TablesJSONBody(r *http.Request, v interface{}) error {
 
 func writeS3TablesError(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	s3tables.SetErrorTypeHeader(w.Header(), code)
 	w.WriteHeader(status)
 	errorResponse := map[string]interface{}{
 		"__type":  code,
