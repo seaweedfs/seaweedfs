@@ -26,7 +26,7 @@ const (
 type Needle struct {
 	Cookie Cookie   `comment:"random number to mitigate brute force lookups"`
 	Id     NeedleId `comment:"needle id"`
-	// Size counts bytes between the header and checksum. Empty Data gives zero.
+	// Size counts bytes between the header and checksum. A needle written with no Data has Size 0.
 	// V1 counts only Data. V2 and V3 count DataSize (4 bytes), Data, Flags (1 byte),
 	// and any fields present according to Flags: NameSize and Name, MimeSize and Mime,
 	// LastModified (5 bytes), Ttl (2 bytes), and PairsSize and Pairs.
