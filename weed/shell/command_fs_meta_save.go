@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +108,9 @@ func saveMetaFile(name string, write func(io.Writer) error) error {
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(name), ".fs.meta.save-*.tmp")
+	if errors.Is(err, fs.ErrPermission) {
+		tmp, err = os.CreateTemp("", ".fs.meta.save-*.tmp")
+	}
 	if err != nil {
 		return err
 	}

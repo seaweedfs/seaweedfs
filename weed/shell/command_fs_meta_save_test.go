@@ -103,3 +103,22 @@ func TestFsMetaSaveWritesBackupInPlace(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, files, 2)
 }
+
+func TestFsMetaSaveStagesElsewhereInReadOnlyDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write a read-only directory")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "copy.meta")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0600))
+	require.NoError(t, os.Chmod(dir, 0500))
+	defer os.Chmod(dir, 0700)
+
+	require.NoError(t, saveMetaFile(path, func(w io.Writer) error {
+		_, err := io.WriteString(w, "new")
+		return err
+	}))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(data))
+}
