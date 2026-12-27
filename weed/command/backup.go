@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 )
@@ -141,6 +142,10 @@ func backupFromLocation(volumeServer pb.ServerAddress, grpcDialOption grpc.DialO
 	// Create or load the volume
 	if err := storage.ReconcileCompactState(*s.dir, *s.collection, vid); err != nil {
 		return fmt.Errorf("finishing an interrupted commit: %w", err), false
+	}
+	base := storage.VolumeFileName(*s.dir, *s.collection, int(vid))
+	if err := removeRebuildDir(base+".rebuild", filepath.Base(base)); err != nil {
+		glog.Warningf("clearing an interrupted rebuild: %v", err)
 	}
 	v, err := storage.NewVolume(*s.dir, *s.dir, *s.collection, vid, storage.NeedleMapInMemory, replication, ttl, 0, ver, 0, 0)
 	if err != nil {

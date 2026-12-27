@@ -336,3 +336,26 @@ func TestBackupRebuildClearsInterruptedScratch(t *testing.T) {
 	}
 	assertNoRebuildLeftovers(t, base)
 }
+
+// A run that resumes the local copy also clears an interrupted rebuild.
+func TestBackupClearsInterruptedScratchOnResume(t *testing.T) {
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	base := setBackupTestFlags(t)
+	vs, address := startBackupTestVolumeServer(t)
+
+	vs.set(backupTestDat(t, 1, 6), false, 0)
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+	if err := os.Mkdir(base+".rebuild", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base+".rebuild", "1.dat"), []byte("partial"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err, _ := backupFromLocation(address, dialOption, 1); err != nil {
+		t.Fatalf("resumed backup: %v", err)
+	}
+	assertNoRebuildLeftovers(t, base)
+}
