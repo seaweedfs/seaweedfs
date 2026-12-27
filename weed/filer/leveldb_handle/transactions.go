@@ -259,7 +259,14 @@ func (s *Transactions) CommitTransaction(ctx context.Context) error {
 	if t == nil {
 		return nil
 	}
-	written := slices.DeleteFunc(t.dbs, func(b *dbTxn) bool { return len(b.writes) == 0 })
+	var written []*dbTxn
+	for _, b := range t.dbs {
+		if len(b.writes) > 0 {
+			written = append(written, b)
+		} else if b.db.closed.Load() { // its bucket was dropped, and may have been made again
+			return fmt.Errorf("%w: %s was closed", filer.ErrTransactionConflict, b.db.name)
+		}
+	}
 	slices.SortFunc(written, func(a, b *dbTxn) int { return cmp.Compare(a.db.id, b.db.id) })
 	for _, b := range written {
 		b.db.commitMu.Lock()

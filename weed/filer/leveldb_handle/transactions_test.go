@@ -6,7 +6,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/util"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 )
 
 func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
@@ -44,6 +47,44 @@ func TestTransactionKeepsItsOwnValues(t *testing.T) {
 	require.Equal(t, "old", string(stored))
 	_, err = db.Get([]byte("empty"), nil)
 	require.NoError(t, err)
+}
+
+// What a transaction read in a bucket that was dropped since proves nothing
+// about one made again under its name.
+func TestCommitIsRefusedOnceADBItReadIsClosed(t *testing.T) {
+	dropped, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	again, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer again.Close()
+	s := &Transactions{}
+	ctx, err := s.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	_, err = s.Get(ctx, dropped, []byte("a"))
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
+	require.NoError(t, dropped.Close())
+	require.NoError(t, s.Write(ctx, again, [][]byte{[]byte("a")}, [][]byte{[]byte("1")}))
+	require.ErrorIs(t, s.CommitTransaction(ctx), filer.ErrTransactionConflict)
+	_, err = again.Get([]byte("a"), nil)
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
+}
+
+func TestReadAfterCommit(t *testing.T) {
+	read, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer read.Close()
+	written, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer written.Close()
+	s := &Transactions{}
+	ctx, err := s.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	_, err = s.Get(ctx, read, []byte("a"))
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
+	require.NoError(t, s.Write(ctx, written, [][]byte{[]byte("a")}, [][]byte{{1}}))
+	require.NoError(t, s.CommitTransaction(ctx))
+	_, err = s.Get(ctx, read, []byte("a"))
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
 }
 
 // Renaming a tree lists each of its directories while the writes pile up.
