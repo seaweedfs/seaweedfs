@@ -130,7 +130,7 @@ func (t *BucketShards) Check(next BucketShard, force bool) (tableVersion uint64,
 
 func checkBucketShard(current BucketShard, found bool, next BucketShard, force bool) error {
 	switch {
-	case next.Bucket == "" || strings.Contains(next.Bucket, "/"):
+	case next.Bucket == "" || strings.Contains(next.Bucket, "/") || strings.HasPrefix(next.Bucket, "."): // as .system, whose db has no log
 		return fmt.Errorf("bad bucket name %q", next.Bucket)
 	case next.Version != current.Version:
 		return fmt.Errorf("%w: bucket %s is at version %d, not %d", ErrBucketShardChanged, next.Bucket, current.Version, next.Version)
