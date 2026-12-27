@@ -2267,8 +2267,9 @@ func (h *Handler) handleCreateTopicsV2To4(correlationID uint32, requestBody []by
 		offset += 4
 	}
 	// validate_only (boolean)
+	validateOnly := false
 	if len(requestBody) >= offset+1 {
-		_ = requestBody[offset]
+		validateOnly = requestBody[offset] != 0
 		offset += 1
 	}
 
@@ -2299,7 +2300,7 @@ func (h *Handler) handleCreateTopicsV2To4(correlationID uint32, requestBody []by
 			errCode = 38 // INVALID_REPLICATION_FACTOR
 		} else {
 			// Use schema-aware topic creation
-			if err := h.createTopicWithSchemaSupport(t.name, int32(t.partitions)); err != nil {
+			if err := h.createTopicWithSchemaSupport(t.name, int32(t.partitions), validateOnly); err != nil {
 				errCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 			}
 		}
@@ -2320,6 +2321,9 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, apiVersion uint16
 	}
 
 	offset := 0
+
+	// validate_only is the last byte, added in v1
+	validateOnly := apiVersion >= 1 && requestBody[len(requestBody)-1] != 0
 
 	// Parse topics array (regular array format: count + topics)
 	topicsCount := binary.BigEndian.Uint32(requestBody[offset : offset+4])
@@ -2429,7 +2433,7 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, apiVersion uint16
 			errorCode = 36 // TOPIC_ALREADY_EXISTS
 		} else {
 			// Create the topic in SeaweedMQ with schema support
-			if err := h.createTopicWithSchemaSupport(topicName, int32(numPartitions)); err != nil {
+			if err := h.createTopicWithSchemaSupport(topicName, int32(numPartitions), validateOnly); err != nil {
 				errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 			}
 		}
@@ -2447,11 +2451,6 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, apiVersion uint16
 	if len(requestBody) >= offset+4 {
 		_ = binary.BigEndian.Uint32(requestBody[offset : offset+4]) // timeoutMs
 		offset += 4
-	}
-
-	// Parse validate_only (1 byte) - only in v1
-	if len(requestBody) >= offset+1 {
-		_ = requestBody[offset] != 0 // validateOnly
 	}
 
 	return response, nil
@@ -2701,7 +2700,7 @@ func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint
 			errCode = 0 // SUCCESS - AdminClient can handle this gracefully
 		} else {
 			// Use corrected values for error checking and topic creation with schema support
-			if err := h.createTopicWithSchemaSupport(t.name, int32(actualPartitions)); err != nil {
+			if err := h.createTopicWithSchemaSupport(t.name, int32(actualPartitions), validateOnly); err != nil {
 				errCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 			}
 		}
@@ -4047,7 +4046,7 @@ func (h *Handler) ensureTopic(topicName string, partitions int32) error {
 	if h.seaweedMQHandler.TopicExists(topicName) {
 		return nil
 	}
-	if err := h.createTopicWithSchemaSupport(topicName, partitions); err != nil {
+	if err := h.createTopicWithSchemaSupport(topicName, partitions, false); err != nil {
 		if errors.Is(err, integration.ErrTopicAlreadyExists) {
 			// The topic exists; the recheck above just cached a stale negative.
 			// Clear it so direct TopicExists callers don't see the false negative.
@@ -4064,10 +4063,14 @@ func (h *Handler) ensureTopic(topicName string, partitions int32) error {
 
 // createTopicWithSchemaSupport creates a topic with optional schema integration
 // This function creates topics with schema support when schema management is enabled
-func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int32) error {
+// With validateOnly it checks the schema, and creates nothing.
+func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int32, validateOnly bool) error {
 
 	// For system topics like _schemas, __consumer_offsets, etc., use default schema
 	if isSystemTopic(topicName) {
+		if validateOnly {
+			return nil
+		}
 		return h.createTopicWithDefaultFlexibleSchema(topicName, partitions)
 	}
 
@@ -4096,6 +4099,9 @@ func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int3
 		}
 
 		if keyRecordType != nil || valueRecordType != nil {
+			if validateOnly {
+				return nil
+			}
 			// Create topic with schema from Schema Registry
 			return h.seaweedMQHandler.CreateTopicWithSchemas(topicName, partitions, keyRecordType, valueRecordType)
 		}
@@ -4104,6 +4110,9 @@ func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int3
 		return fmt.Errorf("schema is required for topic %s but no schema found in Schema Registry", topicName)
 	}
 
+	if validateOnly {
+		return nil
+	}
 	// Schema Registry URL not configured - create topic without schema (backward compatibility)
 	return h.seaweedMQHandler.CreateTopic(topicName, partitions)
 }

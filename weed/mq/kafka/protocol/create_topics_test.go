@@ -63,6 +63,50 @@ func TestCreateTopicsV5WithManyTopics(t *testing.T) {
 	}
 }
 
+// A dry run answers as the creation would and creates nothing.
+func TestCreateTopicsValidateOnly(t *testing.T) {
+	for _, version := range []uint16{1, 2, 4, 5} {
+		for _, validateOnly := range []bool{false, true} {
+			for _, topic := range []string{"orders", "_schemas"} {
+				var request []byte
+				if version < 5 {
+					request = binary.BigEndian.AppendUint32(request, 1)
+					request = binary.BigEndian.AppendUint16(request, uint16(len(topic)))
+					request = append(request, topic...)
+					request = append(request, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+				} else {
+					request = append(request, 2, byte(len(topic)+1))
+					request = append(request, topic...)
+					request = append(request, 0, 0, 0, 3, 0, 1, 1, 1, 0)
+				}
+				request = binary.BigEndian.AppendUint32(request, 60000)
+				want := 1
+				if validateOnly {
+					request, want = append(request, 1), 0
+				} else {
+					request = append(request, 0)
+				}
+				if version >= 5 {
+					request = append(request, 0) // tagged fields
+				}
+
+				mq := &createdTopicsMQHandler{created: make(map[string]int32)}
+				response, err := (&Handler{seaweedMQHandler: mq}).handleCreateTopics(1, version, request)
+				if err != nil {
+					t.Fatalf("v%d: %v", version, err)
+				}
+				if len(mq.created) != want {
+					t.Errorf("v%d %s, validate only %t: created %v", version, topic, validateOnly, mq.created)
+				}
+				_, errorCode, _ := bytes.Cut(response, []byte(topic))
+				if len(errorCode) < 2 || errorCode[0] != 0 || errorCode[1] != 0 {
+					t.Errorf("v%d %s, validate only %t: answered %x", version, topic, validateOnly, response)
+				}
+			}
+		}
+	}
+}
+
 // librdkafka creates topics with v4. The header parser took the 7 of the client_id "rdkafka"
 // for a count of tagged fields and skipped the first topics with them.
 func TestRequestHeaderKeepsTheBody(t *testing.T) {
