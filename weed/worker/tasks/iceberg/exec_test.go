@@ -879,6 +879,76 @@ func TestExpireSnapshotsRejectsPlanWhenARefAppears(t *testing.T) {
 	}
 }
 
+// A branch snapshot added between planning and commit reuses a manifest of a
+// snapshot the plan expires. Neither the head nor the expired snapshots' refs
+// change, so only a check of the snapshot set keeps its files.
+func TestExpireSnapshotsRejectsPlanWhenASnapshotAppears(t *testing.T) {
+	fs, client := startFakeFiler(t)
+
+	now := time.Now().Add(-30 * time.Second).UnixMilli()
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: now, ManifestList: "metadata/snap-1.avro"},
+			{SnapshotID: 2, TimestampMs: now + 1, ManifestList: "metadata/snap-2.avro"},
+			{SnapshotID: 3, TimestampMs: now + 2, ManifestList: "metadata/snap-3.avro"},
+		},
+		Age: 200 * time.Hour,
+	}
+	populateTable(t, fs, setup)
+
+	updated := setup
+	updated.Snapshots = []table.Snapshot{
+		setup.Snapshots[0],
+		setup.Snapshots[1],
+		{SnapshotID: 4, TimestampMs: now + 2, ManifestList: "metadata/snap-4.avro"},
+		setup.Snapshots[2],
+	}
+	updated.Refs = map[string]table.SnapshotRef{
+		"audit": {SnapshotID: 4, Type: table.BranchRef},
+	}
+	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
+	lookups := 0
+	fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name != setup.TableName {
+			return
+		}
+		lookups++
+		if lookups == 2 {
+			populateTable(t, f, updated)
+			reused := f.getEntry(metaDir, "snap-1.avro")
+			f.putEntry(metaDir, "snap-4.avro", &filer_pb.Entry{
+				Name:       "snap-4.avro",
+				Attributes: reused.Attributes,
+				Content:    reused.Content,
+			})
+		}
+	}
+
+	handler := NewHandler(nil)
+	config := Config{
+		SnapshotRetentionMs: hoursToMs(0),
+		MaxSnapshotsToKeep:  1,
+		MaxCommitRetries:    1,
+		Operations:          "expire_snapshots",
+	}
+
+	_, _, err := handler.expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+	if !errors.Is(err, errStalePlan) {
+		t.Fatalf("expireSnapshots() error = %v, want errStalePlan", err)
+	}
+
+	if fs.getEntry(metaDir, "manifest-1.avro") == nil {
+		t.Error("the manifest the new snapshot reuses was deleted")
+	}
+	dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
+	if fs.getEntry(dataDir, "snap-1-data.parquet") == nil {
+		t.Error("the data file the new snapshot references was deleted")
+	}
+}
+
 func TestExpireSnapshotsNothingToExpire(t *testing.T) {
 	fs, client := startFakeFiler(t)
 

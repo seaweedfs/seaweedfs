@@ -97,6 +97,10 @@ func (h *Handler) expireSnapshots(
 	for f := range keptFiles {
 		addFilerPathSpellings(keptFilerPaths, bucketName, dataPath, f)
 	}
+	plannedLists := make(map[int64]string, len(snapshots))
+	for _, snap := range snapshots {
+		plannedLists[snap.SnapshotID] = snap.ManifestList
+	}
 
 	// Use MetadataBuilder to remove snapshots and create new metadata
 	err = h.commitWithRetry(ctx, filerClient, bucketName, tablePath, state.MetadataFileName, config, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
@@ -111,6 +115,13 @@ func (h *Handler) expireSnapshots(
 		nowProtected := protectedSnapshots(currentMeta, time.Now().UnixMilli())
 		for _, id := range toExpire {
 			if _, pinned := nowProtected[id]; pinned {
+				return errStalePlan
+			}
+		}
+		// The kept files were collected from the planned snapshots; one
+		// added since can reference files this plan deletes.
+		for _, snap := range currentMeta.Snapshots() {
+			if list, ok := plannedLists[snap.SnapshotID]; !ok || list != snap.ManifestList {
 				return errStalePlan
 			}
 		}
