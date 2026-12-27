@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -71,8 +72,7 @@ func (c *commandRemoteUncache) Do(args []string, commandEnv *CommandEnv, writer 
 		}
 		if localMountedDir == "" {
 			jsonPrintln(writer, mappings)
-			fmt.Fprintf(writer, "%s is not mounted\n", *dir)
-			return nil
+			return fmt.Errorf("%s is not mounted", *dir)
 		}
 
 		// pull content from remote
@@ -82,18 +82,18 @@ func (c *commandRemoteUncache) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
+	var errs []error
 	for key, _ := range mappings.Mappings {
-		if err := c.uncacheContentData(commandEnv, writer, util.FullPath(key), fileFiler); err != nil {
-			return err
-		}
+		errs = append(errs, c.uncacheContentData(commandEnv, writer, util.FullPath(key), fileFiler))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer io.Writer, dirToCache util.FullPath, fileFilter *FileFilter) error {
 
-	return recursivelyTraverseDirectory(commandEnv, dirToCache, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+	failed := 0
+	err := recursivelyTraverseDirectory(commandEnv, dirToCache, func(dir util.FullPath, entry *filer_pb.Entry) bool {
 
 		if !mayHaveCachedToLocal(entry) {
 			return true // true means recursive traversal should continue
@@ -121,12 +121,17 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 		}
 		if err != nil {
 			fmt.Fprintf(writer, "uncache %+v: %v\n", dir.Child(entry.Name), err)
+			failed++
 			return false
 		}
 		fmt.Fprintf(writer, "Done\n")
 
 		return true
 	})
+	if err == nil && failed > 0 {
+		err = fmt.Errorf("failed to uncache %d file(s) under %s", failed, dirToCache)
+	}
+	return err
 }
 
 // isSyncedWithRemote reports that the remote object holds the entry's content:

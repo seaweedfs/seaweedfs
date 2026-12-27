@@ -57,8 +57,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 
 	if len(args) == 0 {
-		fmt.Fprintf(writer, "missing a metadata file\n")
-		return nil
+		return fmt.Errorf("missing a metadata file")
 	}
 
 	fileName := util.ResolvePath(args[len(args)-1])
