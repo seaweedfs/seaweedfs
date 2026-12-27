@@ -1533,6 +1533,12 @@ func (e *SQLEngine) executeSelectStatementWithPlan(ctx context.Context, stmt *Se
 	if err != nil {
 		return &QueryResult{Error: err}, err
 	}
+	if err := resolveColumnNames(stmt, hybridScanner.recordSchema.Fields); err != nil {
+		return &QueryResult{Error: err}, err
+	}
+	for i := range aggregations {
+		aggregations[i].Column, _ = fieldName(hybridScanner.recordSchema.Fields, aggregations[i].Column)
+	}
 
 	if hasAggregations {
 		// Execute aggregation query with plan tracking
@@ -1793,6 +1799,10 @@ func (e *SQLEngine) executeSelectStatement(ctx context.Context, stmt *SelectStat
 		// Return error for other access issues (truly non-existent topics, etc.)
 		topicErr := fmt.Errorf("failed to access topic %s.%s: %v", database, tableName, err)
 		return &QueryResult{Error: topicErr}, topicErr
+	}
+
+	if err := resolveColumnNames(stmt, hybridScanner.recordSchema.Fields); err != nil {
+		return &QueryResult{Error: err}, err
 	}
 
 	// Parse SELECT columns and detect aggregation functions
@@ -2655,6 +2665,101 @@ func (e *SQLEngine) resolveColumnAlias(columnName string, selectExprs []SelectEx
 
 	// If no alias found, return the original column name
 	return columnName
+}
+
+// resolveColumnNames renames the statement's columns to the topic's fields
+func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error {
+	rename := func(column *ColName) error {
+		name, err := fieldName(fields, column.Name.String())
+		column.Name = stringValue(name)
+		return err
+	}
+	aliases := make(map[string]bool)
+	for _, expr := range stmt.SelectExprs {
+		if aliased, ok := expr.(*AliasedExpr); ok {
+			if aliased.As != nil && !aliased.As.IsEmpty() {
+				aliases[aliased.As.String()] = true
+			}
+			if err := walkColumns(aliased.Expr, rename); err != nil {
+				return err
+			}
+		}
+	}
+	if stmt.Where == nil {
+		return nil
+	}
+	return walkColumns(stmt.Where.Expr, func(column *ColName) error {
+		// WHERE may name a SELECT alias, which stands for the column it was given to
+		if aliases[column.Name.String()] {
+			return nil
+		}
+		return rename(column)
+	})
+}
+
+// fieldName is the field a column name means: the one spelled so, else the only one that differs in
+// case, as the parser folds unquoted names to lower case. Quoted names still carry their quotes. A
+// name of no field is returned as it is.
+func fieldName(fields []*schema_pb.Field, name string) (string, error) {
+	bare := name
+	if len(name) > 1 && name[0] == '"' && name[len(name)-1] == '"' {
+		bare = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
+	}
+	var others []string
+	for _, field := range fields {
+		if field.Name == bare {
+			return bare, nil
+		}
+		if strings.EqualFold(field.Name, bare) {
+			others = append(others, field.Name)
+		}
+	}
+	switch len(others) {
+	case 0:
+		return name, nil
+	case 1:
+		return others[0], nil
+	}
+	return name, fmt.Errorf("column reference %q is ambiguous: %s", bare, strings.Join(others, ", "))
+}
+
+// walkColumns calls fn on every column of an expression, up to the first error
+func walkColumns(node ExprNode, fn func(*ColName) error) error {
+	var children []ExprNode
+	switch n := node.(type) {
+	case *ColName:
+		return fn(n)
+	case *FuncExpr:
+		for _, arg := range n.Exprs {
+			if aliased, ok := arg.(*AliasedExpr); ok {
+				children = append(children, aliased.Expr)
+			}
+		}
+	case *ArithmeticExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *ComparisonExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *AndExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *OrExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *ParenExpr:
+		children = []ExprNode{n.Expr}
+	case *BetweenExpr:
+		children = []ExprNode{n.Left, n.From, n.To}
+	case *IsNullExpr:
+		children = []ExprNode{n.Expr}
+	case *IsNotNullExpr:
+		children = []ExprNode{n.Expr}
+	case ValTuple:
+		children = n
+	}
+	for _, child := range children {
+		if err := walkColumns(child, fn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // extractTimeValue parses time values from SQL expressions
