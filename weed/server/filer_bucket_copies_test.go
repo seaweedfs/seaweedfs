@@ -261,7 +261,7 @@ func TestChunksAreDeletedOnceTheCopiesKnow(t *testing.T) {
 		return rows == 1
 	}, 5*time.Second, 20*time.Millisecond)
 	require.False(t, deleted(next, "1,0300000003"))
-	master.move(third.option.Host, owner.option.Host)
+	master.move(third.option.Host) // it has no copies, but the file ids that it got
 	for _, fs := range filers {
 		require.NoError(t, fs.renewBucketLease(t.Context()))
 	}
