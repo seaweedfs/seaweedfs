@@ -24,6 +24,26 @@ func (store *AbstractSqlStore) kvDB(ctx context.Context) TxOrDB {
 	return store.DB
 }
 
+var _ filer.InodeRowStore = (*AbstractSqlStore)(nil)
+
+func (store *AbstractSqlStore) InodeRowBase(path util.FullPath) string {
+	if bucket := bucketTableFor(path); store.SupportBucketTable && bucket != "" && path.IsUnder(util.FullPath(bucketBase(bucket))) {
+		return bucketBase(bucket)
+	}
+	return ""
+}
+
+// kvTableOf returns the table for key: the one of all records, or for an inode
+// row the one of its bucket.
+func (store *AbstractSqlStore) kvTableOf(ctx context.Context, key []byte) (SqlGenerator, string, error) {
+	if path := filer.KvPath(ctx); filer.IsInodeRowKey(key) && store.InodeRowBase(path) != "" {
+		_, table, _, err := store.getTxOrDB(ctx, path, false)
+		return store.SqlGenerator, table, err
+	}
+	gen, table := store.kvSql()
+	return gen, table, nil
+}
+
 func (store *AbstractSqlStore) kvSql() (SqlGenerator, string) {
 	if store.KvSqlGenerator != nil {
 		return store.KvSqlGenerator, store.KvTable
@@ -37,7 +57,10 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 
 	rowKey := kvRowKey(key)
 
-	gen, table := store.kvSql()
+	gen, table, err := store.kvTableOf(ctx, key)
+	if err != nil {
+		return fmt.Errorf("kv put: %w", err)
+	}
 	if ctx.Value("tx") != nil && store.RefusesConflictsOnRequest() {
 		// On PostgreSQL a refused insert aborts the transaction, leaving no
 		// update to fall back to: update first, and insert the record no row
@@ -95,7 +118,10 @@ func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []b
 
 	db := store.kvDB(ctx)
 
-	gen, table := store.kvSql()
+	gen, table, err := store.kvTableOf(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("kv get: %w", err)
+	}
 	sqlText, args := gen.GetSqlFind(table, kvRowKey(key))
 	row := db.QueryRowContext(ctx, sqlText, args...)
 
@@ -160,7 +186,10 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 
 	db := store.kvDB(ctx)
 
-	gen, table := store.kvSql()
+	gen, table, err := store.kvTableOf(ctx, key)
+	if err != nil {
+		return fmt.Errorf("kv delete: %w", err)
+	}
 	sqlText, args := gen.GetSqlDelete(table, kvRowKey(key))
 	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {

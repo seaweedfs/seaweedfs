@@ -99,6 +99,7 @@ func EntryAttributeToPb(entry *Entry) *filer_pb.FuseAttributes {
 		FileSize:      entry.Attr.FileSize,
 		Rdev:          entry.Attr.Rdev,
 		Inode:         entry.Attr.Inode,
+		Indexed:       entry.Attr.Indexed,
 	}
 }
 
@@ -164,6 +165,7 @@ func EntryAttributeToExistingPb(entry *Entry, attr *filer_pb.FuseAttributes) {
 	attr.FileSize = entry.Attr.FileSize
 	attr.Rdev = entry.Attr.Rdev
 	attr.Inode = entry.Attr.Inode
+	attr.Indexed = entry.Attr.Indexed
 }
 
 func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
@@ -198,6 +200,7 @@ func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
 	t.FileSize = attr.FileSize
 	t.Rdev = attr.Rdev
 	t.Inode = attr.Inode
+	t.Indexed = attr.Indexed
 
 	return t
 }

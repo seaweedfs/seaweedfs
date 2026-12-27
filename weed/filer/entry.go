@@ -27,6 +27,7 @@ type Attr struct {
 	FileSize      uint64
 	Rdev          uint32
 	Inode         uint64
+	Indexed       bool // the filer keeps a row that leads from Inode to the entry
 }
 
 func (attr Attr) IsDirectory() bool {
