@@ -316,6 +316,12 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	}
 	tmpFile = nil // prevent deferred cleanup
 
+	// not worth failing the backup: some file systems refuse to set times
+	mtime := time.Unix(entry.Attributes.Mtime, int64(entry.Attributes.MtimeNs))
+	if err := root.Chtimes(tmpName, time.Time{}, mtime); err != nil {
+		glog.Warningf("local sink: set modification time of %s: %v", key, err)
+	}
+
 	// Atomic rename into final destination
 	if err := root.Rename(tmpName, shortFileName); err != nil {
 		root.Remove(tmpName)
