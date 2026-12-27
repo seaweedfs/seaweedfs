@@ -622,7 +622,7 @@ func (h *Handler) rewriteManifests(
 			SnapshotID:       newSnapshotID,
 			ParentSnapshotID: &snapshotID,
 			SequenceNumber:   newSeqNum,
-			TimestampMs:      time.Now().UnixMilli(),
+			TimestampMs:      commitTimestamp(currentMeta),
 			ManifestList:     manifestListLocation,
 			// Merging manifests changes no file, so the totals carry over.
 			Summary: snapshotSummary{}.build(table.OpReplace, cs, map[string]string{"maintenance": "rewrite_manifests"}),

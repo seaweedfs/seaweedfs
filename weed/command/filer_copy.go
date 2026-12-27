@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -354,9 +355,12 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 
 	var chunks []*filer_pb.FileChunk
 
+	if task.fileMode.IsRegular() {
+		mimeType = detectMimeType(f)
+	}
+
 	if task.fileMode&os.ModeDir == 0 && task.fileSize > 0 {
 
-		mimeType = detectMimeType(f)
 		data, err := io.ReadAll(f)
 		if err != nil {
 			return err
@@ -568,7 +572,12 @@ func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks 
 	return manifested, nil
 }
 
+// detectMimeType goes by the file name, as the filer does for a file stored
+// without a type, and looks at the content when the name says nothing.
 func detectMimeType(f *os.File) string {
+	if byName := mime.TypeByExtension(filepath.Ext(f.Name())); byName != "" && byName != "application/octet-stream" {
+		return byName
+	}
 	head := make([]byte, 512)
 	f.Seek(0, io.SeekStart)
 	n, err := f.Read(head)
