@@ -19,7 +19,7 @@ use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
 use crate::storage::erasure_coding::ec_bitrot;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
-use crate::storage::needle::needle::{self, FileId, Needle};
+use crate::storage::needle::needle::{self, Needle};
 use crate::storage::types::*;
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
@@ -5872,8 +5872,8 @@ impl VolumeServer for VolumeGrpcService {
 
         // Spawn replica writes concurrently
         if !req.replicas.is_empty() {
-            // Written as the master writes it: that is the id in the token.
-            let file_id = FileId::new(vid, NeedleId(req.needle_id), Cookie(req.cookie));
+            let file_id =
+                needle::FileId::new(vid, NeedleId(req.needle_id), Cookie(req.cookie)).to_string();
             let http_client = if self.state.allow_untrusted_remote_endpoints {
                 self.state.http_client.clone()
             } else {
