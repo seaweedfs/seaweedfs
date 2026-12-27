@@ -2,11 +2,12 @@ package command
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path"
+	"path/filepath"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -82,43 +83,80 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	if filename == "" {
 		filename = fileId
 	}
-	isFileList := false
-	if strings.HasSuffix(filename, "-list") {
-		// old command compatible
-		isFileList = true
-		filename = filename[0 : len(filename)-len("-list")]
-	}
-	f, err := os.OpenFile(path.Join(saveDir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if isFileList {
+	// Older uploads use a -list file containing newline-separated part IDs.
+	filename, isFileList := strings.CutSuffix(filename, "-list")
+	return saveDownload(filepath.Join(saveDir, filename), func(f *os.File) error {
+		if !isFileList {
+			_, err := io.Copy(f, rc.Body)
+			return err
+		}
 		content, err := io.ReadAll(rc.Body)
 		if err != nil {
 			return err
 		}
-		fids := strings.Split(string(content), "\n")
-		for _, partId := range fids {
-			var n int
+		for _, partId := range strings.Split(string(content), "\n") {
 			_, part, err := fetchContent(masterFn, grpcDialOption, partId)
-			if err == nil {
-				n, err = f.Write(part)
-			}
-			if err == nil && n < len(part) {
-				err = io.ErrShortWrite
-			}
 			if err != nil {
 				return err
 			}
+			if _, err := f.Write(part); err != nil {
+				return err
+			}
 		}
-	} else {
-		if _, err = io.Copy(f, rc.Body); err != nil {
+		return nil
+	})
+}
+
+func saveDownload(target string, write func(*os.File) error) error {
+	info, err := os.Lstat(target)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil && info.Mode()&os.ModeSymlink != 0 {
+		target, err = filepath.EvalSymlinks(target)
+		if err != nil {
 			return err
 		}
-
+		info, err = os.Stat(target)
+		if err != nil {
+			return err
+		}
 	}
-	return nil
+
+	// New downloads use the process umask. Restore existing permissions after writing.
+	mode := os.ModePerm
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("download target %s is not a regular file", target)
+		}
+		// Rename only checks directory permissions. Check the file without truncating it.
+		current, err := os.OpenFile(target, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := current.Close(); err != nil {
+			return err
+		}
+		mode = 0600
+	}
+
+	tmp := filepath.Join(filepath.Dir(target), ".download-"+rand.Text())
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	err = write(f)
+	if err == nil && info != nil {
+		err = f.Chmod(info.Mode().Perm())
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, target)
 }
 
 func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId string) (filename string, content []byte, e error) {
