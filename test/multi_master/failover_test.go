@@ -152,7 +152,11 @@ func TestStoppedLeaderIsReplacedSoon(t *testing.T) {
 		mc.DumpLogs()
 		t.Fatalf("stopped leader not replaced soon: %v", err)
 	}
-	t.Logf("node %d took over from node %d in %v", newLeaderIdx, leaderIdx, time.Since(stopped))
+	took := time.Since(stopped)
+	if took > mc.electionTimeout/2 {
+		t.Fatalf("node %d took over only after %v", newLeaderIdx, took)
+	}
+	t.Logf("node %d took over from node %d in %v", newLeaderIdx, leaderIdx, took)
 }
 
 // TestTwoMastersDownAndRestart verifies that when 2 of 3 masters go down
