@@ -126,3 +126,45 @@ func TestFetchFramesKeysWithTheKeySchema(t *testing.T) {
 		t.Errorf("key fetched as %q, want %q", got, want)
 	}
 }
+
+// A gateway that has not seen a produce frames a stored key with the topic's latest key schema.
+func TestFetchFramesKeysAfterRestart(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	const keySchema = `{"type":"record","name":"K","fields":[{"name":"name","type":"string"}]}`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/subjects/events-value/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "schema": valueSchema})
+		case "/subjects/events-key/versions/latest", "/subjects/ids-key/versions/latest":
+			json.NewEncoder(w).Encode(map[string]any{"id": 3, "schema": keySchema})
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		case "/schemas/ids/3":
+			json.NewEncoder(w).Encode(map[string]string{"schema": keySchema})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&offlineMock{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"name": {Kind: &schema_pb.Value_StringValue{StringValue: "a"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []byte{0, 0, 0, 0, 3, 2, 'a'}
+	for _, topic := range []string{"events", "ids"} {
+		h.isSchematizedTopic(topic)
+		if got := h.decodeRecordValueToKafkaMessage(topic, stored, true); !bytes.Equal(got, want) {
+			t.Errorf("%s: key fetched as %q, want %q", topic, got, want)
+		}
+	}
+}

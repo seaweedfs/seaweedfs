@@ -937,6 +937,9 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 		if err == nil {
 			// Since we retrieved schema from registry, ensure topic config is updated
 			h.ensureTopicSchemaFromLatestSchema(topicName, latestSchemaValue)
+			if latestSchemaKey, keyErr := h.schemaManager.GetLatestSchema(topicName + "-key"); keyErr == nil {
+				h.recordLatestSchema(topicName, latestSchemaKey.LatestID, true)
+			}
 			return true
 		}
 
@@ -967,7 +970,7 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 		return
 	}
 
-	h.recordLatestValueSchema(topicName, latestSchema.LatestID)
+	h.recordLatestSchema(topicName, latestSchema.LatestID, false)
 
 	// Convert CachedSubject to CachedSchema format for reuse
 	// Note: CachedSubject has different field structure than expected
@@ -984,11 +987,14 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 	h.ensureTopicSchemaFromRegistryCache(topicName, cachedSchema)
 }
 
-// recordLatestValueSchema records latestID as the schema of a topic's values when no produce has
+// recordLatestSchema records latestID as the schema of a topic's values, or keys, when no produce has
 // recorded one: without it Fetch returns them as JSON, as it did after a restart
-func (h *Handler) recordLatestValueSchema(topicName string, latestID uint32) {
+func (h *Handler) recordLatestSchema(topicName string, latestID uint32, isKey bool) {
 	recorded := func() bool {
 		config := h.topicSchemaConfigs[topicName]
+		if isKey {
+			return config != nil && config.HasKeySchema
+		}
 		return config != nil && config.ValueSchemaID != 0
 	}
 	h.topicSchemaConfigMu.RLock()
@@ -1014,8 +1020,12 @@ func (h *Handler) recordLatestValueSchema(topicName string, latestID uint32) {
 	if h.topicSchemaConfigs[topicName] == nil {
 		h.topicSchemaConfigs[topicName] = &TopicSchemaConfig{}
 	}
-	h.topicSchemaConfigs[topicName].ValueSchemaID = latest.ID
-	h.topicSchemaConfigs[topicName].ValueSchemaFormat = latest.Format
+	config := h.topicSchemaConfigs[topicName]
+	if isKey {
+		config.KeySchemaID, config.KeySchemaFormat, config.HasKeySchema = latest.ID, latest.Format, true
+		return
+	}
+	config.ValueSchemaID, config.ValueSchemaFormat = latest.ID, latest.Format
 }
 
 // ensureTopicKeySchemaFromLatestSchema ensures topic configuration is updated when key schema is retrieved
@@ -1023,6 +1033,8 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 	if latestSchema == nil {
 		return
 	}
+
+	h.recordLatestSchema(topicName, latestSchema.LatestID, true)
 
 	// Convert CachedSubject to CachedSchema format for reuse
 	// Note: CachedSubject has different field structure than expected
