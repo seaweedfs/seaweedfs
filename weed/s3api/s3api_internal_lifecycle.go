@@ -539,9 +539,8 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 // .versions/ directory currently points to. SeaweedFS records the latest
 // version on the parent directory's Extended map; without consulting it,
 // a noncurrent-kind dispatch can't safely distinguish current from
-// noncurrent and would risk deleting the live version. Returns
-// (false, nil) when the directory has no latest pointer (e.g., the
-// bucket isn't versioned in this object's history).
+// noncurrent and would risk deleting the live version. While the pointer
+// names no version, reads return the "null" object, so it is the latest.
 func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string) (bool, error) {
 	versionsDir := s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
 	parent, name := path.Split(versionsDir)
@@ -553,14 +552,11 @@ func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string)
 	if err != nil {
 		return false, err
 	}
-	if entry == nil || len(entry.Extended) == 0 {
-		return false, nil
+	latest := string(entry.GetExtended()[s3_constants.ExtLatestVersionIdKey])
+	if latest == "" {
+		return versionId == "null", nil
 	}
-	latest, ok := entry.Extended[s3_constants.ExtLatestVersionIdKey]
-	if !ok {
-		return false, nil
-	}
-	return string(latest) == versionId, nil
+	return latest == versionId, nil
 }
 
 // computeEntryIdentity captures (mtime, size, head fid, sorted-Extended hash):
