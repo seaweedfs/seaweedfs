@@ -219,8 +219,9 @@ func (localsink *LocalSink) sourcePath(key string) (util.FullPath, bool) {
 	if localsink.filerSource == nil || localsink.isIncremental {
 		return "", false
 	}
+	// not filepath.IsLocal: on Windows it refuses the colons source names keep
 	rel, err := filepath.Rel(filepath.Clean(localsink.Dir), filepath.Clean(key))
-	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", false
 	}
 	return util.FullPath(localsink.filerSource.Dir).Child(filepath.ToSlash(rel)), true
