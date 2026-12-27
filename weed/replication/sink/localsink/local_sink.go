@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -362,8 +363,12 @@ func (localsink *LocalSink) removeReplacedLink(key string) error {
 	}
 	defer root.Close()
 	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
-	if info, statErr := root.Lstat(rel); statErr != nil || info.Mode()&fs.ModeSymlink == 0 {
+	info, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
+	}
+	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		return err
 	}
 	if err := root.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
