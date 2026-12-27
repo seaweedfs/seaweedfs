@@ -531,43 +531,51 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 			// Skip unknown fields in permissive mode
 			continue
 		}
+		if value == nil {
+			// Protobuf has no null: the field is not set
+			continue
+		}
 
 		// Handle repeated fields, which the RecordValue keeps as lists
 		if fieldDesc.IsList() {
-			if items, ok := value.([]interface{}); ok {
-				list := msg.Mutable(fieldDesc).List()
-				for _, item := range items {
-					itemProto, err := m.goValueToProtoValue(item, fieldDesc)
-					if err != nil {
-						return fmt.Errorf("failed to convert an item of %s: %w", key, err)
-					}
-					list.Append(itemProto)
-				}
-				continue
+			items, ok := value.([]interface{})
+			if !ok {
+				return fmt.Errorf("repeated field %s holds a %T", key, value)
 			}
+			list := msg.Mutable(fieldDesc).List()
+			for _, item := range items {
+				itemProto, err := m.goValueToProtoValue(item, fieldDesc)
+				if err != nil {
+					return fmt.Errorf("failed to convert an item of %s: %w", key, err)
+				}
+				list.Append(itemProto)
+			}
+			continue
 		}
 
 		// Handle map fields specially
 		if fieldDesc.IsMap() {
-			if mapData, ok := value.(map[string]interface{}); ok {
-				mapValue := msg.Mutable(fieldDesc).Map()
-				for mk, mv := range mapData {
-					// The RecordValue keeps every map key as text
-					mapKey, err := parseScalar(mk, fieldDesc.MapKey().Kind())
-					if err != nil {
-						return fmt.Errorf("failed to convert map key %q of %s: %w", mk, key, err)
-					}
-
-					// Convert map value based on value type
-					valueDesc := fieldDesc.MapValue()
-					mvProto, err := m.goValueToProtoValue(mv, valueDesc)
-					if err != nil {
-						return fmt.Errorf("failed to convert map value for key %s: %w", mk, err)
-					}
-					mapValue.Set(mapKey.MapKey(), mvProto)
-				}
-				continue
+			mapData, ok := value.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("map field %s holds a %T", key, value)
 			}
+			mapValue := msg.Mutable(fieldDesc).Map()
+			for mk, mv := range mapData {
+				// The RecordValue keeps every map key as text
+				mapKey, err := parseScalar(mk, fieldDesc.MapKey().Kind())
+				if err != nil {
+					return fmt.Errorf("failed to convert map key %q of %s: %w", mk, key, err)
+				}
+
+				// Convert map value based on value type
+				valueDesc := fieldDesc.MapValue()
+				mvProto, err := m.goValueToProtoValue(mv, valueDesc)
+				if err != nil {
+					return fmt.Errorf("failed to convert map value for key %s: %w", mk, err)
+				}
+				mapValue.Set(mapKey.MapKey(), mvProto)
+			}
+			continue
 		}
 
 		// Convert and set the value
@@ -585,7 +593,7 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 // goValueToProtoValue converts a Go value to a Protobuf Value
 func (m *Manager) goValueToProtoValue(value interface{}, fieldDesc protoreflect.FieldDescriptor) (protoreflect.Value, error) {
 	if value == nil {
-		return protoreflect.Value{}, nil
+		return protoreflect.Value{}, fmt.Errorf("null for field kind %v", fieldDesc.Kind())
 	}
 
 	// A RecordValue has no unsigned types, so those are kept as their digits

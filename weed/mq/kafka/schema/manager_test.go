@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/linkedin/goavro/v2"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/dynamicpb"
@@ -366,6 +367,20 @@ message M {
 	}
 	if !proto.Equal(produced, fetched) {
 		t.Errorf("fetched %v, produced %v", fetched, produced)
+	}
+
+	// what does not fit a field is an error, not a panic
+	text := &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: "1"}}
+	nulls := &schema_pb.Value{Kind: &schema_pb.Value_ListValue{ListValue: &schema_pb.ListValue{Values: []*schema_pb.Value{{}}}}}
+	for _, c := range []struct {
+		field string
+		value *schema_pb.Value
+		fails bool
+	}{{"ids", text, true}, {"ids", nulls, true}, {"by_int32", text, true}, {"u32", text, false}} {
+		record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{c.field: c.value}}
+		if _, err := manager.EncodeMessage(record, 1, FormatProtobuf); (err != nil) != c.fails {
+			t.Errorf("%s from %v: error %v", c.field, c.value, err)
+		}
 	}
 }
 
