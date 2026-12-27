@@ -95,3 +95,31 @@ func TestPeerResumeSkipsTheEventAtTheSavedOffset(t *testing.T) {
 		t.Fatalf("the event after the saved offset was not applied: %v", err)
 	}
 }
+
+// A peer that goes quiet after a change has its position saved then, not when
+// its next change comes, so a crash in between does not apply it again.
+func TestQuietPeerOffsetSavedOnceIdle(t *testing.T) {
+	savedTsNs := time.Now().Add(-time.Minute).UnixNano()
+	appliedTsNs := savedTsNs + 1
+	hold := make(chan struct{})
+	_, savedOffset, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{
+		createEvent("/dir", "file", appliedTsNs),
+		{TsNs: time.Now().UnixNano()},
+	}, hold: hold}).follow(t, savedTsNs)
+	stop, ended := make(chan struct{}), make(chan error, 1)
+	go func() { ended <- subscribe(stop) }()
+	defer func() {
+		close(hold)
+		<-ended
+	}()
+
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got := savedOffset()
+		if got == appliedTsNs {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the offset is still %d while the peer is idle, want %d", got, appliedTsNs)
+		}
+	}
+}
