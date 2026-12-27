@@ -100,7 +100,7 @@ pub fn load_outgoing_grpc_tls(
         ))
     })?;
     let verifier = build_grpc_server_verifier(&config.grpc_ca_file, &config.grpc_server_auth)
-        .map_err(|e| GrpcClientError(format!("outgoing gRPC CA: {}", e)))?;
+        .map_err(|e| GrpcClientError(format!("outgoing gRPC TLS: {}", e)))?;
 
     Ok(Some(OutgoingGrpcTlsConfig {
         cert_pem,

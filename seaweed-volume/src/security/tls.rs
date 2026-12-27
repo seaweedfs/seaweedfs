@@ -40,8 +40,12 @@ pub struct GrpcClientAuthPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrpcServerAuthPolicy {
     pub verify_host: bool,
-    pub allowed_common_names: Vec<String>,
+    /// Comma-separated.
+    pub allowed_common_names: String,
     pub allowed_wildcard_domain: String,
+    /// An allowlist that is set for one kind of server only. The volume server
+    /// dials all of them with one, and does not start rather than ignore it.
+    pub unapplied_allowlist: Option<String>,
 }
 
 impl GrpcServerAuthPolicy {
@@ -59,6 +63,7 @@ impl GrpcServerAuthPolicy {
             } else {
                 self.allowed_wildcard_domain
             },
+            unapplied_allowlist: self.unapplied_allowlist,
         }
     }
 }
@@ -251,11 +256,26 @@ pub fn build_grpc_server_verifier(
     ca_path: &str,
     policy: &GrpcServerAuthPolicy,
 ) -> Result<Arc<dyn ServerCertVerifier>, TlsPolicyError> {
+    let allowed_common_names: HashSet<String> = policy
+        .allowed_common_names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect();
+    if allowed_common_names.is_empty()
+        && policy.allowed_wildcard_domain.is_empty()
+        && let Some(key) = &policy.unapplied_allowlist
+    {
+        return Err(TlsPolicyError(format!(
+            "{key} is set, but grpc.volume dials every server with one allowlist: set grpc.volume.allowed_server_commonNames"
+        )));
+    }
     Ok(Arc::new(ServerIdentityVerifier {
         roots: read_root_store(ca_path)?,
         provider: Arc::new(seaweed_common::tls::crypto_provider()),
         verify_host: policy.verify_host,
-        allowed_common_names: policy.allowed_common_names.iter().cloned().collect(),
+        allowed_common_names,
         allowed_wildcard_domain: policy.allowed_wildcard_domain.clone(),
     }))
 }
@@ -900,8 +920,8 @@ mod tests {
             verify_host: true,
             ..Default::default()
         };
-        let names = |names: &[&str]| GrpcServerAuthPolicy {
-            allowed_common_names: names.iter().map(|name| name.to_string()).collect(),
+        let names = |names: &str| GrpcServerAuthPolicy {
+            allowed_common_names: names.to_string(),
             ..Default::default()
         };
         let domain = |domain: &str| GrpcServerAuthPolicy {
@@ -914,9 +934,9 @@ mod tests {
         assert!(!accepts(CA_PEM, &host, "127.0.0.1"));
         assert!(accepts(CA_PEM, &host, "master01.dev"));
         for (policy, ok) in [
-            (names(&["volume01.dev", "master01.dev"]), true),
-            (names(&["volume01.dev"]), false),
-            (names(&["spiffe://cluster/master"]), true),
+            (names("volume01.dev, master01.dev"), true),
+            (names("volume01.dev"), false),
+            (names("spiffe://cluster/master"), true),
             (domain(".dev"), true),
             (domain(".prod"), false),
             // the URI ends in it, but is not a name under it
@@ -924,6 +944,15 @@ mod tests {
         ] {
             assert_eq!(accepts(CA_PEM, &policy, "127.0.0.1"), ok, "{policy:?}");
         }
+
+        let mut unapplied = GrpcServerAuthPolicy {
+            unapplied_allowlist: Some("grpc.volume.master_allowed_server_commonnames".into()),
+            ..Default::default()
+        };
+        let err = build_grpc_server_verifier(ca.to_str().unwrap(), &unapplied).unwrap_err();
+        assert!(err.0.contains("master_allowed_server_commonnames is set"));
+        unapplied.allowed_common_names = "master01.dev".into();
+        assert!(accepts(CA_PEM, &unapplied, "127.0.0.1"));
     }
 
     fn leaf_der(pem: &str) -> Vec<u8> {
