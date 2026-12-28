@@ -77,6 +77,14 @@ func (s MinFreeSpace) IsLowFrom(wasLow bool, freeBytes, totalBytes uint64, freeP
 	return false, desc
 }
 
+// ForIndexDisk is the limit for the disk of -dir.idx, of totalBytes: s, but at
+// most 1% of it. s is chosen for the data disk, which can be a lot bigger.
+func (s MinFreeSpace) ForIndexDisk(totalBytes uint64) MinFreeSpace {
+	s.Percent = min(s.Percent, 1)
+	s.Bytes = min(s.Bytes, totalBytes/100)
+	return s
+}
+
 func (s MinFreeSpace) AvailableSpace(freeBytes uint64, totalBytes uint64) uint64 {
 	var minFreeSpaceBytes uint64
 	switch s.Type {
