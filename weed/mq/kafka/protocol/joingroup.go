@@ -77,6 +77,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 
 	// Update group's last activity
 	group.LastActivity = time.Now()
+	generation := group.Generation
 
 	// Evict members whose session has expired before processing this join.
 	// The cleanup goroutine runs every 30s, but session timeouts can be as
@@ -106,6 +107,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 			// pre-eviction partitions to a rejoiner.
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			for _, m := range group.Members {
 				m.State = consumer.MemberStatePending
 				m.Assignment = nil
@@ -173,13 +175,26 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 		}
 	}
 
+	// As Kafka: a member must have the group's protocol type and offer a protocol the others offer
+	if !supportsProtocols(group, memberID, request.ProtocolType, request.GroupProtocols) {
+		return h.buildJoinGroupErrorResponse(correlationID, ErrorCodeInconsistentGroupProtocol, apiVersion), nil
+	}
+
 	// Check group state
 	switch group.State {
 	case consumer.GroupStateEmpty, consumer.GroupStateStable:
-		// Can join or trigger rebalance
-		if isNewMember || len(group.Members) == 0 {
+		// Can join or trigger rebalance. As Kafka's coordinator, a stable group also rebalances when its
+		// leader joins again or a member's protocols change, as after a cooperative revocation
+		if isNewMember || len(group.Members) == 0 || group.State == consumer.GroupStateStable &&
+			(memberID == group.Leader && request.GroupInstanceID == "" || protocolsChanged(group.Members[memberID], request.GroupProtocols)) {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
+			// non-leaders wait for the new assignment instead of syncing the old one
+			for _, m := range group.Members {
+				m.State = consumer.MemberStatePending
+				m.Assignment = nil
+			}
 		}
 	case consumer.GroupStatePreparingRebalance:
 		// Rebalance in progress - if this is the leader and we have members, transition to CompletingRebalance
@@ -198,10 +213,12 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 		// (handleSyncGroup also catches this at commit time as a
 		// belt-and-suspenders check in case a new member slipped in between
 		// the leader's JoinGroup reply and its SyncGroup without hitting
-		// CompletingRebalance state here.)
-		if isNewMember {
+		// CompletingRebalance state here.) The same goes for a member whose
+		// protocols changed since the leader's snapshot.
+		if isNewMember || protocolsChanged(group.Members[memberID], request.GroupProtocols) {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			// Clear prior-generation assignments. The non-leader SyncGroup
 			// path in handleSyncGroup only returns REBALANCE_IN_PROGRESS
 			// when `member.Assignment` is empty; without clearing, a
@@ -235,12 +252,7 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	// across rejoins. Replacing the struct clobbered member.Assignment, so the next
 	// non-leader SyncGroup returned an empty assignment and the consumer re-looped.
 	member, existing := group.Members[memberID]
-	// Snapshot pre-mutation state so we can roll back if the join is rejected
-	// (e.g. INCONSISTENT_GROUP_PROTOCOL) without corrupting an existing member.
-	var previousMember consumer.GroupMember
-	if existing {
-		previousMember = *member
-	} else {
+	if !existing {
 		member = &consumer.GroupMember{
 			ID:       memberID,
 			JoinedAt: time.Now(),
@@ -256,38 +268,15 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	member.Subscription = h.extractSubscriptionFromProtocolsEnhanced(request.GroupProtocols)
 	member.State = consumer.MemberStatePending
 	member.LastHeartbeat = time.Now()
+	// every protocol offered: the group's choice can change as members come and go
+	member.Protocols = nil
+	for _, p := range request.GroupProtocols {
+		member.Protocols = append(member.Protocols, consumer.MemberProtocol{Name: p.Name, Metadata: p.Metadata})
+	}
 
 	// Store consumer group and member ID in connection context for use in fetch requests
 	connContext.ConsumerGroup = request.GroupID
 	connContext.MemberID = memberID
-
-	// Store protocol metadata for leader
-	if len(request.GroupProtocols) > 0 {
-		if len(request.GroupProtocols[0].Metadata) == 0 {
-			// Generate subscription metadata for available topics
-			availableTopics := h.getAvailableTopics()
-
-			metadata := make([]byte, 0, 64)
-			// Version (2 bytes) - use version 0
-			metadata = append(metadata, 0, 0)
-			// Topics count (4 bytes)
-			topicsCount := make([]byte, 4)
-			binary.BigEndian.PutUint32(topicsCount, uint32(len(availableTopics)))
-			metadata = append(metadata, topicsCount...)
-			// Topics (string array)
-			for _, topic := range availableTopics {
-				topicLen := make([]byte, 2)
-				binary.BigEndian.PutUint16(topicLen, uint16(len(topic)))
-				metadata = append(metadata, topicLen...)
-				metadata = append(metadata, []byte(topic)...)
-			}
-			// UserData length (4 bytes) - empty
-			metadata = append(metadata, 0, 0, 0, 0)
-			member.Metadata = metadata
-		} else {
-			member.Metadata = request.GroupProtocols[0].Metadata
-		}
-	}
 
 	// Add member to group
 	group.Members[memberID] = member
@@ -300,41 +289,34 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 	// Update group's subscribed topics
 	h.updateGroupSubscription(group)
 
-	// Select assignment protocol using enhanced selection logic
-	// If the group already has a selected protocol, enforce compatibility with it.
-	existingProtocols := make([]string, 0, 1)
-	if group.Protocol != "" {
-		existingProtocols = append(existingProtocols, group.Protocol)
+	groupProtocol := selectProtocol(group.Members)
+	// members answered in this generation were told another protocol, so they join again
+	if groupProtocol != group.Protocol && len(group.Members) > 1 && group.Generation == generation {
+		group.State = consumer.GroupStatePreparingRebalance
+		group.Generation++
+		group.RebalanceStartedAt = time.Now()
+		for _, m := range group.Members {
+			m.State = consumer.MemberStatePending
+			m.Assignment = nil
+		}
 	}
-
-	groupProtocol := SelectBestProtocol(request.GroupProtocols, existingProtocols)
-
-	// Ensure we have a valid protocol - fallback to "range" if empty
-	if groupProtocol == "" {
-		groupProtocol = consumer.ProtocolNameRange
-	}
-
-	// If a protocol is already selected for the group, reject joins that do not support it.
-	if len(existingProtocols) > 0 && (groupProtocol == "" || groupProtocol != group.Protocol) {
-		if existing {
-			// Existing member rejoined with an incompatible protocol — restore the
-			// pre-mutation snapshot rather than deleting, so we don't corrupt the
-			// group state for a member that was already part of it.
-			restored := previousMember
-			group.Members[memberID] = &restored
-		} else {
-			// New member was never actually part of the group: drop and unregister.
-			delete(group.Members, memberID)
-			if member.GroupInstanceID != nil && *member.GroupInstanceID != "" {
-				h.groupCoordinator.UnregisterStaticMemberLocked(group, *member.GroupInstanceID)
+	group.Protocol, group.ProtocolType = groupProtocol, request.ProtocolType
+	// the leader is sent each member's metadata for the chosen protocol; one who sends none is
+	// taken to subscribe to every topic. Protocols keeps what was sent, for protocolsChanged
+	var allTopics []byte
+	for _, m := range group.Members {
+		for _, p := range m.Protocols {
+			if p.Name != groupProtocol {
+				continue
+			}
+			if m.Metadata = p.Metadata; len(p.Metadata) == 0 {
+				if allTopics == nil {
+					allTopics = h.subscriptionToAllTopics()
+				}
+				m.Metadata = allTopics
 			}
 		}
-		// Recompute group subscription with the member state restored to pre-join.
-		h.updateGroupSubscription(group)
-		return h.buildJoinGroupErrorResponse(correlationID, ErrorCodeInconsistentGroupProtocol, apiVersion), nil
 	}
-
-	group.Protocol = groupProtocol
 
 	// Select group leader (first member or keep existing if still present)
 	if group.Leader == "" || group.Members[group.Leader] == nil {
@@ -356,6 +338,10 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 
 	// If this member is the leader, include all member info for assignment
 	if memberID == group.Leader {
+		// the leader assigns with what it is sent here, so a change after it starts the generation again
+		if group.State == consumer.GroupStatePreparingRebalance && len(group.Members) > 1 {
+			group.State = consumer.GroupStateCompletingRebalance
+		}
 		response.Members = make([]JoinGroupMember, 0, len(group.Members))
 		for mid, m := range group.Members {
 			instanceID := ""
@@ -372,6 +358,18 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 
 	resp := h.buildJoinGroupResponse(response)
 	return resp, nil
+}
+
+// subscriptionToAllTopics is consumer protocol metadata, version 0, for every available topic
+func (h *Handler) subscriptionToAllTopics() []byte {
+	availableTopics := h.getAvailableTopics()
+	metadata := binary.BigEndian.AppendUint16(nil, 0)
+	metadata = binary.BigEndian.AppendUint32(metadata, uint32(len(availableTopics)))
+	for _, topic := range availableTopics {
+		metadata = binary.BigEndian.AppendUint16(metadata, uint16(len(topic)))
+		metadata = append(metadata, topic...)
+	}
+	return binary.BigEndian.AppendUint32(metadata, 0) // no user data
 }
 
 func (h *Handler) parseJoinGroupRequest(data []byte, apiVersion uint16) (*JoinGroupRequest, error) {
@@ -999,6 +997,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 					request.MemberID, mid)
 				group.State = consumer.GroupStatePreparingRebalance
 				group.Generation++
+				group.RebalanceStartedAt = time.Now()
 				// Clear prior-generation assignments so the non-leader
 				// SyncGroup path (which only returns REBALANCE_IN_PROGRESS
 				// when member.Assignment is empty) doesn't serve stale
@@ -1023,11 +1022,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 				m.Assignment = nil
 			}
 		} else {
-			err = h.processGroupAssignments(group, request.GroupAssignments)
-			if err != nil {
-				glog.Errorf("[SYNCGROUP] ERROR processing leader assignments: %v", err)
-				return h.buildSyncGroupErrorResponse(correlationID, ErrorCodeInconsistentGroupProtocol, apiVersion), nil
-			}
+			h.processGroupAssignments(group, request.GroupAssignments)
 		}
 
 		// Move group to stable state
@@ -1038,8 +1033,9 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 			m.State = consumer.MemberStateStable
 		}
 		glog.V(2).Infof("[SYNCGROUP] Leader assignments processed successfully, group now STABLE")
-	} else if request.MemberID != group.Leader && len(request.GroupAssignments) == 0 {
-		// Non-leader member requesting its assignment. Real Kafka blocks this
+	} else if request.MemberID != group.Leader {
+		// Non-leader member requesting its assignment; as in Kafka, any
+		// assignments it sends are ignored. Real Kafka blocks this
 		// call until the leader's SyncGroup arrives; the gateway doesn't hold the
 		// request, so if the leader hasn't published assignments for the current
 		// generation we return REBALANCE_IN_PROGRESS and let Sarama back off and
@@ -1066,6 +1062,7 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 		group.State = consumer.GroupStateStable
 		for _, m := range group.Members {
 			m.State = consumer.MemberStateStable
+			m.SyncedAssignment, m.SyncedGeneration = nil, 0
 		}
 	}
 
@@ -1075,6 +1072,8 @@ func (h *Handler) handleSyncGroup(correlationID uint32, apiVersion uint16, reque
 	if request.GroupID == "schema-registry" {
 		// Schema Registry expects JSON format assignment
 		assignment = h.serializeSchemaRegistryAssignment(group, member.Assignment)
+	} else if member.SyncedGeneration == group.Generation {
+		assignment = member.SyncedAssignment
 	} else {
 		// Standard Kafka binary assignment format
 		assignment = h.serializeMemberAssignment(member.Assignment)
@@ -1411,7 +1410,7 @@ func (h *Handler) buildSyncGroupErrorResponse(correlationID uint32, errorCode in
 	return h.buildSyncGroupResponse(response, apiVersion)
 }
 
-func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignments []GroupAssignment) error {
+func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignments []GroupAssignment) {
 	// Apply leader-provided assignments
 	glog.V(2).Infof("[PROCESS_ASSIGNMENTS] Processing %d member assignments from leader", len(assignments))
 
@@ -1428,16 +1427,17 @@ func (h *Handler) processGroupAssignments(group *consumer.ConsumerGroup, assignm
 			continue
 		}
 
+		// The assignment is opaque to the broker, which hands it back as the leader sent it;
+		// only the consumer format tells it which partitions that is.
+		m.SyncedAssignment, m.SyncedGeneration = ga.Assignment, group.Generation
 		parsed, err := h.parseMemberAssignment(ga.Assignment)
-		if err != nil {
-			glog.Errorf("[PROCESS_ASSIGNMENTS] Failed to parse assignment for member %s: %v", ga.MemberID, err)
-			return err
-		}
 		m.Assignment = parsed
+		if err != nil {
+			glog.V(1).Infof("[PROCESS_ASSIGNMENTS] Assignment of member %s is not a consumer assignment: %v", ga.MemberID, err)
+			continue
+		}
 		glog.V(3).Infof("[PROCESS_ASSIGNMENTS] Member %s assigned %d partitions: %v", ga.MemberID, len(parsed), parsed)
 	}
-
-	return nil
 }
 
 // parseMemberAssignment decodes ConsumerGroupMemberAssignment bytes into assignments

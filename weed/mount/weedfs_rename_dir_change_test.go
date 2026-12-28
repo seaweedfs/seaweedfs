@@ -3,12 +3,15 @@
 package mount
 
 import (
+	"context"
 	"fmt"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -243,7 +246,7 @@ func TestWritebackCreateFollowsItsDirectoryRename(t *testing.T) {
 	wfs.asyncCreateEntry("/checkpoints/run", &filer_pb.Entry{
 		Name:       "new",
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Crtime: 1, Inode: node},
-	})
+	}, nil)
 	release()
 	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
 		t.Fatalf("Rename = %v, want OK", st)
@@ -274,7 +277,7 @@ func TestWritebackCreateFollowingARenameKeepsAnotherFile(t *testing.T) {
 	wfs.asyncCreateEntry("/checkpoints/run", &filer_pb.Entry{
 		Name:       "new",
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Crtime: 1, Inode: node},
-	})
+	}, nil)
 	other := wfs.inodeToPath.Lookup("/checkpoints/run.done/new", 2, false, false, 0, true)
 	fake.mu.Lock()
 	fake.entries["/checkpoints/run.done/new"] = &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}
@@ -310,7 +313,7 @@ func TestWritebackCreateRefusedAfterARenameGivesTheNameUp(t *testing.T) {
 	wfs.asyncCreateEntry("/checkpoints/run", &filer_pb.Entry{
 		Name:       "new",
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Crtime: 1, Inode: node},
-	})
+	}, nil)
 	const other = 987654321
 	fake.mu.Lock()
 	fake.entries["/checkpoints/run.done/new"] = &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}
@@ -332,5 +335,128 @@ func TestWritebackCreateRefusedAfterARenameGivesTheNameUp(t *testing.T) {
 	}
 	if got := wfs.inodeToPath.Lookup("/checkpoints/run.done/new", 2, false, false, other, true); got == node {
 		t.Errorf("a lookup of the other file is answered with the refused node %d", node)
+	}
+}
+
+// writebackMknod makes run/new while the filer holds its create, and lets the
+// filer get stored at the name first.
+func writebackMknod(t *testing.T, stored func(node uint64) *filer_pb.Entry) (wfs *WFS, fake *renameRaceFiler, node uint64) {
+	wfs, fake, _, _ = newRenameRaceWFS(t)
+	wfs.option.WritebackCache = true
+	runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	arrived, release := fake.holdCreate(t, "new")
+	out := &fuse.EntryOut{}
+	if st := wfs.Mknod(nil, &fuse.MknodIn{InHeader: fuse.InHeader{NodeId: runInode}, Mode: 0o644}, "new", out); st != fuse.OK {
+		t.Fatalf("Mknod = %v, want OK", st)
+	}
+	waitFor(t, "the create reaching the filer", arrived)
+	fake.swapEntries(map[util.FullPath]*filer_pb.Entry{"/checkpoints/run/new": stored(out.NodeId)})
+	release()
+	for deadline := time.Now().Add(5 * time.Second); wfs.asyncCreates.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the background create did not finish")
+		}
+	}
+	return wfs, fake, out.NodeId
+}
+
+func TestWritebackMknodKeepsAnotherClientsFile(t *testing.T) {
+	const other = 987654321
+	wfs, fake, node := writebackMknod(t, func(uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "new", Content: []byte("theirs"), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}
+	})
+	if stored := fake.stored("/checkpoints/run/new"); string(stored.GetContent()) != "theirs" {
+		t.Errorf("the create replaced the other file (writes %+v)", fake.recorded())
+	}
+	if inode, found := wfs.inodeToPath.GetInode("/checkpoints/run/new"); found && inode == node {
+		t.Error("the refused node still has the name")
+	}
+}
+
+// A flush can store the file before the create that is still on its way.
+func TestWritebackMknodKeepsWhatItsFlushStored(t *testing.T) {
+	wfs, fake, node := writebackMknod(t, func(node uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "new", Content: []byte("written"), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: node}}
+	})
+	if stored := fake.stored("/checkpoints/run/new"); string(stored.GetContent()) != "written" {
+		t.Errorf("the create emptied the file (writes %+v)", fake.recorded())
+	}
+	if inode, found := wfs.inodeToPath.GetInode("/checkpoints/run/new"); !found || inode != node {
+		t.Errorf("the name leads to %d (%v), want the node %d", inode, found, node)
+	}
+}
+
+// The background create may be refused before the call that made the file is
+// done, and the filer may not say by what.
+func TestRefusedWritebackCreateLeavesTheName(t *testing.T) {
+	const other = 987654321
+	mknod := func(wfs *WFS, dir uint64) (uint64, fuse.Status) {
+		out := &fuse.EntryOut{}
+		st := wfs.Mknod(nil, &fuse.MknodIn{InHeader: fuse.InHeader{NodeId: dir}, Mode: 0o644}, "new", out)
+		return out.NodeId, st
+	}
+	create := func(wfs *WFS, dir uint64) (uint64, fuse.Status) {
+		wfs.option.EagerFilerCreate = true
+		out := &fuse.CreateOut{}
+		st := wfs.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: dir}, Flags: syscall.O_WRONLY | syscall.O_CREAT, Mode: 0o644}, "new", out)
+		return out.NodeId, st
+	}
+	for _, c := range []struct {
+		name       string
+		call       func(*WFS, uint64) (uint64, fuse.Status)
+		failLookup error
+	}{
+		{"mknod", mknod, nil},
+		{"create", create, nil},
+		{"unknown", mknod, status.Error(codes.Internal, "no answer")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			oldSleep := metadataFlushSleep
+			metadataFlushSleep = func(context.Context, time.Duration) {}
+			t.Cleanup(func() { metadataFlushSleep = oldSleep })
+			wfs, fake, _, _ := newRenameRaceWFS(t)
+			wfs.option.WritebackCache = true
+			runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+			arrived, release := fake.holdCreate(t, "new")
+
+			// The call waits for the handle of a deleted file that had the name.
+			deleted := wfs.inodeToPath.Lookup("/checkpoints/run/new", 1, false, false, 555, true)
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, deleted, &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: deleted}}, 0, 0)
+			fh.isDeleted = true
+			lock := wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+
+			type result struct {
+				node uint64
+				st   fuse.Status
+			}
+			done := make(chan result, 1)
+			go func() {
+				node, st := c.call(wfs, runInode)
+				done <- result{node, st}
+			}()
+			select {
+			case <-arrived:
+			case <-time.After(300 * time.Millisecond):
+			}
+			fake.swapEntries(map[util.FullPath]*filer_pb.Entry{"/checkpoints/run/new": {Name: "new", Content: []byte("theirs"), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: other}}})
+			fake.mu.Lock()
+			fake.failLookup = c.failLookup
+			fake.mu.Unlock()
+			release()
+			time.Sleep(300 * time.Millisecond)
+			wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+			made := <-done
+			if made.st != fuse.OK {
+				t.Fatalf("made: %v, want OK", made.st)
+			}
+			for deadline := time.Now().Add(5 * time.Second); wfs.asyncCreates.Load() != 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the background create did not finish")
+				}
+			}
+			if got := wfs.inodeToPath.Lookup("/checkpoints/run/new", 2, false, false, other, true); got == made.node {
+				t.Errorf("a lookup of the other file is answered with the refused node %d", got)
+			}
+		})
 	}
 }

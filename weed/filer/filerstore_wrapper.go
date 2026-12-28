@@ -51,6 +51,7 @@ type FilerStoreWrapper struct {
 	// the ctime it is given.
 	countsLinks bool
 	linkLocks   [64]sync.Mutex
+	linkLock    LinkLock
 }
 
 func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {

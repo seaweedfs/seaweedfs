@@ -1468,32 +1468,6 @@ func (e *SQLEngine) executeSelectStatementWithPlan(ctx context.Context, stmt *Se
 	if plan != nil && plan.Details == nil {
 		plan.Details = make(map[string]interface{})
 	}
-	// Parse aggregations to populate plan
-	var aggregations []AggregationSpec
-	hasAggregations := false
-	selectAll := false
-
-	for _, selectExpr := range stmt.SelectExprs {
-		switch expr := selectExpr.(type) {
-		case *StarExpr:
-			selectAll = true
-		case *AliasedExpr:
-			switch col := expr.Expr.(type) {
-			case *FuncExpr:
-				// This is an aggregation function
-				aggSpec, err := e.parseAggregationFunction(col, expr)
-				if err != nil {
-					return &QueryResult{Error: err}, err
-				}
-				if aggSpec != nil {
-					aggregations = append(aggregations, *aggSpec)
-					hasAggregations = true
-					plan.Aggregations = append(plan.Aggregations, aggSpec.Function+"("+aggSpec.Column+")")
-				}
-			}
-		}
-	}
-
 	// Execute the query (handle aggregations specially for plan tracking)
 	var result *QueryResult
 	var err error
@@ -1532,6 +1506,35 @@ func (e *SQLEngine) executeSelectStatementWithPlan(ctx context.Context, stmt *Se
 	hybridScanner, err := NewHybridMessageScanner(filerClient, e.catalog.brokerClient, database, tableName, e)
 	if err != nil {
 		return &QueryResult{Error: err}, err
+	}
+	if err := resolveColumnNames(stmt, hybridScanner.recordSchema.Fields); err != nil {
+		return &QueryResult{Error: err}, err
+	}
+
+	// Parse aggregations to populate plan
+	var aggregations []AggregationSpec
+	hasAggregations := false
+	selectAll := false
+
+	for _, selectExpr := range stmt.SelectExprs {
+		switch expr := selectExpr.(type) {
+		case *StarExpr:
+			selectAll = true
+		case *AliasedExpr:
+			switch col := expr.Expr.(type) {
+			case *FuncExpr:
+				// This is an aggregation function
+				aggSpec, err := e.parseAggregationFunction(col, expr)
+				if err != nil {
+					return &QueryResult{Error: err}, err
+				}
+				if aggSpec != nil {
+					aggregations = append(aggregations, *aggSpec)
+					hasAggregations = true
+					plan.Aggregations = append(plan.Aggregations, aggSpec.Function+"("+aggSpec.Column+")")
+				}
+			}
+		}
 	}
 
 	if hasAggregations {
@@ -1795,6 +1798,10 @@ func (e *SQLEngine) executeSelectStatement(ctx context.Context, stmt *SelectStat
 		return &QueryResult{Error: topicErr}, topicErr
 	}
 
+	if err := resolveColumnNames(stmt, hybridScanner.recordSchema.Fields); err != nil {
+		return &QueryResult{Error: err}, err
+	}
+
 	// Parse SELECT columns and detect aggregation functions
 	var columns []string
 	var aggregations []AggregationSpec
@@ -1871,7 +1878,7 @@ func (e *SQLEngine) executeSelectStatement(ctx context.Context, stmt *SelectStat
 	// Parse WHERE clause for predicate pushdown
 	var predicate func(*schema_pb.RecordValue) bool
 	if stmt.Where != nil {
-		predicate, err = e.buildPredicateWithContext(stmt.Where.Expr, stmt.SelectExprs)
+		predicate, err = e.buildPredicate(stmt.Where.Expr)
 		if err != nil {
 			return &QueryResult{Error: err}, err
 		}
@@ -2030,7 +2037,7 @@ func (e *SQLEngine) executeRegularSelectWithHybridScanner(ctx context.Context, h
 	var predicate func(*schema_pb.RecordValue) bool
 	var err error
 	if stmt.Where != nil {
-		predicate, err = e.buildPredicateWithContext(stmt.Where.Expr, stmt.SelectExprs)
+		predicate, err = e.buildPredicate(stmt.Where.Expr)
 		if err != nil {
 			return &QueryResult{Error: err}, err
 		}
@@ -2178,23 +2185,6 @@ func (e *SQLEngine) extractTimeFilters(expr ExprNode) (int64, int64) {
 	return startTimeNs, stopTimeNs
 }
 
-// extractTimeFiltersWithValidation extracts time filters and validates that WHERE clause contains only time-based predicates
-// Returns (startTimeNs, stopTimeNs, onlyTimePredicates) where onlyTimePredicates indicates if fast path is safe
-func (e *SQLEngine) extractTimeFiltersWithValidation(expr ExprNode) (int64, int64, bool) {
-	startTimeNs, stopTimeNs := int64(0), int64(0)
-	onlyTimePredicates := true
-
-	// Recursively extract time filters and validate predicates
-	e.extractTimeFiltersWithValidationRecursive(expr, &startTimeNs, &stopTimeNs, &onlyTimePredicates)
-
-	// Special case: if startTimeNs == stopTimeNs, treat it like an equality query
-	if startTimeNs != 0 && startTimeNs == stopTimeNs {
-		stopTimeNs = 0
-	}
-
-	return startTimeNs, stopTimeNs, onlyTimePredicates
-}
-
 // extractTimeFiltersRecursive recursively processes WHERE expressions to find time comparisons
 func (e *SQLEngine) extractTimeFiltersRecursive(expr ExprNode, startTimeNs, stopTimeNs *int64) {
 	switch exprType := expr.(type) {
@@ -2211,39 +2201,6 @@ func (e *SQLEngine) extractTimeFiltersRecursive(expr ExprNode, startTimeNs, stop
 	case *ParenExpr:
 		// Unwrap parentheses and continue
 		e.extractTimeFiltersRecursive(exprType.Expr, startTimeNs, stopTimeNs)
-	}
-}
-
-// extractTimeFiltersWithValidationRecursive recursively processes WHERE expressions to find time comparisons and validate predicates
-func (e *SQLEngine) extractTimeFiltersWithValidationRecursive(expr ExprNode, startTimeNs, stopTimeNs *int64, onlyTimePredicates *bool) {
-	switch exprType := expr.(type) {
-	case *ComparisonExpr:
-		// Check if this is a time-based comparison
-		leftCol := e.getColumnName(exprType.Left)
-		rightCol := e.getColumnName(exprType.Right)
-
-		isTimeComparison := e.isTimestampColumn(leftCol) || e.isTimestampColumn(rightCol)
-		if isTimeComparison {
-			// Extract time filter from this comparison
-			e.extractTimeFromComparison(exprType, startTimeNs, stopTimeNs)
-		} else {
-			// Non-time predicate found - fast path is not safe
-			*onlyTimePredicates = false
-		}
-	case *AndExpr:
-		// For AND expressions, both sides must be time-only for fast path to be safe
-		e.extractTimeFiltersWithValidationRecursive(exprType.Left, startTimeNs, stopTimeNs, onlyTimePredicates)
-		e.extractTimeFiltersWithValidationRecursive(exprType.Right, startTimeNs, stopTimeNs, onlyTimePredicates)
-	case *OrExpr:
-		// OR expressions are complex and not supported in fast path
-		*onlyTimePredicates = false
-		return
-	case *ParenExpr:
-		// Unwrap parentheses and continue
-		e.extractTimeFiltersWithValidationRecursive(exprType.Expr, startTimeNs, stopTimeNs, onlyTimePredicates)
-	default:
-		// Unknown expression type - not safe for fast path
-		*onlyTimePredicates = false
 	}
 }
 
@@ -2289,8 +2246,9 @@ func (e *SQLEngine) extractTimeFromComparison(comp *ComparisonExpr, startTimeNs,
 			*startTimeNs = timeValue
 		}
 	case GreaterEqualStr: // timestamp >= value
-		if *startTimeNs == 0 || timeValue >= *startTimeNs {
-			*startTimeNs = timeValue
+		// the scan starts after its start time, so start just before the bound
+		if timeValue != math.MinInt64 && (*startTimeNs == 0 || timeValue-1 > *startTimeNs) {
+			*startTimeNs = timeValue - 1
 		}
 	case LessThanStr: // timestamp < value
 		if *stopTimeNs == 0 || timeValue < *stopTimeNs {
@@ -2657,6 +2615,112 @@ func (e *SQLEngine) resolveColumnAlias(columnName string, selectExprs []SelectEx
 	return columnName
 }
 
+// resolveColumnNames renames the statement's columns to the topic's fields
+func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error {
+	rename := func(column *ColName) error {
+		name, err := fieldName(fields, column.Name.String())
+		column.Name = stringValue(name)
+		return err
+	}
+	// an alias given to a column, and the first column it was given to
+	aliases := make(map[string]string)
+	for _, expr := range stmt.SelectExprs {
+		if aliased, ok := expr.(*AliasedExpr); ok {
+			if err := walkColumns(aliased.Expr, rename); err != nil {
+				return err
+			}
+			if column, ok := aliased.Expr.(*ColName); ok && aliased.As != nil && !aliased.As.IsEmpty() {
+				if _, taken := aliases[aliased.As.String()]; !taken {
+					aliases[aliased.As.String()] = column.Name.String()
+				}
+			}
+		}
+	}
+	if stmt.Where == nil {
+		return nil
+	}
+	return walkColumns(stmt.Where.Expr, func(column *ColName) error {
+		// WHERE may name a SELECT alias, spelled as it was given, quoted or not, which stands for its
+		// column. It is replaced here and not again: a field that differs from an alias in case stays
+		// that field
+		if name, ok := aliases[unquoteName(column.Name.String())]; ok {
+			column.Name = stringValue(name)
+			return nil
+		}
+		return rename(column)
+	})
+}
+
+// unquoteName is a column name without the quotes a quoted one still carries
+func unquoteName(name string) string {
+	if len(name) > 1 && name[0] == '"' && name[len(name)-1] == '"' {
+		return strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
+	}
+	return name
+}
+
+// fieldName is the field a column name means: the one spelled so, else the only one that differs in
+// case, as the parser folds unquoted names to lower case. Quoted names still carry their quotes. A
+// name of no field is returned as it is.
+func fieldName(fields []*schema_pb.Field, name string) (string, error) {
+	bare := unquoteName(name)
+	var others []string
+	for _, field := range fields {
+		if field.Name == bare {
+			return bare, nil
+		}
+		if strings.EqualFold(field.Name, bare) {
+			others = append(others, field.Name)
+		}
+	}
+	switch len(others) {
+	case 0:
+		return name, nil
+	case 1:
+		return others[0], nil
+	}
+	return name, fmt.Errorf("column reference %q is ambiguous: %s", bare, strings.Join(others, ", "))
+}
+
+// walkColumns calls fn on every column of an expression, up to the first error
+func walkColumns(node ExprNode, fn func(*ColName) error) error {
+	var children []ExprNode
+	switch n := node.(type) {
+	case *ColName:
+		return fn(n)
+	case *FuncExpr:
+		for _, arg := range n.Exprs {
+			if aliased, ok := arg.(*AliasedExpr); ok {
+				children = append(children, aliased.Expr)
+			}
+		}
+	case *ArithmeticExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *ComparisonExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *AndExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *OrExpr:
+		children = []ExprNode{n.Left, n.Right}
+	case *ParenExpr:
+		children = []ExprNode{n.Expr}
+	case *BetweenExpr:
+		children = []ExprNode{n.Left, n.From, n.To}
+	case *IsNullExpr:
+		children = []ExprNode{n.Expr}
+	case *IsNotNullExpr:
+		children = []ExprNode{n.Expr}
+	case ValTuple:
+		children = n
+	}
+	for _, child := range children {
+		if err := walkColumns(child, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // extractTimeValue parses time values from SQL expressions
 // Supports nanosecond timestamps, ISO dates, and relative times
 func (e *SQLEngine) extractTimeValue(expr ExprNode) int64 {
@@ -2963,6 +3027,8 @@ func (e *SQLEngine) isValueNull(value *schema_pb.Value) bool {
 	case *schema_pb.Value_BytesValue:
 		// Bytes could be null if empty, but for now treat as not null
 		return false
+	case *schema_pb.Value_RecordValue, *schema_pb.Value_ListValue:
+		return false // a union's value, a nested record or a list
 	case *schema_pb.Value_TimestampValue:
 		// Check if timestamp is zero/uninitialized
 		return kind.TimestampValue == nil
@@ -3129,6 +3195,11 @@ func (e *SQLEngine) evaluateFunctionExpressionForComparison(expr *FuncExpr) (int
 func (e *SQLEngine) evaluateComparison(fieldValue *schema_pb.Value, operator string, compareValue interface{}) bool {
 	// This is a simplified implementation
 	// A full implementation would handle type coercion and all comparison operators
+
+	// bytes, such as _key, compare as the text they hold
+	if b, ok := fieldValue.GetKind().(*schema_pb.Value_BytesValue); ok {
+		fieldValue = &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: string(b.BytesValue)}}
+	}
 
 	switch operator {
 	case "=":
@@ -3429,13 +3500,33 @@ func (e *SQLEngine) valueLike(fieldValue *schema_pb.Value, compareValue interfac
 	}
 
 	// Convert SQL LIKE pattern to Go regex pattern
-	// % matches any sequence of characters (.*), _ matches single character (.)
-	regexPattern := strings.ReplaceAll(pattern, "%", ".*")
-	regexPattern = strings.ReplaceAll(regexPattern, "_", ".")
-	regexPattern = "^" + regexPattern + "$" // Anchor to match entire string
+	// % matches any sequence of characters (.*), _ matches single character (.), line breaks included,
+	// a backslash makes the next character literal, as in PostgreSQL, and every other character stands for itself
+	var regexPattern strings.Builder
+	regexPattern.WriteString("(?s)^")
+	escaped := false
+	for _, r := range pattern {
+		switch {
+		case escaped:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%':
+			regexPattern.WriteString(".*")
+		case r == '_':
+			regexPattern.WriteString(".")
+		default:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	if escaped {
+		regexPattern.WriteString(`\\`)
+	}
+	regexPattern.WriteString("$")
 
 	// Compile and match regex
-	regex, err := regexp.Compile(regexPattern)
+	regex, err := regexp.Compile(regexPattern.String())
 	if err != nil {
 		return false // Invalid pattern
 	}
@@ -3951,7 +4042,7 @@ func (e *SQLEngine) computeFileMinMax(filerClient filer_pb.FilerClient, filePath
 			}
 		}
 
-		if columnValue == nil {
+		if e.isNullValue(columnValue) {
 			return nil // Skip this record
 		}
 
@@ -4378,12 +4469,10 @@ func (e *SQLEngine) getActualRowsScannedForFastPath(ctx context.Context, namespa
 	return totalScannedRows, nil
 }
 
-// findColumnValue performs case-insensitive lookup of column values
-// Now includes support for system columns stored in HybridScanResult
+// findColumnValue is a column's value in a row: a system column in any case, else the field so spelled
 func (e *SQLEngine) findColumnValue(result HybridScanResult, columnName string) *schema_pb.Value {
 	// Check system columns first (stored separately in HybridScanResult)
-	lowerColumnName := strings.ToLower(columnName)
-	switch lowerColumnName {
+	switch strings.ToLower(columnName) {
 	case SW_COLUMN_NAME_TIMESTAMP, SW_DISPLAY_NAME_TIMESTAMP:
 		// For timestamp column, format as proper timestamp instead of raw nanoseconds
 		timestamp := time.Unix(result.Timestamp/1e9, result.Timestamp%1e9)
@@ -4395,20 +4484,8 @@ func (e *SQLEngine) findColumnValue(result HybridScanResult, columnName string) 
 		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: result.Source}}
 	}
 
-	// Then check regular columns in Values map
-	// First try exact match
-	if value, exists := result.Values[columnName]; exists {
-		return value
-	}
-
-	// Then try case-insensitive match
-	for key, value := range result.Values {
-		if strings.ToLower(key) == lowerColumnName {
-			return value
-		}
-	}
-
-	return nil
+	// resolveColumnNames already spelled the column as its field is; a row without that field holds NULL
+	return result.Values[columnName]
 }
 
 // discoverAndRegisterTopic attempts to discover an existing topic and register it in the SQL catalog
