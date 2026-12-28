@@ -25,7 +25,7 @@ var (
 
 type VirtualFilerStore interface {
 	FilerStore
-	DeleteHardLink(ctx context.Context, hardLinkId HardLinkId) error
+	DeleteHardLink(ctx context.Context, p util.FullPath, hardLinkId HardLinkId) error
 	DeleteOneEntry(ctx context.Context, entry *Entry) error
 	InsertEntryKnownAbsent(ctx context.Context, entry *Entry) error
 	InsertEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error
