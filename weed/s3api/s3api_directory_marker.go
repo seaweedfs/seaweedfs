@@ -104,7 +104,10 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	// Drop a history an older build recorded for this key. Nothing writes one now, and
 	// leaving it behind keeps reporting the key in ListObjectVersions, so a history we
 	// cannot read or remove fails the delete rather than half finishing it.
-	switch _, historyErr := s3a.getObjectScopedEntryRoutedByKey(bucket, trimmedObject, markerDir, s3_constants.VersionsFolder); {
+	switch history, historyErr := s3a.getObjectScopedEntryRoutedByKey(bucket, trimmedObject, markerDir, s3_constants.VersionsFolder); {
+	case historyErr == nil && (!history.IsDirectory || history.IsDirectoryKeyObject()):
+		// The object "dir/.versions" a bucket without versioning can hold, not a
+		// history: it stays, and keeps the directory as any other child does.
 	case historyErr == nil:
 		// The removal below takes every entry under the key, so each has to be clear
 		// of a lock of its own.

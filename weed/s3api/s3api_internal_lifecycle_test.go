@@ -840,20 +840,23 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 
 // The object "dir/" is not versioned: expiring it removes it, as DeleteObject
 // does, also over a history an earlier delete marker left. A plain directory
-// is left alone.
+// is left alone, and so is an object "dir/.versions" beside it.
 func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
+	folder := s3_constants.FolderMimeType
 	for _, tc := range []struct {
 		name, mime                                string
 		history, dataVersion, rewrite, lookupFail bool
+		versionsObject                            bool // "dir/.versions" is an object of an unversioned bucket
 		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
 		object                                    bool // "dir/" is still an object afterwards
 	}{
-		{"folder object", s3_constants.FolderMimeType, false, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object under a delete marker", s3_constants.FolderMimeType, true, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object over a version with data", s3_constants.FolderMimeType, true, true, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
-		{"folder object written again before the lock", s3_constants.FolderMimeType, false, false, true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
-		{"folder object written again, then unreadable under the lock", s3_constants.FolderMimeType, false, false, true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, true},
-		{"plain directory", "", false, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
+		{name: "folder object", mime: folder, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker", mime: folder, history: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
+		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
+		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
+		{name: "folder object beside the object dir/.versions", mime: folder, versionsObject: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "plain directory", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
@@ -871,9 +874,14 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 					delete(fake.entries["/buckets/b/dir/.versions/v_m1"].Extended, s3_constants.ExtDeleteMarkerKey)
 				}
 			}
+			versioning := s3_constants.VersioningEnabled
+			if tc.versionsObject {
+				versioning = ""
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+			}
 			s3a := newPutTestServer(t, startFakeFiler(t, fake))
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
 			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
 				if tc.rewrite {
 					fake.entries["/buckets/b/dir"].Attributes.Mtime++
@@ -909,6 +917,9 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			}
 			if tc.dataVersion {
 				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/v_m1", "a version with data is kept")
+			}
+			if tc.versionsObject {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions", "the object dir/.versions is kept")
 			}
 		})
 	}
