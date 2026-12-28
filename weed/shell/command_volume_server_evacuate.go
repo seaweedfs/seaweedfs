@@ -376,7 +376,7 @@ func (c *commandVolumeServerEvacuate) planMoveAwayOneEcVolume(ecShardInfo *maste
 		if failed[ecShardOnServer{thisNode.Info.Id, ecShardInfo.Id, int(shardId)}] {
 			continue
 		}
-		sortByEcShardsOfVolume(otherNodes, ecShardInfo.Id)
+		sortByEcShardsOfVolume(otherNodes, ecShardInfo)
 
 		shardPlanned := false
 		skippedNodes := 0
@@ -445,7 +445,8 @@ func (c *commandVolumeServerEvacuate) planMoveAwayOneEcVolume(ecShardInfo *maste
 // node: those with the fewest shards of it, in this order. A machine that has
 // as many as the volume can lose comes after the others. Ties go to the node
 // with the most free EC slots.
-func sortByEcShardsOfVolume(nodes []*EcNode, vid uint32) {
+func sortByEcShardsOfVolume(nodes []*EcNode, ecShardInfo *master_pb.VolumeEcShardInformationMessage) {
+	vid, parityShards := ecShardInfo.Id, erasure_coding.EcShardsVolumeParityShards(ecShardInfo)
 	rackOf := func(n *EcNode) string { return string(n.DC) + ":" + string(n.Rack) }
 	machineOf := func(n *EcNode) string {
 		return rackOf(n) + ":" + pb.NewServerAddressFromDataNode(n.Info).ToHost()
@@ -459,7 +460,7 @@ func sortByEcShardsOfVolume(nodes []*EcNode, vid uint32) {
 	slices.SortFunc(nodes, func(a, b *EcNode) int {
 		rackA, rackB, machineA, machineB := inRack[rackOf(a)], inRack[rackOf(b)], onMachine[machineOf(a)], onMachine[machineOf(b)]
 		return cmp.Or(
-			machineA/erasure_coding.ParityShardsCount-machineB/erasure_coding.ParityShardsCount,
+			machineA/parityShards-machineB/parityShards,
 			rackA-rackB, machineA-machineB, onNode[a]-onNode[b],
 			b.FreeEcSlot-a.FreeEcSlot)
 	})
