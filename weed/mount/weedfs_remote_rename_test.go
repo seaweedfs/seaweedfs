@@ -116,7 +116,7 @@ func TestRenameBelowTheVersionFenceStillMoves(t *testing.T) {
 	if got, status := wfs.inodeToPath.GetPath(inode); status != fuse.OK || got != newPath {
 		t.Errorf("inode resolves to %q (%v), want %s", got, status, newPath)
 	}
-	if dir, name := fh.savedDir, fh.savedName; util.FullPath(dir).Child(name) != newPath {
-		t.Errorf("handle remembers %s/%s, want %s", dir, name, newPath)
+	if saved := fh.lastKnownPath(); saved != newPath {
+		t.Errorf("handle remembers %s, want %s", saved, newPath)
 	}
 }

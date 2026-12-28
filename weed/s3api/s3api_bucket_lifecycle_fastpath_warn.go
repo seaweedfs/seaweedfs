@@ -82,7 +82,7 @@ func fastpathConfigChangeLeavesStampedObjects(oldXML, newXML []byte) string {
 			if idx, ok := newByID[r.ID]; ok && !used[idx] {
 				used[idx] = true
 				nr := newRules[idx]
-				if nr.Prefix != r.Prefix || nr.FilterSizeGreaterThan != r.FilterSizeGreaterThan || nr.FilterSizeLessThan != r.FilterSizeLessThan {
+				if nr.Prefix != r.Prefix || nr.FilterSizeGreaterThan != r.FilterSizeGreaterThan || nr.FilterSizeGreaterThanZero != r.FilterSizeGreaterThanZero || nr.FilterSizeLessThan != r.FilterSizeLessThan {
 					reasons = append(reasons, fmt.Sprintf("rule %q filter changed", ruleName(r)))
 				} else if nr.ExpirationDays > r.ExpirationDays {
 					reasons = append(reasons, fmt.Sprintf("rule %q lengthened %d -> %d days", ruleName(r), r.ExpirationDays, nr.ExpirationDays))
@@ -96,7 +96,7 @@ func fastpathConfigChangeLeavesStampedObjects(oldXML, newXML []byte) string {
 			if used[i] {
 				continue
 			}
-			if nr.Prefix == r.Prefix && nr.FilterSizeGreaterThan == r.FilterSizeGreaterThan && nr.FilterSizeLessThan == r.FilterSizeLessThan {
+			if nr.Prefix == r.Prefix && nr.FilterSizeGreaterThan == r.FilterSizeGreaterThan && nr.FilterSizeGreaterThanZero == r.FilterSizeGreaterThanZero && nr.FilterSizeLessThan == r.FilterSizeLessThan {
 				used[i] = true
 				// Same coverage; only days can differ. An ID-only
 				// rename with unchanged days is not a warning.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -59,6 +60,29 @@ var cmdFilerCat = &Command{
 `,
 }
 
+// cutGrpcPort takes the gRPC port off a host:port.grpcPort authority,
+// which url.Parse refuses.
+func cutGrpcPort(rawUrl string) (string, int) {
+	_, rest, found := strings.Cut(rawUrl, "//")
+	if !found {
+		return rawUrl, 0
+	}
+	authority := rest[:strings.IndexAny(rest+"/", "/?#")]
+	colon, dot := strings.LastIndex(authority, ":"), strings.LastIndex(authority, ".")
+	if colon <= strings.LastIndex(authority, "@") || dot < colon {
+		return rawUrl, 0
+	}
+	if _, err := strconv.ParseUint(authority[colon+1:dot], 10, 16); err != nil {
+		return rawUrl, 0
+	}
+	grpcPort, err := strconv.ParseUint(authority[dot+1:], 10, 16)
+	if err != nil || grpcPort == 0 {
+		return rawUrl, 0
+	}
+	start := len(rawUrl) - len(rest)
+	return rawUrl[:start+dot] + rawUrl[start+len(authority):], int(grpcPort)
+}
+
 func runFilerCat(cmd *Command, args []string) bool {
 
 	*filerCat.output = util.ResolvePath(*filerCat.output)
@@ -69,7 +93,8 @@ func runFilerCat(cmd *Command, args []string) bool {
 	}
 	filerSource := args[len(args)-1]
 
-	filerUrl, err := url.Parse(filerSource)
+	sourceUrl, grpcPort := cutGrpcPort(filerSource)
+	filerUrl, err := url.Parse(sourceUrl)
 	if err != nil {
 		fmt.Printf("The last argument should be a URL on filer: %v\n", err)
 		return false
@@ -80,7 +105,7 @@ func runFilerCat(cmd *Command, args []string) bool {
 		return false
 	}
 
-	filerCat.filerAddress = pb.ServerAddress(filerUrl.Host)
+	filerCat.filerAddress = pb.NewServerAddressWithGrpcPort(filerUrl.Host, grpcPort)
 	filerCat.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
 	dir, name := util.FullPath(urlPath).DirAndName()

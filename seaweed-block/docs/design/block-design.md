@@ -405,7 +405,7 @@ stateDiagram-v2
 
 The cut's transfer work follows CutWindow r1 and CutTime r8c. The provider and
 HTTP control use an inactivity window, not a total duration limit. Completed
-payload uploads and successful ownership/adoption checks of own-plan objects
+chunk compares (read and hashed, equal or not), payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
 cut returns `cut_stalled` and retains completed immutable work for retry,

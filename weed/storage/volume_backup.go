@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
@@ -53,7 +54,8 @@ slave volume.
 Step 0: // implemented in command/backup.go, to avoid dat file size overflow.
 0.1 If slave compact version is less than the master, do a local compaction, and set
 local compact version the same as the master.
-0.2 If the slave size is still bigger than the master, discard local copy and do a full copy.
+0.2 If the slave size is still bigger than the master, do a full copy beside the local copy,
+and replace the local copy with it once it is complete.
 
 Step 1:
 The slave volume ask the master by the last modification time t.
@@ -176,6 +178,65 @@ func (v *Volume) IncrementalBackup(volumeServer pb.ServerAddress, grpcDialOption
 	// add to needle map
 	return ScanVolumeFileFrom(v.Version(), v.DataBackend, int64(startFromOffset), &VolumeFileScanner4GenIdx{v: v})
 
+}
+
+// ReplaceWith closes v and rebuilt, a complete copy of v made in another
+// directory on the same file system, and moves the files of rebuilt over those
+// of v. The .dat and .idx move through the compaction commit, so
+// ReconcileCompactState finishes the move after a crash, and they stay as they
+// were if it fails before that.
+func (v *Volume) ReplaceWith(rebuilt *Volume) error {
+	if err := errors.Join(rebuilt.DataBackend.Sync(), rebuilt.nm.Sync()); err != nil {
+		rebuilt.Close()
+		return fmt.Errorf("sync rebuilt volume %d: %w", rebuilt.Id, err)
+	}
+	rebuilt.Close()
+
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return v.compactingError()
+	}
+	defer v.isCompactionInProgress.Store(false)
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.doClose()
+
+	if err := os.Rename(rebuilt.FileName(".dat"), v.FileName(".cpd")); err != nil {
+		return err
+	}
+	if err := os.Rename(rebuilt.FileName(".idx"), v.FileName(".cpx")); err != nil {
+		return err
+	}
+	// The old .vif and .sdx go before the commit marker, so no crash pairs them
+	// with the new files; the loader makes fresh ones if none are there.
+	for _, name := range []string{v.FileName(".vif"), v.IndexFileName() + ".sdx"} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := fsyncDir(filepath.Dir(v.FileName(".dat"))); err != nil {
+		return err
+	}
+	if v.dir != v.dirIdx {
+		if err := fsyncDir(filepath.Dir(v.FileName(".idx"))); err != nil {
+			return err
+		}
+	}
+	if err := v.writeCompactCommitMarker(); err != nil {
+		return err
+	}
+	// The old pair's markers stay until the commit is decided. A crash before
+	// they are gone keeps a quarantine on the new pair, so it is copied again.
+	if err := os.Rename(rebuilt.FileName(".vif"), v.FileName(".vif")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, ext := range []string{".note", ".unavailable"} {
+		if err := os.Remove(v.FileName(ext)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return v.applyCompactSwap()
 }
 
 // backupCursor identifies the last record of the local copy: its index

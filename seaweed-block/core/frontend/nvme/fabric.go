@@ -31,8 +31,7 @@ const (
 func (s *Session) handlePropertyGet(req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
@@ -45,8 +44,7 @@ func (s *Session) handlePropertyGet(req *Request) error {
 			s.logger.Printf("nvme: PropertyGet rejected: offset=0x%x size8=%v: %v",
 				offset, size8, err)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
@@ -68,8 +66,7 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 		return nil
 	}
 	if s.ctrl == nil {
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
@@ -84,8 +81,7 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 	switch offset {
 	case propCC:
 		if size8 {
-			req.resp.Status = MakeStatusField(SCTCommandSpecific,
-				SCConnectInvalidParameters, true)
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 			s.enqueueResponse(&response{resp: req.resp})
 			return nil
 		}
@@ -101,13 +97,11 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 		return nil
 	case propCAP, propVS, propCSTS:
 		// Read-only.
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	default:
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}

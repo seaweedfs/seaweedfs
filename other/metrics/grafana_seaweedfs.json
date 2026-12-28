@@ -10233,8 +10233,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "title": "Bucket Object Count",
-          "description": "",
+          "title": "Bucket Storage Record Count (Master FileCount)",
+          "description": "The S3 gateway samples the Master collection's FileCount every minute. This can exceed the number of keys returned by ListObjectsV2. A large object can count as several chunks, and old records from overwrites or deletes can count until vacuum reclaims them.",
           "type": "timeseries",
           "id": 166,
           "gridPos": {
