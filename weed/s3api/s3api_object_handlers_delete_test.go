@@ -748,3 +748,20 @@ func TestSuspendedDeleteIsNotRepeatedOnTheWriteOwner(t *testing.T) {
 		t.Error("no delete marker on the default filer")
 	}
 }
+
+// A delete that removed the null version but could not write the marker fails,
+// for the client to send it again: the steps on the default filer would delete a null
+// version that a PUT has written there since.
+func TestSuspendedDeleteFailsOnceTheNullVersionIsGone(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	failed := int32(1)
+	atOwner.txnResp = &filer_pb.ObjectTransactionResponse{Error: "mutation 1: store unavailable", FailedMutation: &failed}
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, ""); code != s3err.ErrInternalError {
+		t.Errorf("delete = %v, want InternalError", code)
+	}
+	if atDefault.entries["/buckets/b/k"] == nil {
+		t.Error("the null version on the default filer is gone")
+	}
+}

@@ -424,8 +424,10 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 // cannot commit between the check and any of those writes. The WORM guards gate
 // the null version's delete. The last return reports whether the delete was
 // settled here; a null version other keys are nested under is left to the
-// caller, and without ifMatch so is a failure, which the caller's writes make
-// up for. The first return is the commit's filer stamp.
+// caller, and without ifMatch so is a failure that deleted nothing or gave no
+// answer. After the null version is gone a failure settles as one: another
+// delete could take what a PUT has written since. The first return is the
+// commit's filer stamp.
 func (s3a *S3ApiServer) routedSuspendedDelete(owner pb.ServerAddress, bucket, object string, worm, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
 	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
 	dir, name := fullpath.DirAndName()
@@ -495,7 +497,7 @@ func (s3a *S3ApiServer) routedSuspendedDelete(owner pb.ServerAddress, bucket, ob
 		return 0, s3err.ErrAccessDenied, true
 	case ownerRefusedNonEmpty(resp) && resp.GetFailedMutation() == 0:
 		return 0, s3err.ErrNone, false
-	case resp.Error != "" && ifMatch == nil:
+	case resp.Error != "" && ifMatch == nil && resp.GetFailedMutation() == 0:
 		glog.Warningf("routedSuspendedDelete: %s/%s returned %q, falling back to lock", bucket, object, resp.Error)
 		return 0, s3err.ErrNone, false
 	case resp.Error != "":
