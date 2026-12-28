@@ -285,6 +285,10 @@ type originalSizes struct {
 
 func readVolumeFileSizes(env *Env, vid needle.VolumeId, l wdclient.Location) ([2]uint64, error) {
 	files, err := volume_move.NewMover(env.GrpcDialOption).ReadVolumeFileStatus(context.Background(), vid, l.ServerAddress())
+	if err == nil && files.GetDatFileSize() == 0 {
+		// how the servers answer when they cannot read the size
+		err = status.Error(codes.Internal, "no size of the .dat")
+	}
 	return [2]uint64{files.GetDatFileSize(), files.GetIdxFileSize()}, err
 }
 
@@ -304,7 +308,7 @@ func (o *originalSizes) check(env *Env, vid needle.VolumeId, l wdclient.Location
 	before, found := o.sizes[fmt.Sprintf("%d-%s", vid, l.Url)]
 	o.mu.Unlock()
 	if !found {
-		return nil
+		return fmt.Errorf("volume %d on %s was not marked readonly for the encode: not deleted, run ec.encode for it once more", vid, l.Url)
 	}
 	now, err := readVolumeFileSizes(env, vid, l)
 	if code := status.Code(err); code == codes.Unknown || code == codes.NotFound {

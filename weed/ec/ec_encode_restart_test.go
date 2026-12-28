@@ -59,7 +59,7 @@ func (s *restartedVolumeServer) VolumeEcShardsDelete(context.Context, *volume_se
 // A write the volume took after its server was started again would be in the
 // original only, which is deleted at the end.
 func TestEcEncodeKeepsTheVolumeReadonlyAcrossARestart(t *testing.T) {
-	server := &restartedVolumeServer{}
+	server := &restartedVolumeServer{datSize: 1024}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -96,17 +96,23 @@ func TestEcEncodeKeepsTheVolumeReadonlyAcrossARestart(t *testing.T) {
 
 	// whatever let a write in, the original that has it is not deleted
 	locations, _ := volumeLocations(env, volumeIds)
-	server.datSize += 8
-	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err == nil || server.deleted {
-		t.Errorf("error = %v, deleted = %v for an original that has grown; want an error and the volume kept", err, server.deleted)
-	}
-	server.datSize -= 8
-	server.statusErr = status.Error(codes.Unavailable, "connection reset")
-	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err == nil || server.deleted {
-		t.Errorf("error = %v, deleted = %v for an original of unknown size; want an error and the volume kept", err, server.deleted)
-	}
-	server.statusErr = nil
-	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err != nil || !server.deleted {
-		t.Errorf("error = %v, deleted = %v for an unchanged original; want it deleted", err, server.deleted)
+	for _, tc := range []struct {
+		name      string
+		datSize   uint64
+		statusErr error
+		marked    *originalSizes
+		deleted   bool
+	}{
+		{"has grown", 1032, nil, originals, false},
+		{"has a size that cannot be read", 1024, status.Error(codes.Unavailable, "connection reset"), originals, false},
+		{"has no size", 0, nil, originals, false},
+		{"was not marked readonly", 1024, nil, &originalSizes{}, false},
+		{"is unchanged", 1024, nil, originals, true},
+	} {
+		server.datSize, server.statusErr = tc.datSize, tc.statusErr
+		err := doDeleteVolumesWithLocations(env, volumeIds, locations, tc.marked, 1)
+		if (err == nil) != tc.deleted || server.deleted != tc.deleted {
+			t.Errorf("an original that %s: error = %v, deleted = %v, want deleted = %v", tc.name, err, server.deleted, tc.deleted)
+		}
 	}
 }
