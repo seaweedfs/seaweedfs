@@ -402,6 +402,9 @@ func forwardedWriteTsNs(event *filer_pb.SubscribeMetadataResponse, logTsNs int64
 // rather than down, still serving the key to everyone else. The ring hands the
 // key on when the cooling-off window closes, so the outage is bounded.
 //
+// Until a connection to the owner is up nothing was sent, and the request goes
+// to whomever the ring names by then rather than wait for a filer that has left.
+//
 // An owner that refuses the forward as not its own applied nothing: the two
 // rings disagree. They converge once a ring update reaches the lagging filer or
 // a cooling-off window closes, so the forward is re-routed by this filer's ring
@@ -414,6 +417,13 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 		owner := fs.writeOwner(key)
 		if owner == "" {
 			return err != nil, err
+		}
+		if !pb.AwaitGrpcConnection(ctx, owner.ToGrpcAddress(), func() bool { return fs.writeOwner(key) == owner }, fs.grpcDialOption) {
+			glog.V(1).InfofCtx(ctx, "route %s: %s is gone before it was reached", key, owner)
+			// surfaces if this filer is the owner now: the caller's checks are as
+			// stale as after a refusal
+			err = notWriteOwnerError(key, fs.option.Host)
+			continue
 		}
 		if err = send(owner); err == nil {
 			return true, nil
