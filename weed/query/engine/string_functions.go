@@ -2,8 +2,8 @@ package engine
 
 import (
 	"fmt"
-	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
@@ -23,7 +23,7 @@ func (e *SQLEngine) Length(value *schema_pb.Value) (*schema_pb.Value, error) {
 		return nil, fmt.Errorf("LENGTH function conversion error: %v", err)
 	}
 
-	length := int64(len(str))
+	length := int64(textLength(value, str))
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_Int64Value{Int64Value: length},
 	}, nil
@@ -129,9 +129,9 @@ func (e *SQLEngine) Substring(value *schema_pb.Value, start *schema_pb.Value, le
 	if startPos < 1 {
 		startPos = 1
 	}
-	startIdx := int(startPos - 1)
+	rest := str[unitOffset(value, str, startPos-1):]
 
-	if startIdx >= len(str) {
+	if rest == "" {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: ""},
 		}, nil
@@ -147,20 +147,10 @@ func (e *SQLEngine) Substring(value *schema_pb.Value, start *schema_pb.Value, le
 		if lengthVal <= 0 {
 			result = ""
 		} else {
-			if lengthVal > int64(math.MaxInt) || lengthVal < int64(math.MinInt) {
-				// If length is out-of-bounds for int, take substring from startIdx to end
-				result = str[startIdx:]
-			} else {
-				// Safe conversion after bounds check
-				endIdx := startIdx + int(lengthVal)
-				if endIdx > len(str) {
-					endIdx = len(str)
-				}
-				result = str[startIdx:endIdx]
-			}
+			result = rest[:unitOffset(value, rest, lengthVal)]
 		}
 	} else {
-		result = str[startIdx:]
+		result = rest
 	}
 
 	return &schema_pb.Value{
@@ -238,11 +228,11 @@ func (e *SQLEngine) Position(substring, value *schema_pb.Value) (*schema_pb.Valu
 		return nil, fmt.Errorf("POSITION function substring conversion error: %v", err)
 	}
 
-	pos := strings.Index(str, substr)
-	if pos == -1 {
-		pos = 0 // SQL returns 0 for not found
+	pos := 0 // SQL returns 0 for not found
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		pos = strings.Index(str, substr) + 1
 	} else {
-		pos = pos + 1 // Convert to 1-based indexing
+		pos = textPosition(str, substr)
 	}
 
 	return &schema_pb.Value{
@@ -272,21 +262,8 @@ func (e *SQLEngine) Left(value *schema_pb.Value, length *schema_pb.Value) (*sche
 		}, nil
 	}
 
-	if lengthVal > int64(len(str)) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: str},
-		}, nil
-	}
-
-	if lengthVal > int64(math.MaxInt) || lengthVal < int64(math.MinInt) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: str},
-		}, nil
-	}
-
-	// Safe conversion after bounds check
 	return &schema_pb.Value{
-		Kind: &schema_pb.Value_StringValue{StringValue: str[:int(lengthVal)]},
+		Kind: &schema_pb.Value_StringValue{StringValue: str[:unitOffset(value, str, lengthVal)]},
 	}, nil
 }
 
@@ -312,22 +289,15 @@ func (e *SQLEngine) Right(value *schema_pb.Value, length *schema_pb.Value) (*sch
 		}, nil
 	}
 
-	if lengthVal > int64(len(str)) {
+	units := int64(textLength(value, str))
+	if lengthVal > units {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: str},
 		}, nil
 	}
 
-	if lengthVal > int64(math.MaxInt) || lengthVal < int64(math.MinInt) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: str},
-		}, nil
-	}
-
-	// Safe conversion after bounds check
-	startPos := len(str) - int(lengthVal)
 	return &schema_pb.Value{
-		Kind: &schema_pb.Value_StringValue{StringValue: str[startPos:]},
+		Kind: &schema_pb.Value_StringValue{StringValue: str[unitOffset(value, str, units-lengthVal):]},
 	}, nil
 }
 
@@ -351,4 +321,90 @@ func (e *SQLEngine) Reverse(value *schema_pb.Value) (*schema_pb.Value, error) {
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_StringValue{StringValue: string(runes)},
 	}, nil
+}
+
+// textLength counts the units of str that the string functions count and
+// slice: characters for text, and bytes for a bytes value, as PostgreSQL does
+// for text and bytea. Each invalid UTF-8 byte in text counts as one character.
+func textLength(value *schema_pb.Value, str string) int {
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		return len(str)
+	}
+	return utf8.RuneCountInString(str)
+}
+
+// unitOffset returns the byte offset of unit n (counted from 0, as textLength
+// counts) in str, or len(str) if str has n units or fewer. Slicing at these
+// offsets keeps the original bytes, so invalid UTF-8 in text is passed through.
+func unitOffset(value *schema_pb.Value, str string, n int64) int {
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		return int(min(n, int64(len(str))))
+	}
+	offset := 0
+	for ; n > 0 && offset < len(str); n-- {
+		offset += runeLen(str[offset:])
+	}
+	return offset
+}
+
+// runeLen is the byte length of the first character of s, counting an invalid
+// UTF-8 byte as a character of its own.
+func runeLen(s string) int {
+	_, size := utf8.DecodeRuneInString(s)
+	return size
+}
+
+// textPosition returns the character position (from 1) of the first match of
+// substr in str that starts and ends on character boundaries, or 0. A valid
+// UTF-8 needle only matches between characters, so its first byte match is
+// the answer. An invalid one can match inside characters many times, so its
+// candidates after the first come from a KMP scan, which keeps the search
+// linear.
+func textPosition(str, substr string) int {
+	first := strings.Index(str, substr)
+	if first < 0 {
+		return 0
+	}
+	if utf8.ValidString(substr) {
+		return utf8.RuneCountInString(str[:first]) + 1
+	}
+	fail := make([]int, len(substr))
+	for i, k := 1, 0; i < len(substr); i++ {
+		for k > 0 && substr[i] != substr[k] {
+			k = fail[k-1]
+		}
+		if substr[i] == substr[k] {
+			k++
+		}
+		fail[i] = k
+	}
+	start, end, chars := 0, 0, 1
+	for i, k := first, 0; i < len(str); i++ {
+		for k > 0 && str[i] != substr[k] {
+			k = fail[k-1]
+		}
+		if str[i] == substr[k] {
+			k++
+		}
+		if k < len(substr) {
+			continue
+		}
+		k = fail[k-1]
+		at := i + 1 - len(substr)
+		for start < at {
+			start += runeLen(str[start:])
+			chars++
+		}
+		if start != at {
+			continue
+		}
+		end = max(end, start)
+		for end <= i {
+			end += runeLen(str[end:])
+		}
+		if end == i+1 {
+			return chars
+		}
+	}
+	return 0
 }
