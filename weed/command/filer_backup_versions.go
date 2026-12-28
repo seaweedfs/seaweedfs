@@ -150,7 +150,12 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	}
 
 	if newVersionsDir != "" {
-		if err := f.applyLatest(util.FullPath(newVersionsDir), message.NewEntry, message.OldEntry == nil, message.Signatures); err != nil {
+		err := f.applyLatest(util.FullPath(newVersionsDir), message.NewEntry, message.OldEntry == nil, message.Signatures)
+		if skipSSEC(newVersionsDir, err) {
+			// like a rename whose new name cannot be written, keep the old key
+			return true, nil
+		}
+		if err != nil {
 			return true, err
 		}
 	}
@@ -224,7 +229,12 @@ func (f *s3VersionFlattener) refreshIfVersioned(dir util.FullPath, entry *filer_
 		}
 		return true, err
 	}
-	return true, f.applyLatest(versionsDir, dirEntry, false, signatures)
+	err = f.applyLatest(versionsDir, dirEntry, false, signatures)
+	if skipSSEC(string(versionsDir), err) {
+		// only this key: the event's other key may still need a copy
+		return true, nil
+	}
+	return true, err
 }
 
 // applyLatest writes the object a .versions pointer currently names to the
@@ -331,12 +341,7 @@ func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, si
 	if entry.Attributes != nil {
 		mTime = entry.Attributes.Mtime
 	}
-	err = sink.CreateEntryLatest(f.dataSink, destKey(f.dataSink, f.targetPath, f.sourcePath, objectKey, mTime), entry, signatures)
-	if skipSSEC(string(sourceKey), err) {
-		// here, and not at the event, whose other key may still need a copy
-		return nil
-	}
-	return err
+	return sink.CreateEntryLatest(f.dataSink, destKey(f.dataSink, f.targetPath, f.sourcePath, objectKey, mTime), entry, signatures)
 }
 
 // isExcludedObject applies the source scope and exclusion rules to the

@@ -478,6 +478,24 @@ func TestFlattenRenameSkipsOnlyTheSSECVersion(t *testing.T) {
 	require.Empty(t, rs.created)
 }
 
+// A renamed .versions folder whose latest version is SSE-C keeps the old key,
+// as a rename does when its new name cannot be written.
+func TestFlattenVersionsRenameKeepsOldKeyForSSEC(t *testing.T) {
+	f, rs := newFlattener(map[string]*filer_pb.Entry{
+		"/buckets/b/c.versions/v_2": {Name: "v_2", Content: []byte("ciphertext"),
+			Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}},
+	})
+	pointer := map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_2")}
+	resp := event("/buckets/b", "/buckets/b",
+		&filer_pb.Entry{Name: "a.versions", IsDirectory: true, Extended: pointer},
+		&filer_pb.Entry{Name: "c.versions", IsDirectory: true, Extended: pointer})
+	handled, err := f.process(resp)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Empty(t, rs.created)
+	require.Empty(t, rs.deleted)
+}
+
 func TestFlattenRenameBothSidesVersioned(t *testing.T) {
 	versionA := &filer_pb.Entry{Name: "v_2", Chunks: []*filer_pb.FileChunk{{FileId: "1,02"}}}
 	versionB := &filer_pb.Entry{Name: "v_9", Chunks: []*filer_pb.FileChunk{{FileId: "1,09"}}}
