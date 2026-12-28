@@ -142,7 +142,19 @@ func entryUnchanged(read *filer_pb.Entry) *filer_pb.WriteCondition {
 // Otherwise the error is FailedPrecondition. It returns the filer's stamp of the
 // update.
 func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, dir string, read, changed *filer_pb.Entry) (logTsNs int64, err error) {
-	patch := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: dir, Name: read.Name, SetExtended: map[string][]byte{}}
+	return patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+		LockKey: dir + "/" + read.Name,
+		// as objectRouteKey, which the owner comes from: the versions of "dir/" are in "dir/.versions"
+		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(dir, s3_constants.VersionsFolder), "/"),
+		Condition: entryUnchanged(read),
+		Mutations: []*filer_pb.ObjectMutation{extendedPatch(dir, read, changed)},
+	}))
+}
+
+// extendedPatch is the PATCH_EXTENDED of changed in dir that brings its extended
+// attributes and WORM stamp from those of read to its own.
+func extendedPatch(dir string, read, changed *filer_pb.Entry) *filer_pb.ObjectMutation {
+	patch := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: dir, Name: changed.Name, SetExtended: map[string][]byte{}}
 	for k, v := range changed.Extended {
 		if old, found := read.Extended[k]; !found || !bytes.Equal(old, v) {
 			patch.SetExtended[k] = v
@@ -156,13 +168,12 @@ func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, dir string, rea
 	if changed.WormEnforcedAtTsNs != read.WormEnforcedAtTsNs {
 		patch.WormEnforcedAtTsNs = changed.WormEnforcedAtTsNs
 	}
-	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
-		LockKey: dir + "/" + read.Name,
-		// as objectRouteKey, which the owner comes from: the versions of "dir/" are in "dir/.versions"
-		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(dir, s3_constants.VersionsFolder), "/"),
-		Condition: entryUnchanged(read),
-		Mutations: []*filer_pb.ObjectMutation{patch},
-	})
+	return patch
+}
+
+// patchAnswer is the filer's stamp of a patch transaction, or why it failed: a
+// failed condition as FailedPrecondition.
+func patchAnswer(resp *filer_pb.ObjectTransactionResponse, err error) (int64, error) {
 	switch {
 	case err != nil:
 		return 0, err
