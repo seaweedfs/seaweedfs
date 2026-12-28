@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -826,6 +827,11 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 	binary.BigEndian.PutUint32(recordCountBytes, uint32(len(smqRecords)))
 	batch = append(batch, recordCountBytes...)
 
+	// whether the topic's keys and values have a schema is asked once for the batch: a registry that
+	// does not answer costs its timeout each time
+	hasKeySchema := sync.OnceValue(func() bool { return h.hasKeySchema(topicName) })
+	hasValueSchema := sync.OnceValue(func() bool { return h.hasValueSchema(topicName) })
+
 	// Add individual records from SMQ records
 	for _, smqRecord := range smqRecords {
 		// Build individual record
@@ -844,7 +850,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), true)
+		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), true, hasKeySchema)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -853,7 +859,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), false)
+		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), false, hasValueSchema)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
@@ -1056,7 +1062,7 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 }
 
 // decodeRecordValueToKafkaMessage decodes a RecordValue back to the original Kafka message bytes
-func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, isKey bool) []byte {
+func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, isKey bool, hasSchema func() bool) []byte {
 	if recordValueBytes == nil {
 		return nil
 	}
@@ -1091,6 +1097,12 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 		return recordValueBytes
 	}
 
+	// protobuf of the client's own can parse as a record with unset values, such as one whose
+	// first field is a message; only a topic with a schema has stored nulls
+	if hasUnsetValue(recordValue) && !hasSchema() {
+		return recordValueBytes
+	}
+
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
 	if h.IsSchemaEnabled() {
 		encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue, isKey)
@@ -1102,6 +1114,36 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 
 	// Fallback: convert RecordValue to JSON
 	return h.recordValueToJSON(recordValue)
+}
+
+// hasUnsetValue reports whether a field of the record has no value, which is how a null is stored
+func hasUnsetValue(recordValue *schema_pb.RecordValue) bool {
+	for _, value := range recordValue.Fields {
+		if value.GetKind() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// hasValueSchema reports whether the topic's values have a schema: one a produce recorded, or one
+// registered for the topic
+func (h *Handler) hasValueSchema(topicName string) bool {
+	if config, err := h.getTopicSchemaConfig(topicName); err == nil && config.ValueSchemaID != 0 {
+		return true
+	}
+	_, err := h.schemaManager.GetLatestSchema(topicName + "-value")
+	return err == nil
+}
+
+// hasKeySchema reports whether the topic's keys have a schema: one a produce recorded, or one
+// registered for the topic
+func (h *Handler) hasKeySchema(topicName string) bool {
+	if config, err := h.getTopicSchemaConfig(topicName); err == nil && config.HasKeySchema {
+		return true
+	}
+	_, err := h.schemaManager.GetLatestSchema(topicName + "-key")
+	return err == nil
 }
 
 // isValidRecordValue checks if a RecordValue looks like a real RecordValue or garbage from random bytes
@@ -1126,8 +1168,8 @@ func (h *Handler) isValidRecordValue(recordValue *schema_pb.RecordValue, origina
 			return false
 		}
 
-		// Field value should not be nil
-		if fieldValue == nil || fieldValue.Kind == nil {
+		// Field value should not be nil; one with no kind set is a null
+		if fieldValue == nil {
 			return false
 		}
 	}
