@@ -2157,6 +2157,10 @@ func TestSignedHostRetargetThroughRouter(t *testing.T) {
 		{"port domain signed without port", "s3.test:8333", "", "alpha-bkt.s3.test", "/report.txt", "beta-bkt.s3.test:8333", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
 		{"default port domain as signed", "s3.test:80", "", "alpha-bkt.s3.test:80", "/report.txt", "alpha-bkt.s3.test:80", "", s3err.ErrNone},
 		{"default port domain forwarded onto another bucket", "s3.test:80", "", "alpha-bkt.s3.test:80", "/report.txt", "beta-bkt.s3.test:80", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
+		{"path style on a host under a port domain", "s3.test:443", "", "alpha-bkt.s3.test", "/beta-bkt/report.txt", "alpha-bkt.s3.test", "", s3err.ErrNone},
+		{"virtual host under overlapping domains", "s3.test:443,files.s3.test", "", "alpha-bkt.files.s3.test", "/report.txt", "alpha-bkt.files.s3.test", "", s3err.ErrNone},
+		{"virtual host beside a port path style domain", "s3.test,s3.test:443,other.s3.test:443", "", "other.s3.test", "/report.txt", "other.s3.test", "", s3err.ErrNone},
+		{"virtual host forwarded beside a port path style domain", "s3.test,s3.test:443,other.s3.test:443", "", "other.s3.test", "/alpha-bkt/report.txt", "public.example", "other.s3.test", s3err.ErrAccessDenied},
 	}
 	for _, tt := range tests {
 		for _, presigned := range []bool{true, false} {
@@ -2190,7 +2194,15 @@ func TestSignedHostRetargetThroughRouter(t *testing.T) {
 					}
 				}
 				router := mux.NewRouter().SkipClean(true)
-				buckets := []*mux.Router{router.Host("{bucket:.+}." + tt.domain).Subrouter(), router.PathPrefix("/{bucket}").Subrouter()}
+				var buckets []*mux.Router
+				pathStyleDomains, virtualHostDomains := classifyDomainNames(strings.Split(tt.domain, ","))
+				for _, domain := range pathStyleDomains {
+					buckets = append(buckets, router.Host(domain).PathPrefix("/{bucket}").Subrouter())
+				}
+				for _, domain := range virtualHostDomains {
+					buckets = append(buckets, router.Host("{bucket:.+}."+domain).Subrouter())
+				}
+				buckets = append(buckets, router.PathPrefix("/{bucket}").Subrouter())
 				for _, bucket := range buckets {
 					object := mux.NewRouter()
 					object.Methods(http.MethodGet).HandlerFunc(check)
