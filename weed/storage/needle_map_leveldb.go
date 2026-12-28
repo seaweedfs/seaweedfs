@@ -16,7 +16,6 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -32,18 +31,10 @@ var metricSnapshotKey = []byte("idx_metric_snapshot")
 
 const metricSnapshotSize = 8 * 8
 
-// levelDbRows is a bare database, or the one of an open map.
-type levelDbRows interface {
-	Get(key []byte, ro *opt.ReadOptions) ([]byte, error)
-	Put(key, value []byte, wo *opt.WriteOptions) error
-	Delete(key []byte, wo *opt.WriteOptions) error
-}
-
 type LevelDbNeedleMap struct {
 	baseNeedleMapper
-	dbFileName string
-	// opened again after a write failed for lack of space
-	db            *leveldb_handle.DB
+	dbFileName    string
+	db            levelDbRows
 	ldbOpts       *opt.Options
 	ldbAccessLock sync.RWMutex
 	exitChan      chan bool
@@ -66,7 +57,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	// database holds every row.
 	var mm *mapMetric
 	var ok bool
-	if m.db, err = leveldb_handle.OpenFileUnrepaired(dbFileName, opts); err == nil {
+	if m.db, err = openReopeningLevelDb(dbFileName, opts); err == nil {
 		if mm, ok, err = takeMetricSnapshot(m.db, idxStat); !ok {
 			m.db.Close()
 		}
@@ -83,7 +74,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 		if mm, err = newNeedleMapMetricFromIndexFile(indexFile, version); err != nil {
 			return nil, err
 		}
-		if m.db, err = leveldb_handle.OpenFileUnrepaired(dbFileName, opts); err != nil {
+		if m.db, err = openReopeningLevelDb(dbFileName, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -586,8 +577,8 @@ func reloadLdb(m *LevelDbNeedleMap) (err error) {
 	return nil
 }
 
-func openOrRecoverLevelDb(dbFileName string, opts *opt.Options) (*leveldb_handle.DB, error) {
-	db, err := leveldb_handle.OpenFileUnrepaired(dbFileName, opts)
+func openOrRecoverLevelDb(dbFileName string, opts *opt.Options) (levelDbRows, error) {
+	db, err := openReopeningLevelDb(dbFileName, opts)
 	if !errors.IsCorrupted(err) {
 		return db, err
 	}
@@ -598,7 +589,7 @@ func openOrRecoverLevelDb(dbFileName string, opts *opt.Options) (*leveldb_handle
 	if err = recovered.Close(); err != nil {
 		return nil, err
 	}
-	return leveldb_handle.OpenFileUnrepaired(dbFileName, opts)
+	return openReopeningLevelDb(dbFileName, opts)
 }
 
 func unloadLdb(m *LevelDbNeedleMap) (err error) {
