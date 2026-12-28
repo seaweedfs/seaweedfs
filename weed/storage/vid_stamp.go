@@ -124,6 +124,7 @@ func (s *Store) saveVidStamps() {
 		}
 		writing++
 		location.vidStampWriting.Store(true)
+		location.vidStamp.Store("") // a write that fails may have replaced it
 		go func() {
 			err := writeVidStamp(location.Directory, stamp)
 			if err != nil {

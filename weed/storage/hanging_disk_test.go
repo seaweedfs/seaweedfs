@@ -74,6 +74,33 @@ func TestVidStampDoesNotWaitForADiskThatHangs(t *testing.T) {
 	}
 }
 
+// A stamp can be in place and its write still fail, when the directory does not
+// sync. The disk then does not have the stamp from before it.
+func TestVidStampIsWrittenAgainAfterAFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	store := newVidStampStore(t, dir)
+	defer store.Close()
+	store.UpdateLastSeenTopologyId("cluster-a")
+
+	// a directory in the way fails the write
+	blocked := filepath.Join(dir, vidStampFileName+".tmp")
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store.UpdateLastSeenTopologyId("cluster-b")
+	// what a write leaves that failed after the rename
+	if err := os.WriteFile(filepath.Join(dir, vidStampFileName), []byte(`{"topologyId":"cluster-b"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	store.UpdateLastSeenTopologyId("cluster-a")
+	if stamp, err := readVidStamp(dir); err != nil || stamp.TopologyId != "cluster-a" {
+		t.Errorf("stamp after a failed write: %+v, %v, want cluster-a", stamp, err)
+	}
+}
+
 // The first report to a master waits for the volumes being written, but not for
 // one on a disk that hangs: the server's other volumes are reported without it.
 func TestFirstReportLeavesOutAVolumeWhoseWriteHangs(t *testing.T) {

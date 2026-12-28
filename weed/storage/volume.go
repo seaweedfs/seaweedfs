@@ -553,19 +553,24 @@ func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
 	return snap.status, ok
 }
 
-// peekStatus is collectStatus without any wait: ok is false for a volume that a
-// write holds and whose status was not read yet.
-func (v *Volume) peekStatus() (status volumeStatus, ok bool) {
+// peekDatSize returns the size of the .dat without waiting for a write or the
+// disk: ok is false for a volume that a write holds and whose status was not
+// read yet.
+func (v *Volume) peekDatSize() (size uint64, ok bool) {
 	if v.dataFileAccessLock.TryRLock() {
-		snap, ok := v.readSnapshot()
-		return snap.status, ok
+		defer v.dataFileAccessLock.RUnlock()
+		if v.DataBackend == nil {
+			return 0, false
+		}
+		datSize, _, err := v.DataBackend.GetStat()
+		return uint64(datSize), err == nil
 	}
 	v.statusLock.Lock()
 	defer v.statusLock.Unlock()
 	if v.known == nil {
-		return status, false
+		return 0, false
 	}
-	return v.known.status, true
+	return uint64(v.known.status.datFileSize), true
 }
 
 // statusSnapshot is the status and disk footprint of a volume, read together
