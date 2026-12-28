@@ -1458,6 +1458,7 @@ async fn proxy_or_redirect_to_target(
     let mut candidates: Vec<&VolumeLocation> = locations
         .iter()
         .filter(|loc| !loc.url.contains(&state.self_url))
+        .filter(|loc| has_target_host(&state.outgoing_http_scheme, &loc.url))
         .collect();
 
     if candidates.is_empty() {
@@ -1478,6 +1479,15 @@ async fn proxy_or_redirect_to_target(
         ReadMode::Redirect => redirect_request(&info, target, &state.outgoing_http_scheme),
         ReadMode::Local => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// An empty or malformed peer location cannot be proxied to; skip it so the
+/// read falls back to another replica, or 404s when none is usable.
+fn has_target_host(scheme: &str, url: &str) -> bool {
+    normalize_outgoing_http_url(scheme, &to_http_address(url))
+        .ok()
+        .and_then(|u| reqwest::Url::parse(&u).ok())
+        .is_some_and(|u| u.host_str().is_some_and(|h| !h.is_empty()))
 }
 
 /// Hop-by-hop field names that must not be relayed: the fixed set plus every
@@ -8095,6 +8105,18 @@ pub(crate) mod tests {
             response.headers().get(header::LOCATION).unwrap(),
             "https://volume.internal:8080/3,01637037d6?collection=photos&readDeleted=true&proxied=true"
         );
+    }
+
+    /// Go's TestProxyReqToTargetServerSkipsInvalidLocation: only a location
+    /// with a host is a proxy or redirect target.
+    #[test]
+    fn test_has_target_host_skips_invalid_locations() {
+        assert!(has_target_host("http", "volume.internal:8080"));
+        assert!(has_target_host("https", "volume.internal:8080.18080"));
+        assert!(has_target_host("http", "http://[::1]:8080"));
+        assert!(!has_target_host("http", ""));
+        assert!(!has_target_host("http", "http://"));
+        assert!(!has_target_host("http", "http://[::1"));
     }
 
     /// Defensive coverage for peer-to-peer redirects: if a master ever returns
