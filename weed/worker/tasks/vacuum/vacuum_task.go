@@ -238,7 +238,7 @@ func (t *VacuumTask) checkOneVacuumEligibility(ctx context.Context, server strin
 				return fmt.Errorf("failed to check volume vacuum status: %v", err)
 			}
 			garbageRatio = resp.GarbageRatio
-			if resp.DiskSpaceLow || resp.CanDeleteMark {
+			if garbageRatio < t.garbageThreshold || resp.DiskSpaceLow || resp.CanDeleteMark {
 				return nil
 			}
 			status, err := client.VolumeStatus(checkCtx, &volume_server_pb.VolumeStatusRequest{

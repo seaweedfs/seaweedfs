@@ -2,6 +2,7 @@ package vacuum
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -22,16 +23,24 @@ import (
 type vacuumTestServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	readOnly, diskSpaceLow, canDeleteMark bool
+	belowThreshold, statusFails           bool
 
 	mu                        sync.Mutex
 	compacted, markedWritable bool
 }
 
 func (s *vacuumTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
-	return &volume_server_pb.VacuumVolumeCheckResponse{GarbageRatio: 0.5, DiskSpaceLow: s.diskSpaceLow, CanDeleteMark: s.canDeleteMark}, nil
+	ratio := 0.5
+	if s.belowThreshold {
+		ratio = 0.1
+	}
+	return &volume_server_pb.VacuumVolumeCheckResponse{GarbageRatio: ratio, DiskSpaceLow: s.diskSpaceLow, CanDeleteMark: s.canDeleteMark}, nil
 }
 
 func (s *vacuumTestServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	if s.statusFails {
+		return nil, errors.New("volume status failed")
+	}
 	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.readOnly}, nil
 }
 
@@ -100,6 +109,9 @@ func TestVacuumTaskMarksWritableOnlyWhenNoCopyIsReadOnly(t *testing.T) {
 	}{
 		{"writable peer", &vacuumTestServer{}, true},
 		{"read-only peer", &vacuumTestServer{readOnly: true}, false},
+		{"writable peer below the threshold", &vacuumTestServer{belowThreshold: true}, true},
+		{"read-only peer below the threshold", &vacuumTestServer{belowThreshold: true, readOnly: true}, false},
+		{"peer below the threshold that does not answer a status", &vacuumTestServer{belowThreshold: true, statusFails: true}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			writable := &vacuumTestServer{}
