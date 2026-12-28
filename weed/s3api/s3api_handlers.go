@@ -167,9 +167,10 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 		// A non-replayable fn that ran may have committed server-side; only a
 		// channel that never became ready proves nothing was sent.
 		if !replayable && fnRan {
-			// What the caller sends next goes to another filer.
-			if next := slices.Index(ordered, filer) + 1; next < len(ordered) {
-				s3a.filerClient.SwitchCurrentFiler(filer, ordered[next])
+			// What the caller sends next goes to another filer. A failed owner says
+			// nothing about the current filer, unless it is the same.
+			if next := slices.Index(ordered, filer) + 1; next < len(ordered) && (filer != preferred || filer == currentFiler) {
+				s3a.filerClient.SwitchCurrentFiler(currentFiler, ordered[next])
 			}
 			return err
 		}

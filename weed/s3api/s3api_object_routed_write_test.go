@@ -586,6 +586,42 @@ func TestObjectTxnNoReplayAfterSend(t *testing.T) {
 	}
 }
 
+// The next request after a lost answer goes to a filer that has not failed.
+func TestLostAnswerMovesTheCurrentFiler(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := fakeFilerAddress(lis)
+	lis.Close()
+	losing := startFakeFiler(t, &fakeTxnFiler{err: status.Error(codes.Unavailable, "response lost")})
+	good := startFakeFiler(t, &fakeTxnFiler{})
+	for name, tc := range map[string]struct {
+		filers    []pb.ServerAddress
+		preferred pb.ServerAddress
+		want      pb.ServerAddress
+	}{
+		"the current filer":               {[]pb.ServerAddress{losing, good}, "", good},
+		"the next one, the current down":  {[]pb.ServerAddress{down, losing, good}, "", good},
+		"the owner":                       {[]pb.ServerAddress{good, losing}, losing, good},
+		"the owner, also the current one": {[]pb.ServerAddress{losing, good}, losing, good},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a := newFailoverTestServer(t, tc.filers...)
+			err := s3a.withFilerClientFailover(context.Background(), tc.preferred, false, false, func(client filer_pb.SeaweedFilerClient) error {
+				_, err := client.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{})
+				return err
+			})
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("the call returned %v, want the lost answer", err)
+			}
+			if got := s3a.filerClient.GetCurrentFiler(); got != tc.want {
+				t.Errorf("the current filer is %s, want %s of %v", got, tc.want, tc.filers)
+			}
+		})
+	}
+}
+
 // A completed multipart upload commits in one transaction: the version file's
 // PUT, the metadata-only removal of .uploads/<id> (its chunks are the object's
 // chunks), and the latest-pointer recompute, in that order.
