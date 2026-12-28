@@ -745,8 +745,6 @@ func TestBalanceByDiskUsageDrainsAFullServerWithoutFreeSlots(t *testing.T) {
 	}
 }
 
-// makeByteNode builds a single-disk Node carrying physical disk bytes, for the
-// disk-fullness gate tests.
 // A server in maintenance mode takes no volume, and its empty slots do not hold
 // the other servers below an even split.
 func TestBalanceMovesNothingToAServerInMaintenance(t *testing.T) {
@@ -761,6 +759,8 @@ func TestBalanceMovesNothingToAServerInMaintenance(t *testing.T) {
 	assert.Equal(t, []int{0, 5, 5}, got, "volumes on maintenance, full, partial")
 }
 
+// makeByteNode builds a single-disk Node carrying physical disk bytes, for the
+// disk-fullness gate tests.
 func makeByteNode(id string, maxVolumeCount int64, totalBytes, freeBytes uint64, volumes []*master_pb.VolumeInformationMessage) *Node {
 	return &Node{
 		info: &master_pb.DataNodeInfo{
