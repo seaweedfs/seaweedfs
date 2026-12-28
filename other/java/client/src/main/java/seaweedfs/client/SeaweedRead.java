@@ -5,6 +5,7 @@ import org.apache.http.Header;
 import org.apache.http.HeaderElement;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpHeaders;
+import org.apache.http.HttpStatus;
 import org.apache.http.client.entity.GzipDecompressingEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
@@ -27,6 +28,11 @@ public class SeaweedRead {
     // returns bytesRead
     public static long read(FilerClient filerClient, List<VisibleInterval> visibleIntervals,
             final long position, final ByteBuffer buf, final long fileSize) throws IOException {
+        return read(filerClient, visibleIntervals, position, buf, fileSize, true);
+    }
+
+    static long read(FilerClient filerClient, List<VisibleInterval> visibleIntervals,
+            final long position, final ByteBuffer buf, final long fileSize, final boolean inOrder) throws IOException {
 
         int originalRemaining = buf.remaining();
         List<ChunkView> chunkViews = viewFromVisibles(visibleIntervals, position, originalRemaining);
@@ -44,7 +50,7 @@ public class SeaweedRead {
                 startOffset += gap;
             }
 
-            int len = readChunkView(filerClient, startOffset, buf, chunkView);
+            int len = readChunkView(filerClient, startOffset, buf, chunkView, inOrder);
 
             LOG.debug("read [{},{}) {} size {}", startOffset, startOffset + len, chunkView.fileId, chunkView.size);
 
@@ -95,18 +101,26 @@ public class SeaweedRead {
         return locations;
     }
 
-    private static int readChunkView(FilerClient filerClient, long startOffset, ByteBuffer buf, ChunkView chunkView)
-            throws IOException {
+    // For a read in order the whole chunk is fetched, and the cache has it for the reads that follow. For any other
+    // only the part that is asked for.
+    private static int readChunkView(FilerClient filerClient, long startOffset, ByteBuffer buf, ChunkView chunkView,
+            boolean inOrder) throws IOException {
 
+        int len = (int) chunkView.size - (int) (startOffset - chunkView.logicOffset);
+        int srcOffset = (int) (startOffset - chunkView.logicOffset + chunkView.offset);
         byte[] chunkData = chunkCache.getChunk(chunkView.fileId);
+
+        if (chunkData == null && !inOrder && !chunkView.isCompressed
+                && (chunkView.cipherKey == null || chunkView.cipherKey.length == 0)) {
+            buf.put(fetchChunkData(filerClient, chunkView, locate(filerClient, chunkView.fileId, false), srcOffset, len));
+            return len;
+        }
 
         if (chunkData == null) {
             chunkData = doFetchFullChunkData(filerClient, chunkView, locate(filerClient, chunkView.fileId, false));
             chunkCache.setChunk(chunkView.fileId, chunkData);
         }
 
-        int len = (int) chunkView.size - (int) (startOffset - chunkView.logicOffset);
-        int srcOffset = (int) (startOffset - chunkView.logicOffset + chunkView.offset);
         LOG.debug("readChunkView fid:{} chunkData.length:{} chunkView.offset:{} chunkView[{};{}) startOffset:{}",
                 chunkView.fileId, chunkData.length, chunkView.offset, chunkView.logicOffset,
                 chunkView.logicOffset + chunkView.size, startOffset);
@@ -137,6 +151,12 @@ public class SeaweedRead {
 
     public static byte[] doFetchFullChunkData(FilerClient filerClient, ChunkView chunkView,
             FilerProto.Locations locations) throws IOException {
+        return fetchChunkData(filerClient, chunkView, locations, 0, -1);
+    }
+
+    // fetches length bytes of the chunk from offset on, or all of it with a length of -1
+    private static byte[] fetchChunkData(FilerClient filerClient, ChunkView chunkView,
+            FilerProto.Locations locations, int offset, int length) throws IOException {
 
         byte[] data = null;
         IOException lastException = null;
@@ -145,7 +165,7 @@ public class SeaweedRead {
             for (FilerProto.Location location : locations.getLocationsList()) {
                 String url = filerClient.getChunkUrl(chunkView.fileId, location.getUrl(), location.getPublicUrl());
                 try {
-                    byte[] fetched = doFetchOneFullChunkData(filerClient, chunkView, url);
+                    byte[] fetched = doFetchOneChunkData(filerClient, chunkView, url, offset, length);
                     // An empty (or null) body for a chunk we are reading from is never
                     // valid; treat it as a transient failure so the retry loop tries
                     // another location and backs off, rather than caching an empty chunk.
@@ -191,11 +211,17 @@ public class SeaweedRead {
 
     }
 
-    private static byte[] doFetchOneFullChunkData(FilerClient filerClient, ChunkView chunkView, String url) throws IOException {
+    private static byte[] doFetchOneChunkData(FilerClient filerClient, ChunkView chunkView, String url,
+            int offset, int length) throws IOException {
 
         HttpGet request = new HttpGet(url);
 
-        request.setHeader(HttpHeaders.ACCEPT_ENCODING, "gzip");
+        if (length < 0) {
+            request.setHeader(HttpHeaders.ACCEPT_ENCODING, "gzip");
+        } else {
+            request.setHeader(HttpHeaders.ACCEPT_ENCODING, "identity");
+            request.setHeader(HttpHeaders.RANGE, "bytes=" + offset + "-" + (offset + length - 1));
+        }
 
         String authHeader = FilerSecurityContext.getBasicAuthHeaderValue();
         if (filerClient.isProxyChunkUrl(url)) {
@@ -231,6 +257,14 @@ public class SeaweedRead {
             }
 
             data = toByteArray(entity);
+            if (length >= 0) {
+                int from = status == HttpStatus.SC_PARTIAL_CONTENT ? 0 : offset;
+                if (data.length < from + length) {
+                    throw new IOException("chunk " + chunkView.fileId + " returned " + data.length + " bytes, need ["
+                            + from + "," + (from + length) + ")");
+                }
+                data = Arrays.copyOfRange(data, from, from + length);
+            }
 
             EntityUtils.consume(entity);
 
