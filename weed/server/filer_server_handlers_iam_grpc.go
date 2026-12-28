@@ -641,6 +641,9 @@ func (s *IamGrpcServer) GetServiceAccount(ctx context.Context, req *iam_pb.GetSe
 	}
 
 	sa, err := s.credentialManager.GetServiceAccount(ctx, req.Id)
+	if errors.Is(err, credential.ErrServiceAccountNotFound) {
+		return nil, status.Errorf(codes.NotFound, "service account %s not found", req.Id)
+	}
 	if err != nil {
 		glog.Errorf("Failed to get service account %s: %v", req.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to get service account: %v", err)

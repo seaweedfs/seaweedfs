@@ -4,6 +4,9 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/stretchr/testify/assert"
 )
 
 // parseLifecycle is a thin helper for tests; production code reads XML via
@@ -80,6 +83,31 @@ func TestLifecycleToCanonical_FilterTagAndSize(t *testing.T) {
 	}
 	if got.FilterSizeGreaterThan != 1024 || got.FilterSizeLessThan != 10485760 {
 		t.Fatalf("size: gt=%d lt=%d", got.FilterSizeGreaterThan, got.FilterSizeLessThan)
+	}
+}
+
+// ObjectSizeGreaterThan 0 excludes the empty objects, unlike no bound at all.
+func TestLifecycleToCanonical_SizeGreaterThanZero(t *testing.T) {
+	rule := func(filter string) *s3lifecycle.Rule {
+		return LifecycleToCanonical(parseLifecycle(t, `<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter>`+filter+`</Filter>
+<Expiration><Days>1</Days></Expiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>`))[0]
+	}
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	for filter, without := range map[string]string{
+		`<ObjectSizeGreaterThan>0</ObjectSizeGreaterThan>`:                                  ``,
+		`<And><Prefix>logs/</Prefix><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></And>`: `<Prefix>logs/</Prefix>`,
+	} {
+		got := rule(filter)
+		expires := func(info s3lifecycle.ObjectInfo, kind s3lifecycle.ActionKind) bool {
+			info.Key, info.ModTime = "logs/a", old
+			return s3lifecycle.EvaluateAction(got, kind, &info, now).Action != s3lifecycle.ActionNone
+		}
+		assert.False(t, expires(s3lifecycle.ObjectInfo{IsLatest: true}, s3lifecycle.ActionKindExpirationDays), "empty object, %s", filter)
+		assert.True(t, expires(s3lifecycle.ObjectInfo{IsLatest: true, Size: 1}, s3lifecycle.ActionKindExpirationDays), filter)
+		assert.True(t, expires(s3lifecycle.ObjectInfo{IsMPUInit: true}, s3lifecycle.ActionKindAbortMPU), "upload in progress, %s", filter)
+		assert.Equal(t, got, assertCanonicalRoundTrip(t, got), "the bound is written back")
+		assert.NotEqual(t, s3lifecycle.RuleHash(rule(without)), s3lifecycle.RuleHash(got), "the change takes effect")
 	}
 }
 

@@ -139,7 +139,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 
 		// Validate RecordValue structure only for schema-based messages
-		// Note: Only messages sent via ProduceRecordValue should be in RecordValue format
+		// Note: Only records framed with a schema should be in RecordValue format
 		// Regular Kafka messages and offset management messages are stored as raw bytes
 		if dataMessage.Value != nil {
 			record := &schema_pb.RecordValue{}

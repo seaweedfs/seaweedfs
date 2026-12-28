@@ -3,9 +3,11 @@ package protocol
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/crc32"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -369,12 +371,14 @@ done:
 			binary.BigEndian.PutUint64(highWaterMarkBytes, uint64(highWaterMark))
 			response = append(response, highWaterMarkBytes...)
 
-			// Fetch v4+ has last_stable_offset and log_start_offset
+			// Fetch v4+ has last_stable_offset and aborted_transactions, v5+ log_start_offset
 			if apiVersion >= 4 {
 				// Last stable offset (8 bytes) - same as high water mark for non-transactional
 				response = append(response, highWaterMarkBytes...)
 				// Log start offset (8 bytes) - 0 for simplicity
-				response = append(response, 0, 0, 0, 0, 0, 0, 0, 0)
+				if apiVersion >= 5 {
+					response = append(response, 0, 0, 0, 0, 0, 0, 0, 0)
+				}
 
 				// Aborted transactions count (4 bytes) = 0
 				response = append(response, 0, 0, 0, 0)
@@ -825,6 +829,11 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 	binary.BigEndian.PutUint32(recordCountBytes, uint32(len(smqRecords)))
 	batch = append(batch, recordCountBytes...)
 
+	// whether the topic's keys and values have a schema is asked once for the batch: a registry that
+	// does not answer costs its timeout each time
+	hasKeySchema := sync.OnceValue(func() bool { return h.hasKeySchema(topicName) })
+	hasValueSchema := sync.OnceValue(func() bool { return h.hasValueSchema(topicName) })
+
 	// Add individual records from SMQ records
 	for _, smqRecord := range smqRecords {
 		// Build individual record
@@ -843,7 +852,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey())
+		key := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), true, hasKeySchema)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -852,7 +861,7 @@ func (h *Handler) constructRecordBatchFromSMQ(topicName string, fetchOffset int6
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue())
+		value := h.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), false, hasValueSchema)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
@@ -929,10 +938,14 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 	// - topicName-key (for message keys)
 	// - topicName (direct topic name as subject)
 
-	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" {
-		return true
-	}
-	if len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
+	// a topic named like a subject counts as schematized even with none of its own; Fetch records its
+	// schemas for framing only and leaves its broker configuration alone
+	if len(topicName) > 6 && topicName[len(topicName)-6:] == "-value" ||
+		len(topicName) > 4 && topicName[len(topicName)-4:] == "-key" {
+		if h.schemaManager != nil {
+			h.recordLatestSchema(topicName, topicName+"-value", false)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
+		}
 		return true
 	}
 
@@ -944,6 +957,8 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 		if err == nil {
 			// Since we retrieved schema from registry, ensure topic config is updated
 			h.ensureTopicSchemaFromLatestSchema(topicName, latestSchemaValue)
+			h.recordLatestSchema(topicName, topicName+"-value", false)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 			return true
 		}
 
@@ -952,6 +967,7 @@ func (h *Handler) matchesSchemaRegistryConvention(topicName string) bool {
 		if err == nil {
 			// Since we retrieved key schema from registry, ensure topic config is updated
 			h.ensureTopicKeySchemaFromLatestSchema(topicName, latestSchemaKey)
+			h.recordLatestSchema(topicName, topicName+"-key", true)
 			return true
 		}
 	}
@@ -981,6 +997,51 @@ func (h *Handler) ensureTopicSchemaFromLatestSchema(topicName string, latestSche
 	h.ensureTopicSchemaFromRegistryCache(topicName, cachedSchema)
 }
 
+// recordLatestSchema records the latest schema of subject as the schema of a topic's values, or keys,
+// when none is recorded yet: without it Fetch returns them as JSON, as it did after a restart
+func (h *Handler) recordLatestSchema(topicName, subject string, isKey bool) {
+	recorded := func() bool {
+		config := h.topicSchemaConfigs[topicName]
+		if isKey {
+			return config != nil && config.HasKeySchema
+		}
+		return config != nil && config.ValueSchemaID != 0
+	}
+	h.topicSchemaConfigMu.RLock()
+	known := recorded()
+	h.topicSchemaConfigMu.RUnlock()
+	if known {
+		return
+	}
+	latestSubject, err := h.schemaManager.GetLatestSchema(subject)
+	if err != nil {
+		return
+	}
+	latest, err := h.schemaManager.GetSchemaByID(latestSubject.LatestID)
+	if err != nil {
+		return
+	}
+
+	h.topicSchemaConfigMu.Lock()
+	defer h.topicSchemaConfigMu.Unlock()
+	// a produce may have recorded the schema it used during the lookup
+	if recorded() {
+		return
+	}
+	if h.topicSchemaConfigs == nil {
+		h.topicSchemaConfigs = make(map[string]*TopicSchemaConfig)
+	}
+	if h.topicSchemaConfigs[topicName] == nil {
+		h.topicSchemaConfigs[topicName] = &TopicSchemaConfig{}
+	}
+	config := h.topicSchemaConfigs[topicName]
+	if isKey {
+		config.KeySchemaID, config.KeySchemaFormat, config.HasKeySchema, config.keyFromRegistry = latest.ID, latest.Format, true, true
+		return
+	}
+	config.ValueSchemaID, config.ValueSchemaFormat, config.valueFromRegistry = latest.ID, latest.Format, true
+}
+
 // ensureTopicKeySchemaFromLatestSchema ensures topic configuration is updated when key schema is retrieved
 func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestSchema *schema.CachedSubject) {
 	if latestSchema == nil {
@@ -1003,7 +1064,7 @@ func (h *Handler) ensureTopicKeySchemaFromLatestSchema(topicName string, latestS
 }
 
 // decodeRecordValueToKafkaMessage decodes a RecordValue back to the original Kafka message bytes
-func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte) []byte {
+func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueBytes []byte, isKey bool, hasSchema func() bool) []byte {
 	if recordValueBytes == nil {
 		return nil
 	}
@@ -1038,16 +1099,53 @@ func (h *Handler) decodeRecordValueToKafkaMessage(topicName string, recordValueB
 		return recordValueBytes
 	}
 
+	// protobuf of the client's own can parse as a record with unset values, such as one whose
+	// first field is a message; only a topic with a schema has stored nulls
+	if hasUnsetValue(recordValue) && !hasSchema() {
+		return recordValueBytes
+	}
+
 	// If schema management is enabled, re-encode the RecordValue to Confluent format
 	if h.IsSchemaEnabled() {
-		if encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue); err == nil {
+		encodedMsg, err := h.encodeRecordValueToConfluentFormat(topicName, recordValue, isKey)
+		if err == nil {
 			return encodedMsg
-		} else {
 		}
+		glog.V(2).Infof("fetch %s: returning a stored record as JSON: %v", topicName, err)
 	}
 
 	// Fallback: convert RecordValue to JSON
 	return h.recordValueToJSON(recordValue)
+}
+
+// hasUnsetValue reports whether a field of the record has no value, which is how a null is stored
+func hasUnsetValue(recordValue *schema_pb.RecordValue) bool {
+	for _, value := range recordValue.Fields {
+		if value.GetKind() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// hasValueSchema reports whether the topic's values have a schema: one a produce recorded, or one
+// registered for the topic
+func (h *Handler) hasValueSchema(topicName string) bool {
+	if config, err := h.getTopicSchemaConfig(topicName); err == nil && config.ValueSchemaID != 0 {
+		return true
+	}
+	_, err := h.schemaManager.GetLatestSchema(topicName + "-value")
+	return err == nil
+}
+
+// hasKeySchema reports whether the topic's keys have a schema: one a produce recorded, or one
+// registered for the topic
+func (h *Handler) hasKeySchema(topicName string) bool {
+	if config, err := h.getTopicSchemaConfig(topicName); err == nil && config.HasKeySchema {
+		return true
+	}
+	_, err := h.schemaManager.GetLatestSchema(topicName + "-key")
+	return err == nil
 }
 
 // isValidRecordValue checks if a RecordValue looks like a real RecordValue or garbage from random bytes
@@ -1072,8 +1170,8 @@ func (h *Handler) isValidRecordValue(recordValue *schema_pb.RecordValue, origina
 			return false
 		}
 
-		// Field value should not be nil
-		if fieldValue == nil || fieldValue.Kind == nil {
+		// Field value should not be nil; one with no kind set is a null
+		if fieldValue == nil {
 			return false
 		}
 	}
@@ -1105,7 +1203,7 @@ func (h *Handler) isValidRecordValue(recordValue *schema_pb.RecordValue, origina
 }
 
 // encodeRecordValueToConfluentFormat re-encodes a RecordValue back to Confluent format
-func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordValue *schema_pb.RecordValue) ([]byte, error) {
+func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordValue *schema_pb.RecordValue, isKey bool) ([]byte, error) {
 	if recordValue == nil {
 		return nil, fmt.Errorf("RecordValue is nil")
 	}
@@ -1115,9 +1213,16 @@ func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordVal
 	if err != nil {
 		return nil, fmt.Errorf("failed to get topic schema config: %w", err)
 	}
+	schemaID, schemaFormat := schemaConfig.ValueSchemaID, schemaConfig.ValueSchemaFormat
+	if isKey {
+		if !schemaConfig.HasKeySchema {
+			return nil, fmt.Errorf("no key schema recorded for topic %s", topicName)
+		}
+		schemaID, schemaFormat = schemaConfig.KeySchemaID, schemaConfig.KeySchemaFormat
+	}
 
 	// Use schema manager to encode RecordValue back to original format
-	encodedBytes, err := h.schemaManager.EncodeMessage(recordValue, schemaConfig.ValueSchemaID, schemaConfig.ValueSchemaFormat)
+	encodedBytes, err := h.schemaManager.EncodeMessage(recordValue, schemaID, schemaFormat)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode RecordValue: %w", err)
 	}
@@ -1139,7 +1244,8 @@ func (h *Handler) getTopicSchemaConfig(topicName string) (*TopicSchemaConfig, er
 		return nil, fmt.Errorf("no schema configuration found for topic: %s", topicName)
 	}
 
-	return config, nil
+	snapshot := *config
+	return &snapshot, nil
 }
 
 // recordValueToJSON converts a RecordValue to JSON bytes (fallback)
@@ -1157,13 +1263,16 @@ func (h *Handler) recordValueToJSON(recordValue *schema_pb.RecordValue) []byte {
 		}
 		first = false
 
-		jsonStr += fmt.Sprintf(`"%s":`, fieldName)
+		name, _ := json.Marshal(fieldName)
+		jsonStr += string(name) + ":"
 
 		switch v := fieldValue.Kind.(type) {
 		case *schema_pb.Value_StringValue:
-			jsonStr += fmt.Sprintf(`"%s"`, v.StringValue)
+			quoted, _ := json.Marshal(v.StringValue)
+			jsonStr += string(quoted)
 		case *schema_pb.Value_BytesValue:
-			jsonStr += fmt.Sprintf(`"%s"`, string(v.BytesValue))
+			quoted, _ := json.Marshal(string(v.BytesValue))
+			jsonStr += string(quoted)
 		case *schema_pb.Value_Int32Value:
 			jsonStr += fmt.Sprintf(`%d`, v.Int32Value)
 		case *schema_pb.Value_Int64Value:

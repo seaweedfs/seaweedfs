@@ -232,8 +232,8 @@ func (w *putOutcomeWriter) WriteHeader(code int) {
 		code, w.noContent = http.StatusPreconditionFailed, true
 	}
 	// the X-OC-Mtime was applied when the entry was created or its content
-	// committed
-	if code == http.StatusCreated && w.outcome.mtime > 0 {
+	// committed; a COPY over an existing file answers 204
+	if (code == http.StatusCreated || code == http.StatusNoContent) && w.outcome.mtime > 0 {
 		w.Header().Set("X-OC-Mtime", "accepted")
 	}
 	if code == http.StatusCreated && w.outcome.committed {
@@ -549,14 +549,22 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			// file, as curl -C - sends, is an ordinary PUT
 			if cr := r.Header.Get("Content-Range"); cr != "" {
 				size := r.ContentLength
-				if size < 0 { // a chunked body has no length to compare with
+				chunked := size < 0
+				if chunked { // a chunked body has no length to compare with
 					_, total, _ := strings.Cut(cr, "/")
-					size, _ = strconv.ParseInt(total, 10, 64)
-					r.Body = &sizedBody{ReadCloser: r.Body, left: size}
+					var err error
+					size, err = strconv.ParseInt(total, 10, 64)
+					if err != nil {
+						http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
+						return
+					}
 				}
-				if cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
+				if size < 0 || cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
 					http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
 					return
+				}
+				if chunked {
+					r.Body = &sizedBody{ReadCloser: r.Body, left: size}
 				}
 			}
 			outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime"))
@@ -683,10 +691,17 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// PUT replaces one, and an existing file destination stays until
 		// Close commits the copy
 		if r.Method == "COPY" {
-			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{
+			outcome := &putOutcome{
 				copying:     true,
 				noOverwrite: r.Header.Get("Overwrite") == "F",
-			}))
+			}
+			// ownCloud clients send the source file's mtime for the copy
+			if !fi.IsDir() {
+				if outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime")); outcome.mtime > 0 {
+					w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
+				}
+			}
+			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
 			next = h.moveHandler(r)
 		}
 	}
@@ -1468,9 +1483,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				if byCreate {
 					if f.createdEntry {
 						// the placeholder's inode stays with it, even when
-						// it was moved away meanwhile: the filer derives a
-						// new one from the path and a later Crtime, and an
-						// entry still at the path keeps its own
+						// it was moved away meanwhile: the filer gives a
+						// new one, and an entry still at the path keeps
+						// its own
 						f.entry.Attributes.Inode = 0
 						f.entry.Attributes.Crtime = max(time.Now().Unix(), f.entry.Attributes.Crtime+1)
 					}
@@ -1925,6 +1940,10 @@ func (f *WebDavFile) Stat() (os.FileInfo, error) {
 	fi, err := f.fs.stat(f.requestContext(), f.name)
 	if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
 		outcome.sourceIsDir = fi.IsDir()
+		// the X-OC-Mtime of a COPY is for the file it was sent with
+		if outcome.copying && fi.IsDir() {
+			outcome.mtime = 0
+		}
 	}
 	return fi, err
 }

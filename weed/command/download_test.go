@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -39,6 +41,10 @@ func (m *lookupMaster) LookupVolume(ctx context.Context, req *master_pb.LookupVo
 }
 
 func TestRunDownload(t *testing.T) {
+	// with jwt.signing.read set, the volume server wants a token for the file id
+	security.SetVolumeReadTokenProvider(func(_ context.Context, fid string) string { return "read " + fid })
+	t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
+
 	for _, tc := range []struct {
 		name       string
 		fid        string
@@ -52,6 +58,7 @@ func TestRunDownload(t *testing.T) {
 		{name: "found", fid: "31,01deadbeef", status: http.StatusOK, body: "new content", want: "new content"},
 		{name: "not found", fid: "32,01deadbeef", status: http.StatusNotFound, want: "earlier download", errIs: util_http.ErrNotFound, errText: "404 Not Found", exitStatus: 1},
 		{name: "server error", fid: "33,01deadbeef", status: http.StatusInternalServerError, body: "read error", want: "earlier download", errText: "500 Internal Server Error", exitStatus: 1},
+		{name: "count suffix", fid: "34,01deadbeef_1", status: http.StatusOK, body: "second", want: "second"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// a volume of its own: volume locations are cached across cases and runs
@@ -62,6 +69,11 @@ func TestRunDownload(t *testing.T) {
 			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				require.Equal(t, tc.fid, path.Base(r.URL.Path))
+				baseId, _, _ := strings.Cut(tc.fid, "_")
+				if r.Header.Get("Authorization") != security.BearerPrefix+"read "+baseId {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))
 			}))
@@ -103,6 +115,66 @@ func TestRunDownload(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, string(got))
 			require.Equal(t, tc.exitStatus, CommandExitStatus())
+		})
+	}
+}
+
+func TestReadJwtSignsBaseFileId(t *testing.T) {
+	security.SetVolumeReadTokenProvider(func(_ context.Context, fid string) string { return fid })
+	t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
+	for fid, want := range map[string]string{
+		"3,01637037d6":       "3,01637037d6",
+		"3,01637037d6_1":     "3,01637037d6",
+		"3,01637037d6.jpg":   "3,01637037d6",
+		"3,01637037d6_1.jpg": "3,01637037d6",
+	} {
+		require.Equal(t, want, readJwt(fid), fid)
+	}
+}
+
+func TestDownloadKeepsFileInSaveDir(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fid    string
+		served string
+		saveAs string
+	}{
+		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "escaped.txt"},
+		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "escaped.txt"},
+		{name: "dot dot", fid: "53,01deadbeef", served: "..", saveAs: "53,01deadbeef"},
+		{name: "plain name", fid: "54,01deadbeef", served: "photo.jpg", saveAs: "photo.jpg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vid, _, _ := strings.Cut(tc.fid, ",")
+			operation.InvalidateVolumeIdLocationCache(vid)
+			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
+			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": tc.served}))
+				w.Write([]byte("content"))
+			}))
+			defer volumeServer.Close()
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			grpcServer := grpc.NewServer()
+			master_pb.RegisterSeaweedServer(grpcServer, &lookupMaster{volumeServer: strings.TrimPrefix(volumeServer.URL, "http://")})
+			go grpcServer.Serve(listener)
+			defer grpcServer.Stop()
+			master := pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "save")
+			require.NoError(t, os.Mkdir(dir, 0755))
+
+			require.NoError(t, downloadToFile(func(context.Context) pb.ServerAddress { return master },
+				grpc.WithTransportCredentials(insecure.NewCredentials()), tc.fid, dir))
+
+			got, err := os.ReadFile(filepath.Join(dir, tc.saveAs))
+			require.NoError(t, err)
+			require.Equal(t, "content", string(got))
+			entries, err := os.ReadDir(parent)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "files written outside the save dir")
 		})
 	}
 }

@@ -2648,7 +2648,8 @@
           "refId": "A"
         }
       ],
-      "title": "S3 Bucket Object Count",
+      "description": "The S3 gateway samples the Master collection's FileCount every minute. This can exceed the number of keys returned by ListObjectsV2. A large object can count as several chunks, and old records from overwrites or deletes can count until vacuum reclaims them.",
+      "title": "S3 Bucket Storage Record Count (Master FileCount)",
       "type": "timeseries"
     }
   ],

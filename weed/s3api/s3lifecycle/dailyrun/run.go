@@ -812,6 +812,11 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			skippedAny = true
 			continue
 		}
+		// A Days rule removes an expired object delete marker as one: the
+		// gateway would expire it like an object as EXPIRATION_DAYS.
+		if m.Result.Action == s3lifecycle.ActionExpireDeleteMarker {
+			m.Key.ActionKind = s3lifecycle.ActionKindExpiredDeleteMarker
+		}
 		resp, dispatchErr := dispatchWithRetry(ctx, cfg.Client, cfg.Limiter, m, cfg.DeleteTimeout)
 		if dispatchErr != nil {
 			glog.V(1).Infof("daily_run: transport error on %s/%s %s: %v",

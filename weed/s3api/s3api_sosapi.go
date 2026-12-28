@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
@@ -193,6 +194,8 @@ func (s3a *S3ApiServer) getCapacityInfo(ctx context.Context, bucket string) (cap
 // collectBucketUsageFromTopology sums up the size of all volumes belonging to the specified collection.
 func collectBucketUsageFromTopology(t *master_pb.TopologyInfo, collectionName string) (used int64) {
 	seenVolumes := make(map[uint32]bool)
+	ecVolumes := make(map[uint32]*erasure_coding.ShardsInfo)
+	ecDataShards := make(map[uint32]int)
 	for _, dc := range t.DataCenterInfos {
 		for _, r := range dc.RackInfos {
 			for _, dn := range r.DataNodeInfos {
@@ -205,8 +208,35 @@ func collectBucketUsageFromTopology(t *master_pb.TopologyInfo, collectionName st
 							}
 						}
 					}
+					for _, ec := range disk.EcShardInfos {
+						if ec.Collection != collectionName {
+							continue
+						}
+						shards := erasure_coding.ShardsInfoFromVolumeEcShardInformationMessage(ec)
+						existing := ecVolumes[ec.Id]
+						if existing == nil {
+							ecVolumes[ec.Id] = shards
+							ecDataShards[ec.Id] = erasure_coding.EcShardsVolumeDataShards(ec)
+							continue
+						}
+						// A replica may report a shard before its size is known.
+						for _, shard := range shards.AsSlice() {
+							if shard.Size != 0 {
+								existing.Set(shard)
+							}
+						}
+					}
 				}
 			}
+		}
+	}
+	// During encoding the regular volume may still be listed on another node.
+	for id, shards := range ecVolumes {
+		if !seenVolumes[id] {
+			used += erasure_coding.EcShardsDataSize(&master_pb.VolumeEcShardInformationMessage{
+				EcIndexBits: shards.Bitmap(),
+				ShardSizes:  shards.SizesInt64(),
+			}, ecDataShards[id])
 		}
 	}
 	return

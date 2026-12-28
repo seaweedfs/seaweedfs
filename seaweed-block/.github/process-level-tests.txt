@@ -159,6 +159,7 @@ TestBlock12Named_TheEntryBeforeTheOpeningIsAcceptedRefuses
 # Checkpoint (cut) and the store away.
 TestProcedureCrashDuringACut
 TestProcedureStoreDownDuringACut
+TestProcedureKillDuringPlainDetachThenCompleteHandoff
 TestBlock12Named_StoreAwayInACheckpointAndBack
 TestBlock12Named_P24_StoreAwayPastTheTimer
 TestBlock12Named_P24_HeldCutControl

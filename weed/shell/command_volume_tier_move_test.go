@@ -133,6 +133,27 @@ func TestTierMoveCompletionReconcilesOnlyIntoTheCopiesItKeeps(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A server in maintenance mode refuses to make its replica writable again, and
+// completing the move would delete the old replicas.
+func TestTierMoveCompletionKeepsNoReplicaOnAServerInMaintenance(t *testing.T) {
+	m, a, c := nodeWithId("ssd-m", "10.0.0.1:8080"), nodeWithId("ssd-a", "10.0.0.2:8080"), nodeWithId("hdd-c", "10.0.0.3:8080")
+	m.Maintenance = true
+	replicas := []*VolumeReplica{withReplication(t, replicaOn(m, "r1", "ssd"), "010"), withReplication(t, replicaOn(a, "r2", "ssd"), "010"), withReplication(t, replicaOn(c, "r3", "hdd"), "010")}
+
+	onTarget, _ := replicasOnTargetTier(replicas, types.SsdType, "")
+	require.Len(t, onTarget, 2)
+
+	_, err := keptOnCompletion(onTarget[0], onTarget, replicas, "000")
+	require.ErrorContains(t, err, "ssd-m is on a server in maintenance mode")
+
+	kept, err := keptOnCompletion(onTarget[1], onTarget, replicas, "000")
+	require.NoError(t, err)
+	assert.Equal(t, onTarget[1:], kept)
+
+	_, err = keptOnCompletion(onTarget[1], onTarget, replicas, "")
+	require.ErrorContains(t, err, "ssd-m is on a server in maintenance mode")
+}
+
 func TestLocationUrlsAreSortedForComparison(t *testing.T) {
 	a, b := nodeWithId("hot-a", "10.0.0.1:8080"), nodeWithId("hot-b", "10.0.0.4:8080")
 	assert.Equal(t, locationUrls([]wdclient.Location{listedAt(a), listedAt(b)}), locationUrls([]wdclient.Location{listedAt(b), listedAt(a)}))
@@ -435,6 +456,38 @@ func coldNode(id string, freeSlots int64) *master_pb.DataNodeInfo {
 	return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{
 		"cold": {Type: "cold", VolumeCount: 100 - freeSlots, MaxVolumeCount: 100},
 	}}
+}
+
+func TestTierMoveFailsWhenEveryTargetIsInMaintenance(t *testing.T) {
+	cold := coldNode("a", 10)
+	cold.Maintenance = true
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		Id: "dc1", RackInfos: []*master_pb.RackInfo{{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{cold}}},
+	}}}
+
+	opts := TierMoveOptions{ToDiskType: types.ToDiskType("cold")}
+	_, err := MoveVolumesToTier(context.Background(), nil, io.Discard, topo, []needle.VolumeId{7}, opts)
+	require.ErrorContains(t, err, "is in maintenance mode")
+
+	// with nothing to move there is nothing to fail
+	moved, err := MoveVolumesToTier(context.Background(), nil, io.Discard, topo, nil, opts)
+	require.NoError(t, err)
+	assert.Empty(t, moved)
+}
+
+// doVolumeTierMove takes the first destination in this order with a free slot.
+func TestTierMoveDestinationIsNotAServerInMaintenance(t *testing.T) {
+	maintenance, other := coldNode("a", 90), coldNode("b", 5)
+	maintenance.Maintenance = true
+	cold := types.ToDiskType("cold")
+	locations := []location{newLocation("dc1", "r1", maintenance), newLocation("dc1", "r1", other)}
+
+	keepDataNodesSorted(locations, cold)
+	fn := capacityByFreeVolumeCount(cold)
+	i := slices.IndexFunc(locations, func(l location) bool { return fn(l.dataNode) > 0 })
+	require.NotEqual(t, -1, i)
+	assert.Equal(t, "b", locations[i].dataNode.Id)
+	assert.Zero(t, fn(maintenance))
 }
 
 func TestTierMoveExtraReplicaLeavesRoomForTheLastCopy(t *testing.T) {

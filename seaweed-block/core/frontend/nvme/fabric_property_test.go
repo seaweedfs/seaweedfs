@@ -7,7 +7,7 @@
 //   - CC.EN flip is deterministic — next PropertyGet(CSTS) sees
 //     RDY=1. Pins QA constraint #3 (<1s upper bound).
 //   - Read-only writes + size/offset mismatches return
-//     InvalidParameters.
+//     Invalid Field in Command.
 package nvme_test
 
 import (

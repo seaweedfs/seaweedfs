@@ -15,7 +15,7 @@ const nfsExportForgottenInodes = 1 << 16
 
 type InodeToPath struct {
 	sync.RWMutex
-	nextInodeId     uint64
+	inodes          util.InodeRun
 	forgotten       *lru.Cache[uint64, util.FullPath]
 	forgottenInodes map[util.FullPath]uint64
 	cacheMetaTtlSec time.Duration
@@ -232,11 +232,12 @@ func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath, fileIn
 }
 
 // RememberForgotten retains path as that of a forgotten inode, one an earlier
-// mount handed out, unless the table already knows the inode or the path.
-func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
+// mount handed out, unless the table already knows the inode or the path. An
+// inode still retained at stale, a name it was renamed away from, moves to path.
+func (i *InodeToPath) RememberForgotten(inode uint64, path, stale util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
-	if i.forgotten == nil || i.forgotten.Contains(inode) {
+	if i.forgotten == nil {
 		return
 	}
 	if _, live := i.inode2path[inode]; live {
@@ -244,6 +245,17 @@ func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
 	}
 	if _, taken := i.forgottenInodes[path]; taken {
 		return
+	}
+	if _, held := i.path2inode[path]; held {
+		return
+	}
+	if retained, found := i.forgotten.Peek(inode); found {
+		if retained != stale {
+			return
+		}
+		if i.forgottenInodes[stale] == inode {
+			delete(i.forgottenInodes, stale)
+		}
 	}
 	i.forgotten.Add(inode, path)
 	i.forgottenInodes[path] = inode
@@ -401,22 +413,17 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-// AllocateInode picks the inode number of a file about to be created at path.
-// It is stored with the file, and mounts tell files apart by it, so createdNs
-// is the time in nanoseconds: a number that came from the second would be given
-// again to a file created at the path within that second, on another mount or
-// once this one no longer holds the first.
-func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
-	if path == "/" {
-		return 1
+// AllocateInode picks the inode number of a file about to be created. It is
+// stored with the file, and mounts tell files apart by it.
+func (i *InodeToPath) AllocateInode() uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	for {
+		inode := i.inodes.Next()
+		if _, found := i.inode2path[inode]; !found {
+			return inode
+		}
 	}
-	i.Lock()
-	defer i.Unlock()
-	inode := path.AsInode(createdNs)
-	for _, found := i.inode2path[inode]; found; inode++ {
-		_, found = i.inode2path[inode+1]
-	}
-	return inode
 }
 
 func (i *InodeToPath) GetInode(path util.FullPath) (uint64, bool) {

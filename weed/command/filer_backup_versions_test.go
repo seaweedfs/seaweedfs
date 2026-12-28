@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/stretchr/testify/require"
@@ -86,6 +87,9 @@ func (s *recordSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bo
 	return nil
 }
 func (s *recordSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	if sseType, _ := s3_sse.DetectSSEType(entry); sseType == filer_pb.SSEType_SSE_C {
+		return s3_sse.ErrSSECNotDecryptable
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.created[key] = entry
@@ -449,6 +453,66 @@ func TestFlattenRenameLeavesCreateForGenericPath(t *testing.T) {
 	require.Nil(t, resp.EventNotification.OldEntry)
 	require.NotNil(t, resp.EventNotification.NewEntry)
 	require.Same(t, version, rs.created["/b/a"])
+	require.Empty(t, rs.deleted)
+}
+
+// An SSE-C version that cannot be copied is skipped alone: the rename's new
+// key is still left for the generic path.
+func TestFlattenRenameSkipsOnlyTheSSECVersion(t *testing.T) {
+	f, rs := newFlattener(map[string]*filer_pb.Entry{
+		"/buckets/b/a.versions": {
+			Name:        "a.versions",
+			IsDirectory: true,
+			Extended:    map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_2")},
+		},
+		"/buckets/b/a.versions/v_2": {Name: "v_2", Content: []byte("ciphertext"),
+			Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}},
+	})
+
+	resp := event("/buckets/b", "/buckets/b", &filer_pb.Entry{Name: "a"}, &filer_pb.Entry{Name: "b"})
+	handled, err := f.process(resp)
+	require.NoError(t, err)
+	require.False(t, handled)
+	require.Nil(t, resp.EventNotification.OldEntry)
+	require.NotNil(t, resp.EventNotification.NewEntry)
+	require.Empty(t, rs.created)
+}
+
+// A renamed .versions folder whose latest version is SSE-C keeps the old key,
+// as a rename does when its new name cannot be written.
+func TestFlattenVersionsRenameKeepsOldKeyForSSEC(t *testing.T) {
+	f, rs := newFlattener(map[string]*filer_pb.Entry{
+		"/buckets/b/c.versions/v_2": {Name: "v_2", Content: []byte("ciphertext"),
+			Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}},
+	})
+	pointer := map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_2")}
+	resp := event("/buckets/b", "/buckets/b",
+		&filer_pb.Entry{Name: "a.versions", IsDirectory: true, Extended: pointer},
+		&filer_pb.Entry{Name: "c.versions", IsDirectory: true, Extended: pointer})
+	handled, err := f.process(resp)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Empty(t, rs.created)
+	require.Empty(t, rs.deleted)
+}
+
+// A rename onto a key whose latest version is SSE-C keeps the old key.
+func TestFlattenRenameKeepsOldKeyWhenNewIsSSEC(t *testing.T) {
+	f, rs := newFlattener(map[string]*filer_pb.Entry{
+		"/buckets/b/b.versions": {
+			Name:        "b.versions",
+			IsDirectory: true,
+			Extended:    map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_2")},
+		},
+		"/buckets/b/b.versions/v_2": {Name: "v_2", Content: []byte("ciphertext"),
+			Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}},
+	})
+
+	resp := event("/buckets/b", "/buckets/b", &filer_pb.Entry{Name: "a"}, &filer_pb.Entry{Name: "b"})
+	handled, err := f.process(resp)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Empty(t, rs.created)
 	require.Empty(t, rs.deleted)
 }
 

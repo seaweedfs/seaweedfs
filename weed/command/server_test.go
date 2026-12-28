@@ -3,8 +3,11 @@ package command
 import (
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 )
 
 func TestServerFilerDisableHttpFlag(t *testing.T) {
@@ -26,6 +29,23 @@ func TestServerGatewayDataCenterFlags(t *testing.T) {
 		if flag.DefValue != "" {
 			t.Fatalf("-%s default = %q, want empty", name, flag.DefValue)
 		}
+	}
+}
+
+// weed filer, weed server and weed mini run the gateway of weed s3. They take
+// its options as -s3.*, or share one of their own.
+func TestS3OptionsOfCommandsThatRunTheGateway(t *testing.T) {
+	setByTheCommand := map[string]bool{"filer": true, "localFilerSocket": true}
+	for _, command := range []*Command{cmdFiler, cmdServer, cmdMini} {
+		cmdS3.Flag.VisitAll(func(f *flag.Flag) {
+			if setByTheCommand[f.Name] || strings.HasPrefix(f.Usage, "deprecated") {
+				return
+			}
+			if command.Flag.Lookup("s3."+f.Name) != nil || command.Flag.Lookup(f.Name) != nil {
+				return
+			}
+			t.Errorf("weed %s does not take -s3.%s", command.Name(), f.Name)
+		})
 	}
 }
 

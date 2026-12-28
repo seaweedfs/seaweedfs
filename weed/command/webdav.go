@@ -83,7 +83,7 @@ func runWebDav(cmd *Command, args []string) bool {
 	webDavStandaloneOptions.resolvePaths()
 	util.LoadSecurityConfiguration()
 
-	listenAddress := fmt.Sprintf("%s:%d", *webDavStandaloneOptions.ipBind, *webDavStandaloneOptions.port)
+	listenAddress := util.JoinHostPort(*webDavStandaloneOptions.ipBind, *webDavStandaloneOptions.port)
 	glog.V(0).Infof("Starting Seaweed WebDav Server %s at %s", version.Version(), listenAddress)
 
 	return webDavStandaloneOptions.startWebDav()
@@ -120,7 +120,7 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	basicAuth := webDavBasicAuth()
 	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
-		glog.Warningf("WebDAV has no authentication: anyone who can reach %s:%d can read, write and delete under %s. Set [webdav.basic_auth] in security.toml.", *wo.ipBind, *wo.port, *wo.filerRootPath)
+		glog.Warningf("WebDAV has no authentication: anyone who can reach %s can read, write and delete under %s. Set [webdav.basic_auth] in security.toml.", util.JoinHostPort(*wo.ipBind, *wo.port), *wo.filerRootPath)
 	}
 
 	// detect current user
@@ -186,7 +186,7 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	idleTimeout := idleTimeoutSeconds(wo.idleTimeout)
 
-	listenAddress := fmt.Sprintf("%s:%d", *wo.ipBind, *wo.port)
+	listenAddress := util.JoinHostPort(*wo.ipBind, *wo.port)
 	webDavListener, err := util.NewListener(listenAddress, idleTimeout)
 	if err != nil {
 		glog.Fatalf("WebDav Server listener on %s error: %v", listenAddress, err)

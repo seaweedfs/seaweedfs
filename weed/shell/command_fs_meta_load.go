@@ -56,21 +56,18 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 		return nil
 	}
 
-	if len(args) == 0 {
-		fmt.Fprintf(writer, "missing a metadata file\n")
-		return nil
-	}
-
-	fileName := util.ResolvePath(args[len(args)-1])
-
 	metaLoadCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	c.dirPrefix = metaLoadCommand.String("dirPrefix", "", "load entries only with directories matching prefix")
 	concurrency := metaLoadCommand.Int("concurrency", 1, "number of parallel meta load to filer")
 	verbose := metaLoadCommand.Bool("v", true, "verbose mode")
 	remoteOnly := metaLoadCommand.Bool("remoteOnly", false, "load files that a remote mount holds in full without their local chunks")
-	if err = metaLoadCommand.Parse(args[0 : len(args)-1]); err != nil {
+	if err = metaLoadCommand.Parse(args); err != nil {
 		return err
 	}
+	if metaLoadCommand.NArg() == 0 {
+		return fmt.Errorf("missing a metadata file")
+	}
+	fileName := util.ResolvePath(metaLoadCommand.Arg(metaLoadCommand.NArg() - 1))
 
 	var mounts *remote_pb.RemoteStorageMapping
 	if *remoteOnly {

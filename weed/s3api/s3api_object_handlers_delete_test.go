@@ -671,3 +671,97 @@ func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {
 	_, stale := stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]
 	require.False(t, stale, "NoncurrentSinceNs not cleared after the retry")
 }
+
+// suspendedDeleteServer is a gateway whose key b/k is owned by a filer with a
+// store of its own. The bucket is suspended, the key's null object is current
+// and a version is older.
+func suspendedDeleteServer(t *testing.T) (s3a *S3ApiServer, atOwner, atDefault *ambiguousPutFiler) {
+	t.Helper()
+	earlier := generateVersionId(true)
+	stored := func() *ambiguousPutFiler {
+		return &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/buckets/b/k": {Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}},
+			"/buckets/b/k.versions": {Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtNullVersionIsLatestKey: []byte("true"),
+			}},
+			"/buckets/b/k.versions/v_" + earlier: {Name: "v_" + earlier, Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(earlier)}},
+		}}
+	}
+	atOwner, atDefault = stored(), stored()
+	owner := startFakeFiler(t, atOwner)
+	s3a = newPutTestServer(t, startFakeFiler(t, atDefault))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+	return s3a, atOwner, atDefault
+}
+
+// A delete in a suspended bucket commits on the key's write owner, where reads
+// look: with the marker on another filer, a read after the delete would answer
+// with the version before it.
+func TestSuspendedDeleteCommitsOnTheWriteOwner(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
+		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
+	}
+	latest, err := s3a.getLatestObjectVersion("b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+		t.Errorf("a read after the delete finds %s", latest.Name)
+	}
+	if atOwner.txnCount != 1 {
+		t.Errorf("the delete took %d transactions, want 1", atOwner.txnCount)
+	}
+	if atDefault.entries["/buckets/b/k.versions/v_null"] != nil {
+		t.Error("the marker is on the default filer")
+	}
+}
+
+// A delete whose answer is lost may have committed. Sent to the owner again, it
+// would delete what another request has written since.
+func TestSuspendedDeleteIsNotRepeatedOnTheWriteOwner(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	later := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 2}}
+	atOwner.supersede, atOwner.txnErr = later, errors.New("the answer is lost")
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
+		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
+	}
+	// Any filer hands a transaction to the owner.
+	if sent := atOwner.txnCount + atDefault.txnCount; sent != 1 {
+		t.Errorf("the delete was sent %d times", sent)
+	}
+	if atOwner.entries["/buckets/b/k"] != later {
+		t.Error("the delete took the object written after it")
+	}
+	if atDefault.entries["/buckets/b/k.versions/v_null"] == nil {
+		t.Error("no delete marker on the default filer")
+	}
+}
+
+// A delete that removed the null version but could not write the marker fails,
+// for the client to send it again: the steps on the default filer would delete a null
+// version that a PUT has written there since.
+func TestSuspendedDeleteFailsOnceTheNullVersionIsGone(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	failed := int32(1)
+	atOwner.txnResp = &filer_pb.ObjectTransactionResponse{Error: "mutation 1: store unavailable", FailedMutation: &failed}
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, ""); code != s3err.ErrInternalError {
+		t.Errorf("delete = %v, want InternalError", code)
+	}
+	if atDefault.entries["/buckets/b/k"] == nil {
+		t.Error("the null version on the default filer is gone")
+	}
+}

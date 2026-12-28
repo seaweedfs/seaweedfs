@@ -257,7 +257,7 @@ func TestGoValueToSchemaValue(t *testing.T) {
 			name:  "nil value",
 			input: nil,
 			expected: func(v *schema_pb.Value) bool {
-				return v.GetStringValue() == ""
+				return v.Kind == nil
 			},
 		},
 		{

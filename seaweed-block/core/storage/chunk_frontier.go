@@ -57,7 +57,9 @@ func (s *WALStore) CanSeedChunkFrontier(lsn uint64) error {
 // seedRefusalLocked is the seed precondition (the caller holds s.mu): an
 // open, unattached store without a sticky fault, no local writes beyond its
 // checkpoint, no install, an lsn at or above the checkpoint with room for a
-// next LSN, and the owned map for the checkpoint coverage.
+// next LSN, and the owned map for the checkpoint coverage. Above
+// mapFormatV1MaxBytes a map still in its first format must also be proven
+// empty: the seed is then the only checkpoint it makes in that format.
 func (s *WALStore) seedRefusalLocked(lsn uint64) error {
 	v := s.v3
 	if s.closed || s.chunk.Load() != nil {
@@ -74,7 +76,28 @@ func (s *WALStore) seedRefusalLocked(lsn uint64) error {
 	if v.ownedMap == nil {
 		return fmt.Errorf("%w: a v3 seed needs the owned map for its checkpoint coverage", errV3NotYet)
 	}
+	if d.MapFormatID == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && !s.provenEmptyLocked(&d) {
+		return fmt.Errorf("%w: a volume above 256 GiB is seeded in the first map format only on a fresh, unmarked and empty copy", ErrChunkCoverageUnavailable)
+	}
 	return nil
+}
+
+// provenEmptyLocked reports whether the store, with d its current header, can
+// have held nothing: it has a fresh identity, no chunk-state mark, and no
+// chunk of its map is known or has a position. (The first map format calls a
+// chunk unknown even after a write; the position shows the write.) The caller
+// holds s.mu.
+func (s *WALStore) provenEmptyLocked(d *descriptorV3) bool {
+	if !d.LayoutSet || !d.LayoutFresh || d.ChunkStateFormat != 0 {
+		return false
+	}
+	entries := s.v3.mapEntries
+	for i := range entries.len() {
+		if entries.at(i) != (chunkLSNEntryV3{Unknown: true}) {
+			return false
+		}
+	}
+	return true
 }
 
 // seedTimes are the stage boundaries of one v3 seed (zero: not reached).

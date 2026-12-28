@@ -50,6 +50,8 @@ type PlacementPreference struct {
 // widen what it passes as Source, not ask placement to forget where the volume
 // came from.
 //
+// A node in maintenance mode is never chosen.
+//
 // The chosen node's volume count is spent in topo before returning. Planning
 // several moves from one snapshot otherwise sends them all to the same node,
 // since each pick would see the capacity its predecessors already took. Callers
@@ -76,7 +78,7 @@ func PickTarget(topo *master_pb.TopologyInfo, pref PlacementPreference) *master_
 
 	var candidates []candidate
 	for _, n := range nodes {
-		if n.info.Id == pref.Source || pref.Exclude[n.info.Id] {
+		if n.info.Id == pref.Source || pref.Exclude[n.info.Id] || n.info.Maintenance {
 			continue
 		}
 		d := n.disk(pref.DiskType)

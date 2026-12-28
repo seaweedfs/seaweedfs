@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -437,7 +438,8 @@ func TestQueueSendsNoCipherKeys(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	msg := &filer_pb.EventNotification{
 		OldEntry: &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{{FileId: "1,aa", CipherKey: key}}},
-		NewEntry: &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{{FileId: "2,bb", CipherKey: key}}},
+		NewEntry: &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{{FileId: "2,bb", CipherKey: key}},
+			Extended: map[string][]byte{s3_constants.TusChunkInfoKey: []byte(`{"cipher_key":"` + base64.StdEncoding.EncodeToString(key) + `"}`)}},
 	}
 	if err := q.SendMessage("/dir/f", msg); err != nil {
 		t.Fatalf("SendMessage() error = %v", err)
@@ -448,13 +450,13 @@ func TestQueueSendsNoCipherKeys(t *testing.T) {
 		if !strings.Contains(body, "1,aa") || !strings.Contains(body, "2,bb") {
 			t.Fatalf("webhook body lacks the chunks: %s", body)
 		}
-		if strings.Contains(body, "cipher_key") || strings.Contains(body, base64.StdEncoding.EncodeToString(key)) {
+		if strings.Contains(body, "cipher_key") || strings.Contains(body, base64.StdEncoding.EncodeToString(key)) || strings.Contains(body, s3_constants.TusChunkInfoKey) {
 			t.Fatalf("webhook body carries a cipher key: %s", body)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("webhook was not delivered")
 	}
-	if len(msg.OldEntry.Chunks[0].CipherKey) == 0 || len(msg.NewEntry.Chunks[0].CipherKey) == 0 {
+	if len(msg.OldEntry.Chunks[0].CipherKey) == 0 || len(msg.NewEntry.Chunks[0].CipherKey) == 0 || len(msg.NewEntry.Extended) == 0 {
 		t.Fatal("sending mutated the caller's event")
 	}
 }

@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"google.golang.org/grpc"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -70,16 +72,18 @@ func runDownload(cmd *Command, args []string) bool {
 }
 
 func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId, saveDir string) error {
-	fileUrl, jwt, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
+	fileUrl, _, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
 	if lookupError != nil {
 		return lookupError
 	}
-	filename, _, rc, err := util_http.DownloadFile(fileUrl, jwt)
+	filename, _, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
 	if err != nil {
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	if filename == "" {
+	// the name comes from the server: keep the file in saveDir
+	filename = filepath.Base(filename)
+	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
 		filename = fileId
 	}
 	isFileList := false
@@ -121,13 +125,25 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	return nil
 }
 
+// readJwt is the token for reading fileId where jwt.signing.read is set. A
+// volume server checks it against the id without its extension and "_n" suffix.
+func readJwt(fileId string) string {
+	if dot := strings.LastIndex(fileId, "."); dot > 0 {
+		fileId = fileId[:dot]
+	}
+	if sep := strings.LastIndex(fileId, "_"); sep > 0 {
+		fileId = fileId[:sep]
+	}
+	return filer.JwtForVolumeServer(fileId)
+}
+
 func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId string) (filename string, content []byte, e error) {
-	fileUrl, jwt, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
+	fileUrl, _, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
 	if lookupError != nil {
 		return "", nil, lookupError
 	}
 	var rc *http.Response
-	if filename, _, rc, e = util_http.DownloadFile(fileUrl, jwt); e != nil {
+	if filename, _, rc, e = util_http.DownloadFile(fileUrl, readJwt(fileId)); e != nil {
 		return "", nil, e
 	}
 	defer util_http.CloseResponse(rc)

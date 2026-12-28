@@ -55,6 +55,12 @@ func TestParseFileIdFromString(t *testing.T) {
 	if err == nil {
 		t.Errorf("%s : needleId is too long", fidStr1)
 	}
+
+	for _, fid := range []string{"4294967296,123456789", "4294967297,123456789"} {
+		if got, err := ParseFileIdFromString(fid); err == nil {
+			t.Errorf("ParseFileIdFromString(%q) = %v, want overflow error", fid, got)
+		}
+	}
 }
 
 func TestNeedleIdFileId(t *testing.T) {

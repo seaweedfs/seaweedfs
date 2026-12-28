@@ -41,7 +41,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		getResp, err := s.getView(r, namespace, viewName)
 		if err != nil {
 			if isViewNotFound(err) {
-				writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName))
+				writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(namespace, viewName))
 				return
 			}
 			glog.V(1).Infof("Iceberg: UpdateView GetView error: %v", err)
@@ -65,7 +65,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 
 		for _, requirement := range req.Requirements {
 			if err := requirement.Validate(currentMetadata); err != nil {
-				writeError(w, http.StatusConflict, "CommitFailedException", "Requirement failed: "+err.Error())
+				writeError(w, http.StatusConflict, "CommitFailedException", requirementFailedMessage(err))
 				return
 			}
 		}

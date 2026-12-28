@@ -220,6 +220,9 @@ async fn heartbeat_once(
         }
         Err(err_msg) => {
             warn!("Heartbeat to {} error: {}", grpc_addr, err_msg);
+            crate::metrics::MASTER_DISCONNECTIONS
+                .with_label_values(&[to_http_address(target_addr).as_ref()])
+                .inc();
             if err_msg.contains(MASTER_SILENT_MESSAGE) {
                 // Followers that have not seen the election yet still name it.
                 silent_master.left(target_addr);
@@ -3127,6 +3130,9 @@ mod tests {
         let registered_long_ago = tokio::time::Instant::now() - 10 * pulse;
         let mut leader_lost_at = Some(registered_long_ago);
         let mut duplicate_retry_count = 0;
+        let disconnections = crate::metrics::MASTER_DISCONNECTIONS
+            .with_label_values(&[&format!("127.0.0.1:{}", port)]);
+        let disconnections_before = disconnections.get();
 
         let started = tokio::time::Instant::now();
         heartbeat_once(
@@ -3151,6 +3157,7 @@ mod tests {
             "redial after losing a registered stream took {:?}",
             elapsed
         );
+        assert_eq!(disconnections.get() - disconnections_before, 1);
     }
 
     // The master sends the push gateway settings only with its configuration,

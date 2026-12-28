@@ -2,7 +2,9 @@ package wdclient
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,5 +236,54 @@ func TestGetMasterAfterCancelDuringRedirect(t *testing.T) {
 	defer waitCancel()
 	if m := mc.GetMaster(waitCtx); m != followerAddr {
 		t.Fatalf("GetMaster after cancel = %q, want %q", m, followerAddr)
+	}
+}
+
+// namingServer answers which master leads.
+type namingServer struct {
+	*fakeKeepConnectedServer
+	leader atomic.Value
+}
+
+func (s *namingServer) GetMasterConfiguration(context.Context, *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+	leader, _ := s.leader.Load().(string)
+	return &master_pb.GetMasterConfigurationResponse{Leader: leader}, nil
+}
+
+// A filer asks the leader for what it needs before it announces itself, so it
+// must get there behind the gate, also when the leader changes.
+func TestGetMasterFollowsTheLeaderBehindTheGate(t *testing.T) {
+	var servers []*namingServer
+	var addresses []pb.ServerAddress
+	for i := range 2 {
+		srv := &namingServer{fakeKeepConnectedServer: &fakeKeepConnectedServer{requests: make(chan *master_pb.KeepConnectedRequest, 4)}}
+		addresses = append(addresses, pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, srv)), ":0.", fmt.Sprintf(":%d.", i+1), 1)))
+		servers = append(servers, srv)
+	}
+	leads := func(i int) {
+		for _, srv := range servers {
+			srv.leader.Store(string(addresses[i]))
+		}
+	}
+	leads(1)
+	mc := NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "filer", "filer1:18888", "", "",
+		*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": addresses[0]}))
+	gate := make(chan struct{})
+	mc.SetAnnounceCh(gate)
+	go mc.KeepConnectedToMaster(t.Context())
+	for _, i := range []int{1, 0} {
+		leads(i)
+		deadline := time.Now().Add(10 * time.Second)
+		for mc.getCurrentMaster() != addresses[i] {
+			if time.Now().After(deadline) {
+				t.Fatalf("GetMaster = %q, want leader %q", mc.getCurrentMaster(), addresses[i])
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	close(gate)
+	nextRequest(t, servers[0].requests)
+	if len(servers[1].requests) > 0 {
+		t.Fatal("registered at a follower")
 	}
 }

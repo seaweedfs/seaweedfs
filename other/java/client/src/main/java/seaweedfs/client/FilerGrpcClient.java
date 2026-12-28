@@ -9,9 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,7 +33,8 @@ public class FilerGrpcClient {
     public final int VOLUME_SERVER_ACCESS_DIRECT = 0;
     public final int VOLUME_SERVER_ACCESS_PUBLIC_URL = 1;
     public final int VOLUME_SERVER_ACCESS_FILER_PROXY = 2;
-    public final Map<String, FilerProto.Locations> vidLocations = new HashMap<>();
+    // a volume id only means something within one cluster
+    final VolumeIdCache volumeIdCache = new VolumeIdCache(4 * 1024);
     protected int randomClientId;
 
     private static final AtomicBoolean plaintextBasicAuthWarned = new AtomicBoolean(false);

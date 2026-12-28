@@ -71,6 +71,13 @@ func (a *CompiledAction) markActive() {
 	a.engineState.Store(engineStateActive)
 }
 
+// WithKind returns a copy of the action that is dispatched as kind.
+func (a *CompiledAction) WithKind(kind s3lifecycle.ActionKind) *CompiledAction {
+	out := cloneAction(a, a.Mode, a.IsActive())
+	out.Key.ActionKind = kind
+	return out
+}
+
 // MarkActive mirrors the in-memory hint after a durable bootstrap_complete
 // write. No-op if the key isn't in the snapshot.
 func (s *Snapshot) MarkActive(key s3lifecycle.ActionKey) {

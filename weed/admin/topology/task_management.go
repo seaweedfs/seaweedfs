@@ -273,16 +273,16 @@ func (at *ActiveTopology) HasAnyTask(volumeID uint32) bool {
 }
 
 // GetTaskServerAdjustments returns per-server volume count adjustments for
-// pending and assigned tasks of the given type. For each task, source servers
-// are decremented and destination servers are incremented, reflecting the
-// projected volume distribution once in-flight tasks complete.
-func (at *ActiveTopology) GetTaskServerAdjustments(taskType TaskType) map[string]int {
+// pending and assigned tasks of the given type on the given volumes. For each
+// task, source servers are decremented and destination servers are incremented,
+// reflecting the projected volume distribution once in-flight tasks complete.
+func (at *ActiveTopology) GetTaskServerAdjustments(taskType TaskType, volumeIDs map[uint32]bool) map[string]int {
 	at.mutex.RLock()
 	defer at.mutex.RUnlock()
 
 	adjustments := make(map[string]int)
 	for _, task := range at.pendingTasks {
-		if task.TaskType != taskType {
+		if task.TaskType != taskType || !volumeIDs[task.VolumeID] {
 			continue
 		}
 		for _, src := range task.Sources {
@@ -293,7 +293,7 @@ func (at *ActiveTopology) GetTaskServerAdjustments(taskType TaskType) map[string
 		}
 	}
 	for _, task := range at.assignedTasks {
-		if task.TaskType != taskType {
+		if task.TaskType != taskType || !volumeIDs[task.VolumeID] {
 			continue
 		}
 		for _, src := range task.Sources {

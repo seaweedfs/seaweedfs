@@ -48,6 +48,29 @@ func flattenNamespacePath(parts []string) string {
 	return strings.Join(parts, ".")
 }
 
+// fullName names a table or view in a message, as the reference catalog does.
+func fullName(namespace []string, name string) string {
+	return flattenNamespacePath(namespace) + "." + name
+}
+
+// namespaceNotFoundMessage words the storage layer's "namespace x not found" as
+// the reference catalog does.
+func namespaceNotFoundMessage(message string) string {
+	if name, ok := strings.CutPrefix(message, "namespace "); ok {
+		if name, ok = strings.CutSuffix(name, " not found"); ok {
+			return "Namespace does not exist: " + name
+		}
+	}
+	return message
+}
+
+// requirementFailedMessage says a requirement failed once: most of iceberg-go's
+// errors open with the same words.
+func requirementFailedMessage(err error) string {
+	message := strings.TrimPrefix(err.Error(), "Requirement failed: ")
+	return "Requirement failed: " + strings.TrimPrefix(message, "requirement failed: ")
+}
+
 func parseS3Location(location string) (bucketName, tablePath string, err error) {
 	if !strings.HasPrefix(location, "s3://") {
 		return "", "", fmt.Errorf("unsupported location: %s", location)
@@ -294,7 +317,7 @@ func classifyManagerError(err error) (int, string, string) {
 			return http.StatusNotFound, "NoSuchNamespaceException",
 				fmt.Sprintf("%s: each table bucket is a separate catalog, select one with warehouse=s3://<table-bucket>/ or /v1/<table-bucket>/", tableErr.Message)
 		case s3tables.ErrCodeNoSuchNamespace:
-			return http.StatusNotFound, "NoSuchNamespaceException", tableErr.Message
+			return http.StatusNotFound, "NoSuchNamespaceException", namespaceNotFoundMessage(tableErr.Message)
 		case s3tables.ErrCodeNoSuchTable:
 			return http.StatusNotFound, "NoSuchTableException", tableErr.Message
 		case s3tables.ErrCodeNoSuchView:

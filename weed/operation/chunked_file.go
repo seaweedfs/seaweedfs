@@ -52,6 +52,8 @@ type ChunkedFileReader struct {
 	pw             *io.PipeWriter
 	mutex          sync.Mutex
 	grpcDialOption grpc.DialOption
+	// ReadJwt is the token for reading a chunk, where volume servers ask for one.
+	ReadJwt func(fileId string) string
 }
 
 func (s ChunkList) Len() int           { return len(s) }
@@ -210,6 +212,9 @@ func (cf *ChunkedFileReader) readChunk(ci *ChunkInfo, w io.Writer, offset int64)
 				err = lookupError
 			}
 			return 0, err
+		}
+		if cf.ReadJwt != nil {
+			jwt = cf.ReadJwt(ci.Fid)
 		}
 		for _, fileUrl := range fileUrls {
 			if tried[fileUrl] {

@@ -315,6 +315,10 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 		if registrationRefused(createErr) {
 			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
 		}
+		var tableErr *s3tables.S3TablesError
+		if errors.As(createErr, &tableErr) && strings.HasPrefix(tableErr.Message, "a view named ") {
+			return nil, &icebergRequestError{http.StatusConflict, "CommitFailedException", "View with same name already exists: " + fullName(input.namespace, input.tableName)}
+		}
 		if isS3TablesConflict(createErr) || isS3TablesAlreadyExists(createErr) {
 			return nil, tableCreatedConcurrently
 		}
@@ -389,7 +393,7 @@ func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespac
 		case s3tables.ErrCodeAccessDenied:
 			return &icebergRequestError{http.StatusForbidden, "ForbiddenException", fmt.Sprintf("Not authorized to commit to table %s", tableName)}
 		case s3tables.ErrCodeNoSuchTable, s3tables.ErrCodeNoSuchNamespace:
-			return &icebergRequestError{http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName)}
+			return &icebergRequestError{http.StatusNotFound, "NoSuchTableException", "Table does not exist: " + fullName(namespace, tableName)}
 		}
 	}
 	glog.V(1).Infof("Iceberg: commit authorization for %s failed: %v", tableName, err)
@@ -415,7 +419,7 @@ func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, name
 		case s3tables.ErrCodeAccessDenied:
 			return &icebergRequestError{http.StatusForbidden, "ForbiddenException", fmt.Sprintf("Not authorized to commit to view %s", viewName)}
 		case s3tables.ErrCodeNoSuchView, s3tables.ErrCodeNoSuchNamespace:
-			return &icebergRequestError{http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName)}
+			return &icebergRequestError{http.StatusNotFound, "NoSuchViewException", "View does not exist: " + fullName(namespace, viewName)}
 		}
 	}
 	glog.V(1).Infof("Iceberg: view commit authorization for %s failed: %v", viewName, err)
