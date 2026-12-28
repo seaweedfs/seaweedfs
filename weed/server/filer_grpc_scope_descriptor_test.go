@@ -50,6 +50,8 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 	}
 	explicitlyRefusedStreams := map[string]bool{
 		"TraverseBfsMetadata":  true,
+		"FollowBuckets":        true,
+		"CopyBucket":           true,
 		"ListEntriesRecursive": true,
 	}
 

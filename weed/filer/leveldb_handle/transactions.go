@@ -145,7 +145,7 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 	for i, key := range keys {
 		putOrDelete(batch, key, values[i])
 	}
-	return db.Write(batch, writeOptions(ctx))
+	return db.writeLogged(batch, writeOptions(ctx))
 }
 
 func putOrDelete(batch *leveldb.Batch, key, value []byte) {
@@ -301,7 +301,7 @@ func (s *Transactions) CommitTransaction(ctx context.Context) error {
 		for key, value := range run.writes {
 			putOrDelete(batch, []byte(key), value)
 		}
-		if err := run.db.Write(batch, options); err != nil {
+		if err := run.db.writeLogged(batch, options); err != nil {
 			return fmt.Errorf("commit to %s: %w", run.db.name, err)
 		}
 	}

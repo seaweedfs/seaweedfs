@@ -1344,6 +1344,9 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 // An applied entry keeps the sender's commit time on its stamp so a later
 // peer replay orders against it rather than the entry's mtime.
 func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs int64) error {
+	if dir, _ := entry.DirAndName(); f.bucketLogHas(util.FullPath(dir), peerTsNs) {
+		return nil
+	}
 	unlock := f.lockReplayPaths(entry.FullPath, "")
 	defer unlock()
 	localTsNs, err := f.localCommitTsNs(ctx, entry.FullPath)

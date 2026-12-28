@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
@@ -45,6 +46,10 @@ type LevelDB3Store struct {
 	dbsLock sync.RWMutex
 
 	stopClosing chan struct{} // ends closeUnusedBuckets
+
+	bucketLogs  map[string]uint64 // see SetBucketLogs, guarded by dbsLock
+	onRecord    atomic.Pointer[func(bucket string, position uint64)]
+	hasOldLinks func() bool
 
 	ReadOnly bool
 	emptyDB  *leveldb_handle.DB
@@ -134,6 +139,10 @@ func (store *LevelDB3Store) initialize(dir string) (err error) {
 		}
 	}
 	store.dir = dir
+	if !store.ReadOnly {
+		store.removeUnfinishedCopies()
+	}
+	store.hasOldLinks = sync.OnceValue(store.findOldLinks)
 
 	db, loadDbErr := store.loadDB(DEFAULT)
 	if loadDbErr != nil {
@@ -249,13 +258,24 @@ func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) 
 		return nil, err
 	}
 
+	store.keepDB(bucket, db)
+
+	return db, nil
+}
+
+// keepDB has dbsLock held.
+func (store *LevelDB3Store) keepDB(bucket string, db *leveldb_handle.DB) {
+	db.OnRecord(func(position uint64) { // may not take dbsLock: setLog waits for the write
+		if onRecord := store.onRecord.Load(); onRecord != nil {
+			(*onRecord)(bucket, position)
+		}
+	})
+	store.setLog(bucket, db)
 	store.dbs[bucket] = db
 	if store.stopClosing == nil {
 		store.stopClosing = make(chan struct{})
 		go store.closeUnusedBuckets(store.stopClosing)
 	}
-
-	return db, nil
 }
 
 // closeUnusedBuckets keeps the memory of many buckets low: each open one holds

@@ -132,6 +132,7 @@ type FilerServer struct {
 	lockRingResets         atomic.Int64
 
 	bucketShards bucketShardTable
+	bucketCopies bucketCopies
 
 	dlmHandoffMu      sync.Mutex
 	dlmHandoffRetries map[string]bool
@@ -469,6 +470,8 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		return pb.ServerAddress(shard.GetOwner()), leased
 	}
 	fs.startBucketLease(fs.masterCtx)
+	go fs.followBucketOwners(fs.masterCtx)
+	go fs.keepBucketCopies(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this
