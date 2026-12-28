@@ -628,17 +628,19 @@ func (s *renameLiveStream) Send(resp *filer_pb.StreamRenameEntryResponse) error 
 }
 
 // A path-specific store's writes bypass the default store's transaction. A
-// rename that writes there is not run again, also when only what is below the
-// renamed directory goes there; one that stays in the default store is, as
-// without the path-specific store.
+// rename that writes there runs in none, also when only what is below the
+// renamed directory goes there: a refused commit would lose the new name of a
+// file whose old one is gone. One that stays in the default store does, and
+// runs again when refused, as without the path-specific store.
 func TestRenameWithPathSpecificStore(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, newDir, newName string
 		wantCommits                   int
 	}{
-		{"into it", ".tmpP", "/ckpt/archive", "p.bin", 1},
+		{"into it", ".tmpP", "/ckpt/archive", "p.bin", 0},
+		{"out of it", "archive/old", "/ckpt", "p.bin", 0},
 		{"elsewhere", ".tmpP", "/ckpt", "p.bin", 2},
-		{"directory above it", "tmp", "/ckpt", "archive", 1},
+		{"directory above it", "tmp", "/ckpt", "archive", 0},
 		{"directory elsewhere", "tmp", "/ckpt", "step-1", 2},
 	} {
 		for _, stream := range []bool{true, false} {
@@ -647,31 +649,38 @@ func TestRenameWithPathSpecificStore(t *testing.T) {
 				store.entries["/ckpt/.tmpP"] = fileEntryWithChunk("/ckpt/.tmpP", 101, "1,0a01")
 				store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 102)
 				store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 103, "3,0c03")
-				if tc.wantCommits == 1 {
+				if tc.wantCommits == 0 {
 					store.refuse = writeConflict
 				} else {
 					flushedWhileRenaming(store, "/ckpt/.tmpP", fileEntryWithChunk("/ckpt/.tmpP", 101, "2,0b02"))
 				}
+				archive := newRenameTestStore()
+				archive.entries["/old"] = fileEntryWithChunk("/old", 104, "4,0d04") // below its root
 				swapNotificationQueue(t, &captureQueue{})
 				f := newRenameTestFiler(t, store)
-				f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", newRenameTestStore())
+				f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", archive)
 				server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
 
 				responses := &commitStampedStream{store: store}
+				oldDir, oldName := util.FullPath("/ckpt").Child(tc.source).DirAndName()
 				var err error
 				if stream {
 					err = server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-						OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: tc.newDir, NewName: tc.newName,
+						OldDirectory: oldDir, OldName: oldName, NewDirectory: tc.newDir, NewName: tc.newName,
 					}, responses)
 				} else {
 					_, err = server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
-						OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: tc.newDir, NewName: tc.newName,
+						OldDirectory: oldDir, OldName: oldName, NewDirectory: tc.newDir, NewName: tc.newName,
 					})
 				}
-				if tc.wantCommits == 1 && (err == nil || !strings.Contains(err.Error(), "move commit error, attempt ")) {
-					t.Fatalf("rename = %v, want the commit error", err)
-				} else if tc.wantCommits == 2 && err != nil {
-					t.Fatalf("rename = %v, want it run again after the conflict", err)
+				if err != nil {
+					t.Fatalf("rename = %v", err)
+				}
+				if _, err := f.FindEntry(context.Background(), util.FullPath(tc.newDir).Child(tc.newName)); err != nil {
+					t.Fatalf("the new name: %v", err)
+				}
+				if _, err := f.FindEntry(context.Background(), util.FullPath("/ckpt").Child(tc.source)); err != filer_pb.ErrNotFound {
+					t.Fatalf("the old name: %v, want it gone", err)
 				}
 				if got := store.commitCount(); got != tc.wantCommits {
 					t.Fatalf("commits = %d, want %d", got, tc.wantCommits)

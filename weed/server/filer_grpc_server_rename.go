@@ -99,7 +99,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
-	effects, err := fs.runRenameTransaction(ctx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(ctx, oldParent.Child(req.OldName), newParent.Child(req.NewName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
@@ -221,7 +221,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		afterCommitCtx = filer.WithHeldLock(afterCommitCtx, lockName)
 	}
 	var held *renameResponseBuffer
-	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(afterCommitCtx, oldParent.Child(req.OldName), newParent.Child(req.NewName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held = nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
@@ -339,7 +339,21 @@ type renameEffects struct {
 // file being renamed, say. While attempt reports that nothing it did has left
 // the transaction, it runs again in a new one, which reads that write and
 // moves it along instead of failing the rename.
-func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
+//
+// A move that writes to a path-specific store runs in no transaction: that
+// store drops the old name at once, and the new one would wait for the commit.
+func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath, newPath util.FullPath, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
+	if !fs.filer.DefaultStoreHolds(oldPath) || !fs.filer.DefaultStoreHolds(newPath) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		effects := &renameEffects{}
+		if _, err := attempt(context.WithoutCancel(ctx), effects); err != nil {
+			releaseMetadataEventStamps(fs.filer, effects.metadataEvents)
+			return nil, err
+		}
+		return effects, nil
+	}
 	for n := 1; ; n++ {
 		txCtx, err := fs.filer.BeginTransaction(ctx)
 		if err != nil {
