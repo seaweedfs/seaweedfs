@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"syscall"
@@ -31,11 +32,11 @@ func (f readOnlyFile) Truncate(int64) error {
 type readOnlyIndex struct{ NeedleMapper }
 
 func (readOnlyIndex) Put(types.NeedleId, types.Offset, types.Size) error {
-	return &os.PathError{Op: "write", Path: "1.idx", Err: syscall.EROFS}
+	return fmt.Errorf("cannot write to indexfile: %w", syscall.EROFS)
 }
 
 func (readOnlyIndex) Delete(types.NeedleId, types.Offset) error {
-	return &os.PathError{Op: "write", Path: "1.idx", Err: syscall.EROFS}
+	return fmt.Errorf("cannot write to indexfile: %w", syscall.EROFS)
 }
 
 // Linux makes a filesystem read-only when it finds an error in it. The first

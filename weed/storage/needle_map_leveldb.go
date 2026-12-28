@@ -186,7 +186,7 @@ func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
 	}
 	// write to index file first
 	if err := m.appendToIndexFile(key, offset, size); err != nil {
-		return fmt.Errorf("cannot write to indexfile %s: %v", m.indexFile.Name(), err)
+		return fmt.Errorf("cannot write to indexfile %s: %w", m.indexFile.Name(), err)
 	}
 	m.logPut(key, oldSize, size)
 	m.MaybeSetMaxNeedleEnd(offset, size, m.version)
