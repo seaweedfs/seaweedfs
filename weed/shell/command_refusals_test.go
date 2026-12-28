@@ -103,6 +103,8 @@ func TestRemoteUncacheUnderARootMount(t *testing.T) {
 }
 
 func TestFsMetaLoadWithoutAFileFails(t *testing.T) {
-	err := (&commandFsMetaLoad{}).Do(nil, nil, io.Discard)
-	assert.EqualError(t, err, "missing a metadata file")
+	for _, args := range [][]string{nil, {"-v=false"}, {"-dirPrefix=/a", "-concurrency=2"}} {
+		err := (&commandFsMetaLoad{}).Do(args, nil, io.Discard)
+		assert.EqualError(t, err, "missing a metadata file", "args %q", args)
+	}
 }
