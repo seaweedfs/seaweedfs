@@ -219,7 +219,7 @@ func (h *VacuumHandler) Detect(ctx context.Context, request *plugin_pb.RunDetect
 	}
 
 	volState := pluginworker.VolumeState(strings.ToUpper(strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "volume_state", string(pluginworker.VolumeStateAll)))))
-	metrics = pluginworker.FilterMetricsByVolumeState(metrics, volState)
+	metrics = withAllReplicas(metrics, pluginworker.FilterMetricsByVolumeState(metrics, volState))
 
 	dataCenterFilter := strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "data_center_filter", ""))
 	rackFilter := strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "rack_filter", ""))
@@ -608,4 +608,23 @@ func decodeVacuumTaskParams(job *plugin_pb.JobSpec) (*worker_pb.TaskParams, erro
 			},
 		},
 	}, nil
+}
+
+// withAllReplicas returns every replica in all of the volumes that have a
+// replica in kept, so a vacuum job covers replicas on both sides of a filter.
+func withAllReplicas(all, kept []*workertypes.VolumeHealthMetrics) []*workertypes.VolumeHealthMetrics {
+	volumes := make(map[uint32]struct{}, len(kept))
+	for _, m := range kept {
+		volumes[m.VolumeID] = struct{}{}
+	}
+	result := make([]*workertypes.VolumeHealthMetrics, 0, len(kept))
+	for _, m := range all {
+		if m == nil {
+			continue
+		}
+		if _, ok := volumes[m.VolumeID]; ok {
+			result = append(result, m)
+		}
+	}
+	return result
 }
