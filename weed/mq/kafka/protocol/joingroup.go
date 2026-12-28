@@ -213,8 +213,9 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 		// (handleSyncGroup also catches this at commit time as a
 		// belt-and-suspenders check in case a new member slipped in between
 		// the leader's JoinGroup reply and its SyncGroup without hitting
-		// CompletingRebalance state here.)
-		if isNewMember {
+		// CompletingRebalance state here.) The same goes for a member whose
+		// protocols changed since the leader's snapshot.
+		if isNewMember || protocolsChanged(group.Members[memberID], request.GroupProtocols) {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
 			group.RebalanceStartedAt = time.Now()

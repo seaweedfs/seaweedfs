@@ -277,3 +277,26 @@ func TestHeartbeatOfAGenerationTheLeaderCompletedAlone(t *testing.T) {
 		t.Errorf("heartbeat of a generation to come: error %d, want %d", code, ErrorCodeIllegalGeneration)
 	}
 }
+
+// A member with new metadata after the leader was sent the others' starts the generation again, so
+// the leader assigns with what it sent last
+func TestJoinGroupNewMetadataWhileTheLeaderAssigns(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+
+	leader := joinGroup(t, h, "c", "a", "", "consumer", "range")
+	follower := joinGroup(t, h, "c", "b", "", "consumer", "range=one")
+	assigning := joinGroup(t, h, "c", "a", leader.memberID, "consumer", "range")
+	if state := h.groupCoordinator.GetGroup("c").State; state != consumer.GroupStateCompletingRebalance {
+		t.Fatalf("group is %s after the leader joined, want CompletingRebalance", state)
+	}
+	if same := joinGroup(t, h, "c", "b", follower.memberID, "consumer", "range=one"); same.generation != assigning.generation {
+		t.Errorf("an unchanged follower: generation %d, want %d", same.generation, assigning.generation)
+	}
+	if changed := joinGroup(t, h, "c", "b", follower.memberID, "consumer", "range=two"); changed.generation != assigning.generation+1 {
+		t.Errorf("a follower with new metadata: generation %d, want %d", changed.generation, assigning.generation+1)
+	}
+	if again := joinGroup(t, h, "c", "a", leader.memberID, "consumer", "range"); again.metadata[follower.memberID] != "two" {
+		t.Errorf("the leader got the follower's metadata %q, want two", again.metadata[follower.memberID])
+	}
+}
