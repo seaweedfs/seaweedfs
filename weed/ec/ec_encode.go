@@ -751,45 +751,63 @@ func ecShardRackByNode(topoInfo *master_pb.TopologyInfo) map[pb.ServerAddress]st
 }
 
 // EncodeReplicaPlacement is the placement ec.encode balances and checks with.
-// A requested one is taken as it is. The master's default says which failure a
-// volume has to survive. Where a volume's shards do not fit under it on the
-// volume servers that can take shards of diskType, or on their racks, the limit
-// becomes the shards the volume can lose, which survives the same failure, and
-// writer is told. Where they do not fit under that either, the default stays.
+// A requested one is taken as it is. The master's default says how many volume
+// servers, or racks, a volume can lose. Where the volume servers that can take
+// shards of diskType do not hold a volume's shards under it, a limit becomes the
+// shards a volume can lose, shared among as many servers or racks, and writer is
+// told. Where they do not hold them that way either, the default stays.
 func EncodeReplicaPlacement(writer io.Writer, topoInfo *master_pb.TopologyInfo, diskType types.DiskType, rp *super_block.ReplicaPlacement, requested bool) *super_block.ReplicaPlacement {
-	if requested || rp == nil {
+	if requested || rp == nil || !rp.HasReplication() {
 		return rp
 	}
-	servers, racks := make(map[string]int), make(map[string]int)
+	freeByRack := make(map[string][]int)
+	servers := 0
 	EachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		if free := CountFreeShardSlots(dn, diskType); free > 0 {
-			servers[dn.Id] = free
-			racks[fmt.Sprintf("%s:%s", dc, rack)] += free
+			servers++
+			key := fmt.Sprintf("%s:%s", dc, rack)
+			freeByRack[key] = append(freeByRack[key], free)
 		}
 	})
-	fits := func(freeSlots map[string]int, limit int) bool {
-		room := 0
-		for _, free := range freeSlots {
-			room += min(free, limit)
+	holds := func(perServer, perRack int) bool {
+		total := 0
+		for _, frees := range freeByRack {
+			inRack := 0
+			for _, free := range frees {
+				if perServer > 0 {
+					free = min(free, perServer)
+				}
+				inRack += free
+			}
+			if perRack > 0 {
+				inRack = min(inRack, perRack)
+			}
+			total += inRack
 		}
-		return limit <= 0 || room >= erasure_coding.TotalShardsCount
+		return total >= erasure_coding.TotalShardsCount
 	}
-	eased := *rp
-	var limits []string
-	if !fits(servers, rp.SameRackCount) {
-		eased.SameRackCount = erasure_coding.ParityShardsCount
-		limits = append(limits, "volume server")
-	}
-	if !fits(racks, rp.DiffRackCount) {
-		eased.DiffRackCount = erasure_coding.ParityShardsCount
-		limits = append(limits, "rack")
-	}
-	if len(limits) == 0 || !fits(servers, eased.SameRackCount) || !fits(racks, eased.DiffRackCount) {
+	if holds(rp.SameRackCount, rp.DiffRackCount) {
 		return rp
 	}
-	fmt.Fprintf(writer, "the %d shards of a volume do not fit on %d volume servers in %d racks with the master default replication %s: using %s, at most %d shards per %s, as many as a volume can lose; -shardReplicaPlacement sets another limit\n",
-		erasure_coding.TotalShardsCount, len(servers), len(racks), rp, &eased, erasure_coding.ParityShardsCount, strings.Join(limits, " and per "))
-	return &eased
+	perServer, perRack := rp.SameRackCount, rp.DiffRackCount
+	if perServer > 0 {
+		perServer = max(perServer, erasure_coding.ParityShardsCount/(rp.GetCopyCount()-1))
+	}
+	if perRack > 0 {
+		perRack = max(perRack, erasure_coding.ParityShardsCount/rp.DiffRackCount)
+	}
+	for _, eased := range []super_block.ReplicaPlacement{
+		{SameRackCount: perServer, DiffRackCount: rp.DiffRackCount},
+		{SameRackCount: rp.SameRackCount, DiffRackCount: perRack},
+		{SameRackCount: perServer, DiffRackCount: perRack},
+	} {
+		if holds(eased.SameRackCount, eased.DiffRackCount) {
+			fmt.Fprintf(writer, "%d volume servers in %d racks cannot hold the %d shards of a volume with the master default replication %s: using %s, under which a volume survives the loss of as many servers or racks; -shardReplicaPlacement sets another limit\n",
+				servers, len(freeByRack), erasure_coding.TotalShardsCount, rp, &eased)
+			return &eased
+		}
+	}
+	return rp
 }
 
 // ecShardPlacementViolations reports where the newest-generation placement of
