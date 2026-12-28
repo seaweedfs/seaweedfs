@@ -32,7 +32,7 @@ This document audits the advertised API versions in `handleApiVersions()` agains
 ## Implementation Details
 
 ### Core APIs
-- **ApiVersions (v0-v4)**: Supports both flexible (v3+) and non-flexible formats. v4 added for Kafka 8.0.0 compatibility.
+- **ApiVersions (v0-v4)**: Supports both flexible (v3+) and non-flexible formats. v4 added for Kafka 8.0.0 compatibility. A newer version is answered in the v0 layout with UNSUPPORTED_VERSION and the supported versions (KIP-511), so the client asks again.
 - **Metadata (v0-v7)**: Full version support with flexible format in v7+
 - **Produce (v0-v7)**: Supports transactional writes and idempotent producers. Only record batches (magic 2) are accepted, so v0-v2 requests, which carry legacy message sets, get UNSUPPORTED_VERSION for every partition, as in Kafka 4.0. v0-v2 stay advertised because librdkafka before 2.11.1 turns off gzip, snappy and lz4 compression otherwise
 - **Fetch (v0-v7)**: Includes schema-aware fetching and multi-batch support

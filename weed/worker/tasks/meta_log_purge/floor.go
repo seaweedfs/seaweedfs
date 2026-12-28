@@ -143,7 +143,7 @@ func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (t
 	if len(parseErrors) > 0 {
 		return 0, fmt.Errorf("lifecycle configuration of bucket %s: %w", parseErrors[0].Bucket, parseErrors[0].Err)
 	}
-	// AllActivePriorStates activates disabled rules too.
+	// Only enabled rules hold the log.
 	enabled := inputs[:0]
 	for _, in := range inputs {
 		var rules []*s3lifecycle.Rule

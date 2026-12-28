@@ -94,6 +94,16 @@ func (vs *VolumeServer) checkUploadJwt(w http.ResponseWriter, r *http.Request, v
 	return false
 }
 
+// volumeUploadResponse is the HTTP 201 body. Size is the original byte count,
+// including zero for empty files. HTTP 204 has no body and errors use writeJsonError.
+type volumeUploadResponse struct {
+	Name       string `json:"name,omitempty"`
+	Size       uint32 `json:"size"`
+	ETag       string `json:"eTag,omitempty"`
+	Mime       string `json:"mime,omitempty"`
+	ContentMd5 string `json:"contentMd5,omitempty"`
+}
+
 func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// The body is file data whatever its Content-Type: keep ParseForm, which
@@ -146,7 +156,6 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ret := operation.UploadResult{}
 	// use context.WithoutCancel to avoid context cancellation when the client connection is closed
 	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
 	if writeError != nil {
@@ -163,7 +172,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpStatus := http.StatusCreated
+	ret := volumeUploadResponse{}
 	if reqNeedle.HasName() {
 		ret.Name = string(reqNeedle.Name)
 	}
@@ -173,13 +182,17 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	ret.ContentMd5 = contentMd5
 	SetEtag(w, ret.ETag)
 	w.Header().Set("Content-MD5", contentMd5)
-	writeJsonQuiet(w, r, httpStatus, ret)
+	writeJsonQuiet(w, r, http.StatusCreated, ret)
 }
 
 func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	n := new(needle.Needle)
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
-	volumeId, _ := needle.NewVolumeId(vid)
+	volumeId, vidErr := needle.NewVolumeId(vid)
+	if vidErr != nil {
+		writeJsonError(w, r, http.StatusBadRequest, vidErr)
+		return
+	}
 	if err := n.ParsePath(fid); err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, err)
 		return

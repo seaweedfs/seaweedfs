@@ -659,6 +659,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Holder:              holder,
 		FreshFromHead:       h.fresh,
 		FormatLevel:         attachFormatLevel(proj.FormatLevel),
+		NamedVolume:         born,
 		CleanStop:           cleanStop,
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,

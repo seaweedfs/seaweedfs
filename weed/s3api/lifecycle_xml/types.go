@@ -67,9 +67,10 @@ type Filter struct {
 	ObjectSizeGreaterThan int64
 	ObjectSizeLessThan    int64
 
-	predicates  int
-	repeated    bool
-	hasLessThan bool
+	predicates     int
+	repeated       bool
+	hasGreaterThan bool
+	hasLessThan    bool
 }
 
 // Prefix holds the prefix xml tag in <Rule> and <Filter>
@@ -111,7 +112,7 @@ func (f Filter) Single() bool { return !f.repeated && f.predicates <= 1 }
 
 // Empty reports whether the Filter selects every object.
 func (f Filter) Empty() bool {
-	return !f.andSet && !f.tagSet && f.Prefix.val == "" && f.ObjectSizeGreaterThan == 0 && !f.hasLessThan
+	return !f.andSet && !f.tagSet && f.Prefix.val == "" && f.ObjectSizeGreaterThan == 0 && !f.hasGreaterThan && !f.hasLessThan
 }
 
 // SizeRange returns the size bounds of the Filter or of its And, and whether
@@ -168,7 +169,15 @@ func (f Filter) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 		return err
 	}
 	if f.andSet {
-		if err := e.EncodeElement(f.And, xml.StartElement{Name: xml.Name{Local: "And"}}); err != nil {
+		var and any = f.And
+		if f.hasGreaterThan && f.And.ObjectSizeGreaterThan == 0 {
+			// omitempty would drop a bound of 0
+			and = struct {
+				And
+				ObjectSizeGreaterThan int64 `xml:"ObjectSizeGreaterThan"`
+			}{And: f.And}
+		}
+		if err := e.EncodeElement(and, xml.StartElement{Name: xml.Name{Local: "And"}}); err != nil {
 			return err
 		}
 	} else if f.tagSet {
@@ -180,7 +189,7 @@ func (f Filter) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 			return err
 		}
 	}
-	if f.ObjectSizeGreaterThan > 0 {
+	if f.ObjectSizeGreaterThan > 0 || f.hasGreaterThan && !f.andSet {
 		if err := e.EncodeElement(f.ObjectSizeGreaterThan, xml.StartElement{Name: xml.Name{Local: "ObjectSizeGreaterThan"}}); err != nil {
 			return err
 		}
@@ -232,12 +241,13 @@ func (f *Filter) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 					f.And.Prefix = v
 				}
 				for _, v := range and.GreaterThan {
-					f.And.ObjectSizeGreaterThan = v
+					f.And.ObjectSizeGreaterThan, f.hasGreaterThan = v, true
 				}
 				for _, v := range and.LessThan {
 					f.And.ObjectSizeLessThan, f.hasLessThan = v, true
 				}
 			case "ObjectSizeGreaterThan":
+				f.hasGreaterThan = true
 				if err := d.DecodeElement(&f.ObjectSizeGreaterThan, &t); err != nil {
 					return err
 				}

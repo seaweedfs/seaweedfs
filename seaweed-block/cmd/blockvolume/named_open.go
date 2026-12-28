@@ -113,7 +113,7 @@ func openNamedVolume(ctx context.Context, cat *chunkstore.BCatalog, f flags) (na
 		switch _, serr := statNamedCopy(root); {
 		case serr == nil:
 		case errors.Is(serr, fs.ErrNotExist):
-			return namedOpen{}, fmt.Errorf("%w: the record of %q is live (holder %q, generation %d) and this host holds no local copy of it: pause it where it is held, or recover it after isolating that holder", layout.ErrNotAtVersion, f.namedVolume, h.Holder, h.Gen)
+			return namedOpen{}, fmt.Errorf("%w: the record of %q is live (holder %q, generation %d) and there is no local copy of it under %s. If that holder is this host, LOOK FOR THE COPY FIRST: %s. Found there: start it by name on it, nothing is given up. If another host holds the volume, pause it there. A restore gives up every write after the last checkpoint: only when the loss or a fault of the copy is confirmed in another way and that holder is fenced", layout.ErrNotAtVersion, f.namedVolume, h.Holder, h.Gen, f.durableRoot, layout.WhereACopyMayBe)
 		default:
 			return namedOpen{}, fmt.Errorf("%w: %v: nothing was written and nothing was seeded; start it again on this disk", errNamedCopyUnknown, serr)
 		}
