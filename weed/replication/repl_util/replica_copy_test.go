@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -53,7 +54,7 @@ func TestCopyChunkFromReplicas(t *testing.T) {
 				urls = append(urls, srv.URL+p)
 			}
 			var out bytes.Buffer
-			err := copyChunkFromReplicas(view, urls, func(p []byte) error { _, err := out.Write(p); return err })
+			err := copyChunkFromReplicas(view, urls, nil, func(p []byte) error { _, err := out.Write(p); return err })
 			if !errors.Is(err, tc.wantErr) || out.String() != tc.want || goodReads.Load() != tc.goodReads {
 				t.Fatalf("got %q, err %v, good replica reads %d", out.Bytes(), err, goodReads.Load())
 			}
@@ -61,11 +62,31 @@ func TestCopyChunkFromReplicas(t *testing.T) {
 	}
 	wantErr := errors.New("destination write failed")
 	var writes int
-	err := copyChunkFromReplicas(view, []string{srv.URL + "/good", srv.URL + "/good"}, func([]byte) error {
+	err := copyChunkFromReplicas(view, []string{srv.URL + "/good", srv.URL + "/good"}, nil, func([]byte) error {
 		writes++
 		return wantErr
 	})
 	if !errors.Is(err, wantErr) || writes != 1 {
 		t.Fatalf("write failure: got %v after %d writes", err, writes)
+	}
+}
+
+func TestCopyChunkFromReplicasSendsSourceCredentialToFilerProxy(t *testing.T) {
+	check := security.NewBasicAuth("admin", "secret")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !check.Allows(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		io.WriteString(w, "ABCD")
+	}))
+	defer srv.Close()
+	view := &filer.ChunkView{ViewSize: 4, ChunkSize: 4, FileId: "1,aa"}
+	basic := security.FilerBasicAuth("admin", "secret")
+	provider := func(bool) security.EncodedJwt { return basic }
+	var out bytes.Buffer
+	err := copyChunkFromReplicas(view, []string{util_http.ProxyChunkUrl(srv.Listener.Addr().String(), view.FileId)}, provider, func(p []byte) error { _, err := out.Write(p); return err })
+	if err != nil || out.String() != "ABCD" {
+		t.Fatalf("got %q, err %v", out.Bytes(), err)
 	}
 }
