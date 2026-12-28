@@ -5489,6 +5489,13 @@ func (m *FilerConf_PathConf) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.FilerCopies != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.FilerCopies))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x88
+	}
 	if m.WormRetentionTimeSeconds != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.WormRetentionTimeSeconds))
 		i--
@@ -9777,6 +9784,9 @@ func (m *FilerConf_PathConf) SizeVT() (n int) {
 	}
 	if m.WormRetentionTimeSeconds != 0 {
 		n += 2 + protohelpers.SizeOfVarint(uint64(m.WormRetentionTimeSeconds))
+	}
+	if m.FilerCopies != nil {
+		n += 2 + protohelpers.SizeOfVarint(uint64(*m.FilerCopies))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -25914,6 +25924,26 @@ func (m *FilerConf_PathConf) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 17:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FilerCopies", wireType)
+			}
+			var v uint32
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FilerCopies = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

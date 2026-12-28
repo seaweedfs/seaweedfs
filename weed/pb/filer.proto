@@ -947,6 +947,9 @@ message FilerConf {
         optional bool worm = 14;
         uint64 worm_grace_period_seconds = 15;
         uint64 worm_retention_time_seconds = 16;
+        // how many copies of the bucket, besides its owner filer, have a change
+        // before it is answered; unset inherits from the enclosing path rule
+        optional uint32 filer_copies = 17;
     }
     repeated PathConf locations = 2;
 }

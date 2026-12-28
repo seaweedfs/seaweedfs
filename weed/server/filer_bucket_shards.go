@@ -229,7 +229,10 @@ func (fs *FilerServer) ownedElsewhere(path util.FullPath) bool {
 // caller has authorized the entry and its chunks.
 func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entry, maxFilenameLength uint32) error {
 	return fs.atBucketOwner(ctx, entry.FullPath, func() error {
-		return fs.filer.CreateEntry(ctx, entry, nil, false, false, nil, false, maxFilenameLength)
+		if err := fs.filer.CreateEntry(ctx, entry, nil, false, false, nil, false, maxFilenameLength); err != nil {
+			return err
+		}
+		return fs.awaitCopied(ctx, entry.FullPath)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
@@ -283,7 +286,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
 				sendCtx = withCallerAuthContext(ctx)
 			}
-			if err = send(withForwardedShardVersion(sendCtx, shard.Version), owner); !filer_pb.IsNotWriteOwner(err) {
+			if err = send(withForwardedShardVersion(withForwardedFilerCopies(sendCtx), shard.Version), owner); !filer_pb.IsNotWriteOwner(err) {
 				return err
 			}
 		}

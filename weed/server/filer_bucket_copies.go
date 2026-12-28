@@ -57,6 +57,7 @@ type copiedBucket struct {
 	trimmedAt uint64 // last when the log was trimmed
 	released  uint64 // chunks are deleted that copies behind this may list
 	copies    map[pb.ServerAddress]*bucketCopy
+	waits     []*copiedWait
 }
 
 type bucketCopy struct {
@@ -288,8 +289,10 @@ func (c *bucketCopies) report(s *followStream, req *filer_pb.FollowBucketsReques
 	if _, follows := s.sent[req.Bucket]; !follows {
 		return
 	}
-	copied := c.bucket(req.Bucket).of(s.filer)
+	b := c.bucket(req.Bucket)
+	copied := b.of(s.filer)
 	if position := req.Last.GetPosition(); position > copied.reached {
+		b.progress(copied.reached, position)
 		copied.reached = position
 		c.deletions.progress(req.Bucket)
 	}
@@ -355,6 +358,7 @@ func (fs *FilerServer) sendBucketLog(store bucketLogStore, s *followStream, buck
 		}
 		copied := b.of(s.filer)
 		if sent.isStart {
+			b.progress(copied.reached, sent.position)
 			copied.reached = sent.position
 		}
 		if !more {

@@ -17,8 +17,8 @@ import (
 
 const (
 	concurrentBucketCopies = 2
-	bucketFollowRetryWait  = 5 * time.Second
-	bucketFollowOldFiler   = time.Minute // has no FollowBuckets
+	bucketFollowRetryWait  = 2 * time.Second // below bucketCopyFirstWait
+	bucketFollowOldFiler   = time.Minute     // has no FollowBuckets
 )
 
 // ownerFollower keeps the copies of the buckets that one filer owns.
@@ -35,6 +35,7 @@ type ownerFollower struct {
 	mu        sync.Mutex
 	following map[string]*leveldb_handle.DB
 	copying   map[string]bool
+	trimming  map[string]bool
 }
 
 // copiesByOwner returns the buckets this filer has copies of.
@@ -107,7 +108,7 @@ func (fs *FilerServer) followBucketOwner(ctx context.Context, store bucketLogSto
 			return err
 		}
 		f := &ownerFollower{fs: fs, store: store, owner: owner, client: client, stream: stream, copies: copies,
-			following: make(map[string]*leveldb_handle.DB), copying: make(map[string]bool)}
+			following: make(map[string]*leveldb_handle.DB), copying: make(map[string]bool), trimming: make(map[string]bool)}
 		if err = f.send(&filer_pb.FollowBucketsRequest{Filer: string(fs.option.Host)}); err != nil {
 			return err
 		}
@@ -201,9 +202,23 @@ func (f *ownerFollower) receive(ctx context.Context, running *sync.WaitGroup) er
 				f.copyBucket(ctx, resp.Bucket)
 			}()
 		case resp.TrimmedBefore > 0 || len(resp.Records) == 0:
-			if err = db.TrimLog(resp.TrimmedBefore, bucketLogMaxSize); err != nil {
-				glog.Warningf("copy of bucket %s: trim its log: %v", resp.Bucket, err)
+			f.mu.Lock()
+			isTrimming := f.trimming[resp.Bucket]
+			f.trimming[resp.Bucket] = true
+			f.mu.Unlock()
+			if isTrimming { // the next one makes up for it
+				continue
 			}
+			running.Add(1)
+			go func() { // writes wait for the changes that come after this
+				defer running.Done()
+				if err := db.TrimLog(resp.TrimmedBefore, bucketLogMaxSize); err != nil {
+					glog.Warningf("copy of bucket %s: trim its log: %v", resp.Bucket, err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				delete(f.trimming, resp.Bucket)
+			}()
 		default:
 			last, err := f.apply(ctx, db, resp)
 			if err != nil {
