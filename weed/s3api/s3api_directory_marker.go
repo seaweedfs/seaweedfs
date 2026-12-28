@@ -49,8 +49,9 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // removeDirectoryMarker). expiration is the lifecycle request a delete carries
 // out, nil for a client's: it removes only the entry of the identity that request
 // validated, answering ErrNoSuchKey for another, as the object write lock can
-// lapse meanwhile, and refuses with ErrPreconditionFailed a stale history that
-// holds anything but delete markers.
+// lapse meanwhile, and ErrNotImplemented on a filer that cannot check it. It
+// also refuses with ErrPreconditionFailed a stale history that holds anything
+// but delete markers.
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
@@ -205,6 +206,11 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 				}
 				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard)
 				switch {
+				case errors.Is(err, errNoObjectTransaction) && expiration != nil:
+					// The plain delete relies on the object write lock, which an
+					// expiration may have outlasted.
+					refused = s3err.ErrNotImplemented
+					return nil
 				case errors.Is(err, errNoObjectTransaction):
 					// A filer that predates transactions commits no write off the object
 					// write lock either: those writes are transactions too.

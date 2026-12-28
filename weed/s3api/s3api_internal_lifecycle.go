@@ -326,6 +326,9 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 	if code == s3err.ErrNoSuchKey {
 		return noopResolved("STALE_IDENTITY")
 	}
+	if code == s3err.ErrNotImplemented {
+		return noopResolved("NO_OBJECT_TRANSACTION")
+	}
 	if code == s3err.ErrPreconditionFailed {
 		return noopResolved("HOLDS_VERSIONS")
 	}
