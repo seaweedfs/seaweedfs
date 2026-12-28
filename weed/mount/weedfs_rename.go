@@ -985,6 +985,10 @@ func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.S
 	switch {
 	case said(target + ": " + filer_pb.ErrEntryAlreadyExists.Error()):
 		return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
+	case said(target + ": " + filer_pb.ErrReadOnly.Error()):
+		return readOnlyStatus
+	case said(target + ": " + filer_pb.ErrEntryNameTooLong.Error()):
+		return fuse.Status(syscall.ENAMETOOLONG)
 	case errors.Is(err, filer_pb.ErrNotFound), said(filer_pb.ErrNotFound.Error()):
 		return fuse.Status(syscall.ENOENT)
 	case said(target + " is not empty"):
