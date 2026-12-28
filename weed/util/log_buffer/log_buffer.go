@@ -30,22 +30,22 @@ const minSnapshotSize = 64 * 1024
 // outside - an eviction can land between any caller-side check and the read.
 const EvictionGatedOffset = -7
 
-// flushQueueDepth bounds queued flush copies (BufferSize each); a full queue
-// blocks producers, so a stalled flush backpressures writers instead of
-// pinning hundreds of buffer copies.
-const flushQueueDepth = 16
-
-// flushQueueBudget bounds the same queue in bytes. Counting copies only holds
-// if every copy is a window's worth: an entry larger than BufferSize grows its
-// window to fit, and a queue of those multiplies straight through — sixteen
-// 100 MB windows is 1.6 GB of flush copies alone. The ceiling is the one the
-// depth was chosen for, so ordinary windows still queue sixteen deep.
+// flushQueueBudget bounds the queued flush copies in bytes; a full queue blocks
+// producers, so a stalled flush backpressures writers instead of pinning
+// hundreds of buffer copies. Windows of BufferSize queue sixteen deep. An entry
+// larger than BufferSize grows its window to fit, so the count of the copies
+// would not bound them.
 //
 // This covers the flush queue only. A sealed window stays reachable through
 // prevBuffers for PreviousBufferCount more seals, and readers may take a
 // snapshot of it, so an oversized entry still costs several times its size
 // before it falls out of the ring.
-const flushQueueBudget = flushQueueDepth * BufferSize
+const flushQueueBudget = 16 * BufferSize
+
+// flushQueueDepth is not to be reached before the budget: a window is sealed
+// every flushInterval, however little it holds. A filer whose cluster is full
+// cannot write its log, and has to go on taking deletes to get out of that.
+const flushQueueDepth = 4096
 
 // Errors that can be returned by log buffer operations
 var (
