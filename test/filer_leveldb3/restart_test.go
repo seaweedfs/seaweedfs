@@ -27,6 +27,7 @@ type clients struct {
 	stop  chan struct{}
 	done  sync.WaitGroup
 	began time.Time
+	web   http.Client
 
 	mu      sync.Mutex
 	written map[string]bool
@@ -36,24 +37,12 @@ type clients struct {
 
 func (c *cluster) startClients(phase string, buckets ...string) *clients {
 	l := &clients{c: c, stop: make(chan struct{}), began: time.Now(), written: make(map[string]bool), failed: make(map[string][]string), longest: make(map[string]time.Duration)}
-	web := &http.Client{Timeout: 40 * time.Second}
+	l.web.Timeout = 40 * time.Second
 	for _, bucket := range buckets {
 		dir := "/buckets/" + bucket + "/" + phase
 		l.run("write "+bucket, func(n *filerNode, i int) error {
 			path := fmt.Sprintf("%s/%d", dir, i)
-			req, err := http.NewRequest(http.MethodPut, "http://"+n.address+path, strings.NewReader(path))
-			if err != nil {
-				return err
-			}
-			resp, err := web.Do(req)
-			if err != nil {
-				return err
-			}
-			data, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode >= 300 {
-				err = fmt.Errorf("%s: %s", resp.Status, data)
-			}
+			_, err := l.send(n, http.MethodPut, path, path)
 			if err == nil {
 				l.mu.Lock()
 				l.written[path] = true
@@ -62,15 +51,7 @@ func (c *cluster) startClients(phase string, buckets ...string) *clients {
 			return err
 		})
 		l.run("read "+bucket, func(n *filerNode, i int) error {
-			resp, err := web.Get("http://" + n.address + "/buckets/" + bucket + "/before")
-			if err != nil {
-				return err
-			}
-			defer resp.Body.Close()
-			if data, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK || string(data) != bucket {
-				return fmt.Errorf("%s: %q %v", resp.Status, data, err)
-			}
-			return nil
+			return l.expect(n, "/buckets/"+bucket+"/before", bucket)
 		})
 		l.run("mkdir "+bucket, func(n *filerNode, i int) error { // needs no volume, so no master
 			name := fmt.Sprint("dir", i)
@@ -83,11 +64,38 @@ func (c *cluster) startClients(phase string, buckets ...string) *clients {
 	return l
 }
 
+func (l *clients) send(n *filerNode, method, path, data string) (string, error) {
+	req, err := http.NewRequest(method, "http://"+n.address+path, strings.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	resp, err := l.web.Do(req)
+	if err != nil {
+		return "", err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err == nil && resp.StatusCode >= 300 {
+		err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, body)
+	}
+	return string(body), err
+}
+
+func (l *clients) expect(n *filerNode, path, data string) error {
+	got, err := l.send(n, http.MethodGet, path, "")
+	if err == nil && got != data {
+		err = fmt.Errorf("%s: %d bytes that are not the %d written, %.40q", path, len(got), len(data), got)
+	}
+	return err
+}
+
 func (l *clients) run(what string, do func(n *filerNode, i int) error) {
 	l.done.Go(func() {
 		for i := 0; ; i++ {
 			select {
 			case <-l.stop:
+				return
+			case <-l.c.t.Context().Done():
 				return
 			case <-time.After(20 * time.Millisecond):
 			}
