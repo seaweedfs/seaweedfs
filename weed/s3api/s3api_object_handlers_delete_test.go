@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -519,18 +520,23 @@ func TestBatchDeleteKeepsDependentKeysInOrder(t *testing.T) {
 // A marker in the directory of another goes first, so both directories are empty when removed.
 func TestBatchDeleteRemovesNestedMarkersDeepestFirst(t *testing.T) {
 	s3a, f := batchDeleteServer(t, "dir", "dir/subdir")
-	parentDone := make(chan struct{})
+	var mu sync.Mutex
+	childDone, parentFirst := false, false
 	s3a.newObjectWriteLock = func(_, object string) (objectWriteLock, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		if object == "dir/" {
-			return releaseObjectWriteLock(func() { close(parentDone) }), nil
+			parentFirst = !childDone
+			return noopObjectWriteLock{}, nil
 		}
-		select {
-		case <-parentDone:
-		case <-time.After(300 * time.Millisecond):
-		}
-		return noopObjectWriteLock{}, nil
+		return releaseObjectWriteLock(func() {
+			mu.Lock()
+			childDone = true
+			mu.Unlock()
+		}), nil
 	}
 	response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "dir/"}, ObjectIdentifier{Key: "dir/subdir/"})
+	require.False(t, parentFirst, "dir/ was deleted before dir/subdir/")
 	require.Empty(t, response.Errors)
 	require.Equal(t, []ObjectIdentifier{{Key: "dir/"}, {Key: "dir/subdir/"}}, response.DeletedObjects)
 	require.Len(t, f.entries, 1, "only the bucket is left")
