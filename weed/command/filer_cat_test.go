@@ -83,6 +83,7 @@ func TestRunFilerCat(t *testing.T) {
 		wantFailure   bool
 		grpcPortInUrl bool
 		scheme        string
+		userinfo      string
 	}{
 		{name: "chunks", entry: chunked, want: "chunk!"},
 		{name: "inline content", entry: inline(3), want: "abc"},
@@ -95,6 +96,7 @@ func TestRunFilerCat(t *testing.T) {
 		{name: "remote file replaced by inline content", entry: remoteOnly, cached: sameSize, want: "abcdef"},
 		{name: "address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true},
 		{name: "https url", entry: inline(3), want: "abc", scheme: "HTTPS"},
+		{name: "user info before an address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true, userinfo: "user@"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var listener net.Listener
@@ -119,11 +121,28 @@ func TestRunFilerCat(t *testing.T) {
 			if tc.grpcPortInUrl {
 				address = "127.0.0.1:8888." + strconv.Itoa(grpcPort)
 			}
-			url := cmp.Or(tc.scheme, "http") + "://" + address + "/d/f"
+			url := cmp.Or(tc.scheme, "http") + "://" + tc.userinfo + address + "/d/f"
 			require.Equal(t, !tc.wantFailure, runFilerCat(cmdFilerCat, []string{url}))
 			got, err := os.ReadFile(output)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, string(got))
+		})
+	}
+}
+
+func TestRunFilerCatRefusesMalformedAddress(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:abc", "127.0.0.1:8888.abc", "127.0.0.1:abc.18888"} {
+		t.Run(address, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "out")
+			require.NoError(t, os.WriteFile(output, []byte("kept"), 0644))
+			oldOutput := *filerCat.output
+			defer func() { *filerCat.output = oldOutput }()
+			*filerCat.output = output
+
+			require.False(t, runFilerCat(cmdFilerCat, []string{"http://" + address + "/d/f"}))
+			got, err := os.ReadFile(output)
+			require.NoError(t, err)
+			require.Equal(t, "kept", string(got))
 		})
 	}
 }
