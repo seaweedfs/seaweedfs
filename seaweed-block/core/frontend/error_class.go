@@ -85,7 +85,7 @@ func hasPermanentBackendCause(err error) bool {
 	}
 	// errors.Is traverses every child of joins, so neither an outer transient
 	// wrapper nor a sibling deadline can hide a typed storage/media failure.
-	for _, cause := range []error{syscall.EIO, syscall.ENOSPC, syscall.EROFS,
+	for _, cause := range []error{syscall.EIO, syscall.ENOSPC, syscall.EDQUOT, syscall.EROFS,
 		storage.ErrCounterExhausted, storage.ErrWALIntegrityFault, storage.ErrFsyncFailed,
 		storage.ErrAppendFailed, storage.ErrMapInvalid} {
 		if errors.Is(err, cause) {

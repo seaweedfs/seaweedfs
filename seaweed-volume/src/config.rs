@@ -1,9 +1,9 @@
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::ffi::OsString;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 
-use crate::security::tls::TlsPolicy;
+use crate::security::tls::{GrpcServerAuthPolicy, TlsPolicy};
 use crate::storage::dat_read_mode::DatReadMode;
 
 /// How this module reads the environment.
@@ -30,6 +30,11 @@ fn parse_common_names(value: &str) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// Whether a setting is on, in the spellings viper's GetBool takes.
+fn is_true(value: &str) -> bool {
+    matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
 }
 
 /// The value of the WEED_ variable `key`, or `None` when it is unset or empty:
@@ -116,7 +121,15 @@ pub struct Cli {
     pub tags: String,
 
     /// Adjust jpg orientation when uploading.
-    #[arg(long = "images.fix.orientation", default_value_t = false)]
+    #[arg(
+        long = "images.fix.orientation",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub fix_jpg_orientation: bool,
 
     /// [local|proxy|redirect] how to deal with non-local volume.
@@ -168,7 +181,15 @@ pub struct Cli {
     pub concurrent_download_limit_mb: u32,
 
     /// Enable pprof-equivalent HTTP handlers. Precludes --memprofile and --cpuprofile.
-    #[arg(long = "pprof", default_value_t = false)]
+    #[arg(
+        long = "pprof",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub pprof: bool,
 
     /// Prometheus metrics listen port.
@@ -232,7 +253,15 @@ pub struct Cli {
 
     /// <experimental> if true, prevents slow reads from blocking other requests,
     /// but large file read P99 latency will increase.
-    #[arg(long = "hasSlowRead", default_value_t = true)]
+    #[arg(
+        long = "hasSlowRead",
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub has_slow_read: bool,
 
     /// <experimental> larger values can optimize query performance but will increase memory usage.
@@ -246,7 +275,15 @@ pub struct Cli {
     pub ldb_timeout: i64,
 
     /// Serves runtime profiling data on the port specified by --debug.port.
-    #[arg(long = "debug", default_value_t = false)]
+    #[arg(
+        long = "debug",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub debug: bool,
 
     /// HTTP port for debugging.
@@ -260,7 +297,15 @@ pub struct Cli {
     /// If true, FetchAndWriteNeedle accepts arbitrary remote S3 endpoints
     /// including loopback / link-local hosts. Default rejects internal /
     /// metadata endpoints.
-    #[arg(long = "volume.allowUntrustedRemoteEndpoints", default_value_t = false)]
+    #[arg(
+        long = "volume.allowUntrustedRemoteEndpoints",
+        default_value_t = false,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
     pub allow_untrusted_remote_endpoints: bool,
 
     /// Minimum bytes an fsync batch gathers before a drained queue flushes
@@ -358,6 +403,8 @@ pub struct VolumeServerConfig {
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
     pub grpc_health_check_common_names: Vec<String>,
+    /// The servers accepted when dialing out, from [grpc.volume] and [grpc].
+    pub grpc_server_auth: GrpcServerAuthPolicy,
     pub tls_policy: TlsPolicy,
     /// Path to security.toml — stored for SIGHUP reload.
     pub security_file: String,
@@ -565,11 +612,15 @@ fn merge_options_file(args: Vec<String>) -> Vec<String> {
             continue;
         }
 
-        // Skip if already set on CLI
-        if cli_flags.contains(&name) {
+        // Skip if already set on CLI, or by a line above
+        if !cli_flags.insert(name.clone()) {
             continue;
         }
 
+        if !value.is_empty() && takes_value_after_equals(&name) {
+            extra_args.push(format!("--{}={}", name, value));
+            continue;
+        }
         extra_args.push(format!("--{}", name));
         if !value.is_empty() {
             extra_args.push(value);
@@ -579,6 +630,14 @@ fn merge_options_file(args: Vec<String>) -> Vec<String> {
     let mut merged = args;
     merged.extend(extra_args);
     merged
+}
+
+/// Whether an option is a boolean one: as in Go, `--name` alone sets it, and a
+/// value counts only as `--name=value`.
+fn takes_value_after_equals(name: &str) -> bool {
+    Cli::command()
+        .get_arguments()
+        .any(|arg| arg.get_long() == Some(name) && arg.is_require_equals_set())
 }
 
 /// Extract the options file path from args (looks for --options or -options).
@@ -595,6 +654,15 @@ fn find_options_arg(args: &[String]) -> String {
         }
     }
     String::new()
+}
+
+/// Go's `strconv.ParseBool`, which reads the value of a boolean flag.
+fn parse_go_bool(s: &str) -> Result<bool, String> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err(format!("invalid boolean value {:?}", s)),
+    }
 }
 
 /// Parse a duration with Go's `time.ParseDuration` grammar, as Go's
@@ -1103,6 +1171,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         grpc_allowed_wildcard_domain: sec.grpc_allowed_wildcard_domain,
         grpc_volume_allowed_common_names: sec.grpc_volume_allowed_common_names,
         grpc_health_check_common_names: sec.grpc_health_check_common_names,
+        grpc_server_auth: sec.grpc_volume_server_auth.or(sec.grpc_server_auth),
         tls_policy: sec.tls_policy,
         security_file: cli.security_file,
         allow_untrusted_remote_endpoints: cli.allow_untrusted_remote_endpoints,
@@ -1143,6 +1212,8 @@ pub struct SecurityConfig {
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
     pub grpc_health_check_common_names: Vec<String>,
+    pub grpc_server_auth: GrpcServerAuthPolicy,
+    pub grpc_volume_server_auth: GrpcServerAuthPolicy,
     pub tls_policy: TlsPolicy,
     pub access_ui: bool,
     /// The file was read; otherwise only defaults and WEED_ overrides are set.
@@ -1244,6 +1315,22 @@ pub fn parse_security_config(path: &str) -> SecurityConfig {
     parse_security_config_with_env(path, &process_env)
 }
 
+/// The first per-target server allowlist, like
+/// `master_allowed_server_commonnames`, among the settings of `[grpc.volume]`.
+fn target_allowlist(settings: impl Iterator<Item = (String, String)>) -> Option<String> {
+    let suffixes = [
+        "_allowed_server_commonnames",
+        "_allowed_server_wildcard_domain",
+    ];
+    settings
+        .filter(|(name, value)| {
+            let target = suffixes.iter().find_map(|s| name.strip_suffix(s));
+            !value.is_empty() && target.is_some_and(|target| !target.is_empty())
+        })
+        .map(|(name, _)| format!("grpc.volume.{name}"))
+        .min()
+}
+
 fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityConfig {
     let Some(config_path) = resolve_security_config_path(path, env) else {
         let mut cfg = SecurityConfig::default();
@@ -1267,9 +1354,25 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     );
     let setting = |name: &str| toml_setting(&table, name);
     let text = |name: &str| setting(name).unwrap_or_default();
-    let flag = |name: &str| text(name).parse().unwrap_or(false);
+    let flag = |name: &str| {
+        let lower = name.to_lowercase();
+        match toml_entry(&table, &lower.split('.').collect::<Vec<_>>()) {
+            Some(toml::Value::Integer(number)) => *number != 0,
+            Some(toml::Value::Float(number)) => *number != 0.0,
+            _ => is_true(&text(name)),
+        }
+    };
     let expires =
         |name: &str, default: i64| setting(name).map_or(0, |v| v.parse().unwrap_or(default));
+    let server_auth = |section: &str| GrpcServerAuthPolicy {
+        verify_host: flag(&format!("{section}.verify_server_host")),
+        allowed_common_names: text(&format!("{section}.allowed_server_commonNames")),
+        allowed_wildcard_domain: text(&format!("{section}.allowed_server_wildcard_domain")),
+        unapplied_allowlist: target_allowlist(toml_keys(&table).into_iter().filter_map(|key| {
+            let name = key.strip_prefix("grpc.volume.")?;
+            (!name.contains('.')).then(|| (name.to_string(), text(&key)))
+        })),
+    };
 
     let mut cfg = SecurityConfig {
         jwt_signing_key: text("jwt.signing.key").into_bytes(),
@@ -1285,6 +1388,8 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         grpc_ca_file: text("grpc.ca"),
         grpc_allowed_wildcard_domain: text("grpc.allowed_wildcard_domain"),
         grpc_health_check_common_names: parse_common_names(&text("grpc.health_check_commonNames")),
+        grpc_server_auth: server_auth("grpc"),
+        grpc_volume_server_auth: server_auth("grpc.volume"),
         https_cert_file: text("https.volume.cert"),
         https_key_file: text("https.volume.key"),
         https_ca_file: text("https.volume.ca"),
@@ -1385,6 +1490,20 @@ fn toml_entry<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Val
             _ => None,
         }
     })
+}
+
+/// Every dotted key in `table`, as viper's AllKeys lists them.
+fn toml_keys(table: &toml::Table) -> Vec<String> {
+    table
+        .iter()
+        .flat_map(|(key, value)| match value {
+            toml::Value::Table(nested) => toml_keys(nested)
+                .into_iter()
+                .map(|rest| format!("{key}.{rest}"))
+                .collect(),
+            _ => vec![key.clone()],
+        })
+        .collect()
 }
 
 /// `table` with every key lowercased, as viper holds a config file. When two
@@ -1541,7 +1660,7 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
         cfg.https_ca_file = v;
     }
     if let Some(v) = env_string(env, "WEED_HTTPS_CLIENT_ENABLED") {
-        cfg.https_client_enabled = v == "true" || v == "1";
+        cfg.https_client_enabled = is_true(&v);
     }
     if let Some(v) = env_string(env, "WEED_HTTPS_CLIENT_CERT") {
         cfg.https_client_cert_file = v;
@@ -1578,6 +1697,30 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
     if let Some(v) = env_string(env, "WEED_GRPC_HEALTH_CHECK_COMMONNAMES") {
         cfg.grpc_health_check_common_names = parse_common_names(&v);
     }
+    for (section, auth) in [
+        ("WEED_GRPC", &mut cfg.grpc_server_auth),
+        ("WEED_GRPC_VOLUME", &mut cfg.grpc_volume_server_auth),
+    ] {
+        if let Some(v) = env_string(env, &format!("{section}_VERIFY_SERVER_HOST")) {
+            auth.verify_host = is_true(&v);
+        }
+        if let Some(v) = env_string(env, &format!("{section}_ALLOWED_SERVER_COMMONNAMES")) {
+            auth.allowed_common_names = v;
+        }
+        if let Some(v) = env_string(env, &format!("{section}_ALLOWED_SERVER_WILDCARD_DOMAIN")) {
+            auth.allowed_wildcard_domain = v;
+        }
+    }
+    // Not looked up by name: the kind of server in it can be anything.
+    let volume_settings = std::env::vars_os().filter_map(|(name, _)| {
+        let name = name.into_string().ok()?;
+        let setting = name.strip_prefix("WEED_GRPC_VOLUME_")?.to_lowercase();
+        Some((setting, env_string(env, &name)?))
+    });
+    let unapplied = &mut cfg.grpc_volume_server_auth.unapplied_allowlist;
+    *unapplied = unapplied
+        .take()
+        .or_else(|| target_allowlist(volume_settings));
     if let Some(v) = env_string(env, "WEED_TLS_MIN_VERSION") {
         cfg.tls_policy.min_version = v;
     }
@@ -1595,7 +1738,7 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
             .collect();
     }
     if let Some(v) = env_string(env, "WEED_ACCESS_UI") {
-        cfg.access_ui = v == "true" || v == "1";
+        cfg.access_ui = is_true(&v);
     }
 }
 
@@ -2456,6 +2599,48 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
     }
 
     #[test]
+    fn test_boolean_options_take_a_value_as_in_go() {
+        let parse = |args: &[&str]| {
+            let args = std::iter::once("bin").chain(args.iter().copied());
+            Cli::try_parse_from(normalize_args_vec(args.map(String::from).collect()))
+        };
+        let cli = parse(&[
+            "-hasSlowRead=false",
+            "-images.fix.orientation=true",
+            "-pprof=1",
+            "-debug=F",
+            "--volume.allowUntrustedRemoteEndpoints",
+            "-port",
+            "9999",
+        ])
+        .unwrap();
+        assert!(!cli.has_slow_read);
+        assert!(cli.fix_jpg_orientation);
+        assert!(cli.pprof);
+        assert!(!cli.debug);
+        assert!(cli.allow_untrusted_remote_endpoints);
+        assert_eq!(cli.port, 9999);
+
+        let cli = parse(&[]).unwrap();
+        assert!(cli.has_slow_read && !cli.pprof && !cli.fix_jpg_orientation);
+        assert!(parse(&["-pprof=maybe"]).is_err());
+    }
+
+    #[test]
+    fn test_merge_options_file_boolean() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "hasSlowRead=false\npprof true\npprof=false\ndebug\n").unwrap();
+        let cli = Cli::parse_from(merge_options_file(vec![
+            "bin".into(),
+            "--options".into(),
+            tmp.path().to_str().unwrap().into(),
+        ]));
+        assert!(!cli.has_slow_read);
+        assert!(cli.pprof);
+        assert!(cli.debug);
+    }
+
+    #[test]
     fn test_merge_options_file_basic() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), "port=9999\ndir=/data\nmaster=localhost:9333\n").unwrap();
@@ -2672,6 +2857,86 @@ previous_key = "read-old"
 
         std::fs::write(tmp.path(), "[fips]\nmode = [\"strict\"]\n").unwrap();
         assert!(fips_setting_of(path, &fake_env(&[])).is_err());
+    }
+
+    #[test]
+    fn test_grpc_server_auth_of_the_component_comes_first() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            "[grpc]\nverify_server_host = true\n\
+             allowed_server_commonNames = \"master01.dev, volume01.dev\"\n\
+             allowed_server_wildcard_domain = \".dev\"\n\
+             [grpc.volume]\nallowed_server_commonNames = \"master02.dev\"\n",
+        )
+        .unwrap();
+        let auth = |vars: &[(&str, &str)]| {
+            let sec = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(vars));
+            sec.grpc_volume_server_auth.or(sec.grpc_server_auth)
+        };
+        let want = |names: &str, domain: &str| GrpcServerAuthPolicy {
+            verify_host: true,
+            allowed_common_names: names.to_string(),
+            allowed_wildcard_domain: domain.to_string(),
+            unapplied_allowlist: None,
+        };
+        assert_eq!(auth(&[]), want("master02.dev", ".dev"));
+        assert_eq!(
+            auth(&[
+                ("WEED_GRPC_VOLUME_ALLOWED_SERVER_COMMONNAMES", "a.dev,b.dev"),
+                ("WEED_GRPC_ALLOWED_SERVER_WILDCARD_DOMAIN", ".prod"),
+            ]),
+            want("a.dev,b.dev", ".prod")
+        );
+        for value in ["1", "t", "T", "true", "TRUE", "True"] {
+            std::fs::write(tmp.path(), "[grpc]\nverify_server_host = false\n").unwrap();
+            assert!(auth(&[("WEED_GRPC_VERIFY_SERVER_HOST", value)]).verify_host);
+            let text = format!("[grpc.volume]\nverify_server_host = \"{value}\"\n");
+            std::fs::write(tmp.path(), text).unwrap();
+            assert!(auth(&[]).verify_host, "{value}");
+        }
+        for (value, on) in [("2", true), ("0", false), ("0.5", true), ("0.0", false)] {
+            let text = format!("[grpc]\nverify_server_host = {value}\n");
+            std::fs::write(tmp.path(), text).unwrap();
+            assert_eq!(auth(&[]).verify_host, on, "{value}");
+        }
+    }
+
+    #[test]
+    fn test_per_target_server_allowlist_is_found() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            "[grpc.volume]\nallowed_server_commonNames = \"a.dev\"\n\
+             master_allowed_server_wildcard_domain = \"\"\n\
+             master_allowed_server_commonNames = \"master01.dev\"\n",
+        )
+        .unwrap();
+        let sec = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        assert_eq!(
+            sec.grpc_volume_server_auth.unapplied_allowlist.as_deref(),
+            Some("grpc.volume.master_allowed_server_commonnames")
+        );
+        let found = |name: &str| {
+            target_allowlist(std::iter::once((name.to_string(), "x".to_string()))).is_some()
+        };
+        assert!(found("master_allowed_server_wildcard_domain"));
+        assert!(!found("allowed_server_commonnames"));
+        assert!(!found("_allowed_server_commonnames"));
+
+        for file in [
+            "\"grpc.volume.master_allowed_server_commonNames\" = \"master01.dev\"\n",
+            "[grpc]\n\"volume.master_allowed_server_commonNames\" = \"master01.dev\"\n",
+            "[grpc.volume]\nmaster_allowed_server_commonNames = master01.dev\n",
+        ] {
+            std::fs::write(tmp.path(), file).unwrap();
+            let sec = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+            assert_eq!(
+                sec.grpc_volume_server_auth.unapplied_allowlist.as_deref(),
+                Some("grpc.volume.master_allowed_server_commonnames"),
+                "{file}"
+            );
+        }
     }
 
     #[test]

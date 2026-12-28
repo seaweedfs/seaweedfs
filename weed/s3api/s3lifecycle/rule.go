@@ -21,10 +21,13 @@ type Rule struct {
 
 	FilterTags map[string]string
 
-	// Zero is "not set"; can't represent an explicit
-	// <ObjectSizeGreaterThan>0</...> exclusion of empty objects.
+	// Zero is "not set".
 	FilterSizeGreaterThan int64
 	FilterSizeLessThan    int64
+
+	// FilterSizeGreaterThanZero is <ObjectSizeGreaterThan>0, which excludes
+	// empty objects and FilterSizeGreaterThan cannot tell from no bound.
+	FilterSizeGreaterThanZero bool
 }
 
 type ObjectInfo struct {

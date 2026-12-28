@@ -9,7 +9,8 @@
 # stop advertising a disk after sustained IO errors or latency degradation.
 probe = false
 timeout = "2s"
-interval = "60s"
+# the window has to hold min.samples probes, one at each interval
+interval = "5s"
 window = "1m"
 min.samples = 10
 max.stat.failures = 5

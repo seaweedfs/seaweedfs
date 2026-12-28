@@ -1068,9 +1068,11 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	stopBodyDeadline(bodyTimer)
 	defer util_http.CloseResponse(resp)
 	if post_err != nil {
-		// The three ways a pooled conn the server has closed can fail: which
-		// one depends on when its close reached this side.
-		if strings.Contains(post_err.Error(), "connection reset by peer") ||
+		// The ways a pooled conn the server has closed can fail: which one
+		// depends on when its close reached this side.
+		if errors.Is(post_err, io.EOF) ||
+			strings.Contains(post_err.Error(), "server closed idle connection") ||
+			strings.Contains(post_err.Error(), "connection reset by peer") ||
 			strings.Contains(post_err.Error(), "broken pipe") ||
 			strings.Contains(post_err.Error(), "use of closed network connection") {
 			glog.V(1).InfofCtx(ctx, "repeat error upload request %s: %v", option.UploadUrl, post_err)

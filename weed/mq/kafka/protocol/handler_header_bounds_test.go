@@ -118,7 +118,8 @@ func TestParseFetchRequestBoundsCountsByData(t *testing.T) {
 
 func TestParseOffsetFetchRequestIgnoresWireCountForCapacity(t *testing.T) {
 	h := &Handler{}
-	body := []byte{0, 1, 'g', 0xff, 0xff, 0xff, 0xff, 0, 1, 't', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7}
+	// a topic count of -1 would be a null array, so the huge count here is the largest positive one
+	body := []byte{0, 1, 'g', 0x7f, 0xff, 0xff, 0xff, 0, 1, 't', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7}
 	var req *OffsetFetchRequest
 	if grown := allocatedBytes(func() {
 		req, _ = h.parseOffsetFetchRequest(body)
