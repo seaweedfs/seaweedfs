@@ -8,6 +8,7 @@ package ecbalancer
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -45,6 +46,7 @@ type Node struct {
 	noReceive bool
 	disks     map[uint32]*disk
 	shards    map[volKey]*volumeShards
+	machine   *machine // set by buildRacks
 }
 
 type disk struct {
@@ -68,7 +70,16 @@ type volumeShards struct {
 
 type rack struct {
 	nodes     map[string]*Node
+	machines  []*machine
 	freeSlots int
+}
+
+// machine is the nodes of a rack that share a host.
+type machine struct {
+	nodes []*Node
+	// limits holds the most shards a machine may have of a volume, for the
+	// volumes that limitMachines limits. All machines share it.
+	limits map[volKey]int
 }
 
 // Move is a planned shard relocation. For a dedup deletion SourceNode==TargetNode
@@ -94,7 +105,7 @@ type Move struct {
 type Options struct {
 	DiskType           string                        // "" matches any disk type
 	ImbalanceThreshold float64                       // skip rack/node balancing below this skew
-	ReplicaPlacement   *super_block.ReplicaPlacement // nil = even spread, no per-rack/node cap
+	ReplicaPlacement   *super_block.ReplicaPlacement // nil = even spread, no per-rack/node cap; see limitMachines
 	// Ratio returns a collection's (dataShards, parityShards); nil defaults to the
 	// standard scheme. This is where a caller plugs in custom-ratio resolution.
 	Ratio func(collection string) (dataShards, parityShards int)
@@ -244,7 +255,9 @@ func (n *Node) SetEncodeTs(vid uint32, collection string, diskID uint32, encodeT
 // Plan runs the full multi-phase EC balance policy and returns the proposed
 // moves: per collection it deduplicates, then spreads data and parity shards
 // across racks and within racks (two-pass, with anti-affinity), and finally
-// balances total shard load across nodes in each rack.
+// balances total shard load across nodes in each rack. Without a requested
+// SameRackCount no machine is left with more shards of a volume than the volume
+// can lose, as far as the machines can hold it that way.
 func Plan(topo *Topology, opts Options) []Move {
 	if topo == nil || len(topo.nodes) == 0 {
 		return nil
@@ -317,6 +330,7 @@ func Plan(topo *Topology, opts Options) []Move {
 			if isFrozen(vk, nodes) {
 				continue
 			}
+			limitMachines(vk, racks, opts.DiskType, parityShardsByVolume[vk], opts.ReplicaPlacement)
 			m := detectCrossRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement, opts.RackTotalCapRaised)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
@@ -326,6 +340,7 @@ func Plan(topo *Topology, opts Options) []Move {
 				continue
 			}
 			m := detectWithinRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement)
+			m = append(m, shedOverLimit(vk, nodes, racks, opts.DiskType, dataShardsByVolume[vk], opts.ReplicaPlacement)...)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
 		}
@@ -363,7 +378,150 @@ func buildRacks(nodes map[string]*Node) map[string]*rack {
 		r.nodes[n.id] = n
 		r.freeSlots += n.receiveSlots()
 	}
+	limits := make(map[volKey]int)
+	for _, r := range racks {
+		machines := buildMachines(r)
+		for _, host := range sortedKeys(machines) {
+			m := &machine{nodes: machines[host], limits: limits}
+			for _, n := range m.nodes {
+				n.machine = m
+			}
+			r.machines = append(r.machines, m)
+		}
+	}
 	return racks
+}
+
+// shards is how many shards of the volume the machine holds.
+func (m *machine) shards(vk volKey) int {
+	count := 0
+	for _, n := range m.nodes {
+		count += volumeShardCount(n, vk)
+	}
+	return count
+}
+
+// spare is how many more shards of the volume the machine may get under its
+// limit, below 0 when it has too many.
+func (m *machine) spare(vk volKey) int {
+	if m == nil {
+		return math.MaxInt
+	}
+	limit, limited := m.limits[vk]
+	if !limited {
+		return math.MaxInt
+	}
+	return limit - m.shards(vk)
+}
+
+// room is how many shards of the volume the rack can hold, with those it has,
+// and no more than limit on a machine. The count may end once it reaches enough.
+func (r *rack) room(vk volKey, diskType string, limit, enough int) int {
+	room := 0
+	for i := 0; i < len(r.machines) && room < enough; i++ {
+		onMachine := r.machines[i].shards(vk)
+		for _, n := range r.machines[i].nodes {
+			onMachine += max(0, min(n.receiveSlots(), freeSlotsForType(n, diskType)))
+		}
+		room += min(onMachine, limit)
+	}
+	return room
+}
+
+// limitMachines holds every machine to the shards the volume can lose, when the
+// machines can hold the volume that way within the DiffRackCount of rp. A
+// SameRackCount stands instead.
+func limitMachines(vk volKey, racks map[string]*rack, diskType string, parityShards int, rp *super_block.ReplicaPlacement) {
+	if parityShards <= 0 || rp != nil && rp.SameRackCount > 0 {
+		return
+	}
+	left := 0
+	for _, r := range racks {
+		left += rackVolumeShardCount(r, vk)
+	}
+	for _, r := range racks {
+		room := r.room(vk, diskType, parityShards, left)
+		if rp != nil && rp.DiffRackCount > 0 {
+			room = min(room, rp.DiffRackCount)
+		}
+		if left -= room; left <= 0 {
+			r.machines[0].limits[vk] = parityShards
+			return
+		}
+	}
+}
+
+// shedOverLimit moves shards off the machines still over their limit: the racks
+// are spread first, and a rack can have too few machines for its share. A shard
+// goes to the rack, then the machine, then the node that ends up with the fewest
+// of the volume.
+func shedOverLimit(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, rp *super_block.ReplicaPlacement) []*move {
+	var moves []*move
+	var all []*Node
+	for _, rackID := range sortedKeys(racks) {
+		for _, m := range racks[rackID].machines {
+			for m.spare(vk) < 0 {
+				if all == nil {
+					all = sortedNodeSlice(nodes)
+				}
+				src := slices.MaxFunc(m.nodes, func(a, b *Node) int { return volumeShardCount(a, vk) - volumeShardCount(b, vk) })
+				held := slices.Collect(src.shards[vk].shardBits.All())
+				shardID := int(held[len(held)-1])
+				var dst *Node
+				var best []int
+				for _, n := range all {
+					free := min(n.receiveSlots(), freeSlotsForType(n, diskType))
+					if free <= 0 || n.machine.spare(vk) <= 0 {
+						continue
+					}
+					inRack := rackVolumeShardCount(racks[n.rack], vk)
+					if n.rack != rackID {
+						if rp != nil && rp.DiffRackCount > 0 && inRack >= rp.DiffRackCount {
+							continue
+						}
+						inRack++
+					}
+					sameType := 0
+					if info := n.shards[vk]; info != nil {
+						for sid := range info.shardBits.All() {
+							if (int(sid) < dataShards) == (shardID < dataShards) {
+								sameType++
+							}
+						}
+					}
+					rank := []int{inRack, n.machine.shards(vk), volumeShardCount(n, vk), sameType, -free}
+					if dst == nil || slices.Compare(rank, best) < 0 {
+						dst, best = n, rank
+					}
+				}
+				if dst == nil {
+					break
+				}
+				phase := "cross_rack"
+				if dst.rack == rackID {
+					phase = "within_rack"
+				}
+				dstDisk := pickBestDiskOnNode(dst, vk, diskType, shardID, dataShards)
+				moves = append(moves, &move{
+					volumeID:   vk.vid,
+					shardID:    shardID,
+					collection: vk.collection,
+					source:     src,
+					sourceDisk: shardDiskID(src, vk, shardID),
+					target:     dst,
+					targetDisk: dstDisk,
+					phase:      phase,
+				})
+				releaseShard(src, vk, shardID)
+				reserveShard(dst, vk, shardID, dstDisk)
+				src.freeSlots++
+				dst.freeSlots--
+				racks[src.rack].freeSlots++
+				racks[dst.rack].freeSlots--
+			}
+		}
+	}
+	return moves
 }
 
 // detectDuplicateShards finds shards present on more than one node and proposes
@@ -555,7 +713,7 @@ func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[strin
 	for _, n := range rackShardCount {
 		totalShards += n
 	}
-	totalCap := planRackTotalCap(vk, racks, rackShardCount, totalShards, rp)
+	totalCap := planRackTotalCap(vk, racks, rackShardCount, totalShards, diskType, rp)
 	if evenCap := ceilDivide(totalShards, numRacks); totalCap > evenCap && onCapRaised != nil {
 		onCapRaised(vk.collection, vk.vid, totalCap, evenCap)
 	}
@@ -619,10 +777,15 @@ func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[strin
 // Moves of the volume shift slots between racks without changing a rack's
 // shards-plus-free-slots, so the cap holds for the whole cross-rack phase.
 // Under SameRackCount a node's free slots count only up to the shards of the
-// volume it may still take, the limit pickBestNodeForVolume enforces.
-func planRackTotalCap(vk volKey, racks map[string]*rack, rackShardCount map[string]int, totalShards int, rp *super_block.ReplicaPlacement) int {
+// volume it may still take, the limit pickBestNodeForVolume enforces. A machine
+// with a limit counts up to that.
+func planRackTotalCap(vk volKey, racks map[string]*rack, rackShardCount map[string]int, totalShards int, diskType string, rp *super_block.ReplicaPlacement) int {
 	room := make(map[string]int, len(racks))
 	for rk, r := range racks {
+		if limit, limited := r.machines[0].limits[vk]; limited {
+			room[rk] = r.room(vk, diskType, limit, totalShards)
+			continue
+		}
 		room[rk] = rackShardCount[rk]
 		if rp == nil || rp.SameRackCount <= 0 {
 			room[rk] += max(r.freeSlots, 0)
@@ -653,10 +816,22 @@ func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[st
 	var toMove []pending
 	for _, rackID := range rackKeys {
 		shards := append([]int(nil), shardsPerRack[rackID]...)
-		// Shards this plan already moved go last, so the shed takes the others.
+		mustLeave := make(map[int]bool)
+		for _, m := range racks[rackID].machines {
+			for i := 0; i < len(shards) && m.spare(vk) < 0; i++ {
+				if nodeHoldingShard(m.nodes, vk, shards[i]) != nil {
+					mustLeave[shards[i]] = true
+				}
+			}
+		}
+		// Shards this plan already moved go last, so the shed takes the others,
+		// first those of a machine over its limit.
 		sort.Slice(shards, func(i, j int) bool {
 			if moved[shards[i]] != moved[shards[j]] {
 				return !moved[shards[i]]
+			}
+			if mustLeave[shards[i]] != mustLeave[shards[j]] {
+				return mustLeave[shards[i]]
 			}
 			return shards[i] < shards[j]
 		})
@@ -693,10 +868,10 @@ func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[st
 	var moves []*move
 	for _, pm := range toMove {
 		hasRoom := func(r string) bool {
-			return r != pm.src.rack && rackFreeForType(racks[r], diskType) > 0 &&
+			return r != pm.src.rack && rackFreeForType(racks[r], vk, diskType) > 0 &&
 				(!pm.avoidDataRack || !antiAffinity[r])
 		}
-		rackFree := func(r string) int { return rackFreeForType(racks[r], diskType) }
+		rackFree := func(r string) int { return rackFreeForType(racks[r], vk, diskType) }
 		destRack, ok := pickTarget(rackKeys, shardsPerRack, maxPerRack, antiAffinity, hasRoom, withinLimit, rackFree)
 		if !ok && totalCap > 0 && rackShardCount[pm.src.rack] > totalCap {
 			// No rack is under the per-type cap. A shard must not stay on a rack
@@ -779,10 +954,13 @@ func freeSlotsForType(n *Node, diskType string) int {
 	return free
 }
 
-func rackFreeForType(r *rack, diskType string) int {
+// rackFreeForType sums it over the nodes that may get a shard of the volume.
+func rackFreeForType(r *rack, vk volKey, diskType string) int {
 	free := 0
 	for _, n := range r.nodes {
-		free += freeSlotsForType(n, diskType)
+		if n.machine.spare(vk) > 0 {
+			free += freeSlotsForType(n, diskType)
+		}
 	}
 	return free
 }
@@ -796,7 +974,7 @@ func pickBestNodeForVolume(nodes []*Node, vk volKey, rp *super_block.ReplicaPlac
 	bestFree := -1
 	bestScore := -1
 	for _, node := range nodes {
-		if node.receiveSlots() <= 0 {
+		if node.receiveSlots() <= 0 || node.machine.spare(vk) <= 0 {
 			continue
 		}
 		count := volumeShardCount(node, vk)
@@ -1003,7 +1181,11 @@ func balanceShardTypeAcrossNodes(vk volKey, r *rack, diskType string, dataShards
 	var moves []*move
 	for _, pm := range toMove {
 		destID, ok := pickTarget(nodeKeys, shardsPerNode, maxPerNode, antiAffinity,
-			func(n string) bool { return n != pm.src.id && freeSlotsForType(r.nodes[n], diskType) > 0 },
+			func(n string) bool {
+				node := r.nodes[n]
+				return n != pm.src.id && freeSlotsForType(node, diskType) > 0 &&
+					(node.machine == pm.src.machine || node.machine.spare(vk) > 0)
+			},
 			func(n string) bool {
 				if rp != nil && rp.SameRackCount > 0 {
 					return nodeShardCount[n] < rp.SameRackCount
