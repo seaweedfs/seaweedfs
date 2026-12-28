@@ -327,12 +327,12 @@ func TestCopyObjectPreconditionFailureDeletesCopiedChunks(t *testing.T) {
 // A copy commits in one transaction on the key's write owner, without the
 // object write lock. Its conditions hold there, so it does not replace what
 // another request wrote after the gateway checked them. In a suspended bucket
-// only the gateway checks them, under the lock, after other copies.
+// only the gateway checks them, and copies take turns under the lock.
 func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
 	const dst = "/buckets/" + keepAliveDst + "/" + keepAliveObject
 	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
 		for _, raced := range []bool{false, true} {
-			underLock := raced && versioning == s3_constants.VersioningSuspended
+			suspended := versioning == s3_constants.VersioningSuspended
 			t.Run(fmt.Sprintf("versioning=%q raced=%t", versioning, raced), func(t *testing.T) {
 				f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}}
 				s3a, _, copied := copyLeakServer(t, f)
@@ -343,8 +343,8 @@ func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
 				locks := 0
 				s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
 					locks++
-					if underLock {
-						f.txnCheck(nil)
+					if raced && suspended {
+						f.txnCheck(nil) // the other request is a copy that had the lock before
 					}
 					return nil, nil
 				}
@@ -368,8 +368,11 @@ func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
 				s3a.CopyObjectHandler(rr, req)
 
 				wantLocks, wantTxns := 0, 1
-				if underLock {
-					wantLocks, wantTxns = 1, 0
+				if suspended {
+					wantLocks = 1
+					if raced {
+						wantTxns = 0
+					}
 				}
 				if locks != wantLocks || f.txnCount != wantTxns {
 					t.Errorf("the copy took %d locks and %d transactions, want %d and %d", locks, f.txnCount, wantLocks, wantTxns)

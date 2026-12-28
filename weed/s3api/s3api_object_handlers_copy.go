@@ -780,11 +780,10 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		return s3err.ErrNone
 	}
 	// The owner checks the condition again and commits under its lock of the key.
-	// In a suspended bucket the condition is checked here only, so conditional
-	// copies take turns there.
-	locked := owner == "" || dstVersioningState == s3_constants.VersioningSuspended && s3a.hasConditionalHeaders(r)
+	// In a suspended bucket the condition is checked here only, so copies take
+	// turns there.
 	var finalizeCode s3err.ErrorCode
-	if locked {
+	if owner == "" || dstVersioningState == s3_constants.VersioningSuspended {
 		finalizeCode = s3a.withObjectWriteLock(dstBucket, dstObject, checkDestination, commit)
 	} else if finalizeCode = checkDestination(); finalizeCode == s3err.ErrNone {
 		finalizeCode = commit()
