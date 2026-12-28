@@ -15,7 +15,7 @@ import (
 // role names, so this reconstructs the well-known default rather than
 // fetching every role's stored definition just to populate a suggestion list.
 func principalRoleArn(roleName string) string {
-	return "arn:aws:iam::role/" + roleName
+	return "arn:aws:iam:::role/" + roleName
 }
 
 // GetPrincipalSuggestions returns candidate ARNs for the policy editor's

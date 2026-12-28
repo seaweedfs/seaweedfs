@@ -641,3 +641,24 @@ type ListAttachedRolePoliciesResponse struct {
 	} `xml:"ListAttachedRolePoliciesResult"`
 	CommonResponse
 }
+
+// ListRolePoliciesResponse is the response for ListRolePolicies.
+type ListRolePoliciesResponse struct {
+	XMLName                xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListRolePoliciesResponse"`
+	ListRolePoliciesResult struct {
+		PolicyNames []string `xml:"PolicyNames>member"`
+		IsTruncated bool     `xml:"IsTruncated"`
+	} `xml:"ListRolePoliciesResult"`
+	CommonResponse
+}
+
+// ListInstanceProfilesForRoleResponse is the response for
+// ListInstanceProfilesForRole.
+type ListInstanceProfilesForRoleResponse struct {
+	XMLName                           xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListInstanceProfilesForRoleResponse"`
+	ListInstanceProfilesForRoleResult struct {
+		InstanceProfiles []string `xml:"InstanceProfiles>member"`
+		IsTruncated      bool     `xml:"IsTruncated"`
+	} `xml:"ListInstanceProfilesForRoleResult"`
+	CommonResponse
+}

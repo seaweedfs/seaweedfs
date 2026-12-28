@@ -58,7 +58,7 @@ func TestRoleLifecycle(t *testing.T) {
 	})
 	require.Nil(t, iamErr)
 	created := resp.(*iamlib.CreateRoleResponse).CreateRoleResult.Role
-	assert.Equal(t, "arn:aws:iam::role/app", created.Arn)
+	assert.Equal(t, "arn:aws:iam:::role/app", created.Arn)
 	assert.NotEmpty(t, created.RoleId)
 	assert.NotEmpty(t, created.CreateDate)
 	decoded, err := url.PathUnescape(created.AssumeRolePolicyDocument)
@@ -77,6 +77,14 @@ func TestRoleLifecycle(t *testing.T) {
 	attached := resp.(*iamlib.ListAttachedRolePoliciesResponse).ListAttachedRolePoliciesResult.AttachedPolicies
 	require.Len(t, attached, 1)
 	assert.Equal(t, "read-bucket", attached[0].PolicyName)
+
+	// terraform reads the first after creating a role and the second before deleting it
+	resp, iamErr = roleAction(t, api, map[string]string{"Action": actionListRolePolicies, "RoleName": "app"})
+	require.Nil(t, iamErr)
+	assert.Empty(t, resp.(*iamlib.ListRolePoliciesResponse).ListRolePoliciesResult.PolicyNames)
+	resp, iamErr = roleAction(t, api, map[string]string{"Action": actionListInstanceProfilesForRole, "RoleName": "app"})
+	require.Nil(t, iamErr)
+	assert.Empty(t, resp.(*iamlib.ListInstanceProfilesForRoleResponse).ListInstanceProfilesForRoleResult.InstanceProfiles)
 
 	_, iamErr = roleAction(t, api, map[string]string{"Action": actionDeleteRole, "RoleName": "app"})
 	requireIamCode(t, iamErr, iam.ErrCodeDeleteConflictException)
@@ -121,6 +129,8 @@ func TestRoleActionsRefuseWhatTheyCannotHonour(t *testing.T) {
 		{"attach missing policy", map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/nope"}, iam.ErrCodeNoSuchEntityException},
 		{"detach unattached", map[string]string{"Action": actionDetachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"}, iam.ErrCodeNoSuchEntityException},
 		{"missing role", map[string]string{"Action": actionDeleteRole, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
+		{"inline policies of a missing role", map[string]string{"Action": actionListRolePolicies, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
+		{"instance profiles of a missing role", map[string]string{"Action": actionListInstanceProfilesForRole, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
 		{"name leaving the role store", map[string]string{"Action": actionCreateRole, "RoleName": "../identities/admin", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
 		{"name too long", map[string]string{"Action": actionCreateRole, "RoleName": strings.Repeat("a", 65), "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
 	}
@@ -163,7 +173,7 @@ func TestReadOnlyAllowsRoleReadsAndDeniesMutations(t *testing.T) {
 	require.Nil(t, iamErr)
 	api.readOnly = true
 
-	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies} {
+	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app"})
 		assert.Nil(t, iamErr, "%s must be allowed in read-only mode", action)
 	}
