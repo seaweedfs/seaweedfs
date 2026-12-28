@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -47,10 +48,11 @@ func (fs *FilerServer) IndexInodes(ctx context.Context, req *filer_pb.IndexInode
 		}
 		return &filer_pb.IndexInodesResponse{}, nil
 	}
+	signatures := slices.Clip(req.Signatures) // each update appends to them
 	var g errgroup.Group
 	g.SetLimit(concurrentIndexInodes)
 	for _, item := range req.Items {
-		g.Go(func() error { return fs.indexInode(ctx, item, req.FromRoot, req.Signatures) })
+		g.Go(func() error { return fs.indexInode(ctx, item, req.FromRoot, signatures) })
 	}
 	if err := g.Wait(); err != nil {
 		return nil, err

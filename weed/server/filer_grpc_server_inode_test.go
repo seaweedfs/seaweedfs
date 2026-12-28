@@ -311,7 +311,7 @@ func testInodeIndex(t *testing.T, store filer.FilerStore) {
 func TestIndexInodesOfABatch(t *testing.T) {
 	h := newIndexingFiler(t, newLevelDB2Store(t))
 	h.mkdir("/d", 1000)
-	req := &filer_pb.IndexInodesRequest{}
+	req := &filer_pb.IndexInodesRequest{Signatures: append(make([]int32, 0, 8), 7)}
 	for i := uint64(1); i <= 256; i++ {
 		name := fmt.Sprintf("f%d", i)
 		if i%10 != 0 {
