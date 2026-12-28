@@ -78,25 +78,51 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	var dst io.Writer
-
-	f, openErr := os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if openErr != nil {
-		return fmt.Errorf("failed to create file %s: %v", fileName, openErr)
+	useAtomicReplace := true
+	existingMode := os.FileMode(0644)
+	if info, statErr := os.Stat(fileName); statErr == nil {
+		if !info.Mode().IsRegular() {
+			useAtomicReplace = false
+		} else {
+			existingMode = info.Mode().Perm()
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("failed to stat file %s: %v", fileName, statErr)
 	}
-	defer f.Close()
 
-	dst = f
-
-	if strings.HasSuffix(fileName, ".gz") || strings.HasSuffix(fileName, ".gzip") {
-		gw := gzip.NewWriter(dst)
+	var f *os.File
+	var tmpName string
+	committed := false
+	if useAtomicReplace {
+		var openErr error
+		f, openErr = os.CreateTemp(filepath.Dir(fileName), "."+filepath.Base(fileName)+".*.tmp")
+		if openErr != nil {
+			return fmt.Errorf("failed to create temp file for %s: %v", fileName, openErr)
+		}
+		tmpName = f.Name()
 		defer func() {
-			err1 := gw.Close()
-			if err == nil {
-				err = err1
+			if !committed {
+				_ = os.Remove(tmpName)
 			}
 		}()
+	} else {
+		var openErr error
+		f, openErr = os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+		if openErr != nil {
+			return fmt.Errorf("failed to create file %s: %v", fileName, openErr)
+		}
+	}
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
 
+	var dst io.Writer = f
+	var gw *gzip.Writer
+
+	if strings.HasSuffix(fileName, ".gz") || strings.HasSuffix(fileName, ".gzip") {
+		gw = gzip.NewWriter(dst)
 		dst = gw
 	}
 
@@ -105,7 +131,8 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 		cipherKey = util.GenCipherKey()
 	}
 
-	err = doTraverseBfsAndSaving(commandEnv, writer, path, *verbose, true, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
+	requireExisting := path != "/"
+	err = traverseBfsAndSaving(commandEnv, writer, path, *verbose, true, requireExisting, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 		if !entry.Entry.IsDirectory {
 			ext := filepath.Ext(entry.Entry.Name)
 			if encrypted, encErr := util.Encrypt([]byte(entry.Entry.Name), cipherKey); encErr == nil {
@@ -142,11 +169,38 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 		return nil
 	})
 
-	if err == nil {
-		fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.FilerAddress().ToHttpAddress(), path, fileName)
+	if gw != nil {
+		if closeErr := gw.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+	}
+	if err == nil && useAtomicReplace {
+		if syncErr := f.Sync(); syncErr != nil {
+			err = syncErr
+		}
+	}
+	if closeErr := f.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	f = nil
+
+	if err != nil {
+		return err
 	}
 
-	return err
+	if useAtomicReplace {
+		if chmodErr := os.Chmod(tmpName, existingMode); chmodErr != nil {
+			return fmt.Errorf("failed to chmod temp file %s: %v", tmpName, chmodErr)
+		}
+		if renameErr := os.Rename(tmpName, fileName); renameErr != nil {
+			return fmt.Errorf("failed to replace %s: %v", fileName, renameErr)
+		}
+		committed = true
+	}
+
+	fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.FilerAddress().ToHttpAddress(), path, fileName)
+
+	return nil
 
 }
 
@@ -283,9 +337,22 @@ func doTraverseSnapshotAndSaving(filerClient filer_pb.FilerClient, writer io.Wri
 }
 
 func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+	return traverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, false, genFn, saveFn)
+}
+
+func traverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, requireExisting bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Look up the directory/entry itself before starting traversal.
+	// Propagate non-ErrNotFound errors; ErrNotFound may still be an implicit
+	// prefix whose children are listable via TraverseBfs.
+	rootEntry, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path))
+	rootNotFound := errors.Is(getErr, filer_pb.ErrNotFound)
+	if getErr != nil && !rootNotFound {
+		return fmt.Errorf("failed to get entry %s: %w", path, getErr)
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -306,16 +373,11 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	var hasErr atomic.Bool
 
 	// also save the directory itself (path) if it exists in the filer
-	if e, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path)); getErr != nil {
-		// Entry not found is expected and can be ignored; log other errors.
-		if !errors.Is(getErr, filer_pb.ErrNotFound) {
-			fmt.Fprintf(writer, "failed to get entry %s: %v\n", path, getErr)
-		}
-	} else if e != nil {
+	if rootEntry != nil {
 		parentDir, _ := util.FullPath(path).DirAndName()
 		protoMessage := &filer_pb.FullEntry{
 			Dir:   parentDir,
-			Entry: e,
+			Entry: rootEntry,
 		}
 
 		if genErr := genFn(ctx, protoMessage, outputChan); genErr != nil {
@@ -328,7 +390,7 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 			<-saveErrChan
 			return genErr
 		} else {
-			if e.IsDirectory {
+			if rootEntry.IsDirectory {
 				atomic.AddUint64(&dirCount, 1)
 			} else {
 				atomic.AddUint64(&fileCount, 1)
@@ -336,7 +398,6 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 		}
 	}
 
-	defer cancel()
 	systemLogChildPrefix := filer.SystemLogDir + "/"
 	err := filer_pb.TraverseBfs(ctx, filerClient, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
@@ -388,6 +449,9 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	}
 	if saveErr != nil {
 		return saveErr
+	}
+	if requireExisting && rootNotFound && dirCount == 0 && fileCount == 0 {
+		return fmt.Errorf("path %s not found: %w", path, filer_pb.ErrNotFound)
 	}
 
 	if writer != nil {
