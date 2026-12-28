@@ -82,10 +82,12 @@ enabled = true
 # (see [jwt.filer_signing]), and an access level without a JWT key is no longer
 # open. /healthz and /readyz stay open. A browser request from another website
 # (an Origin other than the filer's own host) can use these credentials only if
-# its origin is listed in cors.allowed_origins. Components that call the filer HTTP
-# port (mount, filer.sync and filer.backup with -filerProxy, sftp, volume.fsck)
-# authenticate with the filer JWT, so set jwt.filer_signing.key, and
-# jwt.filer_signing.read.key for their reads, if you run them.
+# its origin is listed in cors.allowed_origins. filer.sync and filer.backup with
+# -filerProxy send these credentials for an access level that has no filer JWT
+# key; filer.sync reads them from -a.security and -b.security, else from this
+# file. Other components that call the filer HTTP port (mount, sftp,
+# volume.fsck) authenticate with the filer JWT, so set jwt.filer_signing.key,
+# and jwt.filer_signing.read.key for their reads, if you run them.
 # Env: WEED_FILER_BASIC_AUTH_USER, WEED_FILER_BASIC_AUTH_PASSWORD
 [filer.basic_auth]
 user = ""
