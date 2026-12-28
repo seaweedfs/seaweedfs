@@ -1373,18 +1373,20 @@ func copyRenameInSource(
 	dest *remote_pb.RemoteStorageLocation,
 	storageClass string,
 ) error {
+	existing, statErr := client.StatFile(dest)
+	if statErr == nil && remote_storage.Describes(current.RemoteEntry, existing) {
+		glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
+		return updateLocalEntry(filerClient, dir, current, existing, client, dest)
+	}
+	if statErr != nil && !errors.Is(statErr, remote_storage.ErrRemoteObjectNotFound) {
+		return statErr
+	}
 	srcClient, srcLoc, err := renameInSource(filerClient, client, mountedDir, remoteStorageMountLocation, current, renameSrc)
 	if err != nil {
 		return err
 	}
-	if existing, err := client.StatFile(dest); err == nil {
-		if remote_storage.Describes(current.RemoteEntry, existing) {
-			glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
-			return updateLocalEntry(filerClient, dir, current, existing, client, dest)
-		}
+	if statErr == nil {
 		glog.V(0).Infof("%s holds an object the entry does not describe (size %d, want %d); replacing it from %s", remote_storage.FormatLocation(dest), existing.RemoteSize, current.RemoteEntry.RemoteSize, remote_storage.FormatLocation(srcLoc))
-	} else if !errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
-		return err
 	}
 	stat, err := srcClient.StatFile(srcLoc)
 	if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {

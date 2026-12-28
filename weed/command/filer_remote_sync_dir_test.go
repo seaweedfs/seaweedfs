@@ -3199,6 +3199,27 @@ func TestSupersededRenameInRecoversTheCurrentEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("an empty file renamed in from no mount, replaced by an import: only a stamp", func(t *testing.T) {
+		empty := &filer_pb.Entry{Name: "a.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096669}}
+		imported := &filer_pb.Entry{
+			Name:        "a.txt",
+			Attributes:  &filer_pb.FuseAttributes{Mtime: 1786096700, FileSize: 4},
+			RemoteEntry: &filer_pb.RemoteEntry{StorageName: "b2", RemoteETag: "def", RemoteSize: 4, RemoteMtime: 1786096700},
+		}
+		remote := &recordingRemote{objects: map[string][]byte{"/mnt/lock/a.txt": []byte("data")}, statETags: map[string]string{"/mnt/lock/a.txt": "def"}}
+		filerClient := newFilerClient(imported)
+		resp := &filer_pb.SubscribeMetadataResponse{
+			Directory:         mountedDir + "/lock",
+			EventNotification: &filer_pb.EventNotification{NewParentPath: mountedDir + "/lock", NewEntry: empty},
+		}
+		if err := processCreateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, resp, true, "/unmounted/a.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if len(remote.writes) != 0 {
+			t.Errorf("writes = %+v, want the imported object left alone", remote.writes)
+		}
+	})
+
 	t.Run("no object on either side: the event fails", func(t *testing.T) {
 		remote := &recordingRemote{objects: map[string][]byte{}}
 		filerClient := newFilerClient(uncached)
