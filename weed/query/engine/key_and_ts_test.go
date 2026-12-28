@@ -21,6 +21,8 @@ func TestWhereComparesKeysAsText(t *testing.T) {
 		"_key LIKE 'user-%'":           true,
 		"_key LIKE 'user.7'":           false,
 		"_key LIKE 'user_7'":           true,
+		`_key LIKE 'user\_7'`:          false,
+		`_key LIKE 'user\-7'`:          true,
 		"_key IN ('a', 'user-7')":      true,
 		"_key BETWEEN 'u' AND 'v'":     true,
 		"_key NOT BETWEEN 'u' AND 'v'": false,
@@ -53,6 +55,12 @@ func TestLikeTakesOtherCharactersAsTheyAre(t *testing.T) {
 		{"x", "[x]", false},
 		{"1+1", "1+_", true},
 		{"first\nsecond", "first%second", true},
+		{"100%", `100\%`, true},
+		{"1000", `100\%`, false},
+		{"a_b", `a\_b`, true},
+		{"axb", `a\_b`, false},
+		{`a\b`, `a\\b`, true},
+		{`a\`, `a\`, true},
 	} {
 		value := &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: tc.value}}
 		if got := engine.valueLike(value, tc.pattern); got != tc.want {

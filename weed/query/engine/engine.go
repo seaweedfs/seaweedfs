@@ -3435,13 +3435,32 @@ func (e *SQLEngine) valueLike(fieldValue *schema_pb.Value, compareValue interfac
 
 	// Convert SQL LIKE pattern to Go regex pattern
 	// % matches any sequence of characters (.*), _ matches single character (.), line breaks included,
-	// and every other character stands for itself
-	regexPattern := strings.ReplaceAll(regexp.QuoteMeta(pattern), "%", ".*")
-	regexPattern = strings.ReplaceAll(regexPattern, "_", ".")
-	regexPattern = "(?s)^" + regexPattern + "$" // Anchor to match entire string
+	// a backslash makes the next character literal, as in PostgreSQL, and every other character stands for itself
+	var regexPattern strings.Builder
+	regexPattern.WriteString("(?s)^")
+	escaped := false
+	for _, r := range pattern {
+		switch {
+		case escaped:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%':
+			regexPattern.WriteString(".*")
+		case r == '_':
+			regexPattern.WriteString(".")
+		default:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	if escaped {
+		regexPattern.WriteString(`\\`)
+	}
+	regexPattern.WriteString("$")
 
 	// Compile and match regex
-	regex, err := regexp.Compile(regexPattern)
+	regex, err := regexp.Compile(regexPattern.String())
 	if err != nil {
 		return false // Invalid pattern
 	}
