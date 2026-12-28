@@ -116,6 +116,8 @@ func TestColumnsWithCapitals(t *testing.T) {
 		`SELECT COUNT(userId), MIN(userid), MAX("userId") FROM t WHERE userid > 0`: "COUNT(userId),MIN(userId),MAX(userId): 2,7,8",
 		`SELECT userId + 1 FROM t`:                                                 "userId+1: 8 9",
 		`SELECT UPPER(name) FROM t WHERE userid = 7`:                               "UPPER(Name): ADA",
+		`SELECT COUNT(*) FROM t WHERE "_TS_NS" != 1735689600000000000`:             "COUNT(*): 1",
+		`SELECT COUNT(*) FROM t WHERE "_TS_NS" > 1735689600000000000`:              "COUNT(*): 1",
 	} {
 		result, err := engine.ExecuteSQL(context.Background(), query)
 		if err != nil || result.Error != nil {
