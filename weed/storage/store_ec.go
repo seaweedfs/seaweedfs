@@ -105,7 +105,7 @@ func (s *Store) FindEcShardTargetLocation(collection string, vid needle.VolumeId
 		}
 		freeCount := ecFreeShardCount(loc, dataShardCount)
 		if owned == 0 {
-			if loc.isDiskSpaceLow.Load() {
+			if loc.isDiskSpaceLow.Load() || loc.isReadOnly() {
 				continue
 			}
 			if freeCount <= 0 {

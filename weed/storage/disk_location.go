@@ -83,8 +83,12 @@ type DiskLocation struct {
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
 	// read-only and the location offers no free slots. Fixed at startup.
 	readOnlyMount bool
-	syncBatch     SyncBatchOption
-	closeCh       chan struct{}
+	// turnedReadOnly: the filesystem of dir or idxDir became read-only while the
+	// server runs, as Linux does when it finds an error in one. The volumes are
+	// read as before and take no writes or deletes.
+	turnedReadOnly atomic.Bool
+	syncBatch      SyncBatchOption
+	closeCh        chan struct{}
 }
 
 func GenerateDirUuid(dir string) (dirUuidString string, err error) {
@@ -952,5 +956,29 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 		}
 
 		glog.V(logLevel).Infof("dir %s %s", dir, desc)
+	}
+	l.checkReadOnly()
+}
+
+// isReadOnly reports whether the filesystem of the location takes no writes.
+func (l *DiskLocation) isReadOnly() bool {
+	return l.readOnlyMount || l.turnedReadOnly.Load()
+}
+
+// checkReadOnly looks whether a filesystem turned read-only, or back.
+func (l *DiskLocation) checkReadOnly() {
+	if !l.readOnlyMount {
+		l.setTurnedReadOnly(util.IsReadOnlyMount(l.Directory) || util.IsReadOnlyMount(l.IdxDirectory))
+	}
+}
+
+func (l *DiskLocation) setTurnedReadOnly(on bool) {
+	if l.turnedReadOnly.Swap(on) == on {
+		return
+	}
+	if on {
+		glog.Errorf("%s turned read-only: its volumes take no writes, and no new volumes go there", l.Directory)
+	} else {
+		glog.V(0).Infof("%s takes writes again", l.Directory)
 	}
 }

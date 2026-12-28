@@ -344,7 +344,7 @@ impl Store {
             if effective_free <= 0 {
                 continue;
             }
-            if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.read_only_mount {
+            if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.is_read_only() {
                 continue;
             }
             if !has_room_for_new_volume(
@@ -382,7 +382,7 @@ impl Store {
 
         let mut best: Option<(usize, i64)> = None;
         for (i, loc) in self.locations.iter().enumerate() {
-            if !pred(loc) || loc.is_disk_space_low.load(Ordering::Relaxed) || loc.read_only_mount {
+            if !pred(loc) || loc.is_disk_space_low.load(Ordering::Relaxed) || loc.is_read_only() {
                 continue;
             }
 
@@ -465,7 +465,7 @@ impl Store {
     ) -> Option<usize> {
         let loc_idx = self.locations.iter().position(|loc| {
             loc.disk_type == *disk_type
-                && !loc.read_only_mount
+                && !loc.is_read_only()
                 && loc.find_volume(vid).is_some()
                 && (self.disk_stats_of)(&loc.directory).1 > VOLUME_CREATE_VIF_BYTES
                 && (self.disk_stats_of)(&loc.idx_directory).1
@@ -559,7 +559,7 @@ impl Store {
         let mut best: Option<(usize, u8, usize, i64)> = None;
         for (i, loc) in self.locations.iter().enumerate() {
             let owned = owned_ec_shard_count(loc, vid, shard_ids);
-            if loc.read_only_mount || required.as_ref().is_some_and(|t| loc.disk_type != *t) {
+            if loc.is_read_only() || required.as_ref().is_some_and(|t| loc.disk_type != *t) {
                 // An owner that cannot take the copy still owns the shard:
                 // placing another copy on a sibling would register it on two disks.
                 // A typed copy also yields to an unmounted file of the shard there,

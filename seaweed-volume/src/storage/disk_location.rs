@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::MinFreeSpace;
 use crate::storage::erasure_coding::ec_bitrot::remove_bitrot_sidecars;
@@ -48,6 +48,11 @@ pub struct DiskLocation {
     /// filesystem. Volumes load read-only and the location offers no free
     /// slots. Fixed at startup.
     pub read_only_mount: bool,
+    /// Go's `DiskLocation.turnedReadOnly`: the filesystem of dir or idx_dir
+    /// became read-only while the server runs, as Linux does when it finds an
+    /// error in one. The volumes are read as before and take no writes or
+    /// deletes.
+    pub turned_read_only: Arc<AtomicBool>,
     pub available_space: AtomicU64,
     /// Headroom promised to in-flight copies that statfs cannot see yet.
     /// Probes keep it out of available_space so they cannot re-spend it; a
@@ -115,6 +120,7 @@ impl DiskLocation {
             directory: directory.to_string(),
             idx_directory: idx_dir,
             read_only_mount,
+            turned_read_only: Arc::new(AtomicBool::new(false)),
             directory_uuid,
             disk_type,
             tags,
@@ -425,6 +431,7 @@ impl DiskLocation {
                             ) {
                                 Ok(mut v) => {
                                     v.location_disk_space_low = self.is_disk_space_low.clone();
+                                    v.location_read_only = self.turned_read_only.clone();
                                     opened.lock().unwrap().push((collection.clone(), *vid, v));
                                     break;
                                 }
@@ -840,6 +847,7 @@ impl DiskLocation {
             spec,
         )?;
         v.location_disk_space_low = self.is_disk_space_low.clone();
+        v.location_read_only = self.turned_read_only.clone();
         crate::metrics::VOLUME_GAUGE
             .with_label_values(&[spec.collection, "volume"])
             .inc();
@@ -1011,7 +1019,7 @@ impl DiskLocation {
     /// Matches Go's FindFreeLocation formula:
     ///   free = ((MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()) / DataShardsCount
     pub fn free_volume_count(&self) -> i32 {
-        if self.read_only_mount {
+        if self.is_read_only() {
             return 0;
         }
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
@@ -1076,8 +1084,33 @@ impl DiskLocation {
         is_low
     }
 
+    /// Whether the filesystem of the location takes no writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_mount || self.turned_read_only.load(Ordering::Relaxed)
+    }
+
+    /// Look whether a filesystem turned read-only, or back.
+    fn check_read_only(&self) {
+        if self.read_only_mount {
+            return;
+        }
+        let on = is_read_only_mount(&self.directory) || is_read_only_mount(&self.idx_directory);
+        if self.turned_read_only.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        if on {
+            error!(
+                "{} turned read-only: its volumes take no writes, and no new volumes go there",
+                self.directory
+            );
+        } else {
+            info!("{} takes writes again", self.directory);
+        }
+    }
+
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
+        self.check_read_only();
         let (total, free) = get_disk_stats(&self.directory);
         self.disk_total_bytes.store(total, Ordering::Relaxed);
         self.disk_free_bytes.store(free, Ordering::Relaxed);

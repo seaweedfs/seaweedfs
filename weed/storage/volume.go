@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -842,6 +843,7 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	// The location is attached when the volume joins a disk location, which is
 	// after NewVolume hands it back.
 	diskSpaceLow = v.location != nil && v.location.isDiskSpaceLow.Load()
+	noWriteOrDelete = noWriteOrDelete || v.location != nil && v.location.turnedReadOnly.Load()
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
 }
 
@@ -850,6 +852,15 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
 	readOnly, noWriteOrDelete, _, _ := v.ReadOnlyReasons()
 	return readOnly, readOnly && !noWriteOrDelete
+}
+
+// checkReadWriteError counts the errors that tell of a failing disk. One write
+// that finds the filesystem read-only stops the writes to all volumes there.
+func (v *Volume) checkReadWriteError(err error) {
+	v.IoErrorTracker.checkReadWriteError(err)
+	if err != nil && errors.Is(err, syscall.EROFS) && v.location != nil {
+		v.location.setTurnedReadOnly(true)
+	}
 }
 
 var errVolumeUnavailable = errors.New("volume unavailable")

@@ -362,7 +362,7 @@ func (s *Store) FindFreeLocation(filterFn func(location *DiskLocation) bool, rep
 		if filterFn != nil && !filterFn(location) {
 			continue
 		}
-		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
+		if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 			continue
 		}
 		currentFreeCount := atomic.LoadInt32(&location.MaxVolumeCount) - int32(location.VolumesLen())
@@ -429,7 +429,7 @@ func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, 
 	s.volumeCreateLock.Lock()
 	defer s.volumeCreateLock.Unlock()
 	for _, location := range s.Locations {
-		if location.DiskType != diskType || location.readOnlyMount || location.isDiskUnavailable.Load() {
+		if location.DiskType != diskType || location.isReadOnly() || location.isDiskUnavailable.Load() {
 			continue
 		}
 		if _, found := location.FindVolume(vid); !found {
@@ -509,6 +509,7 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			}
 			return nil
 		} else {
+			location.checkReadOnly()
 			return err
 		}
 	}
@@ -550,7 +551,7 @@ func hasRoomForNewVolume(location *DiskLocation, preallocate int64) bool {
 // hasFreeDiskLocation checks if a disk location has free space
 func (s *Store) hasFreeDiskLocation(location *DiskLocation) bool {
 	// Check if disk space is low first
-	if location.isDiskSpaceLow.Load() || location.readOnlyMount {
+	if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 		return false
 	}
 
@@ -676,7 +677,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		}
 		var deleteVids []needle.VolumeId
 		effectiveMaxCount := atomic.LoadInt32(&location.MaxVolumeCount)
-		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
+		if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 			usedSlots := int32(location.LocalVolumesLen())
 			usedSlots += int32(erasure_coding.VolumeSlots(int64(location.EcShardCount())))
 			effectiveMaxCount = usedSlots

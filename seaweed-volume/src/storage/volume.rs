@@ -2093,6 +2093,9 @@ pub struct Volume {
     /// Shared flag from the parent DiskLocation indicating low disk space.
     /// Matches Go's `v.location.isDiskSpaceLow` checked in `IsReadOnly()`.
     pub location_disk_space_low: Arc<AtomicBool>,
+    /// Shared flag from the parent DiskLocation: its filesystem turned
+    /// read-only. Go's `v.location.turnedReadOnly`.
+    pub location_read_only: Arc<AtomicBool>,
 
     last_modified_ts_seconds: AtomicU64,
     pub last_disk_check_ns: Arc<std::sync::atomic::AtomicI64>, // for phantom volume detection cache
@@ -2371,6 +2374,7 @@ impl Volume {
             writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
+            location_read_only: Arc::new(AtomicBool::new(false)),
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
@@ -2435,6 +2439,7 @@ impl Volume {
             writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
+            location_read_only: Arc::new(AtomicBool::new(false)),
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
@@ -4310,8 +4315,14 @@ impl Volume {
         Ok(false)
     }
 
-    /// Take an append whose sync failed back off the .dat.
+    /// Take an append that failed, or whose sync did, back off the .dat. When
+    /// nothing of it was stored, as on a filesystem that turned read-only,
+    /// there is nothing to take back.
     fn undo_unsynced_append(&self, io: &VolumeIo, offset: u64) {
+        let len = io.dat_file.as_ref().and_then(|f| f.metadata().ok());
+        if len.is_some_and(|m| m.len() <= offset) {
+            return;
+        }
         if let Err(te) = self.truncate_dat(io, offset) {
             // The rejected record is still on the end. A later append
             // would bury it mid-file, where the .dat tail check cannot
@@ -4969,15 +4980,18 @@ impl Volume {
             || self.writes_stopped.load(Ordering::Acquire)
             || self.io_unavailable.is_set()
             || self.location_disk_space_low.load(Ordering::Relaxed)
+            || self.location_read_only.load(Ordering::Relaxed)
     }
 
     /// Mirrors Go's ReadOnlyReasons: `no_write_or_delete` already covers the
-    /// io_unavailable quarantine and stopped writes.
+    /// io_unavailable quarantine, stopped writes and a disk that turned
+    /// read-only.
     pub fn read_only_reasons(&self) -> (bool, bool, bool, bool) {
         let (flag_or_delete, no_write_can_delete) = self.no_write_flags();
         let no_write_or_delete = flag_or_delete
             || self.writes_stopped.load(Ordering::Acquire)
-            || self.io_unavailable.is_set();
+            || self.io_unavailable.is_set()
+            || self.location_read_only.load(Ordering::Relaxed);
         let disk_space_low = self.location_disk_space_low.load(Ordering::Relaxed);
         (
             no_write_or_delete || no_write_can_delete || disk_space_low,
@@ -8048,9 +8062,20 @@ impl Volume {
         self.dir != dir_idx && has_ecx(&volume_file_name(&self.dir, &self.collection, self.id))
     }
 
-    /// Matches Go's `checkReadWriteError` in `weed/storage/io_error.go`.
+    /// Matches Go's `Volume.checkReadWriteError`: it counts the errors that
+    /// tell of a failing disk, and one write that finds the filesystem
+    /// read-only stops the writes to all volumes there.
     fn check_read_write_error(&self, err: Option<&io::Error>) {
         self.io_errors.check_read_write_error(err);
+        #[cfg(unix)]
+        if err.is_some_and(|e| e.raw_os_error() == Some(libc::EROFS))
+            && !self.location_read_only.swap(true, Ordering::Relaxed)
+        {
+            error!(
+                volume_id = self.id.0,
+                "{} turned read-only: its volumes take no writes", self.dir
+            );
+        }
     }
 
     pub fn get_io_error_state(&self) -> (Option<String>, i32, bool) {
@@ -8779,6 +8804,76 @@ mod tests {
             before,
             "a refused write appended bytes"
         );
+    }
+
+    /// Mirrors Go's TestDiskThatTurnsReadOnlyStopsTheWritesToItsVolumes: the
+    /// first write that finds the filesystem read-only stops the writes to all
+    /// volumes there, which stay readable, until it takes writes again.
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_that_turns_read_only_stops_the_writes_to_its_volumes() {
+        use crate::config::MinFreeSpace;
+        use crate::storage::disk_location::DiskLocation;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        for vid in [1, 2] {
+            loc.create_volume(VolumeId(vid), NeedleMapKind::InMemory, &VolumeSpec::default())
+                .unwrap();
+        }
+        let first = loc.find_volume(VolumeId(1)).unwrap().clone();
+        let second = loc.find_volume(VolumeId(2)).unwrap().clone();
+        let needle = |id: u64| Needle {
+            id: NeedleId(id),
+            cookie: Cookie(7),
+            data: b"uploaded bytes".to_vec(),
+            data_size: 14,
+            ..Needle::default()
+        };
+        first.write_needle(&mut needle(1), true, false).unwrap();
+
+        first.check_read_write_error(Some(&io::Error::from_raw_os_error(libc::EROFS)));
+        for v in [&first, &second] {
+            assert!(v.is_read_only());
+            assert!(v.read_only_reasons().1, "no deletes either");
+            assert!(matches!(
+                v.write_needle(&mut needle(2), true, false),
+                Err(VolumeError::ReadOnly(_))
+            ));
+        }
+        assert_eq!(loc.free_volume_count(), 0);
+        let mut read = needle(1);
+        read.data.clear();
+        first.read_needle(&mut read).unwrap();
+        assert_eq!(read.data, b"uploaded bytes");
+
+        // the folder takes writes, which the regular check finds out
+        loc.check_disk_space();
+        assert!(!first.is_read_only() && !second.is_read_only());
+        assert_eq!(loc.free_volume_count(), 8);
+    }
+
+    /// On a filesystem that turned read-only a failed append stores nothing and
+    /// a truncate fails too, which is no reason to refuse reads.
+    #[test]
+    fn test_failed_append_that_stored_nothing_keeps_the_volume_available() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let end = v.dat_file_size().unwrap();
+        v.fail_next_truncate_for_test(true);
+        v.undo_unsynced_append(&v.io.read().unwrap(), end);
+        assert!(v.unavailable_error().is_none());
+        v.undo_unsynced_append(&v.io.read().unwrap(), end - 1);
+        assert!(v.unavailable_error().is_some());
     }
 
     fn make_test_volume(dir: &str) -> Volume {
