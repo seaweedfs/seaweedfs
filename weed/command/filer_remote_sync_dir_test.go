@@ -3819,7 +3819,10 @@ func TestMultipartUploadEventsStayLocal(t *testing.T) {
 	mount := &remote_pb.RemoteStorageLocation{Name: "uploadfolder", Bucket: "gold", Path: "/"}
 
 	remote_storage.RemoteStorageClientMakers["uploadfoldertest"] = uploadFolderRemoteMaker{client: &uploadFolderRemote{}}
-	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "uploadfoldertest") })
+	t.Cleanup(func() {
+		delete(remote_storage.RemoteStorageClientMakers, "uploadfoldertest")
+		remote_storage.ResetRemoteStorageClients()
+	})
 	gatewayRemote := remote_storage.RemoteStorageClientMakers["uploadfoldertest"].(uploadFolderRemoteMaker).client
 	filerAddress := "localhost:1"
 	gateway := &RemoteGatewayOptions{
@@ -3857,11 +3860,41 @@ func TestMultipartUploadEventsStayLocal(t *testing.T) {
 		})
 	}
 
+	// parts stay local under a buckets folder further down too
+	t.Run("a part under another buckets folder", func(t *testing.T) {
+		const dir = "/buckets/tenant/gold/.uploads/id"
+		tenant := &RemoteGatewayOptions{
+			filerAddress: &filerAddress,
+			bucketsDir:   "/buckets/tenant",
+			mappings:     &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/tenant/gold": mount}},
+			remoteConfs:  gateway.remoteConfs,
+		}
+		process, err := tenant.makeBucketedEventProcessor(&source.FilerSource{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := &uploadFolderRemote{}
+		gatewayRemote.calls = nil
+		for _, err := range []error{
+			processCreateEvent(&stubFilerClient{}, &stubFilerClient{}, "", remote, "/buckets/tenant/gold", mount, created(dir, part), false, ""),
+			processDeleteEvent(&stubFilerClient{}, remote, "/buckets/tenant/gold", mount, deleted(dir, part)),
+			process(created(dir, part)),
+			process(deleted(dir, part)),
+		} {
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		if len(remote.calls) != 0 || len(gatewayRemote.calls) != 0 {
+			t.Errorf("remote calls = %v, gateway %v, want none", remote.calls, gatewayRemote.calls)
+		}
+	})
+
 	// a folder of the same name deeper in the bucket holds ordinary objects
 	t.Run("an object in a nested .uploads folder is deleted", func(t *testing.T) {
 		remote := &uploadFolderRemote{}
-		resp := deleted("/buckets/gold/a/.uploads", part)
-		const want = "delete /a/.uploads/0001_x.part"
+		resp := deleted("/buckets/gold/a/.uploads", &filer_pb.Entry{Name: "notes.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096700}})
+		const want = "delete /a/.uploads/notes.txt"
 		if err := processDeleteEvent(&stubFilerClient{}, remote, "/buckets/gold", mount, resp); err != nil || !slices.Contains(remote.calls, want) {
 			t.Errorf("err = %v, remote calls = %v, want %q", err, remote.calls, want)
 		}

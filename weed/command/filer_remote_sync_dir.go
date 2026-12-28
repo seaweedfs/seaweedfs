@@ -1927,10 +1927,14 @@ func isFailedPrecondition(err error) bool {
 	return ok && st.Code() == codes.FailedPrecondition
 }
 
-// isMultipartUploadFile reports whether dir/name is a bucket's upload folder,
-// /buckets/<bucket>/.uploads, or lies in it. An upload in progress is no object
-// of the bucket, so nothing of it goes to the remote.
+// isMultipartUploadFile reports whether dir/name belongs to a multipart upload:
+// a part, or a bucket's upload folder /buckets/<bucket>/.uploads and what is in
+// it. An upload in progress is no object of the bucket, so nothing of it goes to
+// the remote.
 func isMultipartUploadFile(dir string, name string) bool {
+	if isMultipartUploadDir(dir) && strings.HasSuffix(name, ".part") {
+		return true
+	}
 	path, ok := strings.CutPrefix(string(util.NewFullPath(dir, name)), "/buckets/")
 	parts := strings.SplitN(path, "/", 3)
 	return ok && len(parts) > 1 && parts[1] == s3_constants.MultipartUploadsFolder
