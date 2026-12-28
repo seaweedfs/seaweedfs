@@ -6144,6 +6144,7 @@ func (x *LocateBrokerResponse) GetResources() []*LocateBrokerResponse_Resource {
 type KvGetRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Directory     string                 `protobuf:"bytes,2,opt,name=directory,proto3" json:"directory,omitempty"` // that it was put with
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6183,6 +6184,13 @@ func (x *KvGetRequest) GetKey() []byte {
 		return x.Key
 	}
 	return nil
+}
+
+func (x *KvGetRequest) GetDirectory() string {
+	if x != nil {
+		return x.Directory
+	}
+	return ""
 }
 
 type KvGetResponse struct {
@@ -6241,6 +6249,7 @@ type KvPutRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	Directory     string                 `protobuf:"bytes,3,opt,name=directory,proto3" json:"directory,omitempty"` // keep it with the bucket this is in
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6287,6 +6296,13 @@ func (x *KvPutRequest) GetValue() []byte {
 		return x.Value
 	}
 	return nil
+}
+
+func (x *KvPutRequest) GetDirectory() string {
+	if x != nil {
+		return x.Directory
+	}
+	return ""
 }
 
 type KvPutResponse struct {
@@ -7953,6 +7969,427 @@ func (x *LookupDirectoryEntriesResponse) GetReadAuth() map[string]string {
 	return nil
 }
 
+// BucketLogRecord is one write to the leveldb of a bucket.
+type BucketLogRecord struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Position      uint64                 `protobuf:"varint,1,opt,name=position,proto3" json:"position,omitempty"` // rises with every record, never used again
+	After         uint64                 `protobuf:"varint,2,opt,name=after,proto3" json:"after,omitempty"`       // position of the record before
+	Term          uint64                 `protobuf:"varint,3,opt,name=term,proto3" json:"term,omitempty"`         // of the owner that made the change
+	Changes       []byte                 `protobuf:"bytes,4,opt,name=changes,proto3" json:"changes,omitempty"`    // a leveldb batch
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BucketLogRecord) Reset() {
+	*x = BucketLogRecord{}
+	mi := &file_filer_proto_msgTypes[103]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BucketLogRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BucketLogRecord) ProtoMessage() {}
+
+func (x *BucketLogRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[103]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BucketLogRecord.ProtoReflect.Descriptor instead.
+func (*BucketLogRecord) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{103}
+}
+
+func (x *BucketLogRecord) GetPosition() uint64 {
+	if x != nil {
+		return x.Position
+	}
+	return 0
+}
+
+func (x *BucketLogRecord) GetAfter() uint64 {
+	if x != nil {
+		return x.After
+	}
+	return 0
+}
+
+func (x *BucketLogRecord) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *BucketLogRecord) GetChanges() []byte {
+	if x != nil {
+		return x.Changes
+	}
+	return nil
+}
+
+type FollowBucketsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Filer         string                 `protobuf:"bytes,1,opt,name=filer,proto3" json:"filer,omitempty"` // that has the copies, in the first request
+	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`
+	Last          *BucketLogRecord       `protobuf:"bytes,3,opt,name=last,proto3" json:"last,omitempty"`    // that the copy has, without its changes
+	Start         bool                   `protobuf:"varint,4,opt,name=start,proto3" json:"start,omitempty"` // send what comes after it, or else it is only reported
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FollowBucketsRequest) Reset() {
+	*x = FollowBucketsRequest{}
+	mi := &file_filer_proto_msgTypes[104]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FollowBucketsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FollowBucketsRequest) ProtoMessage() {}
+
+func (x *FollowBucketsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[104]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FollowBucketsRequest.ProtoReflect.Descriptor instead.
+func (*FollowBucketsRequest) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{104}
+}
+
+func (x *FollowBucketsRequest) GetFiler() string {
+	if x != nil {
+		return x.Filer
+	}
+	return ""
+}
+
+func (x *FollowBucketsRequest) GetBucket() string {
+	if x != nil {
+		return x.Bucket
+	}
+	return ""
+}
+
+func (x *FollowBucketsRequest) GetLast() *BucketLogRecord {
+	if x != nil {
+		return x.Last
+	}
+	return nil
+}
+
+func (x *FollowBucketsRequest) GetStart() bool {
+	if x != nil {
+		return x.Start
+	}
+	return false
+}
+
+type FollowBucketsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`
+	Records       []*BucketLogRecord     `protobuf:"bytes,2,rep,name=records,proto3" json:"records,omitempty"`
+	Refused       bool                   `protobuf:"varint,3,opt,name=refused,proto3" json:"refused,omitempty"`                                  // this filer does not own the bucket, or not for that copy
+	CopyFirst     bool                   `protobuf:"varint,4,opt,name=copy_first,json=copyFirst,proto3" json:"copy_first,omitempty"`             // the log does not continue the copy: CopyBucket, then start again
+	TrimmedBefore uint64                 `protobuf:"varint,5,opt,name=trimmed_before,json=trimmedBefore,proto3" json:"trimmed_before,omitempty"` // no copy needs the records before this position
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FollowBucketsResponse) Reset() {
+	*x = FollowBucketsResponse{}
+	mi := &file_filer_proto_msgTypes[105]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FollowBucketsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FollowBucketsResponse) ProtoMessage() {}
+
+func (x *FollowBucketsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[105]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FollowBucketsResponse.ProtoReflect.Descriptor instead.
+func (*FollowBucketsResponse) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{105}
+}
+
+func (x *FollowBucketsResponse) GetBucket() string {
+	if x != nil {
+		return x.Bucket
+	}
+	return ""
+}
+
+func (x *FollowBucketsResponse) GetRecords() []*BucketLogRecord {
+	if x != nil {
+		return x.Records
+	}
+	return nil
+}
+
+func (x *FollowBucketsResponse) GetRefused() bool {
+	if x != nil {
+		return x.Refused
+	}
+	return false
+}
+
+func (x *FollowBucketsResponse) GetCopyFirst() bool {
+	if x != nil {
+		return x.CopyFirst
+	}
+	return false
+}
+
+func (x *FollowBucketsResponse) GetTrimmedBefore() uint64 {
+	if x != nil {
+		return x.TrimmedBefore
+	}
+	return 0
+}
+
+type LookupBucketLogsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Buckets       []string               `protobuf:"bytes,1,rep,name=buckets,proto3" json:"buckets,omitempty"`
+	HeardSinceNs  int64                  `protobuf:"varint,2,opt,name=heard_since_ns,json=heardSinceNs,proto3" json:"heard_since_ns,omitempty"` // only tell what this filer got events of since then
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LookupBucketLogsRequest) Reset() {
+	*x = LookupBucketLogsRequest{}
+	mi := &file_filer_proto_msgTypes[106]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LookupBucketLogsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LookupBucketLogsRequest) ProtoMessage() {}
+
+func (x *LookupBucketLogsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[106]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LookupBucketLogsRequest.ProtoReflect.Descriptor instead.
+func (*LookupBucketLogsRequest) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{106}
+}
+
+func (x *LookupBucketLogsRequest) GetBuckets() []string {
+	if x != nil {
+		return x.Buckets
+	}
+	return nil
+}
+
+func (x *LookupBucketLogsRequest) GetHeardSinceNs() int64 {
+	if x != nil {
+		return x.HeardSinceNs
+	}
+	return 0
+}
+
+type LookupBucketLogsResponse struct {
+	state         protoimpl.MessageState      `protogen:"open.v1"`
+	Last          map[string]*BucketLogRecord `protobuf:"bytes,1,rep,name=last,proto3" json:"last,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // without their changes, none for a bucket this filer has no log of
+	Heard         []string                    `protobuf:"bytes,2,rep,name=heard,proto3" json:"heard,omitempty"`                                                                         // the paths of the entries
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LookupBucketLogsResponse) Reset() {
+	*x = LookupBucketLogsResponse{}
+	mi := &file_filer_proto_msgTypes[107]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LookupBucketLogsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LookupBucketLogsResponse) ProtoMessage() {}
+
+func (x *LookupBucketLogsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[107]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LookupBucketLogsResponse.ProtoReflect.Descriptor instead.
+func (*LookupBucketLogsResponse) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{107}
+}
+
+func (x *LookupBucketLogsResponse) GetLast() map[string]*BucketLogRecord {
+	if x != nil {
+		return x.Last
+	}
+	return nil
+}
+
+func (x *LookupBucketLogsResponse) GetHeard() []string {
+	if x != nil {
+		return x.Heard
+	}
+	return nil
+}
+
+type CopyBucketRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Filer         string                 `protobuf:"bytes,1,opt,name=filer,proto3" json:"filer,omitempty"` // that will have the copy
+	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CopyBucketRequest) Reset() {
+	*x = CopyBucketRequest{}
+	mi := &file_filer_proto_msgTypes[108]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CopyBucketRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CopyBucketRequest) ProtoMessage() {}
+
+func (x *CopyBucketRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[108]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CopyBucketRequest.ProtoReflect.Descriptor instead.
+func (*CopyBucketRequest) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{108}
+}
+
+func (x *CopyBucketRequest) GetFiler() string {
+	if x != nil {
+		return x.Filer
+	}
+	return ""
+}
+
+func (x *CopyBucketRequest) GetBucket() string {
+	if x != nil {
+		return x.Bucket
+	}
+	return ""
+}
+
+type CopyBucketResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Changes       []byte                 `protobuf:"bytes,1,opt,name=changes,proto3" json:"changes,omitempty"` // a leveldb batch
+	Last          *BucketLogRecord       `protobuf:"bytes,2,opt,name=last,proto3" json:"last,omitempty"`       // in the last message: the record this is the state after
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CopyBucketResponse) Reset() {
+	*x = CopyBucketResponse{}
+	mi := &file_filer_proto_msgTypes[109]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CopyBucketResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CopyBucketResponse) ProtoMessage() {}
+
+func (x *CopyBucketResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_proto_msgTypes[109]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CopyBucketResponse.ProtoReflect.Descriptor instead.
+func (*CopyBucketResponse) Descriptor() ([]byte, []int) {
+	return file_filer_proto_rawDescGZIP(), []int{109}
+}
+
+func (x *CopyBucketResponse) GetChanges() []byte {
+	if x != nil {
+		return x.Changes
+	}
+	return nil
+}
+
+func (x *CopyBucketResponse) GetLast() *BucketLogRecord {
+	if x != nil {
+		return x.Last
+	}
+	return nil
+}
+
 // Clause is one primitive comparison. IF_ETAG_MATCH holds when the current
 // entry's ETag equals any value in etags; IF_ETAG_NOT_MATCH holds when it
 // equals none. allow_weak permits weak-comparison (ignoring the W/ prefix).
@@ -7988,7 +8425,7 @@ type WriteCondition_Clause struct {
 
 func (x *WriteCondition_Clause) Reset() {
 	*x = WriteCondition_Clause{}
-	mi := &file_filer_proto_msgTypes[105]
+	mi := &file_filer_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8000,7 +8437,7 @@ func (x *WriteCondition_Clause) String() string {
 func (*WriteCondition_Clause) ProtoMessage() {}
 
 func (x *WriteCondition_Clause) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_proto_msgTypes[105]
+	mi := &file_filer_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8097,7 +8534,7 @@ type IndexInodesRequest_Item struct {
 
 func (x *IndexInodesRequest_Item) Reset() {
 	*x = IndexInodesRequest_Item{}
-	mi := &file_filer_proto_msgTypes[110]
+	mi := &file_filer_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8109,7 +8546,7 @@ func (x *IndexInodesRequest_Item) String() string {
 func (*IndexInodesRequest_Item) ProtoMessage() {}
 
 func (x *IndexInodesRequest_Item) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_proto_msgTypes[110]
+	mi := &file_filer_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8158,7 +8595,7 @@ type LocateBrokerResponse_Resource struct {
 
 func (x *LocateBrokerResponse_Resource) Reset() {
 	*x = LocateBrokerResponse_Resource{}
-	mi := &file_filer_proto_msgTypes[114]
+	mi := &file_filer_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8170,7 +8607,7 @@ func (x *LocateBrokerResponse_Resource) String() string {
 func (*LocateBrokerResponse_Resource) ProtoMessage() {}
 
 func (x *LocateBrokerResponse_Resource) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_proto_msgTypes[114]
+	mi := &file_filer_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8220,13 +8657,16 @@ type FilerConf_PathConf struct {
 	Worm                     *bool  `protobuf:"varint,14,opt,name=worm,proto3,oneof" json:"worm,omitempty"`
 	WormGracePeriodSeconds   uint64 `protobuf:"varint,15,opt,name=worm_grace_period_seconds,json=wormGracePeriodSeconds,proto3" json:"worm_grace_period_seconds,omitempty"`
 	WormRetentionTimeSeconds uint64 `protobuf:"varint,16,opt,name=worm_retention_time_seconds,json=wormRetentionTimeSeconds,proto3" json:"worm_retention_time_seconds,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// how many copies of the bucket, besides its owner filer, have a change
+	// before it is answered; unset inherits from the enclosing path rule
+	FilerCopies   *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FilerConf_PathConf) Reset() {
 	*x = FilerConf_PathConf{}
-	mi := &file_filer_proto_msgTypes[115]
+	mi := &file_filer_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8238,7 +8678,7 @@ func (x *FilerConf_PathConf) String() string {
 func (*FilerConf_PathConf) ProtoMessage() {}
 
 func (x *FilerConf_PathConf) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_proto_msgTypes[115]
+	mi := &file_filer_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8362,6 +8802,13 @@ func (x *FilerConf_PathConf) GetWormGracePeriodSeconds() uint64 {
 func (x *FilerConf_PathConf) GetWormRetentionTimeSeconds() uint64 {
 	if x != nil {
 		return x.WormRetentionTimeSeconds
+	}
+	return 0
+}
+
+func (x *FilerConf_PathConf) GetFilerCopies() uint32 {
+	if x != nil && x.FilerCopies != nil {
+		return *x.FilerCopies
 	}
 	return 0
 }
@@ -8978,20 +9425,22 @@ const file_filer_proto_rawDesc = "" +
 	"\tresources\x18\x02 \x03(\v2'.filer_pb.LocateBrokerResponse.ResourceR\tresources\x1aX\n" +
 	"\bResource\x12%\n" +
 	"\x0egrpc_addresses\x18\x01 \x01(\tR\rgrpcAddresses\x12%\n" +
-	"\x0eresource_count\x18\x02 \x01(\x05R\rresourceCount\" \n" +
+	"\x0eresource_count\x18\x02 \x01(\x05R\rresourceCount\">\n" +
 	"\fKvGetRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\fR\x03key\";\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1c\n" +
+	"\tdirectory\x18\x02 \x01(\tR\tdirectory\";\n" +
 	"\rKvGetResponse\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\fR\x05value\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"6\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"T\n" +
 	"\fKvPutRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\"%\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1c\n" +
+	"\tdirectory\x18\x03 \x01(\tR\tdirectory\"%\n" +
 	"\rKvPutResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\tR\x05error\"\xcf\x05\n" +
+	"\x05error\x18\x01 \x01(\tR\x05error\"\x88\x06\n" +
 	"\tFilerConf\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x05R\aversion\x12:\n" +
-	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xeb\x04\n" +
+	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xa4\x05\n" +
 	"\bPathConf\x12'\n" +
 	"\x0flocation_prefix\x18\x01 \x01(\tR\x0elocationPrefix\x12\x1e\n" +
 	"\n" +
@@ -9012,9 +9461,11 @@ const file_filer_proto_rawDesc = "" +
 	"\x16disable_chunk_deletion\x18\r \x01(\bR\x14disableChunkDeletion\x12\x17\n" +
 	"\x04worm\x18\x0e \x01(\bH\x01R\x04worm\x88\x01\x01\x129\n" +
 	"\x19worm_grace_period_seconds\x18\x0f \x01(\x04R\x16wormGracePeriodSeconds\x12=\n" +
-	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSecondsB\b\n" +
+	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSeconds\x12&\n" +
+	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01B\b\n" +
 	"\x06_fsyncB\a\n" +
-	"\x05_worm\"\xd5\x01\n" +
+	"\x05_wormB\x0f\n" +
+	"\r_filer_copies\"\xd5\x01\n" +
 	"&CacheRemoteObjectToLocalClusterRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -9141,7 +9592,39 @@ const file_filer_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x13.filer_pb.LocationsR\x05value:\x028\x01\x1a;\n" +
 	"\rReadAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*7\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"q\n" +
+	"\x0fBucketLogRecord\x12\x1a\n" +
+	"\bposition\x18\x01 \x01(\x04R\bposition\x12\x14\n" +
+	"\x05after\x18\x02 \x01(\x04R\x05after\x12\x12\n" +
+	"\x04term\x18\x03 \x01(\x04R\x04term\x12\x18\n" +
+	"\achanges\x18\x04 \x01(\fR\achanges\"\x89\x01\n" +
+	"\x14FollowBucketsRequest\x12\x14\n" +
+	"\x05filer\x18\x01 \x01(\tR\x05filer\x12\x16\n" +
+	"\x06bucket\x18\x02 \x01(\tR\x06bucket\x12-\n" +
+	"\x04last\x18\x03 \x01(\v2\x19.filer_pb.BucketLogRecordR\x04last\x12\x14\n" +
+	"\x05start\x18\x04 \x01(\bR\x05start\"\xc4\x01\n" +
+	"\x15FollowBucketsResponse\x12\x16\n" +
+	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x123\n" +
+	"\arecords\x18\x02 \x03(\v2\x19.filer_pb.BucketLogRecordR\arecords\x12\x18\n" +
+	"\arefused\x18\x03 \x01(\bR\arefused\x12\x1d\n" +
+	"\n" +
+	"copy_first\x18\x04 \x01(\bR\tcopyFirst\x12%\n" +
+	"\x0etrimmed_before\x18\x05 \x01(\x04R\rtrimmedBefore\"Y\n" +
+	"\x17LookupBucketLogsRequest\x12\x18\n" +
+	"\abuckets\x18\x01 \x03(\tR\abuckets\x12$\n" +
+	"\x0eheard_since_ns\x18\x02 \x01(\x03R\fheardSinceNs\"\xc6\x01\n" +
+	"\x18LookupBucketLogsResponse\x12@\n" +
+	"\x04last\x18\x01 \x03(\v2,.filer_pb.LookupBucketLogsResponse.LastEntryR\x04last\x12\x14\n" +
+	"\x05heard\x18\x02 \x03(\tR\x05heard\x1aR\n" +
+	"\tLastEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
+	"\x05value\x18\x02 \x01(\v2\x19.filer_pb.BucketLogRecordR\x05value:\x028\x01\"A\n" +
+	"\x11CopyBucketRequest\x12\x14\n" +
+	"\x05filer\x18\x01 \x01(\tR\x05filer\x12\x16\n" +
+	"\x06bucket\x18\x02 \x01(\tR\x06bucket\"]\n" +
+	"\x12CopyBucketResponse\x12\x18\n" +
+	"\achanges\x18\x01 \x01(\fR\achanges\x12-\n" +
+	"\x04last\x18\x02 \x01(\v2\x19.filer_pb.BucketLogRecordR\x04last*7\n" +
 	"\aSSEType\x12\b\n" +
 	"\x04NONE\x10\x00\x12\t\n" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
@@ -9171,7 +9654,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x13RELEASE_POSIX_OWNER\x10\x03\x12\x17\n" +
 	"\x13RELEASE_FLOCK_OWNER\x10\x04\x12\x0e\n" +
 	"\n" +
-	"KEEP_ALIVE\x10\x052\xec\x1a\n" +
+	"KEEP_ALIVE\x10\x052\xee\x1c\n" +
 	"\fSeaweedFiler\x12g\n" +
 	"\x14LookupDirectoryEntry\x12%.filer_pb.LookupDirectoryEntryRequest\x1a&.filer_pb.LookupDirectoryEntryResponse\"\x00\x12m\n" +
 	"\x16LookupDirectoryEntries\x12'.filer_pb.LookupDirectoryEntriesRequest\x1a(.filer_pb.LookupDirectoryEntriesResponse\"\x00\x12N\n" +
@@ -9210,7 +9693,11 @@ const file_filer_proto_rawDesc = "" +
 	"\x11DistributedUnlock\x12\x17.filer_pb.UnlockRequest\x1a\x18.filer_pb.UnlockResponse\"\x00\x12R\n" +
 	"\rFindLockOwner\x12\x1e.filer_pb.FindLockOwnerRequest\x1a\x1f.filer_pb.FindLockOwnerResponse\"\x00\x12R\n" +
 	"\rTransferLocks\x12\x1e.filer_pb.TransferLocksRequest\x1a\x1f.filer_pb.TransferLocksResponse\"\x00\x12R\n" +
-	"\rReplicateLock\x12\x1e.filer_pb.ReplicateLockRequest\x1a\x1f.filer_pb.ReplicateLockResponse\"\x00\x12R\n" +
+	"\rReplicateLock\x12\x1e.filer_pb.ReplicateLockRequest\x1a\x1f.filer_pb.ReplicateLockResponse\"\x00\x12V\n" +
+	"\rFollowBuckets\x12\x1e.filer_pb.FollowBucketsRequest\x1a\x1f.filer_pb.FollowBucketsResponse\"\x00(\x010\x01\x12K\n" +
+	"\n" +
+	"CopyBucket\x12\x1b.filer_pb.CopyBucketRequest\x1a\x1c.filer_pb.CopyBucketResponse\"\x000\x01\x12[\n" +
+	"\x10LookupBucketLogs\x12!.filer_pb.LookupBucketLogsRequest\x1a\".filer_pb.LookupBucketLogsResponse\"\x00\x12R\n" +
 	"\rMountRegister\x12\x1e.filer_pb.MountRegisterRequest\x1a\x1f.filer_pb.MountRegisterResponse\"\x00\x12F\n" +
 	"\tMountList\x12\x1a.filer_pb.MountListRequest\x1a\x1b.filer_pb.MountListResponse\"\x00BO\n" +
 	"\x10seaweedfs.clientB\n" +
@@ -9229,7 +9716,7 @@ func file_filer_proto_rawDescGZIP() []byte {
 }
 
 var file_filer_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_filer_proto_msgTypes = make([]protoimpl.MessageInfo, 118)
+var file_filer_proto_msgTypes = make([]protoimpl.MessageInfo, 126)
 var file_filer_proto_goTypes = []any{
 	(SSEType)(0),                                    // 0: filer_pb.SSEType
 	(FilerError)(0),                                 // 1: filer_pb.FilerError
@@ -9339,21 +9826,29 @@ var file_filer_proto_goTypes = []any{
 	(*LookupDirectoryEntriesRequest)(nil),           // 105: filer_pb.LookupDirectoryEntriesRequest
 	(*LookupDirectoryEntryResult)(nil),              // 106: filer_pb.LookupDirectoryEntryResult
 	(*LookupDirectoryEntriesResponse)(nil),          // 107: filer_pb.LookupDirectoryEntriesResponse
-	nil,                                             // 108: filer_pb.Entry.ExtendedEntry
-	nil,                                             // 109: filer_pb.CreateEntryRequest.ChunkAuthEntry
-	(*WriteCondition_Clause)(nil),                   // 110: filer_pb.WriteCondition.Clause
-	nil,                                             // 111: filer_pb.ObjectMutation.SetExtendedEntry
-	nil,                                             // 112: filer_pb.Recompute.CopyExtendedEntry
-	nil,                                             // 113: filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
-	nil,                                             // 114: filer_pb.UpdateEntryRequest.ChunkAuthEntry
-	(*IndexInodesRequest_Item)(nil),                 // 115: filer_pb.IndexInodesRequest.Item
-	nil,                                             // 116: filer_pb.AppendToEntryRequest.ChunkAuthEntry
-	nil,                                             // 117: filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
-	nil,                                             // 118: filer_pb.LookupVolumeResponse.LocationsMapEntry
-	(*LocateBrokerResponse_Resource)(nil),           // 119: filer_pb.LocateBrokerResponse.Resource
-	(*FilerConf_PathConf)(nil),                      // 120: filer_pb.FilerConf.PathConf
-	nil,                                             // 121: filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry
-	nil,                                             // 122: filer_pb.LookupDirectoryEntriesResponse.ReadAuthEntry
+	(*BucketLogRecord)(nil),                         // 108: filer_pb.BucketLogRecord
+	(*FollowBucketsRequest)(nil),                    // 109: filer_pb.FollowBucketsRequest
+	(*FollowBucketsResponse)(nil),                   // 110: filer_pb.FollowBucketsResponse
+	(*LookupBucketLogsRequest)(nil),                 // 111: filer_pb.LookupBucketLogsRequest
+	(*LookupBucketLogsResponse)(nil),                // 112: filer_pb.LookupBucketLogsResponse
+	(*CopyBucketRequest)(nil),                       // 113: filer_pb.CopyBucketRequest
+	(*CopyBucketResponse)(nil),                      // 114: filer_pb.CopyBucketResponse
+	nil,                                             // 115: filer_pb.Entry.ExtendedEntry
+	nil,                                             // 116: filer_pb.CreateEntryRequest.ChunkAuthEntry
+	(*WriteCondition_Clause)(nil),                   // 117: filer_pb.WriteCondition.Clause
+	nil,                                             // 118: filer_pb.ObjectMutation.SetExtendedEntry
+	nil,                                             // 119: filer_pb.Recompute.CopyExtendedEntry
+	nil,                                             // 120: filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
+	nil,                                             // 121: filer_pb.UpdateEntryRequest.ChunkAuthEntry
+	(*IndexInodesRequest_Item)(nil),                 // 122: filer_pb.IndexInodesRequest.Item
+	nil,                                             // 123: filer_pb.AppendToEntryRequest.ChunkAuthEntry
+	nil,                                             // 124: filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
+	nil,                                             // 125: filer_pb.LookupVolumeResponse.LocationsMapEntry
+	(*LocateBrokerResponse_Resource)(nil),           // 126: filer_pb.LocateBrokerResponse.Resource
+	(*FilerConf_PathConf)(nil),                      // 127: filer_pb.FilerConf.PathConf
+	nil,                                             // 128: filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry
+	nil,                                             // 129: filer_pb.LookupDirectoryEntriesResponse.ReadAuthEntry
+	nil,                                             // 130: filer_pb.LookupBucketLogsResponse.LastEntry
 }
 var file_filer_proto_depIdxs = []int32{
 	12,  // 0: filer_pb.LookupDirectoryEntryResponse.entry:type_name -> filer_pb.Entry
@@ -9361,7 +9856,7 @@ var file_filer_proto_depIdxs = []int32{
 	12,  // 2: filer_pb.ListEntriesRecursiveResponse.entry:type_name -> filer_pb.Entry
 	15,  // 3: filer_pb.Entry.chunks:type_name -> filer_pb.FileChunk
 	18,  // 4: filer_pb.Entry.attributes:type_name -> filer_pb.FuseAttributes
-	108, // 5: filer_pb.Entry.extended:type_name -> filer_pb.Entry.ExtendedEntry
+	115, // 5: filer_pb.Entry.extended:type_name -> filer_pb.Entry.ExtendedEntry
 	11,  // 6: filer_pb.Entry.remote_entry:type_name -> filer_pb.RemoteEntry
 	12,  // 7: filer_pb.FullEntry.entry:type_name -> filer_pb.Entry
 	12,  // 8: filer_pb.EventNotification.old_entry:type_name -> filer_pb.Entry
@@ -9372,14 +9867,14 @@ var file_filer_proto_depIdxs = []int32{
 	15,  // 13: filer_pb.FileChunkManifest.chunks:type_name -> filer_pb.FileChunk
 	12,  // 14: filer_pb.CreateEntryRequest.entry:type_name -> filer_pb.Entry
 	21,  // 15: filer_pb.CreateEntryRequest.condition:type_name -> filer_pb.WriteCondition
-	109, // 16: filer_pb.CreateEntryRequest.chunk_auth:type_name -> filer_pb.CreateEntryRequest.ChunkAuthEntry
-	110, // 17: filer_pb.WriteCondition.clauses:type_name -> filer_pb.WriteCondition.Clause
+	116, // 16: filer_pb.CreateEntryRequest.chunk_auth:type_name -> filer_pb.CreateEntryRequest.ChunkAuthEntry
+	117, // 17: filer_pb.WriteCondition.clauses:type_name -> filer_pb.WriteCondition.Clause
 	4,   // 18: filer_pb.ObjectMutation.type:type_name -> filer_pb.ObjectMutation.Type
 	12,  // 19: filer_pb.ObjectMutation.entry:type_name -> filer_pb.Entry
-	111, // 20: filer_pb.ObjectMutation.set_extended:type_name -> filer_pb.ObjectMutation.SetExtendedEntry
+	118, // 20: filer_pb.ObjectMutation.set_extended:type_name -> filer_pb.ObjectMutation.SetExtendedEntry
 	23,  // 21: filer_pb.ObjectMutation.recompute:type_name -> filer_pb.Recompute
 	21,  // 22: filer_pb.ObjectMutation.condition:type_name -> filer_pb.WriteCondition
-	112, // 23: filer_pb.Recompute.copy_extended:type_name -> filer_pb.Recompute.CopyExtendedEntry
+	119, // 23: filer_pb.Recompute.copy_extended:type_name -> filer_pb.Recompute.CopyExtendedEntry
 	21,  // 24: filer_pb.ObjectTransactionRequest.condition:type_name -> filer_pb.WriteCondition
 	22,  // 25: filer_pb.ObjectTransactionRequest.mutations:type_name -> filer_pb.ObjectMutation
 	1,   // 26: filer_pb.ObjectTransactionResponse.error_code:type_name -> filer_pb.FilerError
@@ -9392,25 +9887,25 @@ var file_filer_proto_depIdxs = []int32{
 	68,  // 33: filer_pb.CreateEntryResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
 	1,   // 34: filer_pb.CreateEntryResponse.error_code:type_name -> filer_pb.FilerError
 	12,  // 35: filer_pb.UpdateEntryRequest.entry:type_name -> filer_pb.Entry
-	113, // 36: filer_pb.UpdateEntryRequest.expected_extended:type_name -> filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
+	120, // 36: filer_pb.UpdateEntryRequest.expected_extended:type_name -> filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
 	21,  // 37: filer_pb.UpdateEntryRequest.condition:type_name -> filer_pb.WriteCondition
-	114, // 38: filer_pb.UpdateEntryRequest.chunk_auth:type_name -> filer_pb.UpdateEntryRequest.ChunkAuthEntry
+	121, // 38: filer_pb.UpdateEntryRequest.chunk_auth:type_name -> filer_pb.UpdateEntryRequest.ChunkAuthEntry
 	68,  // 39: filer_pb.UpdateEntryResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
 	33,  // 40: filer_pb.LinkEntryResponse.source:type_name -> filer_pb.UpdateEntryResponse
 	31,  // 41: filer_pb.LinkEntryResponse.created:type_name -> filer_pb.CreateEntryResponse
-	115, // 42: filer_pb.IndexInodesRequest.items:type_name -> filer_pb.IndexInodesRequest.Item
+	122, // 42: filer_pb.IndexInodesRequest.items:type_name -> filer_pb.IndexInodesRequest.Item
 	12,  // 43: filer_pb.LookupInodeResponse.entry:type_name -> filer_pb.Entry
 	15,  // 44: filer_pb.AppendToEntryRequest.chunks:type_name -> filer_pb.FileChunk
-	116, // 45: filer_pb.AppendToEntryRequest.chunk_auth:type_name -> filer_pb.AppendToEntryRequest.ChunkAuthEntry
+	123, // 45: filer_pb.AppendToEntryRequest.chunk_auth:type_name -> filer_pb.AppendToEntryRequest.ChunkAuthEntry
 	15,  // 46: filer_pb.AppendToEntryRequest.resend_chunks:type_name -> filer_pb.FileChunk
-	117, // 47: filer_pb.DeleteEntryRequest.expected_extended:type_name -> filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
+	124, // 47: filer_pb.DeleteEntryRequest.expected_extended:type_name -> filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
 	68,  // 48: filer_pb.DeleteEntryResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
 	14,  // 49: filer_pb.StreamRenameEntryResponse.event_notification:type_name -> filer_pb.EventNotification
 	54,  // 50: filer_pb.AssignVolumeResponse.location:type_name -> filer_pb.Location
 	54,  // 51: filer_pb.AssignVolumeResponse.replicas:type_name -> filer_pb.Location
 	1,   // 52: filer_pb.AssignVolumeResponse.error_code:type_name -> filer_pb.FilerError
 	54,  // 53: filer_pb.Locations.locations:type_name -> filer_pb.Location
-	118, // 54: filer_pb.LookupVolumeResponse.locations_map:type_name -> filer_pb.LookupVolumeResponse.LocationsMapEntry
+	125, // 54: filer_pb.LookupVolumeResponse.locations_map:type_name -> filer_pb.LookupVolumeResponse.LocationsMapEntry
 	56,  // 55: filer_pb.CollectionListResponse.collections:type_name -> filer_pb.Collection
 	14,  // 56: filer_pb.SubscribeMetadataResponse.event_notification:type_name -> filer_pb.EventNotification
 	68,  // 57: filer_pb.SubscribeMetadataResponse.events:type_name -> filer_pb.SubscribeMetadataResponse
@@ -9418,8 +9913,8 @@ var file_filer_proto_depIdxs = []int32{
 	71,  // 59: filer_pb.ListMetadataSubscribersResponse.subscribers:type_name -> filer_pb.MetadataSubscriber
 	15,  // 60: filer_pb.LogFileChunkRef.chunks:type_name -> filer_pb.FileChunk
 	12,  // 61: filer_pb.TraverseBfsMetadataResponse.entry:type_name -> filer_pb.Entry
-	119, // 62: filer_pb.LocateBrokerResponse.resources:type_name -> filer_pb.LocateBrokerResponse.Resource
-	120, // 63: filer_pb.FilerConf.locations:type_name -> filer_pb.FilerConf.PathConf
+	126, // 62: filer_pb.LocateBrokerResponse.resources:type_name -> filer_pb.LocateBrokerResponse.Resource
+	127, // 63: filer_pb.FilerConf.locations:type_name -> filer_pb.FilerConf.PathConf
 	12,  // 64: filer_pb.CacheRemoteObjectToLocalClusterResponse.entry:type_name -> filer_pb.Entry
 	68,  // 65: filer_pb.CacheRemoteObjectToLocalClusterResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
 	93,  // 66: filer_pb.TransferLocksRequest.locks:type_name -> filer_pb.Lock
@@ -9435,95 +9930,106 @@ var file_filer_proto_depIdxs = []int32{
 	5,   // 76: filer_pb.LookupDirectoryEntriesRequest.requests:type_name -> filer_pb.LookupDirectoryEntryRequest
 	12,  // 77: filer_pb.LookupDirectoryEntryResult.entry:type_name -> filer_pb.Entry
 	106, // 78: filer_pb.LookupDirectoryEntriesResponse.results:type_name -> filer_pb.LookupDirectoryEntryResult
-	121, // 79: filer_pb.LookupDirectoryEntriesResponse.locations_map:type_name -> filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry
-	122, // 80: filer_pb.LookupDirectoryEntriesResponse.read_auth:type_name -> filer_pb.LookupDirectoryEntriesResponse.ReadAuthEntry
-	3,   // 81: filer_pb.WriteCondition.Clause.kind:type_name -> filer_pb.WriteCondition.Kind
-	12,  // 82: filer_pb.WriteCondition.Clause.expected_entry:type_name -> filer_pb.Entry
-	53,  // 83: filer_pb.LookupVolumeResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
-	53,  // 84: filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
-	5,   // 85: filer_pb.SeaweedFiler.LookupDirectoryEntry:input_type -> filer_pb.LookupDirectoryEntryRequest
-	105, // 86: filer_pb.SeaweedFiler.LookupDirectoryEntries:input_type -> filer_pb.LookupDirectoryEntriesRequest
-	7,   // 87: filer_pb.SeaweedFiler.ListEntries:input_type -> filer_pb.ListEntriesRequest
-	9,   // 88: filer_pb.SeaweedFiler.ListEntriesRecursive:input_type -> filer_pb.ListEntriesRecursiveRequest
-	20,  // 89: filer_pb.SeaweedFiler.CreateEntry:input_type -> filer_pb.CreateEntryRequest
-	32,  // 90: filer_pb.SeaweedFiler.UpdateEntry:input_type -> filer_pb.UpdateEntryRequest
-	34,  // 91: filer_pb.SeaweedFiler.LinkEntry:input_type -> filer_pb.LinkEntryRequest
-	36,  // 92: filer_pb.SeaweedFiler.IndexInodes:input_type -> filer_pb.IndexInodesRequest
-	38,  // 93: filer_pb.SeaweedFiler.LookupInode:input_type -> filer_pb.LookupInodeRequest
-	40,  // 94: filer_pb.SeaweedFiler.TouchAccessTime:input_type -> filer_pb.TouchAccessTimeRequest
-	42,  // 95: filer_pb.SeaweedFiler.AppendToEntry:input_type -> filer_pb.AppendToEntryRequest
-	44,  // 96: filer_pb.SeaweedFiler.DeleteEntry:input_type -> filer_pb.DeleteEntryRequest
-	24,  // 97: filer_pb.SeaweedFiler.ObjectTransaction:input_type -> filer_pb.ObjectTransactionRequest
-	29,  // 98: filer_pb.SeaweedFiler.ObjectTransactionBatch:input_type -> filer_pb.ObjectTransactionBatchRequest
-	27,  // 99: filer_pb.SeaweedFiler.PosixLock:input_type -> filer_pb.PosixLockRequest
-	46,  // 100: filer_pb.SeaweedFiler.AtomicRenameEntry:input_type -> filer_pb.AtomicRenameEntryRequest
-	48,  // 101: filer_pb.SeaweedFiler.StreamRenameEntry:input_type -> filer_pb.StreamRenameEntryRequest
-	98,  // 102: filer_pb.SeaweedFiler.StreamMutateEntry:input_type -> filer_pb.StreamMutateEntryRequest
-	50,  // 103: filer_pb.SeaweedFiler.AssignVolume:input_type -> filer_pb.AssignVolumeRequest
-	52,  // 104: filer_pb.SeaweedFiler.LookupVolume:input_type -> filer_pb.LookupVolumeRequest
-	57,  // 105: filer_pb.SeaweedFiler.CollectionList:input_type -> filer_pb.CollectionListRequest
-	59,  // 106: filer_pb.SeaweedFiler.DeleteCollection:input_type -> filer_pb.DeleteCollectionRequest
-	61,  // 107: filer_pb.SeaweedFiler.Statistics:input_type -> filer_pb.StatisticsRequest
-	63,  // 108: filer_pb.SeaweedFiler.Ping:input_type -> filer_pb.PingRequest
-	65,  // 109: filer_pb.SeaweedFiler.GetFilerConfiguration:input_type -> filer_pb.GetFilerConfigurationRequest
-	73,  // 110: filer_pb.SeaweedFiler.TraverseBfsMetadata:input_type -> filer_pb.TraverseBfsMetadataRequest
-	67,  // 111: filer_pb.SeaweedFiler.SubscribeMetadata:input_type -> filer_pb.SubscribeMetadataRequest
-	67,  // 112: filer_pb.SeaweedFiler.SubscribeLocalMetadata:input_type -> filer_pb.SubscribeMetadataRequest
-	69,  // 113: filer_pb.SeaweedFiler.ListMetadataSubscribers:input_type -> filer_pb.ListMetadataSubscribersRequest
-	80,  // 114: filer_pb.SeaweedFiler.KvGet:input_type -> filer_pb.KvGetRequest
-	82,  // 115: filer_pb.SeaweedFiler.KvPut:input_type -> filer_pb.KvPutRequest
-	85,  // 116: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:input_type -> filer_pb.CacheRemoteObjectToLocalClusterRequest
-	87,  // 117: filer_pb.SeaweedFiler.DistributedLock:input_type -> filer_pb.LockRequest
-	89,  // 118: filer_pb.SeaweedFiler.DistributedUnlock:input_type -> filer_pb.UnlockRequest
-	91,  // 119: filer_pb.SeaweedFiler.FindLockOwner:input_type -> filer_pb.FindLockOwnerRequest
-	94,  // 120: filer_pb.SeaweedFiler.TransferLocks:input_type -> filer_pb.TransferLocksRequest
-	96,  // 121: filer_pb.SeaweedFiler.ReplicateLock:input_type -> filer_pb.ReplicateLockRequest
-	100, // 122: filer_pb.SeaweedFiler.MountRegister:input_type -> filer_pb.MountRegisterRequest
-	102, // 123: filer_pb.SeaweedFiler.MountList:input_type -> filer_pb.MountListRequest
-	6,   // 124: filer_pb.SeaweedFiler.LookupDirectoryEntry:output_type -> filer_pb.LookupDirectoryEntryResponse
-	107, // 125: filer_pb.SeaweedFiler.LookupDirectoryEntries:output_type -> filer_pb.LookupDirectoryEntriesResponse
-	8,   // 126: filer_pb.SeaweedFiler.ListEntries:output_type -> filer_pb.ListEntriesResponse
-	10,  // 127: filer_pb.SeaweedFiler.ListEntriesRecursive:output_type -> filer_pb.ListEntriesRecursiveResponse
-	31,  // 128: filer_pb.SeaweedFiler.CreateEntry:output_type -> filer_pb.CreateEntryResponse
-	33,  // 129: filer_pb.SeaweedFiler.UpdateEntry:output_type -> filer_pb.UpdateEntryResponse
-	35,  // 130: filer_pb.SeaweedFiler.LinkEntry:output_type -> filer_pb.LinkEntryResponse
-	37,  // 131: filer_pb.SeaweedFiler.IndexInodes:output_type -> filer_pb.IndexInodesResponse
-	39,  // 132: filer_pb.SeaweedFiler.LookupInode:output_type -> filer_pb.LookupInodeResponse
-	41,  // 133: filer_pb.SeaweedFiler.TouchAccessTime:output_type -> filer_pb.TouchAccessTimeResponse
-	43,  // 134: filer_pb.SeaweedFiler.AppendToEntry:output_type -> filer_pb.AppendToEntryResponse
-	45,  // 135: filer_pb.SeaweedFiler.DeleteEntry:output_type -> filer_pb.DeleteEntryResponse
-	25,  // 136: filer_pb.SeaweedFiler.ObjectTransaction:output_type -> filer_pb.ObjectTransactionResponse
-	30,  // 137: filer_pb.SeaweedFiler.ObjectTransactionBatch:output_type -> filer_pb.ObjectTransactionBatchResponse
-	28,  // 138: filer_pb.SeaweedFiler.PosixLock:output_type -> filer_pb.PosixLockResponse
-	47,  // 139: filer_pb.SeaweedFiler.AtomicRenameEntry:output_type -> filer_pb.AtomicRenameEntryResponse
-	49,  // 140: filer_pb.SeaweedFiler.StreamRenameEntry:output_type -> filer_pb.StreamRenameEntryResponse
-	99,  // 141: filer_pb.SeaweedFiler.StreamMutateEntry:output_type -> filer_pb.StreamMutateEntryResponse
-	51,  // 142: filer_pb.SeaweedFiler.AssignVolume:output_type -> filer_pb.AssignVolumeResponse
-	55,  // 143: filer_pb.SeaweedFiler.LookupVolume:output_type -> filer_pb.LookupVolumeResponse
-	58,  // 144: filer_pb.SeaweedFiler.CollectionList:output_type -> filer_pb.CollectionListResponse
-	60,  // 145: filer_pb.SeaweedFiler.DeleteCollection:output_type -> filer_pb.DeleteCollectionResponse
-	62,  // 146: filer_pb.SeaweedFiler.Statistics:output_type -> filer_pb.StatisticsResponse
-	64,  // 147: filer_pb.SeaweedFiler.Ping:output_type -> filer_pb.PingResponse
-	66,  // 148: filer_pb.SeaweedFiler.GetFilerConfiguration:output_type -> filer_pb.GetFilerConfigurationResponse
-	74,  // 149: filer_pb.SeaweedFiler.TraverseBfsMetadata:output_type -> filer_pb.TraverseBfsMetadataResponse
-	68,  // 150: filer_pb.SeaweedFiler.SubscribeMetadata:output_type -> filer_pb.SubscribeMetadataResponse
-	68,  // 151: filer_pb.SeaweedFiler.SubscribeLocalMetadata:output_type -> filer_pb.SubscribeMetadataResponse
-	70,  // 152: filer_pb.SeaweedFiler.ListMetadataSubscribers:output_type -> filer_pb.ListMetadataSubscribersResponse
-	81,  // 153: filer_pb.SeaweedFiler.KvGet:output_type -> filer_pb.KvGetResponse
-	83,  // 154: filer_pb.SeaweedFiler.KvPut:output_type -> filer_pb.KvPutResponse
-	86,  // 155: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:output_type -> filer_pb.CacheRemoteObjectToLocalClusterResponse
-	88,  // 156: filer_pb.SeaweedFiler.DistributedLock:output_type -> filer_pb.LockResponse
-	90,  // 157: filer_pb.SeaweedFiler.DistributedUnlock:output_type -> filer_pb.UnlockResponse
-	92,  // 158: filer_pb.SeaweedFiler.FindLockOwner:output_type -> filer_pb.FindLockOwnerResponse
-	95,  // 159: filer_pb.SeaweedFiler.TransferLocks:output_type -> filer_pb.TransferLocksResponse
-	97,  // 160: filer_pb.SeaweedFiler.ReplicateLock:output_type -> filer_pb.ReplicateLockResponse
-	101, // 161: filer_pb.SeaweedFiler.MountRegister:output_type -> filer_pb.MountRegisterResponse
-	103, // 162: filer_pb.SeaweedFiler.MountList:output_type -> filer_pb.MountListResponse
-	124, // [124:163] is the sub-list for method output_type
-	85,  // [85:124] is the sub-list for method input_type
-	85,  // [85:85] is the sub-list for extension type_name
-	85,  // [85:85] is the sub-list for extension extendee
-	0,   // [0:85] is the sub-list for field type_name
+	128, // 79: filer_pb.LookupDirectoryEntriesResponse.locations_map:type_name -> filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry
+	129, // 80: filer_pb.LookupDirectoryEntriesResponse.read_auth:type_name -> filer_pb.LookupDirectoryEntriesResponse.ReadAuthEntry
+	108, // 81: filer_pb.FollowBucketsRequest.last:type_name -> filer_pb.BucketLogRecord
+	108, // 82: filer_pb.FollowBucketsResponse.records:type_name -> filer_pb.BucketLogRecord
+	130, // 83: filer_pb.LookupBucketLogsResponse.last:type_name -> filer_pb.LookupBucketLogsResponse.LastEntry
+	108, // 84: filer_pb.CopyBucketResponse.last:type_name -> filer_pb.BucketLogRecord
+	3,   // 85: filer_pb.WriteCondition.Clause.kind:type_name -> filer_pb.WriteCondition.Kind
+	12,  // 86: filer_pb.WriteCondition.Clause.expected_entry:type_name -> filer_pb.Entry
+	53,  // 87: filer_pb.LookupVolumeResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
+	53,  // 88: filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
+	108, // 89: filer_pb.LookupBucketLogsResponse.LastEntry.value:type_name -> filer_pb.BucketLogRecord
+	5,   // 90: filer_pb.SeaweedFiler.LookupDirectoryEntry:input_type -> filer_pb.LookupDirectoryEntryRequest
+	105, // 91: filer_pb.SeaweedFiler.LookupDirectoryEntries:input_type -> filer_pb.LookupDirectoryEntriesRequest
+	7,   // 92: filer_pb.SeaweedFiler.ListEntries:input_type -> filer_pb.ListEntriesRequest
+	9,   // 93: filer_pb.SeaweedFiler.ListEntriesRecursive:input_type -> filer_pb.ListEntriesRecursiveRequest
+	20,  // 94: filer_pb.SeaweedFiler.CreateEntry:input_type -> filer_pb.CreateEntryRequest
+	32,  // 95: filer_pb.SeaweedFiler.UpdateEntry:input_type -> filer_pb.UpdateEntryRequest
+	34,  // 96: filer_pb.SeaweedFiler.LinkEntry:input_type -> filer_pb.LinkEntryRequest
+	36,  // 97: filer_pb.SeaweedFiler.IndexInodes:input_type -> filer_pb.IndexInodesRequest
+	38,  // 98: filer_pb.SeaweedFiler.LookupInode:input_type -> filer_pb.LookupInodeRequest
+	40,  // 99: filer_pb.SeaweedFiler.TouchAccessTime:input_type -> filer_pb.TouchAccessTimeRequest
+	42,  // 100: filer_pb.SeaweedFiler.AppendToEntry:input_type -> filer_pb.AppendToEntryRequest
+	44,  // 101: filer_pb.SeaweedFiler.DeleteEntry:input_type -> filer_pb.DeleteEntryRequest
+	24,  // 102: filer_pb.SeaweedFiler.ObjectTransaction:input_type -> filer_pb.ObjectTransactionRequest
+	29,  // 103: filer_pb.SeaweedFiler.ObjectTransactionBatch:input_type -> filer_pb.ObjectTransactionBatchRequest
+	27,  // 104: filer_pb.SeaweedFiler.PosixLock:input_type -> filer_pb.PosixLockRequest
+	46,  // 105: filer_pb.SeaweedFiler.AtomicRenameEntry:input_type -> filer_pb.AtomicRenameEntryRequest
+	48,  // 106: filer_pb.SeaweedFiler.StreamRenameEntry:input_type -> filer_pb.StreamRenameEntryRequest
+	98,  // 107: filer_pb.SeaweedFiler.StreamMutateEntry:input_type -> filer_pb.StreamMutateEntryRequest
+	50,  // 108: filer_pb.SeaweedFiler.AssignVolume:input_type -> filer_pb.AssignVolumeRequest
+	52,  // 109: filer_pb.SeaweedFiler.LookupVolume:input_type -> filer_pb.LookupVolumeRequest
+	57,  // 110: filer_pb.SeaweedFiler.CollectionList:input_type -> filer_pb.CollectionListRequest
+	59,  // 111: filer_pb.SeaweedFiler.DeleteCollection:input_type -> filer_pb.DeleteCollectionRequest
+	61,  // 112: filer_pb.SeaweedFiler.Statistics:input_type -> filer_pb.StatisticsRequest
+	63,  // 113: filer_pb.SeaweedFiler.Ping:input_type -> filer_pb.PingRequest
+	65,  // 114: filer_pb.SeaweedFiler.GetFilerConfiguration:input_type -> filer_pb.GetFilerConfigurationRequest
+	73,  // 115: filer_pb.SeaweedFiler.TraverseBfsMetadata:input_type -> filer_pb.TraverseBfsMetadataRequest
+	67,  // 116: filer_pb.SeaweedFiler.SubscribeMetadata:input_type -> filer_pb.SubscribeMetadataRequest
+	67,  // 117: filer_pb.SeaweedFiler.SubscribeLocalMetadata:input_type -> filer_pb.SubscribeMetadataRequest
+	69,  // 118: filer_pb.SeaweedFiler.ListMetadataSubscribers:input_type -> filer_pb.ListMetadataSubscribersRequest
+	80,  // 119: filer_pb.SeaweedFiler.KvGet:input_type -> filer_pb.KvGetRequest
+	82,  // 120: filer_pb.SeaweedFiler.KvPut:input_type -> filer_pb.KvPutRequest
+	85,  // 121: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:input_type -> filer_pb.CacheRemoteObjectToLocalClusterRequest
+	87,  // 122: filer_pb.SeaweedFiler.DistributedLock:input_type -> filer_pb.LockRequest
+	89,  // 123: filer_pb.SeaweedFiler.DistributedUnlock:input_type -> filer_pb.UnlockRequest
+	91,  // 124: filer_pb.SeaweedFiler.FindLockOwner:input_type -> filer_pb.FindLockOwnerRequest
+	94,  // 125: filer_pb.SeaweedFiler.TransferLocks:input_type -> filer_pb.TransferLocksRequest
+	96,  // 126: filer_pb.SeaweedFiler.ReplicateLock:input_type -> filer_pb.ReplicateLockRequest
+	109, // 127: filer_pb.SeaweedFiler.FollowBuckets:input_type -> filer_pb.FollowBucketsRequest
+	113, // 128: filer_pb.SeaweedFiler.CopyBucket:input_type -> filer_pb.CopyBucketRequest
+	111, // 129: filer_pb.SeaweedFiler.LookupBucketLogs:input_type -> filer_pb.LookupBucketLogsRequest
+	100, // 130: filer_pb.SeaweedFiler.MountRegister:input_type -> filer_pb.MountRegisterRequest
+	102, // 131: filer_pb.SeaweedFiler.MountList:input_type -> filer_pb.MountListRequest
+	6,   // 132: filer_pb.SeaweedFiler.LookupDirectoryEntry:output_type -> filer_pb.LookupDirectoryEntryResponse
+	107, // 133: filer_pb.SeaweedFiler.LookupDirectoryEntries:output_type -> filer_pb.LookupDirectoryEntriesResponse
+	8,   // 134: filer_pb.SeaweedFiler.ListEntries:output_type -> filer_pb.ListEntriesResponse
+	10,  // 135: filer_pb.SeaweedFiler.ListEntriesRecursive:output_type -> filer_pb.ListEntriesRecursiveResponse
+	31,  // 136: filer_pb.SeaweedFiler.CreateEntry:output_type -> filer_pb.CreateEntryResponse
+	33,  // 137: filer_pb.SeaweedFiler.UpdateEntry:output_type -> filer_pb.UpdateEntryResponse
+	35,  // 138: filer_pb.SeaweedFiler.LinkEntry:output_type -> filer_pb.LinkEntryResponse
+	37,  // 139: filer_pb.SeaweedFiler.IndexInodes:output_type -> filer_pb.IndexInodesResponse
+	39,  // 140: filer_pb.SeaweedFiler.LookupInode:output_type -> filer_pb.LookupInodeResponse
+	41,  // 141: filer_pb.SeaweedFiler.TouchAccessTime:output_type -> filer_pb.TouchAccessTimeResponse
+	43,  // 142: filer_pb.SeaweedFiler.AppendToEntry:output_type -> filer_pb.AppendToEntryResponse
+	45,  // 143: filer_pb.SeaweedFiler.DeleteEntry:output_type -> filer_pb.DeleteEntryResponse
+	25,  // 144: filer_pb.SeaweedFiler.ObjectTransaction:output_type -> filer_pb.ObjectTransactionResponse
+	30,  // 145: filer_pb.SeaweedFiler.ObjectTransactionBatch:output_type -> filer_pb.ObjectTransactionBatchResponse
+	28,  // 146: filer_pb.SeaweedFiler.PosixLock:output_type -> filer_pb.PosixLockResponse
+	47,  // 147: filer_pb.SeaweedFiler.AtomicRenameEntry:output_type -> filer_pb.AtomicRenameEntryResponse
+	49,  // 148: filer_pb.SeaweedFiler.StreamRenameEntry:output_type -> filer_pb.StreamRenameEntryResponse
+	99,  // 149: filer_pb.SeaweedFiler.StreamMutateEntry:output_type -> filer_pb.StreamMutateEntryResponse
+	51,  // 150: filer_pb.SeaweedFiler.AssignVolume:output_type -> filer_pb.AssignVolumeResponse
+	55,  // 151: filer_pb.SeaweedFiler.LookupVolume:output_type -> filer_pb.LookupVolumeResponse
+	58,  // 152: filer_pb.SeaweedFiler.CollectionList:output_type -> filer_pb.CollectionListResponse
+	60,  // 153: filer_pb.SeaweedFiler.DeleteCollection:output_type -> filer_pb.DeleteCollectionResponse
+	62,  // 154: filer_pb.SeaweedFiler.Statistics:output_type -> filer_pb.StatisticsResponse
+	64,  // 155: filer_pb.SeaweedFiler.Ping:output_type -> filer_pb.PingResponse
+	66,  // 156: filer_pb.SeaweedFiler.GetFilerConfiguration:output_type -> filer_pb.GetFilerConfigurationResponse
+	74,  // 157: filer_pb.SeaweedFiler.TraverseBfsMetadata:output_type -> filer_pb.TraverseBfsMetadataResponse
+	68,  // 158: filer_pb.SeaweedFiler.SubscribeMetadata:output_type -> filer_pb.SubscribeMetadataResponse
+	68,  // 159: filer_pb.SeaweedFiler.SubscribeLocalMetadata:output_type -> filer_pb.SubscribeMetadataResponse
+	70,  // 160: filer_pb.SeaweedFiler.ListMetadataSubscribers:output_type -> filer_pb.ListMetadataSubscribersResponse
+	81,  // 161: filer_pb.SeaweedFiler.KvGet:output_type -> filer_pb.KvGetResponse
+	83,  // 162: filer_pb.SeaweedFiler.KvPut:output_type -> filer_pb.KvPutResponse
+	86,  // 163: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:output_type -> filer_pb.CacheRemoteObjectToLocalClusterResponse
+	88,  // 164: filer_pb.SeaweedFiler.DistributedLock:output_type -> filer_pb.LockResponse
+	90,  // 165: filer_pb.SeaweedFiler.DistributedUnlock:output_type -> filer_pb.UnlockResponse
+	92,  // 166: filer_pb.SeaweedFiler.FindLockOwner:output_type -> filer_pb.FindLockOwnerResponse
+	95,  // 167: filer_pb.SeaweedFiler.TransferLocks:output_type -> filer_pb.TransferLocksResponse
+	97,  // 168: filer_pb.SeaweedFiler.ReplicateLock:output_type -> filer_pb.ReplicateLockResponse
+	110, // 169: filer_pb.SeaweedFiler.FollowBuckets:output_type -> filer_pb.FollowBucketsResponse
+	114, // 170: filer_pb.SeaweedFiler.CopyBucket:output_type -> filer_pb.CopyBucketResponse
+	112, // 171: filer_pb.SeaweedFiler.LookupBucketLogs:output_type -> filer_pb.LookupBucketLogsResponse
+	101, // 172: filer_pb.SeaweedFiler.MountRegister:output_type -> filer_pb.MountRegisterResponse
+	103, // 173: filer_pb.SeaweedFiler.MountList:output_type -> filer_pb.MountListResponse
+	132, // [132:174] is the sub-list for method output_type
+	90,  // [90:132] is the sub-list for method input_type
+	90,  // [90:90] is the sub-list for extension type_name
+	90,  // [90:90] is the sub-list for extension extendee
+	0,   // [0:90] is the sub-list for field type_name
 }
 
 func init() { file_filer_proto_init() }
@@ -9545,14 +10051,14 @@ func file_filer_proto_init() {
 		(*StreamMutateEntryResponse_DeleteResponse)(nil),
 		(*StreamMutateEntryResponse_RenameResponse)(nil),
 	}
-	file_filer_proto_msgTypes[115].OneofWrappers = []any{}
+	file_filer_proto_msgTypes[122].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_filer_proto_rawDesc), len(file_filer_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   118,
+			NumMessages:   126,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
@@ -45,6 +46,11 @@ type LevelDB3Store struct {
 	dbsLock sync.RWMutex
 
 	stopClosing chan struct{} // ends closeUnusedBuckets
+
+	bucketLogs  map[string]uint64 // see SetBucketLogs, guarded by dbsLock
+	onRecord    atomic.Pointer[func(bucket string, position uint64)]
+	hasLease    atomic.Pointer[func() bool]
+	hasOldLinks func() bool
 
 	ReadOnly bool
 	emptyDB  *leveldb_handle.DB
@@ -134,6 +140,10 @@ func (store *LevelDB3Store) initialize(dir string) (err error) {
 		}
 	}
 	store.dir = dir
+	if !store.ReadOnly {
+		store.removeUnfinishedCopies()
+	}
+	store.hasOldLinks = sync.OnceValue(store.findOldLinks)
 
 	db, loadDbErr := store.loadDB(DEFAULT)
 	if loadDbErr != nil {
@@ -249,13 +259,28 @@ func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) 
 		return nil, err
 	}
 
+	store.keepDB(bucket, db)
+
+	return db, nil
+}
+
+// keepDB has dbsLock held.
+func (store *LevelDB3Store) keepDB(bucket string, db *leveldb_handle.DB) {
+	db.OnRecord(func(position uint64) { // may not take dbsLock: setLog waits for the write
+		if onRecord := store.onRecord.Load(); onRecord != nil {
+			(*onRecord)(bucket, position)
+		}
+	})
+	db.CheckLease(func() bool {
+		hasLease := store.hasLease.Load()
+		return hasLease == nil || *hasLease == nil || (*hasLease)()
+	})
+	store.setLog(bucket, db)
 	store.dbs[bucket] = db
 	if store.stopClosing == nil {
 		store.stopClosing = make(chan struct{})
 		go store.closeUnusedBuckets(store.stopClosing)
 	}
-
-	return db, nil
 }
 
 // closeUnusedBuckets keeps the memory of many buckets low: each open one holds
@@ -325,10 +350,10 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 		value = weed_util.MaybeGzipData(value)
 	}
 
-	err = store.Write(ctx, db, [][]byte{key}, [][]byte{value})
+	err = store.Write(ctx, db, [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{value, []byte(dir)})
 
 	if err != nil {
-		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+		return fmt.Errorf("persisting %s : %w", entry.FullPath, err)
 	}
 
 	// println("saved", entry.FullPath, "chunks", len(entry.GetChunks()))
@@ -386,9 +411,9 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})
+	err = store.Write(ctx, db, [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{nil, []byte(dir)})
 	if err != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, err)
+		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
 	return nil
@@ -454,13 +479,17 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 		return true
 	})
 	if err != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, err)
+		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
-	err = store.Write(ctx, db, keys, make([][]byte, len(keys)))
+	values := make([][]byte, len(keys))
+	if len(keys) > 0 {
+		keys, values = append(keys, leveldb_handle.ChangedDirKey(string(shortPath))), append(values, []byte(shortPath))
+	}
+	err = store.Write(ctx, db, keys, values)
 
 	if err != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, err)
+		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
 	return nil

@@ -71,6 +71,7 @@ type DB struct {
 	// a commit checks and writes under commitMu; other Transactions writes share it
 	commitMu sync.RWMutex
 	id       int64
+	log      changeLog
 
 	// damage is the corruption a call ran into, until a repair succeeds. A
 	// plain open would load the damaged table again.

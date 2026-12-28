@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -91,25 +93,33 @@ func content(seed byte, size int) []byte {
 }
 
 func TestOperations(t *testing.T) {
-	c := startCluster(t, "leveldb3")
+	testOperations(t, startCluster(t, "leveldb3"), func() {})
+}
+
+// testOperations calls ready once the buckets are made.
+func testOperations(t *testing.T, c *cluster, ready func()) {
 	ctx := context.Background()
+	one := c.only(c.filers[0])
 	for _, bucket := range []string{"one", "two"} {
 		_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
 		require.NoError(t, err)
 	}
+	ready()
 	const root, other = "/buckets/one", "/buckets/two"
 	restarts := map[string]func(){
 		"running":   func() {},
-		"restarted": func() { c.restartFiler(syscall.SIGTERM) },
-		"killed":    func() { c.restartFiler(os.Kill) },
+		"restarted": func() { c.restartFilers(syscall.SIGTERM) },
+		"killed":    func() { c.restartFilers(os.Kill) },
 	}
 
 	small, large := string(content(1, 100)), string(content(2, 5<<20))
 	require.NoError(t, c.tryPut(root+"/dir/small", []byte(small)))
 	require.NoError(t, c.tryPut(root+"/dir/large", []byte(large)))
-	require.NoError(t, c.tryPut("/plain/file", []byte(small)))
+	require.NoError(t, one.tryPut("/plain/file", []byte(small)))
 	require.NoError(t, c.tryPut(root+"/dir/gone", []byte(small)))
 	require.NoError(t, c.remove(root+"/dir/gone"))
+	require.NoError(t, c.tryPut(root+"/dir/moving", []byte(small)))
+	require.NoError(t, c.tryPut(root+"/http/removed", []byte(small)))
 
 	entry, err := c.lookup(root + "/dir/small")
 	require.NoError(t, err)
@@ -123,19 +133,38 @@ func TestOperations(t *testing.T) {
 	require.NoError(t, c.rename(root+"/tree", root+"/moved"))
 	require.Error(t, c.rename(root+"/moved", other+"/moved"))
 
+	send := func(on *cluster, method, path string, data []byte, headers ...string) http.Header {
+		header, err := on.send(method, path, data, headers...)
+		require.NoError(t, err)
+		return header
+	}
+	send(c, http.MethodPost, other+"/copied?cp.from="+root+"/dir/large", nil)
+	send(c, http.MethodPost, root+"/http/moved?mv.from="+root+"/dir/moving", nil)
+	send(c, http.MethodPut, root+"/http/moved?tagging", nil, "Seaweed-Color", "blue")
+	send(c, http.MethodPut, root+"/http/appended?op=append", []byte("one"))
+	send(c, http.MethodPut, root+"/http/appended?op=append", []byte("two"))
+	send(c, http.MethodDelete, root+"/http/removed", nil)
+	tus := send(one, http.MethodPost, "/.tus"+root+"/http/resumed", nil, "Tus-Resumable", "1.0.0", "Upload-Length", "6")
+	upload, err := url.Parse(tus.Get("Location"))
+	require.NoError(t, err)
+	for i, part := range []string{"abc", "def"} {
+		send(one, http.MethodPatch, upload.Path, []byte(part), "Tus-Resumable", "1.0.0", "Upload-Offset", fmt.Sprint(3*i),
+			"Content-Type", "application/offset+octet-stream")
+	}
+
 	require.NoError(t, c.link(root+"/dir/large", root+"/dir/second"))
 	require.NoError(t, c.link(root+"/dir/second", root+"/links/third"))
 	require.NoError(t, c.rename(root+"/dir/second", root+"/links/renamed"))
 	linked, err := c.lookup(root + "/dir/large")
 	require.NoError(t, err)
 	require.Equal(t, codes.PermissionDenied, status.Code(c.addName(linked, other+"/fourth")))
-	require.NoError(t, c.link("/plain/file", "/plain/again"))
+	require.NoError(t, one.link("/plain/file", "/plain/again"))
 
 	for _, stage := range []string{"running", "restarted", "killed"} {
 		restarts[stage]()
 		t.Run(stage, func(t *testing.T) {
 			require.Equal(t, small, c.read(t, root+"/dir/small"))
-			require.Equal(t, small, c.read(t, "/plain/again"))
+			require.Equal(t, small, one.read(t, "/plain/again"))
 			entry, err := c.lookup(root + "/dir/small")
 			require.NoError(t, err)
 			require.Equal(t, "v", string(entry.Extended["xattr-user.k"]))
@@ -150,6 +179,18 @@ func TestOperations(t *testing.T) {
 				require.Len(t, c.list(t, fmt.Sprintf("%s/moved/sub%d", root, sub)), 100)
 			}
 			require.Equal(t, "299", c.read(t, root+"/moved/sub2/f299"))
+			require.Equal(t, large, c.read(t, other+"/copied"))
+			require.Equal(t, "onetwo", c.read(t, root+"/http/appended"))
+			require.Equal(t, "abcdef", c.read(t, root+"/http/resumed"))
+			require.Len(t, c.list(t, root+"/http"), 3)
+			batch, err := c.client.LookupDirectoryEntries(ctx, &filer_pb.LookupDirectoryEntriesRequest{Requests: []*filer_pb.LookupDirectoryEntryRequest{
+				{Directory: root + "/dir", Name: "small"}, {Directory: other, Name: "copied"}, {Directory: root + "/dir", Name: "gone"}}})
+			require.NoError(t, err)
+			require.Equal(t, []bool{true, true, false}, []bool{batch.Results[0].Found, batch.Results[1].Found, batch.Results[2].Found}, batch.Results)
+			require.Empty(t, batch.Results[2].Error)
+			tags, err := c.send(http.MethodHead, root+"/http/moved", nil)
+			require.NoError(t, err)
+			require.Equal(t, "blue", tags.Get("Seaweed-Color"))
 			for _, name := range []string{"/dir/large", "/links/third", "/links/renamed"} {
 				entry, err := c.lookup(root + name)
 				require.NoError(t, err)
@@ -170,6 +211,7 @@ func TestOperations(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, resp.Value)
 
+	require.NoError(t, c.remove(other+"/copied"))
 	_, err = c.s3.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String("two")})
 	require.NoError(t, err)
 	_, err = c.lookup(other)
@@ -177,11 +219,15 @@ func TestOperations(t *testing.T) {
 }
 
 func TestS3Operations(t *testing.T) {
-	c := startCluster(t, "leveldb3")
+	testS3Operations(t, startCluster(t, "leveldb3"), func() {})
+}
+
+func testS3Operations(t *testing.T, c *cluster, ready func()) {
 	ctx := context.Background()
 	bucket := aws.String("objects")
 	_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket})
 	require.NoError(t, err)
+	ready()
 	put := func(key string, data []byte) {
 		_, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: bytes.NewReader(data)})
 		require.NoError(t, err, key)
@@ -212,7 +258,7 @@ func TestS3Operations(t *testing.T) {
 		return s3types.CompletedPart{ETag: out.ETag, PartNumber: aws.Int32(number)}
 	}
 	parts := []s3types.CompletedPart{part(1)}
-	c.restartFiler(os.Kill)
+	c.restartFilers(os.Kill)
 	parts = append(parts, part(2))
 	_, err = c.s3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: bucket, Key: aws.String("parts"), UploadId: upload.UploadId,
 		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts}})
@@ -261,6 +307,7 @@ func testFilerKilledUnderWrites(t *testing.T, c *cluster) {
 					if c.link(file("a"), file("b")) != nil || c.rename(file("b"), file("c")) != nil {
 						return
 					}
+					names[base+"c"] = data
 					if i%2 == 0 {
 						delete(names, base+"a")
 						if c.remove(file("a")) != nil {
@@ -268,14 +315,13 @@ func testFilerKilledUnderWrites(t *testing.T, c *cluster) {
 						}
 						removed[w] = append(removed[w], base+"a")
 					}
-					names[base+"c"] = data
 				}
 			})
 		}
 		time.Sleep(3 * time.Second)
-		c.filer.stop(os.Kill)
+		c.filers[0].stop(os.Kill)
 		wg.Wait()
-		c.startFiler()
+		c.startFiler(c.filers[0])
 
 		listed := c.list(t, dir)
 		links := map[string]int32{}
