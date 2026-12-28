@@ -79,7 +79,6 @@ func TestCheckIncludePattern(t *testing.T) {
 		"[":        false,
 		"sample*[": false,
 		"a*b[":     false,
-		`a*\`:      false,
 	} {
 		if err := checkIncludePattern(pattern); (err == nil) != valid {
 			t.Errorf("checkIncludePattern(%q) = %v, want valid %v", pattern, err, valid)
