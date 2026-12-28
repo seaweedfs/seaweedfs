@@ -6,6 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -52,6 +56,13 @@ func (f *waitingFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_
 	return nil
 }
 
+func (f *waitingFiler) ListEntriesRecursive(_ *filer_pb.ListEntriesRecursiveRequest, stream filer_pb.SeaweedFiler_ListEntriesRecursiveServer) error {
+	if err := f.answer(stream.Context()); err != nil {
+		return err
+	}
+	return stream.Send(&filer_pb.ListEntriesRecursiveResponse{Directory: f.name})
+}
+
 func (f *waitingFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	return &filer_pb.AssignVolumeResponse{FileId: f.name, Location: &filer_pb.Location{Url: "v"}}, f.answer(ctx)
 }
@@ -76,6 +87,18 @@ func TestSilentFilerIsLeftForTheNext(t *testing.T) {
 				return "", err
 			}
 			return entries[0].Name, err
+		},
+		"recursive list": func(s3a *S3ApiServer) (filer string, err error) {
+			err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				stream, err := client.ListEntriesRecursive(context.Background(), &filer_pb.ListEntriesRecursiveRequest{})
+				if err != nil {
+					return err
+				}
+				resp, err := stream.Recv()
+				filer = resp.GetDirectory()
+				return err
+			})
+			return filer, err
 		},
 		"assign": func(s3a *S3ApiServer) (string, error) {
 			resp, err := s3a.assignUploadVolume(context.Background(), &filer_pb.AssignVolumeRequest{})
@@ -110,6 +133,25 @@ func TestSilentFilerIsLeftForTheNext(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A filer that refuses connections has not answered yet.
+func TestSilentFilerIsAskedLastUntilItAnswers(t *testing.T) {
+	const filer = pb.ServerAddress("127.0.0.1:8888")
+	silent := &silentFilers{times: &silenceTimes{}}
+	pings := make(chan error)
+	silent.add(filer, func() error { return <-pings })
+	for _, code := range []codes.Code{codes.DeadlineExceeded, codes.Unavailable, codes.OK} {
+		if !silent.has(filer) || !silent.has(filer+".18888") {
+			t.Fatalf("the filer is no longer silent before a ping that returns %v", code)
+		}
+		pings <- status.Error(code, "")
+	}
+	for deadline := time.Now().Add(5 * time.Second); silent.has(filer); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the filer is still silent after it answered a ping")
+		}
 	}
 }
 

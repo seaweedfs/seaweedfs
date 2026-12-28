@@ -40,6 +40,7 @@ var errFilerSilent = errors.New("the filer does not answer, nor a ping")
 var callsToLeave = map[string]bool{
 	filer_pb.SeaweedFiler_LookupDirectoryEntry_FullMethodName: true,
 	filer_pb.SeaweedFiler_ListEntries_FullMethodName:          true,
+	filer_pb.SeaweedFiler_ListEntriesRecursive_FullMethodName: true,
 	filer_pb.SeaweedFiler_AssignVolume_FullMethodName:         true,
 	filer_pb.SeaweedFiler_LookupVolume_FullMethodName:         true,
 	filer_pb.SeaweedFiler_KvGet_FullMethodName:                true,
@@ -68,8 +69,8 @@ func (s *silentFilers) has(filer pb.ServerAddress) bool {
 	return found
 }
 
-// add has the filer among them until it answers.
-func (s *silentFilers) add(filer pb.ServerAddress, isSilent func() bool) {
+// add has the filer among them until it answers a ping.
+func (s *silentFilers) add(filer pb.ServerAddress, ping func() error) {
 	if _, found := s.filers.LoadOrStore(filer.ToGrpcAddress(), true); found {
 		return
 	}
@@ -81,7 +82,9 @@ func (s *silentFilers) add(filer pb.ServerAddress, isSilent func() bool) {
 			s.count.Add(-1)
 		}()
 		for start := time.Now(); time.Since(start) < silentFilerLimit; time.Sleep(s.getTimes().answer) {
-			if !isSilent() {
+			switch status.Code(ping()) {
+			case codes.DeadlineExceeded, codes.Unavailable, codes.Canceled:
+			default:
 				glog.V(0).Infof("filer %s answers again after %v", filer, time.Since(start).Round(time.Second))
 				return
 			}
@@ -118,25 +121,26 @@ func (w *silenceWatch) watch(ctx context.Context, method string) (_ context.Cont
 		select {
 		case <-answered:
 		default:
-			w.silent.add(w.filer, w.isSilent)
+			w.silent.add(w.filer, w.pingOnce)
 			cancel(errFilerSilent)
 		}
 	})
-	isHeard := false
-	heard = func() {
-		if !isHeard {
-			isHeard = true
-			timer.Stop()
-			close(answered)
-		}
-	}
+	heard = sync.OnceFunc(func() {
+		timer.Stop()
+		close(answered)
+	})
 	return ctx, heard, func() { cancel(nil) }
 }
 
-// isSilent pings the filer, once for all calls that wait for it.
+// isSilent is not for a filer that cannot be reached: its calls end by themselves.
 func (w *silenceWatch) isSilent() bool {
+	return status.Code(w.pingOnce()) == codes.DeadlineExceeded
+}
+
+// pingOnce pings the filer once for all calls that wait for it.
+func (w *silenceWatch) pingOnce() error {
 	_, err, _ := w.silent.pings.Do(w.filer.ToGrpcAddress(), func() (any, error) { return nil, w.ping(w.filer) })
-	return status.Code(err) == codes.DeadlineExceeded
+	return err
 }
 
 func (s3a *S3ApiServer) pingFiler(filer pb.ServerAddress) error {

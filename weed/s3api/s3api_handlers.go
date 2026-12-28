@@ -269,10 +269,27 @@ func (s receiveTrackingStream) RecvMsg(m any) error {
 	s.heard()
 	if err == nil {
 		s.received.Store(true)
+	}
+	return s.ended(err)
+}
+
+func (s receiveTrackingStream) SendMsg(m any) error {
+	return s.ended(s.ClientStream.SendMsg(m))
+}
+
+func (s receiveTrackingStream) CloseSend() error {
+	return s.ended(s.ClientStream.CloseSend())
+}
+
+// ended ends the watch after an error, as the caller may drop the stream then.
+func (s receiveTrackingStream) ended(err error) error {
+	if err == nil {
 		return nil
 	}
-	defer s.end()
-	return silenceError(s.ctx, err)
+	err = silenceError(s.ctx, err)
+	s.heard()
+	s.end()
+	return err
 }
 
 func (s3a *S3ApiServer) AdjustedUrl(location *filer_pb.Location) string {
