@@ -279,7 +279,7 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	require.Equal(t, int32(1), entry.HardLinkCounter)
 
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/c", id, 2)))
-	for _, key := range [][]byte{id, filer.LinkNamesKey(id)} {
+	for _, key := range filer.LinkKeys(id) {
 		_, err = store.dbs["x"].Get(key, nil)
 		require.Error(t, err, "%s", key)
 	}
