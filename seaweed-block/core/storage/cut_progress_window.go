@@ -7,7 +7,8 @@ import (
 	"time"
 )
 
-// ErrCutStalled means the cut completed no per-object step during its window.
+// ErrCutStalled means the cut completed no per-object step during its window:
+// no chunk read and compared, no upload, no object verified.
 // It grants neither publication nor readiness; retries retain immutable work.
 var ErrCutStalled = errors.New("storage: cut_stalled")
 

@@ -38,7 +38,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 	// object identity we report to the kernel below. Without this, the filer
 	// assigns its own inode and subsequent cached reads would disagree with
 	// the inode we return from Symlink.
-	inode := wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
+	inode := wfs.inodeToPath.AllocateInode()
 	request := &filer_pb.CreateEntryRequest{
 		Directory: string(dirPath),
 		Entry: &filer_pb.Entry{
@@ -100,6 +100,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return entryCreateErrorToFuseStatus(err)
 	}
 
+	wfs.releaseDeletedName(entryFullPath)
 	inode = wfs.inodeToPath.Lookup(entryFullPath, request.Entry.Attributes.Crtime, false, false, inode, true)
 
 	wfs.outputPbEntry(out, inode, request.Entry)

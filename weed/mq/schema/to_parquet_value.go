@@ -8,12 +8,21 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
-func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value) (err error) {
+func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool) (err error) {
 	switch fieldType.Kind.(type) {
 	case *schema_pb.Type_ScalarType:
-		// If value is missing, write NULL at the correct column to keep rows aligned
+		// a union's value is stored as a record of its one branch, and the column holds the value
+		if branches := fieldValue.GetRecordValue().GetFields(); len(branches) == 1 {
+			for _, value := range branches {
+				fieldValue = value
+			}
+		}
 		if fieldValue == nil || fieldValue.Kind == nil {
-			rowBuilder.Add(levels.startColumnIndex, parquet.NullValue())
+			// RowBuilder.Add gives any value the column's definition level, so a NULL added to an
+			// optional column reads back as 0 or ""; one left out reads back as NULL
+			if !optional {
+				rowBuilder.Add(levels.startColumnIndex, parquet.NullValue())
+			}
 			return nil
 		}
 		var parquetValue parquet.Value
@@ -40,7 +49,8 @@ func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, 
 
 		elementType := fieldType.GetListType().ElementType
 		for _, value := range fieldValue.GetListValue().Values {
-			if err = rowBuilderVisit(rowBuilder, elementType, levels, value); err != nil {
+			// elements keep their places
+			if err = rowBuilderVisit(rowBuilder, elementType, levels, value, false); err != nil {
 				return
 			}
 		}
@@ -49,27 +59,28 @@ func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, 
 }
 
 func AddRecordValue(rowBuilder *parquet.RowBuilder, recordType *schema_pb.RecordType, parquetLevels *ParquetLevels, recordValue *schema_pb.RecordValue) error {
-	visitor := func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value) (err error) {
-		return rowBuilderVisit(rowBuilder, fieldType, levels, fieldValue)
+	visitor := func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool) (err error) {
+		return rowBuilderVisit(rowBuilder, fieldType, levels, fieldValue, optional)
 	}
 	fieldType := &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: recordType}}
 	fieldValue := &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: recordValue}}
-	return doVisitValue(fieldType, parquetLevels, fieldValue, visitor)
+	return doVisitValue(fieldType, parquetLevels, fieldValue, false, visitor)
 }
 
 // typeValueVisitor is a function that is called for each value in a schema_pb.Value
 // Find the column index.
 // intended to be used in RowBuilder.Add(columnIndex, value)
-type typeValueVisitor func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value) (err error)
+type typeValueVisitor func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool) (err error)
 
 // endIndex is exclusive
 // same logic as RowBuilder.configure in row_builder.go
-func doVisitValue(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, visitor typeValueVisitor) (err error) {
+// optional tells whether the field or one around it may hold NULL
+func doVisitValue(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool, visitor typeValueVisitor) (err error) {
 	switch fieldType.Kind.(type) {
 	case *schema_pb.Type_ScalarType:
-		return visitor(fieldType, levels, fieldValue)
+		return visitor(fieldType, levels, fieldValue, optional)
 	case *schema_pb.Type_ListType:
-		return visitor(fieldType, levels, fieldValue)
+		return visitor(fieldType, levels, fieldValue, optional)
 	case *schema_pb.Type_RecordType:
 		for _, field := range fieldType.GetRecordType().Fields {
 			var fv *schema_pb.Value
@@ -82,7 +93,7 @@ func doVisitValue(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *
 				}
 			}
 			fieldLevels := levels.levels[field.Name]
-			err = doVisitValue(field.Type, fieldLevels, fv, visitor)
+			err = doVisitValue(field.Type, fieldLevels, fv, optional || !field.IsRequired, visitor)
 			if err != nil {
 				return
 			}

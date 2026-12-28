@@ -423,3 +423,25 @@ func TestCheckPostPolicy_TaggingAndContentLanguageFields(t *testing.T) {
 		})
 	}
 }
+
+// Every form field the upload applies needs a policy condition; fields the
+// upload ignores (a submit button, redirect) and the bucket the handler sets do not.
+func TestCheckPostPolicy_ObjectFieldsNeedCondition(t *testing.T) {
+	for _, field := range []string{"Key", "Content-Type", "Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires", "Success_action_redirect", "Success_action_status"} {
+		t.Run(field, func(t *testing.T) {
+			form := http.Header{}
+			form.Set("Bucket", "mybucket")
+			form.Set("Submit", "Upload")
+			form.Set("Redirect", "http://example.com/")
+			form.Set(field, "201")
+			err := CheckPostPolicy(form, buildParsedPolicy(t, `["eq","$bucket","mybucket"]`))
+			if err == nil || !strings.Contains(err.Error(), "Extra input fields: "+field) {
+				t.Fatalf("expected 'Extra input fields: %s' error, got: %v", field, err)
+			}
+			condition := fmt.Sprintf(`["eq","$bucket","mybucket"],["eq","$%s","201"]`, strings.ToLower(field))
+			if err := CheckPostPolicy(form, buildParsedPolicy(t, condition)); err != nil {
+				t.Fatalf("expected an eq condition to cover %s, got: %v", field, err)
+			}
+		})
+	}
+}

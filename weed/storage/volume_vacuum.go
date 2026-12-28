@@ -521,6 +521,13 @@ func (v *Volume) finishCompactSwap() error {
 	return fsyncDir(filepath.Dir(v.FileName(".cpc")))
 }
 
+// ReconcileCompactState recovers an interrupted compaction commit of the
+// volume files in dir before they are loaded without a DiskLocation.
+func ReconcileCompactState(dir, collection string, id needle.VolumeId) error {
+	v := &Volume{dir: dir, dirIdx: dir, Collection: collection, Id: id}
+	return v.reconcileCompactState()
+}
+
 // reconcileCompactState recovers an interrupted compaction commit on load. When
 // the .cpc marker is present the swap was decided, so roll FORWARD by finishing
 // the renames; when it is absent any leftover .cpd/.cpx are an abandoned

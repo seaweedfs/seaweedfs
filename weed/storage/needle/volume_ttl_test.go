@@ -96,3 +96,23 @@ func TestLoadTTLIsInterned(t *testing.T) {
 		t.Error("expected a zero ttl to stay EMPTY_TTL")
 	}
 }
+
+func TestReadTTLSeconds(t *testing.T) {
+	for input, want := range map[string]int32{
+		"": 0, "0y": 0, "5": 300, "257m": 4 * 3600,
+		"35791394m": 68 * 365 * 24 * 3600, // largest whole-minute int32 duration, rounded down
+	} {
+		if got, err := ReadTTLSeconds(input); err != nil || got != want {
+			t.Errorf("ReadTTLSeconds(%q) = %d, %v, want %d", input, got, err, want)
+		}
+	}
+	for _, input := range []string{
+		"-1", "100Y", "35791395m", "69y", "100y", "256y",
+		"4611686018427387904m", // multiplying by 60 wraps uint64 to zero
+		"999999999999999999999999y",
+	} {
+		if got, err := ReadTTLSeconds(input); err == nil {
+			t.Errorf("ReadTTLSeconds(%q) = %d, want error", input, got)
+		}
+	}
+}

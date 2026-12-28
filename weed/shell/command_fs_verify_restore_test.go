@@ -71,17 +71,25 @@ func testChunk(vid uint32, key uint64, cookie uint32, offset int64, size int, et
 
 func newRestoreTestCommand(t *testing.T, filer *restoreTestFiler, restoreDir string) (*commandFsVerify, *bytes.Buffer, *[]restoreTestUpload) {
 	t.Helper()
-	commandEnv, _, cleanup := newFsVerifyTestCommandEnv(t, filer, &fsVerifyTestVolumeServer{})
-	t.Cleanup(cleanup)
-	commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
-	output := &bytes.Buffer{}
-	c := newFsVerifyTestCommand(t, commandEnv, output)
+	c, output, uploads := newRepairTestCommand(t, filer)
 	source, err := openRestoreSource(restoreDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(source.Close)
 	c.restore = source
+	return c, output, uploads
+}
+
+// newRepairTestCommand verifies against filer and records the needles a
+// repair uploads, without a restore source.
+func newRepairTestCommand(t *testing.T, filer *restoreTestFiler) (*commandFsVerify, *bytes.Buffer, *[]restoreTestUpload) {
+	t.Helper()
+	commandEnv, _, cleanup := newFsVerifyTestCommandEnv(t, filer, &fsVerifyTestVolumeServer{})
+	t.Cleanup(cleanup)
+	commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
+	output := &bytes.Buffer{}
+	c := newFsVerifyTestCommand(t, commandEnv, output)
 	uploads := &[]restoreTestUpload{}
 	c.uploadRestored = func(target restoreTarget, data []byte, gzipped bool, _ string) (string, error) {
 		*uploads = append(*uploads, restoreTestUpload{collection: target.collection, ttlSec: target.ttlSec, data: append([]byte(nil), data...), gzipped: gzipped})
@@ -164,9 +172,10 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 			"restored /buckets/b/file chunk " + restorable.GetFileIdString() + " -> " + needle.NewFileId(9, 101, 0xabcd).String(),
 			"restored /buckets/b/file chunk " + compressed.GetFileIdString() + " -> " + needle.NewFileId(9, 102, 0xabcd).String(),
 			"not restorable /buckets/b/file chunk " + lost.GetFileIdString() + ": not in restore source",
-			"not restorable /buckets/b/file chunk " + wrongContent.GetFileIdString() + ": content does not match chunk etag",
+			"not restorable /buckets/b/file chunk " + wrongContent.GetFileIdString() + ": content does not match chunk etag " + wrongContent.ETag,
 		} {
-			if !strings.Contains(output.String(), line) {
+			// whole lines: a restore from volume files names no copy
+			if !strings.Contains("\n"+output.String(), "\n"+line+"\n") {
 				t.Errorf("output lacks %q:\n%s", line, output)
 			}
 		}
@@ -392,7 +401,7 @@ func TestFsVerifyRestoreChunkInsideManifest(t *testing.T) {
 	if !got.IsChunkManifest || got.Fid.FileKey != 102 || got.Size != manifest.Size || got.ETag != manifest.ETag {
 		t.Errorf("entry manifest chunk = %v", got)
 	}
-	if !strings.Contains(output.String(), "restored /dir/file chunk "+held[0].GetFileIdString()+" -> "+needle.NewFileId(9, 101, 0xabcd).String()) {
+	if !strings.Contains("\n"+output.String(), "\nrestored /dir/file chunk "+held[0].GetFileIdString()+" -> "+needle.NewFileId(9, 101, 0xabcd).String()+"\n") {
 		t.Errorf("output:\n%s", output)
 	}
 }

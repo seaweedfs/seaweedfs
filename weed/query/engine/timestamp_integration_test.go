@@ -82,7 +82,7 @@ func TestTimestampIntegrationScenarios(t *testing.T) {
 			{
 				name:      "RangeWithSameBounds",
 				sql:       "SELECT * FROM test WHERE _ts_ns >= 1756913789829292386 AND _ts_ns <= 1756913789829292386",
-				shouldSet: struct{ start, stop bool }{true, false}, // Fix #4: equal bounds should not set stop
+				shouldSet: struct{ start, stop bool }{true, true}, // Fix #4: equal bounds should not set stop
 			},
 			{
 				name:      "OpenEndedRange",

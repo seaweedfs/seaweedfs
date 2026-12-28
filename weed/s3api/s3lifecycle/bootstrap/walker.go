@@ -179,12 +179,16 @@ func walkEntry(ctx context.Context, snap *engine.Snapshot, bucket string, entry 
 		if res.Action == s3lifecycle.ActionNone {
 			continue
 		}
+		// A Days rule removes an expired object delete marker as one.
+		if res.Action == s3lifecycle.ActionExpireDeleteMarker {
+			action = action.WithKind(s3lifecycle.ActionKindExpiredDeleteMarker)
+		}
 		if err := dispatch.Delete(ctx, action, entry); err != nil {
 			glog.Warningf("lifecycle bootstrap: dispatch %s/%s kind=%s: %v",
-				bucket, entry.Path, key.ActionKind, err)
+				bucket, entry.Path, action.Key.ActionKind, err)
 			return err
 		}
-		stats.S3LifecycleBootstrapDispatchCounter.WithLabelValues(bucket, key.ActionKind.String()).Inc()
+		stats.S3LifecycleBootstrapDispatchCounter.WithLabelValues(bucket, action.Key.ActionKind.String()).Inc()
 	}
 	return nil
 }
