@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -36,15 +37,34 @@ func TestUploadDirectoryInclude(t *testing.T) {
 	upload.master = new(fmt.Sprintf("127.0.0.1:%d.%d", port, port))
 	upload.replication = new(string)
 	upload.dir = new(t.TempDir())
-	upload.include = new("sample*[")
-	if runUpload(cmdUpload, nil) {
-		t.Error("invalid include pattern succeeded on an empty directory")
-	}
+	t.Run("invalid pattern on empty directory", func(t *testing.T) {
+		stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stderr.Close()
+		oldStderr := os.Stderr
+		os.Stderr = stderr
+		defer func() { os.Stderr = oldStderr }()
+
+		upload.include = new("sample*[")
+		if runUpload(cmdUpload, nil) {
+			t.Fatal("invalid include pattern succeeded")
+		}
+		got, err := os.ReadFile(stderr.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `invalid -include pattern "sample*[": ` + filepath.ErrBadPattern.Error()
+		if !strings.Contains(string(got), want) {
+			t.Errorf("stderr = %q, want it to contain %q", got, want)
+		}
+	})
 
 	if err := os.WriteFile(filepath.Join(*upload.dir, "sample.txt"), []byte("test"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	*upload.include = "*.png"
+	upload.include = new("*.png")
 	if !runUpload(cmdUpload, nil) {
 		t.Error("valid include pattern with no matches failed")
 	}
