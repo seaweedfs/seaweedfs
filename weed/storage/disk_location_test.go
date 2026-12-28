@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -13,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -207,4 +210,123 @@ func TestLoadExistingVolumesCountsWhileVolumesChange(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// An unmount waits for a compaction of the volume, which can run for minutes.
+// Every lookup on the disk needs volumesLock, so the wait must not hold it.
+func TestUnloadVolumeWaitsForACompactionWithoutTheLock(t *testing.T) {
+	for _, mountedAgain := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			compacting, other := &Volume{Id: 1}, &Volume{Id: 1}
+			loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: compacting}}
+			compacting.isCompactionInProgress.Store(true)
+
+			unloaded := make(chan error, 1)
+			go func() { unloaded <- loc.UnloadVolume(1) }()
+			synctest.Wait()
+			if len(unloaded) != 0 {
+				t.Error("the volume was closed under a running compaction")
+			}
+			if !loc.volumesLock.TryLock() {
+				t.Error("lookups on the disk wait for the compaction")
+			} else {
+				if mountedAgain {
+					loc.volumes[1] = other
+				}
+				loc.volumesLock.Unlock()
+			}
+			compacting.isCompactionInProgress.Store(false)
+
+			err := <-unloaded
+			if v, _ := loc.FindVolume(1); mountedAgain && (err != ErrVolumeNotFound || v != other) {
+				t.Errorf("the volume mounted meanwhile was unloaded: %v", err)
+			} else if !mountedAgain && (err != nil || v != nil) {
+				t.Errorf("the volume is still there: %v", err)
+			}
+		})
+	}
+}
+
+// While an unload waits for a compaction step, the volume takes no new one: a
+// copy rejected at its mount must not get a compaction committed into its files.
+func TestUnloadVolumeAdmitsNoNewCompactionStep(t *testing.T) {
+	v := newCompactedVolume(t)
+	before := map[string]os.FileInfo{}
+	for _, ext := range []string{".dat", ".idx", ".cpd", ".cpx"} {
+		var err error
+		if before[ext], err = os.Stat(v.FileName(ext)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: v}}
+
+	synctest.Test(t, func(t *testing.T) {
+		v.isCompactionInProgress.Store(true)
+		unloaded := make(chan error, 1)
+		go func() { unloaded <- loc.UnloadVolume(1) }()
+		synctest.Wait()
+		v.isCompactionInProgress.Store(false)
+
+		if err := v.CommitCompact(); !errors.Is(err, ErrVolumeNotFound) {
+			t.Errorf("commit during the unload returned %v", err)
+		}
+		if err := v.CompactByIndex(nil); !errors.Is(err, ErrVolumeNotFound) {
+			t.Errorf("compaction during the unload returned %v", err)
+		}
+		if err := <-unloaded; err != nil {
+			t.Errorf("unload: %v", err)
+		}
+	})
+	for ext, was := range before {
+		if is, err := os.Stat(v.FileName(ext)); err != nil || !os.SameFile(was, is) {
+			t.Errorf("the %s was replaced or removed (%v)", ext, err)
+		}
+	}
+}
+
+// A commit that claimed the volume before the unload began is the step the
+// unload waits for, so it finishes, as it did when the unload held the lock.
+func TestUnloadVolumeLetsAStartedCommitFinish(t *testing.T) {
+	v := newCompactedVolume(t)
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: v}}
+
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	// admitted once it waits for the lock
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+	unloaded := make(chan error, 1)
+	go func() { unloaded <- loc.UnloadVolume(1) }()
+	for !v.unloading.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	v.dataFileAccessLock.RUnlock()
+
+	if err := <-committed; err != nil {
+		t.Errorf("the commit that started first: %v", err)
+	}
+	if err := <-unloaded; err != nil {
+		t.Errorf("unload: %v", err)
+	}
+	if _, err := os.Stat(v.FileName(".cpd")); !os.IsNotExist(err) {
+		t.Errorf("the compacted .dat was not moved in: %v", err)
+	}
+}
+
+func newCompactedVolume(t *testing.T) *Volume {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	return v
 }

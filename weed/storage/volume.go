@@ -87,6 +87,7 @@ type Volume struct {
 	ldbTimeout             int64
 
 	isCompactionInProgress atomic.Bool
+	unloading              atomic.Bool   // an unload has begun: no new compaction step starts
 	loadGeneration         atomic.Uint64 // changes on every load, including a compaction commit
 	lastDiskCheckNs        atomic.Int64  // unix time in nanoseconds for phantom volume detection
 
@@ -402,13 +403,20 @@ func (v *Volume) SyncToDisk() (err error) {
 
 // Close cleanly shuts down this volume
 func (v *Volume) Close() {
-	// Wait for any in-progress compaction to finish and claim the flag so no
-	// new compaction can start. This must happen BEFORE acquiring
-	// dataFileSyncLock and dataFileAccessLock to avoid deadlocking with
-	// CommitCompact which holds the flag while waiting for the locks.
-	for !v.isCompactionInProgress.CompareAndSwap(false, true) {
+	for !v.closeUnlessCompacting() {
 		time.Sleep(521 * time.Millisecond)
 		glog.Warningf("Volume Close wait for compaction %d", v.Id)
+	}
+}
+
+// closeUnlessCompacting closes the volume and returns true, or false while a
+// compaction runs. It claims the compaction flag so no new one can start. This
+// must happen BEFORE acquiring dataFileSyncLock and dataFileAccessLock to avoid
+// deadlocking with CommitCompact which holds the flag while waiting for the
+// locks.
+func (v *Volume) closeUnlessCompacting() bool {
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false
 	}
 	defer v.isCompactionInProgress.Store(false)
 
@@ -418,6 +426,7 @@ func (v *Volume) Close() {
 	defer v.dataFileAccessLock.Unlock()
 
 	v.doClose()
+	return true
 }
 
 // SwapDataBackend atomically replaces the data backend and updates the
