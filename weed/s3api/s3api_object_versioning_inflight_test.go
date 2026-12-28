@@ -424,12 +424,22 @@ func TestNullVersionDeleteAndRepointAreSeparate(t *testing.T) {
 // The queued repair takes an empty pointer: the newest version becomes latest,
 // unless the null version is current.
 func TestHealVersionsPointerRepairsAnEmptyPointer(t *testing.T) {
-	for _, nullCurrent := range []bool{false, true} {
-		t.Run(fmt.Sprintf("null current=%v", nullCurrent), func(t *testing.T) {
+	const newest = "v_" + nullDeleteNewest
+	for _, tc := range []struct {
+		name string
+		at   *filer_pb.Entry // the key
+		want string
+	}{
+		{"nothing", nil, newest},
+		{"a directory of other keys", &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, newest},
+		{"a null version", &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}, ""},
+		// written through a mount or the filer, so it has no version id
+		{"an empty file", &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s3a, f := newNullDeleteServer(t, true)
-			want := ""
-			if !nullCurrent {
-				want = "v_" + nullDeleteNewest
+			f.entries["/buckets/b/k"] = tc.at
+			if tc.at == nil {
 				delete(f.entries, "/buckets/b/k")
 			}
 
@@ -437,7 +447,7 @@ func TestHealVersionsPointerRepairsAnEmptyPointer(t *testing.T) {
 
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			require.Equal(t, want, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+			require.Equal(t, tc.want, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
 		})
 	}
 }

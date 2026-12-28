@@ -1655,19 +1655,29 @@ func (s3a *S3ApiServer) repointEmptyLatestPointer(bucket, object string) error {
 	if err != nil || versionsEntry == nil || len(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
 		return err
 	}
+	// Nothing may be stored at the key. A directory there, with other keys below,
+	// is no object.
+	condition := []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}}
+	if entry, err := s3a.getObjectEntryRoutedByKey(bucket, object); err == nil {
+		if isNullVersionObject(entry, object) {
+			return nil
+		}
+		condition = []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
+			{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtVersionIdKey, ExtValue: "null"},
+		}
+	} else if !isFilerNotFound(err) {
+		return err
+	}
 	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)
 	recompute.ConditionKey = s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	recompute.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
 		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtLatestVersionFileNameKey, ExtValue: s3a.getVersionFileName("null")},
 	}}
 	resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
-		LockKey:  s3a.toFilerPath(bucket, object),
-		RouteKey: s3a.objectRouteKey(bucket, object),
-		// An empty null object has no chunks either; its version id tells it apart.
-		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
-			{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtVersionIdKey, ExtValue: "null"},
-		}},
+		LockKey:   s3a.toFilerPath(bucket, object),
+		RouteKey:  s3a.objectRouteKey(bucket, object),
+		Condition: &filer_pb.WriteCondition{Clauses: condition},
 		Mutations: []*filer_pb.ObjectMutation{recompute},
 	})
 	if err != nil {
