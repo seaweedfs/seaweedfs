@@ -90,7 +90,7 @@ public class SeaweedOutputStream extends OutputStream {
 
     /**
      * Lets the file and its data expire this many seconds after the file was created. Set it before the first write.
-     * A file that replaces an older one keeps the older one's creation time, so delete the older one first.
+     * A file that replaces an older one keeps the older one's creation time, and the ttl counts from it.
      */
     public synchronized void setTtlSec(int ttlSec) {
         if (ttlSec < 0) {
