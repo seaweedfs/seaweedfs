@@ -102,7 +102,8 @@ func (fs *FilerServer) lockLinkOnRing(ctx context.Context, hardLinkId filer.Hard
 	if err != nil {
 		return nil, nil, err
 	}
-	return func() { _ = lock.Stop() }, lock.IsLocked, nil
+	generation := lock.Generation() // another once the lock was lost and taken again
+	return func() { _ = lock.Stop() }, func() bool { return lock.IsLocked() && lock.Generation() == generation }, nil
 }
 
 // lockLinksAt is lockLinkWrite for a file a write brings, if any, and those that

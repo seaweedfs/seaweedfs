@@ -605,3 +605,40 @@ func TestLostLinkLockUndoesNothing(t *testing.T) {
 		t.Errorf("the names were deleted without the lock: %v", err)
 	}
 }
+
+func TestLinkLockTakenAgainIsNotTheOneHeld(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	id := filer.NewHardLinkId()
+	release, held, err := h.fsA.lockLinkOnRing(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !held() {
+		t.Fatal("not held")
+	}
+	key := fmt.Sprintf("hard-link.%x", []byte(id))
+	ring := h.fsA.filer.Dlm
+	if !ring.IsLocal(key) {
+		ring = h.fsB.filer.Dlm
+	}
+	lost, found := ring.GetLock(key)
+	if !found {
+		t.Fatal("the ring has no such lock")
+	}
+	if _, err := ring.Unlock(key, lost.Token); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if again, found := ring.GetLock(key); found && again.Generation != lost.Generation {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the renewal did not take the lock again")
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if held() {
+		t.Error("a lock taken again counts as held since the first time")
+	}
+}
