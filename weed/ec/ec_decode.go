@@ -116,7 +116,7 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 	}
 
 	// mount the decoded volume after server-side offline compaction succeeded
-	err = mountDecodedVolume(env.GrpcDialOption, targetNodeLocation, vid)
+	err = mountVolume(env.GrpcDialOption, targetNodeLocation, vid)
 	if err != nil {
 		return fmt.Errorf("mount decoded volume %d on %s: %v", vid, targetNodeLocation, err)
 	}
@@ -244,7 +244,7 @@ func verifyDecodedVolumeBeforeDelete(grpcDialOption grpc.DialOption, target pb.S
 	return nil
 }
 
-func mountDecodedVolume(grpcDialOption grpc.DialOption, targetNodeLocation pb.ServerAddress, vid needle.VolumeId) error {
+func mountVolume(grpcDialOption grpc.DialOption, targetNodeLocation pb.ServerAddress, vid needle.VolumeId) error {
 	return operation.WithVolumeServerClient(false, targetNodeLocation, grpcDialOption, func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 		_, mountErr := volumeServerClient.VolumeMount(context.Background(), &volume_server_pb.VolumeMountRequest{
 			VolumeId: uint32(vid),

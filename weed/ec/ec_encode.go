@@ -160,17 +160,25 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	// too: a replica added or moved between the batch's initial snapshot
 	// (volumeLocationsMap) and doEcEncode's readonly-marking would otherwise be
 	// left readonly. Fall back to the initial snapshot if the re-read fails.
+	// A replica that is only in the snapshot can be one restoreVolumeReplica mounts.
 	locations := volumeLocationsMap
 	if fresh, err := volumeLocations(env, volumeIds); err != nil {
 		fmt.Fprintf(writer, "rollback: re-read volume locations (using pre-encode snapshot): %v\n", err)
 	} else {
+		for vid, replicas := range volumeLocationsMap {
+			for _, l := range replicas {
+				if !slices.ContainsFunc(fresh[vid], func(f wdclient.Location) bool { return f.Url == l.Url }) {
+					fresh[vid] = append(slices.Clip(fresh[vid]), l)
+				}
+			}
+		}
 		locations = fresh
 	}
 	ewg := util.NewErrorWaitGroup(maxParallelization)
 	for _, vid := range volumeIds {
 		for _, l := range locations[vid] {
 			ewg.Add(func() error {
-				if err := markVolumeReplicaWritable(context.Background(), env.GrpcDialOption, vid, l, true, false); err != nil {
+				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l); err != nil {
 					return fmt.Errorf("restore volume %d writable on %s: %w", vid, l.Url, err)
 				}
 				return nil
@@ -180,6 +188,19 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	if err := ewg.Wait(); err != nil {
 		fmt.Fprintf(writer, "rollback: %v\n", err)
 	}
+}
+
+// restoreVolumeReplica makes a replica writable again. A volume server that is
+// started again after it made the shards loads those, and not the volume beside
+// them. Without the shards nothing serves the volume then, so it is mounted.
+func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location) error {
+	server := location.ServerAddress()
+	if exists, err := volume_move.NewMover(grpcDialOption).ProbeVolume(context.Background(), vid, server); err == nil && !exists {
+		if err := mountVolume(grpcDialOption, server, vid); err != nil {
+			return err
+		}
+	}
+	return markVolumeReplicaWritable(context.Background(), grpcDialOption, vid, location, true, false)
 }
 
 func checkEcEncodeCapacity(topologyInfo *master_pb.TopologyInfo, volumeCount int, diskType types.DiskType, collectionForMessage string) error {
