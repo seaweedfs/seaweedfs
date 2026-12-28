@@ -380,7 +380,7 @@ func (fs *FilerServer) dropsOldNameLate(ctx context.Context, oldPath util.FullPa
 
 // dropMovedNames deletes the old names a rename left for after its commit
 // (dropsOldNameLate), what is in a directory before the directory. A name that
-// cannot be deleted stays next to the new one.
+// cannot be deleted stays next to the new one, and a hard link counts both.
 func (fs *FilerServer) dropMovedNames(ctx context.Context, events []metadataEvent) {
 	ctx = filer.WithSuppressedMetadataEvents(context.WithValue(ctx, "OP", "MV"))
 	for _, event := range slices.Backward(events) {
@@ -398,6 +398,9 @@ func (fs *FilerServer) dropMovedNames(ctx context.Context, events []metadataEven
 			}
 			if n == renameAttempts {
 				glog.ErrorfCtx(ctx, "%s was renamed to %s and is still there: %v", event.oldEntry.FullPath, event.newEntry.FullPath, err)
+				if err = fs.filer.CountLinkName(ctx, event.oldEntry); err != nil {
+					glog.ErrorfCtx(ctx, "hard link %x counts %s and %s as one name: %v", event.oldEntry.HardLinkId, event.oldEntry.FullPath, event.newEntry.FullPath, err)
+				}
 				break
 			}
 			time.Sleep(time.Duration(n) * 10 * time.Millisecond)

@@ -763,6 +763,53 @@ func TestRenameOutOfPathSpecificStore(t *testing.T) {
 	}
 }
 
+// A hard link renamed out of a path-specific store that keeps the old name
+// counts both names: deleting the others leaves the file to the old name.
+func TestRenameOutOfPathSpecificStoreCountsTheNameLeft(t *testing.T) {
+	ctx := context.Background()
+	store := newTxnRenameStore()
+	store.entries["/ckpt/archive"] = newDirectoryEntry("/ckpt/archive", 102)
+	id := filer.HardLinkId("hl-rename-left-01")
+	shared := fileEntryWithChunk("/ckpt/other", 103, "2,0b02")
+	shared.HardLinkId, shared.HardLinkCounter = id, 2
+	blob, err := shared.EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.kv = map[string][]byte{string(id): blob}
+	store.entries["/ckpt/other"] = shared
+	archive := newRenameTestStore()
+	old := fileEntryWithChunk("/old", 103, "2,0b02")
+	old.HardLinkId, old.HardLinkCounter = id, 2
+	archive.entries["/old"] = old
+	archive.deleteErr = errors.New("archive store unavailable")
+	swapNotificationQueue(t, &captureQueue{})
+	f := newRenameTestFiler(t, store)
+	filer.CountLinksForTesting(f)
+	f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", archive)
+	server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+	if _, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/ckpt/archive", OldName: "old", NewDirectory: "/ckpt", NewName: "moved",
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if _, err := archive.FindEntry(ctx, "/old"); err != nil {
+		t.Fatalf("old name: %v", err)
+	}
+	for _, p := range []util.FullPath{"/ckpt/moved", "/ckpt/other"} {
+		if err := f.DeleteEntryMetaAndData(ctx, p, false, false, true, false, nil, time.Time{}); err != nil {
+			t.Fatalf("delete %s: %v", p, err)
+		}
+	}
+	if _, found := store.kv[string(id)]; !found {
+		t.Fatal("hard link record deleted while /ckpt/archive/old still names the file")
+	}
+	if got := queuedDeletions(f); len(got) != 0 {
+		t.Fatalf("queued chunk deletions = %v, want none", got)
+	}
+}
+
 // canceledRenameStream stands for a client that went away before the rename
 // sent anything.
 type canceledRenameStream struct {
