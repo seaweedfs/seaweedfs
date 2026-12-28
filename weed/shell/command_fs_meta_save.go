@@ -78,21 +78,26 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	// Replace the file a symlink points to, not the symlink itself.
-	if resolved, evalErr := filepath.EvalSymlinks(fileName); evalErr == nil {
-		fileName = resolved
+	// Resolve symlinks (including dangling ones) so atomic rename updates the
+	// link target instead of replacing the symlink itself, while keeping
+	// fileName unchanged for format detection (.gz/.gzip) and log output.
+	targetPath, resolveErr := resolveOutputTarget(fileName)
+	if resolveErr != nil {
+		return fmt.Errorf("failed to resolve output path %s: %v", fileName, resolveErr)
 	}
 
 	useAtomicReplace := true
-	existingMode := os.FileMode(0644)
-	if info, statErr := os.Stat(fileName); statErr == nil {
+	hasExistingMode := false
+	var existingMode os.FileMode
+	if info, statErr := os.Stat(targetPath); statErr == nil {
 		if !info.Mode().IsRegular() {
 			useAtomicReplace = false
 		} else {
 			existingMode = info.Mode().Perm()
+			hasExistingMode = true
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("failed to stat file %s: %v", fileName, statErr)
+		return fmt.Errorf("failed to stat file %s: %v", targetPath, statErr)
 	}
 
 	var f *os.File
@@ -100,9 +105,9 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	committed := false
 	if useAtomicReplace {
 		var openErr error
-		f, openErr = os.CreateTemp(filepath.Dir(fileName), "."+filepath.Base(fileName)+".*.tmp")
+		f, openErr = os.CreateTemp(filepath.Dir(targetPath), "."+filepath.Base(targetPath)+".*.tmp")
 		if openErr != nil {
-			return fmt.Errorf("failed to create temp file for %s: %v", fileName, openErr)
+			return fmt.Errorf("failed to create temp file for %s: %v", targetPath, openErr)
 		}
 		tmpName = f.Name()
 		defer func() {
@@ -112,9 +117,9 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 		}()
 	} else {
 		var openErr error
-		f, openErr = os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+		f, openErr = os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if openErr != nil {
-			return fmt.Errorf("failed to create file %s: %v", fileName, openErr)
+			return fmt.Errorf("failed to create file %s: %v", targetPath, openErr)
 		}
 	}
 	defer func() {
@@ -194,11 +199,13 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 
 	if useAtomicReplace {
-		if chmodErr := os.Chmod(tmpName, existingMode); chmodErr != nil {
-			return fmt.Errorf("failed to chmod temp file %s: %v", tmpName, chmodErr)
+		if hasExistingMode {
+			if chmodErr := os.Chmod(tmpName, existingMode); chmodErr != nil {
+				return fmt.Errorf("failed to chmod temp file %s: %v", tmpName, chmodErr)
+			}
 		}
-		if renameErr := os.Rename(tmpName, fileName); renameErr != nil {
-			return fmt.Errorf("failed to replace %s: %v", fileName, renameErr)
+		if renameErr := os.Rename(tmpName, targetPath); renameErr != nil {
+			return fmt.Errorf("failed to replace %s: %v", targetPath, renameErr)
 		}
 		committed = true
 	}
@@ -207,6 +214,39 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	return nil
 
+}
+
+func resolveOutputTarget(path string) (string, error) {
+	cur := path
+	const maxSymlinkHops = 40
+	for i := 0; i < maxSymlinkHops; i++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return resolved, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+
+		info, lstatErr := os.Lstat(cur)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				return cur, nil
+			}
+			return "", lstatErr
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+
+		linkTarget, readErr := os.Readlink(cur)
+		if readErr != nil {
+			return "", readErr
+		}
+		if !filepath.IsAbs(linkTarget) {
+			linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+		}
+		cur = filepath.Clean(linkTarget)
+	}
+	return "", fmt.Errorf("too many symbolic links resolving %s", path)
 }
 
 // skipSystemLog excludes the metadata-log subtree (SystemLogDir) from the

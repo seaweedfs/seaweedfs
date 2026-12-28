@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -307,4 +308,89 @@ func TestFsMetaSaveKeepsSymlinkedOutput(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotZero(t, info.Mode()&os.ModeSymlink, "symlink must stay a symlink")
 	assert.Len(t, readSavedMetaGzip(t, realPath), 1)
+}
+
+func TestFsMetaSaveSymlinkUsesRequestedNameForGzip(t *testing.T) {
+	filerServer := &fsMetaSaveTestFilerServer{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/emptybucket": {Name: "emptybucket", IsDirectory: true},
+		},
+	}
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	tmpDir := t.TempDir()
+	realPath := filepath.Join(tmpDir, "target.meta")
+	linkPath := filepath.Join(tmpDir, "copy.meta.gz")
+	require.NoError(t, os.WriteFile(realPath, []byte("old"), 0644))
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", linkPath, "/buckets/emptybucket"}, commandEnv, &out))
+
+	info, err := os.Lstat(linkPath)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "symlink must stay a symlink")
+	assert.Len(t, readSavedMetaGzip(t, linkPath), 1)
+}
+
+func TestFsMetaSaveDanglingSymlinkCreatesTarget(t *testing.T) {
+	filerServer := &fsMetaSaveTestFilerServer{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/emptybucket": {Name: "emptybucket", IsDirectory: true},
+		},
+	}
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	tmpDir := t.TempDir()
+	targetPath := filepath.Join(tmpDir, "target.meta.gz")
+	linkPath := filepath.Join(tmpDir, "copy.meta.gz")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", linkPath, "/buckets/emptybucket"}, commandEnv, &out))
+
+	info, err := os.Lstat(linkPath)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "dangling symlink must stay a symlink")
+	assert.Len(t, readSavedMetaGzip(t, targetPath), 1)
+}
+
+func TestFsMetaSaveNewFileKeepsRestrictiveMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+
+	filerServer := &fsMetaSaveTestFilerServer{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/emptybucket": {Name: "emptybucket", IsDirectory: true},
+		},
+	}
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	tmpDir := t.TempDir()
+	newPath := filepath.Join(tmpDir, "new.meta.gz")
+	var out bytes.Buffer
+	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", newPath, "/buckets/emptybucket"}, commandEnv, &out))
+
+	info, err := os.Stat(newPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+	existingPath := filepath.Join(tmpDir, "existing.meta.gz")
+	require.NoError(t, os.WriteFile(existingPath, []byte("old"), 0640))
+	require.NoError(t, os.Chmod(existingPath, 0640))
+
+	out.Reset()
+	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", existingPath, "/buckets/emptybucket"}, commandEnv, &out))
+
+	info, err = os.Stat(existingPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0640), info.Mode().Perm())
 }
