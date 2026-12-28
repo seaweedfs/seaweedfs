@@ -171,7 +171,7 @@ func TestBlock12ARestoreIsNeverRunOnTheCopyTheRecordNames(t *testing.T) {
 		if !errors.Is(err, ErrNamedOpeningRefused) || sentCount(f) != before {
 			t.Fatalf("the old root after the restore: %v, %d record writes; want refused for good and none", err, sentCount(f)-before)
 		}
-		for _, shownText := range []string{"copy id " + y, "history 1", "THE OPERATOR RULE: do not start the volume from this root again", "given up"} {
+		for _, shownText := range []string{"copy id " + y, "history 1", layout.WhereACopyMayBe, "THE OPERATOR RULE: do not start the volume from this root again", "given up"} {
 			if !strings.Contains(err.Error(), shownText) {
 				t.Fatalf("the old root's refusal does not say %q: %v", shownText, err)
 			}

@@ -23,13 +23,17 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
 func (c *cluster) askMaster(ask func(client master_pb.SeaweedClient) error) {
-	conn, err := grpc.NewClient(pb.ServerAddress(c.master).ToGrpcAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	c.t.Helper()
+	var leader *masterNode
+	require.Eventually(c.t, func() bool { leader = c.leader(); return leader != nil }, time.Minute, 50*time.Millisecond, "no master leads")
+	conn, err := grpc.NewClient(pb.ServerAddress(leader.address).ToGrpcAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(c.t, err)
 	defer conn.Close()
 	require.NoError(c.t, ask(master_pb.NewSeaweedClient(conn)))
@@ -45,7 +49,7 @@ func (c *cluster) own(bucket string, n *filerNode) {
 	}
 	var known *master_pb.LookupBucketShardResponse
 	c.askMaster(func(client master_pb.SeaweedClient) (err error) {
-		known, err = client.LookupBucketShard(context.Background(), &master_pb.LookupBucketShardRequest{Buckets: []string{bucket}})
+		known, err = client.LookupBucketShard(context.Background(), &master_pb.LookupBucketShardRequest{FilerGroup: c.group, Buckets: []string{bucket}})
 		return err
 	})
 	shard, before := &master_pb.BucketShard{Bucket: bucket, Owner: n.address}, ""
@@ -58,7 +62,7 @@ func (c *cluster) own(bucket string, n *filerNode) {
 		}
 	}
 	c.askMaster(func(client master_pb.SeaweedClient) error {
-		resp, err := client.UpdateBucketShard(context.Background(), &master_pb.UpdateBucketShardRequest{Shard: shard, Filer: before, Force: before != ""})
+		resp, err := client.UpdateBucketShard(context.Background(), &master_pb.UpdateBucketShardRequest{FilerGroup: c.group, Shard: shard, Filer: before, Force: before != ""})
 		if err == nil && resp.Conflict {
 			err = fmt.Errorf("the shard of %s has changed", bucket)
 		}
@@ -155,6 +159,14 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 		c.own("two", c.filers[2])
 	})
 
+	synced, err := c.lookup("/buckets/one/moved")
+	require.NoError(t, err)
+	synced = &filer_pb.Entry{Attributes: synced.Attributes, HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 1}
+	synced.Attributes.FileMode = 0o644
+	require.NoError(t, c.addName(synced, "/buckets/one/synced"), "filer.sync creates the first name of a linked file")
+	synced.HardLinkCounter++
+	require.NoError(t, c.addName(synced, "/buckets/one/synced2"))
+
 	c.own("one", c.filers[2])
 	require.NoError(t, c.tryPut("/buckets/one/after", []byte("move")))
 	for _, n := range c.filers {
@@ -167,7 +179,7 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 func (c *cluster) shard(bucket string) *master_pb.BucketShard {
 	var shards []*master_pb.BucketShard
 	c.askMaster(func(client master_pb.SeaweedClient) error {
-		resp, err := client.LookupBucketShard(context.Background(), &master_pb.LookupBucketShardRequest{Buckets: []string{bucket}})
+		resp, err := client.LookupBucketShard(context.Background(), &master_pb.LookupBucketShardRequest{FilerGroup: c.group, Buckets: []string{bucket}})
 		shards = resp.GetShards()
 		return err
 	})

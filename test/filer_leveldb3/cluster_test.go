@@ -3,6 +3,7 @@ package filer_leveldb3
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,7 +26,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/test/testutil"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
@@ -40,17 +40,25 @@ type process struct {
 	done chan struct{}
 }
 
-// cluster is a master, a volume server and filers, each on its own leveldb
+// cluster is masters, a volume server and filers, each on its own leveldb
 // store. Every request goes to the next filer.
 type cluster struct {
-	t      *testing.T
-	weed   string
-	dir    string
-	master string
-	filers []*filerNode
-	next   *atomic.Uint32
-	client filer_pb.SeaweedFilerClient
-	s3     *s3.Client
+	t       *testing.T
+	weed    string
+	dir     string
+	master  string // all of them, separated by commas
+	masters []*masterNode
+	group   string // of the filers whose buckets are asked for
+	filers  []*filerNode
+	next    *atomic.Uint32
+	client  filer_pb.SeaweedFilerClient
+	s3      *s3.Client
+}
+
+type masterNode struct {
+	*process
+	name, address string
+	args          []string
 }
 
 type filerNode struct {
@@ -66,10 +74,14 @@ func startCluster(t *testing.T, store string) *cluster {
 
 // startFilers puts the filers into the given groups, or all into the default one.
 func startFilers(t *testing.T, store string, filers int, groups ...string) *cluster {
+	return startServers(t, store, 1, filers, groups...)
+}
+
+func startServers(t *testing.T, store string, masters, filers int, groups ...string) *cluster {
 	weed, err := framework.FindOrBuildWeedBinary()
 	require.NoError(t, err)
 	c := &cluster{t: t, weed: weed, dir: t.TempDir(), next: &atomic.Uint32{}}
-	for _, d := range []string{"config", "master", "volume"} {
+	for _, d := range []string{"config", "volume"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(c.dir, d), 0o755))
 	}
 	config := filepath.Join(c.dir, "config")
@@ -77,29 +89,45 @@ func startFilers(t *testing.T, store string, filers int, groups ...string) *clus
 	s3Config, err := testutil.WriteIAMConfig(config, accessKey, secretKey)
 	require.NoError(t, err)
 
-	names := []string{"master", "volume"}
+	names := []string{"volume"}
 	for i := range filers {
 		names = append(names, fmt.Sprint("filer", i), fmt.Sprint("s3", i))
 	}
+	for i := range masters {
+		names = append(names, fmt.Sprint("master", i))
+	}
 	ports := testutil.MustFreeMiniPorts(t, names)
 	port := func(i int) string { return strconv.Itoa(ports[i]) }
-	c.master = "127.0.0.1:" + port(0)
-	c.start("master", "master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port="+port(0), "-mdir="+filepath.Join(c.dir, "master"),
-		"-peers=none", "-volumeSizeLimitMB=32", "-telemetry=false")
-	require.True(t, testutil.WaitForPort(ports[0], time.Minute), "master: %s", c.logTail("master"))
-	c.start("volume", "volume", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port="+port(1), "-dir="+filepath.Join(c.dir, "volume"),
-		"-max=20", "-master="+c.master)
+	var addresses []string
+	for i := range masters {
+		n := &masterNode{name: names[1+2*filers+i], address: "127.0.0.1:" + port(1+2*filers+i)}
+		addresses, c.masters = append(addresses, n.address), append(c.masters, n)
+	}
+	c.master = strings.Join(addresses, ",")
+	peers := c.master
+	if masters == 1 {
+		peers = "none"
+	}
+	for i, n := range c.masters {
+		dir := filepath.Join(c.dir, n.name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		n.args = []string{"master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port=" + port(1+2*filers+i), "-mdir=" + dir,
+			"-peers=" + peers, "-volumeSizeLimitMB=32", "-telemetry=false"}
+		c.startMaster(n)
+	}
+	c.start("volume", "volume", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port="+port(0), "-dir="+filepath.Join(c.dir, "volume"),
+		"-max=100", "-master="+c.master)
 
 	for i := range filers {
-		n := &filerNode{name: names[2+2*i], address: "127.0.0.1:" + port(2+2*i), s3: "127.0.0.1:" + port(3+2*i),
-			grpc: "127.0.0.1:" + strconv.Itoa(ports[2+2*i]+testutil.GrpcPortOffset)}
-		config, dir := filepath.Join(c.dir, n.name+".config"), filepath.Join(c.dir, n.name+".store")
+		n := &filerNode{name: names[1+2*i], address: "127.0.0.1:" + port(1+2*i), s3: "127.0.0.1:" + port(2+2*i),
+			grpc: "127.0.0.1:" + strconv.Itoa(ports[1+2*i]+testutil.GrpcPortOffset)}
+		config, storeDir := filepath.Join(c.dir, n.name+".config"), filepath.Join(c.dir, n.name+".store")
 		require.NoError(t, os.MkdirAll(config, 0o755))
-		require.NoError(t, os.MkdirAll(dir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"), []byte(fmt.Sprintf("[%s]\nenabled = true\ndir = %q\n", store, dir)), 0o644))
+		require.NoError(t, os.MkdirAll(storeDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"), []byte(fmt.Sprintf("[%s]\nenabled = true\ndir = %q\n", store, storeDir)), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(config, "security.toml"), nil, 0o644))
-		n.args = []string{"-config_dir=" + config, "filer", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port=" + port(2+2*i), "-master=" + c.master,
-			"-s3", "-s3.port=" + port(3+2*i), "-s3.config=" + s3Config, "-s3.port.iceberg=0", "-s3.port.lance=0"}
+		n.args = []string{"-config_dir=" + config, "filer", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port=" + port(1+2*i), "-master=" + c.master,
+			"-s3", "-s3.port=" + port(2+2*i), "-s3.config=" + s3Config, "-s3.port.iceberg=0", "-s3.port.lance=0"}
 		if len(groups) > 0 {
 			n.args = append(n.args, "-filerGroup="+groups[i])
 		}
@@ -114,16 +142,14 @@ func startFilers(t *testing.T, store string, filers int, groups ...string) *clus
 	}
 	require.Eventually(t, func() bool { return c.tryPut("/ready", []byte("x")) == nil }, time.Minute, 200*time.Millisecond,
 		"volume: %s", c.logTail("volume"))
-	master, err := grpc.NewClient(pb.ServerAddress(c.master).ToGrpcAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	defer master.Close()
 	require.Eventually(t, func() bool {
 		connected := 0
 		for _, group := range slices.Compact(append([]string{""}, groups...)) {
-			resp, err := master_pb.NewSeaweedClient(master).ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{ClientType: "filer", FilerGroup: group})
-			if err == nil {
-				connected += len(resp.ClusterNodes)
-			}
+			c.askMaster(func(client master_pb.SeaweedClient) error {
+				resp, err := client.ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{ClientType: "filer", FilerGroup: group})
+				connected += len(resp.GetClusterNodes())
+				return err
+			})
 		}
 		return connected == filers
 	}, time.Minute, 50*time.Millisecond, "a bucket goes only to a filer that is connected to the master")
@@ -201,6 +227,32 @@ func (p *process) stop(signal os.Signal) {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 	}
+}
+
+func (c *cluster) startMaster(n *masterNode) {
+	n.process = c.start(n.name, n.args...)
+	_, port, _ := strings.Cut(n.address, ":")
+	number, err := strconv.Atoi(port)
+	require.NoError(c.t, err)
+	require.True(c.t, testutil.WaitForPort(number, time.Minute), "%s: %s", n.name, c.logTail(n.name))
+}
+
+// leader returns the master that leads, nil if none does now.
+func (c *cluster) leader() *masterNode {
+	client := &http.Client{Timeout: time.Second}
+	for _, n := range c.masters {
+		resp, err := client.Get("http://" + n.address + "/cluster/status")
+		if err != nil {
+			continue
+		}
+		var status struct{ IsLeader bool }
+		err = json.NewDecoder(resp.Body).Decode(&status)
+		resp.Body.Close()
+		if err == nil && status.IsLeader {
+			return n
+		}
+	}
+	return nil
 }
 
 func (c *cluster) startFiler(n *filerNode) {

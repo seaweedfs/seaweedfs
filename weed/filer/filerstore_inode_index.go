@@ -199,7 +199,7 @@ func (fsw *FilerStoreWrapper) inodePaths(ctx context.Context, inode uint64, dir 
 		if row != nil && len(row.HardLinkId) == 0 {
 			paths = append(paths, util.FullPath(base+string(row.Path)))
 		} else if row != nil {
-			_, names, _, err := fsw.readLinkNames(WithKvPath(ctx, below), row.HardLinkId)
+			names, err := fsw.readLinkPaths(WithKvPath(ctx, below), row.HardLinkId)
 			if err != nil {
 				return nil, err
 			}
