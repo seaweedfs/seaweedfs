@@ -616,10 +616,11 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
 				return nil, err
 			}
-			// A holder that stopped taking the body is not asked again: a
-			// fresh conn reaches the same stopped process. The caller's
-			// reassign loop moves the chunk to another volume instead.
-			if statusErr.noProgress {
+			// A holder that stopped taking the body, or took it and does not
+			// answer, is not asked again: a fresh conn reaches the same stopped
+			// process. The caller's reassign loop moves the chunk to another
+			// volume instead.
+			if statusErr.noProgress || statusErr.unanswered {
 				return nil, err
 			}
 			if statusErr.stalled {

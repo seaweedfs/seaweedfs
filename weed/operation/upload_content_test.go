@@ -1986,6 +1986,57 @@ func TestIsUploadUnanswered(t *testing.T) {
 	}
 }
 
+// A volume server that hangs takes as long to fail the next attempt as the
+// first, so the upload goes to another volume at once. One that answers with a
+// failure is asked again.
+func TestUploadLeavesAVolumeServerThatDoesNotAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hangs bool
+		calls int32 // the first volume server gets
+	}{
+		{"does not answer", true, 1},
+		{"answers 500", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			release := make(chan struct{})
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Method == http.MethodPost {
+					calls.Add(1)
+					if tc.hangs {
+						<-release
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer first.Close()
+			defer close(release)
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"size":4}`)
+			}))
+			defer second.Close()
+
+			uploader := newUploader(&http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 300 * time.Millisecond}})
+			hosts := []string{strings.TrimPrefix(first.URL, "http://"), strings.TrimPrefix(second.URL, "http://")}
+			assigns := 0
+			fileId, _, err := uploader.uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+				assigns++
+				return fmt.Sprintf("%d,deadbeef", assigns), hosts[min(assigns, len(hosts))-1], "", false, nil
+			}, &UploadOption{}, []byte("data"))
+			if err != nil || fileId != "2,deadbeef" {
+				t.Errorf("uploaded %s: %v, want 2,deadbeef", fileId, err)
+			}
+			if got := calls.Load(); got != tc.calls {
+				t.Errorf("the first volume server was asked %d times, want %d", got, tc.calls)
+			}
+		})
+	}
+}
+
 // What the headers of an answer said is kept when ctx ends while its body is
 // read, counted from the answer, and the failure is still ctx's.
 func TestUploadKeepsAnAnswerCutInItsBody(t *testing.T) {
