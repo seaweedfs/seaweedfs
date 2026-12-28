@@ -105,8 +105,9 @@ func (h *Handler) produceToSeaweedMQ(ctx context.Context, topic string, partitio
 			return 0, err
 		}
 		messages = append(messages, &mq_pb.DataMessage{Key: key, Value: value, TsNs: time.Now().UnixNano()})
-		if keySchema != nil || valueSchema != nil {
-			schemas = append(schemas, [2]*schema.DecodedMessage{keySchema, valueSchema})
+		if n := len(schemas); (keySchema != nil || valueSchema != nil) &&
+			(n == 0 || !sameSchema(schemas[n-1][0], keySchema) || !sameSchema(schemas[n-1][1], valueSchema)) {
+			schemas = append(schemas, [2]*schema.DecodedMessage{schemaOf(keySchema), schemaOf(valueSchema)})
 		}
 	}
 	// a refused batch leaves the topic's schemas as they were, and Fetch has them before a record is stored
@@ -785,6 +786,21 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 	// This enables SQL queries to work properly. Kafka consumers will receive the RecordValue
 	// which can be re-encoded to Confluent Wire Format during fetch if needed
 	return key, recordValueBytes, keyDecodedMsg, valueDecodedMsg, nil
+}
+
+// schemaOf keeps what storeRecordSchemas needs of a decoded message, without its record.
+func schemaOf(m *schema.DecodedMessage) *schema.DecodedMessage {
+	if m == nil {
+		return nil
+	}
+	return &schema.DecodedMessage{SchemaID: m.SchemaID, SchemaFormat: m.SchemaFormat, RecordType: m.RecordType}
+}
+
+func sameSchema(a, b *schema.DecodedMessage) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.SchemaID == b.SchemaID && a.SchemaFormat == b.SchemaFormat
 }
 
 // storeRecordSchemas records the schemas of a framed key and value for Fetch, and registers them

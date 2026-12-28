@@ -192,7 +192,7 @@ func TestProduceKeepsTheTopicSchemaOfARefusedBatch(t *testing.T) {
 		switch r.URL.Path {
 		case "/subjects":
 			w.Write([]byte("[]"))
-		case "/schemas/ids/2":
+		case "/schemas/ids/2", "/schemas/ids/3":
 			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
 		default:
 			http.NotFound(w, r)
@@ -216,10 +216,13 @@ func TestProduceKeepsTheTopicSchemaOfARefusedBatch(t *testing.T) {
 		t.Fatalf("topic schema %+v (%v) after a refused batch, want ID 1", config, err)
 	}
 
-	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{nil, ofSchema2}}); err != nil {
+	ofSchema3 := []byte{0, 0, 0, 0, 3, 2, 'a'}
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{
+		{nil, ofSchema2}, {nil, ofSchema3}, {nil, ofSchema3},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 2 {
-		t.Fatalf("topic schema %+v (%v) after a stored batch, want ID 2", config, err)
+	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 3 {
+		t.Fatalf("topic schema %+v (%v) after a stored batch, want ID 3", config, err)
 	}
 }
