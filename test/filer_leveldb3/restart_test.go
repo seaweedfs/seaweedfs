@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -166,6 +167,27 @@ func TestFilersOfAGroupRestartInTurn(t *testing.T) {
 		for i := range l.c.filers {
 			l.restartFiler(len(l.c.filers) - 1 - i)
 		}
+	})
+}
+
+// stopLeader leaves the cluster without the master that leads for longer than a
+// filer keeps its buckets when it hears from none.
+func (l *clients) stopLeader(signal os.Signal) {
+	var n *masterNode
+	require.Eventually(l.c.t, func() bool { n = l.c.leader(); return n != nil }, time.Minute, 20*time.Millisecond)
+	start := time.Now()
+	n.stop(signal)
+	require.Eventually(l.c.t, func() bool { return l.c.leader() != nil }, time.Minute, 20*time.Millisecond)
+	l.c.t.Logf("%s led and got %v, another leader after %v", n.name, signal, time.Since(start).Round(time.Millisecond))
+	time.Sleep(20 * time.Second)
+	l.c.startMaster(n)
+	time.Sleep(3 * time.Second)
+}
+
+func TestMasterThatLeadsStaysDown(t *testing.T) {
+	testRestartsInTurn(t, func(l *clients) {
+		l.stopLeader(syscall.SIGTERM)
+		l.stopLeader(os.Kill)
 	})
 }
 

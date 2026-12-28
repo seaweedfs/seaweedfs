@@ -43,9 +43,9 @@ jobs:
       matrix:
         include:
           - name: owners change
-            tests: -test.run '^Test(Bucket|Cop|Filers|Master|Owner)' -test.skip 'RestartInTurn$'
+            tests: -test.run '^Test(Bucket|Cop|Filers|Master|Owner)' -test.skip '(RestartInTurn|StaysDown)$'
           - name: restarts
-            tests: -test.run 'RestartInTurn$'
+            tests: -test.run '(RestartInTurn|StaysDown)$'
           - name: operations
             tests: -test.skip '^Test(Bucket|Cop|Filers|Master|Owner|Mount|NFS)'
           - name: mounts and NFS
