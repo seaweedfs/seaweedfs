@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"path"
 	"testing"
 	"time"
@@ -113,6 +114,27 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", deadAddr, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrServiceUnavailable || entryCreated || ran {
 			t.Fatalf("code=%v entryCreated=%v ran=%v — a match behind an unresolved lookup must not finalize", code, entryCreated, ran)
+		}
+	})
+
+	t.Run("owner's host is gone — refuse, but do not wait for it", func(t *testing.T) {
+		// as far as gRPC can tell, a connection is made and never hears a word
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { lis.Close() })
+		goneAddr := fakeFilerAddress(lis)
+		s3a := ambiguousRouteServer(t, goneAddr, startFakeFiler(t, &fakeLookupFiler{}))
+		entryCreated := false
+		ran := false
+		start := time.Now()
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", goneAddr, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		if code != s3err.ErrServiceUnavailable || entryCreated || ran {
+			t.Fatalf("code=%v entryCreated=%v ran=%v — the filer that is gone may hold the object", code, entryCreated, ran)
+		}
+		if elapsed := time.Since(start); elapsed > createLookupTimeout/2 {
+			t.Fatalf("refused after %v", elapsed)
 		}
 	})
 
