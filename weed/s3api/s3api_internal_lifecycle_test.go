@@ -982,16 +982,25 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	}
 }
 
+// filerWithoutTransactions answers as a filer from before ObjectTransaction.
+type filerWithoutTransactions struct{ *ambiguousPutFiler }
+
+func (*filerWithoutTransactions) ObjectTransaction(context.Context, *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "unknown method ObjectTransaction")
+}
+
 // The object "a" stays on the directory entry "a" once "a/b" is written. Expiring
 // it takes the data off the entry and leaves the directory to "a/b".
 func TestLifecycleDelete_ExpiresObjectWithKeysUnderIt(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		rewrite bool
+		old     bool // a filer without transactions
 		outcome s3_lifecycle_pb.LifecycleDeleteOutcome
 	}{
-		{"expired", false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
-		{"written again before the delete", true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"expired", false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{"written again before the delete", true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"written again, filer without transactions", true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := &filer_pb.Entry{
@@ -1005,7 +1014,11 @@ func TestLifecycleDelete_ExpiresObjectWithKeysUnderIt(t *testing.T) {
 				"/buckets/b/a":   proto.Clone(entry).(*filer_pb.Entry),
 				"/buckets/b/a/b": {Name: "b", Attributes: &filer_pb.FuseAttributes{}},
 			}}
-			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			var filer filer_pb.SeaweedFilerServer = fake
+			if tc.old {
+				filer = &filerWithoutTransactions{fake}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
 			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {

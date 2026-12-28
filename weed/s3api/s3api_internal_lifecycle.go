@@ -355,7 +355,9 @@ func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3
 	}}}
 	var err error
 	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
-		_, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, true)
+		// not "locked": the plain delete that would allow on a filer without
+		// transactions does not check the entry
+		_, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, false)
 		return s3err.ErrNone
 	})
 	switch {
@@ -363,6 +365,8 @@ func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3
 		return retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code)
 	case errors.Is(err, errObjectPrecondition):
 		return noopResolved("STALE_IDENTITY")
+	case errors.Is(err, errNoObjectTransaction):
+		return noopResolved("NO_OBJECT_TRANSACTION")
 	case err != nil:
 		return retryLater("TRANSPORT_ERROR: deleteObjectKey: " + err.Error())
 	}
