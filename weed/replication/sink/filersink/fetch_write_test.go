@@ -933,7 +933,7 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 	sourceKey := util.GenCipherKey()
 	sealed, err := util.Encrypt(plain, sourceKey)
 	require.NoError(t, err)
-	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: uint64(len(plain))}}
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: uint64(len(plain)), ETag: "listed"}}
 	filer_pb.BeforeEntrySerialization(packed)
 	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
 	require.NoError(t, err)
@@ -956,9 +956,9 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 			t.Cleanup(func() { target.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 			chunks := []*filer_pb.FileChunk{
-				{FileId: "5,01637037d6", Size: uint64(len(plain))},
-				{FileId: "5,02637037d6", Size: uint64(len(plain)), CipherKey: sourceKey},
-				{FileId: "6,03637037d6", Size: uint64(len(plain)), IsChunkManifest: true},
+				{FileId: "5,01637037d6", Size: uint64(len(plain)), ETag: "plain"},
+				{FileId: "5,02637037d6", Size: uint64(len(plain)), CipherKey: sourceKey, ETag: "sealed"},
+				{FileId: "6,03637037d6", Size: uint64(len(plain)), IsChunkManifest: true, ETag: "manifest"},
 			}
 			fs := &FilerSink{
 				filerSource:    startSourceFilerWithEntry(t, &filer_pb.Entry{Chunks: chunks}, volumeAddress, "5", "6"),
@@ -971,6 +971,9 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 
 			copied, err := fs.replicateChunks(context.Background(), chunks, "/dst/x.txt", &filer_pb.Entry{Chunks: chunks}, "")
 			require.NoError(t, err)
+			for i, chunk := range copied {
+				require.Equal(t, chunks[i].ETag, chunk.ETag, "chunk %d keeps the source ETag", i)
+			}
 
 			require.Equal(t, plain, volume.open(t, copied[0]))
 			require.Equal(t, encrypts, len(copied[0].CipherKey) > 0, "data chunk key")
@@ -984,6 +987,7 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 			require.Len(t, listed.Chunks, 1)
 			filer_pb.AfterEntryDeserialization(listed.Chunks)
 			require.Equal(t, encrypts, len(listed.Chunks[0].CipherKey) > 0, "listed chunk key")
+			require.Equal(t, "listed", listed.Chunks[0].ETag)
 			require.Equal(t, plain, volume.open(t, listed.Chunks[0]))
 		})
 	}
