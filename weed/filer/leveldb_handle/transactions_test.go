@@ -106,6 +106,34 @@ func TestCommitWritesInTheOrderTheyWereMade(t *testing.T) {
 	expectValue(t, failing, "old", "1")
 }
 
+// A bucket dropped while a commit writes to it either takes the whole commit
+// first or has the commit refused before any of it is written.
+func TestCommitRacingAClose(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		kept, err := OpenFile(t.TempDir(), nil)
+		require.NoError(t, err)
+		dropped, err := OpenFile(t.TempDir(), nil)
+		require.NoError(t, err)
+		s := &Transactions{}
+		ctx, err := s.BeginTransaction(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, s.Write(ctx, kept, [][]byte{[]byte("a")}, [][]byte{[]byte("1")}))
+		require.NoError(t, s.Write(ctx, dropped, [][]byte{[]byte("a")}, [][]byte{[]byte("1")}))
+		closed := make(chan error)
+		go func() { closed <- dropped.Close() }()
+		err = s.CommitTransaction(ctx)
+		require.NoError(t, <-closed)
+		_, getErr := kept.Get([]byte("a"), nil)
+		if err == nil {
+			require.NoError(t, getErr)
+		} else {
+			require.ErrorIs(t, err, filer.ErrTransactionConflict)
+			require.ErrorIs(t, getErr, leveldb.ErrNotFound)
+		}
+		require.NoError(t, kept.Close())
+	}
+}
+
 func TestReadAfterCommit(t *testing.T) {
 	read, err := OpenFile(t.TempDir(), nil)
 	require.NoError(t, err)

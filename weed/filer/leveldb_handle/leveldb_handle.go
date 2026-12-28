@@ -154,9 +154,14 @@ func (d *DB) Write(batch *leveldb.Batch, wo *opt.WriteOptions) error {
 	return d.write(func(db *leveldb.DB) error { return db.Write(batch, wo) })
 }
 
-// Close does not wait for in-flight calls, matching leveldb.DB.Close.
+// Close waits for a write or commit in flight, so a commit that found the
+// database open lands before it closes. It does not wait for reads, matching
+// leveldb.DB.Close.
 func (d *DB) Close() error {
-	if d.closed.Swap(true) {
+	d.commitMu.Lock()
+	wasClosed := d.closed.Swap(true)
+	d.commitMu.Unlock()
+	if wasClosed {
 		return leveldb.ErrClosed
 	}
 	d.mu.RLock()
