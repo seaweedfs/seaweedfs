@@ -273,7 +273,7 @@ func TestHealPointerlessKeepsEmptyDirWhenJustStored(t *testing.T) {
 type nullDeleteFiler struct {
 	*ambiguousPutFiler
 	repointFails   bool
-	meanwhile      string // "stored" or "marked"
+	meanwhile      string // "stored", "marked" or "child"
 	deletes        atomic.Int32
 	mostWithDelete atomic.Int32
 }
@@ -291,6 +291,11 @@ func (f *nullDeleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.O
 	})
 	if i >= 0 && f.meanwhile == "marked" {
 		f.mark()
+	}
+	if i >= 0 && f.meanwhile == "child" { // a key below this one makes it a directory
+		f.mu.Lock()
+		f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+		f.mu.Unlock()
 	}
 	if i < 0 || !f.repointFails {
 		return f.ambiguousPutFiler.ObjectTransaction(ctx, req)
@@ -378,6 +383,7 @@ func TestNullVersionDeleteAndRepointAreSeparate(t *testing.T) {
 		{name: "stored again, no owner", meanwhile: "stored"},
 		{name: "marked meanwhile", routed: true, meanwhile: "marked"},
 		{name: "marked meanwhile, no owner", meanwhile: "marked"},
+		{name: "key below it stored meanwhile", routed: true, meanwhile: "child"},
 		{name: "If-Match fails", routed: true, ifMatch: `"other"`, status: http.StatusPreconditionFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -413,6 +419,8 @@ func TestNullVersionDeleteAndRepointAreSeparate(t *testing.T) {
 				require.Empty(t, pointer)
 			case tc.meanwhile == "marked":
 				require.Equal(t, "v_null", pointer)
+			case tc.meanwhile == "child":
+				require.Equal(t, "v_"+nullDeleteNewest, pointer)
 			case tc.repointFails:
 				require.Nil(t, stored)
 				require.Equal(t, 1, s3a.versionsHealQueue.Len(), "the repair is not queued")

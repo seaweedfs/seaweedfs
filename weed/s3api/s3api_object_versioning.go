@@ -1651,23 +1651,34 @@ func (s3a *S3ApiServer) repointAfterNullVersionDelete(bucket, object string) {
 // under the key's lock, so a null version stored meanwhile stays current, as
 // does a null delete marker written meanwhile, which sorts as the oldest.
 func (s3a *S3ApiServer) repointEmptyLatestPointer(bucket, object string) error {
+	for range 3 {
+		if changed, err := s3a.tryRepointEmptyLatestPointer(bucket, object); !changed {
+			return err
+		}
+	}
+	return fmt.Errorf("%s/%s keeps changing", bucket, object)
+}
+
+// tryRepointEmptyLatestPointer reports whether the key changed after it was
+// looked at, so that nothing was done.
+func (s3a *S3ApiServer) tryRepointEmptyLatestPointer(bucket, object string) (changed bool, err error) {
 	useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(bucket, object)
 	if err != nil || versionsEntry == nil || len(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
-		return err
+		return false, err
 	}
 	// Nothing may be stored at the key. A directory there, with other keys below,
 	// is no object.
 	condition := []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}}
 	if entry, err := s3a.getObjectEntryRoutedByKey(bucket, object); err == nil {
 		if isNullVersionObject(entry, object) {
-			return nil
+			return false, nil
 		}
 		condition = []*filer_pb.WriteCondition_Clause{
 			{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
 			{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtVersionIdKey, ExtValue: "null"},
 		}
 	} else if !isFilerNotFound(err) {
-		return err
+		return false, err
 	}
 	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)
 	recompute.ConditionKey = s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
@@ -1681,12 +1692,15 @@ func (s3a *S3ApiServer) repointEmptyLatestPointer(bucket, object string) error {
 		Mutations: []*filer_pb.ObjectMutation{recompute},
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	if resp.Error != "" && resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
-		return errors.New(resp.Error)
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		return true, nil
 	}
-	return nil
+	if resp.Error != "" {
+		return false, errors.New(resp.Error)
+	}
+	return false, nil
 }
 
 // repointLatestBeforeDeletion is the "option 1" pre-step for deleting a
