@@ -9,12 +9,15 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -71,6 +74,7 @@ public class FilerLookupTest {
             lookupStatus = missing;
             assertNull(client.lookupEntry("/d", "f"));
             assertFalse(client.exists("/d/f"));
+            assertThrows(FileNotFoundException.class, () -> new SeaweedInputStream(client, "/d/f"));
         }
         assertTrue(client.touch("/f", 0644));
         assertTrue(client.mkdirs("/d", 0755));
@@ -83,6 +87,8 @@ public class FilerLookupTest {
             lookupStatus = failure;
             assertThrows(StatusRuntimeException.class, () -> client.lookupEntry("/d", "f"));
             assertThrows(StatusRuntimeException.class, () -> client.exists("/d/f"));
+            IOException e = assertThrows(IOException.class, () -> new SeaweedInputStream(client, "/d/f"));
+            assertNotEquals(FileNotFoundException.class, e.getClass());
             assertFalse(client.touch("/f", 0644));
             assertFalse(client.mkdirs("/d", 0755));
         }

@@ -2,6 +2,7 @@ package seaweedfs.client;
 
 // based on org.apache.hadoop.fs.azurebfs.services.AbfsInputStream
 
+import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,9 +33,13 @@ public class SeaweedInputStream extends InputStream {
             final String fullpath) throws IOException {
         this.path = fullpath;
         this.filerClient = filerClient;
-        this.entry = filerClient.lookupEntry(
-                SeaweedOutputStream.getParentDirectory(fullpath),
-                SeaweedOutputStream.getFileName(fullpath));
+        try {
+            this.entry = filerClient.lookupEntry(
+                    SeaweedOutputStream.getParentDirectory(fullpath),
+                    SeaweedOutputStream.getFileName(fullpath));
+        } catch (StatusRuntimeException e) {
+            throw new IOException("Failed to look up " + fullpath + ": " + e.getMessage(), e);
+        }
         if (entry == null) {
             throw new FileNotFoundException();
         }
