@@ -182,5 +182,5 @@ func TestVolumeMergeReopensReplicasWhenTheFreezeFails(t *testing.T) {
 
 	assert.ErrorContains(t, err, "master unreachable")
 	assert.True(t, failing.reopened.Load(), "the replica that failed the freeze may be half-marked")
-	assert.True(t, other.reopened.Load() || !other.frozen.Load(), "a frozen replica is reopened")
+	assert.Equal(t, other.frozen.Load(), other.reopened.Load())
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -565,10 +566,13 @@ func ensureVolumeReadonly(commandEnv *CommandEnv, replicas []*VolumeReplica) ([]
 			writableReplicaIndices = append(writableReplicaIndices, i)
 		}
 	}
-	if len(writableReplicaIndices) > 0 {
-		// a failure can leave some of the replicas frozen, which the caller reopens
-		if err := markReplicasWritable(commandEnv.option.GrpcDialOption, replicas, false, false); err != nil {
-			return writableReplicaIndices, err
+	if len(writableReplicaIndices) == 0 {
+		return nil, nil
+	}
+	for i := range replicas {
+		if err := markReplicasWritable(commandEnv.option.GrpcDialOption, replicas[i:i+1], false, false); err != nil {
+			// the caller reopens the replicas frozen so far, the failed one may be half-marked
+			return slices.DeleteFunc(writableReplicaIndices, func(idx int) bool { return idx > i }), err
 		}
 	}
 	return writableReplicaIndices, nil
