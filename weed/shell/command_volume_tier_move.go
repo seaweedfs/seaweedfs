@@ -1000,9 +1000,7 @@ func roomAround(diff int, copies map[string]int, fresh []string, grow func(strin
 }
 
 // replicasOnTargetTier returns the replicas on the target disk type, and in the
-// target data center when one is set, with the urls of their servers. Those on
-// servers in maintenance mode come last, so they anchor a move only when no
-// other can.
+// target data center when one is set, with the urls of their servers.
 func replicasOnTargetTier(replicas []*VolumeReplica, toDiskType types.DiskType, toDataCenter string) (onTarget []*VolumeReplica, urls map[string]bool) {
 	urls = make(map[string]bool)
 	for _, r := range replicas {
@@ -1011,15 +1009,6 @@ func replicasOnTargetTier(replicas []*VolumeReplica, toDiskType types.DiskType, 
 			urls[dataNodeUrl(r.location.dataNode)] = true
 		}
 	}
-	slices.SortStableFunc(onTarget, func(a, b *VolumeReplica) int {
-		switch {
-		case a.location.dataNode.Maintenance == b.location.dataNode.Maintenance:
-			return 0
-		case a.location.dataNode.Maintenance:
-			return 1
-		}
-		return -1
-	})
 	return
 }
 

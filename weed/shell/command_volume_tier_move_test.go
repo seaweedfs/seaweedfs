@@ -142,16 +142,15 @@ func TestTierMoveCompletionKeepsNoReplicaOnAServerInMaintenance(t *testing.T) {
 
 	onTarget, _ := replicasOnTargetTier(replicas, types.SsdType, "")
 	require.Len(t, onTarget, 2)
-	assert.Equal(t, "ssd-a", onTarget[0].location.dataNode.Id, "the replica not in maintenance anchors first")
 
-	kept, err := keptOnCompletion(onTarget[0], onTarget, replicas, "000")
-	require.NoError(t, err)
-	assert.Equal(t, onTarget[:1], kept)
-
-	_, err = keptOnCompletion(onTarget[0], onTarget, replicas, "")
+	_, err := keptOnCompletion(onTarget[0], onTarget, replicas, "000")
 	require.ErrorContains(t, err, "ssd-m is on a server in maintenance mode")
 
-	_, err = keptOnCompletion(onTarget[1], onTarget[1:], replicas, "000")
+	kept, err := keptOnCompletion(onTarget[1], onTarget, replicas, "000")
+	require.NoError(t, err)
+	assert.Equal(t, onTarget[1:], kept)
+
+	_, err = keptOnCompletion(onTarget[1], onTarget, replicas, "")
 	require.ErrorContains(t, err, "ssd-m is on a server in maintenance mode")
 }
 
