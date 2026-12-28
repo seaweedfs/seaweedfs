@@ -381,18 +381,15 @@ func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (c
 	return slots
 }
 
-// LocalShardIdCount is how many shards of the volume the node holds. Each of its
-// disks with some reports them apart.
 func (ecNode *EcNode) LocalShardIdCount(vid uint32) int {
-	count := 0
 	for _, diskInfo := range ecNode.Info.DiskInfos {
 		for _, eci := range diskInfo.EcShardInfos {
 			if vid == eci.Id {
-				count += erasure_coding.GetShardCount(eci)
+				return erasure_coding.GetShardCount(eci)
 			}
 		}
 	}
-	return count
+	return 0
 }
 
 func CollectEcVolumeServersByDc(topo *master_pb.TopologyInfo, selectedDataCenter string, diskType types.DiskType) (ecNodes []*EcNode, totalFreeEcSlots int) {

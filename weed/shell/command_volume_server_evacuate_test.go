@@ -223,6 +223,23 @@ func TestVolumeServerEvacuateEcKeepsRacksAndMachinesWithinParity(t *testing.T) {
 	}
 }
 
+// A shard with copies on two disks of a server is lost once with it.
+func TestSortByEcShardsOfVolumeCountsACopyOnce(t *testing.T) {
+	node := func(id, rack string, disks ...uint32) *EcNode {
+		disk := &master_pb.DiskInfo{}
+		for diskId, bits := range disks {
+			disk.EcShardInfos = append(disk.EcShardInfos, &master_pb.VolumeEcShardInformationMessage{Id: 1, DiskId: uint32(diskId), EcIndexBits: bits})
+		}
+		return &EcNode{Info: &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"": disk}}, DC: "dc1", Rack: RackId(rack), FreeEcSlot: 10}
+	}
+	// three shards in the first rack, one of them twice, and four in the second
+	nodes := []*EcNode{node("10.0.2.1:8080", "r2", 0b110000), node("10.0.2.2:8080", "r2", 0b11000000), node("10.0.1.1:8080", "r1", 0b10, 0b1110)}
+	sortByEcShardsOfVolume(nodes, &master_pb.VolumeEcShardInformationMessage{Id: 1, EcIndexBits: 1})
+	if first := nodes[0].Info.Id; first != "10.0.1.1:8080" {
+		t.Errorf("the shard goes to %s first, want the rack with three", first)
+	}
+}
+
 func TestVolumeServerEvacuateEcMovesPerExec(t *testing.T) {
 	all := newEvacuateCommandForTest(0)
 	volumeServer := "172.19.0.10:8702"

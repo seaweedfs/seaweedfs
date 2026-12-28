@@ -451,17 +451,25 @@ func sortByEcShardsOfVolume(nodes []*EcNode, ecShardInfo *master_pb.VolumeEcShar
 	machineOf := func(n *EcNode) string {
 		return rackOf(n) + ":" + pb.NewServerAddressFromDataNode(n.Info).ToHost()
 	}
-	inRack, onMachine, onNode := make(map[string]int), make(map[string]int), make(map[*EcNode]int)
+	// Two disks can hold a copy of the same shard, which counts once.
+	inRack, onMachine, onNode := make(map[string]erasure_coding.ShardBits), make(map[string]erasure_coding.ShardBits), make(map[*EcNode]erasure_coding.ShardBits)
 	for _, n := range nodes {
-		onNode[n] = n.LocalShardIdCount(vid)
-		inRack[rackOf(n)] += onNode[n]
-		onMachine[machineOf(n)] += onNode[n]
+		for _, disk := range n.Info.DiskInfos {
+			for _, eci := range disk.GetEcShardInfos() {
+				if eci.Id == vid {
+					bits := erasure_coding.ShardBits(eci.EcIndexBits)
+					onNode[n] |= bits
+					inRack[rackOf(n)] |= bits
+					onMachine[machineOf(n)] |= bits
+				}
+			}
+		}
 	}
 	slices.SortFunc(nodes, func(a, b *EcNode) int {
-		rackA, rackB, machineA, machineB := inRack[rackOf(a)], inRack[rackOf(b)], onMachine[machineOf(a)], onMachine[machineOf(b)]
+		machineA, machineB := onMachine[machineOf(a)].Count(), onMachine[machineOf(b)].Count()
 		return cmp.Or(
 			machineA/parityShards-machineB/parityShards,
-			rackA-rackB, machineA-machineB, onNode[a]-onNode[b],
+			inRack[rackOf(a)].Count()-inRack[rackOf(b)].Count(), machineA-machineB, onNode[a].Count()-onNode[b].Count(),
 			b.FreeEcSlot-a.FreeEcSlot)
 	})
 }
