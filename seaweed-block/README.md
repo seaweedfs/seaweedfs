@@ -255,11 +255,6 @@ blockvolume --named-volume N --at ID,1 --server-id s1 --replica-id r1 \
 It serves when it prints `{"component":"blockvolume","phase":"nvme-listening","nvme_addr":"127.0.0.1:4600","subsys_nqn":NQN}`
 (0.3 s in that run). Before it, it prints `incarnation ID,1`: that `1` is the holder's epoch, which step 6 needs.
 
-Every start of a named volume also prints this line, and it needs no action:
-`level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1`.
-A named volume has no `blockmaster` that assigns a format level, and its record is always on v1.1. This is about that
-line only: read every other WARN.
-
 **4. Attach.** `NQN` must be a name that no connected device has: `nvme list-subsys` must not show it before this
 step. If the connect fails, stop here: step 5 would then look at another device with that name.
 
@@ -436,7 +431,9 @@ root and segments, and shares the chunks.
 - **Every checkpoint uploads whole 4 MiB chunks.** Measured: 12.8 times the bytes written for scattered 4 KiB
   writes; about 1.6 times for a busy agent on a file system (a trace estimate).
 - **Exactly one filer**, for the whole life of the deployment, and nothing in front of it that replays requests.
-  The store must run SeaweedFS 4.57 or later on every node; `blockvolume` does not check the version.
+  The store must run SeaweedFS 4.57 or later on every node; `blockvolume` does not check the version. When you
+  upgrade a running store, upgrade every SeaweedFS master before any filer: with the filers first, an acknowledged
+  chunk can be lost ([prerequisites](docs/operations-manual.md#0-prerequisites), item 2).
 - **The store's sync rule is required for named volumes**, at the chunk path and everything under it, from before
   the first volume is created. Without it a power cut of the filer's host can lose a checkpoint or roll back an
   answered switch of a volume's record. See the operations manual's

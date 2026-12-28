@@ -48,7 +48,7 @@ func TestPathsJoinAnOlderCount(t *testing.T) {
 	id := linkedFile(t, store, "/d/x", "/d/y")
 	value := make([]byte, 4)
 	util.Uint32toBytes(value, 2)
-	require.NoError(t, store.KvPut(context.Background(), linkNamesKey(id), value))
+	require.NoError(t, store.KvPut(context.Background(), LinkNamesKey(id), value))
 	wrapper := countingWrapper(store)
 	require.NoError(t, wrapper.UpdateEntry(context.Background(), linkName(id, "/d/x", 2)))
 	require.Equal(t, []string{"/d/x"}, pathsRecorded(t, wrapper, id))

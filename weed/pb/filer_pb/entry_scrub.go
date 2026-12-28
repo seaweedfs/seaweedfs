@@ -1,9 +1,13 @@
 package filer_pb
 
-import "google.golang.org/protobuf/proto"
+import (
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/protobuf/proto"
+)
 
 // ScrubCipherKeys returns a copy of entry with every chunk's CipherKey
-// cleared, so logging it cannot leak per-chunk encryption keys.
+// cleared, and the TUS chunk attribute that carries one dropped, so logging
+// it cannot leak per-chunk encryption keys.
 func ScrubCipherKeys(entry *Entry) *Entry {
 	if entry == nil {
 		return nil
@@ -25,6 +29,7 @@ func ScrubEventCipherKeys(event *EventNotification) *EventNotification {
 }
 
 func clearCipherKeys(entry *Entry) {
+	delete(entry.GetExtended(), s3_constants.TusChunkInfoKey)
 	for _, chunk := range entry.GetChunks() {
 		if chunk != nil {
 			chunk.CipherKey = nil
