@@ -43,6 +43,9 @@ type SqlGenerator interface {
 	GetSqlFindBatch(tableName string, keys []RowKey) (string, []interface{})
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
+	// GetSqlDeleteInodePointers deletes the inode rows of kvTable whose value
+	// is pointer and whose key bucketTable has an inode row for.
+	GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{})
 	// GetSqlListExclusive selects name and meta of the entries in dir after
 	// startFileName whose name starts with prefix, in name order.
 	GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})

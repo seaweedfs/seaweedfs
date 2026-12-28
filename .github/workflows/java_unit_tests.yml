@@ -49,12 +49,12 @@ jobs:
       - name: Run Client Unit Tests
         working-directory: other/java/client
         run: |
-          mvn test -Dtest=SeaweedReadTest,SeaweedCipherTest,FilerJwtTest
+          mvn test -Dtest=SeaweedReadTest,SeaweedCipherTest,FilerJwtTest,FilerLookupTest
       
       - name: Run HDFS3 Configuration Tests
         working-directory: other/java/hdfs3
         run: |
-          mvn test -Dtest=SeaweedFileSystemConfigTest -Dmaven.javadoc.skip=true -Dgpg.skip=true
+          mvn test -Dtest=SeaweedFileSystemConfigTest,SeaweedFilerErrorTest -Dmaven.javadoc.skip=true -Dgpg.skip=true
       
       - name: Upload Test Reports
         if: always()

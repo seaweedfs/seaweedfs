@@ -72,6 +72,7 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 	worm := fsConfigureCommand.Bool("worm", false, "write-once-read-many, written files are readonly; unset inherits from the parent path")
 	wormGracePeriod := fsConfigureCommand.Uint64("wormGracePeriod", 0, "grace period before worm is enforced, in seconds")
 	wormRetentionTime := fsConfigureCommand.Uint64("wormRetentionTime", 0, "retention time for a worm enforced file, in seconds")
+	filerCopies := fsConfigureCommand.Uint("filerCopies", 1, "answer a write once this many other filers have it, 0 for none, in buckets with an owner filer; unset inherits from the parent path")
 	maxFileNameLength := fsConfigureCommand.Uint("maxFileNameLength", 0, "file name length limits in bytes for compatibility with Unix-based systems")
 	dataCenter := fsConfigureCommand.String("dataCenter", "", "assign writes to this dataCenter")
 	rack := fsConfigureCommand.String("rack", "", "assign writes to this rack")
@@ -108,12 +109,14 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 			WormRetentionTimeSeconds: *wormRetentionTime,
 		}
 
-		// fsync and worm are only carried when the flag is passed, so a rule that
+		// fsync, worm and filerCopies are only carried when the flag is passed, so a rule that
 		// says nothing about them keeps inheriting from the enclosing path
 		fsConfigureCommand.Visit(func(f *flag.Flag) {
 			switch f.Name {
 			case "fsync":
 				locConf.Fsync = proto.Bool(*fsync)
+			case "filerCopies":
+				locConf.FilerCopies = proto.Uint32(uint32(*filerCopies))
 			case "worm":
 				locConf.Worm = proto.Bool(*worm)
 			}

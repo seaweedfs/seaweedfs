@@ -32,6 +32,22 @@ func TestEvacuatePrefersLowerVolumeRatio(t *testing.T) {
 	}
 }
 
+func TestEvacuateSkipsServersInMaintenance(t *testing.T) {
+	volumes := mkByteVolumes(1, 1, 1)
+	source := makeByteNode("source", 10, 0, 0, volumes)
+	maintenance := makeByteNode("maintenance", 10, 0, 0, nil)
+	maintenance.info.Maintenance = true
+	other := makeByteNode("other", 10, 0, 0, mkByteVolumes(10, 4, 1))
+
+	moved, err := moveAwayOneNormalVolume(nil, nil, volumes[0], source, []*Node{maintenance, other}, false)
+	if err != nil || !moved {
+		t.Fatalf("evacuate: moved=%v, err=%v", moved, err)
+	}
+	if _, found := other.selectedVolumes[volumes[0].Id]; !found {
+		t.Fatal("expected the volume on the server not in maintenance")
+	}
+}
+
 func TestVolumeServerEvacuate(t *testing.T) {
 	targetServer := ""
 	volumeRack := "rack1"

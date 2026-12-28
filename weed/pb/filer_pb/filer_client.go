@@ -77,6 +77,10 @@ const (
 	TraverseModeBfs       = "bfs"
 )
 
+// FilerCopiesKey asks for a change to be answered once this many copies of the
+// bucket have it: 0 for none, 1 if it is not set.
+const FilerCopiesKey = "sw-filer-copies"
+
 type EachEntryFunction func(entry *Entry, isLast bool) error
 
 func ReadDirAllEntries(ctx context.Context, filerClient FilerClient, fullDirPath util.FullPath, prefix string, fn EachEntryFunction) (err error) {
