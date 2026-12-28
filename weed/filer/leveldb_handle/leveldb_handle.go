@@ -68,7 +68,7 @@ type DB struct {
 
 	openFailedAt time.Time // of an unused db
 
-	// a commit checks and writes under commitMu; other writes share it
+	// a commit checks and writes under commitMu; other Transactions writes share it
 	commitMu sync.RWMutex
 	id       int64
 
@@ -154,9 +154,9 @@ func (d *DB) Write(batch *leveldb.Batch, wo *opt.WriteOptions) error {
 	return d.write(func(db *leveldb.DB) error { return db.Write(batch, wo) })
 }
 
-// Close waits for a write or commit in flight, so a commit that found the
-// database open lands before it closes. It does not wait for reads, matching
-// leveldb.DB.Close.
+// Close waits for a commit or a Transactions write in flight, so a commit that
+// found the database open lands before it closes. It does not wait for reads or
+// direct writes.
 func (d *DB) Close() error {
 	d.commitMu.Lock()
 	wasClosed := d.closed.Swap(true)
