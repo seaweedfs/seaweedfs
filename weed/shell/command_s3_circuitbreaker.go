@@ -199,6 +199,9 @@ func (c *commandS3CircuitBreaker) Do(args []string, commandEnv *CommandEnv, writ
 		}); err != nil {
 			return err
 		}
+	} else if s3CircuitBreakerCommand.NFlag() > 0 {
+		// without flags it only shows the configuration
+		infoAboutSimulationMode(writer, *apply, "-apply")
 	}
 
 	return nil
