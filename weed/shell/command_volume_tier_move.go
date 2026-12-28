@@ -590,8 +590,10 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 	}
 
 	// mark all replicas as read only
-	if _, err = markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, locations, false, false); err != nil {
-		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, locations[0].Url, err)
+	if marked, markErr := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, locations, false, false); markErr != nil {
+		// the failed replica may be half-marked
+		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations[:len(marked)+1], "")
+		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, locations[len(marked)].Url, markErr), restoreErr)
 	}
 	newAddress := pb.NewServerAddressFromDataNode(dst.dataNode)
 

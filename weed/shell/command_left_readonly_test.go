@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,18 +17,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stuckTestServer marks volume 7 read-only, and with writableErr cannot mark it
-// writable again.
+// stuckTestServer marks volume 7 read-only, with readonlyErr after freezing it
+// locally, and with writableErr cannot mark it writable again.
 type stuckTestServer struct {
 	trimTestVolumeServer
-	writableErr error
+	readonlyErr, writableErr error
+	frozen, reopened         atomic.Bool
 }
 
 func (s *stuckTestServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
-	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+	s.frozen.Store(true)
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, s.readonlyErr
 }
 
 func (s *stuckTestServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.reopened.Store(true)
 	return &volume_server_pb.VolumeMarkWritableResponse{}, s.writableErr
 }
 
@@ -59,10 +63,11 @@ func (m *locatingMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedSer
 	return nil
 }
 
-func TestTierMoveReportsAReplicaLeftReadonly(t *testing.T) {
-	// A replica already on ssd: the move deletes the hdd one and reopens it.
-	hddNode := startConfigureReplicationTestVolumeServer(t, &stuckTestServer{}, 7)
-	ssdNode := startConfigureReplicationTestVolumeServer(t, &stuckTestServer{writableErr: errors.New("disk is broken")})
+// moveOntoSsdReplica moves volume 7, held by hdd and by ssd on an ssd disk, to
+// ssd: the move completes onto the ssd replica and deletes the hdd one.
+func moveOntoSsdReplica(t *testing.T, hdd, ssd *stuckTestServer) (moved []needle.VolumeId, out string, ssdId string) {
+	hddNode := startConfigureReplicationTestVolumeServer(t, hdd, 7)
+	ssdNode := startConfigureReplicationTestVolumeServer(t, ssd)
 	ssdNode.DiskInfos = map[string]*master_pb.DiskInfo{"ssd": {Type: "ssd", VolumeCount: 1, MaxVolumeCount: 8,
 		VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7, DiskType: "ssd"}}}}
 	_, topology := configureReplicationTestEnv(hddNode, ssdNode)
@@ -76,11 +81,26 @@ func TestTierMoveReportsAReplicaLeftReadonly(t *testing.T) {
 		return len(locations) == 2
 	}, 3*time.Second, 10*time.Millisecond)
 
-	var out bytes.Buffer
-	moved, _ := MoveVolumesToTier(context.Background(), env, &out, topology, []needle.VolumeId{7}, TierMoveOptions{ToDiskType: types.SsdType, Apply: true})
+	var buf bytes.Buffer
+	moved, _ = MoveVolumesToTier(context.Background(), env, &buf, topology, []needle.VolumeId{7}, TierMoveOptions{ToDiskType: types.SsdType, Apply: true})
+	return moved, buf.String(), ssdNode.Id
+}
+
+func TestTierMoveReportsAReplicaLeftReadonly(t *testing.T) {
+	moved, out, ssdId := moveOntoSsdReplica(t, &stuckTestServer{}, &stuckTestServer{writableErr: errors.New("disk is broken")})
 
 	assert.Empty(t, moved)
-	assert.Contains(t, out.String(), "volume 7 stays read-only on "+ssdNode.Id)
+	assert.Contains(t, out, "volume 7 stays read-only on "+ssdId)
+}
+
+func TestTierMoveReopensReplicasWhenTheFreezeFails(t *testing.T) {
+	hdd, ssd := &stuckTestServer{}, &stuckTestServer{readonlyErr: errors.New("master unreachable")}
+	moved, out, _ := moveOntoSsdReplica(t, hdd, ssd)
+
+	assert.Empty(t, moved)
+	assert.Contains(t, out, "master unreachable")
+	assert.True(t, ssd.reopened.Load(), "the replica that failed the freeze may be half-marked")
+	assert.Equal(t, hdd.frozen.Load(), hdd.reopened.Load())
 }
 
 // failingUploadTestServer fails the upload, and then cannot reopen the volume.
