@@ -58,6 +58,8 @@ type MasterCluster struct {
 
 	// raftHashicorp starts the masters with -raftHashicorp
 	raftHashicorp bool
+
+	electionTimeout time.Duration
 }
 
 // clusterStatus is the JSON returned by /cluster/status.
@@ -141,6 +143,8 @@ func NewMasterCluster(t testing.TB, raftHashicorp bool) *MasterCluster {
 		nodes:         nodes,
 		peersStr:      strings.Join(peerParts, ","),
 		raftHashicorp: raftHashicorp,
+
+		electionTimeout: 3 * time.Second,
 	}
 
 	t.Cleanup(func() {
@@ -191,7 +195,7 @@ func (mc *MasterCluster) StartNode(i int) {
 		"-port.grpc=" + strconv.Itoa(n.grpcPort),
 		"-mdir=" + n.dataDir,
 		"-peers=" + peersStr,
-		"-electionTimeout=3s",
+		"-electionTimeout=" + mc.electionTimeout.String(),
 		"-volumeSizeLimitMB=32",
 		"-defaultReplication=000",
 	}

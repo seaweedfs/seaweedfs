@@ -91,7 +91,7 @@ func content(seed byte, size int) []byte {
 }
 
 func TestOperations(t *testing.T) {
-	c := startCluster(t)
+	c := startCluster(t, "leveldb3")
 	ctx := context.Background()
 	for _, bucket := range []string{"one", "two"} {
 		_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
@@ -177,7 +177,7 @@ func TestOperations(t *testing.T) {
 }
 
 func TestS3Operations(t *testing.T) {
-	c := startCluster(t)
+	c := startCluster(t, "leveldb3")
 	ctx := context.Background()
 	bucket := aws.String("objects")
 	_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket})
@@ -229,7 +229,12 @@ func TestS3Operations(t *testing.T) {
 // No acknowledged change is lost, and a file's link count is never lower than
 // the number of its names.
 func TestFilerKilledUnderWrites(t *testing.T) {
-	c := startCluster(t)
+	for _, store := range []string{"leveldb2", "leveldb3"} {
+		t.Run(store, func(t *testing.T) { testFilerKilledUnderWrites(t, startCluster(t, store)) })
+	}
+}
+
+func testFilerKilledUnderWrites(t *testing.T, c *cluster) {
 	_, err := c.s3.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: aws.String("crash")})
 	require.NoError(t, err)
 

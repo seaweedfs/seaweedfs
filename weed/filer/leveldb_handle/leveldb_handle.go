@@ -68,6 +68,10 @@ type DB struct {
 
 	openFailedAt time.Time // of an unused db
 
+	// a commit checks and writes under commitMu; other Transactions writes share it
+	commitMu sync.RWMutex
+	id       int64
+
 	// damage is the corruption a call ran into, until a repair succeeds. A
 	// plain open would load the damaged table again.
 	damage atomic.Pointer[error]
@@ -94,7 +98,7 @@ func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1)}, nil
+	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1), id: lastDBId.Add(1)}, nil
 }
 
 // withoutBatchTransactions returns a copy of o that writes large batches
@@ -150,9 +154,14 @@ func (d *DB) Write(batch *leveldb.Batch, wo *opt.WriteOptions) error {
 	return d.write(func(db *leveldb.DB) error { return db.Write(batch, wo) })
 }
 
-// Close does not wait for in-flight calls, matching leveldb.DB.Close.
+// Close waits for a commit or a Transactions write in flight, so a commit that
+// found the database open lands before it closes. It does not wait for reads or
+// direct writes.
 func (d *DB) Close() error {
-	if d.closed.Swap(true) {
+	d.commitMu.Lock()
+	wasClosed := d.closed.Swap(true)
+	d.commitMu.Unlock()
+	if wasClosed {
 		return leveldb.ErrClosed
 	}
 	d.mu.RLock()
