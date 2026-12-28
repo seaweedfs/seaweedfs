@@ -228,6 +228,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	}
 
 	if err == nil && onFiler {
+		request.Entry = proto.Clone(linkedEntry).(*filer_pb.Entry)
+		request.Entry.Name = name
 		wfs.touchDirMtimeCtimeBest(newParentPath)
 	} else if err == nil {
 		var createResp *filer_pb.CreateEntryResponse
