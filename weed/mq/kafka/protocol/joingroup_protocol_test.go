@@ -307,11 +307,14 @@ func TestJoinGroupNewMetadataAfterTheLeaderRejoined(t *testing.T) {
 	t.Cleanup(h.groupCoordinator.Close)
 
 	leader := joinGroup(t, h, "rejoined-leader", "a", "", "consumer", "sticky", "range")
-	follower := joinGroup(t, h, "rejoined-leader", "b", "", "consumer", "range=one")
+	follower := joinGroup(t, h, "rejoined-leader", "b", "", "consumer", "sticky", "range=one")
 	group := h.groupCoordinator.GetGroup("rejoined-leader")
 	group.State = consumer.GroupStateStable
 	again := joinGroup(t, h, "rejoined-leader", "a", leader.memberID, "consumer", "range")
-	if changed := joinGroup(t, h, "rejoined-leader", "b", follower.memberID, "consumer", "range=two"); changed.generation != again.generation+1 {
+	if follower.protocol != "sticky" || again.protocol != "range" {
+		t.Fatalf("protocol %q before the leader joined again and %q after, want sticky and range", follower.protocol, again.protocol)
+	}
+	if changed := joinGroup(t, h, "rejoined-leader", "b", follower.memberID, "consumer", "sticky", "range=two"); changed.generation != again.generation+1 {
 		t.Errorf("a follower with new metadata after the leader joined again: generation %d, want %d", changed.generation, again.generation+1)
 	}
 	stale := buildSyncGroupV5Request("rejoined-leader", again.generation, leader.memberID, "consumer", "range",
