@@ -233,6 +233,13 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		if filer_pb.IsEmpty(resp) {
 			return nil
 		}
+		if option.beforeMount(resp) {
+			left, err := leftByMount(filerSource, resp)
+			if left == nil || err != nil {
+				return err
+			}
+			resp, message = left, left.EventNotification
+		}
 		if filer_pb.IsCreate(resp) {
 			if message.NewParentPath == option.bucketsDir {
 				if isSystemPath(message.NewParentPath, message.NewEntry.Name) {
@@ -768,6 +775,20 @@ func (option *RemoteGatewayOptions) detectBucketInfo(actualDir string) (bucket u
 		return "", nil, nil, false
 	}
 	return bucket, remoteStorageMountLocation, remoteConf, true
+}
+
+// beforeMount reports whether resp happened before a bucket it touches was
+// mounted. The creation and deletion of the bucket itself belong to it.
+func (option *RemoteGatewayOptions) beforeMount(resp *filer_pb.SubscribeMetadataResponse) bool {
+	before := func(dir string, entry *filer_pb.Entry) bool {
+		if entry == nil {
+			return false
+		}
+		bucket, ok := extractBucketPath(option.bucketsDir, string(util.NewFullPath(dir, entry.Name)))
+		return ok && beforeMount(resp, option.mappings.GetMappings()[string(bucket)])
+	}
+	message := resp.EventNotification
+	return before(resp.Directory, message.OldEntry) || before(message.NewParentPath, message.NewEntry)
 }
 
 func extractBucketPath(bucketsDir, dir string) (util.FullPath, bool) {
