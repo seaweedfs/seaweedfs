@@ -140,6 +140,14 @@ func TestColumnsWithCapitals(t *testing.T) {
 	if want := map[string]string{"userId": "7", "Name": "ada"}; !maps.Equal(got, want) {
 		t.Errorf("SELECT * = %v, want %v", got, want)
 	}
+
+	result, err = engine.ExecuteSQL(context.Background(), `EXPLAIN SELECT MIN(userid) FROM t WHERE name = 'ada'`)
+	if err != nil || result.Error != nil || result.ExecutionPlan == nil {
+		t.Fatalf("EXPLAIN: %v %v", err, result)
+	}
+	if got := result.ExecutionPlan.Aggregations; !slices.Equal(got, []string{"MIN(userId)"}) {
+		t.Errorf("EXPLAIN aggregations = %v, want [MIN(userId)]", got)
+	}
 }
 
 // A name that fits two fields only by ignoring case is refused rather than answered from either.

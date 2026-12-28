@@ -1468,32 +1468,6 @@ func (e *SQLEngine) executeSelectStatementWithPlan(ctx context.Context, stmt *Se
 	if plan != nil && plan.Details == nil {
 		plan.Details = make(map[string]interface{})
 	}
-	// Parse aggregations to populate plan
-	var aggregations []AggregationSpec
-	hasAggregations := false
-	selectAll := false
-
-	for _, selectExpr := range stmt.SelectExprs {
-		switch expr := selectExpr.(type) {
-		case *StarExpr:
-			selectAll = true
-		case *AliasedExpr:
-			switch col := expr.Expr.(type) {
-			case *FuncExpr:
-				// This is an aggregation function
-				aggSpec, err := e.parseAggregationFunction(col, expr)
-				if err != nil {
-					return &QueryResult{Error: err}, err
-				}
-				if aggSpec != nil {
-					aggregations = append(aggregations, *aggSpec)
-					hasAggregations = true
-					plan.Aggregations = append(plan.Aggregations, aggSpec.Function+"("+aggSpec.Column+")")
-				}
-			}
-		}
-	}
-
 	// Execute the query (handle aggregations specially for plan tracking)
 	var result *QueryResult
 	var err error
@@ -1536,8 +1510,31 @@ func (e *SQLEngine) executeSelectStatementWithPlan(ctx context.Context, stmt *Se
 	if err := resolveColumnNames(stmt, hybridScanner.recordSchema.Fields); err != nil {
 		return &QueryResult{Error: err}, err
 	}
-	for i := range aggregations {
-		aggregations[i].Column, _ = fieldName(hybridScanner.recordSchema.Fields, aggregations[i].Column)
+
+	// Parse aggregations to populate plan
+	var aggregations []AggregationSpec
+	hasAggregations := false
+	selectAll := false
+
+	for _, selectExpr := range stmt.SelectExprs {
+		switch expr := selectExpr.(type) {
+		case *StarExpr:
+			selectAll = true
+		case *AliasedExpr:
+			switch col := expr.Expr.(type) {
+			case *FuncExpr:
+				// This is an aggregation function
+				aggSpec, err := e.parseAggregationFunction(col, expr)
+				if err != nil {
+					return &QueryResult{Error: err}, err
+				}
+				if aggSpec != nil {
+					aggregations = append(aggregations, *aggSpec)
+					hasAggregations = true
+					plan.Aggregations = append(plan.Aggregations, aggSpec.Function+"("+aggSpec.Column+")")
+				}
+			}
+		}
 	}
 
 	if hasAggregations {
