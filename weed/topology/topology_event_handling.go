@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 )
 
@@ -110,6 +111,41 @@ func (t *Topology) SetDataNodeMaintenanceMode(dn *DataNode, on bool) (changed bo
 		vl.EnsureCorrectWritables(&v)
 	}
 	return true
+}
+
+// SetStalledDisks records which disks of a volume server are stalled. Volumes on
+// them are assigned only while no other is left, and clients drop the file ids
+// they have in stock for those on a disk that is newly stalled.
+func (t *Topology) SetStalledDisks(dn *DataNode, disks []*master_pb.DiskTag) {
+	if len(disks) == 0 {
+		return // not a full report
+	}
+	stalled := &stalledDisks{ids: make(map[uint32]bool), types: make(map[types.DiskType]bool)}
+	others := make(map[types.DiskType]bool)
+	for _, disk := range disks {
+		if diskType := types.ToDiskType(disk.GetType()); disk.GetWriteStalled() {
+			stalled.ids[disk.GetDiskId()] = true
+			stalled.types[diskType] = true
+		} else {
+			others[diskType] = true
+		}
+	}
+	for diskType := range others {
+		delete(stalled.types, diskType)
+	}
+	if len(stalled.ids) == 0 {
+		if dn.stalledDisks.Swap(nil) != nil {
+			glog.V(0).Infof("volume server %s has no stalled disk any more", dn.Id())
+		}
+		return
+	}
+	before := dn.stalledDisks.Swap(stalled)
+	for _, v := range dn.GetVolumes() {
+		if stalled.ids[v.DiskId] && (before == nil || !before.ids[v.DiskId]) {
+			glog.V(0).Infof("volume server %s: disk %d is stalled, volume %d is assigned only while no other is left", dn.Id(), v.DiskId, v.Id)
+			t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)).noteStalled(v.Id)
+		}
+	}
 }
 
 func (t *Topology) UnRegisterDataNode(dn *DataNode) {

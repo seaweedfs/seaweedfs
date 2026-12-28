@@ -56,6 +56,13 @@ func (vl *VolumeLayout) noteWritable(vid needle.VolumeId, writable bool) {
 	}
 }
 
+// noteStalled has clients drop what they drew on vid, which stays writable.
+func (vl *VolumeLayout) noteStalled(vid needle.VolumeId) {
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	vl.noteWritable(vid, false)
+}
+
 // heldOffWritable lists the volumes every layout holding them keeps off its
 // writable list although all their copies are known, so a client that missed
 // a push while disconnected learns it on reconnect. A volume still missing

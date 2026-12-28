@@ -328,7 +328,8 @@ func (n *NodeImpl) inMaintenanceMode() bool {
 
 // AvailableSpaceFor is the free volume slots on this node for the option's disk
 // type. A data node in maintenance mode reports none: it is being drained, so
-// it is neither a volume-growth candidate nor reservable. A data node with more
+// it is neither a volume-growth candidate nor reservable. Neither is one whose
+// disks of the type are all stalled. A data node with more
 // volumes than slots also reports none, and racks, data centers and the
 // topology sum their children, so it cannot hide the free slots of others.
 func (n *NodeImpl) AvailableSpaceFor(option *VolumeGrowOption) int64 {
@@ -345,6 +346,9 @@ func (n *NodeImpl) AvailableSpaceFor(option *VolumeGrowOption) int64 {
 		return free
 	}
 	if option.hasRefused(n) {
+		return 0
+	}
+	if dn, ok := n.value.(*DataNode); ok && dn.allStalled(option.DiskType) {
 		return 0
 	}
 	t := n.diskUsages.getDisk(option.DiskType)

@@ -47,8 +47,11 @@ type DiskLocation struct {
 	// to the master so balancing can see real disk fullness, not just slot counts.
 	diskTotalBytes atomic.Uint64
 	diskFreeBytes  atomic.Uint64
-	volumes        map[needle.VolumeId]*Volume
-	volumesLock    sync.RWMutex
+	// writeStalled: as of the last heartbeat, a write to one of the volumes had
+	// been running for longer than stalledWriteTime.
+	writeStalled atomic.Bool
+	volumes      map[needle.VolumeId]*Volume
+	volumesLock  sync.RWMutex
 
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume

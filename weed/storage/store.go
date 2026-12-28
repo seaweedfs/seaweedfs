@@ -470,20 +470,19 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 
 	// Find the location with the fewest writable volumes of this collection, so
 	// they do not share one disk's write bandwidth, then the lowest local
-	// volume count (load balancing)
+	// volume count (load balancing). A stalled disk is the last choice.
 	var location *DiskLocation
 	var diskId uint32
-	var minWritable, minVolCount int
+	var lowest [3]int
 	volumeSizeLimit := s.GetVolumeSizeLimit()
 	for i, loc := range s.Locations {
 		if loc.DiskType == diskType && s.hasFreeDiskLocation(loc) && hasRoomForNewVolume(loc, preallocate) {
-			writable := loc.WritableCollectionVolumesLen(collection, volumeSizeLimit)
-			volCount := loc.LocalVolumesLen()
-			if location == nil || writable < minWritable || (writable == minWritable && volCount < minVolCount) {
-				location = loc
-				diskId = uint32(i)
-				minWritable = writable
-				minVolCount = volCount
+			load := [3]int{0, loc.WritableCollectionVolumesLen(collection, volumeSizeLimit), loc.LocalVolumesLen()}
+			if loc.writeStalled.Load() {
+				load[0] = 1
+			}
+			if location == nil || slices.Compare(load[:], lowest[:]) < 0 {
+				location, diskId, lowest = loc, uint32(i), load
 			}
 		}
 	}
@@ -688,8 +687,10 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		// gate relies on stays correct, but absolute capacity is over-reported.
 		diskTotalBytes[string(location.DiskType)] += location.diskTotalBytes.Load()
 		diskFreeBytes[string(location.DiskType)] += location.diskFreeBytes.Load()
+		writeStalled := false
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
+			writeStalled = writeStalled || v.writeStalled()
 			curMaxFileKey, volumeMessage := v.ToVolumeInformationMessage(scratchMessage)
 			if volumeMessage == nil {
 				continue
@@ -775,6 +776,9 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			}
 		}
 		location.volumesLock.RUnlock()
+		if location.writeStalled.Swap(writeStalled) != writeStalled {
+			glog.Warningf("disk %s stalled (a write running for over %v): %t", location.Directory, stalledWriteTime, writeStalled)
+		}
 
 		if len(deleteVids) > 0 {
 			// delete expired volumes.
@@ -809,6 +813,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			TotalBytes:     diskTotalBytesByID[diskID],
 			FreeBytes:      diskFreeBytesByID[diskID],
 			MaxVolumeCount: int64(diskMaxByID[diskID]),
+			WriteStalled:   loc.writeStalled.Load(),
 		})
 	}
 

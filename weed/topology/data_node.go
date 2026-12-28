@@ -49,6 +49,17 @@ type DataNode struct {
 	// diskMetas holds each physical disk's tags, type, and capacity from the
 	// heartbeat DiskTags, including disks with no volumes or EC shards.
 	diskMetas map[uint32]diskMeta
+	// stalledDisks is nil while the server finishes its writes to every disk.
+	// Read on the assign path without the node lock.
+	stalledDisks atomic.Pointer[stalledDisks]
+}
+
+// stalledDisks are the disks of a server on which a write has been running for
+// several seconds, as its heartbeat tells.
+type stalledDisks struct {
+	ids map[uint32]bool
+	// types are the disk types the server has no other disk of
+	types map[types.DiskType]bool
 }
 
 type diskMeta struct {
@@ -587,4 +598,20 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 	dn.Lock()
 	dn.diskMetas = metas
 	dn.Unlock()
+}
+
+// onStalledDisk reports whether the node's copy of vid is on a stalled disk.
+func (dn *DataNode) onStalledDisk(vid needle.VolumeId) bool {
+	stalled := dn.stalledDisks.Load()
+	if stalled == nil {
+		return false
+	}
+	v, err := dn.GetVolumesById(vid)
+	return err == nil && stalled.ids[v.DiskId]
+}
+
+// allStalled reports whether every disk of diskType on the node is stalled.
+func (dn *DataNode) allStalled(diskType types.DiskType) bool {
+	stalled := dn.stalledDisks.Load()
+	return stalled != nil && stalled.types[diskType]
 }
