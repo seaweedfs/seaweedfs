@@ -159,24 +159,16 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	// and marks every replica of that later snapshot readonly, so re-read here
 	// too: a replica added or moved between the batch's initial snapshot
 	// (volumeLocationsMap) and doEcEncode's readonly-marking would otherwise be
-	// left readonly. Fall back to the initial snapshot if the re-read fails.
-	// A replica that is only in the snapshot can be one restoreVolumeReplica mounts.
-	locations := volumeLocationsMap
-	if fresh, err := volumeLocations(env, volumeIds); err != nil {
-		fmt.Fprintf(writer, "rollback: re-read volume locations (using pre-encode snapshot): %v\n", err)
-	} else {
-		for vid, replicas := range volumeLocationsMap {
-			for _, l := range replicas {
-				if !slices.ContainsFunc(fresh[vid], func(f wdclient.Location) bool { return f.Url == l.Url }) {
-					fresh[vid] = append(slices.Clip(fresh[vid]), l)
-				}
-			}
-		}
-		locations = fresh
-	}
+	// left readonly. A volume the master does not know any more is where the
+	// initial snapshot has it, see restoreVolumeReplica.
 	ewg := util.NewErrorWaitGroup(maxParallelization)
 	for _, vid := range volumeIds {
-		for _, l := range locations[vid] {
+		locations, found := env.GetVolumeLocations(uint32(vid))
+		if !found {
+			fmt.Fprintf(writer, "rollback: volume %d not found, using its pre-encode locations\n", vid)
+			locations = volumeLocationsMap[vid]
+		}
+		for _, l := range locations {
 			ewg.Add(func() error {
 				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l); err != nil {
 					return fmt.Errorf("restore volume %d writable on %s: %w", vid, l.Url, err)

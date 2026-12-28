@@ -52,7 +52,8 @@ func (s *shardsOnlyVolumeServer) VolumeEcShardsDelete(context.Context, *volume_s
 }
 
 // The rollback deletes the shards. Without them nothing on the server serves the
-// volume, although its files are there.
+// volume, although its files are there. If the master knows another replica, it
+// serves the volume, and why this one is not listed is not for the rollback to say.
 func TestFailedEcEncodeBringsBackAVolumeItsServerDidNotLoad(t *testing.T) {
 	const url, otherUrl = "127.0.0.1:8080", "127.0.0.1:8081"
 	for _, replicated := range []bool{false, true} {
@@ -87,8 +88,8 @@ func TestFailedEcEncodeBringsBackAVolumeItsServerDidNotLoad(t *testing.T) {
 
 			rollbackFailedEcEncode(env, io.Discard, []needle.VolumeId{1}, map[needle.VolumeId]string{1: ""}, map[needle.VolumeId][]wdclient.Location{1: before}, 1)
 
-			if !server.mounted || !server.writable {
-				t.Errorf("mounted = %v, writable = %v; want the volume served again", server.mounted, server.writable)
+			if server.mounted == replicated || server.writable == replicated {
+				t.Errorf("mounted = %v, writable = %v; want both %v", server.mounted, server.writable, !replicated)
 			}
 			if replicated && !other.writable {
 				t.Error("the other replica stays read-only")
