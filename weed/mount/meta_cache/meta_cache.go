@@ -1219,15 +1219,17 @@ func (mc *MetaCache) markEntryUnversionedLocked(ctx context.Context, fp util.Ful
 // a record until the directory is rebuilt or evicted, which prunes everything
 // at or below the new snapshot. The ceiling is therefore the number of
 // distinct names deleted in a cached directory since its last listing.
-func (mc *MetaCache) setEntryTombstoneLocked(ctx context.Context, fp util.FullPath, tsNs int64, removal EntryInvalidation) {
+func (mc *MetaCache) setEntryTombstoneLocked(ctx context.Context, fp util.FullPath, tsNs int64, removal EntryInvalidation) error {
 	value := make([]byte, 17, 17+len(removal.RenamedTo))
 	util.Uint64toBytes(value, uint64(tsNs))
 	value[8] = entryVersionTombstone
 	util.Uint64toBytes(value[9:], removal.FileInode())
 	value = append(value, removal.RenamedTo...)
-	if err := mc.localStore.KvPut(ctx, entryVersionKey(fp), value); err != nil {
+	err := mc.localStore.KvPut(ctx, entryVersionKey(fp), value)
+	if err != nil {
 		glog.V(1).Infof("set entry tombstone %s: %v", fp, err)
 	}
+	return err
 }
 
 func (mc *MetaCache) clearEntryVersionLocked(ctx context.Context, fp util.FullPath) {
@@ -1427,7 +1429,8 @@ func (mc *MetaCache) DeleteEntry(ctx context.Context, fp util.FullPath) (err err
 // put there for the file with this inode number: one no filer acknowledged, and
 // so without a version. It reports whether it was. The filer may have stored the
 // file all the same, its answer lost, so the next lookup asks it before the name
-// counts as free (see FindEntryOrRemoval).
+// counts as free (see FindEntryOrRemoval). If the local store takes that no more,
+// as on a full cache disk, the listing of the directory goes instead.
 func (mc *MetaCache) DropUnstored(ctx context.Context, fp util.FullPath, inode uint64) bool {
 	mc.Lock()
 	defer mc.Unlock()
@@ -1438,13 +1441,18 @@ func (mc *MetaCache) DropUnstored(ctx context.Context, fp util.FullPath, inode u
 	if _, _, unversioned := mc.entryVersionRecordLocked(ctx, fp); !unversioned {
 		return false
 	}
-	if err := mc.localStore.DeleteEntry(ctx, fp); err != nil {
+	name, _ := fp.DirAndName()
+	dir := util.FullPath(name)
+	if err = mc.localStore.DeleteEntry(ctx, fp); err != nil {
 		glog.V(1).Infof("drop unstored %s: %v", fp, err)
-		return false
+	} else {
+		mc.clearEntryVersionLocked(ctx, fp)
+		if mc.isCachedFn(dir) {
+			err = mc.setEntryTombstoneLocked(ctx, fp, 0, EntryInvalidation{Inode: inode})
+		}
 	}
-	mc.clearEntryVersionLocked(ctx, fp)
-	if dir, _ := fp.DirAndName(); mc.isCachedFn(util.FullPath(dir)) {
-		mc.setEntryTombstoneLocked(ctx, fp, 0, EntryInvalidation{Inode: inode})
+	if err != nil && mc.dropListingFn != nil {
+		mc.dropListingFn(dir)
 	}
 	return true
 }

@@ -156,6 +156,8 @@ func TestOpenDuringTheCloseOfACreateNeverStored(t *testing.T) {
 
 	// The groups of a caller that does not own the file are looked up between
 	// the two steps of its open.
+	clearSupplementaryGroupCache()
+	defer clearSupplementaryGroupCache()
 	oldLookup, closed := lookupSupplementaryGroupIDs, false
 	lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
 		if !closed {
