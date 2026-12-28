@@ -160,11 +160,11 @@ func TestDateTruncHourAcrossOffsetChange(t *testing.T) {
 	}
 }
 
-// TestDateTruncWhenMidnightIsSkipped checks day and coarser truncation on a day
-// whose midnight a DST change skips: the day starts at the change, not in the
-// day before, and truncating the result again leaves it unchanged. It must not
-// run in parallel: it changes time.Local.
-func TestDateTruncWhenMidnightIsSkipped(t *testing.T) {
+// TestDateTruncWhenMidnightIsSkippedOrRepeated checks day and coarser
+// truncation on a day whose midnight a DST change skips or repeats: the day
+// starts at the change or at the first midnight, and truncating the result
+// again leaves it unchanged. It must not run in parallel: it changes time.Local.
+func TestDateTruncWhenMidnightIsSkippedOrRepeated(t *testing.T) {
 	saved := time.Local
 	t.Cleanup(func() { time.Local = saved })
 	engine := NewTestSQLEngine()
@@ -183,6 +183,12 @@ func TestDateTruncWhenMidnightIsSkipped(t *testing.T) {
 		{"Santiago day", "America/Santiago", "day", time.Date(2023, 9, 3, 15, 0, 0, 0, time.UTC), time.Date(2023, 9, 3, 4, 0, 0, 0, time.UTC)},
 		// Beirut springs forward from 00:00 to 01:00 +03:00 on 2023-03-26.
 		{"Beirut day", "Asia/Beirut", "day", time.Date(2023, 3, 26, 12, 0, 0, 0, time.UTC), time.Date(2023, 3, 25, 22, 0, 0, 0, time.UTC)},
+		// Amman fell back from 01:00 +03:00 to 00:00 +02:00 on 2021-10-29, so
+		// the day starts at the first midnight, before either 00:30.
+		{"Amman first 00:30", "Asia/Amman", "day", time.Date(2021, 10, 28, 21, 30, 0, 0, time.UTC), time.Date(2021, 10, 28, 21, 0, 0, 0, time.UTC)},
+		{"Amman second 00:30", "Asia/Amman", "day", time.Date(2021, 10, 28, 22, 30, 0, 0, time.UTC), time.Date(2021, 10, 28, 21, 0, 0, 0, time.UTC)},
+		// Havana falls back from 01:00 -04:00 to 00:00 -05:00 on 2023-11-05.
+		{"Havana second 00:30", "America/Havana", "day", time.Date(2023, 11, 5, 5, 30, 0, 0, time.UTC), time.Date(2023, 11, 5, 4, 0, 0, 0, time.UTC)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			zone, err := time.LoadLocation(tc.zone)

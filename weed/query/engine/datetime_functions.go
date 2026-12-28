@@ -217,13 +217,22 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 
 // startOfDay returns the first instant of a local day. Where a DST change skips
 // midnight, time.Date can resolve it to the evening before, so the day starts
-// at the change instead.
+// at the change instead; where a change repeats midnight, time.Date can pick
+// the second one, so the day starts at the first.
 func startOfDay(year int, month time.Month, day int) time.Time {
 	t := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
 	noon := time.Date(year, month, day, 12, 0, 0, 0, time.Local)
 	if t.Day() != noon.Day() {
 		if _, end := t.ZoneBounds(); !end.IsZero() && end.Day() == noon.Day() {
 			t = end
+		}
+	}
+	if start, _ := t.ZoneBounds(); !start.IsZero() {
+		_, offset := t.Zone()
+		if _, before := start.Add(-time.Nanosecond).Zone(); before > offset {
+			if first := t.Add(-time.Duration(before-offset) * time.Second); first.Before(start) {
+				t = first
+			}
 		}
 	}
 	return t
