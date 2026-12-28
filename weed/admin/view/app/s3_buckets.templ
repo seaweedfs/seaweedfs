@@ -1677,6 +1677,7 @@ function cloneLifecycleRule(r) {
         prefix: r.prefix || '',
         tags: Object.assign({}, r.tags || {}),
         size_greater_than: r.size_greater_than || null,
+        size_greater_than_zero: !!r.size_greater_than_zero,
         size_less_than: r.size_less_than || null,
         expiration_days: r.expiration_days || null,
         expiration_date: r.expiration_date || '',
@@ -1690,7 +1691,7 @@ function cloneLifecycleRule(r) {
 function blankLifecycleRule() {
     return {
         id: '', status: 'Enabled', prefix: '', tags: {},
-        size_greater_than: null, size_less_than: null,
+        size_greater_than: null, size_greater_than_zero: false, size_less_than: null,
         expiration_days: null, expiration_date: '',
         expired_object_delete_marker: false,
         noncurrent_version_expiration_days: null, newer_noncurrent_versions: null,
@@ -1708,6 +1709,8 @@ function describeLifecycleScope(rule) {
     });
     if (rule.size_greater_than) {
         parts.push('size &gt; ' + formatBytes(rule.size_greater_than));
+    } else if (rule.size_greater_than_zero) {
+        parts.push('size &gt; ' + formatBytes(0));
     }
     if (rule.size_less_than) {
         parts.push('size &lt; ' + formatBytes(rule.size_less_than));
@@ -1809,7 +1812,7 @@ function lifecycleRuleFormHtml() {
         '<div class="row g-2 mb-3">' +
         '<div class="col-md-6">' +
         '<label class="form-label small">Size greater than (bytes)<\/label>' +
-        '<input type="number" class="form-control form-control-sm" id="lifecycleRuleSizeGT" min="0" step="1" value="' + (rule.size_greater_than || '') + '">' +
+        '<input type="number" class="form-control form-control-sm" id="lifecycleRuleSizeGT" min="0" step="1" value="' + (rule.size_greater_than_zero ? '0' : (rule.size_greater_than || '')) + '">' +
         '<\/div>' +
         '<div class="col-md-6">' +
         '<label class="form-label small">Size less than (bytes)<\/label>' +
@@ -2052,7 +2055,8 @@ function readLifecycleRuleFromForm() {
         }
     });
 
-    const sizeGT = parseInt(document.getElementById('lifecycleRuleSizeGT').value, 10) || 0;
+    const sizeGTInput = parseInt(document.getElementById('lifecycleRuleSizeGT').value, 10);
+    const sizeGT = sizeGTInput || 0;
     const sizeLT = parseInt(document.getElementById('lifecycleRuleSizeLT').value, 10) || 0;
 
     const expireDaysEnabled = document.getElementById('lifecycleExpireDaysEnabled').checked;
@@ -2100,6 +2104,7 @@ function readLifecycleRuleFromForm() {
             prefix: prefix,
             tags: tags,
             size_greater_than: sizeGT > 0 ? sizeGT : null,
+            size_greater_than_zero: sizeGTInput === 0,
             size_less_than: sizeLT > 0 ? sizeLT : null,
             expiration_days: expirationDays > 0 ? expirationDays : null,
             expiration_date: expirationDate || '',
