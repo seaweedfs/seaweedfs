@@ -239,8 +239,9 @@ func TestNameReplacedOnTheOtherSide(t *testing.T) {
 	a.write("/data/gone/deleted", "two")
 	b.remove("/copy/gone/deleted")
 	b.remove("/copy/gone")
+	b.must(b.put("/copy/gone", "a file now"))
 	running = startSync(t, b, a, "/copy", "/data", true) // else a may send the name again first
-	a.waitGone("/data/gone")
+	a.waitContent("a file now", "/data/gone")
 	running.stop()
 
 	a.write("/data/replaced", "two")
@@ -271,8 +272,8 @@ func TestNameReplacedOnTheOtherSide(t *testing.T) {
 	b.waitContent("another file", "/copy/replaced")
 	b.waitContent("not of the sync", ownName+"0")
 	b.waitGone(ownName + "1")
-	a.waitGone("/data/gone")
-	b.waitGone("/copy/gone")
+	a.waitContent("a file now", "/data/gone")
+	b.waitContent("a file now", "/copy/gone")
 	for _, name := range names {
 		b.eventually(name+" has one name left", func() error {
 			entry, err := b.entry("/copy/linked/" + name)
@@ -282,6 +283,32 @@ func TestNameReplacedOnTheOtherSide(t *testing.T) {
 			return err
 		})
 	}
+}
+
+// A replay leaves a newer file that the target has put at a name alone.
+func TestReplayOverNewerFiles(t *testing.T) {
+	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
+	a.must(a.put("/data/first", "one"))
+	a.link("/data/first", "/data/second", filer.NewHardLinkId())
+	a.link("/data/first", "/data/third", nil)
+	running := startSync(t, a, b, "/data", "/copy", true)
+	b.waitLinked("one", "/copy/first", "/copy/second", "/copy/third")
+	running.stop()
+
+	for _, name := range []string{"first", "second"} {
+		b.must(b.put("/unsynced/"+name, "newer"))
+		newer, err := b.entry("/unsynced/" + name)
+		b.must(err)
+		b.update("/copy/"+name, func(entry *filer_pb.Entry) {
+			entry.HardLinkId, entry.HardLinkCounter = nil, 0
+			entry.Attributes, entry.Chunks, entry.Content = newer.Attributes, newer.Chunks, newer.Content
+		})
+	}
+	a.must(a.put("/data/last", "last"))
+	startSync(t, a, b, "/data", "/copy", true, "-a.fromTsMs=1")
+	b.waitContent("last", "/copy/last")
+	b.waitContent("newer", "/copy/first", "/copy/second")
+	b.waitContent("one", "/copy/third")
 }
 
 // Two copies of a directory on one cluster are two sets of files.
