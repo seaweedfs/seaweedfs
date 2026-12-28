@@ -127,3 +127,25 @@ func (fs *FilerSink) supersededBy(targetPath string, entry *filer_pb.Entry) (liv
 	}
 	return live, movedOn, false
 }
+
+// targetAttributes returns entry's attributes with the inode number key gets on
+// the target. A file that is there, existing, keeps the number it shows. A new
+// one takes the source's in a copy at the same path; elsewhere, where both may
+// be in one mount, the target filer numbers it.
+func (fs *FilerSink) targetAttributes(key string, existing, entry *filer_pb.Entry) *filer_pb.FuseAttributes {
+	if entry.GetAttributes() == nil {
+		return nil
+	}
+	dir, _ := util.FullPath(key).DirAndName()
+	attributes := proto.Clone(entry.Attributes).(*filer_pb.FuseAttributes)
+	sourceRoot, targetRoot := fs.roots()
+	switch {
+	case existing != nil:
+		attributes.Inode = filer.FromPbEntry(dir, existing).ShownInode()
+	case fs.isIncremental || sourceRoot != targetRoot:
+		attributes.Inode = 0
+	default:
+		attributes.Inode = filer.FromPbEntry(dir, entry).ShownInode()
+	}
+	return attributes
+}

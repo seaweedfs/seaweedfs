@@ -418,7 +418,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			Entry: &filer_pb.Entry{
 				Name:            name,
 				IsDirectory:     entry.IsDirectory,
-				Attributes:      entry.Attributes,
+				Attributes:      fs.targetAttributes(key, existing, entry),
 				Extended:        entry.Extended,
 				Chunks:          replicatedChunks,
 				Content:         entry.Content,
@@ -511,6 +511,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	}
 
 	linkId, linkCount := existingEntry.HardLinkId, existingEntry.HardLinkCounter
+	sameFile := existingEntry
 	// An event that neither had nor has a link may be from before the file was
 	// linked, or from the other side of a two-way sync: the link stays.
 	if !fs.sameLink(existingEntry, newEntry) && len(newEntry.HardLinkId)+len(oldEntry.GetHardLinkId()) > 0 {
@@ -535,19 +536,20 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			if stale(linked) || destinationHoldsContent(linked, newEntry) {
 				return true, nil
 			}
-			existingEntry, linkCount, action = linked, linked.HardLinkCounter, updateRepair
+			existingEntry, sameFile, linkCount, action = linked, linked, linked.HardLinkCounter, updateRepair
 		case len(linkId) == 0 && len(existingEntry.HardLinkId) == 0:
 			// refused: it stays the file it is
 		case !nameReused && stale(existingEntry):
 			return true, nil
 		default:
 			// the other names of the file at key keep the chunks it has
-			linkCount, action = 0, updateRepair
+			sameFile, linkCount, action = nil, 0, updateRepair
 			if len(linkId) > 0 {
 				linkCount = 1
 			}
 		}
 	}
+	attributes := fs.targetAttributes(targetKey, sameFile, newEntry)
 
 	var deletedChunks, newChunks []*filer_pb.FileChunk
 	if action == updateNormal {
@@ -579,7 +581,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
 		existingEntry.Chunks = replicatedChunks
-		existingEntry.Attributes = newEntry.Attributes
+		existingEntry.Attributes = attributes
 		existingEntry.Extended = newEntry.Extended
 		existingEntry.HardLinkId = linkId
 		existingEntry.HardLinkCounter = linkCount
@@ -602,7 +604,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		}
 		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
-		existingEntry.Attributes = newEntry.Attributes
+		existingEntry.Attributes = attributes
 		existingEntry.Extended = newEntry.Extended
 		existingEntry.HardLinkId = linkId
 		existingEntry.HardLinkCounter = linkCount
