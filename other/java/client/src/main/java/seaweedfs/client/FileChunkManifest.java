@@ -88,8 +88,8 @@ public class FileChunkManifest {
 
     }
 
-    public static List<FilerProto.FileChunk> maybeManifestize(
-            final FilerClient filerClient, List<FilerProto.FileChunk> inputChunks, String parentDirectory) throws IOException {
+    public static List<FilerProto.FileChunk> maybeManifestize(final String replication, final String collection,
+            final int ttlSec, final FilerClient filerClient, List<FilerProto.FileChunk> inputChunks, String path) throws IOException {
         // the return variable
         List<FilerProto.FileChunk> chunks = new ArrayList<>();
 
@@ -104,7 +104,7 @@ public class FileChunkManifest {
 
         int remaining = dataChunks.size();
         for (int i = 0; i + mergeFactor < dataChunks.size(); i += mergeFactor) {
-            FilerProto.FileChunk chunk = mergeIntoManifest(filerClient, dataChunks.subList(i, i + mergeFactor), parentDirectory);
+            FilerProto.FileChunk chunk = mergeIntoManifest(replication, collection, ttlSec, filerClient, dataChunks.subList(i, i + mergeFactor), path);
             chunks.add(chunk);
             remaining -= mergeFactor;
         }
@@ -116,7 +116,8 @@ public class FileChunkManifest {
         return chunks;
     }
 
-    private static FilerProto.FileChunk mergeIntoManifest(final FilerClient filerClient, List<FilerProto.FileChunk> dataChunks, String parentDirectory) throws IOException {
+    private static FilerProto.FileChunk mergeIntoManifest(final String replication, final String collection,
+            final int ttlSec, final FilerClient filerClient, List<FilerProto.FileChunk> dataChunks, String path) throws IOException {
         // create and serialize the manifest
         dataChunks = FilerClient.beforeEntrySerialization(dataChunks);
         FilerProto.FileChunkManifest.Builder m = FilerProto.FileChunkManifest.newBuilder().addAllChunks(dataChunks);
@@ -130,11 +131,12 @@ public class FileChunkManifest {
         }
 
         FilerProto.FileChunk.Builder manifestChunk = SeaweedWrite.writeChunk(
-                filerClient.getReplication(),
-                filerClient.getCollection(),
+                replication,
+                collection,
+                ttlSec,
                 filerClient,
                 minOffset,
-                data, 0, data.length, parentDirectory);
+                data, 0, data.length, path);
         manifestChunk.setIsChunkManifest(true);
         manifestChunk.setSize(maxOffset - minOffset);
         return manifestChunk.build();

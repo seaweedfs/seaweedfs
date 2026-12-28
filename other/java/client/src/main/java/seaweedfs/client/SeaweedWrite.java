@@ -56,12 +56,16 @@ public class SeaweedWrite {
             final long bytesOffset, final long bytesLength,
             final String path) throws IOException {
 
+        int ttlSec;
+        synchronized (entry) {
+            ttlSec = entry.getAttributes().getTtlSec();
+        }
         IOException lastException = null;
         boolean reassigned = false;
         for (long waitTime = 1000L; waitTime < 10 * 1000; waitTime += waitTime / 2) {
             try {
                 FilerProto.FileChunk.Builder chunkBuilder = writeChunk(
-                        replication, collection, filerClient, offset, bytes, bytesOffset, bytesLength, path);
+                        replication, collection, ttlSec, filerClient, offset, bytes, bytesOffset, bytesLength, path);
                 lastException = null;
                 synchronized (entry) {
                     long after = latestModifiedTsNs(entry.getChunksList());
@@ -99,6 +103,7 @@ public class SeaweedWrite {
 
     public static FilerProto.FileChunk.Builder writeChunk(final String replication,
             final String collection,
+            final int ttlSec,
             final FilerClient filerClient,
             final long offset,
             final byte[] bytes,
@@ -113,14 +118,14 @@ public class SeaweedWrite {
 
         for (int attempt = 0; attempt < maxRetries; attempt++) {
             try {
+                // the filer has a default for what is empty, after its rules for the path;
+                // an entry that has a ttl already keeps it, so appended chunks do not expire before it
                 response = filerClient.getBlockingStub().assignVolume(
                         FilerProto.AssignVolumeRequest.newBuilder()
-                                .setCollection(
-                                        Strings.isNullOrEmpty(collection) ? filerClient.getCollection() : collection)
-                                .setReplication(
-                                        Strings.isNullOrEmpty(replication) ? filerClient.getReplication() : replication)
+                                .setCollection(Strings.nullToEmpty(collection))
+                                .setReplication(Strings.nullToEmpty(replication))
                                 .setDataCenter("")
-                                .setTtlSec(0)
+                                .setTtlSec(ttlSec)
                                 .setPath(path)
                                 .build());
                 break; // Success, exit retry loop
@@ -174,10 +179,20 @@ public class SeaweedWrite {
     public static void writeMeta(final FilerClient filerClient,
             final String parentDirectory,
             final FilerProto.Entry.Builder entry) throws IOException {
+        writeMeta("", "", filerClient, parentDirectory, entry);
+    }
+
+    // replication and collection are those the chunks were written with, for the manifests of the chunks
+    static void writeMeta(final String replication,
+            final String collection,
+            final FilerClient filerClient,
+            final String parentDirectory,
+            final FilerProto.Entry.Builder entry) throws IOException {
 
         synchronized (entry) {
-            List<FilerProto.FileChunk> chunks = FileChunkManifest.maybeManifestize(filerClient, entry.getChunksList(),
-                    parentDirectory);
+            List<FilerProto.FileChunk> chunks = FileChunkManifest.maybeManifestize(
+                    replication, collection, entry.getAttributes().getTtlSec(), filerClient, entry.getChunksList(),
+                    ("/".equals(parentDirectory) ? "" : parentDirectory) + "/" + entry.getName());
 
             entry.clearChunks();
             entry.addAllChunks(chunks);
