@@ -60,7 +60,7 @@ func TestFetchFramesValuesAfterRestart(t *testing.T) {
 	want := []byte{0, 0, 0, 0, 2, 2, 'a'}
 	for _, topic := range []string{"events", "total-value"} {
 		h.isSchematizedTopic(topic) // as Fetch does first
-		if got := h.decodeRecordValueToKafkaMessage(topic, stored, false); !bytes.Equal(got, want) {
+		if got := h.decodeRecordValueToKafkaMessage(topic, stored, false, nil); !bytes.Equal(got, want) {
 			t.Errorf("%s: fetched %q, want %q", topic, got, want)
 		}
 	}
@@ -126,11 +126,11 @@ func TestFetchFramesKeysWithTheKeySchema(t *testing.T) {
 	}
 
 	h.storeTopicSchemaConfig("events", 2, schema.FormatAvro)
-	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true), []byte(`{"name":"a"}`); !bytes.Equal(got, want) {
+	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true, nil), []byte(`{"name":"a"}`); !bytes.Equal(got, want) {
 		t.Errorf("key fetched as %q without a key schema, want %q", got, want)
 	}
 	h.storeTopicKeySchemaConfig("events", 3, schema.FormatAvro)
-	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
+	if got, want := h.decodeRecordValueToKafkaMessage("events", stored, true, nil), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
 		t.Errorf("key fetched as %q, want %q", got, want)
 	}
 }
@@ -186,7 +186,7 @@ func TestFetchFramesKeysAfterRestart(t *testing.T) {
 	want := []byte{0, 0, 0, 0, 3, 2, 'a'}
 	for _, topic := range []string{"events", "ids"} {
 		h.isSchematizedTopic(topic)
-		if got := h.decodeRecordValueToKafkaMessage(topic, stored, true); !bytes.Equal(got, want) {
+		if got := h.decodeRecordValueToKafkaMessage(topic, stored, true, nil); !bytes.Equal(got, want) {
 			t.Errorf("%s: key fetched as %q, want %q", topic, got, want)
 		}
 	}
@@ -230,10 +230,10 @@ func TestFetchLeavesSubjectNamedTopicsUnconfigured(t *testing.T) {
 	if !h.isSchematizedTopic("total-value") {
 		t.Fatal("total-value not taken as schematized")
 	}
-	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, false), []byte{0, 0, 0, 0, 2, 2, 'a'}; !bytes.Equal(got, want) {
+	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, false, nil), []byte{0, 0, 0, 0, 2, 2, 'a'}; !bytes.Equal(got, want) {
 		t.Errorf("value fetched as %q, want %q", got, want)
 	}
-	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, true), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
+	if got, want := h.decodeRecordValueToKafkaMessage("total-value", stored, true, nil), []byte{0, 0, 0, 0, 3, 2, 'a'}; !bytes.Equal(got, want) {
 		t.Errorf("key fetched as %q, want %q", got, want)
 	}
 	if got := broker.brokerLookups.Load(); got != 0 {
