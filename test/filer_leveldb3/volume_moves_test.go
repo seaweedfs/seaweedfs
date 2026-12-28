@@ -134,6 +134,7 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 
 	var moves atomic.Int32
 	stop, stopped := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { <-stopped }) // before the cluster stops
 	go func() {
 		defer close(stopped)
 		show := "s3.bucket.filer -bucket=one"
