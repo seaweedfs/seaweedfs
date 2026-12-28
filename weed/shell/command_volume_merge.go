@@ -131,9 +131,6 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	}()
 
 	writableReplicaIndices, err := ensureVolumeReadonly(commandEnv, replicas)
-	if err != nil {
-		return err
-	}
 	if len(writableReplicaIndices) > 0 {
 		defer func() {
 			// Only restore writable state for replicas that were originally writable
@@ -143,6 +140,9 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 				}
 			}
 		}()
+	}
+	if err != nil {
+		return err
 	}
 
 	done := make(chan struct{})
@@ -566,8 +566,9 @@ func ensureVolumeReadonly(commandEnv *CommandEnv, replicas []*VolumeReplica) ([]
 		}
 	}
 	if len(writableReplicaIndices) > 0 {
+		// a failure can leave some of the replicas frozen, which the caller reopens
 		if err := markReplicasWritable(commandEnv.option.GrpcDialOption, replicas, false, false); err != nil {
-			return nil, err
+			return writableReplicaIndices, err
 		}
 	}
 	return writableReplicaIndices, nil

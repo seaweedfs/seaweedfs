@@ -164,3 +164,23 @@ func TestVolumeMergeReportsAReplicaLeftReadonly(t *testing.T) {
 	assert.ErrorContains(t, err, "volume 7 stays read-only on "+stuck.Id)
 	assert.NotContains(t, err.Error(), other.Id)
 }
+
+func TestVolumeMergeReopensReplicasWhenTheFreezeFails(t *testing.T) {
+	failing := &mergeTestServer{stuckTestServer: stuckTestServer{readonlyErr: errors.New("master unreachable")}}
+	other := &mergeTestServer{}
+	failingNode := startConfigureReplicationTestVolumeServer(t, failing, 7)
+	otherNode := startConfigureReplicationTestVolumeServer(t, other, 7)
+	spare := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{})
+	_, topology := configureReplicationTestEnv(failingNode, otherNode, spare)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+	env.SetNoLock(true)
+
+	err := (&commandVolumeMerge{}).Do([]string{"-volumeId=7", "-noLock"}, env, io.Discard)
+
+	assert.ErrorContains(t, err, "master unreachable")
+	assert.True(t, failing.reopened.Load(), "the replica that failed the freeze may be half-marked")
+	assert.True(t, other.reopened.Load() || !other.frozen.Load(), "a frozen replica is reopened")
+}
