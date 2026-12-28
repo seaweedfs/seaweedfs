@@ -227,7 +227,7 @@ func (h *VacuumHandler) Detect(ctx context.Context, request *plugin_pb.RunDetect
 	}
 
 	volState := pluginworker.VolumeState(strings.ToUpper(strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "volume_state", string(pluginworker.VolumeStateAll)))))
-	metrics = withAllReplicas(metrics, pluginworker.FilterMetricsByVolumeState(metrics, volState))
+	metrics = volumesInState(metrics, volState)
 
 	clusterInfo := &workertypes.ClusterInfo{ActiveTopology: activeTopology}
 	results, err := Detection(metrics, clusterInfo, workerConfig)
@@ -610,19 +610,19 @@ func decodeVacuumTaskParams(job *plugin_pb.JobSpec) (*worker_pb.TaskParams, erro
 	}, nil
 }
 
-// withAllReplicas returns every replica in all of the volumes that have a
-// replica in kept, so a vacuum job covers replicas on both sides of a filter.
-func withAllReplicas(all, kept []*workertypes.VolumeHealthMetrics) []*workertypes.VolumeHealthMetrics {
-	volumes := make(map[uint32]struct{}, len(kept))
-	for _, m := range kept {
-		volumes[m.VolumeID] = struct{}{}
+// volumesInState keeps every replica of the volumes in state. A volume is
+// FULL once any of its replicas is, as the master stops writing to it then.
+func volumesInState(metrics []*workertypes.VolumeHealthMetrics, state pluginworker.VolumeState) []*workertypes.VolumeHealthMetrics {
+	if state != pluginworker.VolumeStateActive && state != pluginworker.VolumeStateFull {
+		return metrics
 	}
-	result := make([]*workertypes.VolumeHealthMetrics, 0, len(kept))
-	for _, m := range all {
-		if m == nil {
-			continue
-		}
-		if _, ok := volumes[m.VolumeID]; ok {
+	full := make(map[uint32]bool)
+	for _, m := range pluginworker.FilterMetricsByVolumeState(metrics, pluginworker.VolumeStateFull) {
+		full[m.VolumeID] = true
+	}
+	result := make([]*workertypes.VolumeHealthMetrics, 0, len(metrics))
+	for _, m := range metrics {
+		if m != nil && full[m.VolumeID] == (state == pluginworker.VolumeStateFull) {
 			result = append(result, m)
 		}
 	}

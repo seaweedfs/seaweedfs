@@ -315,10 +315,11 @@ func TestVacuumVolumeStateKeepsAllReplicas(t *testing.T) {
 		state       pluginworker.VolumeState
 		wantServers []string
 	}{
-		{pluginworker.VolumeStateActive, []string{"1@a", "1@b", "2@a"}},
+		{pluginworker.VolumeStateActive, []string{"2@a"}},
 		{pluginworker.VolumeStateFull, []string{"1@a", "1@b", "3@b"}},
+		{pluginworker.VolumeStateAll, []string{"1@a", "1@b", "2@a", "3@b"}},
 	} {
-		kept := withAllReplicas(metrics, pluginworker.FilterMetricsByVolumeState(metrics, tt.state))
+		kept := volumesInState(metrics, tt.state)
 		got := make([]string, 0, len(kept))
 		for _, m := range kept {
 			got = append(got, fmt.Sprintf("%d@%s", m.VolumeID, m.Server))
