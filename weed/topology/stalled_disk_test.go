@@ -193,7 +193,7 @@ func TestNewVolumeIsOnNoStalledDiskUntilReported(t *testing.T) {
 	}
 	check := func(when string, onStalled []needle.VolumeId, dropped []uint32, slots int64) {
 		t.Helper()
-		topo.SetStalledDisks(two, diskTags(true, false))
+		topo.SetStalledDisks(two, nil) // new volumes come without the state of the disks
 		var got []needle.VolumeId
 		for _, vid := range []needle.VolumeId{1, 2, 4, 5} {
 			if vl.onStalledDisk(vid) {

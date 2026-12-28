@@ -57,6 +57,8 @@ type DataNode struct {
 // stalledDisks are the disks of a server on which a write has been running for
 // several seconds, as its heartbeat tells.
 type stalledDisks struct {
+	// disks are all disks of the server as last reported
+	disks []*master_pb.DiskTag
 	// volumes are those the server reported on such a disk
 	volumes map[needle.VolumeId]bool
 	// slots are the free volume slots of the server at that time, by disk type,

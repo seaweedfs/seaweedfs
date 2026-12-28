@@ -121,7 +121,12 @@ func (t *Topology) SetDataNodeMaintenanceMode(dn *DataNode, on bool) (changed bo
 // newly on one.
 func (t *Topology) SetStalledDisks(dn *DataNode, disks []*master_pb.DiskTag) {
 	if len(disks) == 0 {
-		return // not a full report
+		// Not a full report, but it can say where new volumes are.
+		stalled := dn.stalledDisks.Load()
+		if stalled == nil {
+			return
+		}
+		disks = stalled.disks
 	}
 	ids := make(map[uint32]bool)
 	for _, disk := range disks {
@@ -135,14 +140,13 @@ func (t *Topology) SetStalledDisks(dn *DataNode, disks []*master_pb.DiskTag) {
 		}
 		return
 	}
-	stalled := &stalledDisks{volumes: make(map[needle.VolumeId]bool), slots: make(map[types.DiskType]int64), otherSlots: make(map[types.DiskType]int64)}
+	stalled := &stalledDisks{disks: disks, volumes: make(map[needle.VolumeId]bool), slots: make(map[types.DiskType]int64), otherSlots: make(map[types.DiskType]int64)}
 	var volumes []storage.VolumeInfo
 	for _, c := range dn.Children() {
 		disk := c.(*Disk)
 		diskType := types.ToDiskType(string(disk.Id()))
 		var unknown int64
-		volumes, unknown = disk.appendReportedVolumes(volumes)
-		stalled.slots[diskType] = disk.FreeSpace()
+		volumes, unknown, stalled.slots[diskType] = disk.appendReportedVolumes(volumes)
 		stalled.otherSlots[diskType] = -unknown // which may have taken any slot
 	}
 	used, shards := make(map[uint32]int64), make(map[uint32]int64)
