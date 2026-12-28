@@ -18,15 +18,16 @@ type copyTestVolumeServer struct {
 	full   bool
 	lost   atomic.Int32 // copies that end with a lost connection first
 	copies atomic.Int32
+	fills  bool // full after them
 }
 
 func (s *copyTestVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.copies.Add(1)
-	if s.full {
-		return errors.New("no space left for disk type hdd")
-	}
 	if s.lost.Add(-1) >= 0 {
 		return status.Error(codes.Unavailable, "connection reset")
+	}
+	if s.full || s.fills && s.copies.Load() < 4 {
+		return errors.New("no space left for disk type hdd")
 	}
 	return nil
 }
@@ -68,7 +69,7 @@ func TestFixUnderReplicatedVolumesTriesAnotherServerAfterAFailure(t *testing.T) 
 // make it one too many.
 func TestFixUnderReplicatedVolumesStaysOnTheServerAfterALostConnection(t *testing.T) {
 	commandEnv, _ := configureReplicationTestEnv()
-	first, second := &copyTestVolumeServer{}, &copyTestVolumeServer{}
+	first, second := &copyTestVolumeServer{fills: true}, &copyTestVolumeServer{}
 	first.lost.Store(2)
 	src := testFixLocation("dc1", "r1", "dn0", 0)
 	allLocations := []location{src}
@@ -85,8 +86,8 @@ func TestFixUnderReplicatedVolumesStaysOnTheServerAfterALostConnection(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fixed) != 1 || first.copies.Load() != 3 || second.copies.Load() != 0 {
-		t.Errorf("%d volumes fixed after %d copies to the first server and %d to the other, want 1 after 3 and 0", len(fixed), first.copies.Load(), second.copies.Load())
+	if len(fixed) != 1 || first.copies.Load() != 4 || second.copies.Load() != 0 {
+		t.Errorf("%d volumes fixed after %d copies to the first server and %d to the other, want 1 after 4 and 0", len(fixed), first.copies.Load(), second.copies.Load())
 	}
 }
 

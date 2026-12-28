@@ -597,6 +597,7 @@ type volumeCopyScheduler struct {
 	cond         *sync.Cond
 	inflight     map[string]int             // destination dataNode.Id -> copies in flight
 	refusals     map[uint32]map[string]bool // volume id -> destinations that did not take its copy
+	uncertain    map[uint32]bool            // volume ids with a copy of unknown outcome
 	maxPerServer int
 }
 
@@ -607,6 +608,7 @@ func newVolumeCopyScheduler(maxPerServer int) *volumeCopyScheduler {
 	s := &volumeCopyScheduler{
 		inflight:     make(map[string]int),
 		refusals:     make(map[uint32]map[string]bool),
+		uncertain:    make(map[uint32]bool),
 		maxPerServer: maxPerServer,
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -659,10 +661,19 @@ func (s *volumeCopyScheduler) reserveTarget(replicaPlacement *super_block.Replic
 	}
 }
 
-// noteRefusal makes reserveTarget prefer other destinations for the volume.
-func (s *volumeCopyScheduler) noteRefusal(vid uint32, dst *location) {
+// noteFailure makes reserveTarget prefer other destinations for the volume when
+// dst answered with an error: it has no copy then. After a lost connection it can
+// have one, and another server would make it one too many, so the volume stays
+// with dst.
+func (s *volumeCopyScheduler) noteFailure(vid uint32, dst *location, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if status.Code(err) != codes.Unknown {
+		s.uncertain[vid] = true
+	}
+	if s.uncertain[vid] {
+		return
+	}
 	if s.refusals[vid] == nil {
 		s.refusals[vid] = make(map[string]bool)
 	}
@@ -707,10 +718,8 @@ func (c *commandVolumeFixReplication) fixOneUnderReplicatedVolume(commandEnv *Co
 		pb.NewServerAddressFromDataNode(replica.location.dataNode),
 		pb.NewServerAddressFromDataNode(dst.dataNode),
 		replica.info.DiskType, 0)
-	if status.Code(err) == codes.Unknown {
-		// The server answered with an error, and has no copy. After a lost
-		// connection it can have one, and is asked again.
-		scheduler.noteRefusal(vid, dst)
+	if err != nil {
+		scheduler.noteFailure(vid, dst, err)
 	}
 	scheduler.releaseTarget(dst, replica.info.DiskType, err == nil)
 	if err != nil {
