@@ -30,6 +30,10 @@ service SeaweedFiler {
     rpc UpdateEntry (UpdateEntryRequest) returns (UpdateEntryResponse) {
     }
 
+    // LinkEntry gives a file another name.
+    rpc LinkEntry (LinkEntryRequest) returns (LinkEntryResponse) {
+    }
+
     rpc TouchAccessTime (TouchAccessTimeRequest) returns (TouchAccessTimeResponse) {
     }
 
@@ -319,6 +323,8 @@ message CreateEntryRequest {
     string lock_token = 13;
     // When set, reject a different storage rule before folding chunks into manifests.
     string expected_collection = 14;
+    // Refuse with PRECONDITION_FAILED when no name has entry.hard_link_id any more.
+    bool link_must_exist = 15;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -572,6 +578,24 @@ message UpdateEntryResponse {
     // every event at or below it is reflected in the acknowledged state
     int64 log_ts_ns = 2;
     int32 log_signature = 3; // filer whose clock stamped log_ts_ns
+}
+
+message LinkEntryRequest {
+    string old_directory = 1;
+    string old_name = 2;
+    // The file to link, by the number that mounts show for it. 0: whichever
+    // has the name.
+    uint64 inode = 3;
+    string new_directory = 4;
+    string new_name = 5;
+    repeated int32 signatures = 6;
+    bool is_moved = 7; // set on a forwarded request so the owner applies it locally
+}
+// A file that is not there is NOT_FOUND, another one than inode
+// FAILED_PRECONDITION, and one that never holds still ABORTED.
+message LinkEntryResponse {
+    UpdateEntryResponse source = 1;  // of the name the file had
+    CreateEntryResponse created = 2; // of the new one, or why it was refused
 }
 
 message TouchAccessTimeRequest {

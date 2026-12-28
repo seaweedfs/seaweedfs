@@ -158,9 +158,11 @@ func WithMovedLink(ctx context.Context, oldPath util.FullPath) context.Context {
 type addedLinkKey struct{}
 
 // WithAddedLink marks the context of the write that stores another name for a
-// hard-linked file, which changes the file as little as a rename does.
-func WithAddedLink(ctx context.Context) context.Context {
-	return context.WithValue(ctx, addedLinkKey{}, true)
+// hard-linked file, which changes the file as little as a rename does. With
+// mustExist it fails with ErrPreconditionFailed once the file's last name is
+// gone, and its chunks with it.
+func WithAddedLink(ctx context.Context, mustExist bool) context.Context {
+	return context.WithValue(ctx, addedLinkKey{}, mustExist)
 }
 
 // keepLinkedFile gives entry, a name added to a hard-linked file or moved, the
@@ -169,7 +171,8 @@ func WithAddedLink(ctx context.Context) context.Context {
 // client has written through another name since.
 func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) error {
 	moved := ctx.Value(movedLinkKey{}) != nil
-	if !moved && ctx.Value(addedLinkKey{}) == nil {
+	mustExist, added := ctx.Value(addedLinkKey{}).(bool)
+	if !moved && !added {
 		return nil
 	}
 	if moved && entry.Remote != nil {
@@ -177,6 +180,9 @@ func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) 
 	}
 	value, err := fsw.KvGet(ctx, entry.HardLinkId)
 	if errors.Is(err, ErrKvNotFound) {
+		if mustExist {
+			return fmt.Errorf("%w: hard link %x of %s has no name left", filer_pb.ErrPreconditionFailed, entry.HardLinkId, entry.FullPath)
+		}
 		return nil
 	}
 	if err != nil {

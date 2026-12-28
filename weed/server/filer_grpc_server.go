@@ -460,7 +460,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		// Another name for a hard-linked file. Its record keeps the chunks it
 		// has, so of those sent none is folded and none is garbage. A caller
 		// that demands something of the entry it sends has that one stored.
-		ctx = filer.WithAddedLink(ctx)
+		ctx = filer.WithAddedLink(ctx, req.LinkMustExist)
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
 	}
@@ -2510,7 +2510,7 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
-	} else if len(req.ExpectedExtended) > 0 {
+	} else if len(req.ExpectedExtended) > 0 || req.IsDeleteData && !req.IsRecursive && fs.deletesAtOwner(ctx, fullpath) {
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
 		}
