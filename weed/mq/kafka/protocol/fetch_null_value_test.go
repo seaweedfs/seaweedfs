@@ -25,6 +25,8 @@ func (h *recordValueHandler) ProduceRecordValue(_ context.Context, _ string, _ i
 	return 0, nil
 }
 
+func (h *recordValueHandler) GetBrokerAddresses() []string { return nil }
+
 // Protobuf of the client's own can parse as a record with an unset value: here a message whose
 // first field is a message with a string. A topic without a schema keeps its bytes.
 func TestFetchKeepsProtobufThatParsesAsARecord(t *testing.T) {
