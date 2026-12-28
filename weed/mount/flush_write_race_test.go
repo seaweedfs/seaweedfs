@@ -15,8 +15,8 @@ import (
 )
 
 // A FLUSH from another fd of the open file uploads its pages, then a WRITE
-// lands before it commits. The commit carries the new size but not the
-// write's chunk, so the next flush must still publish that chunk.
+// lands before it commits. The commit carries neither the new size nor the
+// write's chunk, so the next flush must still publish them.
 func TestFlushRacingWriteKeepsHandleDirty(t *testing.T) {
 	base := attributeAppendEntry(1)
 	base.CommitTsNs = 100
@@ -58,6 +58,12 @@ func TestFlushRacingWriteKeepsHandleDirty(t *testing.T) {
 	if code := <-racing; code != fuse.OK {
 		t.Fatalf("racing flush: %v", code)
 	}
+	peer.mu.Lock()
+	before := append(bytes.Repeat([]byte{'O'}, 256), bytes.Repeat([]byte{'A'}, 256)...)
+	if got := g6StoredBytes(t, peer); !bytes.Equal(got, before) {
+		t.Errorf("after the racing flush: size %d chunks %v, want it to end before the racing write", peer.entry.Attributes.FileSize, peer.entry.Chunks)
+	}
+	peer.mu.Unlock()
 	if code := flush(); code != fuse.OK {
 		t.Fatalf("owner flush: %v", code)
 	}

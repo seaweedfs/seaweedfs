@@ -121,6 +121,23 @@ func TestEvaluateAction_ExpiredObjectDeleteMarker(t *testing.T) {
 	}
 }
 
+func TestEvaluateAction_ExpirationDaysRemovesExpiredDeleteMarker(t *testing.T) {
+	rule := &Rule{Status: StatusEnabled, ExpirationDays: 30}
+	mod := mustTime(t, "2024-01-01T00:00:00Z")
+	info := &ObjectInfo{Key: "a", IsLatest: true, IsDeleteMarker: true, NumVersions: 1, ModTime: mod}
+
+	if got := EvaluateAction(rule, ActionKindExpirationDays, info, mod.Add(DaysToDuration(30))); got.Action != ActionExpireDeleteMarker {
+		t.Fatalf("sole marker old enough, got %v", got)
+	}
+	if got := EvaluateAction(rule, ActionKindExpirationDays, info, mod.Add(DaysToDuration(29))); got.Action != ActionNone {
+		t.Fatalf("sole marker too young, got %v", got)
+	}
+	info.NumVersions = 2
+	if got := EvaluateAction(rule, ActionKindExpirationDays, info, mod.Add(DaysToDuration(30))); got.Action != ActionNone {
+		t.Fatalf("marker over other versions, got %v", got)
+	}
+}
+
 func TestEvaluateAction_NoncurrentDeleteMarkerExpiresViaNoncurrentDays(t *testing.T) {
 	// A non-current delete marker is just a version. NoncurrentVersionExpirationDays
 	// must apply to it.

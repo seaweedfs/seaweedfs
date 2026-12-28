@@ -1052,6 +1052,30 @@ func TestDetection_HeterogeneousCapacity(t *testing.T) {
 	t.Logf("First balance task: move from %s (correct: highest utilization)", firstSource)
 }
 
+// TestDetection_EqualCountsOnUnequalServers verifies that two servers with the
+// same number of volumes are still balanced when one is far smaller: 10 of 20
+// slots is 50% full, 10 of 100 is 10%.
+func TestDetection_EqualCountsOnUnequalServers(t *testing.T) {
+	servers := []serverSpec{
+		{id: "small", diskType: "hdd", dc: "dc1", rack: "rack1", maxVolumes: 20},
+		{id: "large", diskType: "hdd", dc: "dc1", rack: "rack1", maxVolumes: 100},
+	}
+	metrics := append(makeVolumes("small", "hdd", "dc1", "rack1", "", 1, 10),
+		makeVolumes("large", "hdd", "dc1", "rack1", "", 100, 10)...)
+	at := buildTopology(servers, metrics)
+
+	tasks, _, err := Detection(metrics, &types.ClusterInfo{ActiveTopology: at}, defaultConf(), 0)
+	if err != nil {
+		t.Fatalf("Detection failed: %v", err)
+	}
+
+	// Moving a seventh volume would leave the large server fuller than the small one.
+	counts := computeEffectiveCounts(servers, metrics, tasks)
+	if counts["small"] != 4 || counts["large"] != 16 {
+		t.Errorf("want 4 volumes on small and 16 on large, got %d and %d after %d moves", counts["small"], counts["large"], len(tasks))
+	}
+}
+
 // TestDetection_ZeroVolumeServerIncludedInBalance verifies that a server
 // with zero volumes (seeded from topology with a matching disk type) is
 // correctly included in the balance calculation and receives moves to

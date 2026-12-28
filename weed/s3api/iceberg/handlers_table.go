@@ -96,6 +96,10 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(listResp.Tables) == 0 && s.refuseMissingNamespace(w, r, bucketName, namespace) {
+		return
+	}
+
 	// Convert to Iceberg format
 	identifiers := make([]TableIdentifier, 0, len(listResp.Tables))
 	for _, t := range listResp.Tables {

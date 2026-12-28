@@ -2285,7 +2285,7 @@ fn with_headroom(estimate: u64) -> u64 {
 }
 
 /// Whether two directories draw on the same free-space pool; in doubt, yes.
-fn same_filesystem(a: &str, b: &str) -> bool {
+pub(super) fn same_filesystem(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }

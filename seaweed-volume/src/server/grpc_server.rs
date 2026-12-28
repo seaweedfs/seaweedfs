@@ -3799,6 +3799,7 @@ impl VolumeServer for VolumeGrpcService {
             }
         };
 
+        let mut record = crate::metrics::EcRebuildRecord::start();
         let rebuild_dir = loc_infos[rebuild_loc_idx].dir.clone();
         let rebuild_idx_dir = loc_infos[rebuild_loc_idx].idx_dir.clone();
 
@@ -4179,6 +4180,7 @@ impl VolumeServer for VolumeGrpcService {
             }
         }
 
+        record.succeeded();
         Ok(Response::new(
             volume_server_pb::VolumeEcShardsRebuildResponse {
                 rebuilt_shard_ids: rebuilt,

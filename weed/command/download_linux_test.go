@@ -30,7 +30,7 @@ func TestDownloadToFilePreservesACL(t *testing.T) {
 		return buf[:n]
 	}
 	want := readACL()
-	require.NoError(t, saveDownload(target, func(f *os.File) error {
+	require.NoError(t, saveDownload(dir, "file", "file", func(f *os.File) error {
 		_, err := f.WriteString("download")
 		return err
 	}))
@@ -39,11 +39,12 @@ func TestDownloadToFilePreservesACL(t *testing.T) {
 }
 
 func TestDownloadToFilePreservesStickyBit(t *testing.T) {
-	target := filepath.Join(t.TempDir(), "file")
+	dir := t.TempDir()
+	target := filepath.Join(dir, "file")
 	require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
 	mode := os.ModeSticky | 0600
 	require.NoError(t, os.Chmod(target, mode))
-	require.NoError(t, saveDownload(target, func(f *os.File) error {
+	require.NoError(t, saveDownload(dir, "file", "file", func(f *os.File) error {
 		_, err := f.WriteString("download")
 		return err
 	}))
@@ -60,7 +61,7 @@ func TestDownloadToFileConcurrentChange(t *testing.T) {
 			require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
 
 			want := "original"
-			err := saveDownload(target, func(f *os.File) error {
+			err := saveDownload(dir, "file", "file", func(f *os.File) error {
 				if change == "replace" {
 					want = "newer"
 					next := filepath.Join(dir, "next")
@@ -85,7 +86,7 @@ func TestDownloadToFileConcurrentChange(t *testing.T) {
 
 func TestDownloadToFileInterrupted(t *testing.T) {
 	if dir := os.Getenv("DOWNLOAD_INTERRUPT_DIR"); dir != "" {
-		err := saveDownload(filepath.Join(dir, "file"), func(f *os.File) error {
+		err := saveDownload(dir, "file", "file", func(f *os.File) error {
 			if _, err := f.WriteString("partial"); err != nil {
 				return err
 			}
@@ -108,7 +109,10 @@ func TestRemoveStagedDownloadKeepsFileItCannotRemove(t *testing.T) {
 		t.Skip("root removes files from a read-only directory")
 	}
 	dir := t.TempDir()
-	f, err := createStagedDownload(dir, 0600)
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	f, err := createStagedDownload(root, ".download-test", 0600)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	staged := func() bool {

@@ -55,8 +55,8 @@ func fetchRecordSizes(t *testing.T, recordSize int, maxBytes uint32) []int {
 	pos := 4 + 4 + 2 + len("events") + 4
 	var sizes []int
 	for range 2 {
-		// partition id, error code, high water mark, last stable offset, log start offset, aborted transactions
-		pos += 4 + 2 + 8 + 8 + 8 + 4
+		// partition id, error code, high water mark, last stable offset, aborted transactions
+		pos += 4 + 2 + 8 + 8 + 4
 		if len(resp) < pos+4 {
 			t.Fatalf("short fetch response: %d bytes", len(resp))
 		}

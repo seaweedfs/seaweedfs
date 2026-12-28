@@ -262,7 +262,7 @@ func TestCircuitBreakerShell(t *testing.T) {
 	originalLoadConfig := LoadConfig
 	t.Cleanup(func() { LoadConfig = originalLoadConfig })
 	LoadConfig = func(commandEnv *CommandEnv, dir string, file string, buf *bytes.Buffer) error {
-		_, err := buf.Write(writeBuf.Bytes())
+		_, err := buf.Write(withoutSimulationNote(writeBuf.Bytes()))
 		if err != nil {
 			return err
 		}
@@ -279,7 +279,7 @@ func TestCircuitBreakerShell(t *testing.T) {
 		// Compare as configs: the command writes default fields such as
 		// "enabled": false that the expected JSON leaves out.
 		actual := &s3_pb.S3CircuitBreakerConfig{}
-		if err := filer.ParseS3ConfigurationFromBytes(writeBuf.Bytes(), actual); err != nil {
+		if err := filer.ParseS3ConfigurationFromBytes(withoutSimulationNote(writeBuf.Bytes()), actual); err != nil {
 			t.Fatalf("case %d %v: parse output: %v", i, tc.args, err)
 		}
 		// Strict parsing, so a misspelled field in the expected JSON fails.
@@ -289,6 +289,35 @@ func TestCircuitBreakerShell(t *testing.T) {
 		}
 		if !proto.Equal(actual, expect) {
 			t.Fatalf("case %d %v:\ngot  %v\nwant %v", i, tc.args, actual, expect)
+		}
+	}
+}
+
+// withoutSimulationNote cuts off the note printed after the configuration.
+func withoutSimulationNote(out []byte) []byte {
+	config, _, _ := bytes.Cut(out, []byte("Running in simulation mode."))
+	return config
+}
+
+func TestCircuitBreakerShellSaysWhenNothingIsSaved(t *testing.T) {
+	originalLoadConfig := LoadConfig
+	t.Cleanup(func() { LoadConfig = originalLoadConfig })
+	LoadConfig = func(*CommandEnv, string, string, *bytes.Buffer) error { return nil }
+
+	for _, tt := range []struct {
+		args string
+		note bool
+	}{
+		{"-global -type Count -actions Read -values 1", true},
+		{"-global -delete", true},
+		{"", false},
+	} {
+		var out bytes.Buffer
+		if err := (&commandS3CircuitBreaker{}).Do(strings.Fields(tt.args), nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(out.String(), "Running in simulation mode"); got != tt.note {
+			t.Errorf("%q: simulation note printed %v, want %v", tt.args, got, tt.note)
 		}
 	}
 }
@@ -348,7 +377,7 @@ func TestCircuitBreakerShellDeleteActions(t *testing.T) {
 				t.Fatal(err)
 			}
 			actual, expect := &s3_pb.S3CircuitBreakerConfig{}, &s3_pb.S3CircuitBreakerConfig{}
-			if err := filer.ParseS3ConfigurationFromBytes(out.Bytes(), actual); err != nil {
+			if err := filer.ParseS3ConfigurationFromBytes(withoutSimulationNote(out.Bytes()), actual); err != nil {
 				t.Fatalf("parse output: %v", err)
 			}
 			if err := protojson.Unmarshal([]byte(tt.result), expect); err != nil {

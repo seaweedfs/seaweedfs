@@ -25,7 +25,7 @@ func TestConcurrentCreateWithoutDLM(t *testing.T) {
 		t.Skip("skipping FUSE integration test in short mode")
 	}
 
-	cluster := startTestCluster(t, false)
+	cluster := startTestCluster(t)
 	t.Cleanup(cluster.Stop)
 
 	wantA := bytes.Repeat([]byte("A"), 4096)

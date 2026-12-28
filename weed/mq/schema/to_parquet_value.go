@@ -2,18 +2,28 @@ package schema
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 
 	parquet "github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
-func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value) (err error) {
+func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool) (err error) {
 	switch fieldType.Kind.(type) {
 	case *schema_pb.Type_ScalarType:
-		// If value is missing, write NULL at the correct column to keep rows aligned
+		// a union's value is stored as a record of its one branch, and the column holds the value
+		if branches := fieldValue.GetRecordValue().GetFields(); len(branches) == 1 {
+			for _, value := range branches {
+				fieldValue = value
+			}
+		}
 		if fieldValue == nil || fieldValue.Kind == nil {
-			rowBuilder.Add(levels.startColumnIndex, parquet.NullValue())
+			// RowBuilder.Add gives any value the column's definition level, so a NULL added to an
+			// optional column reads back as 0 or ""; one left out reads back as NULL
+			if !optional {
+				rowBuilder.Add(levels.startColumnIndex, parquet.NullValue())
+			}
 			return nil
 		}
 		var parquetValue parquet.Value
@@ -40,7 +50,8 @@ func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, 
 
 		elementType := fieldType.GetListType().ElementType
 		for _, value := range fieldValue.GetListValue().Values {
-			if err = rowBuilderVisit(rowBuilder, elementType, levels, value); err != nil {
+			// elements keep their places
+			if err = rowBuilderVisit(rowBuilder, elementType, levels, value, false); err != nil {
 				return
 			}
 		}
@@ -49,27 +60,28 @@ func rowBuilderVisit(rowBuilder *parquet.RowBuilder, fieldType *schema_pb.Type, 
 }
 
 func AddRecordValue(rowBuilder *parquet.RowBuilder, recordType *schema_pb.RecordType, parquetLevels *ParquetLevels, recordValue *schema_pb.RecordValue) error {
-	visitor := func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value) (err error) {
-		return rowBuilderVisit(rowBuilder, fieldType, levels, fieldValue)
+	visitor := func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool) (err error) {
+		return rowBuilderVisit(rowBuilder, fieldType, levels, fieldValue, optional)
 	}
 	fieldType := &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: recordType}}
 	fieldValue := &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: recordValue}}
-	return doVisitValue(fieldType, parquetLevels, fieldValue, visitor)
+	return doVisitValue(fieldType, parquetLevels, fieldValue, false, visitor)
 }
 
 // typeValueVisitor is a function that is called for each value in a schema_pb.Value
 // Find the column index.
 // intended to be used in RowBuilder.Add(columnIndex, value)
-type typeValueVisitor func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value) (err error)
+type typeValueVisitor func(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool) (err error)
 
 // endIndex is exclusive
 // same logic as RowBuilder.configure in row_builder.go
-func doVisitValue(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, visitor typeValueVisitor) (err error) {
+// optional tells whether the field or one around it may hold NULL
+func doVisitValue(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *schema_pb.Value, optional bool, visitor typeValueVisitor) (err error) {
 	switch fieldType.Kind.(type) {
 	case *schema_pb.Type_ScalarType:
-		return visitor(fieldType, levels, fieldValue)
+		return visitor(fieldType, levels, fieldValue, optional)
 	case *schema_pb.Type_ListType:
-		return visitor(fieldType, levels, fieldValue)
+		return visitor(fieldType, levels, fieldValue, optional)
 	case *schema_pb.Type_RecordType:
 		for _, field := range fieldType.GetRecordType().Fields {
 			var fv *schema_pb.Value
@@ -82,7 +94,7 @@ func doVisitValue(fieldType *schema_pb.Type, levels *ParquetLevels, fieldValue *
 				}
 			}
 			fieldLevels := levels.levels[field.Name]
-			err = doVisitValue(field.Type, fieldLevels, fv, visitor)
+			err = doVisitValue(field.Type, fieldLevels, fv, optional || !field.IsRequired, visitor)
 			if err != nil {
 				return
 			}
@@ -171,7 +183,8 @@ func toParquetValue(value *schema_pb.Value) (parquet.Value, error) {
 	}
 }
 
-// toParquetValueForType coerces a schema_pb.Value into a parquet.Value that matches the declared field type.
+// toParquetValueForType coerces a schema_pb.Value into a parquet.Value that matches the declared field type,
+// and fails where the column cannot hold the value: compaction drops the logs it converts.
 func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (parquet.Value, error) {
 	switch t := fieldType.Kind.(type) {
 	case *schema_pb.Type_ScalarType:
@@ -184,9 +197,6 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 				if b, err := strconv.ParseBool(v.StringValue); err == nil {
 					return parquet.BooleanValue(b), nil
 				}
-				return parquet.BooleanValue(false), nil
-			default:
-				return parquet.BooleanValue(false), nil
 			}
 
 		case schema_pb.ScalarType_INT32:
@@ -194,16 +204,17 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			case *schema_pb.Value_Int32Value:
 				return parquet.Int32Value(v.Int32Value), nil
 			case *schema_pb.Value_Int64Value:
-				return parquet.Int32Value(int32(v.Int64Value)), nil
+				if i := int32(v.Int64Value); int64(i) == v.Int64Value {
+					return parquet.Int32Value(i), nil
+				}
 			case *schema_pb.Value_DoubleValue:
-				return parquet.Int32Value(int32(v.DoubleValue)), nil
+				if i := int32(v.DoubleValue); float64(i) == v.DoubleValue {
+					return parquet.Int32Value(i), nil
+				}
 			case *schema_pb.Value_StringValue:
 				if i, err := strconv.ParseInt(v.StringValue, 10, 32); err == nil {
 					return parquet.Int32Value(int32(i)), nil
 				}
-				return parquet.Int32Value(0), nil
-			default:
-				return parquet.Int32Value(0), nil
 			}
 
 		case schema_pb.ScalarType_INT64:
@@ -213,14 +224,14 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			case *schema_pb.Value_Int32Value:
 				return parquet.Int64Value(int64(v.Int32Value)), nil
 			case *schema_pb.Value_DoubleValue:
-				return parquet.Int64Value(int64(v.DoubleValue)), nil
+				// 2^63 converts back to itself where the conversion saturates
+				if i := int64(v.DoubleValue); float64(i) == v.DoubleValue && v.DoubleValue < math.MaxInt64 {
+					return parquet.Int64Value(i), nil
+				}
 			case *schema_pb.Value_StringValue:
 				if i, err := strconv.ParseInt(v.StringValue, 10, 64); err == nil {
 					return parquet.Int64Value(i), nil
 				}
-				return parquet.Int64Value(0), nil
-			default:
-				return parquet.Int64Value(0), nil
 			}
 
 		case schema_pb.ScalarType_FLOAT:
@@ -228,22 +239,26 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			case *schema_pb.Value_FloatValue:
 				return parquet.FloatValue(v.FloatValue), nil
 			case *schema_pb.Value_DoubleValue:
-				return parquet.FloatValue(float32(v.DoubleValue)), nil
+				// rounded as the column asks: SQL and JSON schema give every number as a double
+				if f := float32(v.DoubleValue); !math.IsInf(float64(f), 0) || math.IsInf(v.DoubleValue, 0) {
+					return parquet.FloatValue(f), nil
+				}
+			case *schema_pb.Value_Int32Value:
+				return parquet.FloatValue(float32(v.Int32Value)), nil
 			case *schema_pb.Value_Int64Value:
 				return parquet.FloatValue(float32(v.Int64Value)), nil
 			case *schema_pb.Value_StringValue:
 				if f, err := strconv.ParseFloat(v.StringValue, 32); err == nil {
 					return parquet.FloatValue(float32(f)), nil
 				}
-				return parquet.FloatValue(0), nil
-			default:
-				return parquet.FloatValue(0), nil
 			}
 
 		case schema_pb.ScalarType_DOUBLE:
 			switch v := value.Kind.(type) {
 			case *schema_pb.Value_DoubleValue:
 				return parquet.DoubleValue(v.DoubleValue), nil
+			case *schema_pb.Value_FloatValue:
+				return parquet.DoubleValue(float64(v.FloatValue)), nil
 			case *schema_pb.Value_Int64Value:
 				return parquet.DoubleValue(float64(v.Int64Value)), nil
 			case *schema_pb.Value_Int32Value:
@@ -252,9 +267,6 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 				if f, err := strconv.ParseFloat(v.StringValue, 64); err == nil {
 					return parquet.DoubleValue(f), nil
 				}
-				return parquet.DoubleValue(0), nil
-			default:
-				return parquet.DoubleValue(0), nil
 			}
 
 		case schema_pb.ScalarType_BYTES:
@@ -280,8 +292,6 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 					return parquet.ByteArrayValue([]byte("true")), nil
 				}
 				return parquet.ByteArrayValue([]byte("false")), nil
-			default:
-				return parquet.ByteArrayValue([]byte{}), nil
 			}
 
 		case schema_pb.ScalarType_STRING:
@@ -291,21 +301,21 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 				return parquet.ByteArrayValue([]byte(v.StringValue)), nil
 			default:
 				// Fallback through bytes coercion
-				b, _ := toParquetValueForType(&schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_BYTES}}, value)
-				return b, nil
+				if b, err := toParquetValueForType(&schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_BYTES}}, value); err == nil {
+					return b, nil
+				}
 			}
 
 		case schema_pb.ScalarType_TIMESTAMP:
 			switch v := value.Kind.(type) {
 			case *schema_pb.Value_Int64Value:
 				return parquet.Int64Value(v.Int64Value), nil
+			case *schema_pb.Value_TimestampValue:
+				return toParquetValue(value)
 			case *schema_pb.Value_StringValue:
 				if i, err := strconv.ParseInt(v.StringValue, 10, 64); err == nil {
 					return parquet.Int64Value(i), nil
 				}
-				return parquet.Int64Value(0), nil
-			default:
-				return parquet.Int64Value(0), nil
 			}
 
 		case schema_pb.ScalarType_DATE:
@@ -313,33 +323,39 @@ func toParquetValueForType(fieldType *schema_pb.Type, value *schema_pb.Value) (p
 			case *schema_pb.Value_Int32Value:
 				return parquet.Int32Value(v.Int32Value), nil
 			case *schema_pb.Value_Int64Value:
-				return parquet.Int32Value(int32(v.Int64Value)), nil
+				if i := int32(v.Int64Value); int64(i) == v.Int64Value {
+					return parquet.Int32Value(i), nil
+				}
+			case *schema_pb.Value_DateValue:
+				return toParquetValue(value)
 			case *schema_pb.Value_StringValue:
 				if i, err := strconv.ParseInt(v.StringValue, 10, 32); err == nil {
 					return parquet.Int32Value(int32(i)), nil
 				}
-				return parquet.Int32Value(0), nil
-			default:
-				return parquet.Int32Value(0), nil
 			}
 
 		case schema_pb.ScalarType_DECIMAL:
-			// Reuse existing conversion path (FixedLenByteArray 16)
-			return toParquetValue(value)
+			// refused whole: the column is decimal(38,18), read back with that precision and scale, and
+			// a value is neither rescaled nor sign-extended into it
 
 		case schema_pb.ScalarType_TIME:
 			switch v := value.Kind.(type) {
 			case *schema_pb.Value_Int64Value:
 				return parquet.Int64Value(v.Int64Value), nil
+			case *schema_pb.Value_Int32Value:
+				return parquet.Int64Value(int64(v.Int32Value)), nil
+			case *schema_pb.Value_TimeValue:
+				return toParquetValue(value)
 			case *schema_pb.Value_StringValue:
 				if i, err := strconv.ParseInt(v.StringValue, 10, 64); err == nil {
 					return parquet.Int64Value(i), nil
 				}
-				return parquet.Int64Value(0), nil
-			default:
-				return parquet.Int64Value(0), nil
 			}
+
+		default:
+			return toParquetValue(value)
 		}
+		return parquet.NullValue(), fmt.Errorf("%T does not fit column type %s", value.Kind, t.ScalarType)
 	}
 	// Fallback to generic conversion
 	return toParquetValue(value)

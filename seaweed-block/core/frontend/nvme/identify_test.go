@@ -431,8 +431,7 @@ func TestT2Batch11a_IOQueue_RejectsAdminOpcode(t *testing.T) {
 // -------- CNTLID registry lifecycle --------
 
 // IO Connect citing an unknown CNTLID must be rejected with
-// ConnectInvalidHost (SC=0x82), distinct from wrong-SubNQN
-// (SC=0x80 — ConnectInvalidParameters).
+// Connect Invalid Parameters (SC=0x82).
 func TestT2Batch11a_IOConnect_UnknownCNTLID_Rejected(t *testing.T) {
 	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
 	prov := testback.NewStaticProvider(rec)
@@ -477,9 +476,9 @@ func TestT2Batch11a_IOConnect_UnknownCNTLID_Rejected(t *testing.T) {
 	}
 	sct := (resp.Status >> 9) & 0x7
 	sc := (resp.Status >> 1) & 0xff
-	// ConnectInvalidHost = SCT 1 (CommandSpecific) / SC 0x82.
+	// Connect Invalid Parameters = SCT 1 (CommandSpecific) / SC 0x82.
 	if sct != 1 || sc != 0x82 {
-		t.Fatalf("unknown-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (ConnectInvalidHost)",
+		t.Fatalf("unknown-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (Connect Invalid Parameters)",
 			resp.Status, sct, sc)
 	}
 }
@@ -569,8 +568,8 @@ func TestT2Batch11a_AdminConnect_PresetCNTLID_Rejected(t *testing.T) {
 	}
 	sct := (resp.Status >> 9) & 0x7
 	sc := (resp.Status >> 1) & 0xff
-	if sct != 1 || sc != 0x80 {
-		t.Fatalf("admin-preset-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x80 (ConnectInvalidParameters)",
+	if sct != 1 || sc != 0x82 {
+		t.Fatalf("admin-preset-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (Connect Invalid Parameters)",
 			resp.Status, sct, sc)
 	}
 }

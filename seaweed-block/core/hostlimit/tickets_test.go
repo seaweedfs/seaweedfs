@@ -392,13 +392,7 @@ func holdGuard(t *testing.T, dir string) (release func()) {
 	if err := tryLock(f); err != nil {
 		t.Fatal(err)
 	}
-	var once bool
-	release = func() {
-		if !once {
-			once = true
-			_ = f.Close()
-		}
-	}
+	release = sync.OnceFunc(func() { _ = f.Close() })
 	t.Cleanup(release)
 	return release
 }

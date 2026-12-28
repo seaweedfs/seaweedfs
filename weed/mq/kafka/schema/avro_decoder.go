@@ -2,8 +2,11 @@ package schema
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/linkedin/goavro/v2"
@@ -17,7 +20,7 @@ type AvroDecoder struct {
 
 // NewAvroDecoder creates a new Avro decoder from a schema string
 func NewAvroDecoder(schemaStr string) (*AvroDecoder, error) {
-	codec, err := goavro.NewCodec(schemaStr)
+	codec, err := goavro.NewCodec(withoutTimeLogicalTypes(schemaStr))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Avro codec: %w", err)
 	}
@@ -37,11 +40,14 @@ func (ad *AvroDecoder) Decode(data []byte) (map[string]interface{}, error) {
 	// Convert to map[string]interface{} for easier processing
 	result, ok := native.(map[string]interface{})
 	if !ok {
-		return nil, fmt.Errorf("expected Avro record, got %T", native)
+		return nil, fmt.Errorf("%w, got %T", ErrNotRecord, native)
 	}
 
 	return result, nil
 }
+
+// ErrNotRecord is a value of a schema such as "long" or "string", which has no fields
+var ErrNotRecord = errors.New("expected Avro record")
 
 // DecodeToRecordValue decodes Avro data directly to SeaweedMQ RecordValue
 func (ad *AvroDecoder) DecodeToRecordValue(data []byte) (*schema_pb.RecordValue, error) {
@@ -75,10 +81,7 @@ func MapToRecordValue(m map[string]interface{}) *schema_pb.RecordValue {
 // goValueToSchemaValue converts a Go value to a SeaweedMQ Value
 func goValueToSchemaValue(value interface{}) *schema_pb.Value {
 	if value == nil {
-		// For null values, use an empty string as default
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: ""},
-		}
+		return &schema_pb.Value{} // unset: a null
 	}
 
 	switch v := value.(type) {
@@ -334,9 +337,11 @@ func convertAvroFieldToSeaweedMQ(avroField map[string]interface{}, fieldIndex in
 		return nil, fmt.Errorf("failed to convert field type for %s: %w", name, err)
 	}
 
-	// Check if field has a default value (indicates it's optional)
+	// A default makes a field optional, and so does a union with null: compaction writes a null into
+	// a required column as 0 or ""
 	_, hasDefault := avroField["default"]
-	isRequired := !hasDefault
+	union, _ := avroField["type"].([]interface{})
+	isRequired := !hasDefault && !slices.Contains(union, any("null"))
 
 	return &schema_pb.Field{
 		Name:       name,
@@ -495,7 +500,9 @@ func convertAvroComplexTypeWithRepeated(avroType map[string]interface{}) (*schem
 		}, false, nil
 
 	default:
-		return nil, false, fmt.Errorf("unsupported complex Avro type: %s", typeStr)
+		// a primitive written as an object, such as {"type": "long"}
+		fieldType, err := convertAvroSimpleType(typeStr)
+		return fieldType, false, err
 	}
 }
 
@@ -582,6 +589,42 @@ func convertAvroUnionType(unionTypes []interface{}) (*schema_pb.Type, error) {
 	}, nil
 }
 
+// withoutTimeLogicalTypes drops the date and time logical types from a schema, so their values
+// stay the integers on the wire: that is what re-encodes to the same bytes and what the int and
+// long columns of the topic schema hold.
+func withoutTimeLogicalTypes(schemaStr string) string {
+	decoder := json.NewDecoder(strings.NewReader(schemaStr))
+	decoder.UseNumber()
+	var schema interface{}
+	if err := decoder.Decode(&schema); err != nil {
+		return schemaStr // goavro says what is wrong with it
+	}
+	var strip func(node interface{})
+	strip = func(node interface{}) {
+		switch n := node.(type) {
+		case map[string]interface{}:
+			if logicalType, found := n["logicalType"]; found && logicalType != "decimal" {
+				delete(n, "logicalType")
+			}
+			for key, child := range n {
+				if key != "default" {
+					strip(child)
+				}
+			}
+		case []interface{}:
+			for _, child := range n {
+				strip(child)
+			}
+		}
+	}
+	strip(schema)
+	stripped, err := json.Marshal(schema)
+	if err != nil {
+		return schemaStr
+	}
+	return string(stripped)
+}
+
 // InferRecordTypeFromMap infers a RecordType from a decoded map
 // This is useful when we don't have the original Avro schema
 func InferRecordTypeFromMap(m map[string]interface{}) *schema_pb.RecordType {
@@ -600,7 +643,7 @@ func InferRecordTypeFromMap(m map[string]interface{}) *schema_pb.RecordType {
 		}
 
 		// Check if it's an array
-		if reflect.TypeOf(value).Kind() == reflect.Slice {
+		if value != nil && reflect.TypeOf(value).Kind() == reflect.Slice {
 			field.IsRepeated = true
 		}
 

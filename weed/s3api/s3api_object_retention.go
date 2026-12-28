@@ -682,7 +682,7 @@ func (s3a *S3ApiServer) enforceObjectLockOnEntry(entry *filer_pb.Entry, bucket, 
 		// Continue with retention check even if legal hold parsing fails
 	}
 
-	// If object is under legal hold, it cannot be deleted or modified (including delete marker creation)
+	// If object is under legal hold, it cannot be deleted or modified
 	if legalHoldActive {
 		return ErrObjectUnderLegalHold
 	}

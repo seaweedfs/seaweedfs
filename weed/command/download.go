@@ -92,19 +92,23 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	if lookupError != nil {
 		return lookupError
 	}
-	filename, _, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
+	filename, header, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
 	if err != nil {
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	// the name comes from the server: keep the file in saveDir
-	filename = filepath.Base(filename)
-	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
+	// Only the legacy filename= marker identifies a chunk list. The decoded
+	// output name may be empty or come from filename* instead.
+	_, legacyName, _ := strings.Cut(header.Get("Content-Disposition"), "filename=")
+	legacyBase := filepath.Base(strings.Trim(legacyName, `"`))
+	isFileList := strings.HasSuffix(legacyBase, "-list")
+	if isFileList {
+		filename = strings.TrimSuffix(filename, "-list")
+	}
+	if !filepath.IsLocal(filename) || filename == "." {
 		filename = fileId
 	}
-	// Older uploads use a -list file containing newline-separated part IDs.
-	filename, isFileList := strings.CutSuffix(filename, "-list")
-	return saveDownload(filepath.Join(saveDir, filename), func(f *os.File) error {
+	return saveDownload(saveDir, filename, fileId, func(f *os.File) error {
 		if !isFileList {
 			_, err := io.Copy(f, rc.Body)
 			return err
@@ -126,40 +130,34 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	})
 }
 
-func saveDownload(target string, write func(*os.File) error) error {
-	info, err := os.Lstat(target)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		target, err = filepath.EvalSymlinks(target)
-		if err != nil {
-			return err
-		}
-		info, err = os.Stat(target)
-		if err != nil {
-			return err
-		}
-	}
+type downloadTarget struct {
+	name       string
+	info       os.FileInfo // nil for a new file, as is current
+	current    *os.File
+	stagedName string
+	staged     *os.File
+}
 
-	// New downloads use the process umask. Restore existing permissions after writing.
-	mode := os.ModePerm
-	if info != nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("download target %s is not a regular file", target)
-		}
-		mode = 0600
-	}
-
-	f, err := createStagedDownload(filepath.Dir(target), mode)
+// saveDownload writes to fallback when name cannot be opened in saveDir.
+func saveDownload(saveDir, name, fallback string, write func(*os.File) error) error {
+	root, err := os.OpenRoot(filepath.Clean(saveDir))
 	if err != nil {
 		return err
 	}
+	defer root.Close()
+	target, err := openDownloadTarget(root, name)
+	if err != nil && name != fallback {
+		target, err = openDownloadTarget(root, fallback)
+	}
+	if err != nil {
+		return err
+	}
+	f := target.staged
 	defer removeStagedDownload(f)
-	if info == nil {
+	if target.info == nil {
 		err = write(f)
 	} else {
-		err = writeReplacement(target, info, f, write)
+		err = writeReplacement(target.current, target.info, f, write)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -168,19 +166,74 @@ func saveDownload(target string, write func(*os.File) error) error {
 		return err
 	}
 	// Check again after the transfer. Rename itself is not a compare-and-swap.
-	latest, err := os.Lstat(target)
+	latest, err := root.Lstat(target.name)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if !sameDownloadTarget(info, latest) {
-		return fmt.Errorf("download target %s changed during download", target)
+	if !sameDownloadTarget(target.info, latest) {
+		return fmt.Errorf("download target %s changed during download", target.name)
 	}
-	return os.Rename(f.Name(), target)
+	return root.Rename(target.stagedName, target.name)
+}
+
+func openDownloadTarget(root *os.Root, name string) (*downloadTarget, error) {
+	name, info, err := resolveDownloadTarget(root, name)
+	if err != nil {
+		return nil, err
+	}
+	target := &downloadTarget{name: name, info: info}
+	// New downloads use the process umask. Restore existing permissions after writing.
+	mode := os.ModePerm
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("download target %s is not a regular file", name)
+		}
+		mode = 0600
+		// Rename only checks directory permissions. Check the file without truncating it.
+		if target.current, err = root.OpenFile(name, os.O_WRONLY, 0); err != nil {
+			return nil, err
+		}
+	}
+	dir, _ := filepath.Split(name)
+	target.stagedName = dir + ".download-" + rand.Text()
+	if target.staged, err = createStagedDownload(root, target.stagedName, mode); err != nil {
+		if target.current != nil {
+			target.current.Close()
+		}
+		return nil, err
+	}
+	return target, nil
+}
+
+// resolveDownloadTarget follows links, so that the rename replaces the file
+// and not the link to it.
+func resolveDownloadTarget(root *os.Root, name string) (string, os.FileInfo, error) {
+	for range 40 {
+		info, err := root.Lstat(name)
+		if os.IsNotExist(err) {
+			return name, nil, nil
+		}
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return name, info, err
+		}
+		// This fails for a link that dangles, loops or leaves the root.
+		if _, err = root.Stat(name); err != nil {
+			return "", nil, err
+		}
+		link, err := root.Readlink(name)
+		if err != nil {
+			return "", nil, err
+		}
+		// Not filepath.Join: a ".." must apply after links in dir are followed.
+		dir, _ := filepath.Split(name)
+		name = dir + link
+	}
+	return "", nil, fmt.Errorf("too many links at download target %s", name)
 }
 
 // An interrupt exits without running deferred calls. The hook keeps the lock,
 // so no new file is staged after it starts.
-func createStagedDownload(dir string, mode os.FileMode) (*os.File, error) {
+func createStagedDownload(root *os.Root, name string, mode os.FileMode) (*os.File, error) {
 	stagedDownloadHook.Do(func() {
 		grace.OnInterrupt(func() {
 			stagedDownloadsLock.Lock()
@@ -193,7 +246,7 @@ func createStagedDownload(dir string, mode os.FileMode) (*os.File, error) {
 	})
 	stagedDownloadsLock.Lock()
 	defer stagedDownloadsLock.Unlock()
-	f, err := os.OpenFile(filepath.Join(dir, ".download-"+rand.Text()), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err == nil {
 		stagedDownloads[f.Name()] = f
 	}
@@ -217,13 +270,8 @@ func sameDownloadTarget(before, after os.FileInfo) bool {
 		sameDownloadMetadata(before, after)
 }
 
-func writeReplacement(target string, info os.FileInfo, f *os.File, write func(*os.File) error) error {
-	// Rename only checks directory permissions. Check the file without truncating it.
-	current, err := os.OpenFile(target, os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	err = checkDownloadAccess(current, f)
+func writeReplacement(current *os.File, info os.FileInfo, f *os.File, write func(*os.File) error) error {
+	err := checkDownloadAccess(current, f)
 	if err == nil {
 		err = write(f)
 	}

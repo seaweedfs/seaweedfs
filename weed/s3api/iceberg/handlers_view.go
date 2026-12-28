@@ -59,6 +59,10 @@ func (s *Server) handleListViews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(listResp.Views) == 0 && s.refuseMissingNamespace(w, r, bucketName, namespace) {
+		return
+	}
+
 	identifiers := make([]TableIdentifier, 0, len(listResp.Views))
 	for _, v := range listResp.Views {
 		identifiers = append(identifiers, TableIdentifier{Namespace: namespace, Name: v.Name})

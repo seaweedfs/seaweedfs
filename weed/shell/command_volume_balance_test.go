@@ -745,6 +745,20 @@ func TestBalanceByDiskUsageDrainsAFullServerWithoutFreeSlots(t *testing.T) {
 	}
 }
 
+// A server in maintenance mode takes no volume, and its empty slots do not hold
+// the other servers below an even split.
+func TestBalanceMovesNothingToAServerInMaintenance(t *testing.T) {
+	maintenance := makeByteNode("maintenance", 10, 0, 0, nil)
+	maintenance.info.Maintenance = true
+	full := makeByteNode("full", 10, 0, 0, mkByteVolumes(1, 9, 95))
+	partial := makeByteNode("partial", 10, 0, 0, mkByteVolumes(101, 1, 95))
+
+	runBalance(t, &commandVolumeBalance{volumeSizeLimitMb: 100}, []*Node{maintenance, full, partial})
+
+	got := []int{volCount(maintenance), volCount(full), volCount(partial)}
+	assert.Equal(t, []int{0, 5, 5}, got, "volumes on maintenance, full, partial")
+}
+
 // makeByteNode builds a single-disk Node carrying physical disk bytes, for the
 // disk-fullness gate tests.
 func makeByteNode(id string, maxVolumeCount int64, totalBytes, freeBytes uint64, volumes []*master_pb.VolumeInformationMessage) *Node {

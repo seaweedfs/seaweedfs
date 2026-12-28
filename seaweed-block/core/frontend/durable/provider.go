@@ -496,6 +496,8 @@ type VolumeStatus struct {
 	WriteProfile          WriteProfileStatus                   // write-path counters since start
 	DataSync              *storage.DataSyncStatus              `json:",omitempty"` // data-file sync state, where the store has one
 	CheckpointPersistence *storage.CheckpointPersistenceStatus `json:",omitempty"` // checkpoint persistence state, where the store has one
+	// LocalWrites is whether the store can write its local files.
+	LocalWrites *storage.LocalWriteStatus `json:",omitempty"`
 	// Chunk is the chunk layer's state and cut counters; walstore-chunk
 	// volumes only.
 	Chunk *ChunkStatus

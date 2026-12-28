@@ -44,6 +44,7 @@ func (s *Snapshot) SnapshotID() uint64 { return s.id }
 type BucketIndex struct {
 	bucket     string
 	versioned  bool
+	objectLock bool
 	actionKeys []s3lifecycle.ActionKey
 }
 
@@ -69,6 +70,13 @@ func (a *CompiledAction) IsActive() bool {
 
 func (a *CompiledAction) markActive() {
 	a.engineState.Store(engineStateActive)
+}
+
+// WithKind returns a copy of the action that is dispatched as kind.
+func (a *CompiledAction) WithKind(kind s3lifecycle.ActionKind) *CompiledAction {
+	out := cloneAction(a, a.Mode, a.IsActive())
+	out.Key.ActionKind = kind
+	return out
 }
 
 // MarkActive mirrors the in-memory hint after a durable bootstrap_complete

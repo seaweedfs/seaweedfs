@@ -658,11 +658,22 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 
 	var namespaces []NamespaceSummary
 
+	// Stores refuse some bytes in a listing prefix, such as NUL, so only a
+	// prefix of namespace-name characters narrows the filer listing. The loop
+	// below matches any prefix itself.
+	filerPrefix := req.Prefix
+	if strings.ContainsFunc(filerPrefix, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.')
+	}) {
+		filerPrefix = ""
+	}
+
 	lastFileName := req.ContinuationToken
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		for len(namespaces) < maxNamespaces {
 			resp, err := client.ListEntries(r.Context(), &filer_pb.ListEntriesRequest{
 				Directory:          bucketPath,
+				Prefix:             filerPrefix,
 				Limit:              uint32(maxNamespaces * 2),
 				StartFromFileName:  lastFileName,
 				InclusiveStartFrom: lastFileName == "" || lastFileName == req.ContinuationToken,
