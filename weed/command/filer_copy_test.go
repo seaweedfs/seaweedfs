@@ -399,6 +399,53 @@ func TestUploadFileInChunksStoresChunksInOffsetOrder(t *testing.T) {
 	}
 }
 
+func TestFilerCopyUploadsNoEmptyChunk(t *testing.T) {
+	var mu sync.Mutex
+	var sizes []int
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data, _ := io.ReadAll(file)
+		mu.Lock()
+		sizes = append(sizes, len(data))
+		mu.Unlock()
+		w.Header().Set("Content-MD5", header.Header.Get("Content-MD5"))
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"name": header.Filename, "size": len(data)})
+	}))
+	t.Cleanup(volume.Close)
+	filerAddress := startCopyTestFiler(t, &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://")})
+	initCopyTestOptions(t)
+
+	const mb = 1024 * 1024
+	for _, tc := range []struct {
+		size int
+		want []int
+	}{
+		{2 * mb, []int{mb, mb}},
+		{2*mb + 1, []int{1, mb, mb}},
+	} {
+		sizes = nil
+		// Random data, so that no chunk is sent compressed.
+		data := make([]byte, tc.size)
+		rand.Read(data)
+		source := filepath.Join(t.TempDir(), "f.bin")
+		if err := os.WriteFile(source, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !runCopy(cmdFilerCopy, []string{source, "http://" + string(filerAddress) + "/dest/"}) || commandExitStatus != 0 {
+			t.Fatalf("copying %d bytes failed", tc.size)
+		}
+		slices.Sort(sizes)
+		if !slices.Equal(sizes, tc.want) {
+			t.Errorf("%d bytes were uploaded as chunks of %v, want %v", tc.size, sizes, tc.want)
+		}
+	}
+}
+
 func TestManifestizeCopyChunksCleanup(t *testing.T) {
 	// Two contiguous batches let the second save fail after the first succeeded.
 	chunks := make([]*filer_pb.FileChunk, 2*filer.SmallChunkManifestBatch)

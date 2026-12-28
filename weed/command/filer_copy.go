@@ -301,7 +301,7 @@ func (worker *FileCopyWorker) doEachCopy(task FileCopyTask) error {
 	chunkSize := int64(*worker.options.maxMB * 1024 * 1024)
 	chunkCount := 1
 	if chunkSize > 0 && task.fileSize > chunkSize {
-		chunkCount = int(task.fileSize/chunkSize) + 1
+		chunkCount = int((task.fileSize + chunkSize - 1) / chunkSize)
 	}
 
 	if chunkCount == 1 {

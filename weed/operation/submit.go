@@ -176,7 +176,7 @@ func (fi *FilePart) Upload(maxMB int, masterFn GetMasterFn, usePublicUrl bool, j
 	baseName := path.Base(fi.FileName)
 	if maxMB > 0 && fi.FileSize > int64(maxMB*1024*1024) {
 		chunkSize := int64(maxMB * 1024 * 1024)
-		chunks := fi.FileSize/chunkSize + 1
+		chunks := (fi.FileSize + chunkSize - 1) / chunkSize
 		cm := ChunkManifest{
 			Name:   baseName,
 			Size:   fi.FileSize,
