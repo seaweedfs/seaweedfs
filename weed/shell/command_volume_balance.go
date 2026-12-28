@@ -356,22 +356,30 @@ func collectVolumeServersByDcRackNode(t *master_pb.TopologyInfo, selectedDataCen
 	return
 }
 
-// checkLocationNames fails for a -dataCenter, -racks or -nodes name that no
-// server goes by within the filters before it.
+// checkLocationNames fails for a -dataCenter, -racks or -nodes name that is not in
+// the topology within the filters before it. A rack or data center stays there
+// while all of its servers are down.
 func checkLocationNames(t *master_pb.TopologyInfo, dataCenter, racks, nodes string) error {
-	selects := func(racks, nodes string) bool {
-		return len(collectVolumeServersByDcRackNode(t, dataCenter, racks, nodes)) > 0
+	dataCenterFound, rackFound := dataCenter == "", make(map[string]bool)
+	for _, dc := range t.DataCenterInfos {
+		if dataCenter != "" && dc.Id != dataCenter {
+			continue
+		}
+		dataCenterFound = true
+		for _, rack := range dc.RackInfos {
+			rackFound[rack.Id] = true
+		}
 	}
-	if dataCenter != "" && !selects("", "") {
+	if !dataCenterFound {
 		return fmt.Errorf("data center %q not found", dataCenter)
 	}
 	for rack := range splitCSVSet(racks) {
-		if !selects(rack, "") {
+		if !rackFound[rack] {
 			return fmt.Errorf("rack %q not found", rack)
 		}
 	}
 	for node := range splitCSVSet(nodes) {
-		if !selects(racks, node) {
+		if len(collectVolumeServersByDcRackNode(t, dataCenter, racks, node)) == 0 {
 			return fmt.Errorf("node %q not found", node)
 		}
 	}

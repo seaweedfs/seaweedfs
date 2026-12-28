@@ -27,7 +27,7 @@ func (s *oneCollectionMaster) VolumeList(context.Context, *master_pb.VolumeListR
 		Id: "dc", RackInfos: []*master_pb.RackInfo{{Id: "r", DataNodeInfos: []*master_pb.DataNodeInfo{{
 			Id:        "a:8080",
 			DiskInfos: map[string]*master_pb.DiskInfo{"": {MaxVolumeCount: 8, VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 1, Collection: "live"}}}},
-		}}}},
+		}}}, {Id: "down"}},
 	}}}}, nil
 }
 
@@ -56,7 +56,7 @@ func TestVolumeFsckNamesACollectionWithoutVolumes(t *testing.T) {
 			err := (&commandVolumeFsck{}).Do([]string{"-collection=" + collection}, commandEnv, &out)
 			if collection == "live,typo" {
 				// the run goes on to the live volume, which this master cannot serve
-				require.Error(t, err)
+				require.ErrorContains(t, err, "volume 1 on a:8080")
 			} else {
 				require.NoError(t, err)
 			}
@@ -80,6 +80,7 @@ func TestVolumeBalanceUnknownNames(t *testing.T) {
 		{args: []string{"-racks=r,typo"}, wantErr: `rack "typo" not found`},
 		{args: []string{"-nodes=typo:8080"}, wantErr: `node "typo:8080" not found`},
 		{args: []string{"-collection=live", "-dataCenter=dc", "-racks=r", "-nodes=a:8080"}},
+		{args: []string{"-collection=live", "-racks=r,down"}},
 	} {
 		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
 			// each run waits a few seconds for the topology
