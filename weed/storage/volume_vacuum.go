@@ -264,14 +264,16 @@ func (v *Volume) checkStillMounted(step string) error {
 }
 
 // claimCompactionStep claims the compaction flag for a new compaction step. A
-// volume being unloaded starts none, while a step that claimed the flag before
-// the unload began still finishes.
+// volume being unloaded starts none, while a step admitted before the unload
+// began still finishes. The check runs with the flag held, which an unload
+// needs before it can close the volume.
 func (v *Volume) claimCompactionStep() error {
-	if v.unloading.Load() {
-		return fmt.Errorf("volume %d is being unmounted: %w", v.Id, ErrVolumeNotFound)
-	}
 	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
 		return v.compactingError()
+	}
+	if v.unloading.Load() {
+		v.isCompactionInProgress.Store(false)
+		return fmt.Errorf("volume %d is being unmounted: %w", v.Id, ErrVolumeNotFound)
 	}
 	return nil
 }

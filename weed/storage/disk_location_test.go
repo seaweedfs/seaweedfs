@@ -267,10 +267,12 @@ func TestUnloadVolumeLetsAStartedCommitFinish(t *testing.T) {
 	v := newCompactedVolume(t)
 	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: v}}
 
-	v.dataFileSyncLock.Lock()
+	v.dataFileAccessLock.RLock()
 	committed := make(chan error, 1)
 	go func() { committed <- v.CommitCompact() }()
-	for !v.isCompactionInProgress.Load() {
+	// admitted once it waits for the lock
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
 		time.Sleep(time.Millisecond)
 	}
 	unloaded := make(chan error, 1)
@@ -278,7 +280,7 @@ func TestUnloadVolumeLetsAStartedCommitFinish(t *testing.T) {
 	for !v.unloading.Load() {
 		time.Sleep(time.Millisecond)
 	}
-	v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.RUnlock()
 
 	if err := <-committed; err != nil {
 		t.Errorf("the commit that started first: %v", err)
