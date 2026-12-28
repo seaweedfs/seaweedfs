@@ -46,7 +46,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Identity, s3err.ErrorCode) {
@@ -422,8 +421,10 @@ hostCandidates:
 		}
 		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
 		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
-		if routedByHost && util.HostKey(matchedHost) == util.HostKey(r.Host) {
-			signedBucket = hostBucket
+		if !signedByVirtualHost && routedByHost {
+			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
+				signedBucket = hostBucket
+			}
 		}
 		if signedByVirtualHost || routedByHost {
 			if routedBucket, _ := s3_constants.GetBucketAndObject(r); routedBucket != "" && routedBucket != signedBucket {
