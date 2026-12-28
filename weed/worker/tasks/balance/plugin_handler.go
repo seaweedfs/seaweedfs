@@ -96,13 +96,13 @@ func (h *VolumeBalanceHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "volume_state",
 							Label:       "Volume State Filter",
-							Description: "Filter volumes by state: ALL (default), ACTIVE (volumes more than 1% below the size limit), or FULL (volumes at the size limit or within 1% of it).",
+							Description: "Filter volumes by state: ALL (default), ACTIVE (volumes below 1/1.01, about 99%, of the size limit), or FULL (volumes at or above that).",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_ENUM,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_SELECT,
 							Options: []*plugin_pb.ConfigOption{
 								{Value: string(pluginworker.VolumeStateAll), Label: "All Volumes"},
-								{Value: string(pluginworker.VolumeStateActive), Label: "Active (more than 1% below the size limit)"},
-								{Value: string(pluginworker.VolumeStateFull), Label: "Full (at or within 1% of the size limit)"},
+								{Value: string(pluginworker.VolumeStateActive), Label: "Active (below ~99% of the size limit)"},
+								{Value: string(pluginworker.VolumeStateFull), Label: "Full (at or above ~99% of the size limit)"},
 							},
 						},
 						{

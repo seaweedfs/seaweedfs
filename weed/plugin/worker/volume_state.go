@@ -18,7 +18,7 @@ const (
 
 // FilterMetricsByVolumeState filters volume metrics by state, as shell
 // volume.balance -volumeBy does.
-// "ACTIVE" keeps volumes more than 1% below the size limit: FullnessRatio*1.01 < 1.
+// "ACTIVE" keeps volumes below 1/1.01 of the size limit: FullnessRatio*1.01 < 1.
 // "FULL" keeps the others: FullnessRatio*1.01 >= 1.
 // "ALL" or any other value returns all metrics unfiltered.
 func FilterMetricsByVolumeState(metrics []*workertypes.VolumeHealthMetrics, state VolumeState) []*workertypes.VolumeHealthMetrics {
