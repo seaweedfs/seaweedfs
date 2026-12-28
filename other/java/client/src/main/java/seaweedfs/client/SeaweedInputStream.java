@@ -2,6 +2,7 @@ package seaweedfs.client;
 
 // based on org.apache.hadoop.fs.azurebfs.services.AbfsInputStream
 
+import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,9 +33,13 @@ public class SeaweedInputStream extends InputStream {
             final String fullpath) throws IOException {
         this.path = fullpath;
         this.filerClient = filerClient;
-        this.entry = filerClient.lookupEntry(
-                SeaweedOutputStream.getParentDirectory(fullpath),
-                SeaweedOutputStream.getFileName(fullpath));
+        try {
+            this.entry = filerClient.lookupEntry(
+                    SeaweedOutputStream.getParentDirectory(fullpath),
+                    SeaweedOutputStream.getFileName(fullpath));
+        } catch (StatusRuntimeException e) {
+            throw new IOException("Failed to look up " + fullpath + ": " + e.getMessage(), e);
+        }
         if (entry == null) {
             throw new FileNotFoundException();
         }
@@ -62,10 +67,10 @@ public class SeaweedInputStream extends InputStream {
             this.entry = RemoteUtil.downloadRemoteEntry(filerClient, path, entry);
         }
 
-        this.contentLength = SeaweedRead.fileSize(entry);
-        this.visibleIntervalList = SeaweedRead.nonOverlappingVisibleIntervals(filerClient, entry.getChunksList());
+        this.contentLength = SeaweedRead.fileSize(this.entry);
+        this.visibleIntervalList = SeaweedRead.nonOverlappingVisibleIntervals(filerClient, this.entry.getChunksList());
 
-        LOG.debug("new path:{} entry:{} visibleIntervalList:{}", path, entry, visibleIntervalList);
+        LOG.debug("new path:{} entry:{} visibleIntervalList:{}", path, this.entry, visibleIntervalList);
 
     }
 
@@ -117,10 +122,11 @@ public class SeaweedInputStream extends InputStream {
         }
 
         long bytesRead = 0;
-        int len = buf.remaining();
-        if (this.position < Integer.MAX_VALUE && (this.position + len) <= entry.getContent().size()) {
-            entry.getContent().substring((int) this.position, (int) (this.position + len)).copyTo(buf);
-            bytesRead = len; // FIX: Update bytesRead after inline copy
+        long inlineEnd = Math.min(entry.getContent().size(), contentLength);
+        if (this.position < inlineEnd) {
+            int len = (int) Math.min(buf.remaining(), inlineEnd - this.position);
+            entry.getContent().substring((int) this.position, (int) this.position + len).copyTo(buf);
+            bytesRead = len;
         } else {
             // Use the known contentLength instead of recomputing from the entry to avoid
             // races

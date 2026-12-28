@@ -1,0 +1,50 @@
+name: "Filer Sync Integration Tests"
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'weed/filer/**'
+      - 'weed/replication/**'
+      - 'weed/command/filer_sync*.go'
+      - 'weed/server/filer_grpc_server*.go'
+      - 'test/filer_sync/**'
+      - '.github/workflows/filer-sync-tests.yml'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'weed/filer/**'
+      - 'weed/replication/**'
+      - 'weed/command/filer_sync*.go'
+      - 'weed/server/filer_grpc_server*.go'
+      - 'test/filer_sync/**'
+      - '.github/workflows/filer-sync-tests.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+
+permissions:
+  contents: read
+
+jobs:
+  filer-sync-integration:
+    name: Filer Sync Integration Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version-file: 'go.mod'
+        cache: ${{ runner.environment == 'github-hosted' }}
+
+    - name: Build SeaweedFS
+      run: cd weed && go build -o weed .
+
+    - name: Run Filer Sync Integration Tests
+      run: go test -v -parallel 3 -timeout 12m ./test/filer_sync/...

@@ -96,6 +96,7 @@ type flushPass struct {
 type flushCycleResult struct {
 	frontier, last, gen uint64
 	more                bool
+	settled             bool // the cycle wrote its blocks and checkpointed them, or no block was left to write
 }
 
 // next is the pass position after this cycle.
@@ -190,6 +191,7 @@ func (f *flusher) BytesFlushed() uint64 { return f.bytesOut.Load() }
 // starts the next one at the oldest dirty entry.
 func (f *flusher) cycle() error {
 	r, err := f.flushCycle(false, f.pass)
+	f.instr.recordLocalWrites(r.settled, err, time.Now())
 	f.pass = flushPass{limit: math.MaxUint64}
 	if err == nil && r.more {
 		f.pass = r.next(math.MaxUint64)
@@ -315,6 +317,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	}
 	entries = kept
 	if len(entries) == 0 {
+		r.settled = dirty == 0
 		if dirty > 0 && after == 0 && p.limit == math.MaxUint64 {
 			f.instr.setPhase(flusherWALSync) // every dirty entry is above the synced frontier
 		} else {
@@ -462,6 +465,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	store.mu.Unlock()
 
 	f.flushes.Add(1)
+	r.settled = len(writtenEntries) > 0
 
 	return r, store.refreshW() // the mode-C idle refresh (DESIGN 6.2)
 
