@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -705,4 +706,45 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 	began = time.Now()
 	require.NoError(t, one.tryPut("/buckets/one/alone2", []byte("x")))
 	require.Less(t, time.Since(began), 500*time.Millisecond, "the master knows by now")
+}
+
+// An owner that a power cut took the last changes from, or the disk, is back
+// before a copy may take over.
+func TestOwnerComesBackWithLess(t *testing.T) {
+	c := startFilers(t, "leveldb3", 3)
+	owner := c.filers[0]
+	store, saved := filepath.Join(c.dir, owner.name+".store"), filepath.Join(c.dir, "saved")
+	require.NoError(t, c.tryPut("/buckets/one/before", []byte("before")))
+	c.own("one", owner)
+	c.awaitCopies("one", c.filers[1], c.filers[2])
+	for _, lost := range []string{"changes", "disk"} {
+		owner.stop(os.Kill)
+		require.NoError(t, os.RemoveAll(saved))
+		if lost == "changes" {
+			require.NoError(t, os.CopyFS(saved, os.DirFS(store)))
+		} else {
+			require.NoError(t, os.Mkdir(saved, 0o755))
+		}
+		c.startFiler(owner)
+		one := c.only(owner)
+		for i := range 100 {
+			require.NoError(t, one.tryPut(fmt.Sprintf("/buckets/one/%s/%d", lost, i), []byte(lost)))
+		}
+		require.NoError(t, one.tryPut("/buckets/one/before", []byte("without "+lost)))
+
+		owner.stop(os.Kill)
+		require.NoError(t, os.RemoveAll(store))
+		require.NoError(t, os.Rename(saved, store))
+		began := time.Now()
+		c.startFiler(owner)
+		require.Equal(t, "without "+lost, one.read(t, "/buckets/one/before"))
+		t.Logf("lost its %s: read after %v, owner %s, was %s", lost, time.Since(began), c.shard("one").Owner, owner.address)
+		require.NoError(t, one.tryPut("/buckets/one/"+lost+"/after", []byte(lost)))
+		c.awaitOwner("one", owner)
+		c.awaitCopies("one", c.filers[1], c.filers[2])
+		for _, n := range c.filers {
+			require.Len(t, c.only(n).list(t, "/buckets/one/"+lost), 101, n.name)
+			require.Equal(t, "without "+lost, c.only(n).read(t, "/buckets/one/before"), n.name)
+		}
+	}
 }

@@ -298,6 +298,23 @@ func (d *DB) ReadLog(after LogRecord, each func(LogRecord) bool) error {
 	return iter.Error()
 }
 
+// Lacks reports whether the log never had a record of another DB's log. Records
+// that were trimmed do not count.
+func (d *DB) Lacks(record LogRecord) (bool, error) {
+	slice := leveldb_util.BytesPrefix(logPrefix)
+	slice.Start = logKey(record.Position)
+	iter := d.NewIterator(slice, nil)
+	defer iter.Release()
+	if !iter.Next() {
+		return true, iter.Error()
+	}
+	next, err := toLogRecord(iter.Key(), iter.Value())
+	if next.Position == record.Position {
+		return next.Term != record.Term, err
+	}
+	return next.After < record.Position, err
+}
+
 // TrimLog deletes the records before a position, and older ones of a log that
 // takes more than maxSize. The last one stays, as it says where the log is.
 func (d *DB) TrimLog(before uint64, maxSize int64) error {
