@@ -750,6 +750,48 @@ func ecShardRackByNode(topoInfo *master_pb.TopologyInfo) map[pb.ServerAddress]st
 	return rackOf
 }
 
+// EncodeReplicaPlacement is the placement ec.encode balances and checks with.
+// A requested one is taken as it is. The master's default says which failure a
+// volume has to survive. Where a volume's shards do not fit under it on the
+// volume servers that can take shards of diskType, or on their racks, the limit
+// becomes the shards the volume can lose, which survives the same failure, and
+// writer is told. Where they do not fit under that either, the default stays.
+func EncodeReplicaPlacement(writer io.Writer, topoInfo *master_pb.TopologyInfo, diskType types.DiskType, rp *super_block.ReplicaPlacement, requested bool) *super_block.ReplicaPlacement {
+	if requested || rp == nil {
+		return rp
+	}
+	servers, racks := make(map[string]int), make(map[string]int)
+	EachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		if free := CountFreeShardSlots(dn, diskType); free > 0 {
+			servers[dn.Id] = free
+			racks[fmt.Sprintf("%s:%s", dc, rack)] += free
+		}
+	})
+	fits := func(freeSlots map[string]int, limit int) bool {
+		room := 0
+		for _, free := range freeSlots {
+			room += min(free, limit)
+		}
+		return limit <= 0 || room >= erasure_coding.TotalShardsCount
+	}
+	eased := *rp
+	var limits []string
+	if !fits(servers, rp.SameRackCount) {
+		eased.SameRackCount = erasure_coding.ParityShardsCount
+		limits = append(limits, "volume server")
+	}
+	if !fits(racks, rp.DiffRackCount) {
+		eased.DiffRackCount = erasure_coding.ParityShardsCount
+		limits = append(limits, "rack")
+	}
+	if len(limits) == 0 || !fits(servers, eased.SameRackCount) || !fits(racks, eased.DiffRackCount) {
+		return rp
+	}
+	fmt.Fprintf(writer, "the %d shards of a volume do not fit on %d volume servers in %d racks with the master default replication %s: using %s, at most %d shards per %s, as many as a volume can lose; -shardReplicaPlacement sets another limit\n",
+		erasure_coding.TotalShardsCount, len(servers), len(racks), rp, &eased, erasure_coding.ParityShardsCount, strings.Join(limits, " and per "))
+	return &eased
+}
+
 // ecShardPlacementViolations reports where the newest-generation placement of
 // vid breaches the caps the encode asked for: the replica placement's node
 // digit (SameRackCount) bounds the shards of the volume one node may hold and

@@ -169,6 +169,12 @@ func (c *commandEcEncode) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 		return fmt.Errorf("-batchSize must be >= 0")
 	}
 
+	// The master default limits the shards only where the cluster can meet it.
+	// Without a rebalance nothing spreads them, so it stays.
+	if *applyBalancing {
+		rp = ec.EncodeReplicaPlacement(writer, topologyInfo, diskType, rp, *shardReplicaPlacement != "")
+	}
+
 	batches := ec.ChunkVolumeIds(volumeIds, *batchSize)
 	if len(batches) > 1 {
 		fmt.Printf("Processing %d volumes in %d batch(es), batchSize=%d\n", len(volumeIds), len(batches), *batchSize)
@@ -215,7 +221,7 @@ func newEcEncodeFlagSet(name string) (*flag.FlagSet, *ecEncodeFlags) {
 		maxParallelization:    fs.Int("maxParallelization", DefaultMaxParallelization, "run up to X tasks in parallel, whenever possible"),
 		batchSize:             fs.Int("batchSize", DefaultEcBatchSize, "encode/re-balance/verify/delete up to this many volumes at a time (0 = all in one batch)"),
 		forceChanges:          fs.Bool("force", false, "force the encoding even if the cluster has less than recommended 4 nodes"),
-		shardReplicaPlacement: fs.String("shardReplicaPlacement", "", "replica placement for EC shards, or master default if empty"),
+		shardReplicaPlacement: fs.String("shardReplicaPlacement", "", "replica placement for EC shards; if empty, the master default, with 4 for each limit that the cluster cannot meet"),
 		sourceDiskTypeStr:     fs.String("sourceDiskType", "", "filter source volumes by disk type (hdd, ssd, or empty for all)"),
 		diskTypeStr:           fs.String("diskType", "", "target disk type for EC shards (hdd, ssd, or empty for default hdd)"),
 		applyBalancing:        fs.Bool("rebalance", true, "re-balance EC shards after creation (default: true)"),
