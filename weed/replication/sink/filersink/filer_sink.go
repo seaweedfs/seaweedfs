@@ -420,7 +420,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 // the target's hard-linked file needs no write once key is a name of it.
 func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, existing, entry *filer_pb.Entry, signatures []int32, satisfied func(existing, entry *filer_pb.Entry) bool) error {
 	dir, name := util.FullPath(key).DirAndName()
-	linkId := fs.targetLinkId(entry.HardLinkId)
+	linkId, isTaken := fs.targetLinkId(entry.HardLinkId), existing != nil
 	if existing != nil && fs.sameLink(existing, entry) {
 		linkId = existing.HardLinkId
 	} else if len(linkId) > 0 {
@@ -433,7 +433,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		} else if linked != nil && satisfied(linked, entry) {
 			return nil
 		}
-		existing = linked
+		existing, isTaken = linked, isTaken || linked != nil
 	} else {
 		existing = nil // a name of another file, which lives on
 	}
@@ -468,7 +468,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 			HardLinkCounter: linkCount,
 		},
 		// the first name of a file: another writer may have made one since
-		OExcl:              existing == nil && len(linkId) > 0,
+		OExcl:              !isTaken && len(linkId) > 0,
 		IsFromOtherCluster: true,
 		Signatures:         signatures,
 	}

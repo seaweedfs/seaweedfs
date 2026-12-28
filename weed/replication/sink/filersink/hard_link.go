@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -158,14 +159,57 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	if err != nil || linked == nil {
 		return err
 	}
-	dir, _ := util.FullPath(key).DirAndName()
-	ownKey := string(util.NewFullPath(dir, fmt.Sprintf(".sync-%x", linkId)))
-	// one may be left from an interrupted run
-	if err := fs.deleteEntry(ownKey, true, false, signatures); err != nil || satisfied(linked) {
+	// named by the link id, so that an interrupted run's is found again
+	ownKey, own, err := freeLinkName(client, key, linkId)
+	if err != nil {
 		return err
 	}
-	err = fs.writeEntry(client, ownKey, nil, entry, signatures, func(existing, _ *filer_pb.Entry) bool { return satisfied(existing) })
+	if !satisfied(linked) {
+		if own == nil {
+			if own, err = fs.linkName(client, ownKey, nil, linkId, signatures); isLinkRefused(err) {
+				glog.Warningf("skip %s, a write of a file in another bucket: %v", key, err)
+				return nil
+			}
+		}
+		if err == nil && own != nil {
+			err = fs.writeEntry(client, ownKey, own, entry, signatures, nil)
+		}
+	}
+	if own == nil {
+		return err
+	}
 	return errors.Join(err, fs.deleteEntry(ownKey, true, false, signatures))
+}
+
+// freeLinkName returns a path near key, in a directory that exists, that holds
+// nothing or, as own, a name of the file linkId.
+func freeLinkName(client filer_pb.SeaweedFilerClient, key string, linkId []byte) (ownKey string, own *filer_pb.Entry, err error) {
+	lookup := func(path util.FullPath) (*filer_pb.Entry, error) {
+		dir, name := path.DirAndName()
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if isEntryNotFound(err) {
+			return nil, nil
+		}
+		return resp.GetEntry(), err
+	}
+	parent, _ := util.FullPath(key).DirAndName()
+	for parent != "/" {
+		entry, err := lookup(util.FullPath(parent))
+		if err != nil {
+			return "", nil, err
+		}
+		if entry != nil {
+			break
+		}
+		parent, _ = util.FullPath(parent).DirAndName()
+	}
+	for i := 0; ; i++ {
+		path := util.NewFullPath(parent, fmt.Sprintf(".sync-%x-%d", linkId, i))
+		entry, err := lookup(path)
+		if err != nil || entry == nil || bytes.Equal(entry.HardLinkId, linkId) {
+			return string(path), entry, err
+		}
+	}
 }
 
 // keepsLink reports whether existing, a hard-linked name on the target, stays
