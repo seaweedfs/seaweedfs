@@ -159,3 +159,53 @@ func TestDateTruncHourAcrossOffsetChange(t *testing.T) {
 		})
 	}
 }
+
+// TestDateTruncWhenMidnightIsSkipped checks day and coarser truncation on a day
+// whose midnight a DST change skips: the day starts at the change, not in the
+// day before, and truncating the result again leaves it unchanged. It must not
+// run in parallel: it changes time.Local.
+func TestDateTruncWhenMidnightIsSkipped(t *testing.T) {
+	saved := time.Local
+	t.Cleanup(func() { time.Local = saved })
+	engine := NewTestSQLEngine()
+
+	for _, tc := range []struct {
+		name, zone, precision string
+		in, want              time.Time
+	}{
+		// São Paulo sprang forward from 00:00 to 01:00 -02:00 on 2018-11-04.
+		{"Sao Paulo day", "America/Sao_Paulo", "day", time.Date(2018, 11, 4, 12, 0, 0, 0, time.UTC), time.Date(2018, 11, 4, 3, 0, 0, 0, time.UTC)},
+		// Havana springs forward from 00:00 to 01:00 -04:00 on 2023-03-12.
+		{"Havana day", "America/Havana", "day", time.Date(2023, 3, 12, 15, 0, 0, 0, time.UTC), time.Date(2023, 3, 12, 5, 0, 0, 0, time.UTC)},
+		// Asunción sprang forward from 00:00 to 01:00 -03:00 on 2023-10-01.
+		{"Asuncion month", "America/Asuncion", "month", time.Date(2023, 10, 15, 15, 0, 0, 0, time.UTC), time.Date(2023, 10, 1, 4, 0, 0, 0, time.UTC)},
+		// Santiago springs forward from 00:00 to 01:00 -03:00 on 2023-09-03.
+		{"Santiago day", "America/Santiago", "day", time.Date(2023, 9, 3, 15, 0, 0, 0, time.UTC), time.Date(2023, 9, 3, 4, 0, 0, 0, time.UTC)},
+		// Beirut springs forward from 00:00 to 01:00 +03:00 on 2023-03-26.
+		{"Beirut day", "Asia/Beirut", "day", time.Date(2023, 3, 26, 12, 0, 0, 0, time.UTC), time.Date(2023, 3, 25, 22, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zone, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Skipf("time zone data unavailable: %v", err)
+			}
+			time.Local = zone
+			trunc := func(in time.Time) time.Time {
+				result, err := engine.DateTrunc(tc.precision, &schema_pb.Value{
+					Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: in.UnixMicro()}},
+				})
+				if err != nil {
+					t.Fatalf("DateTrunc failed: %v", err)
+				}
+				return time.UnixMicro(result.GetTimestampValue().GetTimestampMicros()).In(zone)
+			}
+			got := trunc(tc.in)
+			if !got.Equal(tc.want) {
+				t.Errorf("DATE_TRUNC('%s', %v) = %v, want %v", tc.precision, tc.in.In(zone), got, tc.want.In(zone))
+			}
+			if again := trunc(got); !again.Equal(got) {
+				t.Errorf("DATE_TRUNC('%s', %v) = %v, want it unchanged", tc.precision, got, again)
+			}
+		})
+	}
+}

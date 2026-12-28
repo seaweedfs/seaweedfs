@@ -174,7 +174,7 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 			}
 		}
 	case "day", "days":
-		truncated = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(t.Year(), t.Month(), t.Day())
 	case "week", "weeks":
 		// Truncate to beginning of week (Monday)
 		days := int(t.Weekday())
@@ -183,24 +183,24 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 		} else {
 			days = days - 1
 		}
-		truncated = time.Date(t.Year(), t.Month(), t.Day()-days, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(t.Year(), t.Month(), t.Day()-days)
 	case "month", "months":
-		truncated = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(t.Year(), t.Month(), 1)
 	case "quarter", "quarters":
 		month := t.Month()
 		quarterMonth := ((int(month)-1)/3)*3 + 1
-		truncated = time.Date(t.Year(), time.Month(quarterMonth), 1, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(t.Year(), time.Month(quarterMonth), 1)
 	case "year", "years":
-		truncated = time.Date(t.Year(), 1, 1, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(t.Year(), 1, 1)
 	case "decade", "decades":
 		year := (t.Year() / 10) * 10
-		truncated = time.Date(year, 1, 1, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(year, 1, 1)
 	case "century", "centuries":
 		year := ((t.Year()-1)/100)*100 + 1
-		truncated = time.Date(year, 1, 1, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(year, 1, 1)
 	case "millennium", "millennia":
 		year := ((t.Year()-1)/1000)*1000 + 1
-		truncated = time.Date(year, 1, 1, 0, 0, 0, 0, t.Location())
+		truncated = startOfDay(year, 1, 1)
 	default:
 		return nil, fmt.Errorf("unsupported date truncation precision: %s", precision)
 	}
@@ -213,4 +213,18 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 			},
 		},
 	}, nil
+}
+
+// startOfDay returns the first instant of a local day. Where a DST change skips
+// midnight, time.Date can resolve it to the evening before, so the day starts
+// at the change instead.
+func startOfDay(year int, month time.Month, day int) time.Time {
+	t := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
+	noon := time.Date(year, month, day, 12, 0, 0, 0, time.Local)
+	if t.Day() != noon.Day() {
+		if _, end := t.ZoneBounds(); !end.IsZero() && end.Day() == noon.Day() {
+			t = end
+		}
+	}
+	return t
 }
