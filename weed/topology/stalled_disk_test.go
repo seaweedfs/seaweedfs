@@ -7,13 +7,15 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
 func diskTags(stalled ...bool) (tags []*master_pb.DiskTag) {
 	for id, s := range stalled {
-		tags = append(tags, &master_pb.DiskTag{DiskId: uint32(id), WriteStalled: s})
+		tags = append(tags, &master_pb.DiskTag{DiskId: uint32(id), WriteStalled: s, MaxVolumeCount: 50})
 	}
 	return tags
 }
@@ -147,4 +149,63 @@ func TestGrowthWithAStalledDisk(t *testing.T) {
 	check("the only disk of the second server is stalled", true, true, true, true, false)
 	topo.SetStalledDisks(two, diskTags(true, true))
 	check("all disks are stalled", true, true, true, false, false)
+}
+
+// The free slots of a stalled disk are no room, and neither is another disk
+// that is full or reports no slots.
+func TestFreeSlotsBesideAStalledDisk(t *testing.T) {
+	topo, two, _, _ := stalledDiskTopology(t) // one volume on each disk
+	option := &VolumeGrowOption{DiskType: types.HardDriveType}
+	for _, tc := range []struct{ slots, want int64 }{{50, 49}, {1, 0}, {0, 0}} {
+		topo.SetStalledDisks(two, []*master_pb.DiskTag{{DiskId: 0, WriteStalled: true, MaxVolumeCount: 50}, {DiskId: 1, MaxVolumeCount: tc.slots}})
+		if got := two.AvailableSpaceFor(option); got != tc.want {
+			t.Errorf("%d free slots with %d on the other disk, want %d", got, tc.slots, tc.want)
+		}
+	}
+	two.AddOrUpdateEcShard(&erasure_coding.EcVolumeInfo{VolumeId: 9, DiskId: 1, ShardsInfo: erasure_coding.ShardsInfoFromVolumeEcShardInformationMessage(
+		&master_pb.VolumeEcShardInformationMessage{Id: 9, EcIndexBits: 1<<11 - 1})})
+	topo.SetStalledDisks(two, diskTags(true, false))
+	if got := two.AvailableSpaceFor(option); got != 47 {
+		t.Errorf("%d free slots with 11 shards on the other disk, want 47", got)
+	}
+}
+
+// Growth registers a volume before the server has told its disk.
+func TestNewVolumeIsOnNoStalledDiskUntilReported(t *testing.T) {
+	topo, two, _, _ := stalledDiskTopology(t)
+	topo.SetStalledDisks(two, diskTags(true, false))
+	for vid, disk := range map[uint32]uint32{4: 0, 5: 1} {
+		v := sizeTrackingVolume(vid, 0, false)
+		info, err := storage.NewVolumeInfo(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		two.AddProvisionalVolume(info)
+		if two.onStalledDisk(info.Id) {
+			t.Errorf("volume %d is on a stalled disk before it was reported", vid)
+		}
+		info.DiskId = disk
+		two.AddOrUpdateVolume(info)
+		if got := two.onStalledDisk(info.Id); got != (disk == 0) {
+			t.Errorf("volume %d reported on disk %d: on a stalled disk = %t", vid, disk, got)
+		}
+	}
+}
+
+// A filer that was away when the disk stalled learns it when it is back.
+func TestReconnectNamesVolumesOnAStalledDisk(t *testing.T) {
+	topo, two, _, _ := stalledDiskTopology(t)
+	for _, tc := range []struct {
+		stalled bool
+		want    []uint32
+	}{{true, []uint32{1}}, {false, nil}} {
+		topo.SetStalledDisks(two, diskTags(tc.stalled, false))
+		var got []uint32
+		for _, location := range topo.ToVolumeLocations() {
+			got = append(got, location.UnwritableVids...)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("disk 0 stalled %t: told to drop %v, want %v", tc.stalled, got, tc.want)
+		}
+	}
 }

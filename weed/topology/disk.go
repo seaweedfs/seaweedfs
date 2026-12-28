@@ -418,6 +418,16 @@ func (d *Disk) GetVolumesById(id needle.VolumeId) (storage.VolumeInfo, error) {
 	}
 }
 
+// reportedOn reports whether the server has reported vid on one of its physical
+// disks. Where a volume that growth just registered went is not known yet.
+func (d *Disk) reportedOn(vid needle.VolumeId, disks map[uint32]bool) bool {
+	d.RLock()
+	defer d.RUnlock()
+	v, found := d.volumes[vid]
+	_, provisional := d.volumeAddedAt[vid]
+	return found && !provisional && disks[v.DiskId]
+}
+
 func (d *Disk) DeleteVolumeById(id needle.VolumeId) {
 	d.Lock()
 	defer d.Unlock()

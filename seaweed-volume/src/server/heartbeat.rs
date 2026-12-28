@@ -1717,6 +1717,7 @@ fn collect_location_metadata(
                 max_volume_count: max_volume_count as i64,
                 total_bytes: loc.disk_total_bytes.load(Ordering::Relaxed),
                 free_bytes: loc.disk_free_bytes.load(Ordering::Relaxed),
+                write_stalled: false,
             }
         })
         .collect();

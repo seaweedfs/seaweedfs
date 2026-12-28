@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 )
 
 func (t *Topology) StartRefreshWritableVolumes(grpcDialOption grpc.DialOption, garbageThreshold float64, concurrentVacuumLimitPerVolumeServer int, concurrentVacuumLimitPerRack int, growThreshold float64, preallocate int64, vacuumInterval time.Duration, deleteEmptyAfter time.Duration) {
@@ -120,18 +121,11 @@ func (t *Topology) SetStalledDisks(dn *DataNode, disks []*master_pb.DiskTag) {
 	if len(disks) == 0 {
 		return // not a full report
 	}
-	stalled := &stalledDisks{ids: make(map[uint32]bool), types: make(map[types.DiskType]bool)}
-	others := make(map[types.DiskType]bool)
+	stalled := &stalledDisks{ids: make(map[uint32]bool), otherSlots: make(map[types.DiskType]int64)}
 	for _, disk := range disks {
-		if diskType := types.ToDiskType(disk.GetType()); disk.GetWriteStalled() {
+		if disk.GetWriteStalled() {
 			stalled.ids[disk.GetDiskId()] = true
-			stalled.types[diskType] = true
-		} else {
-			others[diskType] = true
 		}
-	}
-	for diskType := range others {
-		delete(stalled.types, diskType)
 	}
 	if len(stalled.ids) == 0 {
 		if dn.stalledDisks.Swap(nil) != nil {
@@ -139,8 +133,24 @@ func (t *Topology) SetStalledDisks(dn *DataNode, disks []*master_pb.DiskTag) {
 		}
 		return
 	}
+	volumes := dn.GetVolumes()
+	used, shards := make(map[uint32]int64), make(map[uint32]int64)
+	for _, v := range volumes {
+		if !v.IsRemote() {
+			used[v.DiskId]++
+		}
+	}
+	for _, s := range dn.GetEcShards() {
+		shards[s.DiskId] += int64(s.ShardsInfo.Count())
+	}
+	for _, disk := range disks {
+		if id := disk.GetDiskId(); !stalled.ids[id] {
+			free := disk.GetMaxVolumeCount() - used[id] - erasure_coding.VolumeSlots(shards[id])
+			stalled.otherSlots[types.ToDiskType(disk.GetType())] += max(0, free)
+		}
+	}
 	before := dn.stalledDisks.Swap(stalled)
-	for _, v := range dn.GetVolumes() {
+	for _, v := range volumes {
 		if stalled.ids[v.DiskId] && (before == nil || !before.ids[v.DiskId]) {
 			glog.V(0).Infof("volume server %s: disk %d is stalled, volume %d is assigned only while no other is left", dn.Id(), v.DiskId, v.Id)
 			t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)).noteStalled(v.Id)

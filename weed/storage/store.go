@@ -477,9 +477,11 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 	volumeSizeLimit := s.GetVolumeSizeLimit()
 	for i, loc := range s.Locations {
 		if loc.DiskType == diskType && s.hasFreeDiskLocation(loc) && hasRoomForNewVolume(loc, preallocate) {
-			load := [3]int{0, loc.WritableCollectionVolumesLen(collection, volumeSizeLimit), loc.LocalVolumesLen()}
+			load := [3]int{2: loc.LocalVolumesLen()}
 			if loc.writeStalled.Load() {
-				load[0] = 1
+				load[0] = 1 // and counting its writable volumes could wait for the disk
+			} else {
+				load[1] = loc.WritableCollectionVolumesLen(collection, volumeSizeLimit)
 			}
 			if location == nil || slices.Compare(load[:], lowest[:]) < 0 {
 				location, diskId, lowest = loc, uint32(i), load

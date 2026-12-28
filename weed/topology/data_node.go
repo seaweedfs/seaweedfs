@@ -58,8 +58,8 @@ type DataNode struct {
 // several seconds, as its heartbeat tells.
 type stalledDisks struct {
 	ids map[uint32]bool
-	// types are the disk types the server has no other disk of
-	types map[types.DiskType]bool
+	// otherSlots are the free volume slots on the other disks, by disk type
+	otherSlots map[types.DiskType]int64
 }
 
 type diskMeta struct {
@@ -606,12 +606,21 @@ func (dn *DataNode) onStalledDisk(vid needle.VolumeId) bool {
 	if stalled == nil {
 		return false
 	}
-	v, err := dn.GetVolumesById(vid)
-	return err == nil && stalled.ids[v.DiskId]
+	dn.RLock()
+	defer dn.RUnlock()
+	for _, c := range dn.children {
+		if c.(*Disk).reportedOn(vid, stalled.ids) {
+			return true
+		}
+	}
+	return false
 }
 
-// allStalled reports whether every disk of diskType on the node is stalled.
-func (dn *DataNode) allStalled(diskType types.DiskType) bool {
-	stalled := dn.stalledDisks.Load()
-	return stalled != nil && stalled.types[diskType]
+// slotsOffStalledDisks lowers free, the volume slots left on the node for
+// diskType, to those left on disks that are not stalled.
+func (dn *DataNode) slotsOffStalledDisks(diskType types.DiskType, free int64) int64 {
+	if stalled := dn.stalledDisks.Load(); stalled != nil {
+		return min(free, stalled.otherSlots[diskType])
+	}
+	return free
 }
