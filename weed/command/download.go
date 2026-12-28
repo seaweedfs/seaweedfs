@@ -97,6 +97,9 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	}
 	defer root.Close()
 	f, err := root.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	if err != nil && filename != fileId {
+		f, err = root.OpenFile(fileId, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	}
 	if err != nil {
 		return err
 	}
