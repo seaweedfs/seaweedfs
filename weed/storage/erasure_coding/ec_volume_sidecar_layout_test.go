@@ -226,12 +226,9 @@ func TestFindBitrotSidecarSearchesEveryCandidate(t *testing.T) {
 		t.Errorf("no sidecar anywhere should answer empty, got %q", got)
 	}
 
-	// A sibling that cannot be searched may hold one.
-	notADir := filepath.Join(sibling, "file")
-	if err := os.WriteFile(notADir, nil, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if got := FindBitrotSidecar(0, dataBase, idxBase, notADir); got == "" {
+	// A sibling that cannot be searched may hold one. No system looks up a path
+	// with a NUL in it, and none says that it does not exist.
+	if got := FindBitrotSidecar(0, dataBase, idxBase, sibling+"\x00"); got == "" {
 		t.Error("a sidecar that cannot be looked for is answered as absent")
 	}
 
