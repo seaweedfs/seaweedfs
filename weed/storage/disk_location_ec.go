@@ -810,6 +810,34 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	return true
 }
 
+// deleteSourceOfEcShards removes the files of a volume that is not loaded, as the
+// shards made from it are: the volume server was started again before the encode
+// deleted the original. A .dat of another size than the encode recorded is not
+// that original and stays, as in validateEcVolume.
+func (l *DiskLocation) deleteSourceOfEcShards(vid needle.VolumeId) (deleted bool, err error) {
+	ecVolume, found := l.FindEcVolume(vid)
+	if !found {
+		return false, nil
+	}
+	baseFileName := VolumeFileName(l.Directory, ecVolume.Collection, int(vid))
+	datFileInfo, err := os.Stat(baseFileName + ".dat")
+	if err != nil {
+		if os.IsNotExist(err) {
+			err = nil
+		}
+		return false, err
+	}
+	if datFileInfo.Size() != ecVolume.DatFileSize() {
+		glog.Warningf("EC volume %d: %s.dat is not what its shards were made from, not deleted", vid, baseFileName)
+		return false, nil
+	}
+	// the shards need the .vif
+	if err = removeVolumeFiles(baseFileName, true); err == nil && l.IdxDirectory != l.Directory {
+		err = removeVolumeFiles(VolumeFileName(l.IdxDirectory, ecVolume.Collection, int(vid)), true)
+	}
+	return err == nil, err
+}
+
 // ecxIndexesPast reports whether the .ecx the mount would open for
 // (collection, vid) -- the data dir's when non-empty, else the idx dir's --
 // indexes a live needle ending past size. A missing or unreadable file

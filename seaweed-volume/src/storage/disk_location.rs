@@ -898,6 +898,37 @@ impl DiskLocation {
         }
     }
 
+    /// Removes the files of a volume that is not loaded, as the shards made
+    /// from it are: the volume server was started again before the encode
+    /// deleted the original. A .dat of another size than the encode recorded is
+    /// not that original and stays, as in validate_ec_volume. Mirrors Go's
+    /// deleteSourceOfEcShards.
+    pub fn delete_source_of_ec_shards(&self, vid: VolumeId) -> Result<bool, VolumeError> {
+        let Some(ec_volume) = self.ec_volumes.get(&vid) else {
+            return Ok(false);
+        };
+        let base = volume_file_name(&self.directory, &ec_volume.collection, vid);
+        let dat_size = match fs::metadata(format!("{}.dat", base)) {
+            Ok(meta) => meta.len() as i64,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if dat_size != ec_volume.dat_file_size {
+            warn!(
+                volume_id = vid.0,
+                "{}.dat is not what its shards were made from, not deleted", base
+            );
+            return Ok(false);
+        }
+        // the shards need the .vif
+        remove_volume_files(&base, true)?;
+        if self.idx_directory != self.directory {
+            let idx_base = volume_file_name(&self.idx_directory, &ec_volume.collection, vid);
+            remove_volume_files(&idx_base, true)?;
+        }
+        Ok(true)
+    }
+
     /// Deletes a volume the heartbeat found expired, if it still is once no
     /// write holds it. Ok(false) leaves it mounted. Mirrors Go's
     /// deleteExpiredVolumeById.

@@ -1505,6 +1505,15 @@ func (s *Store) DeleteVolume(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool
 		return fmt.Errorf("DeleteVolume %d failed on some disks: %w", i, errors.Join(errs...))
 	}
 	if !deletedAny {
+		for _, location := range s.Locations {
+			deleted, err := location.deleteSourceOfEcShards(i)
+			if err != nil {
+				return fmt.Errorf("DeleteVolume %d: %w", i, err)
+			}
+			deletedAny = deletedAny || deleted
+		}
+	}
+	if !deletedAny {
 		return fmt.Errorf("delete volume %d not found on disk: %w", i, ErrVolumeNotFound)
 	}
 	return nil

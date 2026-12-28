@@ -699,7 +699,17 @@ impl Store {
                 return loc.delete_volume(vid, only_empty, only_garbage, keep_remote_data);
             }
         }
-        Err(VolumeError::NotFound)
+        let mut deleted = false;
+        if !only_empty && !only_garbage {
+            for loc in &self.locations {
+                deleted |= loc.delete_source_of_ec_shards(vid)?;
+            }
+        }
+        if deleted {
+            Ok(())
+        } else {
+            Err(VolumeError::NotFound)
+        }
     }
 
     /// Unload (unmount) a volume without deleting its files. Refused while
@@ -4321,6 +4331,59 @@ mod tests {
         let (_, v) = store.find_volume(vid).unwrap();
         assert_eq!(v.super_block().compaction_revision, revision + 1);
         assert!(store.unmount_volume(vid).unwrap());
+    }
+
+    /// An encode makes the shards of a volume and deletes the volume at the
+    /// end. If the server is started again between the two, it loads the shards
+    /// only. A .dat of another size is not the source of the shards.
+    #[test]
+    fn test_delete_volume_beside_the_shards_made_from_it() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        use crate::storage::volume::{VifEcShardConfig, VifVolumeInfo};
+        for (grown, deleted) in [(0, true), (8, false)] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let vid = VolumeId(5);
+            let base = crate::storage::volume::volume_file_name(dir, "", vid);
+            let mut store = make_test_store(&[dir]);
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            write_test_needle(&mut store, vid, 1, b"encoded");
+            assert!(store.unmount_volume(vid).unwrap());
+            let block_size = write_ec_files(dir, dir, "", vid, 10, 4).unwrap();
+            let dat = std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("{base}.dat"))
+                .unwrap();
+            let dat_size = dat.metadata().unwrap().len();
+            let info = VifVolumeInfo {
+                version: 3,
+                dat_file_size: dat_size as i64,
+                ec_shard_config: Some(VifEcShardConfig {
+                    data_shards: 10,
+                    parity_shards: 4,
+                    encode_ts_ns: 1,
+                    block_size,
+                }),
+                ..Default::default()
+            };
+            save_vif_volume_info(&format!("{base}.vif"), &info).unwrap();
+            dat.set_len(dat_size + grown).unwrap();
+
+            let mut store = make_test_store(&[dir]);
+            assert!(store.find_volume(vid).is_none() && store.find_ec_volume(vid).is_some());
+            let result = store.delete_volume(vid, false, false, false);
+            assert_eq!(result.is_ok(), deleted, "{result:?}");
+            for ext in [".dat", ".idx"] {
+                let there = std::path::Path::new(&format!("{base}{ext}")).exists();
+                assert_eq!(there, !deleted, "{ext}");
+            }
+            assert!(std::path::Path::new(&format!("{base}.vif")).exists());
+            let ec_volume = store.find_ec_volume(vid).unwrap();
+            let needle = ec_volume.read_ec_shard_needle(NeedleId(1)).unwrap();
+            assert_eq!(needle.unwrap().data, b"encoded");
+        }
     }
 
     /// A .dat that cannot be unlinked loads again on restart, so the delete
