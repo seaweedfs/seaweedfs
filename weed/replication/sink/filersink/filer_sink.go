@@ -18,8 +18,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -457,12 +455,6 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
 					}},
 				}); err != nil {
-					if status.Code(err) == codes.PermissionDenied {
-						// the destination protects the copy from this writer, and a retry is refused
-						// again: the copy holds the content, so keep it as a skipped replay did
-						glog.Warningf("keep %s as it is, the destination refuses its metadata update: %v", key, err)
-						return nil
-					}
 					return fmt.Errorf("update metadata of %s: %w", key, err)
 				}
 				return sourceErr

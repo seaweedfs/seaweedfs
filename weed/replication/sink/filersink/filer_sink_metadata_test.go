@@ -495,9 +495,10 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	}
 }
 
-// A destination that refuses this writer's update of a protected copy keeps
-// the copy as it is, and the event is done: retrying would be refused again.
-func TestCreateEntryRefusedMetadataUpdateKeepsCopy(t *testing.T) {
+// A refused metadata update is retried: a filer whose ring view differs from
+// the forwarder's refuses with PermissionDenied for a while, and a concurrent
+// write fails the condition. Neither copies the content.
+func TestCreateEntryRetriesRefusedMetadataUpdate(t *testing.T) {
 	now := time.Now().Unix()
 	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+7*day)
 	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+8*day)
@@ -505,7 +506,7 @@ func TestCreateEntryRefusedMetadataUpdateKeepsCopy(t *testing.T) {
 		code    codes.Code
 		wantErr bool
 	}{
-		{codes.PermissionDenied, false},
+		{codes.PermissionDenied, true},
 		{codes.FailedPrecondition, true},
 	} {
 		fs, dst, _ := metadataSink(t, existing, incoming)
