@@ -5,9 +5,11 @@ import org.apache.hadoop.fs.FSInputStream;
 import org.apache.hadoop.fs.FileAlreadyExistsException;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.ParentNotDirectoryException;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.PathIsNotEmptyDirectoryException;
 import org.apache.hadoop.fs.permission.FsPermission;
+import org.apache.hadoop.fs.permission.FsCreateModes;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,16 +69,20 @@ public class SeaweedFileSystemStore {
     }
 
     public boolean createDirectory(final Path path, UserGroupInformation currentUser,
-            final FsPermission permission, final FsPermission umask) {
+            final FsPermission permission, final FsPermission umask) throws IOException {
 
         LOG.debug("createDirectory path: {} permission: {} umask: {}",
                 path,
                 permission,
                 umask);
 
+        if (isBelowFile(path)) {
+            throw new ParentNotDirectoryException(path + " is below a file");
+        }
+
         return filerClient.mkdirs(
                 path.toUri().getPath(),
-                permissionToMode(permission, true),
+                permissionToMode(FsCreateModes.applyUMask(permission, umask), true),
                 currentUser.getUserName(),
                 currentUser.getGroupNames());
     }
