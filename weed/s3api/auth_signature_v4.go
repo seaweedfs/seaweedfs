@@ -46,6 +46,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Identity, s3err.ErrorCode) {
@@ -420,7 +421,10 @@ hostCandidates:
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
 		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
-		_, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
+		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
+		if routedByHost && util.HostKey(matchedHost) == util.HostKey(r.Host) {
+			signedBucket = hostBucket
+		}
 		if signedByVirtualHost || routedByHost {
 			if routedBucket, _ := s3_constants.GetBucketAndObject(r); routedBucket != "" && routedBucket != signedBucket {
 				glog.V(2).Infof("reject %s %s: signed host %q implies bucket %q but routed to %q",
@@ -1290,13 +1294,9 @@ func bucketFromVirtualHost(host, domainConfig string) (string, bool) {
 	if hh, _, err := net.SplitHostPort(host); err == nil {
 		hostWithoutPort = hh
 	}
-	// The router matches a domain that names a port against the full host:port;
-	// a signed host leaves out a default port.
+	// The router matches a domain that names a port against the full host:port.
 	hostFor := func(domain string) string {
-		if _, port, err := net.SplitHostPort(domain); err == nil {
-			if host == hostWithoutPort && (port == "80" || port == "443") {
-				return net.JoinHostPort(host, port)
-			}
+		if strings.Contains(domain, ":") {
 			return host
 		}
 		return hostWithoutPort

@@ -2021,10 +2021,8 @@ func TestBucketFromVirtualHost(t *testing.T) {
 		{"alpha-bkt.s3.test:8333", "s3.test:8333", "alpha-bkt", true},
 		{"alpha-bkt.s3.test", "s3.test:8333", "", false},
 		{"alpha-bkt.s3.test:9000", "s3.test:8333", "", false},
-		{"alpha-bkt.s3.test", "s3.test:443", "alpha-bkt", true},
-		{"alpha-bkt.s3.test", "s3.test:80", "alpha-bkt", true},
-		{"alpha-bkt.s3.test:8333", "s3.test:443", "", false},
-		{"s3.test", "s3.test:443", "", false},
+		{"alpha-bkt.files.s3.test", "s3.test:443,files.s3.test", "alpha-bkt", true},
+		{"other.s3.test", "s3.test,s3.test:443,other.s3.test:443", "other", true},
 		{"s3.test:8333", "s3.test:8333", "", false},
 		{"develop.s3.test:8333", "s3.test:8333,develop.s3.test:8333", "", false},
 	}
