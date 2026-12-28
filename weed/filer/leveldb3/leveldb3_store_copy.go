@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	weed_util "github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -283,8 +285,9 @@ func toChangedKeys(changes []byte) (c changedKeys, err error) {
 	return c, err
 }
 
-// keepLinkBuckets keeps the default db's rows of the hard link records that
-// changes write to or delete from a bucket: see linkBucketKey.
+// keepLinkBuckets keeps the default db's rows of the hard link records and
+// inode rows that changes write to or delete from a bucket: see linkBucketKey
+// and keepInodePointer.
 func (store *LevelDB3Store) keepLinkBuckets(ctx context.Context, bucket string, changes []byte) error {
 	changed, err := toChangedKeys(changes)
 	if err != nil {
@@ -295,6 +298,12 @@ func (store *LevelDB3Store) keepLinkBuckets(ctx context.Context, bucket string, 
 		return err
 	}
 	for i, key := range changed.keys {
+		if filer.IsInodeRowKey(key) {
+			if err = store.keepInodePointer(ctx, bucket, key, changed.values[i]); err != nil {
+				return err
+			}
+			continue
+		}
 		if !filer.IsHardLinkId(key) {
 			continue
 		}
@@ -315,6 +324,52 @@ func (store *LevelDB3Store) keepLinkBuckets(ctx context.Context, bucket string, 
 		}
 	}
 	return nil
+}
+
+// keepInodePointer has the default db lead to the bucket for an inode that the
+// owner indexed from the root, or no longer once value is nil. The directory of
+// the bucket, which it is found by, may reach this filer later.
+func (store *LevelDB3Store) keepInodePointer(ctx context.Context, bucket string, key, value []byte) error {
+	outside, path := filer.WithKvPath(ctx, ""), weed_util.FullPath("/buckets/"+bucket)
+	bucketInodeOf := func(ctx context.Context) (uint64, error) {
+		value, err := store.KvGet(ctx, key)
+		if errors.Is(err, filer.ErrKvNotFound) {
+			return 0, nil
+		}
+		row := &filer_pb.InodeRow{}
+		if err == nil {
+			err = proto.Unmarshal(value, row)
+		}
+		return row.BucketInode, err
+	}
+	pointed, err := bucketInodeOf(outside)
+	if err != nil {
+		return err
+	}
+	if value == nil {
+		was, err := bucketInodeOf(filer.WithKvPath(ctx, path+"/"))
+		if err != nil || was == 0 || was != pointed {
+			return err
+		}
+		return store.KvDelete(outside, key)
+	}
+	row := &filer_pb.InodeRow{}
+	if err = proto.Unmarshal(value, row); err != nil || row.BucketInode == 0 || row.BucketInode == pointed {
+		return err
+	}
+	bucketKey := filer.InodeRowKey(row.BucketInode)
+	if _, err = store.KvGet(outside, bucketKey); errors.Is(err, filer.ErrKvNotFound) {
+		if value, err = proto.Marshal(&filer_pb.InodeRow{Path: []byte(path)}); err == nil {
+			err = store.KvPut(outside, bucketKey, value)
+		}
+	}
+	if err == nil {
+		value, err = proto.Marshal(&filer_pb.InodeRow{BucketInode: row.BucketInode})
+	}
+	if err != nil {
+		return err
+	}
+	return store.KvPut(outside, key, value)
 }
 
 // findOldLinks reports whether the default db has link records: those from
