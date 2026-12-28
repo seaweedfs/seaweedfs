@@ -1,0 +1,115 @@
+package chunk_cache
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+const bootTestChunkSize = 2 << 20
+
+// setBoot has the machine up in the boot named id until the test ends.
+func setBoot(t *testing.T, id string) {
+	realBootId := currentBootId
+	currentBootId = func() string { return id }
+	t.Cleanup(func() { currentBootId = realBootId })
+}
+
+func bootTestChunk(n int) (fileId string, data []byte) {
+	return fmt.Sprintf("1,%daabbccdd", n), bytes.Repeat([]byte{byte(n)}, bootTestChunkSize)
+}
+
+func setChunks(c *TieredChunkCache, first, last int) {
+	for n := first; n <= last; n++ {
+		c.SetChunk(bootTestChunk(n))
+	}
+}
+
+// chunksIn tells which of chunks 1 to 7 the cache has, and wants them to be
+// right.
+func chunksIn(t *testing.T, c *TieredChunkCache) string {
+	t.Helper()
+	var chunks []int
+	for n := 1; n <= 7; n++ {
+		fileId, want := bootTestChunk(n)
+		data := make([]byte, len(want))
+		if read, _ := c.ReadChunkAt(data, fileId, 0); read == 0 {
+			continue
+		}
+		if !bytes.Equal(data, want) {
+			t.Errorf("chunk %d reads %d..%d", n, data[0], data[len(data)-1])
+		}
+		chunks = append(chunks, n)
+	}
+	return fmt.Sprint(chunks)
+}
+
+func TestChunksOfAnEarlierBootAreDropped(t *testing.T) {
+	setBoot(t, "first")
+	dir := t.TempDir()
+	open := func() *TieredChunkCache { return NewTieredChunkCache(0, dir, 256, 1<<20, nil) }
+
+	c := open()
+	setChunks(c, 1, 5)
+	c.Shutdown()
+
+	c = open() // as when the process was killed
+	if got := chunksIn(t, c); got != "[1 2 3 4 5]" {
+		t.Errorf("found chunks %s after an exit of the process", got)
+	}
+	c.Shutdown()
+
+	// The machine loses power when half of chunk 3 is on the disk, and the index is.
+	files, _ := filepath.Glob(filepath.Join(dir, "*.dat"))
+	for _, file := range files {
+		if info, err := os.Stat(file); err != nil {
+			t.Fatal(err)
+		} else if info.Size() > 0 {
+			if err := os.Truncate(file, info.Size()/2); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setBoot(t, "second")
+
+	c = open()
+	if got := chunksIn(t, c); got != "[]" {
+		t.Errorf("found chunks %s after a power loss", got)
+	}
+	setChunks(c, 3, 7)
+	if got := chunksIn(t, c); got != "[3 4 5 6 7]" {
+		t.Errorf("found chunks %s after they were fetched again", got)
+	}
+	c.Shutdown()
+
+	c = open()
+	if got := chunksIn(t, c); got != "[3 4 5 6 7]" {
+		t.Errorf("found chunks %s after another exit of the process", got)
+	}
+	c.Shutdown()
+}
+
+// Two processes of one cache directory start together after the machine came up.
+// The one that is late has read that the files are of an earlier boot, but the
+// other one has them open by then.
+func TestFilesInUseAreNotDropped(t *testing.T) {
+	setBoot(t, "first")
+	dir := t.TempDir()
+	c := NewTieredChunkCache(0, dir, 256, 1<<20, nil)
+	defer c.Shutdown()
+	setChunks(c, 1, 5)
+
+	setBoot(t, "second")
+	late := NewTieredChunkCache(0, dir, 256, 1<<20, nil)
+	defer late.Shutdown()
+	setChunks(late, 6, 7)
+	if got := chunksIn(t, late); got != "[]" {
+		t.Errorf("the late one has chunks %s, want none on disk", got)
+	}
+	setChunks(c, 6, 6)
+	if got := chunksIn(t, c); got != "[1 2 3 4 5 6]" {
+		t.Errorf("found chunks %s in the cache that has the files open", got)
+	}
+}

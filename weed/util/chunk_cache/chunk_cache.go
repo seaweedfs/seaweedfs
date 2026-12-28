@@ -67,6 +67,9 @@ var giveBackInterval = 5 * time.Second
 // is under it.
 func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
 
+	// Asked before the files open: another process that opens the same directory
+	// notes the boot once those that it got are empty.
+	earlierBoot := hasEarlierBoot(dir)
 	c := &TieredChunkCache{
 		memCache:  NewChunkCacheInMemory(memoryBytes),
 		diskSpace: newDiskSpaceGuard(dir, minFreeSpace),
@@ -81,6 +84,11 @@ func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, un
 	c.diskCaches[2] = NewOnDiskCacheLayer(dir, diskLayerNames[2], diskSizeInUnit*unitSize/2, 2, c.diskSpace)
 	c.maxFilePartSizeInCache = uint64(unitSize*diskSizeInUnit) / 4
 
+	// The files are emptied after they opened, which locks them: those that
+	// another process has open are not touched.
+	if (!earlierBoot || c.emptyDiskFiles()) && c.holdsDiskFiles() {
+		noteBoot(dir)
+	}
 	if c.diskSpace != nil && c.holdsDiskFiles() {
 		c.stopGivingBack = make(chan struct{})
 		c.givingBackDone = make(chan struct{})
