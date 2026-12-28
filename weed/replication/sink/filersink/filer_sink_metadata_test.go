@@ -499,7 +499,8 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 // the copy, as it would have had the sink run in time: the live version brings
 // the rest of the metadata, and a copy with a pending remote rename only the lock.
 // Another live version with the same bytes, as filer.backup -s3.flattenVersions
-// writes over the key, does not take the event's hold.
+// writes over the key, does not take the event's hold. A copy whose live source
+// holds other content keeps the event's hold until that content arrives.
 func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
 	now := time.Now().Unix()
 	tagged := func(fileId, sourceFileId, tag, hold string, commitTsNs int64) *filer_pb.Entry {
@@ -516,6 +517,11 @@ func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
 		e.Extended[s3_constants.ExtVersionIdKey] = []byte("2")
 		return e
 	}
+	otherContent := func(e *filer_pb.Entry) *filer_pb.Entry {
+		e.Attributes.Mtime++
+		e.Chunks[0].FileId, e.Chunks[0].ETag = "5,02", "other"
+		return e
+	}
 	for _, tt := range []struct {
 		name                        string
 		pending                     bool
@@ -525,6 +531,11 @@ func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
 		{"the live version", false, sameVersion, s3_constants.LegalHoldOn, "3", "1"},
 		{"the live version, remote rename pending", true, sameVersion, s3_constants.LegalHoldOn, "1", "1"},
 		{"another version with the same bytes", false, otherVersion, s3_constants.LegalHoldOff, "3", "2"},
+		// the live version's own event brings the other content
+		{"other live content", false, otherContent, s3_constants.LegalHoldOn, "1", "1"},
+		{"other live content, remote rename pending", true, otherContent, s3_constants.LegalHoldOn, "1", "1"},
+		{"another version with other content", false, func(e *filer_pb.Entry) *filer_pb.Entry { return otherContent(otherVersion(e)) },
+			s3_constants.LegalHoldOn, "1", "1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			existing := tagged(copiedChunk, sourceChunk, "1", "", 0)

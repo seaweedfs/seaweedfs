@@ -426,12 +426,15 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 							base = locked
 						}
 						// other live content is decided on the replayed event, as
-						// before; the live version's own event brings it
+						// before; the live version's own event brings it, and the
+						// copy of the event's content takes the event's lock meanwhile
 						if u, h := catchUpMetadata(base, current, time.Now()); h && fs.sameLink(resp.Entry, current) {
 							if u == nil && base != resp.Entry {
 								u = base
 							}
 							entry, updated = current, u
+						} else if locked != nil {
+							updated = locked
 						} else {
 							holdsContent = false
 						}
