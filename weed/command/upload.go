@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -86,6 +87,10 @@ func runUpload(cmd *Command, args []string) bool {
 
 	if len(args) == 0 {
 		if *upload.dir == "" {
+			return false
+		}
+		if err := checkIncludePattern(*upload.include); err != nil {
+			fmt.Fprintf(os.Stderr, "upload: %v\n", err)
 			return false
 		}
 		var filePaths []string
@@ -208,4 +213,16 @@ func readMasterConfiguration(grpcDialOption grpc.DialOption, masterAddress pb.Se
 		return nil
 	})
 	return
+}
+
+// checkIncludePattern checks the syntax of the whole pattern. Match can stop at
+// a '*' after a mismatch, so '?' stands in for it here.
+func checkIncludePattern(pattern string) error {
+	if pattern == "" {
+		return nil
+	}
+	if _, err := filepath.Match(strings.ReplaceAll(pattern, "*", "?"), ""); err != nil {
+		return fmt.Errorf("invalid -include pattern %q: %w", pattern, err)
+	}
+	return nil
 }

@@ -178,8 +178,8 @@ func (v *Volume) CompactByVolumeData(opts *CompactOptions) error {
 	//v.accessLock.Lock()
 	//defer v.accessLock.Unlock()
 	//glog.V(3).Infof("Got Compaction lock...")
-	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
-		return v.compactingError()
+	if err := v.claimCompactionStep(); err != nil {
+		return err
 	}
 	defer v.isCompactionInProgress.Store(false)
 
@@ -222,8 +222,8 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 		return errTieredVolumeCompact(v.Id)
 	}
 
-	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
-		return v.compactingError()
+	if err := v.claimCompactionStep(); err != nil {
+		return err
 	}
 	defer v.isCompactionInProgress.Store(false)
 
@@ -253,14 +253,39 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 	return v.copyDataBasedOnIndexFile(opts)
 }
 
+// checkStillMounted refuses a step of a compaction on a volume that was unloaded
+// after the caller looked it up: another mount of it may use the files by then.
+// Callers hold the locks doClose needs.
+func (v *Volume) checkStillMounted(step string) error {
+	if v.closed.Load() {
+		return fmt.Errorf("volume %d was closed before the %s of its compaction: %w", v.Id, step, ErrVolumeNotFound)
+	}
+	return nil
+}
+
+// claimCompactionStep claims the compaction flag for a new compaction step. A
+// volume being unloaded starts none, while a step admitted before the unload
+// began still finishes. The check runs with the flag held, which an unload
+// needs before it can close the volume.
+func (v *Volume) claimCompactionStep() error {
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return v.compactingError()
+	}
+	if v.unloading.Load() {
+		v.isCompactionInProgress.Store(false)
+		return fmt.Errorf("volume %d is being unmounted: %w", v.Id, ErrVolumeNotFound)
+	}
+	return nil
+}
+
 func (v *Volume) CommitCompact() error {
 	if v.MemoryMapMaxSizeMb != 0 { //it makes no sense to compact in memory
 		return nil
 	}
 	glog.V(0).Infof("Committing volume %d vacuuming...", v.Id)
 
-	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
-		return v.compactingError()
+	if err := v.claimCompactionStep(); err != nil {
+		return err
 	}
 	defer v.isCompactionInProgress.Store(false)
 
@@ -272,6 +297,9 @@ func (v *Volume) CommitCompact() error {
 	defer releaseStatus()
 
 	glog.V(3).Infof("Got volume %d committing lock...", v.Id)
+	if err := v.checkStillMounted("commit"); err != nil {
+		return err
+	}
 	if v.HasRemoteFile() {
 		// The volume was tiered after the copy started: the reload would read
 		// the remote object through the compacted index. Drop the copy and its
@@ -589,6 +617,9 @@ func (v *Volume) cleanupCompact() error {
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
+	if err := v.checkStillMounted("cleanup"); err != nil {
+		return err
+	}
 	if util.FileExists(v.FileName(".cpc")) {
 		return fmt.Errorf("volume %d: refusing cleanup while commit marker present", v.Id)
 	}

@@ -108,6 +108,12 @@ type FileHandle struct {
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
 
+	// leftOutTsNs is the time of the latest chunk that the last periodic flush
+	// left out, see flushFileMetadata. Under the handle lock.
+	leftOutTsNs int64
+	// growth is the size the file was grown to, see fileGrowth.
+	growth fileGrowth
+
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
 	// givenUp counts the appends that gave their bytes up unstored, before they do.
@@ -262,6 +268,7 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 		fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(entry.Chunks)))
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
+		fh.growth.cut(int64(fileSize))
 		if fh.entryChunkGroup != nil {
 			_ = fh.entryChunkGroup.Close()
 		}
@@ -350,6 +357,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
+		fh.growth.cut(int64(e.GetAttributes().GetFileSize()))
 		// The merge published the stored link id and count, which a peer's
 		// link or unlink moved; kept as they were, the next flush would store
 		// the old ones.
@@ -697,11 +705,14 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 			m.truncatedTo = int64(size)
 		}
 	})
+	fh.growth.cut(int64(size))
 }
 
-// noteGrow records a truncate that grew the file over the current base.
-func (fh *FileHandle) noteGrow() {
+// noteGrow records a truncate or fallocate that grew the file to size over the
+// current base.
+func (fh *FileHandle) noteGrow(size uint64) {
 	fh.markBase(func(m *baseMark) { m.grew = true })
+	fh.growth.grow(int64(size))
 }
 
 // noteRewrite records that the handle's chunks were rewritten from its view

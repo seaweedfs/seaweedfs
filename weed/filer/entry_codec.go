@@ -252,6 +252,9 @@ func EqualEntry(a, b *Entry) bool {
 	if a.Quota != b.Quota {
 		return false
 	}
+	if a.WORMEnforcedAtTsNs != b.WORMEnforcedAtTsNs {
+		return false
+	}
 	return true
 }
 
