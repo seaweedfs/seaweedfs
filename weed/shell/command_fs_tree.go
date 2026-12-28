@@ -86,8 +86,8 @@ func treeTraverseDirectory(writer io.Writer, filerClient filer_pb.FilerClient, d
 		}
 		return nil
 	})
-	if err != nil {
-		return directoryCount, fileCount, fmt.Errorf("list %s: %w", dir, err)
+	if err != nil && subErr == nil {
+		subErr = fmt.Errorf("list %s: %w", dir, err)
 	}
 	return directoryCount, fileCount, subErr
 }
