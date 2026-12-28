@@ -275,7 +275,7 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 	if len(allLocations) == 0 {
 		return nil, fmt.Errorf("no volume server found with disk type %s%s", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
 	}
-	if !slices.ContainsFunc(allLocations, func(l location) bool { return !l.dataNode.Maintenance }) {
+	if len(volumeIds) > 0 && !slices.ContainsFunc(allLocations, func(l location) bool { return !l.dataNode.Maintenance }) {
 		return nil, fmt.Errorf("every volume server with disk type %s%s is in maintenance mode", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
 	}
 

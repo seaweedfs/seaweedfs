@@ -466,8 +466,14 @@ func TestTierMoveFailsWhenEveryTargetIsInMaintenance(t *testing.T) {
 		Id: "dc1", RackInfos: []*master_pb.RackInfo{{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{cold}}},
 	}}}
 
-	_, err := MoveVolumesToTier(context.Background(), nil, io.Discard, topo, nil, TierMoveOptions{ToDiskType: types.ToDiskType("cold")})
+	opts := TierMoveOptions{ToDiskType: types.ToDiskType("cold")}
+	_, err := MoveVolumesToTier(context.Background(), nil, io.Discard, topo, []needle.VolumeId{7}, opts)
 	require.ErrorContains(t, err, "is in maintenance mode")
+
+	// with nothing to move there is nothing to fail
+	moved, err := MoveVolumesToTier(context.Background(), nil, io.Discard, topo, nil, opts)
+	require.NoError(t, err)
+	assert.Empty(t, moved)
 }
 
 // doVolumeTierMove takes the first destination in this order with a free slot.
