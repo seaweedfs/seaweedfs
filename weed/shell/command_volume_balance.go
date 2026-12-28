@@ -421,6 +421,8 @@ type Node struct {
 	selectedVolumes map[uint32]*master_pb.VolumeInformationMessage
 	dc              string
 	rack            string
+	// refused counts the volumes an evacuation could not move here for lack of space
+	refused int
 }
 
 type volumeBalanceMove struct {
@@ -965,6 +967,12 @@ func maybeMoveOneVolume(commandEnv *CommandEnv, volumeReplicas map[uint32][]*Vol
 		}
 	}
 	return
+}
+
+// isRefusedForSpace reports a move that left the volume on the source as it was,
+// since the target had no space for it.
+func isRefusedForSpace(err error) bool {
+	return volume_move.IsNoSpaceLeftError(err) && !errors.Is(err, volume_move.ErrSourceKeptReadonly)
 }
 
 func moveVolume(commandEnv *CommandEnv, v *master_pb.VolumeInformationMessage, fullNode *Node, emptyNode *Node, ioBytePerSecond int64, applyChange bool) error {
