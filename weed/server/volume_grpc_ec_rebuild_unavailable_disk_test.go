@@ -91,3 +91,47 @@ func TestVolumeEcShardsRebuild_LeavesOutAnUnavailableDisk(t *testing.T) {
 	})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
 }
+
+// A sidecar on a failing disk is not read, so the rebuild cannot tell that the
+// volume has none and must not write a new one over it.
+func TestVolumeEcShardsRebuild_NoBitrotBackfillPastAnUnavailableDisk(t *testing.T) {
+	tempDir := t.TempDir()
+	failing, working := filepath.Join(tempDir, "failing"), filepath.Join(tempDir, "working")
+	require.NoError(t, os.MkdirAll(failing, 0o755))
+	require.NoError(t, os.MkdirAll(working, 0o755))
+	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{failing, working}, []int32{100, 100}, []util.MinFreeSpace{{}, {}}, "",
+		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType, types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	st, err := storage.NewState(t.TempDir())
+	require.NoError(t, err)
+	store.State = st
+	vs := &VolumeServer{store: store}
+
+	const collection, vid = "col", needle.VolumeId(43)
+	onFailing := erasure_coding.EcShardFileName(collection, failing, int(vid))
+	onWorking := erasure_coding.EcShardFileName(collection, working, int(vid))
+	dat := make([]byte, 7000)
+	_, err = rand.Read(dat)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(onWorking+".dat", dat, 0o644))
+	prot, err := erasure_coding.WriteEcFiles(onWorking, nil)
+	require.NoError(t, err)
+	require.NoError(t, erasure_coding.SaveBitrotSidecar(erasure_coding.BitrotSidecarPath(onFailing, 0), prot))
+	require.NoError(t, os.WriteFile(onWorking+".ecx", make([]byte, 16), 0o644))
+	shardName := erasure_coding.ToExt(0)
+	require.NoError(t, os.Rename(onWorking+shardName, onFailing+shardName))
+
+	require.NoError(t, os.Rename(failing, failing+".gone"))
+	store.Locations[0].CheckDiskSpace(stats.DiskIOProbeConfig{MaxStatFailures: 1})
+	require.True(t, store.Locations[0].IsUnavailable())
+	require.NoError(t, os.Rename(failing+".gone", failing))
+
+	resp, err := vs.VolumeEcShardsRebuild(context.Background(), &volume_server_pb.VolumeEcShardsRebuildRequest{
+		VolumeId:   uint32(vid),
+		Collection: collection,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{0}, resp.RebuiltShardIds)
+	require.NoFileExists(t, erasure_coding.BitrotSidecarPath(onWorking, 0))
+}
