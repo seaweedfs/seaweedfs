@@ -509,7 +509,7 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			}
 			return nil
 		} else {
-			location.checkReadOnly()
+			location.checkReadOnly(true)
 			return err
 		}
 	}

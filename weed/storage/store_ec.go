@@ -93,7 +93,7 @@ func (s *Store) FindEcShardTargetLocation(collection string, vid needle.VolumeId
 	)
 	for _, loc := range s.Locations {
 		owned := ownedEcShardCount(loc, vid, shardIds)
-		if loc.readOnlyMount || (requiredDiskType != "" && loc.DiskType != types.ToDiskType(requiredDiskType)) {
+		if loc.isReadOnly() || (requiredDiskType != "" && loc.DiskType != types.ToDiskType(requiredDiskType)) {
 			// An owner that cannot take the copy still owns the shard:
 			// placing another copy on a sibling would register it on two disks.
 			// A typed copy also yields to an unmounted file of the shard there,
@@ -105,7 +105,7 @@ func (s *Store) FindEcShardTargetLocation(collection string, vid needle.VolumeId
 		}
 		freeCount := ecFreeShardCount(loc, dataShardCount)
 		if owned == 0 {
-			if loc.isDiskSpaceLow.Load() || loc.isReadOnly() {
+			if loc.isDiskSpaceLow.Load() {
 				continue
 			}
 			if freeCount <= 0 {

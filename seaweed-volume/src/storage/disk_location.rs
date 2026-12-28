@@ -845,7 +845,8 @@ impl DiskLocation {
             vid,
             needle_map_kind,
             spec,
-        )?;
+        )
+        .inspect_err(|_| self.check_read_only(true))?;
         v.location_disk_space_low = self.is_disk_space_low.clone();
         v.location_read_only = self.turned_read_only.clone();
         crate::metrics::VOLUME_GAUGE
@@ -1089,12 +1090,20 @@ impl DiskLocation {
         self.read_only_mount || self.turned_read_only.load(Ordering::Relaxed)
     }
 
-    /// Look whether a filesystem turned read-only, or back.
-    fn check_read_only(&self) {
+    /// Look whether a filesystem turned read-only, or back. On newer kernels
+    /// ext4 does not say so when it has stopped the writes after an error. If
+    /// there is a reason to ask, it is tried out.
+    fn check_read_only(&self, write_failed: bool) {
         if self.read_only_mount {
             return;
         }
-        let on = is_read_only_mount(&self.directory) || is_read_only_mount(&self.idx_directory);
+        let on = if is_read_only_mount(&self.directory) || is_read_only_mount(&self.idx_directory) {
+            true
+        } else if write_failed || self.turned_read_only.load(Ordering::Relaxed) {
+            !takes_new_files(&self.directory) || !takes_new_files(&self.idx_directory)
+        } else {
+            return;
+        };
         if self.turned_read_only.swap(on, Ordering::Relaxed) == on {
             return;
         }
@@ -1110,7 +1119,7 @@ impl DiskLocation {
 
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
-        self.check_read_only();
+        self.check_read_only(false);
         let (total, free) = get_disk_stats(&self.directory);
         self.disk_total_bytes.store(total, Ordering::Relaxed);
         self.disk_free_bytes.store(free, Ordering::Relaxed);
@@ -1667,6 +1676,18 @@ pub(crate) fn is_read_only_mount(path: &str) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn is_read_only_mount(_path: &str) -> bool {
     false
+}
+
+/// False only for a filesystem that refuses all writes. Go's `takesNewFiles`.
+fn takes_new_files(dir: &str) -> bool {
+    let path = std::path::Path::new(dir).join(format!(".takes_writes_{}", uuid::Uuid::new_v4()));
+    match fs::File::create_new(&path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+            true
+        }
+        Err(e) => e.kind() != io::ErrorKind::ReadOnlyFilesystem,
+    }
 }
 
 /// Get total and free disk space for a given path.

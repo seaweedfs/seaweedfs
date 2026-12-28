@@ -4373,6 +4373,7 @@ impl Volume {
                 None => Ok(()),
             };
             if let Err(e) = indexed {
+                self.check_read_only_disk(&e);
                 if fsync {
                     // The record is already down but nothing indexes it, the
                     // same state a failed .idx flush leaves behind, so it gets
@@ -4809,7 +4810,7 @@ impl Volume {
         if let Some(e) = self.unavailable_error() {
             return Err(e);
         }
-        if self.no_write_flags().0 || self.writes_stopped.load(Ordering::Acquire) {
+        if self.read_only_reasons().1 {
             return Err(VolumeError::ReadOnly(self.id));
         }
         Ok(())
@@ -4886,6 +4887,7 @@ impl Volume {
         if let Some(nm) = &mut io.nm
             && let Err(e) = nm.delete(n.id, Offset::from_actual_offset(offset as i64))
         {
+            self.check_read_only_disk(&e);
             // The map already dropped the needle, so a retry, durable or not,
             // would ack without the missing .idx row. Stop taking writes.
             self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
@@ -6903,7 +6905,8 @@ impl Volume {
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
         if let Some(ref mut nm) = io.nm {
-            nm.put(needle_id, offset, size)?;
+            nm.put(needle_id, offset, size)
+                .inspect_err(|e| self.check_read_only_disk(e))?;
         }
         if self.maybe_checkpoint_index(&mut io, false) {
             self.io_errors.record_success_at(landed_at);
@@ -8063,12 +8066,18 @@ impl Volume {
     }
 
     /// Matches Go's `Volume.checkReadWriteError`: it counts the errors that
-    /// tell of a failing disk, and one write that finds the filesystem
-    /// read-only stops the writes to all volumes there.
+    /// tell of a failing disk.
     fn check_read_write_error(&self, err: Option<&io::Error>) {
         self.io_errors.check_read_write_error(err);
-        #[cfg(unix)]
-        if err.is_some_and(|e| e.raw_os_error() == Some(libc::EROFS))
+        if let Some(e) = err {
+            self.check_read_only_disk(e);
+        }
+    }
+
+    /// Stop the writes to all volumes of a disk when one finds the filesystem
+    /// read-only. Go's `Volume.checkReadOnlyDisk`.
+    fn check_read_only_disk(&self, e: &io::Error) {
+        if e.kind() == io::ErrorKind::ReadOnlyFilesystem
             && !self.location_read_only.swap(true, Ordering::Relaxed)
         {
             error!(
@@ -8849,6 +8858,10 @@ mod tests {
                 v.write_needle(&mut needle(2), true, false),
                 Err(VolumeError::ReadOnly(_))
             ));
+            assert!(matches!(
+                v.delete_needle(&mut needle(1), false),
+                Err(VolumeError::ReadOnly(_))
+            ));
         }
         assert_eq!(loc.free_volume_count(), 0);
         let mut read = needle(1);
@@ -8860,6 +8873,53 @@ mod tests {
         loc.check_disk_space();
         assert!(!first.is_read_only() && !second.is_read_only());
         assert_eq!(loc.free_volume_count(), 8);
+    }
+
+    /// The index can be on a filesystem of its own, and that one turns
+    /// read-only. Mirrors Go's TestIndexThatTurnsReadOnlyStopsTheWrites.
+    #[cfg(unix)]
+    #[test]
+    fn test_index_that_turns_read_only_stops_the_writes() {
+        struct ReadOnlyIdx;
+        impl io::Write for ReadOnlyIdx {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EROFS))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl io::Seek for ReadOnlyIdx {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+        impl crate::storage::needle_map::IdxFileWriter for ReadOnlyIdx {
+            fn sync_all(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn truncate_to(&mut self, _: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for delete in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            let mut n = batch_needle(1, 0xaa, b"landed");
+            v.write_needle(&mut n, true, false).unwrap();
+
+            let mut io = v.io.write().unwrap();
+            io.nm.as_mut().unwrap().set_idx_file(Box::new(ReadOnlyIdx), 0);
+            drop(io);
+            if delete {
+                v.delete_needle(&mut n, false).unwrap_err();
+            } else {
+                let mut other = batch_needle(2, 0xbb, b"not-indexed");
+                v.write_needle(&mut other, true, false).unwrap_err();
+            }
+            assert!(v.location_read_only.load(Ordering::Relaxed));
+        }
     }
 
     /// On a filesystem that turned read-only a failed append stores nothing and
@@ -11405,8 +11465,9 @@ mod tests {
         let mut first = batch_needle(1, 0xaa, b"landed");
         v.write_needle(&mut first, true, true).unwrap();
 
-        // A read-only .dat handle fails the append and the truncate-back alike.
-        v.io.write().unwrap().dat_file = Some(File::open(v.file_name(".dat")).unwrap());
+        // The append fails with its bytes on the .dat, and so does the truncate.
+        v.fail_append_for_test(&[NeedleId(2)]);
+        v.fail_next_truncate_for_test(true);
         let mut n = batch_needle(2, 0xbb, b"never-lands");
         v.write_needle(&mut n, true, false).unwrap_err();
 

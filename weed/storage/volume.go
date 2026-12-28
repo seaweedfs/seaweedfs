@@ -854,11 +854,16 @@ func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
 	return readOnly, readOnly && !noWriteOrDelete
 }
 
-// checkReadWriteError counts the errors that tell of a failing disk. One write
-// that finds the filesystem read-only stops the writes to all volumes there.
+// checkReadWriteError counts the errors that tell of a failing disk.
 func (v *Volume) checkReadWriteError(err error) {
 	v.IoErrorTracker.checkReadWriteError(err)
-	if err != nil && errors.Is(err, syscall.EROFS) && v.location != nil {
+	v.checkReadOnlyDisk(err)
+}
+
+// checkReadOnlyDisk stops the writes to all volumes of a disk when one finds
+// the filesystem read-only.
+func (v *Volume) checkReadOnlyDisk(err error) {
+	if errors.Is(err, syscall.EROFS) && v.location != nil {
 		v.location.setTurnedReadOnly(true)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -24,6 +25,17 @@ func (f readOnlyFile) WriteAt([]byte, int64) (int, error) {
 
 func (f readOnlyFile) Truncate(int64) error {
 	return &os.PathError{Op: "truncate", Path: f.Name(), Err: syscall.EROFS}
+}
+
+// readOnlyIndex is an .idx on a filesystem that turned read-only.
+type readOnlyIndex struct{ NeedleMapper }
+
+func (readOnlyIndex) Put(types.NeedleId, types.Offset, types.Size) error {
+	return &os.PathError{Op: "write", Path: "1.idx", Err: syscall.EROFS}
+}
+
+func (readOnlyIndex) Delete(types.NeedleId, types.Offset) error {
+	return &os.PathError{Op: "write", Path: "1.idx", Err: syscall.EROFS}
 }
 
 // Linux makes a filesystem read-only when it finds an error in it. The first
@@ -76,6 +88,7 @@ func TestDiskThatTurnsReadOnlyStopsTheWritesToItsVolumes(t *testing.T) {
 	require.EqualValues(t, 12, maxVolumes, "the disk offers no free slots")
 	for _, v := range onBad {
 		require.ErrorIs(t, v.CheckWritable(), ErrorReadOnly)
+		require.Error(t, v.CheckDeletable())
 	}
 	for _, v := range onGood {
 		require.NoError(t, v.CheckWritable())
@@ -90,9 +103,38 @@ func TestDiskThatTurnsReadOnlyStopsTheWritesToItsVolumes(t *testing.T) {
 	require.Equal(t, n.Data, read.Data)
 
 	// the check that runs every minute finds the folder writable
-	store.Locations[0].checkReadOnly()
+	store.Locations[0].checkReadOnly(false)
 	store.RequestFullVolumeList()
 	vids, maxVolumes = readOnly()
 	require.Empty(t, vids)
 	require.EqualValues(t, 20, maxVolumes)
+}
+
+// The index can be on a filesystem of its own, and that one turns read-only.
+func TestIndexThatTurnsReadOnlyStopsTheWrites(t *testing.T) {
+	for name, change := range map[string]func(v *Volume, n *needle.Needle) error{
+		"write": func(v *Volume, _ *needle.Needle) error {
+			_, _, _, err := v.writeNeedle2(newRandomNeedle(2), true, false, false)
+			return err
+		},
+		"delete": func(v *Volume, n *needle.Needle) error {
+			_, err := v.deleteNeedle2(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, false)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			require.NoError(t, err)
+			defer v.Close()
+			v.location = &DiskLocation{Directory: dir, IdxDirectory: dir}
+			n := newRandomNeedle(1)
+			_, _, _, err = v.writeNeedle2(n, true, false, false)
+			require.NoError(t, err)
+
+			v.nm = readOnlyIndex{v.nm}
+			require.Error(t, change(v, n))
+			require.True(t, v.location.isReadOnly())
+		})
+	}
 }

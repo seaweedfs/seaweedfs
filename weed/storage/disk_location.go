@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -957,7 +959,7 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 
 		glog.V(logLevel).Infof("dir %s %s", dir, desc)
 	}
-	l.checkReadOnly()
+	l.checkReadOnly(false)
 }
 
 // isReadOnly reports whether the filesystem of the location takes no writes.
@@ -965,11 +967,29 @@ func (l *DiskLocation) isReadOnly() bool {
 	return l.readOnlyMount || l.turnedReadOnly.Load()
 }
 
-// checkReadOnly looks whether a filesystem turned read-only, or back.
-func (l *DiskLocation) checkReadOnly() {
-	if !l.readOnlyMount {
-		l.setTurnedReadOnly(util.IsReadOnlyMount(l.Directory) || util.IsReadOnlyMount(l.IdxDirectory))
+// checkReadOnly looks whether a filesystem turned read-only, or back. On newer
+// kernels ext4 does not say so when it has stopped the writes after an error.
+// If there is a reason to ask, it is tried out.
+func (l *DiskLocation) checkReadOnly(writeFailed bool) {
+	if l.readOnlyMount {
+		return
 	}
+	if util.IsReadOnlyMount(l.Directory) || util.IsReadOnlyMount(l.IdxDirectory) {
+		l.setTurnedReadOnly(true)
+	} else if writeFailed || l.turnedReadOnly.Load() {
+		l.setTurnedReadOnly(!takesNewFiles(l.Directory) || !takesNewFiles(l.IdxDirectory))
+	}
+}
+
+// takesNewFiles is false only for a filesystem that refuses all writes.
+func takesNewFiles(dir string) bool {
+	f, err := os.CreateTemp(dir, ".takes_writes_*")
+	if err != nil {
+		return !errors.Is(err, syscall.EROFS)
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return true
 }
 
 func (l *DiskLocation) setTurnedReadOnly(on bool) {

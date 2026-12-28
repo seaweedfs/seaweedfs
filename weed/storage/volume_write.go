@@ -520,6 +520,7 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 	nv, ok := v.nm.Get(n.Id)
 	if !ok || uint64(nv.Offset.ToActualOffset()) < offset {
 		if err = v.nm.Put(n.Id, ToOffset(int64(offset)), n.Size); err != nil {
+			v.checkReadOnlyDisk(err)
 			err = fmt.Errorf("index needle %d of volume %d at offset %d: %w", n.Id, v.Id, offset, err)
 			glog.V(0).Info(err)
 			if fsync {
@@ -666,6 +667,7 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 
 func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64) error {
 	if err := v.nm.Delete(n.Id, ToOffset(int64(offset))); err != nil {
+		v.checkReadOnlyDisk(err)
 		// The map already dropped the needle, so a retry, durable or not, would
 		// ack without the missing .idx row. Stop taking writes.
 		v.noWriteLock.Lock()
@@ -1047,6 +1049,7 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 
 	// add to needle map
 	if err = v.nm.Put(needleId, ToOffset(int64(offset)), size); err != nil {
+		v.checkReadOnlyDisk(err)
 		err = fmt.Errorf("index needle %d of volume %d at offset %d: %w", needleId, v.Id, offset, err)
 		glog.V(0).Info(err)
 	}
