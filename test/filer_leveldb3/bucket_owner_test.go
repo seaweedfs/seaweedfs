@@ -45,7 +45,7 @@ func (c *cluster) own(bucket string, n *filerNode) {
 }
 
 func TestOperationsOnBucketOwners(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	testOperations(t, c, func() {
 		c.own("one", c.filers[1])
 		c.own("two", c.filers[2])
@@ -61,6 +61,6 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 }
 
 func TestS3OperationsOnBucketOwners(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	testS3Operations(t, c, func() { c.own("objects", c.filers[1]) })
 }

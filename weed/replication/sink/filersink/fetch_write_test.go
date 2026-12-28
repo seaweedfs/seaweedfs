@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -334,11 +335,11 @@ func TestFetchAndWriteRejectsZeroByteSource(t *testing.T) {
 		err    error
 	}, 1)
 	go func() {
-		gotFileId, gotErr := fs.fetchAndWrite(sourceChunk, "/dst/index.bin", nil, "")
+		stored, gotErr := fs.fetchAndWrite(sourceChunk, "/dst/index.bin", nil, "")
 		done <- struct {
 			fileId string
 			err    error
-		}{gotFileId, gotErr}
+		}{stored.GetFileId(), gotErr}
 	}()
 
 	select {
@@ -850,6 +851,145 @@ func TestReplicateManifestClearsItsVolumeWait(t *testing.T) {
 	}
 	if _, found := fs.missingVolumes.Load("5"); !found {
 		t.Error("a failed read must keep its volume's wait")
+	}
+}
+
+// memoryVolume is a volume server that keeps what is uploaded to it.
+type memoryVolume struct {
+	mu      sync.Mutex
+	data    map[string][]byte
+	gzipped map[string]bool
+}
+
+func (v *memoryVolume) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fid := strings.TrimPrefix(r.URL.Path, "/")
+	if r.Method == http.MethodGet {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write(v.data[fid])
+		return
+	}
+	form, err := r.MultipartReader()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	part, err := form.NextPart()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, _ := io.ReadAll(part)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.data[fid], v.gzipped[fid] = data, part.Header.Get("Content-Encoding") == "gzip"
+	w.WriteHeader(http.StatusCreated)
+	fmt.Fprintf(w, `{"size":%d}`, len(data))
+}
+
+// open returns the bytes a reader of chunk gets.
+func (v *memoryVolume) open(t *testing.T, chunk *filer_pb.FileChunk) []byte {
+	t.Helper()
+	v.mu.Lock()
+	data, gzipped := v.data[chunk.GetFileIdString()], v.gzipped[chunk.GetFileIdString()]
+	v.mu.Unlock()
+	var err error
+	if len(chunk.CipherKey) > 0 {
+		data, err = util.Decrypt(data, chunk.CipherKey)
+		require.NoError(t, err)
+		gzipped = chunk.IsCompressed
+	}
+	if gzipped {
+		data, err = util.DecompressData(data)
+		require.NoError(t, err)
+	}
+	return data
+}
+
+type cipherTargetFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	cipher   bool
+	volume   string
+	assigned atomic.Int32
+}
+
+func (f *cipherTargetFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Cipher: f.cipher}, nil
+}
+
+func (f *cipherTargetFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{
+		FileId:   fmt.Sprintf("9,%02x637037d6", f.assigned.Add(1)),
+		Count:    1,
+		Location: &filer_pb.Location{Url: f.volume, PublicUrl: f.volume},
+	}, nil
+}
+
+// Every chunk the sink uploads is encrypted if the target filer encrypts, and
+// ciphertext copied from an encrypted source is kept as it is either way.
+func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
+	plain := bytes.Repeat([]byte("text that compresses well. "), 1000)
+	sourceKey := util.GenCipherKey()
+	sealed, err := util.Encrypt(plain, sourceKey)
+	require.NoError(t, err)
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: uint64(len(plain)), ETag: "listed"}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	require.NoError(t, err)
+
+	for name, encrypts := range map[string]bool{"plain target": false, "encrypting target": true} {
+		t.Run(name, func(t *testing.T) {
+			volume := &memoryVolume{
+				data:    map[string][]byte{"5,01637037d6": plain, "5,02637037d6": sealed, "6,03637037d6": manifest},
+				gzipped: map[string]bool{},
+			}
+			server := httptest.NewServer(volume)
+			defer server.Close()
+			volumeAddress := strings.TrimPrefix(server.URL, "http://")
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			target := grpc.NewServer()
+			filer_pb.RegisterSeaweedFilerServer(target, &cipherTargetFiler{cipher: encrypts, volume: volumeAddress})
+			go target.Serve(listener)
+			t.Cleanup(func() { target.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+
+			chunks := []*filer_pb.FileChunk{
+				{FileId: "5,01637037d6", Size: uint64(len(plain)), ETag: "plain"},
+				{FileId: "5,02637037d6", Size: uint64(len(plain)), CipherKey: sourceKey, ETag: "sealed"},
+				{FileId: "6,03637037d6", Size: uint64(len(plain)), IsChunkManifest: true, ETag: "manifest"},
+			}
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, &filer_pb.Entry{Chunks: chunks}, volumeAddress, "5", "6"),
+				grpcAddress:    listener.Addr().String(),
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				dir:            "/dst",
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			copied, err := fs.replicateChunks(context.Background(), chunks, "/dst/x.txt", &filer_pb.Entry{Chunks: chunks}, "")
+			require.NoError(t, err)
+			for i, chunk := range copied {
+				require.Equal(t, chunks[i].ETag, chunk.ETag, "chunk %d keeps the source ETag", i)
+			}
+
+			require.Equal(t, plain, volume.open(t, copied[0]))
+			require.Equal(t, encrypts, len(copied[0].CipherKey) > 0, "data chunk key")
+
+			require.Equal(t, sealed, volume.data[copied[1].FileId], "ciphertext must be copied as it is")
+			require.Equal(t, []byte(sourceKey), copied[1].CipherKey)
+
+			require.Equal(t, encrypts, len(copied[2].CipherKey) > 0, "manifest chunk key")
+			listed := &filer_pb.FileChunkManifest{}
+			require.NoError(t, proto.Unmarshal(volume.open(t, copied[2]), listed))
+			require.Len(t, listed.Chunks, 1)
+			filer_pb.AfterEntryDeserialization(listed.Chunks)
+			require.Equal(t, encrypts, len(listed.Chunks[0].CipherKey) > 0, "listed chunk key")
+			require.Equal(t, "listed", listed.Chunks[0].ETag)
+			require.Equal(t, plain, volume.open(t, listed.Chunks[0]))
+		})
 	}
 }
 
@@ -1918,6 +2058,51 @@ func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
 	}
 }
 
+// A create that was superseded already brought the destination the newer
+// version. The update that follows must not copy the same chunk a second time.
+func TestUpdateEntryCopiesAHeldChunkOnce(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,03637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// every read answers with the manifest, so copying a data chunk fails on its size
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer volume.Close()
+
+	first := &filer_pb.FileChunk{FileId: "5,01637037d6", Size: 10}
+	for name, added := range map[string]*filer_pb.FileChunk{
+		"data chunk": {FileId: "5,02637037d6", Offset: 10, Size: 10},
+		"manifest":   {FileId: "6,03637037d6", Offset: 10, Size: 10, IsChunkManifest: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 100}, Chunks: []*filer_pb.FileChunk{first}}
+			after := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 200}, Chunks: []*filer_pb.FileChunk{first, added}}
+			existing := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 200}, Chunks: []*filer_pb.FileChunk{
+				{FileId: "7,0c1", SourceFileId: first.FileId, Size: 10},
+				{FileId: "7,0c2", SourceFileId: added.FileId, Offset: 10, Size: 10, IsChunkManifest: added.IsChunkManifest},
+			}}
+			dst, dstAddr := startRecordingFiler(t, existing)
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, after, strings.TrimPrefix(volume.URL, "http://"), "5", "6"),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+				t.Fatalf("UpdateEntry: %v", err)
+			}
+			if updated := dst.lastUpdate.Load(); updated == nil || len(updated.GetChunks()) != 2 {
+				t.Fatalf("the destination must keep its two copies, got %+v", updated.GetChunks())
+			}
+		})
+	}
+}
+
 func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
 	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{
 		{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true},
@@ -2050,6 +2235,35 @@ func TestCompareChunksCopiesChunksOfTruncatedManifest(t *testing.T) {
 	}
 	if len(added) != 2 || added[0].Size != 10 || added[1].Size != 3 {
 		t.Errorf("to copy %v, want both chunks it held", added)
+	}
+}
+
+// An append can fold a file's chunks into a manifest. The destination drops its
+// flat copies and copies the manifest, which brings the new chunk with it.
+func TestCompareChunksCopiesFoldedChunksWithTheirManifest(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}, {FileId: "5,02637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer server.Close()
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{server.URL + "/" + fileId}, nil
+	}
+
+	before := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}}}
+	after := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0].FileId != "5,01637037d6" {
+		t.Errorf("deleted %v, want the folded chunk", deleted)
+	}
+	if len(added) != 1 || !added[0].IsChunkManifest {
+		t.Errorf("to copy %v, want only the manifest", added)
 	}
 }
 

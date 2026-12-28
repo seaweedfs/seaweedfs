@@ -413,7 +413,9 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 			l.v11, l.formatBehind = true, behind
 			l.setHeadLocked(head)
 			head = l.head
-			log.Printf("level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1")
+			if !cfg.NamedVolume {
+				log.Printf("level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1")
+			}
 		}
 	}
 	// Once the format is known, before anything local is written: a v1.1
