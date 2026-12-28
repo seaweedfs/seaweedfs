@@ -153,6 +153,8 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 	// entries carrying a delete's attribute without being what a delete stores
 	remoteMarker := proto.Clone(marker).(*filer_pb.Entry)
 	remoteMarker.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 1 << 20}
+	linkedMarker := proto.Clone(marker).(*filer_pb.Entry)
+	linkedMarker.HardLinkId, linkedMarker.HardLinkCounter = []byte("link"), 2
 	markedObject := &filer_pb.Entry{Name: "k", Attributes: marker.Attributes, Extended: marker.Extended}
 	pointingFile := &filer_pb.Entry{Name: markerFolder.Name, Attributes: emptyObject.Attributes, Extended: markerFolder.Extended}
 
@@ -168,6 +170,7 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 		{"versions folder naming a marker", 1, []string{bucketRule}, "/buckets/bkt", markerFolder, true},
 		{"empty object", 1, []string{bucketRule}, "/buckets/bkt", emptyObject, false},
 		{"remote-backed marker", 1, []string{bucketRule}, "/buckets/bkt/k.versions", remoteMarker, false},
+		{"hard link to a file, marked as one", 1, []string{bucketRule}, "/buckets/bkt/k.versions", linkedMarker, false},
 		{"object marked as a delete marker", 1, []string{bucketRule}, "/buckets/bkt", markedObject, false},
 		{"file marked as a versions folder", 1, []string{bucketRule}, "/buckets/bkt", pointingFile, false},
 		{"locked by hand, no quota", 0, []string{bucketRule}, "/buckets/bkt/k.versions", marker, false},

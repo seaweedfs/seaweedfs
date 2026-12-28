@@ -1426,7 +1426,7 @@ type pastQuotaKey struct{}
 // stores: the delete marker in a .versions folder, or that folder pointing at
 // it. Neither holds data.
 func isDeleteRecord(entry *filer.Entry) bool {
-	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil {
+	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil || len(entry.HardLinkId) > 0 {
 		return false
 	}
 	dir, name := entry.FullPath.DirAndName()
