@@ -2,7 +2,9 @@ package filer
 
 import (
 	"context"
+	"math"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,11 +13,117 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
+
+func TestOffsetOfMost(t *testing.T) {
+	const s = time.Second
+	for _, tc := range []struct {
+		name  string
+		ahead []time.Duration
+		asked int
+		want  time.Duration
+		known bool
+	}{
+		{"nobody answers", nil, 5, 0, false},
+		{"one other, about the same", []time.Duration{s / 10}, 1, s / 10, true},
+		{"one other, far off", []time.Duration{140 * s}, 1, 0, false},
+		{"two others that agree", []time.Duration{140 * s, 140*s + s/10}, 2, 140 * s, true},
+		{"this one is far ahead", []time.Duration{-140 * s, -140 * s, -140*s - s/10}, 3, -140 * s, true},
+		{"two others that do not agree", []time.Duration{140 * s, 70 * s}, 2, 0, false},
+		{"one other far off", []time.Duration{140 * s, 0}, 2, 0, true},
+		{"four of six", []time.Duration{0, 140 * s, 140 * s, 140 * s, 140 * s}, 5, 140 * s, true},
+		{"three of six", []time.Duration{0, 0, 140 * s, 140 * s, 140 * s}, 5, 0, false},
+		{"two of six, the others do not answer", []time.Duration{0}, 5, 0, false},
+		{"four of six, the others do not answer", []time.Duration{0, 0, 0}, 5, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, known := offsetOfMost(tc.ahead, tc.asked)
+			if known != tc.known || known && got != tc.want {
+				t.Fatalf("offset = %v (known: %v), want %v (%v)", got, known, tc.want, tc.known)
+			}
+		})
+	}
+}
+
+// The clock of the host is set. In the test, it is the last reading that is off.
+func TestWhenTheHostsClockIsSet(t *testing.T) {
+	const s = time.Second
+	for _, tc := range []struct {
+		name         string
+		offset, step time.Duration
+		others       []time.Duration // after it
+		want         time.Duration
+	}{
+		{"wrong", 0, -140 * s, []time.Duration{140 * s, 140 * s, 140 * s}, 140 * s},
+		{"wrong, and nobody answers", 0, -140 * s, nil, 140 * s},
+		{"wrong, and the others do not agree", 0, 140 * s, []time.Duration{-140 * s, 70 * s, 20 * s}, -140 * s},
+		{"right", 140 * s, 140 * s, []time.Duration{0, 0, 0}, 0},
+		{"right, and nobody answers", 140 * s, 140 * s, nil, 0},
+		{"like the clocks of the others", 0, -140 * s, []time.Duration{0, 0, 0}, 0},
+		{"by next to nothing", 0, -s / 10, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := readHostClock()
+			last := clockReading{at: host.at.Add(-tc.step), running: host.running}
+			ask := func() ([]time.Duration, int) { return tc.others, 3 }
+			clock := logClock{ask: ask, offset: tc.offset, last: last}
+			clock.confirmed = time.Now()
+			for _, when := range []string{"first", "next"} {
+				if ahead := clock.now().Sub(time.Now()); (ahead - tc.want).Abs() > s {
+					t.Fatalf("the %s stamp is %v ahead of the host's clock, want %v", when, ahead, tc.want)
+				}
+			}
+			if set := tc.step.Abs() > s; clock.due() != set {
+				t.Fatalf("it asks again soon: %v, want %v", !set, set)
+			}
+		})
+	}
+}
+
+// What the others say of a clock that is set while they are asked is about the time
+// it had before.
+func TestTheHostsClockIsSetDuringACheck(t *testing.T) {
+	const step = 140 * time.Second
+	read := readHostClock
+	t.Cleanup(func() { readHostClock = read })
+	var clock logClock
+	clock.check(func() ([]time.Duration, int) { return []time.Duration{0, 0, 0}, 3 })
+	if clock.check(func() ([]time.Duration, int) {
+		readHostClock = func() clockReading {
+			set := read()
+			set.at = set.at.Add(-step)
+			return set
+		}
+		return []time.Duration{0, 0, 0}, 3
+	}) {
+		t.Fatal("it goes by that")
+	}
+	clock.ask = func() ([]time.Duration, int) { return []time.Duration{step, step, step}, 3 }
+	if ahead := clock.now().Sub(readHostClock().at); (ahead - step).Abs() > time.Second {
+		t.Fatalf("the next stamp is %v ahead of the host's clock, want %v", ahead, step)
+	}
+}
+
+// Small differences between two checks do not move the clock.
+func TestOffsetDoesNotGoBackAndForth(t *testing.T) {
+	const ms = time.Millisecond
+	var clock logClock
+	for i, tc := range []struct{ measured, want time.Duration }{
+		{400 * ms, 0}, {499 * ms, 0}, {501 * ms, 501 * ms}, {499 * ms, 501 * ms}, {700 * ms, 501 * ms}, {800 * ms, 800 * ms},
+		{600 * ms, 800 * ms}, {400 * ms, 0}, {-600 * ms, -600 * ms}, {-300 * ms, 0}, {140000 * ms, 140000 * ms}, {140001 * ms, 140000 * ms}, {0, 0},
+	} {
+		if clock.setOffset(tc.measured); clock.offset != tc.want {
+			t.Fatalf("offset = %v after %v was measured (%d), want %v", clock.offset, tc.measured, i, tc.want)
+		}
+	}
+}
 
 func TestClockLead(t *testing.T) {
 	const ms = int64(time.Millisecond)
@@ -38,6 +146,7 @@ func TestClockLead(t *testing.T) {
 		{"a peer that says nothing still counts", []claim{{0, 5}}, 119 * time.Second, 5},
 		{"but not for more than two windows", []claim{{0, 5}}, 120 * time.Second, 0},
 		{"a clock far off is not followed", []claim{{0, 501}, {0, 5}}, 0, 5},
+		{"nor does the lead last longer when this clock is set back", []claim{{time.Hour, 5}, {0, 1}, {61 * time.Second, 1}}, 121 * time.Second, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var inflight metaLogInflight
@@ -100,6 +209,11 @@ func TestClockLeadWhileAPeerIsBehind(t *testing.T) {
 	})
 	claim(&fast, 5*time.Millisecond)
 	expect(5*time.Millisecond, "after its clock was set right")
+	at = at.Add(-time.Hour)
+	everySecondFor(10*time.Minute, func() {
+		fast.event(at)
+		expect(5*time.Millisecond, "while it is behind, after this clock was set back")
+	})
 	everySecondFor(2*clockLeadWindow, func() { other.event(at) })
 	expect(0, "two windows after the fast peer is gone")
 }
@@ -144,6 +258,7 @@ func TestRemoteDeletionIsNewerThanTheCreateBeforeIt(t *testing.T) {
 type fastPeer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	lead      time.Duration
+	most      time.Duration // the lead of the masters, if there are any
 	batched   bool
 	behind    time.Duration
 	writtenAt int64
@@ -183,21 +298,149 @@ func (p *fastPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataRequest, 
 }
 
 func serveTestPeer(t *testing.T, peer filer_pb.SeaweedFilerServer) pb.ServerAddress {
+	return serveForTest(t, func(server *grpc.Server) { filer_pb.RegisterSeaweedFilerServer(server, peer) })
+}
+
+func serveForTest(t *testing.T, register func(*grpc.Server)) pb.ServerAddress {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, peer)
+	register(server)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+}
+
+// askedClock is the clock of a master or a filer that is asked for the time: how far
+// it is ahead, or noAnswer.
+type askedClock struct {
+	atomic.Int64
+	silent atomic.Int32 // how often it does not answer at first
+}
+
+const noAnswer = math.MinInt64
+
+func (c *askedClock) tell() (tsNs int64, err error) {
+	if c.silent.Add(-1) >= 0 || c.Load() == noAnswer {
+		return 0, status.Error(codes.Unavailable, "no answer")
+	}
+	return time.Now().UnixNano() + c.Load(), nil
+}
+
+type clockTestMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	askedClock
+}
+
+func (m *clockTestMaster) Ping(context.Context, *master_pb.PingRequest) (*master_pb.PingResponse, error) {
+	tsNs, err := m.tell()
+	return &master_pb.PingResponse{StartTimeNs: tsNs}, err
+}
+
+type clockTestFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	askedClock
+}
+
+func (p *clockTestFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	tsNs, err := p.tell()
+	return &filer_pb.PingResponse{StartTimeNs: tsNs}, err
+}
+
+// addTestMasters gives f masters to ask for the time.
+func addTestMasters(t *testing.T, f *Filer, count int) (clocks []*askedClock) {
+	masters := make(map[string]pb.ServerAddress)
+	for range count {
+		master := &clockTestMaster{}
+		address := serveForTest(t, func(server *grpc.Server) { master_pb.RegisterSeaweedServer(server, master) })
+		masters[string(address)] = address
+		clocks = append(clocks, &master.askedClock)
+	}
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.MasterClient = wdclient.NewMasterClient(f.GrpcDialOption, "", cluster.FilerType, "self:8888", "", "", *pb.NewServiceDiscoveryFromMap(masters))
+	return clocks
+}
+
+// A filer whose host's clock is far off stamps by the time of the masters and the
+// other filers, from its first change on.
+func TestAFilerFarOffGoesByTheTimeOfMost(t *testing.T) {
+	const farOff = 140 * time.Second
+	f := newReplayTestFiler(newStubFilerStore())
+	clocks := addTestMasters(t, f, 2)
+	var filers []pb.ServerAddress
+	nodes := []*master_pb.ClusterNodeUpdate{{Address: "self:8888"}}
+	for range 2 {
+		peer := &clockTestFiler{}
+		clocks = append(clocks, &peer.askedClock)
+		filers = append(filers, serveTestPeer(t, peer))
+		nodes = append(nodes, &master_pb.ClusterNodeUpdate{Address: string(filers[len(filers)-1])})
+	}
+	set := func(clocks []*askedClock, ahead time.Duration) {
+		for _, clock := range clocks {
+			clock.Store(int64(ahead))
+		}
+	}
+	check := func() {
+		t.Helper()
+		for range 10 { // an answer can be late on a busy machine
+			if f.checkClock(filers) {
+				return
+			}
+		}
+		t.Fatal("most answer, and it does not take their time")
+	}
+	expect := func(want time.Duration, when string) {
+		t.Helper()
+		if ahead := f.Now().Sub(time.Now()); (ahead - want).Abs() > time.Second {
+			t.Fatalf("%s, its time is %v ahead of the host's clock, want %v", when, ahead, want)
+		}
+	}
+
+	started := time.Now()
+	f.startedTsNs = started.UnixNano()
+	set(clocks[1:], farOff) // of five, one has the same wrong time
+	clocks[1].silent.Store(1)
+	f.StartClock("self:8888", nodes)
+	expect(farOff, "after the start")
+	if !f.metaLogInflight.clock.due() {
+		t.Fatal("it does not ask again soon, although the clock of the host is wrong")
+	}
+	if ahead := time.Unix(0, f.startedTsNs).Sub(started); ahead < farOff-time.Second {
+		t.Fatalf("it says that it started %v after the host's clock did, want %v", ahead, farOff)
+	}
+	first := &Entry{FullPath: "/dir/file"}
+	f.releaseEntryCommitTsNs(f.stampEntryCommitTsNs(first))
+	if ahead := time.Unix(0, first.CommitTsNs).Sub(started); ahead < farOff-time.Second {
+		t.Fatalf("its first change is stamped %v ahead, want %v", ahead, farOff)
+	}
+
+	set(clocks[1:], noAnswer)
+	f.checkClock(filers)
+	expect(farOff, "while only the one with the same wrong time answers")
+	set(clocks[:2], 0)
+	check()
+	expect(0, "once most have the time of the host")
+	if f.metaLogInflight.clock.due() {
+		t.Fatal("it asks all the time, although the clock of the host is right")
+	}
+	set(clocks[1:2], noAnswer)
+	set(clocks[2:], farOff)
+	f.checkClock(filers)
+	expect(0, "while as many have another time")
 }
 
 // follow returns a filer with a store of its own, and its subscription to p.
 func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan struct{}) error) {
 	address := serveTestPeer(t, p)
 	f = newReplayTestFiler(newStubFilerStore())
+	if p.most != 0 {
+		for _, clock := range addTestMasters(t, f, 3) {
+			clock.Store(int64(p.most))
+		}
+		f.StartClock("self:8888", nil)
+	}
 	ma := newTestAggregator()
 	ma.filer = f
 	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
@@ -212,9 +455,13 @@ func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan stru
 // A file is written on a filer whose clock is ahead, and then on this one. The
 // peer keeps the version with the higher stamp, so this one's must be higher.
 func TestChangeAfterAFasterFilersIsTheNewerOne(t *testing.T) {
-	for name, batched := range map[string]bool{"single claim": false, "claim in a batch": true} {
+	for name, peer := range map[string]*fastPeer{
+		"single claim":                   {lead: 300 * time.Millisecond},
+		"claim in a batch":               {lead: 300 * time.Millisecond, batched: true},
+		"far ahead, but not of most":     {lead: 140*time.Second + 300*time.Millisecond, most: 140 * time.Second},
+		"the same with claim in a batch": {lead: 140*time.Second + 300*time.Millisecond, most: 140 * time.Second, batched: true},
+	} {
 		t.Run(name, func(t *testing.T) {
-			peer := &fastPeer{lead: 300 * time.Millisecond, batched: batched}
 			f, subscribe := peer.follow(t)
 			if err := subscribe(make(chan struct{})); err == nil {
 				t.Fatal("the subscription did not end")

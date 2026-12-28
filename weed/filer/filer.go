@@ -373,13 +373,13 @@ func (f *Filer) AggregateFromPeers(self pb.ServerAddress, existingNodes []*maste
 	// The ring starts empty while peer history sits on disk: mark the pre-startFrom
 	// range evicted so a cursor there reads disk, not the ring's earliest entry.
 	f.MetaAggregator.MetaLogBuffer.MarkEvictedThrough(startFrom.UnixNano())
-	f.MasterClient.SetOnPeerUpdateFn(func(update *master_pb.ClusterNodeUpdate, startFrom time.Time) {
+	f.MasterClient.SetOnPeerUpdateFn(func(update *master_pb.ClusterNodeUpdate, _ time.Time) {
 		if update.NodeType != cluster.FilerType {
 			return
 		}
 		// Lock ring is now managed by the master via LockRingUpdate,
 		// so we no longer call AddServer/RemoveServer here.
-		f.MetaAggregator.OnPeerUpdate(update, startFrom)
+		f.MetaAggregator.OnPeerUpdate(update, f.Now())
 	})
 	f.MasterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
 		var servers []pb.ServerAddress

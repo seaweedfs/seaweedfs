@@ -826,7 +826,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// only up to every peer's flush watermark, the ring only up to every
 	// peer's delivery watermark.
 	holdMemTsNs := func() int64 {
-		return resolveAggReadHoldTsNs(fs.filer.MetaAggregator.PeerLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)
+		return resolveAggReadHoldTsNs(fs.filer.MetaAggregator.PeerLowWatermarkTsNs(), fs.filer.Now().UnixNano(), metadataGapSettledHorizon)
 	}
 	// deliveredUpToTsNs tracks the newest position actually handed to the
 	// sender (or intentionally skipped by the gap machinery), so a held read
@@ -942,7 +942,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		// Observe the flush low-watermark before the pass lists files (see
 		// diskPassHoldTsNs above).
 		diskPassFlushLowTsNs = fs.filer.MetaAggregator.PeerLowFlushWatermarkTsNs()
-		diskPassHoldTsNs = resolveAggReadHoldTsNs(diskPassFlushLowTsNs, time.Now().UnixNano(), metadataGapSettledHorizon)
+		diskPassHoldTsNs = resolveAggReadHoldTsNs(diskPassFlushLowTsNs, fs.filer.Now().UnixNano(), metadataGapSettledHorizon)
 
 		// Re-read the disk only when something changed it cannot miss: a local
 		// flush landed, the peers' flush low-watermark moved in either
@@ -1591,8 +1591,8 @@ func (fs *FilerServer) maybeSendFlushReport(req *filer_pb.SubscribeMetadataReque
 	if !req.ClientSupportsIdleHeartbeat || fs.filer == nil {
 		return lastFlushReportNs
 	}
-	now := time.Now().UnixNano()
-	if now-lastFlushReportNs < int64(idleHeartbeatInterval) {
+	now := fs.filer.Now().UnixNano()
+	if elapsed := now - lastFlushReportNs; 0 <= elapsed && elapsed < int64(idleHeartbeatInterval) {
 		return lastFlushReportNs
 	}
 	if err := sender.Send(&filer_pb.SubscribeMetadataResponse{FlushedTsNs: fs.filer.LocalFlushedThroughTsNs(now)}); err != nil {
@@ -1637,8 +1637,8 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 	if isLocalStream && fs.filer.MetaAggregator != nil && fs.filer.MetaAggregator.HasRemotePeers() {
 		interval = peerDeliveryClaimInterval
 	}
-	now := time.Now().UnixNano()
-	if now-lastHeartbeatNs < int64(interval) {
+	now := fs.filer.Now().UnixNano()
+	if elapsed := now - lastHeartbeatNs; 0 <= elapsed && elapsed < int64(interval) {
 		return lastHeartbeatNs
 	}
 	// On the local stream the heartbeat is a delivery claim to a peer

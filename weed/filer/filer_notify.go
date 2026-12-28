@@ -105,6 +105,7 @@ type metaLogInflight struct {
 	stamped     map[int64]int
 	lastStampNs int64
 	lastClaimNs int64
+	clock       logClock
 	lead        clockLead
 }
 
@@ -136,7 +137,7 @@ func (t *metaLogInflight) nextLocked() int64 {
 	if t.lastClaimNs > floor {
 		floor = t.lastClaimNs
 	}
-	now := time.Now()
+	now := t.clock.now()
 	tsNs := now.UnixNano() + t.lead.ns(now)
 	if tsNs <= floor {
 		tsNs = floor + 1

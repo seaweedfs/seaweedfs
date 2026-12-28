@@ -648,7 +648,7 @@ func (fo *FilerOptions) startFiler() {
 	// caught up with the peers found at startup, so the filer does not take
 	// lock-ring ownership while a peer's older events can still land on top
 	// of its fresh writes. A cap bounds the wait.
-	go fs.AnnounceOnceCaughtUp(announce, time.Now())
+	go fs.AnnounceOnceCaughtUp(announce)
 
 	// Helper to gracefully stop the gRPC server, waiting for active RPCs.
 	gracefulTimeout := fo.gracefulStopTimeout
