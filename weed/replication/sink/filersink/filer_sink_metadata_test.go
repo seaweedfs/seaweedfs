@@ -1,6 +1,8 @@
 package filersink
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -80,6 +82,7 @@ func metadataSinkWithSource(t *testing.T, existing *filer_pb.Entry, src *sourceF
 		grpcAddress:    dstAddr,
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		executor:       util.NewLimitedConcurrentExecutor(1),
+		linkLocks:      util.NewLockTable[string](),
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
 	return fs, dst, volumeLookups
@@ -979,5 +982,46 @@ func TestUpdateEntryMirrorsLockAndKeepsWormStamp(t *testing.T) {
 				t.Fatalf("WORM stamp %d, want %d", updated.WormEnforcedAtTsNs, tt.wantWorm)
 			}
 		})
+	}
+}
+
+// KvGet answers that the destination holds no hard-linked file yet.
+func (s *recordingFilerServer) KvGet(context.Context, *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	return &filer_pb.KvGetResponse{}, nil
+}
+
+// A name of a file the target linked on its own is another file than the
+// source's: catching up its metadata would change all its names.
+func TestCreateEntryLeavesTargetLinkedFile(t *testing.T) {
+	now := time.Now().Unix()
+	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+7*day)
+	existing.HardLinkId, existing.HardLinkCounter = filer.NewHardLinkId(), 2
+	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+7*day)
+	incoming.Extended[s3_constants.AmzObjectTaggingPrefix+"a"] = []byte("3")
+	fs, dst, _ := metadataSink(t, existing, incoming)
+
+	if err := fs.CreateEntry("/buckets/b/o.versions/v_1", incoming, nil); err != nil {
+		t.Fatalf("CreateEntry: %v", err)
+	}
+	if dst.updates.Load() != 0 || dst.creates.Load() != 0 {
+		t.Fatalf("the linked file was written: %d updates, %d creates", dst.updates.Load(), dst.creates.Load())
+	}
+}
+
+// A copy that the source has linked since becomes a name of the linked file,
+// which a metadata update of the copy alone would never make it.
+func TestCreateEntryLinksCopyOfLinkedFile(t *testing.T) {
+	now := time.Now().Unix()
+	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+7*day)
+	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+7*day)
+	incoming.Extended[s3_constants.AmzObjectTaggingPrefix+"a"] = []byte("3")
+	incoming.HardLinkId, incoming.HardLinkCounter = filer.NewHardLinkId(), 2
+	fs, dst, _ := metadataSink(t, existing, incoming)
+
+	if err := fs.CreateEntry("/buckets/b/o.versions/v_1", incoming, nil); err != nil {
+		t.Fatalf("CreateEntry: %v", err)
+	}
+	if got, want := dst.lastUpdate.Load().GetHardLinkId(), fs.targetLinkId(incoming.HardLinkId); !bytes.Equal(got, want) {
+		t.Fatalf("copy written with link %x, want %x", got, want)
 	}
 }

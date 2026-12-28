@@ -394,7 +394,9 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			// metadata over without copying any data.
 			var updated *filer_pb.Entry
 			holdsContent := false
-			if checkSourceVersion {
+			// a name of another file on the target is decided below: an update would change all its names
+			sameFile := fs.sameLink(resp.Entry, entry)
+			if checkSourceVersion && sameFile {
 				updated, holdsContent = catchUpMetadata(resp.Entry, entry, time.Now())
 				if holdsContent && updated != nil {
 					// a replayed event can be older than what the destination
@@ -417,14 +419,14 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 					case current != entry:
 						// other live content is decided on the replayed event, as
 						// before; the live version's own event brings it
-						if u, h := catchUpMetadata(resp.Entry, current, time.Now()); h {
+						if u, h := catchUpMetadata(resp.Entry, current, time.Now()); h && fs.sameLink(resp.Entry, current) {
 							entry, updated = current, u
 						} else {
 							holdsContent = false
 						}
 					}
 				}
-			} else if destinationHoldsContent(resp.Entry, entry) {
+			} else if sameFile && !checkSourceVersion && destinationHoldsContent(resp.Entry, entry) {
 				// A resolved-latest write carries the caller's pick of the current
 				// version, which can be older than the destination copy it replaces
 				// (the deleted latest): only provably identical content is kept, and
