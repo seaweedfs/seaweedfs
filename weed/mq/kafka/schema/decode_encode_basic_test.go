@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/linkedin/goavro/v2"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestBasicSchemaDecodeEncode tests the core decode/encode functionality with working schemas
@@ -156,6 +159,100 @@ func TestBasicSchemaDecodeEncode(t *testing.T) {
 		assert.True(t, decoders > 0, "Should have cached decoders")
 		assert.True(t, schemas > 0, "Should have cached schemas")
 	})
+}
+
+// A produced record must be fetched as the bytes it was produced with, through the RecordValue the
+// broker stores.
+func TestStoredRecordsKeepNullsDatesAndTimes(t *testing.T) {
+	registry := createBasicMockRegistry(t)
+	defer registry.Close()
+	manager, err := NewManager(ManagerConfig{RegistryURL: registry.URL})
+	require.NoError(t, err)
+
+	field := func(schema string) string {
+		return `{"type":"record","name":"R","fields":[{"name":"v","type":` + schema + `}]}`
+	}
+	moment := time.Date(2023, 11, 14, 22, 13, 20, 123456000, time.UTC)
+	for i, tc := range []struct {
+		name, schema string
+		value        interface{}
+	}{
+		{"null", `["null","long"]`, nil},
+		{"null of a type written as an object", `["null",{"type":"int"}]`, nil},
+		{"null record", `["null",{"type":"record","name":"In","fields":[{"name":"x","type":"int"}]}]`, nil},
+		{"null in an array", `{"type":"array","items":["null","string"]}`, []interface{}{nil, goavro.Union("string", "a")}},
+		{"timestamp-millis", `{"type":"long","logicalType":"timestamp-millis"}`, moment},
+		{"timestamp-micros", `{"type":"long","logicalType":"timestamp-micros"}`, moment},
+		{"optional timestamp", `["null",{"type":"long","logicalType":"timestamp-millis"}]`, goavro.Union("long.timestamp-millis", moment)},
+		{"date", `{"type":"int","logicalType":"date"}`, time.Date(2022, 1, 8, 0, 0, 0, 0, time.UTC)},
+		{"time-millis", `{"type":"int","logicalType":"time-millis"}`, 90 * time.Minute},
+		{"time-micros", `{"type":"long","logicalType":"time-micros"}`, 90*time.Minute + time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schemaID := int32(100 + i)
+			registerBasicSchema(t, registry, schemaID, field(tc.schema))
+			codec, err := goavro.NewCodec(field(tc.schema))
+			require.NoError(t, err)
+			payload, err := codec.BinaryFromNative(nil, map[string]interface{}{"v": tc.value})
+			require.NoError(t, err)
+			assertStoredRoundTrip(t, manager, createBasicEnvelope(schemaID, payload))
+		})
+	}
+
+	t.Run("null beside a named type", func(t *testing.T) {
+		schema := `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"record","name":"P","fields":[{"name":"x","type":"int"}]}},{"name":"b","type":"P"},{"name":"v","type":["null","string"]}]}`
+		registerBasicSchema(t, registry, 201, schema)
+		codec, err := goavro.NewCodec(schema)
+		require.NoError(t, err)
+		point := map[string]interface{}{"x": 1}
+		payload, err := codec.BinaryFromNative(nil, map[string]interface{}{"a": point, "b": point, "v": nil})
+		require.NoError(t, err)
+		assertStoredRoundTrip(t, manager, createBasicEnvelope(201, payload))
+	})
+
+	t.Run("JSON null", func(t *testing.T) {
+		registerBasicSchema(t, registry, 200, `{"type":"object","properties":{"name":{"type":["string","null"]}}}`)
+		assertStoredRoundTrip(t, manager, createBasicEnvelope(200, []byte(`{"name":null}`)))
+	})
+}
+
+func assertStoredRoundTrip(t *testing.T, manager *Manager, message []byte) {
+	t.Helper()
+	decoded, err := manager.DecodeMessage(message)
+	require.NoError(t, err)
+	stored, err := proto.Marshal(decoded.RecordValue)
+	require.NoError(t, err)
+	recordValue := &schema_pb.RecordValue{}
+	require.NoError(t, proto.Unmarshal(stored, recordValue))
+	fetched, err := manager.EncodeMessage(recordValue, decoded.SchemaID, decoded.SchemaFormat)
+	require.NoError(t, err)
+	assert.Equal(t, message, fetched)
+}
+
+// Records stored before time logical types were kept as integers encode as they did: timestamps
+// held as TimestampValue put their microseconds in the long.
+func TestRecordsStoredWithTimestampValuesEncodeAsBefore(t *testing.T) {
+	registry := createBasicMockRegistry(t)
+	defer registry.Close()
+	manager, err := NewManager(ManagerConfig{RegistryURL: registry.URL})
+	require.NoError(t, err)
+
+	timestamp := &schema_pb.Value{Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 1700000000123000}}}
+	for i, tc := range []struct {
+		schema string
+		stored *schema_pb.Value
+		want   []byte
+	}{
+		{`{"type":"long","logicalType":"timestamp-millis"}`, timestamp, binary.AppendVarint(nil, 1700000000123000)},
+		{`["null",{"type":"long","logicalType":"timestamp-millis"}]`, &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{
+			Fields: map[string]*schema_pb.Value{"long.timestamp-millis": timestamp}}}}, append(binary.AppendVarint(nil, 1), binary.AppendVarint(nil, 1700000000123000)...)},
+	} {
+		schemaID := int32(300 + i)
+		registerBasicSchema(t, registry, schemaID, `{"type":"record","name":"R","fields":[{"name":"v","type":`+tc.schema+`}]}`)
+		fetched, err := manager.EncodeMessage(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"v": tc.stored}}, uint32(schemaID), FormatAvro)
+		require.NoError(t, err)
+		assert.Equal(t, createBasicEnvelope(schemaID, tc.want), fetched, tc.schema)
+	}
 }
 
 // TestSchemaValidation tests schema validation functionality

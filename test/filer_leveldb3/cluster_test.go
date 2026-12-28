@@ -121,10 +121,10 @@ func startServers(t *testing.T, store string, masters, filers int, groups ...str
 	for i := range filers {
 		n := &filerNode{name: names[1+2*i], address: "127.0.0.1:" + port(1+2*i), s3: "127.0.0.1:" + port(2+2*i),
 			grpc: "127.0.0.1:" + strconv.Itoa(ports[1+2*i]+testutil.GrpcPortOffset)}
-		config, dir := filepath.Join(c.dir, n.name+".config"), filepath.Join(c.dir, n.name+".store")
+		config, storeDir := filepath.Join(c.dir, n.name+".config"), filepath.Join(c.dir, n.name+".store")
 		require.NoError(t, os.MkdirAll(config, 0o755))
-		require.NoError(t, os.MkdirAll(dir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"), []byte(fmt.Sprintf("[%s]\nenabled = true\ndir = %q\n", store, dir)), 0o644))
+		require.NoError(t, os.MkdirAll(storeDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"), []byte(fmt.Sprintf("[%s]\nenabled = true\ndir = %q\n", store, storeDir)), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(config, "security.toml"), nil, 0o644))
 		n.args = []string{"-config_dir=" + config, "filer", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port=" + port(1+2*i), "-master=" + c.master,
 			"-s3", "-s3.port=" + port(2+2*i), "-s3.config=" + s3Config, "-s3.port.iceberg=0", "-s3.port.lance=0"}

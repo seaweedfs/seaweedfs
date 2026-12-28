@@ -146,9 +146,15 @@ func detectForDiskType(diskType string, diskMetrics []*types.VolumeHealthMetrics
 
 	// Seed adjustments from existing pending/assigned balance tasks so that
 	// effectiveCounts reflects in-flight moves and prevents over-scheduling.
+	// Only moves of the volumes counted here: another disk type or collection
+	// has its own counts.
 	var adjustments map[string]int
 	if clusterInfo.ActiveTopology != nil {
-		adjustments = clusterInfo.ActiveTopology.GetTaskServerAdjustments(topology.TaskTypeBalance)
+		volumeIDs := make(map[uint32]bool, len(diskMetrics))
+		for _, metric := range diskMetrics {
+			volumeIDs[metric.VolumeID] = true
+		}
+		adjustments = clusterInfo.ActiveTopology.GetTaskServerAdjustments(topology.TaskTypeBalance, volumeIDs)
 	}
 	if adjustments == nil {
 		adjustments = make(map[string]int)

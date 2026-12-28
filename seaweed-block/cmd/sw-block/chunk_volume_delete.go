@@ -135,8 +135,9 @@ func deleteLeaseBarrierDetail(err error) bool {
 	return false
 }
 
-// finalLeaseBarrierErr projects the dated deletion barrier. Reserve callers
-// additionally require the clean-stop detail before allowing timed retry.
+// finalLeaseBarrierErr projects the dated deletion barrier after the
+// reservation. Reserve callers additionally require the clean-stop detail
+// before allowing timed retry.
 func finalLeaseBarrierErr(err error) error {
 	return leaseRefusal(err, true)
 }

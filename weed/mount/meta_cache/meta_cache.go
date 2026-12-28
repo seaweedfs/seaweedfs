@@ -1571,6 +1571,11 @@ func (mc *MetaCache) deleteFolderChildrenBatch(ctx context.Context, dirPath util
 	return last, nil
 }
 
+// ErrDirectoryNotCached is what ListDirectoryEntries returns when the cache does
+// not hold all children of the directory. The caller has visited it, but since
+// then it has expired, or was dropped, and may be wiped or half rebuilt.
+var ErrDirectoryNotCached = errors.New("directory is not cached any more")
+
 // ListDirectoryEntries reports the last name the store reached, which is not
 // the last name handed to eachEntryFunc: an expired child is dropped here after
 // the store has already spent it against limit. A caller paginating by count
@@ -1581,8 +1586,7 @@ func (mc *MetaCache) ListDirectoryEntries(ctx context.Context, dirPath util.Full
 	defer mc.RUnlock()
 
 	if !mc.isCachedFn(dirPath) {
-		// if this request comes after renaming, it should be fine
-		glog.Warningf("unsynchronized dir: %v", dirPath)
+		return "", ErrDirectoryNotCached
 	}
 
 	return mc.localStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, func(entry *filer.Entry) (bool, error) {

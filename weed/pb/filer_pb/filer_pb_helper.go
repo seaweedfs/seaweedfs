@@ -402,6 +402,10 @@ var (
 // names another write owner for the key. Nothing was applied.
 const NotWriteOwnerReason = "NOT_WRITE_OWNER"
 
+// NotWriteOwnerMessage starts that refusal's message, which is all a stream
+// reply keeps of it.
+const NotWriteOwnerMessage = "not the write owner of "
+
 // IsNotWriteOwner reports whether err is a filer's NOT_WRITE_OWNER refusal.
 func IsNotWriteOwner(err error) bool {
 	st, ok := util.ServerStatus(err)

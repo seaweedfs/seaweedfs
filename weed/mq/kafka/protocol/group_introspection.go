@@ -26,7 +26,7 @@ func (h *Handler) handleDescribeGroups(correlationID uint32, apiVersion uint16, 
 		response.Groups = append(response.Groups, group)
 	}
 
-	return h.buildDescribeGroupsResponse(response, correlationID, apiVersion), nil
+	return h.buildDescribeGroupsResponse(response, apiVersion), nil
 }
 
 // handleListGroups handles ListGroups API (key 16)
@@ -45,7 +45,7 @@ func (h *Handler) handleListGroups(correlationID uint32, apiVersion uint16, requ
 		Groups:         h.listAllGroups(request.StatesFilter),
 	}
 
-	return h.buildListGroupsResponse(response, correlationID, apiVersion), nil
+	return h.buildListGroupsResponse(response, apiVersion), nil
 }
 
 // describeGroup gets detailed information about a specific group
@@ -61,24 +61,20 @@ func (h *Handler) describeGroup(groupID string) DescribeGroupsGroup {
 
 	group := h.groupCoordinator.GetGroup(groupID)
 	if group == nil {
+		// as Kafka answers up to v5: no error, and the group is Dead
 		return DescribeGroupsGroup{
-			ErrorCode:    25, // UNKNOWN_GROUP_ID
-			GroupID:      groupID,
-			State:        "Dead",
-			ProtocolType: "",
-			Protocol:     "",
-			Members:      []DescribeGroupsMember{},
+			GroupID: groupID,
+			State:   "Dead",
+			Members: []DescribeGroupsMember{},
 		}
 	}
 
 	// Convert group to response format
 	members := make([]DescribeGroupsMember, 0, len(group.Members))
 	for memberID, member := range group.Members {
-		// Convert assignment to bytes (simplified)
 		var assignmentBytes []byte
 		if len(member.Assignment) > 0 {
-			// In a real implementation, this would serialize the assignment properly
-			assignmentBytes = []byte(fmt.Sprintf("assignment:%d", len(member.Assignment)))
+			assignmentBytes = h.serializeMemberAssignment(member.Assignment)
 		}
 
 		members = append(members, DescribeGroupsMember{
@@ -107,13 +103,12 @@ func (h *Handler) describeGroup(groupID string) DescribeGroupsGroup {
 	}
 
 	return DescribeGroupsGroup{
-		ErrorCode:     0,
-		GroupID:       groupID,
-		State:         stateStr,
-		ProtocolType:  "consumer", // Default protocol type
-		Protocol:      group.Protocol,
-		Members:       members,
-		AuthorizedOps: []int32{}, // Empty for now
+		ErrorCode:    0,
+		GroupID:      groupID,
+		State:        stateStr,
+		ProtocolType: "consumer", // Default protocol type
+		Protocol:     group.Protocol,
+		Members:      members,
 	}
 }
 
@@ -185,13 +180,12 @@ type DescribeGroupsResponse struct {
 }
 
 type DescribeGroupsGroup struct {
-	ErrorCode     int16
-	GroupID       string
-	State         string
-	ProtocolType  string
-	Protocol      string
-	Members       []DescribeGroupsMember
-	AuthorizedOps []int32
+	ErrorCode    int16
+	GroupID      string
+	State        string
+	ProtocolType string
+	Protocol     string
+	Members      []DescribeGroupsMember
 }
 
 type DescribeGroupsMember struct {
@@ -300,13 +294,8 @@ func (h *Handler) parseListGroupsRequest(data []byte, apiVersion uint16) (*ListG
 
 // Response building functions
 
-func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, correlationID uint32, apiVersion uint16) []byte {
+func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, apiVersion uint16) []byte {
 	buf := make([]byte, 0, 1024)
-
-	// Correlation ID
-	correlationIDBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(correlationIDBytes, correlationID)
-	buf = append(buf, correlationIDBytes...)
 
 	// Throttle time (v1+)
 	if apiVersion >= 1 {
@@ -393,28 +382,16 @@ func (h *Handler) buildDescribeGroupsResponse(response DescribeGroupsResponse, c
 
 		// Authorized operations (v3+)
 		if apiVersion >= 3 {
-			opsCountBytes := make([]byte, 4)
-			binary.BigEndian.PutUint32(opsCountBytes, uint32(len(group.AuthorizedOps)))
-			buf = append(buf, opsCountBytes...)
-
-			for _, op := range group.AuthorizedOps {
-				opBytes := make([]byte, 4)
-				binary.BigEndian.PutUint32(opBytes, uint32(op))
-				buf = append(buf, opBytes...)
-			}
+			// a bit field, whose smallest value says that it is not known
+			buf = binary.BigEndian.AppendUint32(buf, 1<<31)
 		}
 	}
 
 	return buf
 }
 
-func (h *Handler) buildListGroupsResponse(response ListGroupsResponse, correlationID uint32, apiVersion uint16) []byte {
+func (h *Handler) buildListGroupsResponse(response ListGroupsResponse, apiVersion uint16) []byte {
 	buf := make([]byte, 0, 512)
-
-	// Correlation ID
-	correlationIDBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(correlationIDBytes, correlationID)
-	buf = append(buf, correlationIDBytes...)
 
 	// Throttle time (v1+)
 	if apiVersion >= 1 {
