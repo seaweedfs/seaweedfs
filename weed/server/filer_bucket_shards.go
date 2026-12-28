@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -26,7 +25,7 @@ const (
 	bucketLeaseRenewTimeout  = 5 * time.Second
 	// bucketShardVersionKey marks a request forwarded to the owner of its
 	// bucket, with the version of the shard that names the owner.
-	bucketShardVersionKey = "x-seaweedfs-bucket-shard-version"
+	bucketShardVersionKey = pb.BucketShardVersionKey
 )
 
 // bucketShardTable is what this filer knows of the master's bucket shards. It
@@ -223,6 +222,16 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 	}
 }
 
+// nameBucketOwner tells the client that sent a request which was forwarded here
+// that it can come directly.
+func (fs *FilerServer) nameBucketOwner(ctx context.Context, path util.FullPath) metadata.MD {
+	bucket := fs.filer.DetectBucket(path)
+	if _, isForwarded := forwardedShardVersion(ctx); !isForwarded || bucket == "" {
+		return nil
+	}
+	return pb.BucketOwnerHeader(string(util.FullPath(fs.filer.DirBucketsPath).Child(bucket)), fs.option.Host, fs.filer.Signature)
+}
+
 func forwardedShardVersion(ctx context.Context) (version uint64, isForwarded bool) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	values := md.Get(bucketShardVersionKey)
@@ -244,54 +253,12 @@ func withForwardedShardVersion(ctx context.Context, version uint64) context.Cont
 
 // requestPath returns a path in the bucket a request is about, "" when it is
 // about none, or about several: their handlers ask for each path.
-func (fs *FilerServer) requestPath(req any) util.FullPath {
-	path := func(dir, name string) util.FullPath {
-		return util.NewFullPath(filepath.ToSlash(dir), name)
-	}
-	switch r := req.(type) {
-	case *filer_pb.LookupDirectoryEntryRequest:
-		return path(r.Directory, r.Name)
-	case *filer_pb.LookupDirectoryEntriesRequest:
-		return commonBucketPath(fs, r.Requests, func(one *filer_pb.LookupDirectoryEntryRequest) util.FullPath {
-			return path(one.GetDirectory(), one.GetName())
-		})
-	case *filer_pb.ListEntriesRequest:
-		return path(r.Directory, "")
-	case *filer_pb.ListEntriesRecursiveRequest:
-		return path(r.Directory, "")
-	case *filer_pb.TraverseBfsMetadataRequest:
-		return path(r.Directory, "")
-	case *filer_pb.CreateEntryRequest:
-		return path(r.Directory, r.GetEntry().GetName())
-	case *filer_pb.UpdateEntryRequest:
-		return path(r.Directory, r.GetEntry().GetName())
-	case *filer_pb.TouchAccessTimeRequest:
-		return path(r.Directory, r.Name)
-	case *filer_pb.AppendToEntryRequest:
-		return path(r.Directory, r.EntryName)
-	case *filer_pb.DeleteEntryRequest:
-		return path(r.Directory, r.Name)
-	case *filer_pb.ObjectTransactionRequest:
-		return util.FullPath(r.LockKey)
-	case *filer_pb.ObjectTransactionBatchRequest:
-		return commonBucketPath(fs, r.Transactions, func(one *filer_pb.ObjectTransactionRequest) util.FullPath { return util.FullPath(one.GetLockKey()) })
-	case *filer_pb.AtomicRenameEntryRequest:
-		return path(r.OldDirectory, r.OldName)
-	case *filer_pb.StreamRenameEntryRequest:
-		return path(r.OldDirectory, r.OldName)
-	case *filer_pb.CacheRemoteObjectToLocalClusterRequest:
-		return path(r.Directory, r.Name)
-	}
-	return ""
-}
-
-func commonBucketPath[T any](fs *FilerServer, requests []T, path func(T) util.FullPath) (common util.FullPath) {
-	for i, request := range requests {
-		p := path(request)
-		if i > 0 && fs.filer.DetectBucket(p) != fs.filer.DetectBucket(common) {
+func (fs *FilerServer) requestPath(req any) (common util.FullPath) {
+	for i, path := range filer_pb.RequestPaths(req) {
+		if i > 0 && fs.filer.DetectBucket(path) != fs.filer.DetectBucket(common) {
 			return ""
 		}
-		common = p
+		common = path
 	}
 	return common
 }

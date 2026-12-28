@@ -337,8 +337,10 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 		options = append(options, grpc.WithContextDialer(dialGrpcTcp))
 	}
 
+	owners := &bucketOwners{filer: address, opts: opts}
 	options = append(options,
-		grpc.WithChainUnaryInterceptor(interceptClientUnary),
+		grpc.WithChainUnaryInterceptor(owners.unary, interceptClientUnary),
+		grpc.WithChainStreamInterceptor(owners.stream),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(Max_Message_Size),
 			grpc.MaxCallRecvMsgSize(Max_Message_Size),
