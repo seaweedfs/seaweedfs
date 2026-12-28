@@ -102,7 +102,7 @@ func runCopy(cmd *Command, args []string) bool {
 
 	copyOptions.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
-	masters, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
+	masters, dirBuckets, filerGroup, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
 	if err != nil {
 		fmt.Printf("read from filer %s: %v\n", filerAddress, err)
 		return false
@@ -114,9 +114,12 @@ func runCopy(cmd *Command, args []string) bool {
 	if strings.HasPrefix(urlPath, dirBuckets+"/") {
 		restPath := urlPath[len(dirBuckets)+1:]
 		if strings.Index(restPath, "/") > 0 {
-			expectedBucket := restPath[:strings.Index(restPath, "/")]
-			if *copyOptions.collection != "" && *copyOptions.collection != expectedBucket {
-				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedBucket, *copyOptions.collection)
+			expectedCollection := restPath[:strings.Index(restPath, "/")]
+			if filerGroup != "" {
+				expectedCollection = fmt.Sprintf("%s_%s", filerGroup, expectedCollection)
+			}
+			if *copyOptions.collection != "" && *copyOptions.collection != expectedCollection {
+				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedCollection, *copyOptions.collection)
 				return true
 			}
 		}
@@ -184,14 +187,14 @@ func runCopy(cmd *Command, args []string) bool {
 	return true
 }
 
-func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, dirBuckets string, maxMB uint32, cipher bool, digest string, err error) {
+func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, dirBuckets, filerGroup string, maxMB uint32, cipher bool, digest string, err error) {
 	err = pb.WithGrpcFilerClient(false, 0, filerGrpcAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return fmt.Errorf("get filer %s configuration: %v", filerGrpcAddress, err)
 		}
 		masters, maxMB = resp.Masters, resp.MaxMb
-		dirBuckets = resp.DirBuckets
+		dirBuckets, filerGroup = resp.DirBuckets, resp.FilerGroup
 		cipher = resp.Cipher
 		digest = resp.Digest
 		return nil

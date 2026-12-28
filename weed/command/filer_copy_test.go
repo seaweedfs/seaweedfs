@@ -40,15 +40,15 @@ type copyTestFiler struct {
 	volumeHost string
 	masters    []string
 	// the filer's own settings, as its flags give them
-	collection, replication, dirBuckets string
-	nextKey                             atomic.Int32
-	mu                                  sync.Mutex
-	created                             []*filer_pb.Entry
-	assigned                            []*filer_pb.AssignVolumeRequest
+	collection, replication, dirBuckets, filerGroup string
+	nextKey                                         atomic.Int32
+	mu                                              sync.Mutex
+	created                                         []*filer_pb.Entry
+	assigned                                        []*filer_pb.AssignVolumeRequest
 }
 
 func (f *copyTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Masters: f.masters, Collection: f.collection, Replication: f.replication, DirBuckets: f.dirBuckets}, nil
+	return &filer_pb.GetFilerConfigurationResponse{Masters: f.masters, Collection: f.collection, Replication: f.replication, DirBuckets: f.dirBuckets, FilerGroup: f.filerGroup}, nil
 }
 
 func (f *copyTestFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -460,6 +460,45 @@ func TestFilerCopyLeavesPlacementToTheFiler(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Under a filer group a bucket's collection carries the group's prefix.
+func TestFilerCopyChecksTheBucketCollection(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"name": "f", "size": 1})
+	}))
+	t.Cleanup(volume.Close)
+	source := filepath.Join(t.TempDir(), "f.bin")
+	if err := os.WriteFile(source, make([]byte, 10), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		filerGroup, collection string
+		accepted               bool
+	}{
+		{collection: "b", accepted: true},
+		{collection: "c"},
+		{filerGroup: "g", collection: "g_b", accepted: true},
+		{filerGroup: "g", collection: "b"},
+	} {
+		t.Run(tc.filerGroup+"/"+tc.collection, func(t *testing.T) {
+			fake := &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://"), dirBuckets: "/buckets", filerGroup: tc.filerGroup}
+			filerAddress := startCopyTestFiler(t, fake)
+			initCopyTestOptions(t)
+			*copyOptions.collection = tc.collection
+
+			runCopy(cmdFilerCopy, []string{source, "http://" + string(filerAddress) + "/buckets/b/"})
+
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if accepted := len(fake.created) > 0; accepted != tc.accepted {
+				t.Fatalf("copied %v, want %v", accepted, tc.accepted)
+			}
+		})
+	}
 }
 
 func TestManifestizeCopyChunksCleanup(t *testing.T) {
