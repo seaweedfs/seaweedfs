@@ -288,6 +288,7 @@ func TestLargeRenameIsAppliedAsItsResponsesCome(t *testing.T) {
 // that is not at its old path any more is looked up again after the rename,
 // and after the next one that began meanwhile.
 func TestLookupInADirectoryTheFilerHasMoved(t *testing.T) {
+	endInterrupted(t, 0)
 	const name = "model.bin"
 	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
 	looked := make(chan fuse.Status, 1)

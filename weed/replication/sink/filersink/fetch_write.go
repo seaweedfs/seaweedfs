@@ -214,20 +214,20 @@ func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_
 
 func (fs *FilerSink) replicateOneChunk(sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (*filer_pb.FileChunk, error) {
 
-	fileId, err := fs.fetchAndWrite(sourceChunk, path, replayed, topLevelId)
+	stored, err := fs.fetchAndWrite(sourceChunk, path, replayed, topLevelId)
 	if err != nil {
 		return nil, fmt.Errorf("copy %s: %w", sourceChunk.GetFileIdString(), err)
 	}
 
 	return &filer_pb.FileChunk{
-		FileId:       fileId,
+		FileId:       stored.FileId,
 		Offset:       sourceChunk.Offset,
 		Size:         sourceChunk.Size,
 		ModifiedTsNs: sourceChunk.ModifiedTsNs,
 		ETag:         sourceChunk.ETag,
 		SourceFileId: sourceChunk.GetFileIdString(),
-		CipherKey:    sourceChunk.CipherKey,
-		IsCompressed: sourceChunk.IsCompressed,
+		CipherKey:    stored.CipherKey,
+		IsCompressed: stored.IsCompressed,
 		SseType:      sourceChunk.SseType,
 		SseMetadata:  sourceChunk.SseMetadata,
 	}, nil
@@ -270,13 +270,15 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 		return nil, fmt.Errorf("marshal manifest %s: %w", sourceChunk.GetFileIdString(), err)
 	}
 
-	manifestFileId, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
+	stored, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
 	if err != nil {
 		return nil, err
 	}
 
 	return &filer_pb.FileChunk{
-		FileId:          manifestFileId,
+		FileId:          stored.FileId,
+		CipherKey:       stored.CipherKey,
+		IsCompressed:    stored.IsCompressed,
 		Offset:          sourceChunk.Offset,
 		Size:            sourceChunk.Size,
 		ModifiedTsNs:    sourceChunk.ModifiedTsNs,
@@ -347,18 +349,24 @@ func isTransientResolveError(err error) bool {
 		(strings.Contains(errStr, "volume id") && strings.Contains(errStr, "not found"))
 }
 
-func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, sourceFileId string, manifestData []byte) (fileId string, err error) {
+// uploadManifestChunk returns the chunk as stored: its file id, and how it is
+// encoded if the sink encrypted it.
+func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, sourceFileId string, manifestData []byte) (stored *filer_pb.FileChunk, err error) {
 	uploader, err := fs.getUploader()
 	if err != nil {
 		glog.V(0).Infof("upload manifest data %v: %v", sourceFileId, err)
-		return "", fmt.Errorf("upload manifest data: %w", err)
+		return nil, fmt.Errorf("upload manifest data: %w", err)
 	}
 
 	retryName := fmt.Sprintf("replicate manifest chunk %s", sourceFileId)
 	err = util.RetryUntil(retryName, func() error {
+		cipher, err := fs.targetEncrypts()
+		if err != nil {
+			return err
+		}
 		uploadOption := &operation.UploadOption{
 			Filename:          "",
-			Cipher:            false,
+			Cipher:            cipher,
 			IsInputCompressed: false,
 			MimeType:          "application/octet-stream",
 			PairMap:           nil,
@@ -389,7 +397,10 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 			return fmt.Errorf("upload manifest result: %v", uploadResult.Error)
 		}
 
-		fileId = currentFileId
+		stored = &filer_pb.FileChunk{FileId: currentFileId}
+		if uploadOption.Cipher {
+			stored.CipherKey, stored.IsCompressed = uploadResult.CipherKey, uploadResult.Gzip > 0
+		}
 		return nil
 	}, func(uploadErr error) (shouldContinue bool) {
 		if fs.sourceMovedOn(path, replayed) {
@@ -400,17 +411,19 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 		return true
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return fileId, nil
+	return stored, nil
 }
 
-func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (fileId string, err error) {
+// fetchAndWrite copies one chunk and returns it as stored: its file id, and how
+// it is encoded, which differs from the source's if the sink encrypted it.
+func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (stored *filer_pb.FileChunk, err error) {
 	uploader, err := fs.getUploader()
 	if err != nil {
 		glog.V(0).Infof("upload source data %v: %v", sourceChunk.GetFileIdString(), err)
-		return "", fmt.Errorf("upload data: %w", err)
+		return nil, fmt.Errorf("upload data: %w", err)
 	}
 
 	transferStatus := &ChunkTransferStatus{
@@ -489,6 +502,12 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 			// Forward the ciphertext as-is, including when it wraps gzip data.
 			uploadOption.IsReplication = true
 			uploadOption.ContentCrc32c = needle.ContentCrc32c(fullData)
+		} else {
+			cipher, cipherErr := fs.targetEncrypts()
+			if cipherErr != nil {
+				return cipherErr
+			}
+			uploadOption.Cipher = cipher
 		}
 		if fs.writeChunkByFiler {
 			uploadOption.GenUploadUrl = operation.GenUploadUrlProxy(fs.address)
@@ -516,7 +535,10 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 		}
 
 		transientBackoff = 0
-		fileId = currentFileId
+		stored = &filer_pb.FileChunk{FileId: currentFileId, CipherKey: sourceChunk.CipherKey, IsCompressed: sourceChunk.IsCompressed}
+		if uploadOption.Cipher {
+			stored.CipherKey, stored.IsCompressed = uploadResult.CipherKey, uploadResult.Gzip > 0
+		}
 		return nil
 	}, func(retryErr error) (shouldContinue bool) {
 		if errors.Is(retryErr, errChunkSizeMismatch) {
@@ -573,10 +595,10 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 		return true
 	})
 	if err != nil {
-		return "", missingGate.wrap(err)
+		return nil, missingGate.wrap(err)
 	}
 
-	return fileId, nil
+	return stored, nil
 }
 
 const maxTransientBackoff = 2 * time.Minute
@@ -739,7 +761,7 @@ func (fs *FilerSink) sourceDroppedChunk(targetPath string, fileId string, replay
 	if !ok {
 		return false
 	}
-	live, err := fs.sourceEntry(sourcePath)
+	live, _, err := fs.sourceFile(sourcePath, replayed)
 	if err != nil || live == nil || committedBefore(live, replayed) {
 		return false
 	}

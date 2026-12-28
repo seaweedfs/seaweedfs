@@ -174,6 +174,7 @@ func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
 	for _, r := range l.rules[bucket] {
 		if strings.HasPrefix(key, r.Prefix) &&
 			(r.FilterSizeGreaterThan <= 0 || size > r.FilterSizeGreaterThan) &&
+			(!r.FilterSizeGreaterThanZero || size > 0) &&
 			(r.FilterSizeLessThan <= 0 || size < r.FilterSizeLessThan) &&
 			(days == 0 || int64(r.ExpirationDays) < days) {
 			days = int64(r.ExpirationDays)
@@ -201,6 +202,9 @@ func (l *lifecycleBuckets) signature(prefix string) int64 {
 		fmt.Fprintf(&b, "%q\n", bucket)
 		for _, r := range l.rules[bucket] {
 			fmt.Fprintf(&b, "%q %d %d %d\n", r.Prefix, r.ExpirationDays, r.FilterSizeGreaterThan, r.FilterSizeLessThan)
+			if r.FilterSizeGreaterThanZero {
+				b.WriteString("nonempty\n")
+			}
 		}
 	}
 	return util.HashStringToLong(b.String())

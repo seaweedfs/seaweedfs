@@ -93,9 +93,12 @@ func (h *Handler) handleHeartbeat(correlationID uint32, apiVersion uint16, reque
 	// (via ErrRebalanceInProgress -> heartbeatLoop cancels session -> newSession)
 	// rather than tear down on ErrIllegalGeneration, which would exit the caller's
 	// Consume() entirely since Consume does not internally re-enter on that error.
+	// The same goes for an older generation of a stable group: its leader completed
+	// the new one without waiting for this member to join it.
 	if request.GenerationID != group.Generation {
-		switch group.State {
-		case consumer.GroupStatePreparingRebalance, consumer.GroupStateCompletingRebalance:
+		switch {
+		case request.GenerationID < group.Generation,
+			group.State == consumer.GroupStatePreparingRebalance, group.State == consumer.GroupStateCompletingRebalance:
 			return h.buildHeartbeatErrorResponseV(correlationID, ErrorCodeRebalanceInProgress, apiVersion), nil
 		default:
 			return h.buildHeartbeatErrorResponseV(correlationID, ErrorCodeIllegalGeneration, apiVersion), nil
@@ -217,6 +220,7 @@ func (h *Handler) handleLeaveGroup(correlationID uint32, apiVersion uint16, requ
 		} else {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			if leaderLeft {
 				for memberID := range group.Members {
 					group.Leader = memberID

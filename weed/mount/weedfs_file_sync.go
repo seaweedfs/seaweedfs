@@ -816,6 +816,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			sends++
 			var callErr error
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
+			wfs.noteAnswer(resp)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
 			}
@@ -858,10 +859,27 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
+		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
+			// Not a peer's change, which the rewrite must not go over, but the
+			// rewrite itself, its answer lost: the refusal was over it.
+			mark.rewrote, publication.refused = false, false
+		}
 		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
-			own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
-			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
+			path := util.FullPath(request.Directory).Child(request.Entry.Name)
+			var expanded *filer_pb.Entry
+			if mark.rewrote {
+				// The rewrite may sit in a manifest the handle cannot name. It
+				// is compared whole: unfoldOwn drops a peer's cut of a chunk
+				// the handle sent.
+				if all := wfs.expandStoredManifests(ctx, path, mark.unfold(fold.unfold(stored)), base, unfoldedLocal); all != nil && mark.storedRewrite(all, fold.unfold(sent)) {
+					mark.rewrote, publication.refused, expanded = false, false, all
+				}
+			}
+			if expanded == nil {
+				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal)
+			}
+			if expanded != nil {
 				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
 			}
 		}
@@ -966,8 +984,8 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // over. unfolded is sent with the handle's own manifests expanded, as stored
 // comes.
 //
-// Another file has the same inode and creation time only if the filer or an
-// earlier mount created it at the same path in the same second (see
+// Another file has the same inode and creation time only if an earlier filer or
+// mount created it at the same path in the same second (see
 // AllocateInode). A create stamps its modification time to the nanosecond
 // (createStampNs), so another create's entry differs from it there; one made
 // without the stamp holds the same attributes and content only if it is empty

@@ -5,14 +5,18 @@ package main_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // Local disk full, with real binaries: blockmaster, a
@@ -25,7 +29,8 @@ import (
 //     the bound; the first error is the retryable 0x0104 that 1.0 documents
 //     (a Linux guest then fails the write with EREMOTEIO after about 75 s;
 //     the permanent class is #484, after GO); image A stays readable; once
-//     the space is freed, writes succeed without a restart.
+//     the space is freed, writes succeed without a restart. The status says
+//     disk_full, then ok again.
 //     1b. The holder restarts with the disk still full: it serves reads or
 //     exits naming the full disk. After the space is freed and a restart,
 //     every flush-acknowledged block reads back and the next cut moves HEAD
@@ -152,6 +157,7 @@ func TestProcedureLocalDiskFull(t *testing.T) {
 	}
 	t.Logf("case 1: %d flush-acknowledged writes, %d unflushed; first error: %v; frontend ready: %v",
 		len(want), len(pending), firstErr, env.frontendReadyAt("s1"))
+	requireLocalWrites(t, env.hosts["s1"].status, "disk_full", "case 1, after the first write error")
 	// A full disk never makes existing data unreadable.
 	readImageA := func(what string, c *nvmeInitiator) {
 		t.Helper()
@@ -173,6 +179,7 @@ func TestProcedureLocalDiskFull(t *testing.T) {
 	if err := writeUntilError(16); err != nil {
 		t.Fatalf("case 1: after freeing the space, without a restart, writes still fail: %v", err)
 	}
+	requireLocalWrites(t, env.hosts["s1"].status, "ok", "case 1, after freeing the space")
 	c.close()
 
 	// 1b. Restart while the disk is still full: serve (reads at least) or exit
@@ -468,4 +475,43 @@ func requireSmallDedicatedMount(t *testing.T, dir string) {
 	if size := int64(fs.Blocks) * int64(fs.Bsize); self.Dev == parent.Dev || size > 2<<30 {
 		t.Fatalf("%s must be a dedicated mount of at most 2 GiB (own device %v, size %d)", dir, self.Dev != parent.Dev, size)
 	}
+}
+
+// requireLocalWrites waits for volume v1's LocalWrites.State: the flusher
+// sets it at its next cycle.
+func requireLocalWrites(t *testing.T, statusAddr, want, what string) {
+	t.Helper()
+	ctx, cancel := waits.Deadline(t, context.Background(), 20*time.Second)
+	defer cancel()
+	var last string
+	if err := waits.Poll(ctx, what+": LocalWrites.State "+want, 200*time.Millisecond, func(ctx context.Context) (bool, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+statusAddr+"/status/durable?volume=v1", nil)
+		if err != nil {
+			return false, err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return false, err
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Volumes []struct {
+				LocalWrites struct{ State, Cause string }
+			}
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			return false, err
+		}
+		if len(body.Volumes) != 1 {
+			return false, fmt.Errorf("%d volumes", len(body.Volumes))
+		}
+		last = body.Volumes[0].LocalWrites.State + " " + body.Volumes[0].LocalWrites.Cause
+		if body.Volumes[0].LocalWrites.State != want {
+			return false, fmt.Errorf("state %s", last)
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: LocalWrites %s", what, last)
 }

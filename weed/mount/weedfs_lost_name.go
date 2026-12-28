@@ -2,8 +2,10 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
@@ -117,9 +119,11 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 			}
 			// A hard-linked file without a name here may have one elsewhere:
 			// a flush of it is not that of a removed file. Or the event is
-			// still to come: the table never has the file at linkedAt.
+			// still to come: the table never has the file at linkedAt, nor one
+			// that a change here took the name from (see noteTakenName).
 			_, named := wfs.inodeToPath.GetPath(fh.inode)
-			if named == fuse.OK || fh.FullPath() != name || len(fh.baseEntry.Load().GetHardLinkId()) == 0 {
+			toCome := len(fh.baseEntry.Load().GetHardLinkId()) > 0 || slices.Contains(wfs.fhMap.NotedAt(name), fh) && !wfs.handleDeleted(fh)
+			if named == fuse.OK || fh.FullPath() != name || !toCome {
 				return true
 			}
 		}
@@ -129,6 +133,82 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 		time.Sleep(poll)
 	}
 	return false
+}
+
+// noteTakenName is for an open file that a change made here takes path from, but
+// which is not what the filer had there: another client has renamed or removed
+// the file, and the event that tells is still to come. Marked deleted, the
+// handle would drop what is written from now on without an error, also when the
+// file lives on under a new name. It is noted by path instead, where the event
+// finds it (see followFromTakenName), and a flush waits for that. Noted before
+// path leads elsewhere, or the event could miss it. The caller holds the
+// handle's lock.
+func (wfs *WFS) noteTakenName(fh *FileHandle, path util.FullPath) {
+	if fh.FullPath() != path {
+		return // the event has come meanwhile
+	}
+	fh.RememberPath(path)
+	fh.followedRename = followedRename{to: path}
+	wfs.fhMap.NoteLeft(path, fh)
+	wfs.dropNameLease(fh)
+}
+
+// noteFindable reports whether an event can find the handle of the stored file
+// base by a note: holdsFileOf needs its inode number and its creation time.
+func noteFindable(base *filer_pb.Entry) bool {
+	a := base.GetAttributes()
+	return a.GetInode() != 0 && a.GetCrtime() != 0
+}
+
+// noteAnswer learns from the filer's answer to a create or a delete whether its
+// answers carry the event of the change, see answersTell.
+func (wfs *WFS) noteAnswer(resp interface {
+	GetMetadataEvent() *filer_pb.SubscribeMetadataResponse
+}) {
+	if resp.GetMetadataEvent() != nil {
+		wfs.answersTell.Store(true)
+	}
+}
+
+// removedAnother reports whether the delete that the filer answered with resp did
+// not remove the handle's file: the filer had another at the name, or none. After
+// an answer that was lost, none may be the work of the first send. The caller
+// holds the handle's lock.
+func (wfs *WFS) removedAnother(fh *FileHandle, resp *filer_pb.DeleteEntryResponse, answerLost bool) bool {
+	if fh == nil || fh.isDeleted || !noteFindable(fh.baseEntry.Load()) || answerLost {
+		return false
+	}
+	event := resp.GetMetadataEvent()
+	if event == nil {
+		return wfs.answersTell.Load()
+	}
+	return replacedByAnotherFile(event.GetEventNotification().GetOldEntry(), fh.baseEntry.Load())
+}
+
+// leftBeforeRename asks the filer whether the file open here as inode is still
+// at path, which a rename is about to replace: the answer to the rename does not
+// say what it replaced. If another client has taken the name from the file, the
+// handle is noted as noteTakenName describes. The name of a hard-linked file is
+// not all that leads to it (see leaveLastName).
+func (wfs *WFS) leftBeforeRename(ctx context.Context, inode uint64, path util.FullPath) bool {
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return false
+	}
+	lock := wfs.fhLockTable.AcquireLock("leftBeforeRename", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	base := fh.baseEntry.Load()
+	if fh.isDeleted || !noteFindable(base) || len(base.HardLinkId) > 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) || stored != nil && !replacedByAnotherFile(stored, base) {
+		return false
+	}
+	wfs.noteTakenName(fh, path)
+	return true
 }
 
 type flushNameKey struct{}

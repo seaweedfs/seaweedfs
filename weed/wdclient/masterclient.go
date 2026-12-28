@@ -460,6 +460,10 @@ var masterSilenceTimeout = 3 * constants.MasterPulsePeriod
 // masterSilenceTimeout.
 var errMasterSilent = errors.New("master went silent")
 
+// heldLeaderCheckInterval is how often a client that has not announced itself
+// yet asks whether its master still leads.
+const heldLeaderCheckInterval = time.Second
+
 // silentMasterSkip is how long tryAllMasters leaves out a master the client
 // left because it stopped answering: one master silence period. Until they
 // elect a new leader the followers still name the stopped one, and their
@@ -591,14 +595,26 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 				// The stream is usable for queries before registration, so
 				// callers blocked in GetMaster (e.g. loading a chunked
 				// filer.conf during startup) proceed while the announce gate
-				// still holds. Otherwise wait for the first answer: a follower
+				// still holds, at the leader once there is one. Otherwise wait for the first answer: a follower
 				// only names the leader, and queries sent to it fail with
 				// "Not current leader".
-				mc.setCurrentMaster(master)
-				select {
-				case <-mc.announceCh:
-				case <-ctx.Done():
-					return ctx.Err()
+				for held := true; held; {
+					leader, err := askForLeader(ctx, client)
+					if err != nil {
+						return err
+					}
+					if leader != "" && !master.Equals(leader) {
+						nextHintedLeader = leader
+						return nil
+					}
+					mc.setCurrentMaster(master)
+					select {
+					case <-mc.announceCh:
+						held = false
+					case <-time.After(heldLeaderCheckInterval):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 				}
 			}
 		}
@@ -1094,6 +1110,17 @@ func (mc *MasterClient) KeepConnectedToMaster(ctx context.Context) {
 			time.Sleep(time.Second)
 		}
 	}
+}
+
+// askForLeader returns the leader a master knows, "" if it knows none.
+func askForLeader(ctx context.Context, client master_pb.SeaweedClient) (pb.ServerAddress, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := client.GetMasterConfiguration(ctx, &master_pb.GetMasterConfigurationRequest{})
+	if status.Code(err) == codes.Unimplemented {
+		return "", nil
+	}
+	return pb.ServerAddress(resp.GetLeader()), err
 }
 
 func (mc *MasterClient) FindLeaderFromOtherPeers(myMasterAddress pb.ServerAddress) (leader string) {
