@@ -97,7 +97,8 @@ public class PositionedReadTest {
                 assertArrayEquals(Arrays.copyOfRange(content, 200, 300), read(in, 200, 100));
                 assertEquals("the position of the stream", 10, in.getPos());
             }
-            assertEquals(Arrays.asList("bytes=50000-50099", "bytes=200-299"), requests);
+            // a server that ignores the range sends the whole chunk, which is kept
+            assertEquals(supported ? Arrays.asList("bytes=50000-50099", "bytes=200-299") : Arrays.asList("bytes=50000-50099"), requests);
         }
     }
 

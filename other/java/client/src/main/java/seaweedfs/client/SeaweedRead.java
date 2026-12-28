@@ -263,6 +263,10 @@ public class SeaweedRead {
                     throw new IOException("chunk " + chunkView.fileId + " returned " + data.length + " bytes, need ["
                             + from + "," + (from + length) + ")");
                 }
+                if (status != HttpStatus.SC_PARTIAL_CONTENT) {
+                    // the whole chunk, from a server that ignores ranges
+                    chunkCache.setChunk(chunkView.fileId, data);
+                }
                 data = Arrays.copyOfRange(data, from, from + length);
             }
 
