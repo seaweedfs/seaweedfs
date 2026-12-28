@@ -54,3 +54,26 @@ func TestMeetPlacementKeepsAMachineWithinTheParityShards(t *testing.T) {
 		t.Errorf("machine b holds %d shards, want 4", got)
 	}
 }
+
+// Where only one server has room, on a machine at the shards the volume can
+// lose, a server over the limit keeps its shards: 6/4/2/2 must not become 5/5/2/2.
+func TestMeetPlacementMakesNoSecondMachineCritical(t *testing.T) {
+	topo := NewTopology()
+	node := func(id, host string, free int, held ...int) *Node {
+		n := addCapNode(topo, id, "dc1:rack1", free+len(held))
+		n.SetHost(host)
+		putShards(n, held...)
+		return n
+	}
+	node("a1", "a", 0, 0, 1, 2, 3)
+	node("a2", "a", 0, 4, 5)
+	node("b1", "b", 1, 6, 7)
+	node("b2", "b", 0, 8, 9)
+	node("c1", "c", 0, 10, 11)
+	node("d1", "d", 0, 12, 13)
+
+	racks := buildRacks(topo.nodes)
+	for _, m := range meetPlacement(capTestVk, topo.nodes, racks, "", 10, 4, &super_block.ReplicaPlacement{SameRackCount: 3}) {
+		t.Errorf("move of shard %d from %s to %s", m.shardID, m.source.id, m.target.id)
+	}
+}

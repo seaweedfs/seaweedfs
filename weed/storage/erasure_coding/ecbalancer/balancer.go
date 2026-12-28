@@ -834,9 +834,9 @@ func pickBestNodeForVolume(nodes []*Node, vk volKey, rp *super_block.ReplicaPlac
 // meetPlacement moves the shards that the spreading leaves over the limits of rp,
 // SameRackCount per node and DiffRackCount per rack, to nodes with room under
 // both. Spreading does not see that a rack can have too few nodes for its share,
-// or that the room left is in another rack. A move never takes a machine past
-// both parityShards and the count of the source machine, so a volume that
-// survives the loss of a machine still does.
+// or that the room left is in another rack. Where the machines can hold the
+// volume with each one's loss survivable, a move takes no machine past the
+// shards the volume can lose; elsewhere, past the count of the source machine.
 func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards, parityShards int, rp *super_block.ReplicaPlacement) []*move {
 	if rp == nil || rp.SameRackCount <= 0 && rp.DiffRackCount <= 0 {
 		return nil
@@ -848,6 +848,16 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 	}
 	var moves []*move
 	all := sortedNodeSlice(nodes)
+	var present erasure_coding.ShardBits
+	machines := make(map[[2]string]bool)
+	for _, n := range all {
+		machines[[2]string{n.rack, n.host}] = true
+		if info, ok := n.shards[vk]; ok {
+			present |= info.shardBits
+		}
+	}
+	canLose := min(parityShards, present.Count()-dataShards)
+	spreadFeasible := canLose > 0 && len(machines) >= ceilDivide(present.Count(), canLose)
 	stuck := make(map[*Node]bool) // nodes whose shards fit nowhere else
 	for {
 		// the fullest node that is over its limit, or whose rack is
@@ -864,7 +874,10 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 		}
 		held := slices.Collect(src.shards[vk].shardBits.All())
 		shardID := int(held[len(held)-1])
-		machineLimit := max(parityShards, machineVolumeCount(racks[src.rack], src.host, vk))
+		machineLimit := canLose
+		if !spreadFeasible {
+			machineLimit = max(canLose, machineVolumeCount(racks[src.rack], src.host, vk))
+		}
 		var dst *Node
 		var best []int
 		for _, n := range all {
@@ -872,10 +885,11 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 			if n.rack != src.rack {
 				total++
 			}
-			if n.rack != src.rack || n.host != src.host {
+			sameMachine := n.rack == src.rack && n.host == src.host
+			if !sameMachine {
 				onMachine++
 			}
-			if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) || onMachine > machineLimit {
+			if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) || !sameMachine && onMachine > machineLimit {
 				continue
 			}
 			if rank := []int{total, onMachine, count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
