@@ -474,7 +474,7 @@ func touchMetadata(t *testing.T, client filer_pb.SeaweedFilerClient, setup table
 		t.Fatal(err)
 	}
 	data = bytes.Replace(data, fmt.Appendf(nil, `"last-updated-ms":%d`, state.Metadata.LastUpdatedMillis()), fmt.Appendf(nil, `"last-updated-ms":%d`, at), 1)
-	version := extractMetadataVersion(state.MetadataFileName)
+	version := state.MetadataVersion
 	name := fmt.Sprintf("v%d-%d.metadata.json", version+1, at)
 	if err := saveFilerFile(ctx, client, path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata"), name, data); err != nil {
 		t.Fatal(err)

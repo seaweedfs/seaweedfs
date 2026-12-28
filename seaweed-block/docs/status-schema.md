@@ -265,6 +265,10 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes{}` | uint64 | bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots) (omitted when empty) |
 | `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 1 MiB slice after its data sync |
 | `Volumes[].CheckpointPersistence.FenceSkips` | uint64 | recovery fences skipped: the same range was fenced in this open with no WAL write since |
+| `Volumes[].LocalWrites` | object | LocalWrites is whether the store can write its local files. (omitted when empty) |
+| `Volumes[].LocalWrites.State` | string | ok (no failed flush since the last one that wrote its blocks; not a measure of free space), disk_full (tried again, clears when a flush has written its blocks), retrying (another cause, tried again) or failed (for good in this open: writes and flushes are refused) |
+| `Volumes[].LocalWrites.Since` | time (RFC 3339) | disk_full and retrying: when the first flush of this run of failures failed |
+| `Volumes[].LocalWrites.Cause` | string | the error; empty when ok (omitted when empty) |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
 | `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |
@@ -388,7 +392,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.UpgradePass.Total` | uint64 | chunks the pass walks |
 | `Volumes[].Chunk.Stats.UpgradePass.Superseded` | uint64 | Superseded counts chunks written during their own compare (in this process): not hashed, not counted as compared; each is dirty and the next cut takes it as any written chunk. |
 | `Volumes[].Chunk.Stats.UpgradePass.Outcome` | string | why a failed pass stopped; while the pass has not ended a cut, snapshot, backup or sealing detach is refused with code in_progress (omitted when empty) |
-| `Volumes[].Chunk.Stats.FormatLevelBehindVolume` | bool | FormatLevelBehindVolume: attached at format level 0 to a store and HEAD already on v1.1 (format_level_behind_volume): served as v1.1. |
+| `Volumes[].Chunk.Stats.FormatLevelBehindVolume` | bool | FormatLevelBehindVolume: attached at format level 0 to a store and HEAD already on v1.1 (format_level_behind_volume): served as v1.1. Always true for a named volume, whose level nobody assigns. |
 | `Volumes[].Chunk.Stats.FormatV11` | bool | FormatV11: the layer runs the v1.1 store format (decided at attach from its format level and the store): what a gate asserts it measured. |
 | `Volumes[].Chunk.Stats.BarrierOverBound` | uint64 | BarrierOverBound counts cuts whose barrier copied more than the bound after the staging rounds. |
 | `Volumes[].Chunk.Stats.AbsentChunks` | int | AbsentChunks is the number of HEAD-named chunks still absent with a block not local (what HydrateAll would still fetch); 0 = fully local. |

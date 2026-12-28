@@ -91,6 +91,38 @@ func testListOffsetsByTimestamp(t *testing.T, log *loggedPartition, timestamp, w
 	}
 }
 
+// growingPartition gets a record after each time its end was asked for.
+type growingPartition struct{ loggedPartition }
+
+func (p *growingPartition) GetLatestOffset(topic string, partition int32) (int64, error) {
+	end, err := p.loggedPartition.GetLatestOffset(topic, partition)
+	p.records = append(p.records, loggedRecord{end, 5000})
+	return end, err
+}
+
+// v0 answers a time no record has reached with the end of the log it searched: a record that
+// arrives meanwhile is not skipped.
+func TestListOffsetsV0AfterTheLastRecord(t *testing.T) {
+	h := &Handler{seaweedMQHandler: &growingPartition{loggedPartition{records: []loggedRecord{{0, 1000}}}}}
+	request := binary.BigEndian.AppendUint32(nil, 0xffffffff)
+	request = binary.BigEndian.AppendUint32(request, 1)
+	request = binary.BigEndian.AppendUint16(request, uint16(len("events")))
+	request = append(request, "events"...)
+	request = binary.BigEndian.AppendUint32(request, 1)
+	request = binary.BigEndian.AppendUint32(request, 0)
+	request = binary.BigEndian.AppendUint64(request, 4500)
+	request = binary.BigEndian.AppendUint32(request, 1) // max_num_offsets
+	response, err := h.handleListOffsets(context.Background(), 1, 0, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the partition is last: error(2) offsets count(4) offset(8)
+	partition := response[len(response)-14:]
+	if code, offset := int16(binary.BigEndian.Uint16(partition)), binary.BigEndian.Uint64(partition[6:]); code != ErrorCodeNone || offset != 1 {
+		t.Fatalf("got error %d offset %d, want offset 1", code, offset)
+	}
+}
+
 // boundedReads is a log that checks every read is bounded, as a broker can stall while still connected.
 type boundedReads struct {
 	loggedPartition
@@ -143,7 +175,7 @@ func TestListOffsetsByTimestampStopsAtTheDeadline(t *testing.T) {
 	h := &Handler{seaweedMQHandler: log}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if offset, ms, err := h.offsetForTimestamp(ctx, "events", 0, 500); err == nil || offset != -1 || ms != -1 {
+	if offset, ms, _, err := h.offsetForTimestamp(ctx, "events", 0, 500); err == nil || offset != -1 || ms != -1 {
 		t.Fatalf("got offset %d time %d err %v, want a failed lookup", offset, ms, err)
 	}
 	if len(log.deadlines) != 0 {

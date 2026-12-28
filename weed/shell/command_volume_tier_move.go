@@ -13,7 +13,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/placement"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -271,11 +270,23 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 		allLocations = filterLocationsByDataCenter(allLocations, opts.ToDataCenter)
 	}
 	keepDataNodesSorted(allLocations, opts.ToDiskType)
+	reportMaintenanceServers(writer, topologyInfo)
 	if len(allLocations) == 0 {
 		return nil, fmt.Errorf("no volume server found with disk type %s%s", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
 	}
+	if len(volumeIds) > 0 && !slices.ContainsFunc(allLocations, func(l location) bool { return !l.dataNode.Maintenance }) {
+		return nil, fmt.Errorf("every volume server with disk type %s%s is in maintenance mode", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
+	}
 
 	var movedLock sync.Mutex
+	var notMoved []error // guarded by movedLock
+	fail := func(format string, a ...any) {
+		err := fmt.Errorf(format, a...)
+		fmt.Fprintln(writer, err)
+		movedLock.Lock()
+		defer movedLock.Unlock()
+		notMoved = append(notMoved, err)
+	}
 
 	c.queues = make(map[pb.ServerAddress]chan volumeTierMoveJob)
 	for _, dst := range allLocations {
@@ -284,13 +295,13 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 	wait := startTierMoveWorkers(allLocations, c.queues, opts.ParallelLimit, c.Lock, func(dst location, job volumeTierMoveJob) {
 		locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(job.vid))
 		if !found {
-			fmt.Fprintf(writer, "volume %d not found\n", job.vid)
+			fail("volume %d not found", job.vid)
 			return
 		}
 		// a replica that came or went while the move waited in the queue was not
 		// reconciled, and the move would delete it or move without it
 		if now := locationUrls(locations); !slices.Equal(now, job.reconciled) {
-			fmt.Fprintf(writer, "volume %d not moved, its replicas changed while it waited: reconciled %v, now %v\n", job.vid, job.reconciled, now)
+			fail("volume %d not moved, its replicas changed while it waited: reconciled %v, now %v", job.vid, job.reconciled, now)
 			return
 		}
 
@@ -302,11 +313,11 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 
 		if opts.Apply {
 			if ctx.Err() != nil {
-				fmt.Fprintf(writer, "volume %d not moved: %v\n", job.vid, ctx.Err())
+				fail("volume %d not moved: %w", job.vid, ctx.Err())
 				return
 			}
 			if err := c.doMoveOneVolume(ctx, commandEnv, writer, job.vid, opts.ToDiskType, opts.ToDataCenter, locations, job.src, dst, opts.IoBytePerSecond, &opts.ToReplication, job.alreadyPlaced); err != nil {
-				fmt.Fprintf(writer, "move volume %d %s => %s: %v\n", job.vid, job.src, dst.dataNode.Id, err)
+				fail("move volume %d %s => %s: %w", job.vid, job.src, dst.dataNode.Id, err)
 			} else {
 				movedLock.Lock()
 				moved = append(moved, job.vid)
@@ -321,7 +332,7 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 		}
 		collection := volumeIdToCollection[vid]
 		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, opts.ToDiskType, opts.ToDataCenter, allLocations, volumeReplicas[uint32(vid)], opts.ToReplication, opts.Apply); err != nil {
-			fmt.Fprintf(writer, "tier move volume %d: %v\n", vid, err)
+			fail("tier move volume %d: %w", vid, err)
 		}
 		allLocations = rotateDataNodes(allLocations)
 	}
@@ -331,7 +342,10 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 
 	wait()
 
-	return moved, nil
+	if !opts.Apply {
+		return moved, nil
+	}
+	return moved, errors.Join(append(notMoved, ctx.Err())...)
 }
 
 // startTierMoveWorkers starts one worker per destination. Each move takes its
@@ -480,15 +494,23 @@ func copiesAskedFor(replicationString string, replicas []*VolumeReplica) (want i
 
 // keptOnCompletion returns the target-tier replicas completing a move keeps:
 // ensureReplicationFulfilled keeps only the anchor when one copy is asked for.
+// A kept replica on a server in maintenance mode would stay read-only while the
+// others are deleted, so the move is not completed.
 func keptOnCompletion(anchor *VolumeReplica, onTarget, replicas []*VolumeReplica, replicationString string) ([]*VolumeReplica, error) {
 	copies, err := copiesAskedFor(replicationString, replicas)
 	if err != nil {
 		return nil, err
 	}
+	kept := onTarget
 	if copies <= 1 {
-		return []*VolumeReplica{anchor}, nil
+		kept = []*VolumeReplica{anchor}
 	}
-	return onTarget, nil
+	for _, r := range kept {
+		if r.location.dataNode.Maintenance {
+			return nil, fmt.Errorf("its replica on %s is on a server in maintenance mode", r.location.dataNode.Id)
+		}
+	}
+	return kept, nil
 }
 
 func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, allLocations []location, replicas []*VolumeReplica, replicationString string, applyChanges bool) (err error) {
@@ -578,7 +600,7 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 	}
 
 	if !hasFoundTarget {
-		fmt.Fprintf(writer, "can not find disk type %s%s for volume %d\n", toDiskType.ReadableString(), dataCenterSuffix(toDataCenter), vid)
+		return fmt.Errorf("can not find disk type %s%s", toDiskType.ReadableString(), dataCenterSuffix(toDataCenter))
 	}
 
 	return nil
@@ -591,8 +613,10 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 	}
 
 	// mark all replicas as read only
-	if _, err = markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, locations, false, false); err != nil {
-		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, locations[0].Url, err)
+	if marked, markErr := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, locations, false, false); markErr != nil {
+		// the failed replica may be half-marked
+		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations[:len(marked)+1], "")
+		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, locations[len(marked)].Url, markErr), restoreErr)
 	}
 	newAddress := pb.NewServerAddressFromDataNode(dst.dataNode)
 
@@ -606,14 +630,13 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		// A move that deliberately kept the source readonly (its delete may
 		// have happened, leaving the target authoritative) must not be thawed
 		// — reopening the replicas beside that copy would fork the volume.
+		var restoreErr error
 		if !errors.Is(moveErr, volume_move.ErrSourceKeptReadonly) {
 			// mark all replicas as writable
-			if _, err = markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, locations, true, false); err != nil {
-				glog.Errorf("mark volume %d as writable on %s: %v", vid, locations[0].Url, err)
-			}
+			restoreErr = restoreSurvivingReplicasWritable(commandEnv, vid, locations, "")
 		}
 
-		return fmt.Errorf("move volume %d %s => %s : %v", vid, locations[0].Url, dst.dataNode.Id, moveErr)
+		return errors.Join(fmt.Errorf("move volume %d %s => %s : %v", vid, locations[0].Url, dst.dataNode.Id, moveErr), restoreErr)
 	}
 
 	// If move is successful and replication is not empty, alter moved volume's replication setting
@@ -621,8 +644,8 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		if err = configureVolumeReplication(context.Background(), commandEnv.option.GrpcDialOption, vid, newAddress, *replicationString); err != nil {
 			// LiveMoveVolume already deleted sourceVolumeServer; mark surviving
 			// old replicas writable before aborting so the volume stays accessible.
-			restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
-			return fmt.Errorf("configure replication %s on volume %d at %s: %v", *replicationString, vid, newAddress, err)
+			restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
+			return errors.Join(fmt.Errorf("configure replication %s on volume %d at %s: %v", *replicationString, vid, newAddress, err), restoreErr)
 		}
 	}
 
@@ -633,8 +656,8 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 	preserveServers, replicateErr := c.ensureReplicationFulfilled(ctx, commandEnv, writer, vid, toDiskType, toDataCenter, dst, *replicationString, ioBytePerSecond)
 	if replicateErr != nil {
 		// Replication not fully achieved — do NOT delete old replicas.
-		restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
-		return fmt.Errorf("volume %d moved to %s but failed to fulfill replication, old replicas preserved: %v", vid, dst.dataNode.Id, replicateErr)
+		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
+		return errors.Join(fmt.Errorf("volume %d moved to %s but failed to fulfill replication, old replicas preserved: %v", vid, dst.dataNode.Id, replicateErr), restoreErr)
 	}
 
 	kept, stale := sortOldReplicas(locations, dst.dataNode, sourceVolumeServer, preserveServers)
@@ -642,9 +665,10 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 	// Mark preserved pre-existing target-tier replicas as writable.
 	// They were marked read-only at the start of the move and would otherwise
 	// stay read-only since we're keeping rather than deleting them.
+	var leftReadonly []error
 	for _, loc := range kept {
 		if markErr := markVolumeWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, loc.ServerAddress(), true, false); markErr != nil {
-			glog.Errorf("mark volume %d as writable on preserved replica %s: %v", vid, loc.Url, markErr)
+			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", vid, loc.Url, markErr))
 		}
 	}
 
@@ -656,7 +680,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 			fmt.Fprintf(writer, "failed to delete volume %d on %s: %v\n", vid, loc.Url, err)
 		}
 	}
-	return nil
+	return errors.Join(leftReadonly...)
 }
 
 // sortOldReplicas splits the replicas a finished move started from. Those on
@@ -727,16 +751,19 @@ func (c *commandVolumeTierMove) endCopy(id string) {
 }
 
 // restoreSurvivingReplicasWritable marks old replicas writable after a failure,
-// skipping the source that was already deleted by LiveMoveVolume.
-func restoreSurvivingReplicasWritable(commandEnv *CommandEnv, vid needle.VolumeId, locations []wdclient.Location, deletedSource pb.ServerAddress) {
+// skipping the source that was already deleted by LiveMoveVolume. It returns the
+// replicas it could not mark.
+func restoreSurvivingReplicasWritable(commandEnv *CommandEnv, vid needle.VolumeId, locations []wdclient.Location, deletedSource pb.ServerAddress) error {
+	var leftReadonly []error
 	for _, loc := range locations {
 		if loc.ServerAddress() == deletedSource {
 			continue
 		}
 		if markErr := markVolumeWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, loc.ServerAddress(), true, false); markErr != nil {
-			glog.Errorf("mark volume %d as writable on %s: %v", vid, loc.Url, markErr)
+			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", vid, loc.Url, markErr))
 		}
 	}
+	return errors.Join(leftReadonly...)
 }
 
 // ensureReplicationFulfilled creates additional replicas of the volume on the target tier
@@ -843,7 +870,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(ctx context.Context, 
 		var spare []location
 		for _, l := range allLocations {
 			d := l.dataNode.DiskInfos[string(toDiskType)]
-			if d != nil && d.VolumeCount < d.MaxVolumeCount && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
+			if d != nil && d.VolumeCount < d.MaxVolumeCount && !l.dataNode.Maintenance && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
 				spare = append(spare, l)
 			}
 		}

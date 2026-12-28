@@ -371,12 +371,14 @@ done:
 			binary.BigEndian.PutUint64(highWaterMarkBytes, uint64(highWaterMark))
 			response = append(response, highWaterMarkBytes...)
 
-			// Fetch v4+ has last_stable_offset and log_start_offset
+			// Fetch v4+ has last_stable_offset and aborted_transactions, v5+ log_start_offset
 			if apiVersion >= 4 {
 				// Last stable offset (8 bytes) - same as high water mark for non-transactional
 				response = append(response, highWaterMarkBytes...)
 				// Log start offset (8 bytes) - 0 for simplicity
-				response = append(response, 0, 0, 0, 0, 0, 0, 0, 0)
+				if apiVersion >= 5 {
+					response = append(response, 0, 0, 0, 0, 0, 0, 0, 0)
+				}
 
 				// Aborted transactions count (4 bytes) = 0
 				response = append(response, 0, 0, 0, 0)

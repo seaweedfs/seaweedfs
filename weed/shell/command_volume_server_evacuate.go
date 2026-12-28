@@ -137,6 +137,7 @@ func (c *commandVolumeServerEvacuate) volumeServerEvacuate(commandEnv *CommandEn
 	defer func() {
 		c.topologyInfo = nil
 	}()
+	reportMaintenanceServers(writer, c.topologyInfo)
 
 	if err := c.evacuateNormalVolumes(commandEnv, volumeServer, skipNonMoveable, applyChange, writer); err != nil {
 		return err

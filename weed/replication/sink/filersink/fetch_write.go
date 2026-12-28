@@ -761,7 +761,7 @@ func (fs *FilerSink) sourceDroppedChunk(targetPath string, fileId string, replay
 	if !ok {
 		return false
 	}
-	live, err := fs.sourceEntry(sourcePath)
+	live, _, err := fs.sourceFile(sourcePath, replayed)
 	if err != nil || live == nil || committedBefore(live, replayed) {
 		return false
 	}

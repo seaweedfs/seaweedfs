@@ -34,7 +34,7 @@ type dlmTestCluster struct {
 	t          testing.TB
 	baseDir    string
 	weedBinary string
-	dlm        bool // the mounts run with -dlm
+	mountArgs  []string
 
 	masterPort     int
 	masterGrpcPort int
@@ -54,11 +54,11 @@ type dlmTestCluster struct {
 }
 
 func startDLMTestCluster(t testing.TB) *dlmTestCluster {
-	return startTestCluster(t, true)
+	return startTestCluster(t, "-dlm")
 }
 
-// startTestCluster starts the cluster; dlm says whether the mounts run with -dlm.
-func startTestCluster(t testing.TB, dlm bool) *dlmTestCluster {
+// startTestCluster starts the cluster, whose mounts run with mountArgs added.
+func startTestCluster(t testing.TB, mountArgs ...string) *dlmTestCluster {
 	binary := findWeedBinary()
 	if binary == "" {
 		t.Skip("weed binary not found; set WEED_BINARY or ensure it is on PATH")
@@ -71,7 +71,7 @@ func startTestCluster(t testing.TB, dlm bool) *dlmTestCluster {
 		t:          t,
 		baseDir:    baseDir,
 		weedBinary: binary,
-		dlm:        dlm,
+		mountArgs:  mountArgs,
 	}
 	// Register cleanup early so processes are stopped even if a require fails below.
 	t.Cleanup(c.Stop)
@@ -220,6 +220,7 @@ func (c *dlmTestCluster) startFiler(idx int, configDir string) error {
 		"-filerGroup="+filerGroup,
 		"-defaultStoreDir="+filerDir,
 	)
+	c.filerCmds[idx].Dir = filerDir
 	return c.startCmd(c.filerCmds[idx], fmt.Sprintf("filer%d", idx))
 }
 
@@ -242,9 +243,7 @@ func (c *dlmTestCluster) startMount(idx int, configDir string) error {
 		"-allowOthers=false",
 		"-cacheDir=" + cacheDir,
 	}
-	if c.dlm {
-		args = append(args, "-dlm")
-	}
+	args = append(args, c.mountArgs...)
 	c.mountCmds[idx] = exec.Command(c.weedBinary, args...)
 	return c.startCmd(c.mountCmds[idx], fmt.Sprintf("mount%d", idx))
 }

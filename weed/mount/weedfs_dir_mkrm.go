@@ -51,7 +51,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// the start. Without this, the filer assigns its own inode in CreateEntry
 	// and the cached entry then reports a different value than the one we
 	// return to the kernel here.
-	inode := wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
+	inode := wfs.inodeToPath.AllocateInode()
 	newEntry := &filer_pb.Entry{
 		Name:        name,
 		IsDirectory: true,
@@ -68,6 +68,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		},
 	}
 
+	wfs.markIndexed(newEntry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(newEntry)
 	// Defer restoring to local uid/gid AFTER the entry is sent to the filer
 	// but BEFORE outputPbEntry writes attributes to the kernel.  We restore

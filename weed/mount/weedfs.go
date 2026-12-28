@@ -221,6 +221,7 @@ type WFS struct {
 	concurrentCopiersSem  chan struct{}
 	inodeToPath           *InodeToPath
 	exportedHandles       *exportedHandles
+	inodeIndexer          *inodeIndexer
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	listedNames           listedNames
@@ -459,6 +460,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.NfsExport {
 		wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
 		wfs.exportedHandles = wfs.newExportedHandles()
+		wfs.inodeIndexer = &inodeIndexer{send: wfs.sendInodesToIndex}
 	}
 
 	if option.AccessReport {
@@ -906,7 +908,14 @@ func (wfs *WFS) maybeReadEntry(ctx context.Context, inode uint64) (path util.Ful
 		if entry = wfs.removedDirEntry(inode); entry != nil {
 			return "", nil, entry, fuse.OK
 		}
-		return "", nil, nil, wfs.pathlessInodeStatus(inode, status)
+		status = wfs.pathlessInodeStatus(inode, status)
+		var found fuse.Status
+		if path, found = wfs.findOtherName(ctx, inode); found == fuse.Status(syscall.ETIMEDOUT) {
+			status = found
+		}
+		if found != fuse.OK {
+			return "", nil, nil, status
+		}
 	}
 	entry, _, status = wfs.maybeLoadEntry(ctx, path)
 	if status == fuse.ENOENT {

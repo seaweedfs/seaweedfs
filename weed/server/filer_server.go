@@ -131,6 +131,10 @@ type FilerServer struct {
 	lockRingUnhealthySince atomic.Int64
 	lockRingResets         atomic.Int64
 
+	bucketShards bucketShardTable
+	bucketCopies bucketCopies
+	isLeaving    atomic.Bool // hands its buckets over and takes none
+
 	dlmHandoffMu      sync.Mutex
 	dlmHandoffRetries map[string]bool
 	dlmHandoffCtx     context.Context
@@ -335,6 +339,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		Master: fs.masterGrpcDialOption(),
 		Volume: fs.volumeGrpcDialOption(),
 	}, option.Host, option.FilerGroup, option.Collection, option.DefaultReplication, option.DataCenter, maxFilenameLength, nil)
+	fs.filer.MasterClient.SetRack(option.Rack)
 	// Peer metadata replay takes the same per-path locks, so a replayed change
 	// cannot split a local mutation's read-modify-write.
 	fs.entryLockTable = fs.filer.EntryLockTable
@@ -390,6 +395,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	// replaced by https://github.com/seaweedfs/seaweedfs/wiki/Path-Specific-Configuration
 	// fs.filer.FsyncBuckets = v.GetStringSlice("filer.options.buckets_fsync")
 	isFresh := fs.filer.LoadConfiguration(v)
+	fs.filer.SetLinkLock(fs.lockLinkOnRing)
 
 	notification.LoadConfiguration(v, "notification.")
 
@@ -461,6 +467,20 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if d, err := time.ParseDuration(v.GetString("filer.options.s3.empty_folder_cleanup_delay")); err == nil {
 		fs.filer.EmptyFolderCleanupDelay = d
 	}
+	fs.filer.FindBucketOwner = func(path util.FullPath) (pb.ServerAddress, bool) {
+		shard, leased, _ := fs.bucketShards.get(fs.filer.DetectBucket(path))
+		return pb.ServerAddress(shard.GetOwner()), leased
+	}
+	fs.filer.HoldDeletions = fs.holdDeletions
+	fs.startBucketLease(fs.masterCtx)
+	go fs.followBucketOwners(fs.masterCtx)
+	go fs.keepBucketCopies(fs.masterCtx)
+	go fs.keepBucketDeletions(fs.masterCtx)
+	go fs.returnBuckets(fs.masterCtx)
+	go fs.takeOverBuckets(fs.masterCtx)
+	go fs.startBuckets(fs.masterCtx)
+	go fs.repeatBucketEvents(fs.masterCtx)
+	go fs.keepBucketLoads(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this

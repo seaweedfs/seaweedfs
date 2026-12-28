@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -342,5 +343,72 @@ func TestAggregatedLogIsCompleteThroughTheLowWatermark(t *testing.T) {
 		if len(got) < complete || !slices.Equal(got, all[:len(got)]) || finished && len(got) != len(all) {
 			t.Fatalf("complete through event %d of %d, but %d are in the log, in the order of time: %v", complete, len(all), len(got), slices.IsSorted(got))
 		}
+	}
+}
+
+// The buckets of a dead filer have new owners, which sent its last events again.
+// Nothing waits for it, and what it brings later of these buckets is left out.
+func TestNoEventWaitsForAReplacedPeer(t *testing.T) {
+	now := time.Now()
+	heardAt, at := now.Add(-20*time.Second).UnixNano(), now.Add(-10*time.Second).UnixNano()
+	dead := &backlogPeer{through: now.Add(time.Minute).UnixNano(), backlog: []*filer_pb.SubscribeMetadataResponse{
+		deleteEvent("/buckets/taken/dir", "file", heardAt+1),
+		deleteEvent("/buckets/other", "file", heardAt+2),
+		deleteEvent("/buckets/taken", "file", now.Add(time.Minute).UnixNano()),
+	}}
+	a, b := pb.ServerAddress("a:8888"), serveTestPeer(t, dead)
+	ma := newOrderTestAggregator(t, a, b)
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.filer.DirBucketsPath = "/buckets"
+	stop := make(chan struct{})
+	ma.peerChans[b] = stop
+	ma.advancePeerWatermark(b, heardAt)
+	deliver(t, ma, a, at)
+
+	taken := map[string]bool{"taken": true}
+	if ma.DropDeadPeer(b, taken) {
+		t.Fatal("dropped a peer that answers")
+	}
+	expectAppended(t, ma, "while the peer answers")
+	ma.notePeerUnreachable(b, stop, now.UnixNano())
+	if !ma.DropDeadPeer(b, taken) {
+		t.Fatal("still waits for a peer that is gone")
+	}
+	expectAppended(t, ma, "once the buckets have new owners", at)
+	if through := ma.PeerLowWatermarkTsNs(); through != at {
+		t.Fatalf("the log is complete through %d, want %d", through, at)
+	}
+
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", b, heardAt, stop); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	ma.advancePeerWatermark(a, now.Add(2*time.Minute).UnixNano())
+	got := appended(t, ma)
+	if len(got) != 3 || got[0] != at || got[1] <= at || got[2] != now.Add(time.Minute).UnixNano() {
+		t.Fatalf("the aggregated log has %v after the peer is back, want the late event of the other bucket and the new one behind %d", got, at)
+	}
+}
+
+func TestEventsSinceHasTheWaitingOnes(t *testing.T) {
+	now := time.Now().UnixNano()
+	a, b := pb.ServerAddress("a:8888"), pb.ServerAddress("b:8888")
+	ma := newOrderTestAggregator(t, a, b)
+	for _, tsNs := range []int64{now - 30, now - 20, now - 10} {
+		event := deleteEvent("/dir", "file", tsNs)
+		data, _ := proto.Marshal(event)
+		if _, err := ma.addPeerEvent(event, data); err != nil {
+			t.Fatal(err)
+		}
+		ma.advancePeerWatermark(a, tsNs)
+	}
+	ma.advancePeerWatermark(b, now-20)
+	expectAppended(t, ma, "as far as b is", now-30, now-20)
+	var got []int64
+	if err := ma.EventsSince(now-20, func(event *filer_pb.SubscribeMetadataResponse) { got = append(got, event.TsNs) }); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []int64{now - 20, now - 10}) {
+		t.Fatalf("got the events %v of %d", got, now)
 	}
 }

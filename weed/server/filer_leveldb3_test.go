@@ -9,6 +9,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	leveldb1 "github.com/seaweedfs/seaweedfs/weed/filer/leveldb"
+	leveldb2 "github.com/seaweedfs/seaweedfs/weed/filer/leveldb2"
 	leveldb "github.com/seaweedfs/seaweedfs/weed/filer/leveldb3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -22,8 +24,21 @@ func newLevelDB3Store(t *testing.T) filer.FilerStore {
 	return store
 }
 
-func TestTwoFilersOnLevelDB3LoseNoData(t *testing.T) {
-	runTwoFilerRaces(t, newLevelDB3Store, true)
+func TestTwoFilersOnLevelDBLoseNoData(t *testing.T) {
+	for name, open := range map[string]func() filer.FilerStore{
+		"leveldb":  func() filer.FilerStore { return &leveldb1.LevelDBStore{} },
+		"leveldb2": func() filer.FilerStore { return &leveldb2.LevelDB2Store{} },
+		"leveldb3": func() filer.FilerStore { return &leveldb.LevelDB3Store{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			runTwoFilerRaces(t, func(t *testing.T) filer.FilerStore {
+				store := open()
+				require.NoError(t, store.Initialize(testConfig{"dir": t.TempDir()}, ""))
+				t.Cleanup(store.Shutdown)
+				return store
+			}, true)
+		})
+	}
 }
 
 // A file's names share a record in its bucket, so no name of it can be in
@@ -50,6 +65,12 @@ func TestHardLinksStayInTheirBucket(t *testing.T) {
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
 	x.Name = "z"
 	err = there.create(ctx, h.a, &filer_pb.CreateEntryRequest{Entry: x, OExcl: true, RequireNoTtl: true})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+
+	require.NoError(t, there.create(ctx, h.a, &filer_pb.CreateEntryRequest{
+		Entry: &filer_pb.Entry{Name: "z", Attributes: raceFileAttributes()},
+	}))
+	_, err = h.a.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: there.dir, Entry: x, IsFromOtherCluster: true})
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
 
 	y, err := here.lookup(h.a, "y")

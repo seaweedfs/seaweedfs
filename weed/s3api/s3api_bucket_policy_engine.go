@@ -129,6 +129,11 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		return false, false, fmt.Errorf("action cannot be empty")
 	}
 
+	// Most buckets have no policy, and need none of what is gathered below.
+	if !bpe.engine.HasPolicyForBucket(bucket) {
+		return false, false, nil
+	}
+
 	if principal == "*" && bpe.restrictsPublicPolicy(bucket) {
 		return false, true, nil
 	}

@@ -40,6 +40,7 @@ type MaxVolumeIdCommand struct {
 	BucketShardsVersion uint64            `json:"bucketShardsVersion,omitempty"`
 	BucketShardsTerm    uint64            `json:"bucketShardsTerm,omitempty"` // of the leader
 	BucketShards        *BucketShardTable `json:"bucketShards,omitempty"`
+	BucketAssignment    *BucketAssignment `json:"bucketAssignment,omitempty"` // also from the table of BucketShardsVersion
 }
 
 func NewMaxVolumeIdCommand(value needle.VolumeId, topologyId string) *MaxVolumeIdCommand {
