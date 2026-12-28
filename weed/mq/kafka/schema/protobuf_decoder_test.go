@@ -161,6 +161,23 @@ message Branch { Node root = 1; }`
 	assert.True(t, proto.Equal(produced, fetched), "fetched %v, produced %v", fetched, produced)
 }
 
+func TestProtobufDecoder_InferRecordTypeCycles(t *testing.T) {
+	indirect, err := NewProtobufDecoderFromString(`syntax = "proto3";
+message A { B b = 1; }
+message B { A a = 1; }`)
+	require.NoError(t, err)
+	_, err = indirect.InferRecordType()
+	assert.Error(t, err, "a cycle through another type is recursive")
+
+	shared, err := NewProtobufDecoderFromString(`syntax = "proto3";
+message A { B first = 1; B second = 2; map<string, B> byName = 3; }
+message B { string s = 1; }`)
+	require.NoError(t, err)
+	recordType, err := shared.InferRecordType()
+	require.NoError(t, err, "a type used by several fields is not recursive")
+	assert.Len(t, recordType.GetFields(), 3)
+}
+
 // Helper function to create a complex test FileDescriptorSet
 func createComplexTestFileDescriptorSet(t *testing.T) *descriptorpb.FileDescriptorSet {
 	// Create a file descriptor with multiple messages
