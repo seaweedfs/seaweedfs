@@ -232,9 +232,9 @@ func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath, fileIn
 }
 
 // RememberForgotten retains path as that of a forgotten inode, one an earlier
-// mount handed out or one moved away from the path retained, unless the table
-// already knows the inode or the path.
-func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
+// mount handed out, unless the table already knows the inode or the path. An
+// inode still retained at stale, a name it was renamed away from, moves to path.
+func (i *InodeToPath) RememberForgotten(inode uint64, path, stale util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
 	if i.forgotten == nil {
@@ -246,8 +246,11 @@ func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
 	if _, taken := i.forgottenInodes[path]; taken {
 		return
 	}
-	if old, retained := i.forgotten.Peek(inode); retained && i.forgottenInodes[old] == inode {
-		delete(i.forgottenInodes, old)
+	if i.forgotten.Contains(inode) {
+		if stale != "" {
+			i.moveForgotten(stale, path, inode)
+		}
+		return
 	}
 	i.forgotten.Add(inode, path)
 	i.forgottenInodes[path] = inode
