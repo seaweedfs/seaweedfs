@@ -197,10 +197,8 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 		if jwtForFilerA, err = security.LoadFilerJwtFromFile(*syncOptions.aSecurity); err != nil {
 			glog.Fatalf("load filer JWT config for filer A: %v", err)
 		}
-		if basicAuth, err := security.LoadFilerBasicAuthFromFile(*syncOptions.aSecurity); err != nil {
+		if basicAuthA, err = security.LoadFilerBasicAuthFromFile(*syncOptions.aSecurity); err != nil {
 			glog.Fatalf("load filer basic auth config for filer A: %v", err)
-		} else if basicAuth != "" {
-			basicAuthA = basicAuth
 		}
 	}
 	if *syncOptions.bSecurity != "" {
@@ -211,10 +209,8 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 		if jwtForFilerB, err = security.LoadFilerJwtFromFile(*syncOptions.bSecurity); err != nil {
 			glog.Fatalf("load filer JWT config for filer B: %v", err)
 		}
-		if basicAuth, err := security.LoadFilerBasicAuthFromFile(*syncOptions.bSecurity); err != nil {
+		if basicAuthB, err = security.LoadFilerBasicAuthFromFile(*syncOptions.bSecurity); err != nil {
 			glog.Fatalf("load filer basic auth config for filer B: %v", err)
-		} else if basicAuth != "" {
-			basicAuthB = basicAuth
 		}
 	}
 
