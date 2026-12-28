@@ -91,7 +91,7 @@ func (fs *FilerServer) checkLockPeersShareStore() error {
 	if ma == nil {
 		return fmt.Errorf("%w: no filer list from the master yet", filer_pb.ErrStoreNotShared)
 	}
-	// A ring change holds the LockRing lock while it waits for this key's
+	// A ring change is not over while its callback waits for this key's
 	// gate, so the members come from the hash ring, which has its own lock.
 	for _, member := range ring.Ring.GetServers() {
 		if !member.Equals(fs.option.Host) && !ma.SharesStore(member) {
