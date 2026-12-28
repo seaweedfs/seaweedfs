@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"testing"
 	"time"
@@ -302,6 +303,30 @@ func testInodeIndex(t *testing.T, store filer.FilerStore) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(t, newIndexingFiler(t, store)) })
+	}
+}
+
+// A file that is gone, or is another one by now, does not keep the rest of its
+// batch from being indexed.
+func TestIndexInodesOfABatch(t *testing.T) {
+	h := newIndexingFiler(t, newLevelDB2Store(t))
+	h.mkdir("/d", 1000)
+	req := &filer_pb.IndexInodesRequest{}
+	for i := uint64(1); i <= 256; i++ {
+		name := fmt.Sprintf("f%d", i)
+		if i%10 != 0 {
+			h.create("/d/"+name, i+i%7/6*5000, false)
+		}
+		req.Items = append(req.Items, &filer_pb.IndexInodesRequest_Item{Directory: "/d", Name: name, Inode: i})
+	}
+	_, err := h.fs.IndexInodes(context.Background(), req)
+	require.NoError(t, err)
+	for i := uint64(1); i <= 256; i++ {
+		want := fmt.Sprintf("/d/f%d", i)
+		if i%10 == 0 || i%7 == 6 {
+			want = ""
+		}
+		require.Equal(t, want, h.find(i, "/d"))
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"path"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -20,6 +21,10 @@ import (
 // indexInodeAttempts bounds how often a file is flagged again while other
 // clients change it.
 const indexInodeAttempts = 10
+
+// concurrentIndexInodes is for the files that another filer serializes the
+// writes of: each waits until that filer's event has come back.
+const concurrentIndexInodes = 64
 
 // IndexInodes flags entries as indexed. The flag is stored with the entry, so
 // that every filer, also one with a store of its own, keeps a row for it.
@@ -42,13 +47,13 @@ func (fs *FilerServer) IndexInodes(ctx context.Context, req *filer_pb.IndexInode
 		}
 		return &filer_pb.IndexInodesResponse{}, nil
 	}
+	var g errgroup.Group
+	g.SetLimit(concurrentIndexInodes)
 	for _, item := range req.Items {
-		if err := fs.indexInode(ctx, item, req.FromRoot, req.Signatures); err != nil && failed == nil {
-			failed = err
-		}
+		g.Go(func() error { return fs.indexInode(ctx, item, req.FromRoot, req.Signatures) })
 	}
-	if failed != nil {
-		return nil, failed
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return &filer_pb.IndexInodesResponse{}, nil
 }
