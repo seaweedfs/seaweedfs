@@ -180,7 +180,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			req.ActionKind == s3_lifecycle_pb.ActionKind_NEWER_NONCURRENT {
 			isLatest, lookupErr := s3a.isCurrentLatestVersion(req.Bucket, req.ObjectPath, req.VersionId)
 			if lookupErr != nil {
-				if errors.Is(lookupErr, filer_pb.ErrNotFound) || errors.Is(lookupErr, ErrObjectNotFound) {
+				if isObjectEntryMiss(lookupErr) {
 					return noopResolved("NOT_FOUND"), nil
 				}
 				return retryLater("TRANSPORT_ERROR: latest-pointer lookup: " + lookupErr.Error()), nil
@@ -475,8 +475,8 @@ func (s3a *S3ApiServer) lifecycleDeleteNullVersion(req *s3_lifecycle_pb.Lifecycl
 // null object, the null-is-latest signal names the null version, and anything
 // else leaves the latest to the caller's earlier read.
 func pointerLatestVersion(pointer *filer_pb.Entry) string {
-	id := string(pointer.Extended[s3_constants.ExtLatestVersionIdKey])
-	if id != "" && len(pointer.Extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
+	id := string(pointer.GetExtended()[s3_constants.ExtLatestVersionIdKey])
+	if id != "" && len(pointer.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
 		return id
 	}
 	if nullVersionIsLatest(pointer) {
@@ -660,28 +660,20 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 // .versions/ directory currently points to. SeaweedFS records the latest
 // version on the parent directory's Extended map; without consulting it,
 // a noncurrent-kind dispatch can't safely distinguish current from
-// noncurrent and would risk deleting the live version. Returns
-// (false, nil) when the directory has no latest pointer (e.g., the
-// bucket isn't versioned in this object's history).
+// noncurrent and would risk deleting the live version. While the pointer
+// names no version, reads return the "null" object, so it is the latest.
+// The pointer commits on the object's write owner, so it is read there.
 func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string) (bool, error) {
-	versionsDir := s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
-	parent, name := path.Split(versionsDir)
-	parent = strings.TrimRight(parent, "/")
-	if parent == "" {
-		parent = "/"
-	}
-	entry, err := s3a.getEntry(parent, name)
+	normalized := s3_constants.NormalizeObjectKey(object)
+	entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, s3a.bucketDir(bucket), normalized+s3_constants.VersionsFolder)
 	if err != nil {
 		return false, err
 	}
-	if entry == nil || len(entry.Extended) == 0 {
-		return false, nil
+	latest := pointerLatestVersion(entry)
+	if latest == "" {
+		latest = "null"
 	}
-	latest, ok := entry.Extended[s3_constants.ExtLatestVersionIdKey]
-	if !ok {
-		return false, nil
-	}
-	return string(latest) == versionId, nil
+	return latest == versionId, nil
 }
 
 // computeEntryIdentity captures (mtime, size, head fid, sorted-Extended hash):
