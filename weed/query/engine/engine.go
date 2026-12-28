@@ -2914,6 +2914,8 @@ func (e *SQLEngine) isValueNull(value *schema_pb.Value) bool {
 	case *schema_pb.Value_BytesValue:
 		// Bytes could be null if empty, but for now treat as not null
 		return false
+	case *schema_pb.Value_RecordValue, *schema_pb.Value_ListValue:
+		return false // a union's value, a nested record or a list
 	case *schema_pb.Value_TimestampValue:
 		// Check if timestamp is zero/uninitialized
 		return kind.TimestampValue == nil
@@ -3080,6 +3082,11 @@ func (e *SQLEngine) evaluateFunctionExpressionForComparison(expr *FuncExpr) (int
 func (e *SQLEngine) evaluateComparison(fieldValue *schema_pb.Value, operator string, compareValue interface{}) bool {
 	// This is a simplified implementation
 	// A full implementation would handle type coercion and all comparison operators
+
+	// bytes, such as _key, compare as the text they hold
+	if b, ok := fieldValue.GetKind().(*schema_pb.Value_BytesValue); ok {
+		fieldValue = &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: string(b.BytesValue)}}
+	}
 
 	switch operator {
 	case "=":
@@ -3380,13 +3387,33 @@ func (e *SQLEngine) valueLike(fieldValue *schema_pb.Value, compareValue interfac
 	}
 
 	// Convert SQL LIKE pattern to Go regex pattern
-	// % matches any sequence of characters (.*), _ matches single character (.)
-	regexPattern := strings.ReplaceAll(pattern, "%", ".*")
-	regexPattern = strings.ReplaceAll(regexPattern, "_", ".")
-	regexPattern = "^" + regexPattern + "$" // Anchor to match entire string
+	// % matches any sequence of characters (.*), _ matches single character (.), line breaks included,
+	// a backslash makes the next character literal, as in PostgreSQL, and every other character stands for itself
+	var regexPattern strings.Builder
+	regexPattern.WriteString("(?s)^")
+	escaped := false
+	for _, r := range pattern {
+		switch {
+		case escaped:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%':
+			regexPattern.WriteString(".*")
+		case r == '_':
+			regexPattern.WriteString(".")
+		default:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	if escaped {
+		regexPattern.WriteString(`\\`)
+	}
+	regexPattern.WriteString("$")
 
 	// Compile and match regex
-	regex, err := regexp.Compile(regexPattern)
+	regex, err := regexp.Compile(regexPattern.String())
 	if err != nil {
 		return false // Invalid pattern
 	}
@@ -3902,7 +3929,7 @@ func (e *SQLEngine) computeFileMinMax(filerClient filer_pb.FilerClient, filePath
 			}
 		}
 
-		if columnValue == nil {
+		if e.isNullValue(columnValue) {
 			return nil // Skip this record
 		}
 

@@ -16,6 +16,8 @@ func convertSchemaValueToSQL(value *schema_pb.Value) sqltypes.Value {
 	}
 
 	switch v := value.Kind.(type) {
+	case nil:
+		return sqltypes.NULL
 	case *schema_pb.Value_BoolValue:
 		// reads as 1 or 0, and keeps the type that tells a boolean from a number
 		if v.BoolValue {
