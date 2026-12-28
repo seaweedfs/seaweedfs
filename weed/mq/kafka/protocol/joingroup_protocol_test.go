@@ -327,3 +327,30 @@ func TestJoinGroupNewMetadataAfterTheLeaderRejoined(t *testing.T) {
 		t.Errorf("the leader's SyncGroup with the old metadata: error %d, group %s", code, group.State)
 	}
 }
+
+// As in Kafka, only the leader assigns: a follower's SyncGroup with assignments waits for the leader's
+func TestSyncGroupFollowerAssignmentsAreIgnored(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+
+	leader := joinGroup(t, h, "follower-assigns", "a", "", "consumer", "cooperative-sticky")
+	follower := joinGroup(t, h, "follower-assigns", "b", "", "consumer", "cooperative-sticky")
+	assigning := joinGroup(t, h, "follower-assigns", "a", leader.memberID, "consumer", "cooperative-sticky")
+	group := h.groupCoordinator.GetGroup("follower-assigns")
+	assignments := []GroupAssignment{{MemberID: leader.memberID, Assignment: []byte{0}}, {MemberID: follower.memberID, Assignment: []byte{0}}}
+	sync := func(memberID string) int16 {
+		request := buildSyncGroupV5Request("follower-assigns", assigning.generation, memberID, "consumer", "cooperative-sticky", assignments)
+		response, err := h.handleSyncGroup(1, 5, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return syncGroupResponseErrorCode(t, response, 5)
+	}
+
+	if code := sync(follower.memberID); code != ErrorCodeRebalanceInProgress || group.State != consumer.GroupStateCompletingRebalance {
+		t.Errorf("the follower's SyncGroup with assignments: error %d, group %s", code, group.State)
+	}
+	if code := sync(leader.memberID); code != ErrorCodeNone || group.State != consumer.GroupStateStable {
+		t.Errorf("the leader's SyncGroup: error %d, group %s", code, group.State)
+	}
+}
