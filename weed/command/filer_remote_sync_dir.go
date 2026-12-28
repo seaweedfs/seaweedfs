@@ -761,6 +761,10 @@ func processDeleteEvent(
 		glog.V(2).Infof("skipping delete of system path: %s/%s", resp.Directory, message.OldEntry.Name)
 		return nil
 	}
+	if isMultipartUploadFile(resp.Directory, message.OldEntry.Name) {
+		glog.V(2).Infof("skipping delete of multipart upload: %s/%s", resp.Directory, message.OldEntry.Name)
+		return nil
+	}
 	if filer.IsMetadataOnlyDelete(message.OldEntry) {
 		glog.V(2).Infof("skipping remote delete of metadata-only delete: %s/%s", resp.Directory, message.OldEntry.Name)
 		return nil
@@ -1923,8 +1927,13 @@ func isFailedPrecondition(err error) bool {
 	return ok && st.Code() == codes.FailedPrecondition
 }
 
+// isMultipartUploadFile reports whether dir/name is a bucket's upload folder,
+// /buckets/<bucket>/.uploads, or lies in it. An upload in progress is no object
+// of the bucket, so nothing of it goes to the remote.
 func isMultipartUploadFile(dir string, name string) bool {
-	return isMultipartUploadDir(dir) && strings.HasSuffix(name, ".part")
+	path, ok := strings.CutPrefix(string(util.NewFullPath(dir, name)), "/buckets/")
+	parts := strings.SplitN(path, "/", 3)
+	return ok && len(parts) > 1 && parts[1] == s3_constants.MultipartUploadsFolder
 }
 
 func isMultipartUploadDir(dir string) bool {

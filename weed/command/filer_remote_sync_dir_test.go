@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -3743,4 +3744,130 @@ func TestCutRemoteEntryGrowIsAContentUpdate(t *testing.T) {
 	if !shouldSendToRemote(grown) || isDroppedLocalCopy(grown) {
 		t.Fatalf("a grown cut entry is not sent to the remote")
 	}
+}
+
+// uploadFolderRemote records every call that reaches the remote.
+type uploadFolderRemote struct {
+	remote_storage.RemoteStorageClient
+	calls []string
+}
+
+func (r *uploadFolderRemote) record(op string, loc *remote_pb.RemoteStorageLocation) {
+	r.calls = append(r.calls, op+" "+loc.Path)
+}
+
+func (r *uploadFolderRemote) WriteDirectory(loc *remote_pb.RemoteStorageLocation, _ *filer_pb.Entry) error {
+	r.record("mkdir", loc)
+	return nil
+}
+
+func (r *uploadFolderRemote) RemoveDirectory(loc *remote_pb.RemoteStorageLocation) error {
+	r.record("rmdir", loc)
+	return nil
+}
+
+func (r *uploadFolderRemote) WriteFile(loc *remote_pb.RemoteStorageLocation, _ *filer_pb.Entry, _ io.Reader) (*filer_pb.RemoteEntry, error) {
+	r.record("write", loc)
+	return &filer_pb.RemoteEntry{}, nil
+}
+
+func (r *uploadFolderRemote) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	r.record("stat", loc)
+	return nil, remote_storage.ErrRemoteObjectNotFound
+}
+
+func (r *uploadFolderRemote) DeleteFile(loc *remote_pb.RemoteStorageLocation) error {
+	r.record("delete", loc)
+	return nil
+}
+
+type uploadFolderRemoteMaker struct{ client *uploadFolderRemote }
+
+func (m uploadFolderRemoteMaker) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return m.client, nil
+}
+func (m uploadFolderRemoteMaker) HasBucket() bool { return true }
+
+// The folder a bucket keeps its multipart uploads in is not made of objects, so
+// no event under it may reach the remote: the parts were never written there,
+// and a SeaweedFS remote refuses the ".uploads" key of a delete, which holds
+// the sync offset on that event for good.
+func TestMultipartUploadEventsStayLocal(t *testing.T) {
+	const uploads, upload = "/buckets/gold/.uploads", "/buckets/gold/.uploads/id"
+	folder := func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1786096700}}
+	}
+	part := &filer_pb.Entry{Name: "0001_x.part", Content: []byte("p"), Attributes: &filer_pb.FuseAttributes{Mtime: 1786096700, FileSize: 1}}
+	created := func(dir string, entry *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{NewEntry: entry, NewParentPath: dir}}
+	}
+	updated := func(dir string, entry *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: dir}}
+	}
+	deleted := func(dir string, entry *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{OldEntry: entry}}
+	}
+	events := map[string]*filer_pb.SubscribeMetadataResponse{
+		"make the upload folder":   created("/buckets/gold", folder(".uploads")),
+		"start an upload":          created(uploads, folder("id")),
+		"upload a part":            created(upload, part),
+		"update the upload":        updated(uploads, folder("id")),
+		"delete a part":            deleted(upload, part),
+		"abort or end the upload":  deleted(uploads, folder("id")),
+		"delete the upload folder": deleted("/buckets/gold", folder(".uploads")),
+	}
+	mount := &remote_pb.RemoteStorageLocation{Name: "uploadfolder", Bucket: "gold", Path: "/"}
+
+	remote_storage.RemoteStorageClientMakers["uploadfoldertest"] = uploadFolderRemoteMaker{client: &uploadFolderRemote{}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "uploadfoldertest") })
+	gatewayRemote := remote_storage.RemoteStorageClientMakers["uploadfoldertest"].(uploadFolderRemoteMaker).client
+	filerAddress := "localhost:1"
+	gateway := &RemoteGatewayOptions{
+		filerAddress: &filerAddress,
+		bucketsDir:   "/buckets",
+		mappings:     &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
+		remoteConfs:  map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
+	}
+	gatewayProcess, err := gateway.makeBucketedEventProcessor(&source.FilerSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, resp := range events {
+		t.Run("sync: "+name, func(t *testing.T) {
+			remote := &uploadFolderRemote{}
+			var err error
+			switch {
+			case filer_pb.IsCreate(resp):
+				err = processCreateEvent(&stubFilerClient{}, &stubFilerClient{}, "", remote, "/buckets/gold", mount, resp, false, "")
+			case filer_pb.IsDelete(resp):
+				err = processDeleteEvent(&stubFilerClient{}, remote, "/buckets/gold", mount, resp)
+			default:
+				err = processUpdateEvent(&stubFilerClient{}, &stubFilerClient{}, "", remote, "/buckets/gold", mount, resp)
+			}
+			if err != nil || len(remote.calls) != 0 {
+				t.Errorf("err = %v, remote calls = %v, want none", err, remote.calls)
+			}
+		})
+		t.Run("gateway: "+name, func(t *testing.T) {
+			gatewayRemote.calls = nil
+			if err := gatewayProcess(resp); err != nil || len(gatewayRemote.calls) != 0 {
+				t.Errorf("err = %v, remote calls = %v, want none", err, gatewayRemote.calls)
+			}
+		})
+	}
+
+	// a folder of the same name deeper in the bucket holds ordinary objects
+	t.Run("an object in a nested .uploads folder is deleted", func(t *testing.T) {
+		remote := &uploadFolderRemote{}
+		resp := deleted("/buckets/gold/a/.uploads", part)
+		const want = "delete /a/.uploads/0001_x.part"
+		if err := processDeleteEvent(&stubFilerClient{}, remote, "/buckets/gold", mount, resp); err != nil || !slices.Contains(remote.calls, want) {
+			t.Errorf("err = %v, remote calls = %v, want %q", err, remote.calls, want)
+		}
+		gatewayRemote.calls = nil
+		if err := gatewayProcess(resp); err != nil || !slices.Contains(gatewayRemote.calls, want) {
+			t.Errorf("gateway err = %v, remote calls = %v, want %q", err, gatewayRemote.calls, want)
+		}
+	})
 }
