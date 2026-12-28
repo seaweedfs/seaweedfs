@@ -138,7 +138,7 @@ func (s *Server) handleCreateNamespace(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
-			writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
+			writeError(w, http.StatusConflict, "AlreadyExistsException", "Namespace already exists: "+flattenNamespacePath(req.Namespace))
 			return
 		}
 		logManagerError("CreateNamespace", err)
@@ -182,7 +182,7 @@ func (s *Server) handleGetNamespace(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: GetNamespace error: %v", err)
@@ -282,7 +282,7 @@ func writeNamespaceManagerError(w http.ResponseWriter, err error, namespace Name
 	if errors.As(err, &s3Err) {
 		switch s3Err.Type {
 		case s3tables.ErrCodeNoSuchNamespace:
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		case s3tables.ErrCodeAccessDenied:
 			writeError(w, http.StatusForbidden, "ForbiddenException", "Not authorized to update namespace properties")
@@ -371,7 +371,7 @@ func (s *Server) handleDropNamespace(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		if strings.Contains(err.Error(), "not empty") {
