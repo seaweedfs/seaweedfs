@@ -16,10 +16,6 @@ public class SeaweedReadTest {
     @Test
     public void testReadChunkShorterThanViewFailsCleanly() throws IOException {
         String fileId = "7,readchunkshort01";
-        SeaweedRead.volumeIdCache.setLocations("7",
-                FilerProto.Locations.newBuilder()
-                        .addLocations(FilerProto.Location.newBuilder().setUrl("localhost:0").build())
-                        .build());
         // seed the chunk cache with an empty body so the fetch is skipped
         SeaweedRead.chunkCache.setChunk(fileId, new byte[0]);
 

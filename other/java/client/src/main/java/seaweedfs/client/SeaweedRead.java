@@ -1,5 +1,6 @@
 package seaweedfs.client;
 
+import io.grpc.StatusRuntimeException;
 import org.apache.http.Header;
 import org.apache.http.HeaderElement;
 import org.apache.http.HttpEntity;
@@ -14,13 +15,13 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 public class SeaweedRead {
 
     private static final Logger LOG = LoggerFactory.getLogger(SeaweedRead.class);
 
     static ChunkCache chunkCache = new ChunkCache(4);
-    static VolumeIdCache volumeIdCache = new VolumeIdCache(4 * 1024);
 
     // returns bytesRead
     public static long read(FilerClient filerClient, List<VisibleInterval> visibleIntervals,
@@ -28,29 +29,6 @@ public class SeaweedRead {
 
         int originalRemaining = buf.remaining();
         List<ChunkView> chunkViews = viewFromVisibles(visibleIntervals, position, originalRemaining);
-
-        Map<String, FilerProto.Locations> knownLocations = new HashMap<>();
-
-        FilerProto.LookupVolumeRequest.Builder lookupRequest = FilerProto.LookupVolumeRequest.newBuilder();
-        for (ChunkView chunkView : chunkViews) {
-            String vid = parseVolumeId(chunkView.fileId);
-            FilerProto.Locations locations = volumeIdCache.getLocations(vid);
-            if (locations == null) {
-                lookupRequest.addVolumeIds(vid);
-            } else {
-                knownLocations.put(vid, locations);
-            }
-        }
-
-        if (lookupRequest.getVolumeIdsCount() > 0) {
-            FilerProto.LookupVolumeResponse lookupResponse = filerClient
-                    .getBlockingStub().lookupVolume(lookupRequest.build());
-            Map<String, FilerProto.Locations> vid2Locations = lookupResponse.getLocationsMapMap();
-            for (Map.Entry<String, FilerProto.Locations> entry : vid2Locations.entrySet()) {
-                volumeIdCache.setLocations(entry.getKey(), entry.getValue());
-                knownLocations.put(entry.getKey(), entry.getValue());
-            }
-        }
 
         // TODO parallel this
         long readCount = 0;
@@ -65,15 +43,7 @@ public class SeaweedRead {
                 startOffset += gap;
             }
 
-            String volumeId = parseVolumeId(chunkView.fileId);
-            FilerProto.Locations locations = knownLocations.get(volumeId);
-            if (locations == null || locations.getLocationsCount() == 0) {
-                LOG.error("failed to locate {}", chunkView.fileId);
-                volumeIdCache.clearLocations(volumeId);
-                throw new IOException("failed to locate fileId " + chunkView.fileId);
-            }
-
-            int len = readChunkView(filerClient, startOffset, buf, chunkView, locations);
+            int len = readChunkView(filerClient, startOffset, buf, chunkView);
 
             LOG.debug("read [{},{}) {} size {}", startOffset, startOffset + len, chunkView.fileId, chunkView.size);
 
@@ -100,13 +70,37 @@ public class SeaweedRead {
         return readCount;
     }
 
-    private static int readChunkView(FilerClient filerClient, long startOffset, ByteBuffer buf, ChunkView chunkView,
-            FilerProto.Locations locations) throws IOException {
+    // locate returns where the volume of fileId is, as the client remembers it or, with refresh, as the filer has it now.
+    static FilerProto.Locations locate(FilerClient filerClient, String fileId, boolean refresh) throws IOException {
+        String volumeId = parseVolumeId(fileId);
+        FilerProto.Locations locations = refresh ? null : filerClient.volumeIdCache.getLocations(volumeId);
+        if (locations == null) {
+            SeaweedFilerGrpc.SeaweedFilerBlockingStub filer = filerClient.getBlockingStub();
+            if (refresh) {
+                filer = filer.withDeadlineAfter(10, TimeUnit.SECONDS); // the known locations are still worth a retry
+            }
+            try {
+                locations = filer.lookupVolume(
+                        FilerProto.LookupVolumeRequest.newBuilder().addVolumeIds(volumeId).build())
+                        .getLocationsMapMap().get(volumeId);
+            } catch (StatusRuntimeException e) {
+                throw new IOException("failed to locate fileId " + fileId, e);
+            }
+            if (locations == null || locations.getLocationsCount() == 0) {
+                throw new IOException("failed to locate fileId " + fileId);
+            }
+            filerClient.volumeIdCache.setLocations(volumeId, locations);
+        }
+        return locations;
+    }
+
+    private static int readChunkView(FilerClient filerClient, long startOffset, ByteBuffer buf, ChunkView chunkView)
+            throws IOException {
 
         byte[] chunkData = chunkCache.getChunk(chunkView.fileId);
 
         if (chunkData == null) {
-            chunkData = doFetchFullChunkData(filerClient, chunkView, locations);
+            chunkData = doFetchFullChunkData(filerClient, chunkView, locate(filerClient, chunkView.fileId, false));
             chunkCache.setChunk(chunkView.fileId, chunkData);
         }
 
@@ -132,7 +126,8 @@ public class SeaweedRead {
 
         byte[] data = null;
         IOException lastException = null;
-        for (long waitTime = 1000L; waitTime < 10 * 1000; waitTime += waitTime / 2) {
+        Set<FilerProto.Location> tried = new HashSet<>();
+        for (long waitTime = 1000L; waitTime < 10 * 1000; ) {
             for (FilerProto.Location location : locations.getLocationsList()) {
                 String url = filerClient.getChunkUrl(chunkView.fileId, location.getUrl(), location.getPublicUrl());
                 try {
@@ -155,10 +150,21 @@ public class SeaweedRead {
             if (data != null) {
                 break;
             }
+            // the volume may have moved: another location is tried at once
+            tried.addAll(locations.getLocationsList());
+            try {
+                locations = locate(filerClient, chunkView.fileId, true);
+            } catch (IOException ioe) {
+                LOG.debug("doFetchFullChunkData {}", chunkView.fileId, ioe);
+            }
+            if (!tried.containsAll(locations.getLocationsList())) {
+                continue;
+            }
             try {
                 Thread.sleep(waitTime);
             } catch (InterruptedException e) {
             }
+            waitTime += waitTime / 2;
         }
 
         if (lastException != null) {
