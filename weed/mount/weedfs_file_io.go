@@ -216,6 +216,21 @@ func (wfs *WFS) distrustKernelAttr(inode uint64) {
 		record.unknown = true
 	}
 	wfs.openMtimeMu.Unlock()
+	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+		fh.kernelSize.Store(0)
+	}
+}
+
+// recordedKernelSize is what a handle made for inode starts its kernelSize
+// with: the size of the last attribute reply, unless this mount changed the
+// file since.
+func (wfs *WFS) recordedKernelSize(inode uint64) int64 {
+	wfs.openMtimeMu.Lock()
+	defer wfs.openMtimeMu.Unlock()
+	if record := wfs.kernelAttrRecordOf(inode); record != nil && !record.unknown {
+		return int64(record.size) + 1
+	}
+	return 0
 }
 
 // openMayNotifyKernel reports whether an open handler may send the kernel a
@@ -318,6 +333,11 @@ func (wfs *WFS) kernelAttrTrusted(sentAt, now time.Time) bool {
 func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	if out.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return
+	}
+	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+		if told := int64(out.Size) + 1; fh.kernelSize.Swap(told) != told {
+			fh.kernelSizeSince.Store(time.Now())
+		}
 	}
 	sent := kernelAttr{size: out.Size, mtime: out.Mtime, mtimensec: out.Mtimensec}
 	wfs.openMtimeMu.Lock()

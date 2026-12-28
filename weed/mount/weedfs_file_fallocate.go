@@ -91,6 +91,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 	fh.GetEntry().UpdateEntry(filer.ResetResizedDigest)
 
 	fh.dirtyMetadata.Store(true)
+	fh.changedHere()
 	wfs.invalidateOpenMtimeCache(in.NodeId)
 
 	return fuse.OK

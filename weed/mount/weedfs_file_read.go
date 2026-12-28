@@ -131,6 +131,18 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 		}
 	}
 
+	// A direct read is answered short as it is: the program takes that for the
+	// end of the file, or the kernel follows up with a buffered one.
+	if totalRead < int64(len(buff)) && in.ReadFlags&fuse.READ_LOCKOWNER == 0 {
+		if totalRead, err = fh.readFormer(ctx, buff, offset, totalRead); err != nil {
+			if ctx.Err() != nil {
+				return nil, fuse.EINTR
+			}
+			glog.V(0).Infof("file handle read %s at %d: %v", fh.FullPath(), offset, err)
+			return nil, fuse.Status(syscall.ESTALE)
+		}
+	}
+
 	return fuse.ReadResultData(buff[:totalRead]), fuse.OK
 }
 

@@ -53,6 +53,10 @@ import (
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
+//	former                      dropped: read state of a few seconds, the content of the file before
+//	                            a peer made it shorter.
+//	kernelSize                  dropped: not known until the next attribute reply.
+//	kernelSizeSince             dropped with it.
 //	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,

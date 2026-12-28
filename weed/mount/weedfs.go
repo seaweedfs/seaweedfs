@@ -1402,11 +1402,16 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if len(invalidation.LiveHardLinkId) > 0 && !wfs.ownEvent(invalidation) {
 		wfs.hardLinkLostName(invalidation)
 	}
-	// A peer changed a file no handle holds: the kernel asks for its
-	// attributes again, where a stat showed the previous ones for attrValidSec.
-	if entry := invalidation.Entry; !handled && entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
+	// A peer changed a file: the kernel asks for its attributes again, where a
+	// stat, or a read of the file held open, went by the previous ones for
+	// attrValidSec.
+	if entry := invalidation.Entry; entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
 		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found {
-			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
+			if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+				wfs.refreshKernelAttr(inode, wfs.handleKernelAttr(fh))
+			} else if !handled {
+				wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
+			}
 		}
 	}
 	laterDirectory := false
@@ -1939,6 +1944,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		fh.dirtyPages.Destroy()
 		fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
 	}
+	fh.keepFormer(candidate)
 	fh.SetEntry(candidate)
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
 	fh.advanceEntryVersion(candidateTsNs, 0)

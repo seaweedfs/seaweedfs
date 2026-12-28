@@ -139,6 +139,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		fileHandle.RememberPath(path)
 		if !existed {
 			wfs.exportedHandles.AcquireHandle(inode, path)
+			fileHandle.kernelSize.CompareAndSwap(0, wfs.recordedKernelSize(inode))
 		}
 		if existed && freshLookup {
 			// Another opener created the handle while our lookup was in flight;

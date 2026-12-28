@@ -1,0 +1,246 @@
+package mount
+
+import (
+	"bytes"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// formerTest is an open file that another client replaces.
+type formerTest struct {
+	*kernelAttrTest
+	fh    uint64
+	mtime int64
+}
+
+func formerTestEntry(fill byte, size int, mtime int64) *filer_pb.Entry {
+	entry := kernelAttrTestEntry(uint64(size), mtime, 0)
+	entry.Content = bytes.Repeat([]byte{fill}, size)
+	return entry
+}
+
+// newFormerTest opens a file of size bytes, all of them fill, which the kernel
+// has looked up before.
+func newFormerTest(t *testing.T, fill byte, size int) *formerTest {
+	f := &formerTest{kernelAttrTest: newKernelAttrTest(t), mtime: 1000}
+	f.version++
+	if err := f.wfs.metaCache.InsertEntry(t.Context(), filer.FromPbEntry("/dir", formerTestEntry(fill, size, f.mtime)), f.version); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	f.getAttr()
+	f.openFile()
+	f.fileNotifies()
+	return f
+}
+
+func (f *formerTest) openFile() {
+	f.t.Helper()
+	out := &fuse.OpenOut{}
+	if status := f.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: f.inode}, Flags: syscall.O_RDWR}, out); status != fuse.OK {
+		f.t.Fatalf("Open: %v", status)
+	}
+	f.fh = out.Fh
+}
+
+func (f *formerTest) replace(fill byte, size int) {
+	f.mtime++
+	f.apply(&filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: time.Now().UnixNano(), EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "file"}, NewEntry: formerTestEntry(fill, size, f.mtime), NewParentPath: "/dir", Signatures: []int32{2}}})
+}
+
+func (f *formerTest) read(what string, offset, size, flags int, want []byte, wantStatus fuse.Status) {
+	f.t.Helper()
+	buff := make([]byte, size)
+	res, status := f.wfs.Read(make(chan struct{}), &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: f.inode}, Fh: f.fh,
+		Offset: uint64(offset), Size: uint32(size), ReadFlags: uint32(flags)}, buff)
+	if status != wantStatus {
+		f.t.Fatalf("%s: status %v, want %v", what, status, wantStatus)
+	}
+	if status != fuse.OK {
+		return
+	}
+	if got, _ := res.Bytes(nil); !bytes.Equal(got, want) {
+		f.t.Fatalf("%s: %d bytes, %d of them zeros, want %d bytes of %d zeros", what, len(got), bytes.Count(got, []byte{0}), len(want), bytes.Count(want, []byte{0}))
+	}
+}
+
+func (f *formerTest) former() *formerContent {
+	return f.wfs.GetHandle(FileHandleId(f.fh)).former.Load()
+}
+
+// Another client makes a file shorter while a program here reads it. The
+// kernel goes by the size of the last attribute reply, and hands out zeros
+// where an answer is short of it: until it has the new size, what it asks for
+// is what the longer file held.
+func TestReadOfAFileMadeShorterByAPeer(t *testing.T) {
+	const page, was, is = 4096, 300000, 100000
+	estale := fuse.Status(syscall.ESTALE)
+	a, b := bytes.Repeat([]byte{'a'}, was), bytes.Repeat([]byte{'b'}, is)
+	f := newFormerTest(t, 'a', was)
+	f.read("before", 131072, 131072, 0, a[:131072], fuse.OK)
+	f.replace('b', is)
+	f.wantAttrNotify("the peer's change of an open file")
+
+	f.read("within the new file", 0, 65536, 0, b[:65536], fuse.OK)
+	f.read("past the new end", 131072, 131072, 0, a[:131072], fuse.OK)
+	f.read("across the new end", 65536, 131072, 0, a[:131072], fuse.OK)
+	f.read("the page of the new end", is/page*page, page, 0, a[:page], fuse.OK)
+	f.read("the last page of the former file", was/page*page, page, 0, a[:was%page], fuse.OK)
+	f.read("direct, past the new end", 131072, 131072, fuse.READ_LOCKOWNER, nil, fuse.OK)
+
+	if attr := f.getAttr(); attr.Size != is {
+		t.Fatalf("attribute reply size %d, want %d", attr.Size, is)
+	}
+	f.read("the page of the end the kernel knows", is/page*page, page, 0, b[:is%page], fuse.OK)
+	f.read("sent before the reply", 131072, 131072, 0, a[:131072], fuse.OK)
+	f.read("a page of it by itself", 131072, page, 0, a[:page], fuse.OK)
+	f.read("the page after the end by itself", (is/page+1)*page, page, 0, a[:page], fuse.OK)
+
+	former := f.former()
+	former.giveUp()
+	f.read("a page past the end a program tries, with the former file gone", 131072, page, 0, nil, fuse.OK)
+	f.read("the page after the end, with the former file gone", (is/page+1)*page, page, 0, nil, fuse.OK)
+	f.read("with the former file gone", 131072, 131072, 0, nil, estale)
+	// The kernel asks again for the first page of a read that failed.
+	f.read("a page of it by itself, with the former file gone", 131072, page, 0, nil, estale)
+	f.read("the page of the end, with the former file gone", is/page*page, page, 0, b[:is%page], fuse.OK)
+	former.late.Store(true)
+	f.read("a page past the end, long after", 131072, page, 0, nil, fuse.OK)
+
+	f.wfs.ReleaseHandle(FileHandleId(f.fh))
+	f.openFile()
+	f.read("opened since", 65536, 131072, 0, b[:is-65536], fuse.OK)
+}
+
+// The kernel asks for the page that follows a file of whole pages, to find that
+// nothing is there.
+func TestReadPastAFileOfWholePagesMadeShorterByAPeer(t *testing.T) {
+	const page, is = 4096, 8192
+	f := newFormerTest(t, 'a', 300000)
+	f.replace('b', is)
+	f.getAttr()
+	f.read("the page after the end", is, page, 0, nil, fuse.OK)
+	f.read("the one after that", is+page, page, 0, bytes.Repeat([]byte{'a'}, page), fuse.OK)
+}
+
+// The program that asked for the attributes has to get to run before the kernel
+// goes by the new size, so a short answer waits for that.
+func TestShortReadWaitsForTheSizeToldLast(t *testing.T) {
+	const page, is = 4096, 5000
+	f := newFormerTest(t, 'a', 300000)
+	told := func() time.Time {
+		f.getAttr()
+		return f.wfs.GetHandle(FileHandleId(f.fh)).kernelSizeSince.Load().(time.Time)
+	}
+	f.replace('b', is)
+	at := told()
+	f.read("the page of the end, right after the reply", page, page, 0, bytes.Repeat([]byte{'b'}, is-page), fuse.OK)
+	if passed := time.Since(at); passed < attrReplyTime {
+		t.Fatalf("answered %v after the reply, want at least %v", passed, attrReplyTime)
+	}
+	if again := told(); again != at {
+		t.Fatalf("a reply with the same size counts as a new one")
+	}
+}
+
+// A mapped file is read without its attributes being asked for: what it still
+// has cannot be refused for good.
+func TestReadOfAMappedFileMadeShorterByAPeer(t *testing.T) {
+	const page, is = 4096, 100000
+	f := newFormerTest(t, 'a', 300000)
+	f.replace('b', is)
+	former := f.former()
+	former.giveUp()
+	f.read("the page of the new end, with the former file gone", is/page*page, page, 0, nil, fuse.Status(syscall.ESTALE))
+	former.late.Store(true)
+	f.read("the page of the new end, long after", is/page*page, page, 0, bytes.Repeat([]byte{'b'}, is%page), fuse.OK)
+}
+
+// A file can grow and be made shorter again before the kernel hears of the one
+// or the other. What it asks for then is the file as it is.
+func TestReadOfAFileLongerForAMoment(t *testing.T) {
+	const size = 10000
+	f := newFormerTest(t, 'a', size)
+	f.replace('b', 300000)
+	f.replace('c', size+100)
+	f.read("the whole file, by the size it had", 0, 12288, 0, bytes.Repeat([]byte{'c'}, size+100), fuse.OK)
+	f.replace('d', size-100)
+	f.read("the whole file, shorter than the kernel knows", 0, 12288, 0, bytes.Repeat([]byte{'c'}, size+100), fuse.OK)
+}
+
+// What is written here to a file made shorter is read back.
+func TestReadOfAFileMadeShorterAndWrittenHere(t *testing.T) {
+	const page, is = 4096, 5000
+	f := newFormerTest(t, 'a', 300000)
+	f.replace('b', is)
+	mine := bytes.Repeat([]byte{'m'}, 100)
+	if n, status := f.wfs.Write(make(chan struct{}), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: f.inode}, Fh: f.fh, Offset: page, Size: uint32(len(mine))}, mine); status != fuse.OK || n != uint32(len(mine)) {
+		t.Fatalf("Write: %d bytes, %v", n, status)
+	}
+	f.read("the page written", page, page, 0, append(mine, bytes.Repeat([]byte{'b'}, is-page-len(mine))...), fuse.OK)
+}
+
+// The kernel can be more than one change behind: a read for a file longer than
+// the former one is not answered short either.
+func TestFormerContentOfSeveralChanges(t *testing.T) {
+	const page = 4096
+	k := newKernelAttrTest(t)
+	fh := &FileHandle{wfs: k.wfs, entry: &LockedEntry{}}
+	fh.SetEntry(formerTestEntry('x', 300000, 1))
+	for _, step := range []struct {
+		size int
+		told int64 // by an attribute reply before this change
+		late bool  // the change comes long after the last one
+		want int64
+	}{
+		{size: 200000, want: 300000},
+		{size: 100000, want: 300000}, // has not heard of either
+		{size: 50000, told: 100000, want: 100000},
+		{size: 80000, want: 100000}, // has not heard of 50000
+		{size: 70000, late: true, want: 80000},
+		{size: 120000, want: 0},
+		{size: 10, told: 120000, want: 120000},
+	} {
+		former := fh.former.Load()
+		if step.told != 0 {
+			fh.kernelSize.Store(step.told + 1)
+		}
+		if step.late {
+			former.late.Store(true)
+		}
+		next := formerTestEntry('x', step.size, 1)
+		fh.keepFormer(next)
+		fh.SetEntry(next)
+		if former = fh.former.Load(); former != nil {
+			if former.size != step.want {
+				t.Fatalf("after %d: former size %d, want %d", step.size, former.size, step.want)
+			}
+		} else if step.want != 0 {
+			t.Fatalf("after %d: no former content, want %d bytes", step.size, step.want)
+		}
+	}
+	former := fh.former.Load()
+	for _, tc := range []struct {
+		what         string
+		offset, size int64
+		want         int64
+		err          error
+	}{
+		{"inside", 0, 65536, 65536, nil},
+		{"up to the page of the end", 65536, 122880 - 65536, 120000 - 65536, nil},
+		{"the page after the end", 122880, page, 0, nil},
+		{"more than the former file had", 65536, 131072, 0, errFormerGone},
+		{"past the former file", 131072, 131072, 0, errFormerGone},
+		{"a page past the former file", 131072, page, 0, errFormerGone},
+	} {
+		if n, err := former.readAt(t.Context(), make([]byte, tc.size), tc.offset); n != tc.want || err != tc.err {
+			t.Errorf("%s: %d bytes, %v, want %d, %v", tc.what, n, err, tc.want, tc.err)
+		}
+	}
+}

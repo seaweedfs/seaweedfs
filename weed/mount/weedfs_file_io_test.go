@@ -13,6 +13,7 @@ import (
 func newTestWFS() *WFS {
 	return &WFS{
 		openMtimeCache: make(map[uint64][2]int64, 8192),
+		fhMap:          NewFileHandleToInode(),
 	}
 }
 
