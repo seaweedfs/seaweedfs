@@ -1399,6 +1399,9 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 
 		diskAdvanced := false
 		if shouldReadFromDisk {
+			// A peer can create tomorrow's directory while our own events are
+			// still in memory. A flush during this disk read may also be missed.
+			flushedThroughTsNs := fs.filer.LocalFlushedThroughTsNs(time.Now().UnixNano())
 			// Record the position we are about to read from
 			lastDiskReadTsNs = currentReadTsNs
 			glog.V(4).Infof("read on disk %v local subscribe %s from %+v (lastFlushed: %v)", clientName, req.PathPrefix, lastReadTime, time.Unix(0, currentFlushTsNs))
@@ -1425,10 +1428,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 			if diskAdvanced {
 				gapStall.resumed()
 				lastReadTime = log_buffer.NewMessagePosition(processedTsNs, gapResumeCursorOffset)
-			} else if readInMemoryLogErr == nil {
-				// Nothing on disk and memory never spoke: scan forward for the
-				// next day that has logs.
-				nextDayTs := util.GetNextDayTsNano(lastReadTime.Time.UnixNano())
+			} else if nextDayTs := util.GetNextDayTsNano(currentReadTsNs); readInMemoryLogErr == nil && nextDayTs <= flushedThroughTsNs {
 				position := log_buffer.NewMessagePosition(nextDayTs, gapResumeCursorOffset)
 				found, err := fs.filer.HasPersistedLogFiles(position)
 				if err != nil {
