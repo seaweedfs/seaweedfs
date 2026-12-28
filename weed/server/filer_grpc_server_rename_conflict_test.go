@@ -748,8 +748,8 @@ func TestRenameOutOfPathSpecificStore(t *testing.T) {
 						return entry.Attr.Inode
 					}
 					for from, to := range tc.moved {
-						if refused && inode(from) == 0 {
-							t.Errorf("%s is gone", from)
+						if refused && (inode(from) == 0 || to != "/ckpt/target" && inode(to) != 0) {
+							t.Errorf("refused: %s has inode %d, %s has %d", from, inode(from), to, inode(to))
 						} else if !refused && (inode(from) != 0 || inode(to) == 0) {
 							t.Errorf("%s has inode %d, %s has %d", from, inode(from), to, inode(to))
 						}
