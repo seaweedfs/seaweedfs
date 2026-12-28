@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
@@ -2127,5 +2128,76 @@ func TestPresignedVirtualHostNoRetarget(t *testing.T) {
 	_, _, errCode := iam.doesPresignedSignatureMatch(r)
 	if errCode != s3err.ErrNone {
 		t.Errorf("Expected successful presigned signature validation, got: %v (code: %d)", errCode, int(errCode))
+	}
+}
+
+func TestSignedHostRetargetThroughRouter(t *testing.T) {
+	tests := []struct {
+		name         string
+		domain       string
+		externalHost string
+		signedHost   string
+		signedPath   string
+		sentHost     string
+		forwarded    string
+		want         s3err.ErrorCode
+	}{
+		{"path style as signed", "s3.test", "", "127.0.0.1:8333", "/alpha-bkt/report.txt", "127.0.0.1:8333", "", s3err.ErrNone},
+		{"virtual host as signed", "s3.test", "", "alpha-bkt.s3.test", "/report.txt", "alpha-bkt.s3.test", "", s3err.ErrNone},
+		{"virtual host behind proxy", "s3.test", "", "alpha-bkt.s3.test", "/report.txt", "alpha-bkt.s3.test", "alpha-bkt.s3.test", s3err.ErrNone},
+		{"path style through proxy", "s3.test", "", "s3.example.com", "/alpha-bkt/report.txt", "10.0.0.5:8333", "s3.example.com", s3err.ErrNone},
+		{"path style replayed on virtual host", "s3.test", "", "127.0.0.1:8333", "/alpha-bkt/report.txt", "beta-bkt.s3.test", "", s3err.ErrSignatureDoesNotMatch},
+		{"path style forwarded onto virtual host", "s3.test", "", "127.0.0.1:8333", "/alpha-bkt/report.txt", "beta-bkt.s3.test", "127.0.0.1:8333", s3err.ErrAccessDenied},
+		{"domain forwarded onto virtual host", "s3.test", "", "s3.test", "/alpha-bkt/report.txt", "beta-bkt.s3.test", "s3.test", s3err.ErrAccessDenied},
+		{"external host replayed on virtual host", "s3.test", "s3.test", "s3.test", "/alpha-bkt/report.txt", "beta-bkt.s3.test", "", s3err.ErrAccessDenied},
+		{"virtual host forwarded onto another bucket", "s3.test", "", "alpha-bkt.s3.test", "/report.txt", "beta-bkt.s3.test", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
+		{"port domain as signed", "s3.test:8333", "", "alpha-bkt.s3.test:8333", "/report.txt", "alpha-bkt.s3.test:8333", "", s3err.ErrNone},
+		{"port domain signed without port", "s3.test:8333", "", "alpha-bkt.s3.test", "/report.txt", "beta-bkt.s3.test:8333", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
+	}
+	for _, tt := range tests {
+		for _, presigned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s presigned=%v", tt.name, presigned), func(t *testing.T) {
+				iam := newVirtualHostTestIAM(tt.domain)
+				iam.externalHost = tt.externalHost
+
+				r, err := newTestRequest("GET", "http://"+tt.signedHost+tt.signedPath, 0, nil)
+				if err != nil {
+					t.Fatalf("Failed to create test request: %v", err)
+				}
+				if presigned {
+					if err := preSignV4WithPath(iam, r, "access_key_1", "secret_key_1", 3600, tt.signedPath); err != nil {
+						t.Fatalf("Failed to presign request: %v", err)
+					}
+				} else {
+					signV4WithPath(r, "access_key_1", "secret_key_1", tt.signedPath)
+				}
+				r.Host = tt.sentHost
+				r.URL.Scheme, r.URL.Host = "", ""
+				if tt.forwarded != "" {
+					r.Header.Set("X-Forwarded-Host", tt.forwarded)
+				}
+
+				got := s3err.ErrorCode(-1)
+				check := func(w http.ResponseWriter, r *http.Request) {
+					if presigned {
+						_, _, got = iam.doesPresignedSignatureMatch(r)
+					} else {
+						_, _, got = iam.doesSignatureMatch(r)
+					}
+				}
+				router := mux.NewRouter().SkipClean(true)
+				buckets := []*mux.Router{router.Host("{bucket:.+}." + tt.domain).Subrouter(), router.PathPrefix("/{bucket}").Subrouter()}
+				for _, bucket := range buckets {
+					object := mux.NewRouter()
+					object.Methods(http.MethodGet).HandlerFunc(check)
+					bucket.Path("/{object:(?s).+}").MatcherFunc(object.Match)
+				}
+				router.ServeHTTP(httptest.NewRecorder(), r)
+
+				if got != tt.want {
+					t.Errorf("got %v (code: %d), want %v", got, int(got), tt.want)
+				}
+			})
+		}
 	}
 }
