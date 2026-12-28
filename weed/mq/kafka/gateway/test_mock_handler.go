@@ -84,13 +84,6 @@ func (m *mockSeaweedMQHandler) CreateTopicWithSchemas(name string, partitions in
 	return nil
 }
 
-func (m *mockSeaweedMQHandler) DeleteTopic(topic string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.topics, topic)
-	return nil
-}
-
 func (m *mockSeaweedMQHandler) GetTopicInfo(topic string) (*integration.KafkaTopicInfo, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
