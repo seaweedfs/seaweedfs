@@ -75,7 +75,7 @@ func TestDeleteNonEmptyMarkerDemotesOnTheOwner(t *testing.T) {
 	require.Equal(t, connectedAddr, s3a.filerClient.GetCurrentFiler())
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/"))
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/", false))
 
 	owner.mu.Lock()
 	marker := owner.entries["/buckets/b/album"]
@@ -109,7 +109,7 @@ func TestDeleteNonEmptyMarkerDemotesOnThePriorOwner(t *testing.T) {
 	require.Equal(t, priorAddr, s3a.priorWriteOwner("b", "album"))
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/"))
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/", false))
 
 	prior.mu.Lock()
 	marker := prior.entries["/buckets/b/album"]
@@ -142,7 +142,7 @@ func TestDeleteMarkerLeavesDataOnThePriorOwner(t *testing.T) {
 	require.Equal(t, priorAddr, s3a.priorWriteOwner("b", "album"))
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/"))
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/", false))
 
 	next.mu.Lock()
 	require.NotContains(t, next.entries, "/buckets/b/album", "the new owner kept the marker")
@@ -181,7 +181,7 @@ func TestDeleteMarkerFailsWithoutThePriorOwner(t *testing.T) {
 		require.Equal(t, priorAddr, s3a.priorWriteOwner("b", "album"))
 
 		r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-		require.Equal(t, s3err.ErrInternalError, s3a.deleteDirectoryMarker(r, "b", "album/"), "owner has marker: %v", ownerHasMarker)
+		require.Equal(t, s3err.ErrInternalError, s3a.deleteDirectoryMarker(r, "b", "album/", false), "owner has marker: %v", ownerHasMarker)
 		require.Zero(t, connected.deletes, "the prior owner's delete was reported done by another filer")
 		require.Zero(t, next.deletes, "the delete half finished before the prior owner was known")
 	}
@@ -210,7 +210,7 @@ func TestDeleteMarkerRechecksTheEntryItDeletes(t *testing.T) {
 	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/"))
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/", false))
 
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
@@ -242,7 +242,7 @@ func TestDeleteMarkerSendsNoDeleteToAFilerThatMisses(t *testing.T) {
 	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-	require.Equal(t, s3err.ErrInternalError, s3a.deleteDirectoryMarker(r, "b", "album/"))
+	require.Equal(t, s3err.ErrInternalError, s3a.deleteDirectoryMarker(r, "b", "album/", false))
 	require.Zero(t, connected.deletes, "a filer that missed the marker was sent the delete")
 }
 
@@ -273,7 +273,7 @@ func TestDeleteMarkerLeavesTheObjectWithoutTheSlash(t *testing.T) {
 			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
 
 			r := httptest.NewRequest(http.MethodDelete, "/b/album/", nil)
-			require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/"))
+			require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "album/", false))
 			owner.mu.Lock()
 			defer owner.mu.Unlock()
 			require.Contains(t, owner.entries, "/buckets/b/album", "album/ removed the object album")

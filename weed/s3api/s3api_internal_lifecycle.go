@@ -270,18 +270,14 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 			resolved = "STALE_IDENTITY"
 			return s3err.ErrNone
 		}
-		// deleteDirectoryMarker removes the history under the key with it
-		if holds, err := s3a.folderObjectHoldsVersions(req.Bucket, req.ObjectPath); err != nil {
-			glog.Warningf("lifecycleDeleteFolderObject: cannot list history of %s/%s: %v", req.Bucket, req.ObjectPath, err)
-			return s3err.ErrInternalError
-		} else if holds {
-			resolved = "HOLDS_VERSIONS"
-			return s3err.ErrNone
-		}
-		return s3a.deleteDirectoryMarker(r, req.Bucket, req.ObjectPath)
+		// the stale history goes with the key, but not versions with data in it
+		return s3a.deleteDirectoryMarker(r, req.Bucket, req.ObjectPath, true)
 	})
 	if resolved != "" {
 		return noopResolved(resolved)
+	}
+	if code == s3err.ErrPreconditionFailed {
+		return noopResolved("HOLDS_VERSIONS")
 	}
 	if code == s3err.ErrAccessDenied {
 		return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, Reason: "locked"}
@@ -291,32 +287,6 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 	}
 	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
 	return done()
-}
-
-// folderObjectHoldsVersions reports whether the history under the object "<dir>/"
-// holds anything but delete markers, such as the versions a versioned PutObject
-// writes there past what a marker holds.
-func (s3a *S3ApiServer) folderObjectHoldsVersions(bucket, object string) (bool, error) {
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
-	versionsDir := s3a.bucketDir(bucket) + "/" + trimmed + "/" + s3_constants.VersionsFolder
-	for startFrom := ""; ; {
-		entries, isLast, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, trimmed, versionsDir, "", startFrom, false, 1000)
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		for _, entry := range entries {
-			startFrom = entry.Name
-			if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
-				return true, nil
-			}
-		}
-		if isLast || len(entries) == 0 {
-			return false, nil
-		}
-	}
 }
 
 // lifecycleDeleteMarker writes an expiration's delete marker as a

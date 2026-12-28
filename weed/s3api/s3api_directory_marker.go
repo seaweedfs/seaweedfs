@@ -45,8 +45,9 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // but completing a multipart upload of the object "dir" on its write owner does not
 // take it, and stores the object on the same directory entry: the removal commits on
 // the filer only while that entry is still the marker it decided about (see
-// removeDirectoryMarker).
-func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string) s3err.ErrorCode {
+// removeDirectoryMarker). markersOnly refuses, with ErrPreconditionFailed, a
+// stale history that holds anything but delete markers.
+func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, markersOnly bool) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
@@ -121,6 +122,9 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 			}
 			for _, entry := range entries {
 				startFrom = entry.Name
+				if markersOnly && string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+					return s3err.ErrPreconditionFailed
+				}
 				checked = append(checked, entry.Name)
 				versionId, named := entry.Extended[s3_constants.ExtVersionIdKey]
 				if !named {
