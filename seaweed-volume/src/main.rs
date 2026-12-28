@@ -1179,7 +1179,8 @@ async fn run_metrics_push_loop(
 /// Accepts the next connection. A failed accept is tried again after a pause,
 /// 5 ms at first and doubled up to a second, as net/http and grpc-go do. Out of
 /// file descriptors it fails at once every time: without the pause the loop
-/// would take a whole CPU core and fill the disk with its log lines.
+/// would take a whole CPU core and fill the disk with its log lines. A peer that
+/// gave up while it waited in the queue says nothing about the next one.
 async fn accept_next<T, F>(server: &str, mut accept: impl FnMut() -> F) -> T
 where
     F: std::future::Future<Output = std::io::Result<T>>,
@@ -1188,6 +1189,11 @@ where
     loop {
         match accept().await {
             Ok(accepted) => return accepted,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                ) => {}
             Err(e) => {
                 pause = (pause * 2).clamp(
                     std::time::Duration::from_millis(5),
@@ -1424,6 +1430,24 @@ mod tests {
             started.elapsed(),
             std::time::Duration::from_millis(5 * 255 + 2 * 1000)
         );
+    }
+
+    /// A peer that gave up in the queue holds up no other.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_connection_costs_no_pause() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        super::accept_next("test", || {
+            calls += 1;
+            std::future::ready(match calls {
+                1 => Err(std::io::ErrorKind::ConnectionAborted.into()),
+                2 => Err(std::io::ErrorKind::ConnectionReset.into()),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert_eq!(calls, 3);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     }
 
     /// The stream goes on after each connection.
