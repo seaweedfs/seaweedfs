@@ -1210,7 +1210,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 
 }
 
-// StopSubscriptions ends every metadata subscription and any started later.
+// StopSubscriptions ends every metadata subscription and any started later, and
+// the streams mounts write through once what they sent is answered.
 // Shutdown calls it before gRPC GracefulStop, which waits on open streams;
 // subscribers living in this process - the filer's own MetaAggregator and an
 // in-process S3 gateway - are otherwise torn down only by the later
