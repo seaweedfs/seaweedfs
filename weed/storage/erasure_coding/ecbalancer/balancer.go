@@ -1298,10 +1298,13 @@ func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskT
 type rackSpread struct {
 	machine map[volKey]map[string]int
 	rack    map[volKey]int
+	// perNode is set when every machine is one node. The within-rack phase
+	// spreads data and parity shards each evenly then, and not their sum.
+	perNode bool
 }
 
 func newRackSpread(r *rack) rackSpread {
-	s := rackSpread{machine: make(map[volKey]map[string]int), rack: make(map[volKey]int)}
+	s := rackSpread{machine: make(map[volKey]map[string]int), rack: make(map[volKey]int), perNode: len(buildMachines(r)) == len(r.nodes)}
 	for _, n := range r.nodes {
 		for vk, info := range n.shards {
 			c := info.shardBits.Count()
@@ -1406,6 +1409,7 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 			if pass == 0 && volumeOnTargetMachine {
 				continue // pass 0: only volumes absent from the target machine
 			}
+			keepTypes := false
 			if pass == 1 {
 				if !volumeOnTargetMachine {
 					continue
@@ -1428,6 +1432,7 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 					if spreadFeasible && spread.machine[vk][target.host] >= spread.machine[vk][source.host] {
 						continue
 					}
+					keepTypes = spreadFeasible && spread.perNode
 				}
 			}
 			// Walk the volume's actual shard bitmap so custom ratios with more
@@ -1440,6 +1445,12 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 				dataShards := dataShardsByVolume[vk]
 				if dataShards <= 0 {
 					dataShards = erasure_coding.DataShardsCount
+				}
+				// The within-rack phase would move back a shard whose type the
+				// target already holds as many of.
+				if keepTypes && targetInfo != nil &&
+					countSameType(targetInfo.shardBits, shardID, dataShards) >= countSameType(info.shardBits, shardID, dataShards) {
+					continue
 				}
 				return &move{
 					volumeID:   vk.vid,
@@ -1455,6 +1466,15 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 		}
 	}
 	return nil
+}
+
+// countSameType counts the shards that are data, or parity, as shardID is.
+func countSameType(bits erasure_coding.ShardBits, shardID, dataShards int) int {
+	data := erasure_coding.ShardBits(1)<<dataShards - 1
+	if shardID < dataShards {
+		return (bits & data).Count()
+	}
+	return (bits &^ data).Count()
 }
 
 // shardsByGroup classifies a volume's shards into data (id < dataShards) and
