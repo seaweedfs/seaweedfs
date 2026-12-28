@@ -34,15 +34,29 @@ func NewUser(userName string) iam.User {
 	return iam.User{UserName: &userName, Arn: &arn, Path: &path}
 }
 
-// AWS answers a policy document URL encoded, and this API answers plain JSON.
-// Clients that decode it all the same, as the AWS SDKs and terraform do, would
-// read "+" as a space and "%25" as "%" if these were not JSON escapes.
-var policyDocumentEscaper = strings.NewReplacer("+", `\u002b`, "%", `\u0025`)
-
-// PolicyDocumentText returns marshaled policy JSON for an IAM API response. It
-// reads the same with and without URL decoding.
+// PolicyDocumentText returns marshaled policy JSON for an IAM API response. AWS
+// answers it URL encoded, and this API answers plain JSON. Clients that decode
+// it all the same, as the AWS SDKs and terraform do, would read "+" as a space
+// and "%25" as "%", so neither is left in it: they are JSON escapes in a string,
+// and an exponent needs no "+".
 func PolicyDocumentText(policyJSON []byte) string {
-	return policyDocumentEscaper.Replace(string(policyJSON))
+	var text strings.Builder
+	inString := false
+	for i := 0; i < len(policyJSON); i++ {
+		switch c := policyJSON[i]; {
+		case inString && c == '\\' && i+1 < len(policyJSON):
+			text.Write(policyJSON[i : i+2])
+			i++
+		case c != '+' && c != '%':
+			if c == '"' {
+				inString = !inString
+			}
+			text.WriteByte(c)
+		case inString:
+			fmt.Fprintf(&text, `\u%04x`, c)
+		}
+	}
+	return text.String()
 }
 
 // NewAccessKeyNeverUsed builds the last-use record AWS returns for a key with no recorded use.
