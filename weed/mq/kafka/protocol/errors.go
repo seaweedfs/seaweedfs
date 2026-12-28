@@ -30,6 +30,7 @@ const (
 	ErrorCodeNetworkException             int16 = 13
 	ErrorCodeOffsetLoadInProgress         int16 = 14
 	ErrorCodeGroupLoadInProgress          int16 = 15
+	ErrorCodeCoordinatorNotAvailable      int16 = 15
 	ErrorCodeNotCoordinatorForGroup       int16 = 16
 	ErrorCodeNotCoordinatorForTransaction int16 = 17
 

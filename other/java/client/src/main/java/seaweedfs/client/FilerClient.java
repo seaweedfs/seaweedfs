@@ -351,12 +351,17 @@ public class FilerClient extends FilerGrpcClient {
     }
 
     public boolean atomicRenameEntry(String oldParent, String oldName, String newParent, String newName) {
+        return atomicRenameEntry(oldParent, oldName, newParent, newName, false);
+    }
+
+    public boolean atomicRenameEntry(String oldParent, String oldName, String newParent, String newName, boolean failIfTargetExists) {
         try {
             this.getBlockingStub().atomicRenameEntry(FilerProto.AtomicRenameEntryRequest.newBuilder()
                     .setOldDirectory(oldParent)
                     .setOldName(oldName)
                     .setNewDirectory(newParent)
                     .setNewName(newName)
+                    .setFailIfTargetExists(failIfTargetExists)
                     .build());
         } catch (Exception e) {
             LOG.warn("atomicRenameEntry {}/{} => {}/{}: {}", oldParent, oldName, newParent, newName, e);

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,7 @@ func newLinkingFilers(t *testing.T, shared filer.FilerStore) *linkingFilers {
 		self, peer pb.ServerAddress
 	}{{c.fsA, c.addrA, c.addrB}, {c.fsB, c.addrB, c.addrA}} {
 		on.fs.filer.MetaAggregator = filer.NewMetaAggregator(on.fs.filer, on.self, c.dial)
+		t.Cleanup(on.fs.filer.MetaAggregator.Shutdown)
 		on.fs.filer.MetaAggregator.TrackPeerForTesting(on.peer)
 		on.fs.filer.MetaAggregator.NotePeerStoreForTesting(on.peer, true)
 	}
@@ -541,4 +543,143 @@ func TestCancelledRequestStopsWaitingForALink(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
+}
+
+// refusingStore fails updates while refuse is set.
+type refusingStore struct {
+	filer.FilerStore
+	refuse atomic.Pointer[func()]
+}
+
+func (s *refusingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
+	if refuse := s.refuse.Load(); refuse != nil {
+		(*refuse)()
+		return errors.New("refused")
+	}
+	return s.FilerStore.UpdateEntry(ctx, entry)
+}
+
+// Once the lock is lost, a rename keeps its target, and a name the store did
+// not take is not counted off: another filer may have counted since.
+func TestLostLinkLockUndoesNothing(t *testing.T) {
+	store := &refusingStore{FilerStore: newMapStore(t)}
+	h := newLinkingFilers(t, store)
+	r := h.newRound()
+	var lost atomic.Bool
+	h.fsA.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return !lost.Load() }, nil
+	})
+	target, z := r.nameOwnedBy("t", h.addrA), r.nameOwnedBy("z", h.addrA)
+	for _, name := range []string{target, z} {
+		if err := r.create(h.addrA, &filer_pb.Entry{Name: name, Attributes: raceFileAttributes(), Content: []byte(name)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lost.Store(true)
+	if err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: "x", NewDirectory: r.dir, NewName: target})
+		return err
+	}); err == nil {
+		t.Error("renamed without the lock")
+	}
+	for _, name := range []string{"x", target} {
+		if _, err := r.lookup(h.addrA, name); err != nil {
+			t.Errorf("%s after a refused rename: %v", name, err)
+		}
+	}
+
+	lost.Store(false)
+	linked, err := r.lookup(h.addrA, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 2
+	lose := func() { lost.Store(true) }
+	store.refuse.Store(&lose)
+	if err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: linked})
+		return err
+	}); err == nil {
+		t.Fatal("the store refused the name")
+	}
+	if _, err := store.KvGet(context.Background(), append([]byte("names."), linked.HardLinkId...)); err != nil {
+		t.Errorf("the names were deleted without the lock: %v", err)
+	}
+}
+
+func TestLostLinkLockKeepsALinkedTarget(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	target, z := r.nameOwnedBy("t", h.addrA), r.nameOwnedBy("z", h.addrA)
+	if err := r.link(h.addrA, "x", target); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.create(h.addrA, &filer_pb.Entry{Name: z, Attributes: raceFileAttributes(), Content: []byte(z)}, false); err != nil {
+		t.Fatal(err)
+	}
+	h.fsA.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return false }, nil
+	})
+	if err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: z, NewDirectory: r.dir, NewName: target})
+		return err
+	}); err == nil {
+		t.Error("replaced a linked file without its lock")
+	}
+	if entry, err := r.lookup(h.addrA, target); err != nil || entry.HardLinkCounter != 3 {
+		t.Errorf("%s after a refused rename: %v, %v", target, entry, err)
+	}
+}
+
+// The filer that has the lock next may number it as the first one did.
+func TestLinkLockTakenAgainIsNotTheOneHeld(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	const gone = pb.ServerAddress("127.0.0.1:1.1") // the backup, or B would go on from A's number
+	first, next := []pb.ServerAddress{h.addrA, h.addrB, gone}, []pb.ServerAddress{h.addrB}
+	setRing(h.fsA, 0, first)
+	setRing(h.fsB, 0, first)
+	var id filer.HardLinkId
+	var key string
+	for {
+		id = filer.NewHardLinkId()
+		key = fmt.Sprintf("hard-link.%x", []byte(id))
+		primary, backup := h.fsA.filer.Dlm.LockRing.Ring.GetPrimaryAndBackup(key)
+		if primary == h.addrA && backup == gone {
+			break
+		}
+	}
+	release, held, err := h.fsA.lockLinkOnRing(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !held() {
+		t.Fatal("not held")
+	}
+	lost, found := h.fsA.filer.Dlm.GetLock(key)
+	if !found {
+		t.Fatal("the ring has no such lock")
+	}
+	if _, err := h.fsA.filer.Dlm.Unlock(key, lost.Token); err != nil {
+		t.Fatal(err)
+	}
+	for _, fs := range []*FilerServer{h.fsA, h.fsB} {
+		fs.filer.Dlm.LockRing.SetSnapshot(slices.Clone(next), 2)
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if again, found := h.fsB.filer.Dlm.GetLock(key); found {
+			if again.Generation != lost.Generation {
+				t.Fatalf("generation %d, want %d again", again.Generation, lost.Generation)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the renewal did not take the lock again")
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if held() {
+		t.Error("a lock taken again counts as held since the first time")
+	}
 }

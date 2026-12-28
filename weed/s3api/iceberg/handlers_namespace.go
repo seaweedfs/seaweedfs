@@ -63,8 +63,9 @@ func (s *Server) handleListNamespaces(w http.ResponseWriter, r *http.Request) {
 	// The Iceberg REST spec allows a "parent" query parameter for hierarchical
 	// namespace listing. Convert it to the dot-separated prefix used by S3 Tables.
 	var prefix string
+	var parentParts []string
 	if parent := r.URL.Query().Get("parent"); parent != "" {
-		parentParts := parseNamespace(parent)
+		parentParts = parseNamespace(parent)
 		if len(parentParts) > 0 {
 			prefix = flattenNamespacePath(parentParts) + "."
 		}
@@ -79,15 +80,34 @@ func (s *Server) handleListNamespaces(w http.ResponseWriter, r *http.Request) {
 		MaxNamespaces:     pageSize,
 	}
 
-	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "ListNamespaces", req, &resp, identityName)
-	})
-
-	if err != nil {
+	list := func(req *s3tables.ListNamespacesRequest, resp *s3tables.ListNamespacesResponse) error {
+		return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			mgrClient := s3tables.NewManagerClient(client)
+			return s.tablesManager.Execute(r.Context(), mgrClient, "ListNamespaces", req, resp, identityName)
+		})
+	}
+	if err = list(req, &resp); err != nil {
 		glog.Infof("Iceberg: ListNamespaces error: %v", err)
 		writeManagerError(w, err)
 		return
+	}
+
+	// A parent without children has to exist itself. Children are listed even
+	// under a parent that was never created, and a later page can be empty
+	// while earlier ones were not, so it asks for the first child again.
+	if len(parentParts) > 0 && len(resp.Namespaces) == 0 {
+		hasChildren := false
+		if pageToken != "" {
+			var first s3tables.ListNamespacesResponse
+			if err := list(&s3tables.ListNamespacesRequest{TableBucketARN: bucketARN, Prefix: prefix, MaxNamespaces: 1}, &first); err != nil {
+				writeManagerError(w, err)
+				return
+			}
+			hasChildren = len(first.Namespaces) > 0
+		}
+		if !hasChildren && s.refuseMissingNamespace(w, r, bucketName, parentParts) {
+			return
+		}
 	}
 
 	// Convert to Iceberg format
@@ -101,6 +121,22 @@ func (s *Server) handleListNamespaces(w http.ResponseWriter, r *http.Request) {
 		Namespaces:    namespaces,
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// refuseMissingNamespace answers the request if namespace does not exist, and
+// reports whether it did. S3 Tables lists such a namespace as an empty one,
+// where the REST spec asks for 404.
+func (s *Server) refuseMissingNamespace(w http.ResponseWriter, r *http.Request, bucketName string, namespace []string) bool {
+	exists, err := s.tablesManager.NamespaceExists(r.Context(), s.filerClient, bucketName, namespace)
+	if err != nil {
+		writeManagerError(w, err)
+		return true
+	}
+	if !exists {
+		writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %s", flattenNamespacePath(namespace)))
+		return true
+	}
+	return false
 }
 
 // handleCreateNamespace creates a new namespace.
@@ -138,7 +174,7 @@ func (s *Server) handleCreateNamespace(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
-			writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
+			writeError(w, http.StatusConflict, "AlreadyExistsException", "Namespace already exists: "+flattenNamespacePath(req.Namespace))
 			return
 		}
 		logManagerError("CreateNamespace", err)
@@ -182,7 +218,7 @@ func (s *Server) handleGetNamespace(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: GetNamespace error: %v", err)
@@ -282,7 +318,7 @@ func writeNamespaceManagerError(w http.ResponseWriter, err error, namespace Name
 	if errors.As(err, &s3Err) {
 		switch s3Err.Type {
 		case s3tables.ErrCodeNoSuchNamespace:
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		case s3tables.ErrCodeAccessDenied:
 			writeError(w, http.StatusForbidden, "ForbiddenException", "Not authorized to update namespace properties")
@@ -371,7 +407,7 @@ func (s *Server) handleDropNamespace(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		if strings.Contains(err.Error(), "not empty") {

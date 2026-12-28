@@ -199,31 +199,29 @@ public class SeaweedFileSystem extends FileSystem {
 
         LOG.debug("rename path: {} => {}", src, dst);
 
+        src = qualify(src);
+        dst = qualify(dst);
+
         if (src.isRoot()) {
             return false;
         }
 
         if (src.equals(dst)) {
-            return true;
+            return seaweedFileSystemStore.lookupEntry(src) != null;
         }
         FilerProto.Entry entry = seaweedFileSystemStore.lookupEntry(dst);
 
-        Path adjustedDst = dst;
-
-        if (entry != null) {
-            FileStatus dstFileStatus = getFileStatus(dst);
-            String sourceFileName = src.getName();
-            if (!dstFileStatus.isDirectory()) {
+        if (entry == null) {
+            if (seaweedFileSystemStore.isBelowFile(dst)) {
                 return false;
             }
-            adjustedDst = new Path(dst, sourceFileName);
+        } else if (!entry.getIsDirectory()) {
+            return false;
+        } else {
+            dst = new Path(dst, src.getName());
         }
 
-        Path qualifiedSrcPath = qualify(src);
-        Path qualifiedDstPath = qualify(adjustedDst);
-
-        seaweedFileSystemStore.rename(qualifiedSrcPath, qualifiedDstPath);
-        return true;
+        return seaweedFileSystemStore.rename(src, dst);
     }
 
     @Override

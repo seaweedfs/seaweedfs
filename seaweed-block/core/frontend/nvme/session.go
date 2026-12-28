@@ -721,10 +721,7 @@ func (s *Session) handleFabric(ctx context.Context, req *Request) error {
 			s.logger.Printf("nvme: Connect REJECTED (wrong subsys) host=%q wanted=%q got=%q qid=%d",
 				cd.HostNQN, s.expectedSubNQN, cd.SubNQN, qid)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataSubNQN)
 	}
 
 	if qid == 0 {
@@ -733,16 +730,23 @@ func (s *Session) handleFabric(ctx context.Context, req *Request) error {
 	return s.handleIOConnect(req, &cd, qid, queueSize, flowCtlOff)
 }
 
+// refuseConnect answers Connect Invalid Parameters. The result names the
+// parameter: bit 16 set for a field of the Connect data, and the field's byte
+// offset there, from which a Linux host prints its name.
+func (s *Session) refuseConnect(req *Request, dataOffset uint32) error {
+	req.resp.DW0 = 1<<16 | dataOffset
+	req.resp.Status = MakeStatusField(SCTCommandSpecific, SCConnectInvalidParameters, true)
+	s.enqueueResponse(&response{resp: req.resp})
+	return nil
+}
+
 func (s *Session) handleAdminConnect(req *Request, cd *ConnectData, qid, queueSize uint16, flowCtlOff bool) error {
 	if cd.CNTLID != 0xFFFF && cd.CNTLID != 0x0000 {
 		if s.logger != nil {
 			s.logger.Printf("nvme: admin Connect with preset CNTLID=0x%04x rejected (must be 0xFFFF)",
 				cd.CNTLID)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataCNTLID)
 	}
 	var ctrl *adminController
 	if s.target != nil {
@@ -792,30 +796,21 @@ func (s *Session) handleIOConnect(req *Request, cd *ConnectData, qid, queueSize 
 		if s.logger != nil {
 			s.logger.Printf("nvme: IO Connect qid=%d CNTLID=%d not found", qid, cd.CNTLID)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidHost, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataCNTLID)
 	}
 	if cd.SubNQN != ctrl.subNQN {
 		if s.logger != nil {
 			s.logger.Printf("nvme: IO Connect CNTLID=%d SubNQN mismatch: got %q want %q",
 				cd.CNTLID, cd.SubNQN, ctrl.subNQN)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidHost, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataCNTLID)
 	}
 	if cd.HostNQN != ctrl.hostNQN {
 		if s.logger != nil {
 			s.logger.Printf("nvme: IO Connect CNTLID=%d HostNQN mismatch: got %q want %q",
 				cd.CNTLID, cd.HostNQN, ctrl.hostNQN)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidHost, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataCNTLID)
 	}
 	s.qid = qid
 	s.qidSet = true

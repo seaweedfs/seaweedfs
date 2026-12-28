@@ -42,9 +42,9 @@ func WithHeldLinksOf(ctx, from context.Context) context.Context {
 	return context.WithValue(ctx, heldLinksKey{}, from.Value(heldLinksKey{}))
 }
 
-// checkLinkHeld fails once the lease of a file's lock has run out: another
+// CheckLinkHeld fails once the lease of a file's lock has run out: another
 // filer may have changed its record since this one read it.
-func checkLinkHeld(ctx context.Context, hardLinkId HardLinkId) error {
+func CheckLinkHeld(ctx context.Context, hardLinkId HardLinkId) error {
 	if link := heldLinkOf(ctx, hardLinkId); link != nil && !link.held() {
 		return fmt.Errorf("the lock of hard link %x was lost", hardLinkId)
 	}
