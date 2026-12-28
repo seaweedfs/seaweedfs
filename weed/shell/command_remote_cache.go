@@ -211,13 +211,17 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			(remoteEntry.RemoteContentEncoding != nil &&
 				localEntry.RemoteEntry.GetRemoteContentEncoding() != remoteEntry.GetRemoteContentEncoding()) {
 			filesToUpdate = append(filesToUpdate, remotePath)
+			crtime := remoteEntry.RemoteMtime
+			if exists {
+				crtime = localEntry.GetAttributes().GetCrtime()
+			}
 			// the entry as the update leaves it: no content cached
 			localEntry = &filer_pb.Entry{
 				Name: util.FullPath(remotePath).Name(),
 				Attributes: &filer_pb.FuseAttributes{
 					FileSize: uint64(remoteEntry.RemoteSize),
 					Mtime:    remoteEntry.RemoteMtime,
-					Crtime:   localEntry.GetAttributes().GetCrtime(),
+					Crtime:   crtime,
 				},
 				RemoteEntry: remoteEntry,
 			}
@@ -322,6 +326,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 						Attributes: &filer_pb.FuseAttributes{
 							FileSize: uint64(remoteEntry.RemoteSize),
 							Mtime:    remoteEntry.RemoteMtime,
+							Crtime:   remoteEntry.RemoteMtime,
 							FileMode: remoteEntryFileMode(isDirectory),
 						},
 						Extended:    filer.MergeRemoteContentEncoding(remoteEntry, nil),
