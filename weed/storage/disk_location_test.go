@@ -227,19 +227,10 @@ func TestUnloadVolumeWaitsForACompactionWithoutTheLock(t *testing.T) {
 // While an unload waits for a compaction step, the volume takes no new one: a
 // copy rejected at its mount must not get a compaction committed into its files.
 func TestUnloadVolumeAdmitsNoNewCompactionStep(t *testing.T) {
-	dir := t.TempDir()
-	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
-	if err != nil {
-		t.Fatalf("volume creation: %v", err)
-	}
-	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := v.CompactByIndex(nil); err != nil {
-		t.Fatalf("compact: %v", err)
-	}
+	v := newCompactedVolume(t)
 	before := map[string]os.FileInfo{}
 	for _, ext := range []string{".dat", ".idx", ".cpd", ".cpx"} {
+		var err error
 		if before[ext], err = os.Stat(v.FileName(ext)); err != nil {
 			t.Fatal(err)
 		}
@@ -268,4 +259,49 @@ func TestUnloadVolumeAdmitsNoNewCompactionStep(t *testing.T) {
 			t.Errorf("the %s was replaced or removed (%v)", ext, err)
 		}
 	}
+}
+
+// A commit that claimed the volume before the unload began is the step the
+// unload waits for, so it finishes, as it did when the unload held the lock.
+func TestUnloadVolumeLetsAStartedCommitFinish(t *testing.T) {
+	v := newCompactedVolume(t)
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: v}}
+
+	v.dataFileSyncLock.Lock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for !v.isCompactionInProgress.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	unloaded := make(chan error, 1)
+	go func() { unloaded <- loc.UnloadVolume(1) }()
+	for !v.unloading.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	v.dataFileSyncLock.Unlock()
+
+	if err := <-committed; err != nil {
+		t.Errorf("the commit that started first: %v", err)
+	}
+	if err := <-unloaded; err != nil {
+		t.Errorf("unload: %v", err)
+	}
+	if _, err := os.Stat(v.FileName(".cpd")); !os.IsNotExist(err) {
+		t.Errorf("the compacted .dat was not moved in: %v", err)
+	}
+}
+
+func newCompactedVolume(t *testing.T) *Volume {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	return v
 }

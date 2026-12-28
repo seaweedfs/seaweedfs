@@ -87,7 +87,7 @@ type Volume struct {
 	ldbTimeout             int64
 
 	isCompactionInProgress atomic.Bool
-	unloading              atomic.Bool   // an unload waits for the running compaction step and admits no new one
+	unloading              atomic.Bool   // an unload has begun: no new compaction step starts
 	loadGeneration         atomic.Uint64 // changes on every load, including a compaction commit
 	lastDiskCheckNs        atomic.Int64  // unix time in nanoseconds for phantom volume detection
 

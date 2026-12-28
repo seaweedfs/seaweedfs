@@ -178,13 +178,10 @@ func (v *Volume) CompactByVolumeData(opts *CompactOptions) error {
 	//v.accessLock.Lock()
 	//defer v.accessLock.Unlock()
 	//glog.V(3).Infof("Got Compaction lock...")
-	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
-		return v.compactingError()
-	}
-	defer v.isCompactionInProgress.Store(false)
-	if err := v.checkStillMounted("copy"); err != nil {
+	if err := v.claimCompactionStep(); err != nil {
 		return err
 	}
+	defer v.isCompactionInProgress.Store(false)
 
 	v.lastCompactIndexOffset = v.IndexFileSize()
 	v.lastCompactRevision = v.SuperBlock.CompactionRevision
@@ -225,13 +222,10 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 		return errTieredVolumeCompact(v.Id)
 	}
 
-	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
-		return v.compactingError()
-	}
-	defer v.isCompactionInProgress.Store(false)
-	if err := v.checkStillMounted("copy"); err != nil {
+	if err := v.claimCompactionStep(); err != nil {
 		return err
 	}
+	defer v.isCompactionInProgress.Store(false)
 
 	v.lastCompactIndexOffset = v.IndexFileSize()
 	v.lastCompactRevision = v.SuperBlock.CompactionRevision
@@ -259,12 +253,25 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 	return v.copyDataBasedOnIndexFile(opts)
 }
 
-// checkStillMounted refuses a step of a compaction on a volume that is being
-// unloaded, or was unloaded after the caller looked it up: another mount of it
-// may use the files by then. Callers hold the compaction flag.
+// checkStillMounted refuses a step of a compaction on a volume that was unloaded
+// after the caller looked it up: another mount of it may use the files by then.
+// Callers hold the locks doClose needs.
 func (v *Volume) checkStillMounted(step string) error {
-	if v.closed.Load() || v.unloading.Load() {
-		return fmt.Errorf("volume %d is unmounted before the %s of its compaction: %w", v.Id, step, ErrVolumeNotFound)
+	if v.closed.Load() {
+		return fmt.Errorf("volume %d was closed before the %s of its compaction: %w", v.Id, step, ErrVolumeNotFound)
+	}
+	return nil
+}
+
+// claimCompactionStep claims the compaction flag for a new compaction step. A
+// volume being unloaded starts none, while a step that claimed the flag before
+// the unload began still finishes.
+func (v *Volume) claimCompactionStep() error {
+	if v.unloading.Load() {
+		return fmt.Errorf("volume %d is being unmounted: %w", v.Id, ErrVolumeNotFound)
+	}
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return v.compactingError()
 	}
 	return nil
 }
@@ -275,8 +282,8 @@ func (v *Volume) CommitCompact() error {
 	}
 	glog.V(0).Infof("Committing volume %d vacuuming...", v.Id)
 
-	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
-		return v.compactingError()
+	if err := v.claimCompactionStep(); err != nil {
+		return err
 	}
 	defer v.isCompactionInProgress.Store(false)
 
