@@ -1348,6 +1348,11 @@ When the store is full, a serving volume can go on locally. Check `Chunk.Stats.L
 see [What is not yet in the store](#what-is-not-yet-in-the-store)) and add capacity. The timer tries again where it
 is on (every 5 minutes by default); a checkpoint started by hand does not: start it again.
 
+**Alarm well before the store is full, and add capacity then.** In current SeaweedFS releases a filer whose cluster
+stays full stops answering creates, renames and deletes after about a quarter of an hour
+([#14809](https://github.com/seaweedfs/seaweedfs/pull/14809)). Deleting files does not make room any more at that
+point. Checkpoints, starts and deletes of volumes wait, and the data on the hosts' disks goes on growing.
+
 ### Room on the host
 
 A full host disk stalls every volume on it. If it stays full for some minutes, the guest gets I/O errors and its
@@ -1359,6 +1364,10 @@ If a write or sync of the local store failed or may have failed, follow
 this host boot. That no failure was reported does not clear it: guest I/O errors are a warning sign of that case
 too, and a failure while serving can come without an `io_error` status. Only when the cause is lack of space alone:
 free space on the host, and mount the guest's file system again if it went read-only.
+
+**File system of the data directory.** Use XFS. On ext4, after any write or sync error of the disk under it, also one
+that only another file met: stop every volume on that file system, restart the host, and only then check the volumes
+or restore them. Follow [after a local write or sync error](#after-a-local-write-or-sync-error).
 
 ## 10. Typed errors and what to do
 
