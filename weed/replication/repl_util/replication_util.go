@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -81,6 +84,14 @@ func SkipRemoteOnly(key string, entry *filer_pb.Entry) (bool, error) {
 }
 
 func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, writeFunc func(data []byte) error) error {
+	if filer.HasChunkManifest(entry.GetChunks()) {
+		chunks, _, err := filer.ResolveChunkManifestWithFilerJwt(context.Background(), filerSource.LookupFileId, filerSource.FilerJwt(), entry.GetChunks(), 0, math.MaxInt64, nil, true)
+		if err != nil {
+			return fmt.Errorf("resolve chunk manifests: %w", err)
+		}
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.Chunks = chunks
+	}
 	reader := filer.NewFileReader(filerSource, entry)
 	decrypted, err := MaybeDecryptReader(reader, entry, filerSource.LookupFileId)
 	if err != nil {

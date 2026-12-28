@@ -104,7 +104,43 @@ func TestViewFromChunksResolvesManifestWithSourceCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	chunks := map[string]string{"3,01637037d6": string(manifest), "3,02637037d6": "ABCD"}
+	filerSource := startBasicAuthProxySource(t, map[string]string{"3,01637037d6": string(manifest), "3,02637037d6": "ABCD"})
+	entry := &filer_pb.Entry{
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4, IsChunkManifest: true, ModifiedTsNs: 1}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 4},
+	}
+	got, err := copyEntry(t, filerSource, entry)
+	if err != nil || string(got) != "ABCD" {
+		t.Fatalf("got %q, err %v", got, err)
+	}
+}
+
+func TestCopyFromChunkViewsDecryptsManifestWithSourceCredential(t *testing.T) {
+	upload := newKMSUpload(t, setupLocalKMS(t))
+	want := randomPlaintext(t, 2*kmsTestChunkSize+5)
+	upload.addPart(t, want, true)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: upload.chunks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := map[string]string{"9,abc": string(manifest)}
+	for _, chunk := range upload.chunks {
+		chunks[chunk.FileId] = string(upload.ciphertext[chunk.Offset : chunk.Offset+int64(chunk.Size)])
+	}
+	filerSource := startBasicAuthProxySource(t, chunks)
+	entry := upload.entry()
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "9,abc", Size: uint64(len(want)), IsChunkManifest: true}}
+	entry.Attributes = &filer_pb.FuseAttributes{FileSize: uint64(len(want))}
+	got, err := copyEntry(t, filerSource, entry)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("got %d bytes, err %v", len(got), err)
+	}
+}
+
+// startBasicAuthProxySource serves chunks through a filer proxy that requires
+// Basic Auth, and directly from a volume server found by LookupVolume.
+func startBasicAuthProxySource(t *testing.T, chunks map[string]string) *source.FilerSource {
+	t.Helper()
 	check := security.NewBasicAuth("admin", "secret")
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !check.Allows(r) {
@@ -113,14 +149,18 @@ func TestViewFromChunksResolvesManifestWithSourceCredential(t *testing.T) {
 		}
 		io.WriteString(w, chunks[r.URL.Query().Get(util_http.ProxyChunkIdParam)])
 	}))
-	defer proxy.Close()
+	t.Cleanup(proxy.Close)
+	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, chunks[r.URL.Path[1:]])
+	}))
+	t.Cleanup(volumeServer.Close)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &chunkLookupFiler{})
+	filer_pb.RegisterSeaweedFilerServer(server, &chunkLookupFiler{volumeServer: volumeServer.Listener.Addr().String()})
 	go server.Serve(listener)
 	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
@@ -131,13 +171,5 @@ func TestViewFromChunksResolvesManifestWithSourceCredential(t *testing.T) {
 	filerSource.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
 	noJwt := func(bool) security.EncodedJwt { return "" }
 	filerSource.SetFilerJwtProvider(util_http.WithFilerBasicAuth(noJwt, security.FilerBasicAuth("admin", "secret")))
-
-	entry := &filer_pb.Entry{
-		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4, IsChunkManifest: true, ModifiedTsNs: 1}},
-		Attributes: &filer_pb.FuseAttributes{FileSize: 4},
-	}
-	got, err := copyEntry(t, filerSource, entry)
-	if err != nil || string(got) != "ABCD" {
-		t.Fatalf("got %q, err %v", got, err)
-	}
+	return filerSource
 }
