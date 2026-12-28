@@ -245,7 +245,7 @@ type ambiguousPutFiler struct {
 	// reached the filer.
 	assignBudgets []time.Duration
 	// supersede, once, swaps in a concurrent write's entry as the routed
-	// transaction commits — issue 11631's client retry. txnNoApply models a
+	// transaction or a create commits — issue 11631's client retry. txnNoApply models a
 	// transaction that failed before applying (e.g. its forward was refused).
 	supersede  *filer_pb.Entry
 	txnErr     error
@@ -308,6 +308,9 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 		filer_pb.BeforeEntrySerialization(entry.Chunks)
 		f.entries[key] = entry
 		f.stores++
+		if f.supersede != nil {
+			f.entries[key], f.supersede = f.supersede, nil
+		}
 	}
 	if f.createErr != nil {
 		return nil, f.createErr
@@ -913,6 +916,89 @@ func TestPutToFilerUnverifiableCreateKeepsChunks(t *testing.T) {
 	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
+	}
+}
+
+// Without a view of the lock ring, a PUT is a plain create. The filer may have
+// stored the entry when its answer is lost, so the create is not sent to the next
+// filer as it is: a gateway whose host hung for a while notices the loss after
+// another write has replaced the entry and reclaimed its chunks.
+func TestPutToFilerLostAnswerOffTheRing(t *testing.T) {
+	newer := &filer_pb.Entry{
+		Name:       "o",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 11},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}},
+	}
+	for _, tc := range []struct {
+		name      string
+		body      string
+		applied   bool
+		supersede *filer_pb.Entry
+		want      s3err.ErrorCode
+	}{
+		{"replaced since", "hello world", true, newer, s3err.ErrServiceUnavailable},
+		{"empty object replaced since", "", true, newer, s3err.ErrServiceUnavailable},
+		{"stored", "hello world", true, nil, s3err.ErrNone},
+		{"not stored", "hello world", false, nil, s3err.ErrNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			filerImpl := &ambiguousPutFiler{
+				volume:    volume,
+				entries:   map[string]*filer_pb.Entry{},
+				apply:     tc.applied,
+				supersede: tc.supersede,
+				createErr: status.Error(codes.Unavailable, "error reading from server: EOF"),
+			}
+			creates := 0
+			filerImpl.beforeCreate = func() {
+				if creates++; creates > 1 {
+					filerImpl.apply, filerImpl.createErr = true, nil
+				}
+			}
+			// two filers on one store
+			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader(tc.body), "b", "o", 1, 0, nil, false, "")
+			if code != tc.want {
+				t.Errorf("putToFiler returned %v, want %v", code, tc.want)
+			}
+			if filerImpl.stores != 1 {
+				t.Errorf("the entry was stored %d times, want once", filerImpl.stores)
+			}
+			got := filerImpl.entries["/buckets/b/o"]
+			if got == nil || len(got.Chunks) != 1 {
+				t.Fatalf("stored entry: %+v", got)
+			}
+			if tc.supersede != nil && got.Chunks[0].FileId != newer.Chunks[0].FileId {
+				t.Errorf("the newer write's entry was replaced by %+v", got)
+			}
+			s3a.orphanCleanups.Wait(time.Minute)
+			if deleted := volume.deleted(); len(deleted) != 0 {
+				t.Errorf("chunks were deleted: %v", deleted)
+			}
+		})
+	}
+}
+
+// The same for the entry of a completed multipart upload or a copy. The client's
+// retry finds out what was stored.
+func TestWriteMultipartObjectLostAnswerOffTheRing(t *testing.T) {
+	newer := &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
+	filerImpl := &ambiguousPutFiler{
+		entries:   map[string]*filer_pb.Entry{},
+		apply:     true,
+		supersede: newer,
+		createErr: status.Error(codes.Unavailable, "error reading from server: EOF"),
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
+	chunks := []*filer_pb.FileChunk{{FileId: "3,00000000000000aa0000000a", Size: 5}}
+	if _, err := s3a.writeMultipartObject("", "", "/buckets/b", "o", chunks, nil, nil, nil, "", nil); err == nil {
+		t.Error("a write whose answer was lost succeeded")
+	}
+	if filerImpl.stores != 1 || filerImpl.entries["/buckets/b/o"] != newer {
+		t.Errorf("stored %d times, the entry is %+v, want the newer write's", filerImpl.stores, filerImpl.entries["/buckets/b/o"])
 	}
 }
 

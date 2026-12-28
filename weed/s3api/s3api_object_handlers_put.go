@@ -1327,9 +1327,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			return nil
 		}
-		// A conditional create must not be replayed once possibly sent: a lost
-		// commit followed by a delete lets the replayed IF_NOT_EXISTS pass and
-		// recreates an entry whose chunks the delete already reclaimed.
+		// A create must not be replayed once possibly sent: a lost commit followed
+		// by a delete or another write leaves an entry whose chunks are already
+		// reclaimed, and the replay would store it again.
 		if cond != nil && owner != "" {
 			// The condition and the routed write serialize on the owner's
 			// per-path lock. Failover cannot preserve that: another filer's lock
@@ -1345,7 +1345,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		} else if upload, ok := multipartPartUpload(r); ok && cond == nil {
 			createErr = upload.WithFilerClient(false, create)
 		} else if s3a.filerClient != nil {
-			createErr = s3a.withFilerClientFailover(context.Background(), "", false, cond == nil, create)
+			createErr = s3a.withFilerClientFailover(context.Background(), "", false, false, create)
 		} else {
 			createErr = s3a.withFilerClient(context.Background(), false, create)
 		}
@@ -1455,14 +1455,19 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			lockCond, _ = routeWriteCondition(r, uniqueWritePath)
 			lockCond = withMountSSES3Precondition(lockCond, mountBase)
 		}
+		createAgain := func() s3err.ErrorCode {
+			return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
+		}
 		createFn := func() s3err.ErrorCode {
 			remintVersion()
-			return createUnderLock(lockCond)
+			code := createUnderLock(lockCond)
+			if lockCond == nil && object != "" && expectedCollection == "" && filerAnswerLost(createErr) {
+				code = createAgain()
+			}
+			return code
 		}
 		if routedAmbiguous {
-			createFn = func() s3err.ErrorCode {
-				return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
-			}
+			createFn = createAgain
 		}
 		createCode = s3a.withObjectWriteLock(bucket, object, preconditionFn, createFn)
 	}

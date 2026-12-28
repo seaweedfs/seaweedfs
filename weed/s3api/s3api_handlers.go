@@ -158,8 +158,9 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 		}
 		s3a.filerClient.RecordFilerFailure(filer)
 		// A preferred owner is often outside the static filer list, where the health
-		// tracking above no-ops; flag it so route-by-key reads skip it briefly.
-		if filer == preferred {
+		// tracking above no-ops; flag it so route-by-key reads skip it briefly. The
+		// caller of a request that is not replayed can then try the next filer.
+		if filer == preferred || !replayable {
 			s3a.markOwnerUnreachable(filer)
 		}
 		glog.V(2).Infof("WithFilerClient: filer %s failed: %v", filer, err)
@@ -180,6 +181,16 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 // errFilerConnNotReady marks a candidate whose channel never became usable, so
 // the request was provably never sent and the walk may continue.
 var errFilerConnNotReady = errors.New("filer connection not ready")
+
+// filerAnswerLost reports whether a request that failed with err was sent and may
+// have been applied.
+func filerAnswerLost(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
+		return true
+	}
+	return false
+}
 
 // callerContextEnded reports whether ctx, not the filer, ended the call. gRPC
 // can surface its own DeadlineExceeded a tick before ctx.Err() becomes visible.

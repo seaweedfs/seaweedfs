@@ -304,7 +304,7 @@ var errObjectPrecondition = errors.New("object precondition failed")
 
 // writeMultipartObject writes a completed multipart object entry, routed to the
 // owner when known (so it serializes with concurrent writes to the same key)
-// and falling back to a plain mkFile otherwise. removal carries the upload
+// and falling back to a plain mkFileOnce otherwise. removal carries the upload
 // precondition and deletion applied in the same transaction as the routed PUT.
 // routeKey must be the same key the caller used to resolve owner, so owner
 // selection and forwarding stay consistent. cond is the request's write
@@ -315,7 +315,7 @@ func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, d
 	if owner != "" {
 		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey, finalize)
 	}
-	return 0, s3a.mkFile(dir, name, chunks, fn)
+	return 0, s3a.mkFileOnce(dir, name, chunks, fn)
 }
 
 // uploadRemovalTxn carries the PUT precondition and mutation that drop a
