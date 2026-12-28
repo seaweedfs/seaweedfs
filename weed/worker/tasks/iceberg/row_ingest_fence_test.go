@@ -40,13 +40,13 @@ func (f *rowIngestFixture) evolve(t *testing.T, hold *s3tables.FenceHold) *icebe
 	if err != nil {
 		t.Fatal(err)
 	}
-	version := extractMetadataVersion(state.MetadataFileName)
+	version := state.MetadataVersion
 	location := absoluteIcebergPath(riBucket, state.DataPath, "metadata", fmt.Sprintf("v%d.metadata.json", version+1))
 	err = s3tables.MutateCatalogEntry(context.Background(), f.fs.Client, riCatalogPath, nil, func(entry *filer_pb.Entry) error {
 		if err := hold.Publish(entry.Extended); err != nil {
 			return err
 		}
-		return setTableMetadata(entry, version, full, location)
+		return setTableMetadata(entry, version, state.VersionToken, full, location)
 	})
 	if err != nil {
 		t.Fatalf("publish the schema change: %v", err)

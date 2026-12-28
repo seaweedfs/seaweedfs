@@ -36,7 +36,7 @@ func ComputeDueAt(rule *Rule, kind ActionKind, info *ObjectInfo) time.Time {
 			return info.ModTime
 		}
 	case ActionKindExpirationDays:
-		if info.IsLatest && !info.IsDeleteMarker && rule.ExpirationDays > 0 {
+		if info.IsLatest && (!info.IsDeleteMarker || info.NumVersions == 1) && rule.ExpirationDays > 0 {
 			return info.ModTime.Add(DaysToDuration(rule.ExpirationDays))
 		}
 	case ActionKindExpirationDate:

@@ -61,10 +61,8 @@ func TestChunkDetachPlainAdapterAndBusyResponse(t *testing.T) {
 	if w.Code != 200 || p.plainCalls != 1 {
 		t.Fatalf("plain adapter: %d %s calls=%d", w.Code, w.Body, p.plainCalls)
 	}
-	// A fresh control: the completed detach keeps its handle, and the one
-	// detach slot, until its retention ends.
+	// The completed detach keeps its handle and does not hold up the next one.
 	p.err = errors.Join(durable.ErrPlainDetachBusy, errors.New("held I/O"))
-	s = chunkServer(t, NewChunkControl(p, nil, chunkstore.VolumeRef{}), true)
 	w = serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":60000}`, "")
 	if w.Code != 409 {
 		t.Fatalf("busy status: %d %s", w.Code, w.Body)

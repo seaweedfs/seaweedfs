@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -119,9 +121,7 @@ func (jsd *JSONSchemaDecoder) mapToRecordValueWithSchema(m map[string]interface{
 // goValueToSchemaValueWithType converts a Go value to SchemaValue using schema type hints
 func (jsd *JSONSchemaDecoder) goValueToSchemaValueWithType(value interface{}, schemaDoc map[string]interface{}) *schema_pb.Value {
 	if value == nil {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: ""},
-		}
+		return &schema_pb.Value{} // unset: a null
 	}
 
 	schemaType, _ := schemaDoc["type"].(string)
@@ -260,11 +260,12 @@ func (jsd *JSONSchemaDecoder) objectSchemaToRecordType(schemaDoc map[string]inte
 			continue
 		}
 
+		types, _ := fieldSchemaMap["type"].([]interface{})
 		field := &schema_pb.Field{
 			Name:       fieldName,
 			FieldIndex: fieldIndex,
 			Type:       jsd.jsonSchemaTypeToType(fieldSchemaMap),
-			IsRequired: requiredFields[fieldName],
+			IsRequired: requiredFields[fieldName] && !slices.Contains(types, any("null")),
 			IsRepeated: jsd.isArrayType(fieldSchemaMap),
 		}
 
@@ -390,6 +391,7 @@ func (jsd *JSONSchemaDecoder) isArrayType(schemaDoc map[string]interface{}) bool
 func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.RecordValue) ([]byte, error) {
 	// Convert RecordValue back to Go map
 	goMap := recordValueToMap(recordValue)
+	omitRejectedNulls(goMap, jsd.schemaDoc, jsd.schemaDoc)
 
 	// Encode to JSON
 	jsonData, err := json.Marshal(goMap)
@@ -403,6 +405,98 @@ func (jsd *JSONSchemaDecoder) EncodeFromRecordValue(recordValue *schema_pb.Recor
 	}
 
 	return jsonData, nil
+}
+
+// omitRejectedNulls drops the null properties the schema does not accept. A property a message left
+// out is NULL in compaction's columns and reads back as null
+func omitRejectedNulls(object, schema, root map[string]interface{}) {
+	schema = resolveRef(schema, root)
+	properties, _ := schema["properties"].(map[string]interface{})
+	required, _ := schema["required"].([]interface{})
+	for name, value := range object {
+		property, _ := properties[name].(map[string]interface{})
+		switch v := value.(type) {
+		case nil:
+			if !acceptsNull(property, root) {
+				delete(object, name)
+			}
+		case map[string]interface{}:
+			if n := len(v); n > 0 {
+				// an object left out reads back with nothing but nulls, and so does an empty one, which is
+				// what a required object must have been
+				if omitRejectedNulls(v, property, root); len(v) == 0 && !slices.Contains(required, any(name)) {
+					delete(object, name)
+				}
+			}
+		}
+	}
+}
+
+// acceptsNull reports whether a schema may take a null: its type, enum, const and allOf must allow
+// it, as must one of its anyOf branches and exactly one of its oneOf branches. One with none of these
+// takes anything
+func acceptsNull(schema, root map[string]interface{}) bool {
+	schema = resolveRef(schema, root)
+	branchAccepts := func(branch interface{}) bool {
+		s, _ := branch.(map[string]interface{})
+		return acceptsNull(s, root)
+	}
+	if values, ok := schema["enum"].([]interface{}); ok && !slices.Contains(values, nil) {
+		return false
+	}
+	if value, ok := schema["const"]; ok && value != nil {
+		return false
+	}
+	if branches, ok := schema["allOf"].([]interface{}); ok &&
+		slices.ContainsFunc(branches, func(branch interface{}) bool { return !branchAccepts(branch) }) {
+		return false
+	}
+	switch t := schema["type"].(type) {
+	case string:
+		if t != "null" {
+			return false
+		}
+	case []interface{}:
+		if !slices.Contains(t, any("null")) {
+			return false
+		}
+	}
+	if branches, ok := schema["anyOf"].([]interface{}); ok && !slices.ContainsFunc(branches, branchAccepts) {
+		return false
+	}
+	if branches, ok := schema["oneOf"].([]interface{}); ok {
+		accepting := 0
+		for _, branch := range branches {
+			if branchAccepts(branch) {
+				accepting++
+			}
+		}
+		if accepting != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveRef returns the schema a local $ref such as "#/definitions/name" points to, or schema itself
+func resolveRef(schema, root map[string]interface{}) map[string]interface{} {
+	for range 32 { // a $ref can point to another; a loop of them ends here
+		ref, ok := schema["$ref"].(string)
+		if !ok || (ref != "#" && !strings.HasPrefix(ref, "#/")) {
+			return schema
+		}
+		var target interface{} = root
+		for _, token := range strings.Split(ref[1:], "/")[1:] {
+			object, _ := target.(map[string]interface{})
+			target = object[strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")]
+		}
+		next, ok := target.(map[string]interface{})
+		if !ok {
+			return schema
+		}
+		schema = next
+	}
+	return schema
 }
 
 // GetSchemaInfo returns information about the JSON Schema

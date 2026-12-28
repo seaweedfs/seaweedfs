@@ -2178,23 +2178,6 @@ func (e *SQLEngine) extractTimeFilters(expr ExprNode) (int64, int64) {
 	return startTimeNs, stopTimeNs
 }
 
-// extractTimeFiltersWithValidation extracts time filters and validates that WHERE clause contains only time-based predicates
-// Returns (startTimeNs, stopTimeNs, onlyTimePredicates) where onlyTimePredicates indicates if fast path is safe
-func (e *SQLEngine) extractTimeFiltersWithValidation(expr ExprNode) (int64, int64, bool) {
-	startTimeNs, stopTimeNs := int64(0), int64(0)
-	onlyTimePredicates := true
-
-	// Recursively extract time filters and validate predicates
-	e.extractTimeFiltersWithValidationRecursive(expr, &startTimeNs, &stopTimeNs, &onlyTimePredicates)
-
-	// Special case: if startTimeNs == stopTimeNs, treat it like an equality query
-	if startTimeNs != 0 && startTimeNs == stopTimeNs {
-		stopTimeNs = 0
-	}
-
-	return startTimeNs, stopTimeNs, onlyTimePredicates
-}
-
 // extractTimeFiltersRecursive recursively processes WHERE expressions to find time comparisons
 func (e *SQLEngine) extractTimeFiltersRecursive(expr ExprNode, startTimeNs, stopTimeNs *int64) {
 	switch exprType := expr.(type) {
@@ -2211,39 +2194,6 @@ func (e *SQLEngine) extractTimeFiltersRecursive(expr ExprNode, startTimeNs, stop
 	case *ParenExpr:
 		// Unwrap parentheses and continue
 		e.extractTimeFiltersRecursive(exprType.Expr, startTimeNs, stopTimeNs)
-	}
-}
-
-// extractTimeFiltersWithValidationRecursive recursively processes WHERE expressions to find time comparisons and validate predicates
-func (e *SQLEngine) extractTimeFiltersWithValidationRecursive(expr ExprNode, startTimeNs, stopTimeNs *int64, onlyTimePredicates *bool) {
-	switch exprType := expr.(type) {
-	case *ComparisonExpr:
-		// Check if this is a time-based comparison
-		leftCol := e.getColumnName(exprType.Left)
-		rightCol := e.getColumnName(exprType.Right)
-
-		isTimeComparison := e.isTimestampColumn(leftCol) || e.isTimestampColumn(rightCol)
-		if isTimeComparison {
-			// Extract time filter from this comparison
-			e.extractTimeFromComparison(exprType, startTimeNs, stopTimeNs)
-		} else {
-			// Non-time predicate found - fast path is not safe
-			*onlyTimePredicates = false
-		}
-	case *AndExpr:
-		// For AND expressions, both sides must be time-only for fast path to be safe
-		e.extractTimeFiltersWithValidationRecursive(exprType.Left, startTimeNs, stopTimeNs, onlyTimePredicates)
-		e.extractTimeFiltersWithValidationRecursive(exprType.Right, startTimeNs, stopTimeNs, onlyTimePredicates)
-	case *OrExpr:
-		// OR expressions are complex and not supported in fast path
-		*onlyTimePredicates = false
-		return
-	case *ParenExpr:
-		// Unwrap parentheses and continue
-		e.extractTimeFiltersWithValidationRecursive(exprType.Expr, startTimeNs, stopTimeNs, onlyTimePredicates)
-	default:
-		// Unknown expression type - not safe for fast path
-		*onlyTimePredicates = false
 	}
 }
 
@@ -2289,8 +2239,9 @@ func (e *SQLEngine) extractTimeFromComparison(comp *ComparisonExpr, startTimeNs,
 			*startTimeNs = timeValue
 		}
 	case GreaterEqualStr: // timestamp >= value
-		if *startTimeNs == 0 || timeValue >= *startTimeNs {
-			*startTimeNs = timeValue
+		// the scan starts after its start time, so start just before the bound
+		if timeValue != math.MinInt64 && (*startTimeNs == 0 || timeValue-1 > *startTimeNs) {
+			*startTimeNs = timeValue - 1
 		}
 	case LessThanStr: // timestamp < value
 		if *stopTimeNs == 0 || timeValue < *stopTimeNs {
@@ -2963,6 +2914,8 @@ func (e *SQLEngine) isValueNull(value *schema_pb.Value) bool {
 	case *schema_pb.Value_BytesValue:
 		// Bytes could be null if empty, but for now treat as not null
 		return false
+	case *schema_pb.Value_RecordValue, *schema_pb.Value_ListValue:
+		return false // a union's value, a nested record or a list
 	case *schema_pb.Value_TimestampValue:
 		// Check if timestamp is zero/uninitialized
 		return kind.TimestampValue == nil
@@ -3129,6 +3082,11 @@ func (e *SQLEngine) evaluateFunctionExpressionForComparison(expr *FuncExpr) (int
 func (e *SQLEngine) evaluateComparison(fieldValue *schema_pb.Value, operator string, compareValue interface{}) bool {
 	// This is a simplified implementation
 	// A full implementation would handle type coercion and all comparison operators
+
+	// bytes, such as _key, compare as the text they hold
+	if b, ok := fieldValue.GetKind().(*schema_pb.Value_BytesValue); ok {
+		fieldValue = &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: string(b.BytesValue)}}
+	}
 
 	switch operator {
 	case "=":
@@ -3429,13 +3387,33 @@ func (e *SQLEngine) valueLike(fieldValue *schema_pb.Value, compareValue interfac
 	}
 
 	// Convert SQL LIKE pattern to Go regex pattern
-	// % matches any sequence of characters (.*), _ matches single character (.)
-	regexPattern := strings.ReplaceAll(pattern, "%", ".*")
-	regexPattern = strings.ReplaceAll(regexPattern, "_", ".")
-	regexPattern = "^" + regexPattern + "$" // Anchor to match entire string
+	// % matches any sequence of characters (.*), _ matches single character (.), line breaks included,
+	// a backslash makes the next character literal, as in PostgreSQL, and every other character stands for itself
+	var regexPattern strings.Builder
+	regexPattern.WriteString("(?s)^")
+	escaped := false
+	for _, r := range pattern {
+		switch {
+		case escaped:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%':
+			regexPattern.WriteString(".*")
+		case r == '_':
+			regexPattern.WriteString(".")
+		default:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	if escaped {
+		regexPattern.WriteString(`\\`)
+	}
+	regexPattern.WriteString("$")
 
 	// Compile and match regex
-	regex, err := regexp.Compile(regexPattern)
+	regex, err := regexp.Compile(regexPattern.String())
 	if err != nil {
 		return false // Invalid pattern
 	}
@@ -3951,7 +3929,7 @@ func (e *SQLEngine) computeFileMinMax(filerClient filer_pb.FilerClient, filePath
 			}
 		}
 
-		if columnValue == nil {
+		if e.isNullValue(columnValue) {
 			return nil // Skip this record
 		}
 

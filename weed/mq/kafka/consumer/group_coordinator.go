@@ -78,6 +78,8 @@ type GroupMember struct {
 	RebalanceTimeout int32                 // Rebalance timeout in milliseconds
 	Subscription     []string              // Subscribed topics
 	Assignment       []PartitionAssignment // Assigned partitions
+	SyncedAssignment []byte                // Assignment bytes as the leader sent them
+	SyncedGeneration int32                 // Generation SyncedAssignment was sent for
 	Metadata         []byte                // Protocol-specific metadata
 	Protocols        []MemberProtocol      // Offered protocols, the preferred first
 	State            MemberState           // Current member state
