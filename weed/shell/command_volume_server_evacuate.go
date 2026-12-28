@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/ec"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
@@ -375,16 +376,7 @@ func (c *commandVolumeServerEvacuate) planMoveAwayOneEcVolume(ecShardInfo *maste
 		if failed[ecShardOnServer{thisNode.Info.Id, ecShardInfo.Id, int(shardId)}] {
 			continue
 		}
-		// Sort by: 1) fewest shards of this volume, 2) most free EC slots
-		// This ensures we prefer nodes with capacity and balanced shard distribution
-		slices.SortFunc(otherNodes, func(a, b *EcNode) int {
-			aShards := a.LocalShardIdCount(ecShardInfo.Id)
-			bShards := b.LocalShardIdCount(ecShardInfo.Id)
-			if aShards != bShards {
-				return aShards - bShards // Prefer fewer shards
-			}
-			return b.FreeEcSlot - a.FreeEcSlot // Then prefer more free slots
-		})
+		sortByEcShardsOfVolume(otherNodes, ecShardInfo.Id)
 
 		shardPlanned := false
 		skippedNodes := 0
@@ -446,6 +438,31 @@ func (c *commandVolumeServerEvacuate) planMoveAwayOneEcVolume(ecShardInfo *maste
 	}
 
 	return planned, true
+}
+
+// sortByEcShardsOfVolume puts first the node where another shard of the volume
+// is best placed for the volume to survive the loss of a rack, a machine or the
+// node: those with the fewest shards of it, in this order. A machine that has
+// as many as the volume can lose comes after the others. Ties go to the node
+// with the most free EC slots.
+func sortByEcShardsOfVolume(nodes []*EcNode, vid uint32) {
+	rackOf := func(n *EcNode) string { return string(n.DC) + ":" + string(n.Rack) }
+	machineOf := func(n *EcNode) string {
+		return rackOf(n) + ":" + pb.NewServerAddressFromDataNode(n.Info).ToHost()
+	}
+	inRack, onMachine, onNode := make(map[string]int), make(map[string]int), make(map[*EcNode]int)
+	for _, n := range nodes {
+		onNode[n] = n.LocalShardIdCount(vid)
+		inRack[rackOf(n)] += onNode[n]
+		onMachine[machineOf(n)] += onNode[n]
+	}
+	slices.SortFunc(nodes, func(a, b *EcNode) int {
+		rackA, rackB, machineA, machineB := inRack[rackOf(a)], inRack[rackOf(b)], onMachine[machineOf(a)], onMachine[machineOf(b)]
+		return cmp.Or(
+			machineA/erasure_coding.ParityShardsCount-machineB/erasure_coding.ParityShardsCount,
+			rackA-rackB, machineA-machineB, onNode[a]-onNode[b],
+			b.FreeEcSlot-a.FreeEcSlot)
+	})
 }
 
 // unplanEcMove takes a failed move back out of the in-memory model: the shard is
