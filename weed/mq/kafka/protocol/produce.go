@@ -94,16 +94,24 @@ func (h *Handler) parseRecordSet(recordSetData []byte) (recordCount int32, total
 // ctx controls the publish timeout - if client cancels, produce operation is cancelled
 func (h *Handler) produceToSeaweedMQ(ctx context.Context, topic string, partition int32, records []struct{ Key, Value []byte }) (int64, error) {
 	messages := make([]*mq_pb.DataMessage, 0, len(records))
+	var schemas [][2]*schema.DecodedMessage
 	for _, kv := range records {
 		// a record can ask the schema registry
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		key, value, err := h.schemaBasedRecord(topic, kv.Key, kv.Value)
+		key, value, keySchema, valueSchema, err := h.schemaBasedRecord(topic, kv.Key, kv.Value)
 		if err != nil {
 			return 0, err
 		}
 		messages = append(messages, &mq_pb.DataMessage{Key: key, Value: value, TsNs: time.Now().UnixNano()})
+		if keySchema != nil || valueSchema != nil {
+			schemas = append(schemas, [2]*schema.DecodedMessage{keySchema, valueSchema})
+		}
+	}
+	// a refused batch leaves the topic's schemas as they were, and Fetch has them before a record is stored
+	for _, s := range schemas {
+		h.storeRecordSchemas(topic, s[0], s[1])
 	}
 	return h.seaweedMQHandler.ProduceRecords(ctx, topic, partition, messages)
 }
@@ -686,24 +694,25 @@ func (h *Handler) isSystemTopic(topicName string) bool {
 }
 
 // schemaBasedRecord returns the key and value to store for a record: a RecordValue for framed
-// ones, others as they came.
-func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]byte, []byte, error) {
+// ones, others as they came. It also returns the decoded framed key and value, whose schemas
+// storeRecordSchemas records.
+func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]byte, []byte, *schema.DecodedMessage, *schema.DecodedMessage, error) {
 
 	// System topics should always bypass schema processing and be stored as-is
 	if h.isSystemTopic(topic) {
-		return key, value, nil
+		return key, value, nil, nil, nil
 	}
 
 	// If schema management is not enabled, fall back to raw message handling
 	isEnabled := h.IsSchemaEnabled()
 	if !isEnabled {
-		return key, value, nil
+		return key, value, nil, nil, nil
 	}
 
 	// A value that is not framed, a tombstone included, is stored as it came, and so is its key: a
 	// RecordValue holds the fields of a framed value, and would drop a plain value
 	if !h.schemaManager.IsSchematized(value) {
-		return key, value, nil
+		return key, value, nil, nil, nil
 	}
 
 	var keyDecodedMsg *schema.DecodedMessage
@@ -719,7 +728,7 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 			if err != nil && !errors.Is(err, schema.ErrNotRecord) {
 				// Add delay before returning schema decoding error to prevent overloading
 				time.Sleep(100 * time.Millisecond)
-				return nil, nil, fmt.Errorf("failed to decode schematized key: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("failed to decode schematized key: %w", err)
 			}
 		}
 	}
@@ -734,7 +743,7 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 				// If message has schema ID (magic byte 0x00), decoding MUST succeed
 				// Do not fall back to raw storage - this would corrupt the data model
 				time.Sleep(100 * time.Millisecond)
-				return nil, nil, fmt.Errorf("message has schema ID but decoding failed (schema registry may be unavailable): %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("message has schema ID but decoding failed (schema registry may be unavailable): %w", err)
 			}
 		}
 	}
@@ -742,20 +751,7 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 	// If neither key nor value is schematized, fall back to raw message handling
 	// This is OK for non-schematized messages (no magic byte 0x00)
 	if keyDecodedMsg == nil && valueDecodedMsg == nil {
-		return key, value, nil
-	}
-
-	// Process key schema if present
-	if keyDecodedMsg != nil {
-		// Store key schema information in memory cache for fetch path performance
-		if !h.hasTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat) {
-			err := h.storeTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat)
-			if err != nil {
-			}
-
-			// Schedule key schema registration in background (leader-only, non-blocking)
-			h.scheduleKeySchemaRegistration(topic, keyDecodedMsg.RecordType)
-		}
+		return key, value, nil, nil, nil
 	}
 
 	// Process value schema if present and create combined RecordValue with key fields
@@ -768,20 +764,7 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		var err error
 		recordValueBytes, err = proto.Marshal(combinedRecordValue)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal combined RecordValue: %w", err)
-		}
-
-		// Store value schema information in memory cache for fetch path performance
-		// Only store if not already cached to avoid mutex contention on hot path
-		hasConfig := h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
-		if !hasConfig {
-			err = h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
-			if err != nil {
-				// Log error but don't fail the produce
-			}
-
-			// Schedule value schema registration in background (leader-only, non-blocking)
-			h.scheduleSchemaRegistration(topic, valueDecodedMsg.RecordType)
+			return nil, nil, nil, nil, fmt.Errorf("failed to marshal combined RecordValue: %w", err)
 		}
 	} else if keyDecodedMsg != nil {
 		// If only key is schematized, create RecordValue with just key fields
@@ -790,7 +773,7 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		var err error
 		recordValueBytes, err = proto.Marshal(combinedRecordValue)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal key-only RecordValue: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to marshal key-only RecordValue: %w", err)
 		}
 	} else {
 		// If value is not schematized, use raw value
@@ -801,7 +784,21 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 	// the stored bytes. The value is the DECODED RecordValue (not the original Confluent Wire Format).
 	// This enables SQL queries to work properly. Kafka consumers will receive the RecordValue
 	// which can be re-encoded to Confluent Wire Format during fetch if needed
-	return key, recordValueBytes, nil
+	return key, recordValueBytes, keyDecodedMsg, valueDecodedMsg, nil
+}
+
+// storeRecordSchemas records the schemas of a framed key and value for Fetch, and registers them
+// with the brokers once.
+func (h *Handler) storeRecordSchemas(topic string, keyDecodedMsg, valueDecodedMsg *schema.DecodedMessage) {
+	// Only store if not already cached to avoid mutex contention on hot path
+	if keyDecodedMsg != nil && !h.hasTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat) {
+		h.storeTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat)
+		h.scheduleKeySchemaRegistration(topic, keyDecodedMsg.RecordType)
+	}
+	if valueDecodedMsg != nil && !h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat) {
+		h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
+		h.scheduleSchemaRegistration(topic, valueDecodedMsg.RecordType)
+	}
 }
 
 // hasTopicSchemaConfig checks if schema config already exists (read-only, fast path)

@@ -184,3 +184,42 @@ func TestProduceStoresNothingOfARefusedBatch(t *testing.T) {
 		t.Fatalf("stored %q of the refused batch", stored.values)
 	}
 }
+
+// Nor does a refused batch change the schema Fetch frames the topic's stored values with.
+func TestProduceKeepsTheTopicSchemaOfARefusedBatch(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&storingHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	h.storeTopicSchemaConfig("events", 1, schema.FormatAvro)
+
+	ofSchema2 := []byte{0, 0, 0, 0, 2, 2, 'a'}
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{
+		{nil, ofSchema2}, {nil, []byte{0, 0, 0, 0, 9, 1}},
+	}); err == nil {
+		t.Fatal("a value of an unknown schema was accepted")
+	}
+	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 1 {
+		t.Fatalf("topic schema %+v (%v) after a refused batch, want ID 1", config, err)
+	}
+
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{nil, ofSchema2}}); err != nil {
+		t.Fatal(err)
+	}
+	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 2 {
+		t.Fatalf("topic schema %+v (%v) after a stored batch, want ID 2", config, err)
+	}
+}
