@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -84,14 +83,20 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	// Only the legacy filename= marker identifies a chunk list. The decoded
 	// output name may be empty or come from filename* instead.
 	_, legacyName, _ := strings.Cut(header.Get("Content-Disposition"), "filename=")
-	isFileList := strings.HasSuffix(strings.Trim(legacyName, `"`), "-list")
+	legacyBase := filepath.Base(strings.Trim(legacyName, `"`))
+	isFileList := strings.HasSuffix(legacyBase, "-list")
 	if isFileList {
 		filename = strings.TrimSuffix(filename, "-list")
 	}
 	if !filepath.IsLocal(filename) || filename == "." {
 		filename = fileId
 	}
-	f, err := os.OpenFile(path.Join(saveDir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	root, err := os.OpenRoot(filepath.Clean(saveDir))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
 	if err != nil {
 		return err
 	}

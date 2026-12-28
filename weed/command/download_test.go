@@ -146,7 +146,7 @@ func TestDownloadFileInSaveDir(t *testing.T) {
 		{name: "plain name", fid: "54,01deadbeef", served: "photo.jpg", saveAs: "photo.jpg"},
 		{name: "UTF-8", fid: "55,01deadbeef", served: "日报.txt", saveAs: "日报.txt"},
 		{name: "UTF-8 with list suffix", fid: "56,01deadbeef", served: "日报-list", saveAs: "日报-list"},
-		{name: "legacy list with path", fid: "57,01deadbeef", served: "dir/report-list", saveAs: "57,01deadbeef", list: true},
+		{name: "legacy list with path", fid: "57,01deadbeef", served: "dir/report-list/", saveAs: "57,01deadbeef", list: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vid, _, _ := strings.Cut(tc.fid, ",")
