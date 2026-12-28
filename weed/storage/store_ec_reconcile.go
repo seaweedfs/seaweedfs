@@ -121,6 +121,9 @@ func (s *Store) reconcileEcShardsAcrossDisks(only ...needle.VolumeId) {
 func (s *Store) findEcxIdxDirForVolume(collection string, vid needle.VolumeId) (string, bool) {
 	seen := map[string]bool{}
 	for _, loc := range s.Locations {
+		if loc.IsUnavailable() {
+			continue
+		}
 		for _, scan := range []string{loc.IdxDirectory, loc.Directory} {
 			if scan == "" || seen[scan] {
 				continue

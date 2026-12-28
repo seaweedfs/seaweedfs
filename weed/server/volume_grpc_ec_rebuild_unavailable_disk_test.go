@@ -16,6 +16,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // The shard of a failing disk is rebuilt and served from another disk of the
@@ -71,4 +73,21 @@ func TestVolumeEcShardsRebuild_LeavesOutAnUnavailableDisk(t *testing.T) {
 	_, err = shard.ReadAt(buf, 0)
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(original, buf))
+
+	// The only index is on the failing disk: nothing can be rebuilt, which must
+	// not pass for nothing to rebuild.
+	require.NoError(t, os.Remove(onWorking+".ecx"))
+	_, err = vs.VolumeEcShardsRebuild(context.Background(), &volume_server_pb.VolumeEcShardsRebuildRequest{
+		VolumeId:   uint32(vid),
+		Collection: collection,
+	})
+	require.ErrorContains(t, err, failing)
+
+	// nor does the failing disk take a shard when the caller names it
+	store.Locations[0], store.Locations[1] = store.Locations[1], store.Locations[0]
+	vs.AllowUntrustedRemoteEndpoints = true
+	_, err = vs.VolumeEcShardsCopy(context.Background(), &volume_server_pb.VolumeEcShardsCopyRequest{
+		VolumeId: uint32(vid), Collection: collection, ShardIds: []uint32{1}, DiskId: 1, SourceDataNode: "127.0.0.1:1.1",
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
 }

@@ -240,9 +240,11 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	var rebuildLocation *storage.DiskLocation
 	var rebuildShardCount int
 	var otherLocationsWithShards []*storage.DiskLocation
+	var unavailable []string
 
 	for _, location := range vs.store.Locations {
 		if location.IsUnavailable() {
+			unavailable = append(unavailable, location.Directory)
 			continue
 		}
 		_, _, existingShardCount, err := checkEcVolumeStatus(baseFileName, location)
@@ -273,6 +275,9 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	}
 
 	if rebuildLocation == nil {
+		if len(unavailable) > 0 {
+			return nil, fmt.Errorf("no index of ec volume %d on a disk that works, unavailable: %s", req.VolumeId, strings.Join(unavailable, ", "))
+		}
 		return &volume_server_pb.VolumeEcShardsRebuildResponse{}, nil
 	}
 
@@ -473,6 +478,9 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 		location = vs.store.Locations[req.DiskId]
 		if req.DiskType != "" && location.DiskType != types.ToDiskType(req.DiskType) {
 			return nil, status.Errorf(codes.InvalidArgument, "disk %d is %s, not the requested disk type %s", req.DiskId, location.DiskType.ReadableString(), req.DiskType)
+		}
+		if location.IsUnavailable() {
+			return nil, status.Errorf(codes.ResourceExhausted, "no space left on disk %d, which is unavailable", req.DiskId)
 		}
 		glog.V(1).Infof("Using disk %d for EC shard copy: %s", req.DiskId, location.Directory)
 	} else {

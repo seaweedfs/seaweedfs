@@ -76,6 +76,9 @@ func TestMountEcShardsPassesOverAnUnavailableDisk(t *testing.T) {
 	}
 	failing.isDiskUnavailable.Store(true)
 
+	if dir, _ := store.findEcxIdxDirForVolume("", vid); dir != working.Directory {
+		t.Errorf("index taken from %q, want the working disk", dir)
+	}
 	if err := store.MountEcShards("", vid, 1, ""); err != nil {
 		t.Fatalf("mount from the working disk: %v", err)
 	}
