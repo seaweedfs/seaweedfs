@@ -1292,8 +1292,8 @@ func TestObjectTransactionConditionPreferAltWithoutAPointer(t *testing.T) {
 				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("nulletag")},
 			}
 		}
-		fs, _ := newTxnTestServer(t, seed)
-		_, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		fs, store := newTxnTestServer(t, seed)
+		resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
 			LockKey:            "/buckets/bkt/obj",
 			ConditionAltKey:    "/buckets/bkt/obj.versions",
 			ConditionPreferAlt: true,
@@ -1306,8 +1306,12 @@ func TestObjectTransactionConditionPreferAltWithoutAPointer(t *testing.T) {
 				Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 9}},
 			}},
 		})
-		if hasNull != (err == nil) {
-			t.Errorf("null object %t: err = %v", hasNull, err)
+		stored := store.entries["/buckets/bkt/obj"]
+		switch {
+		case hasNull && (err != nil || resp.Error != "" || resp.ErrorCode != filer_pb.FilerError_OK || len(stored.Extended) != 0):
+			t.Errorf("with a null object: resp = %v, err = %v, stored %+v, want it replaced", resp, err, stored)
+		case !hasNull && (err == nil || stored != nil):
+			t.Errorf("without a null object: resp = %v, err = %v, stored %+v, want an error", resp, err, stored)
 		}
 	}
 }
