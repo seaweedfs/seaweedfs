@@ -498,6 +498,8 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 // A replayed event's legal hold that the source released since still reaches
 // the copy, as it would have had the sink run in time: the live version brings
 // the rest of the metadata, and a copy with a pending remote rename only the lock.
+// Another live version with the same bytes, as filer.backup -s3.flattenVersions
+// writes over the key, does not take the event's hold.
 func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
 	now := time.Now().Unix()
 	tagged := func(fileId, sourceFileId, tag, hold string, commitTsNs int64) *filer_pb.Entry {
@@ -509,32 +511,52 @@ func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
 		e.CommitTsNs = commitTsNs
 		return e
 	}
-	for _, pending := range []bool{false, true} {
-		existing := tagged(copiedChunk, sourceChunk, "1", "", 0)
-		wantTag := "3"
-		if pending {
-			existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
-			wantTag = "1"
-		}
-		replayed := tagged(sourceChunk, "", "2", s3_constants.LegalHoldOn, 100)
-		live := tagged(sourceChunk, "", "3", s3_constants.LegalHoldOff, 200)
-		fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{entry: live})
-		if err := fs.CreateEntry("/buckets/b/o.versions/v_1", replayed, nil); err != nil {
-			t.Fatalf("pending %v: CreateEntry: %v", pending, err)
-		}
-		updated := dst.lastUpdate.Load()
-		if dst.creates.Load() != 0 || dst.updates.Load() != 1 || updated == nil {
-			t.Fatalf("pending %v: want one metadata update: creates %d updates %d", pending, dst.creates.Load(), dst.updates.Load())
-		}
-		if hold := string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]); hold != s3_constants.LegalHoldOn {
-			t.Fatalf("pending %v: legal hold %q, want the event's", pending, hold)
-		}
-		if tag := string(updated.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"t"]); tag != wantTag {
-			t.Fatalf("pending %v: tag %q, want %q", pending, tag, wantTag)
-		}
-		if marker := string(updated.GetExtended()[filer.ExtRemoteRenameSourceKey]); (marker != "") != pending {
-			t.Fatalf("pending %v: remote rename marker %q", pending, marker)
-		}
+	sameVersion := func(e *filer_pb.Entry) *filer_pb.Entry { return e }
+	otherVersion := func(e *filer_pb.Entry) *filer_pb.Entry {
+		e.Extended[s3_constants.ExtVersionIdKey] = []byte("2")
+		return e
+	}
+	for _, tt := range []struct {
+		name                        string
+		pending                     bool
+		live                        func(*filer_pb.Entry) *filer_pb.Entry
+		wantHold, wantTag, wantVers string
+	}{
+		{"the live version", false, sameVersion, s3_constants.LegalHoldOn, "3", "1"},
+		{"the live version, remote rename pending", true, sameVersion, s3_constants.LegalHoldOn, "1", "1"},
+		{"another version with the same bytes", false, otherVersion, s3_constants.LegalHoldOff, "3", "2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			existing := tagged(copiedChunk, sourceChunk, "1", "", 0)
+			if tt.pending {
+				existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
+			}
+			replayed := tagged(sourceChunk, "", "2", s3_constants.LegalHoldOn, 100)
+			live := tt.live(tagged(sourceChunk, "", "3", s3_constants.LegalHoldOff, 200))
+			fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{entry: live})
+			if err := fs.CreateEntry("/buckets/b/o", replayed, nil); err != nil {
+				t.Fatalf("CreateEntry: %v", err)
+			}
+			updated := dst.lastUpdate.Load()
+			if dst.creates.Load() != 0 || dst.updates.Load() != 1 || updated == nil {
+				t.Fatalf("want one metadata update: creates %d updates %d", dst.creates.Load(), dst.updates.Load())
+			}
+			if hold := string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]); hold != tt.wantHold {
+				t.Fatalf("legal hold %q, want %q", hold, tt.wantHold)
+			}
+			if tag := string(updated.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"t"]); tag != tt.wantTag {
+				t.Fatalf("tag %q, want %q", tag, tt.wantTag)
+			}
+			if version := string(updated.GetExtended()[s3_constants.ExtVersionIdKey]); version != tt.wantVers {
+				t.Fatalf("version %q, want %q", version, tt.wantVers)
+			}
+			if c := updated.GetChunks(); len(c) != 1 || c[0].GetFileIdString() != copiedChunk {
+				t.Fatalf("the copy must keep its chunk, got %v", c)
+			}
+			if marker := string(updated.GetExtended()[filer.ExtRemoteRenameSourceKey]); (marker != "") != tt.pending {
+				t.Fatalf("remote rename marker %q", marker)
+			}
+		})
 	}
 }
 
