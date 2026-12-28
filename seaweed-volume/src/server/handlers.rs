@@ -1524,6 +1524,30 @@ fn build_proxy_request_info(
     })
 }
 
+/// Answers a failed read 404, like Go's `NotFound`.
+fn read_not_found() -> Response {
+    metrics::FILE_READ_FAILURES.inc();
+    metrics::HANDLER_COUNTER
+        .with_label_values(&[metrics::ERROR_GET_NOT_FOUND])
+        .inc();
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// The 404 for a needle or a volume that is not here.
+fn read_invalid_needle() -> Response {
+    metrics::FILE_READ_INVALID_NEEDLES.inc();
+    read_not_found()
+}
+
+/// Answers a failed read 500, like Go's `InternalError`.
+fn read_internal_error(body: impl IntoResponse) -> Response {
+    metrics::FILE_READ_FAILURES.inc();
+    metrics::HANDLER_COUNTER
+        .with_label_values(&[metrics::ERROR_GET_INTERNAL])
+        .inc();
+    (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+}
+
 /// Handle proxy or redirect for a non-local volume read.
 async fn proxy_or_redirect_to_target(
     state: &VolumeServerState,
@@ -1543,14 +1567,14 @@ async fn proxy_or_redirect_to_target(
             tracing::warn!("volume lookup failed for {}: {}", vid.0, e);
             // Go: master lookup failure is 500 in proxy mode, 404 for redirect
             return match state.read_mode {
-                ReadMode::Proxy => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                _ => StatusCode::NOT_FOUND.into_response(),
+                ReadMode::Proxy => read_internal_error(()),
+                _ => read_invalid_needle(),
             };
         }
     };
 
     if locations.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
+        return read_invalid_needle();
     }
 
     // Filter out self, then shuffle remaining
@@ -1559,8 +1583,10 @@ async fn proxy_or_redirect_to_target(
         .filter(|loc| !loc.url.contains(&state.self_url))
         .collect();
 
+    let count = |kind| metrics::HANDLER_COUNTER.with_label_values(&[kind]).inc();
     if candidates.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
+        count(metrics::EMPTY_READ_PROXY_LOC);
+        return read_invalid_needle();
     }
 
     // Shuffle for load balancing
@@ -1573,9 +1599,15 @@ async fn proxy_or_redirect_to_target(
     let target = candidates[0];
 
     match state.read_mode {
-        ReadMode::Proxy => proxy_request(state, &info, target).await,
-        ReadMode::Redirect => redirect_request(&info, target, &state.outgoing_http_scheme),
-        ReadMode::Local => StatusCode::NOT_FOUND.into_response(),
+        ReadMode::Proxy => {
+            count(metrics::READ_PROXY_REQ);
+            proxy_request(state, &info, target).await
+        }
+        ReadMode::Redirect => {
+            count(metrics::READ_REDIRECT_REQ);
+            redirect_request(&info, target, &state.outgoing_http_scheme)
+        }
+        ReadMode::Local => read_invalid_needle(),
     }
 }
 
@@ -1639,7 +1671,7 @@ async fn proxy_request(
         Ok(url) => url,
         Err(e) => {
             tracing::warn!("proxy target url {} invalid: {}", raw_target, e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return read_internal_error(());
         }
     };
 
@@ -1665,7 +1697,10 @@ async fn proxy_request(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("proxy request to {} failed: {}", target_url, e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            metrics::HANDLER_COUNTER
+                .with_label_values(&[metrics::FAILED_READ_PROXY_REQ])
+                .inc();
+            return read_internal_error(());
         }
     };
 
@@ -2134,12 +2169,12 @@ async fn proxy_missing_volume(
         || state.read_mode == ReadMode::Local
         || state.current_master().await.is_empty()
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return read_invalid_needle();
     }
 
     let info = match build_proxy_request_info(path, request_headers, &query_string, method) {
         Some(info) => info,
-        None => return StatusCode::NOT_FOUND.into_response(),
+        None => return read_invalid_needle(),
     };
 
     proxy_or_redirect_to_target(state, info, vid).await
@@ -2171,7 +2206,7 @@ async fn check_download_limit(
     let current = state.inflight_download_bytes.load(Ordering::Relaxed);
     if current > state.concurrent_download_limit {
         if method == Method::GET && !read_cookie_matches(state, uri).await {
-            return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+            return ControlFlow::Break(read_not_found());
         }
         metrics::HANDLER_COUNTER
             .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
@@ -2303,7 +2338,7 @@ async fn reserve_download(
         if !waited {
             waited = true;
             if !read_cookie_matches(state, uri).await {
-                return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+                return ControlFlow::Break(read_not_found());
             }
             metrics::HANDLER_COUNTER
                 .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
@@ -2386,35 +2421,22 @@ async fn read_ec_shard_needle(
     // The distributed read does a local-first pass in its Snapshot phase, so
     // calling it directly covers both the all-local fast case and the
     // peer-fetch + reconstruct case without reading local intervals twice.
-    let n = match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, needle_id)
-        .await
-    {
-        Ok(Some(ec_needle)) => ec_needle,
-        Ok(None) => {
-            metrics::HANDLER_COUNTER
-                .with_label_values(&[metrics::ERROR_GET_NOT_FOUND])
-                .inc();
-            return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+    let read = crate::server::store_ec::read_ec_shard_needle_or_miss(state, vid, needle_id).await;
+    let n = match read {
+        Ok(Ok(ec_needle)) => ec_needle,
+        Ok(Err(crate::server::store_ec::EcMiss::Deleted)) => {
+            return ControlFlow::Break(read_not_found());
         }
-        Err(e) => {
-            let kind = if e.kind() == std::io::ErrorKind::NotFound {
-                metrics::ERROR_GET_NOT_FOUND
-            } else {
-                metrics::ERROR_GET_INTERNAL
-            };
-            metrics::HANDLER_COUNTER.with_label_values(&[kind]).inc();
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
-            }
-            return ControlFlow::Break(
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("ec read: {}", e)).into_response(),
-            );
+        Ok(Err(_)) => return ControlFlow::Break(read_invalid_needle()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ControlFlow::Break(read_invalid_needle());
         }
+        Err(e) => return ControlFlow::Break(read_internal_error(format!("ec read: {}", e))),
     };
 
     // Validate cookie (matches Go behavior after ReadEcShardNeedle)
     if n.cookie != cookie {
-        return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+        return ControlFlow::Break(read_not_found());
     }
     ControlFlow::Continue(ReadPlan {
         needle: n,
@@ -2458,40 +2480,15 @@ async fn read_volume_needle(
     let (n, stream_info) = match read {
         Ok(Ok(Some(found))) => found,
         // Cookie mismatch
-        Ok(Ok(None)) => return ControlFlow::Break(StatusCode::NOT_FOUND.into_response()),
-        Ok(Err(
-            crate::storage::volume::VolumeError::NotFound
-            | crate::storage::volume::VolumeError::Deleted,
-        )) => {
-            metrics::HANDLER_COUNTER
-                .with_label_values(&[metrics::ERROR_GET_NOT_FOUND])
-                .inc();
-            return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+        Ok(Ok(None)) => return ControlFlow::Break(read_not_found()),
+        Ok(Err(crate::storage::volume::VolumeError::NotFound)) => {
+            return ControlFlow::Break(read_invalid_needle());
         }
-        Ok(Err(e)) => {
-            metrics::HANDLER_COUNTER
-                .with_label_values(&[metrics::ERROR_GET_INTERNAL])
-                .inc();
-            return ControlFlow::Break(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("read error: {}", e),
-                )
-                    .into_response(),
-            );
+        Ok(Err(crate::storage::volume::VolumeError::Deleted)) => {
+            return ControlFlow::Break(read_not_found());
         }
-        Err(e) => {
-            metrics::HANDLER_COUNTER
-                .with_label_values(&[metrics::ERROR_GET_INTERNAL])
-                .inc();
-            return ControlFlow::Break(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("read error: {}", e),
-                )
-                    .into_response(),
-            );
-        }
+        Ok(Err(e)) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
+        Err(e) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
     };
 
     // Stream info is only returned for a reply served from the data file.
@@ -4008,11 +4005,7 @@ async fn store_upload(
     let (vid, needle_id, cookie) = match parse_url_path(&path) {
         Some(parsed) => parsed,
         None => {
-            return json_error_with_query(
-                StatusCode::BAD_REQUEST,
-                "invalid URL path",
-                Some(&query),
-            );
+            return write_failure(StatusCode::BAD_REQUEST, "invalid URL path", Some(&query));
         }
     };
 
@@ -4080,7 +4073,7 @@ async fn store_upload(
     // its PostHandler refuses one that is not the file id parsed above, so a
     // vid/fid path is no upload there and a Go replica could not commit it.
     if !comma_file_id_matches(&path, needle_id, cookie) {
-        return json_error_with_query(
+        return write_failure(
             StatusCode::BAD_REQUEST,
             format!("ambiguous file id in path {path}"),
             Some(&query),
@@ -4282,7 +4275,7 @@ async fn store_upload(
 
     // Validate multipart/form-data has a boundary
     if should_parse_multipart && !content_type_str.contains("boundary=") {
-        return json_error_with_query(
+        return write_failure(
             StatusCode::BAD_REQUEST,
             "no multipart boundary param in Content-Type",
             Some(&query),
@@ -4323,7 +4316,7 @@ async fn store_upload(
         } else {
             format!("read body: {}", e)
         };
-        json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query))
+        write_failure(StatusCode::BAD_REQUEST, msg, Some(&query))
     };
     // The data is read into a buffer that grows to the announced length but
     // not past it, as the upload limit charges the write that length.
@@ -4394,7 +4387,7 @@ async fn store_upload(
         let mut form_fields = std::collections::HashMap::new();
 
         let form_error = |e: String| {
-            json_error_with_query(
+            write_failure(
                 StatusCode::BAD_REQUEST,
                 format!("read form: {e}"),
                 Some(&query),
@@ -4559,7 +4552,7 @@ async fn store_upload(
 
     // Check file size limit (matches Go: "file over the limited %d bytes")
     if state.file_size_limit_bytes > 0 && body_data_raw.len() as i64 > state.file_size_limit_bytes {
-        return json_error_with_query(
+        return write_failure(
             StatusCode::BAD_REQUEST,
             format!(
                 "file over the limited {} bytes",
@@ -4586,7 +4579,7 @@ async fn store_upload(
         match maybe_decompress_gzip(&body_data_raw) {
             Ok(d) => Some(d),
             Err(GunzipError::TooLarge) => {
-                return json_error_with_query(
+                return write_failure(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "compressed object exceeds decompression limit",
                     Some(&query),
@@ -4613,7 +4606,7 @@ async fn store_upload(
     if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
         && expected_md5 != actual_md5
     {
-        return json_error_with_query(
+        return write_failure(
             StatusCode::BAD_REQUEST,
             format!(
                 "Content-MD5 did not match md5 of file data expected [{}] received [{}] size {}",
@@ -4626,7 +4619,7 @@ async fn store_upload(
     if let Some(expected_crc32c) = &content_crc32c
         && let Err(msg) = check_content_crc32c(expected_crc32c, uncompressed_data)
     {
-        return json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query));
+        return write_failure(StatusCode::BAD_REQUEST, msg, Some(&query));
     }
     drop(gunzipped);
 
@@ -4774,7 +4767,7 @@ async fn store_upload(
         ..Needle::default()
     };
     if let Err(e) = crate::storage::needle::needle::check_needle_data_size(&n) {
-        return json_error_with_query(StatusCode::BAD_REQUEST, e, Some(&query));
+        return write_failure(StatusCode::BAD_REQUEST, e, Some(&query));
     }
     n.set_has_last_modified_date();
     if is_chunk_manifest {
@@ -4872,7 +4865,7 @@ async fn store_upload(
             Ok(locations) => locations,
             Err(e) => {
                 tracing::error!("replicated write failed: {}", e);
-                return json_error_with_query(
+                return write_failure(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("replication failed: {}", e),
                     Some(&query),
@@ -5031,7 +5024,7 @@ async fn store_upload(
             StatusCode::INTERNAL_SERVER_ERROR
         };
         let mut response =
-            json_error_with_query(status, format!("replication failed: {}", e), Some(&query));
+            write_failure(status, format!("replication failed: {}", e), Some(&query));
         if e.overloaded {
             response
                 .headers_mut()
@@ -5084,7 +5077,7 @@ async fn store_upload(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
-            let mut response = json_error_with_query(status, format!("{}", e), Some(&query));
+            let mut response = write_failure(status, format!("{}", e), Some(&query));
             // Replication or a failed append can leave another copy written.
             if read_only && refused_before_append && !fsync && !needs_replication && !is_replicate {
                 response.headers_mut().insert(
@@ -5100,6 +5093,12 @@ async fn store_upload(
     // carrying the body keeps the bytes charged until it is done.
     drop(upload_charge);
     resp
+}
+
+/// The error of a failed write or delete, which counts as one.
+fn write_failure(status: StatusCode, message: impl Into<String>, query: Option<&str>) -> Response {
+    metrics::FILE_WRITE_FAILURES.inc();
+    json_error_with_query(status, message, query)
 }
 
 /// The 503 for a client write to a volume whose replica is behind: nothing was
@@ -5120,7 +5119,7 @@ fn replica_queue_refused(
         wait.as_secs_f64()
     );
     tracing::debug!("refuse write to volume {}: {}", vid.0, message);
-    let mut response = json_error_with_query(StatusCode::SERVICE_UNAVAILABLE, message, Some(query));
+    let mut response = write_failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(query));
     response.headers_mut().insert(
         header::RETRY_AFTER,
         header::HeaderValue::from(upload_pace::retry_after_seconds(wait)),
@@ -5238,7 +5237,7 @@ async fn delete_manifest_chunks(
         match maybe_decompress_gzip(&n.data) {
             Ok(d) => d,
             Err(GunzipError::TooLarge) => {
-                return Err(json_error_with_query(
+                return Err(write_failure(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "compressed manifest exceeds decompression limit",
                     Some(del_query),
@@ -5253,7 +5252,7 @@ async fn delete_manifest_chunks(
     let manifest = match serde_json::from_slice::<ChunkManifest>(&manifest_data) {
         Ok(manifest) => manifest,
         Err(e) => {
-            return Err(json_error_with_query(
+            return Err(write_failure(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Load chunks manifest error: {}", e),
                 Some(del_query),
@@ -5267,7 +5266,7 @@ async fn delete_manifest_chunks(
         .map(|chunk| chunk.fid.clone())
         .collect();
     if let Err(e) = batch_delete_file_ids(state, &child_fids).await {
-        return Err(json_error_with_query(
+        return Err(write_failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Delete chunks error: {}", e),
             Some(del_query),
@@ -5376,7 +5375,7 @@ pub async fn delete_handler(
                             );
                         }
                         Err(e) => {
-                            return json_error_with_query(
+                            return write_failure(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 format!("Deletion Failed: {}", e),
                                 Some(&del_query),
@@ -5413,7 +5412,7 @@ pub async fn delete_handler(
                     );
                 }
                 Err(e) => {
-                    return json_error_with_query(
+                    return write_failure(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Deletion Failed: {}", e),
                         Some(&del_query),
@@ -5463,7 +5462,7 @@ pub async fn delete_handler(
     let (replica_headers, replica_query) = delete_forward(&headers, &del_query, token.as_deref());
     let replication_failed = |e: String| {
         tracing::error!("replicated delete failed: {}", e);
-        json_error_with_query(
+        write_failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("replication failed: {}", e),
             Some(&del_query),
@@ -5523,7 +5522,7 @@ pub async fn delete_handler(
                     crate::storage::volume::VolumeError::NotFound
                         | crate::storage::volume::VolumeError::Deleted
                 ) {
-                    return json_error_with_query(
+                    return write_failure(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Deletion Failed: {}", e),
                         Some(&del_query),
@@ -5667,7 +5666,7 @@ pub async fn delete_handler(
             let result = DeleteResult { size: 0 };
             json_response_with_params(StatusCode::NOT_FOUND, &result, Some(&del_params))
         }
-        Err(e) => json_error_with_query(
+        Err(e) => write_failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Deletion Failed: {}", e),
             Some(&del_query),
@@ -12235,6 +12234,43 @@ pub(crate) mod tests {
         let missing = format!("/1,{:x}{:08x}", ID + 1, TEST_COOKIE);
         let (status, _, _) = send_read(&state, Method::GET, &missing, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Tests run in parallel, so a counter can only be checked to have moved.
+    #[tokio::test]
+    async fn test_failed_requests_are_counted() {
+        use tower::ServiceExt;
+        const ID: u64 = 0x6e7a_0501;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        put_test_needle(&state, ID, b"data");
+        let failed = &*metrics::FILE_READ_FAILURES;
+        let invalid = &*metrics::FILE_READ_INVALID_NEEDLES;
+        let writes = &*metrics::FILE_WRITE_FAILURES;
+        for (method, vid, id, cookie, status, counters) in [
+            ("GET", 1, ID, TEST_COOKIE ^ 1, 404, vec![failed]),
+            // a needle and a volume that are not here
+            ("GET", 1, ID + 1, TEST_COOKIE, 404, vec![failed, invalid]),
+            ("GET", 9, ID, TEST_COOKIE, 404, vec![failed, invalid]),
+            // the body does not have this digest
+            ("POST", 1, ID + 2, TEST_COOKIE, 400, vec![writes]),
+        ] {
+            let before: Vec<u64> = counters.iter().map(|counter| counter.get()).collect();
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/{vid},{id:x}{cookie:08x}"))
+                .header("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")
+                .body(Body::from("body"))
+                .unwrap();
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status, "{method} {vid},{id:x}");
+            for (counter, before) in counters.iter().zip(before) {
+                assert!(counter.get() > before, "{method} {vid},{id:x}: {counter:?}");
+            }
+        }
     }
 
     #[tokio::test]

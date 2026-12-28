@@ -3171,13 +3171,13 @@ impl VolumeServer for VolumeGrpcService {
         let offset = req.offset;
         let size = Size(req.size);
         if let Err(msg) = crate::storage::needle::needle::validate_wire_size(size) {
-            return Err(Status::invalid_argument(msg));
+            return Err(failed_read(Status::invalid_argument(msg)));
         }
 
         let store = self.store_read();
-        let (_, vol) = store
-            .find_volume(vid)
-            .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
+        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+            failed_read(Status::not_found(format!("not found volume id {}", vid)))
+        })?;
 
         // Framing: request `size` is body size, but read_needle_blob returns
         // GetActualSize bytes + protobuf tag/len, so body==1<<30 always exceeds
@@ -3190,17 +3190,17 @@ impl VolumeServer for VolumeGrpcService {
         // is rejected before paying for the disk read.
         let actual = crate::storage::needle::needle::get_actual_size(size, vol.version()) as u64;
         if actual + 6 > crate::server::grpc_client::GRPC_MAX_MESSAGE_SIZE as u64 {
-            return Err(Status::invalid_argument(format!(
+            return Err(failed_read(Status::invalid_argument(format!(
                 "needle blob size {} exceeds transport limit",
                 actual
-            )));
+            ))));
         }
 
         let blob = vol.read_needle_blob(offset, size).map_err(|e| {
-            Status::internal(format!(
+            failed_read(Status::internal(format!(
                 "read needle blob offset {} size {}: {}",
                 offset, size.0, e
-            ))
+            )))
         })?;
 
         Ok(Response::new(volume_server_pb::ReadNeedleBlobResponse {
@@ -3218,10 +3218,10 @@ impl VolumeServer for VolumeGrpcService {
 
         let store = self.state.store.read().unwrap();
         let (_, vol) = store.find_volume(vid).ok_or_else(|| {
-            Status::not_found(format!(
+            failed_read(Status::not_found(format!(
                 "not found volume id {} and read needle metadata at ec shards is not supported",
                 vid
-            ))
+            )))
         })?;
 
         let offset = req.offset;
@@ -3233,7 +3233,7 @@ impl VolumeServer for VolumeGrpcService {
             ..Needle::default()
         };
         vol.read_needle_meta_at(&mut n, offset, size)
-            .map_err(|e| Status::internal(format!("read needle meta: {}", e)))?;
+            .map_err(|e| failed_read(Status::internal(format!("read needle meta: {}", e))))?;
 
         let ttl_str = n.ttl.as_ref().map_or(String::new(), |t| t.to_string());
         Ok(Response::new(volume_server_pb::ReadNeedleMetaResponse {
@@ -3255,23 +3255,23 @@ impl VolumeServer for VolumeGrpcService {
         let needle_id = NeedleId(req.needle_id);
         let size = Size(req.size);
         if let Err(msg) = crate::storage::needle::needle::validate_wire_size(size) {
-            return Err(Status::invalid_argument(msg));
+            return Err(failed_write(Status::invalid_argument(msg)));
         }
 
         let vol = {
             let store = self.store_read();
-            let (_, vol) = store
-                .find_volume(vid)
-                .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
+            let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+                failed_write(Status::not_found(format!("not found volume id {}", vid)))
+            })?;
             vol
         };
 
         vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size)
             .map_err(|e| {
-                Status::internal(format!(
+                failed_write(Status::internal(format!(
                     "write blob needle {} size {}: {}",
                     needle_id.0, size.0, e
-                ))
+                )))
             })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
@@ -3293,10 +3293,14 @@ impl VolumeServer for VolumeGrpcService {
                 match read_all_needles_of_volume(&state, VolumeId(raw_vid), &tx) {
                     Ok(()) => {}
                     Err(Some(status)) => {
-                        let _ = tx.blocking_send(Err(status));
+                        let _ = tx.blocking_send(Err(failed_read(status)));
                         return;
                     }
-                    Err(None) => return, // receiver dropped
+                    Err(None) => {
+                        // receiver dropped
+                        crate::metrics::FILE_READ_FAILURES.inc();
+                        return;
+                    }
                 }
             }
         });
@@ -9305,6 +9309,18 @@ fn fetch_and_write_replica_timeout(body_len: usize) -> std::time::Duration {
 /// of either volume server, as Go's operation.IsFileIdTaken reads it.
 fn says_file_id_taken(err: &str) -> bool {
     err.contains("mismatching cookie") || err.contains("cookie mismatch")
+}
+
+/// Counts a needle read over gRPC that failed.
+fn failed_read(status: Status) -> Status {
+    crate::metrics::FILE_READ_FAILURES.inc();
+    status
+}
+
+/// Counts a needle write over gRPC that failed.
+fn failed_write(status: Status) -> Status {
+    crate::metrics::FILE_WRITE_FAILURES.inc();
+    status
 }
 
 async fn fetch_and_write_replica(
