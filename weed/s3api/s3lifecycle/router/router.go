@@ -118,11 +118,15 @@ func Route(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, now tim
 		if isVersionFileWrite(ev.NewEntry) {
 			matches = routeVersionFileExpiration(snap, ev, keys)
 		}
-		if hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpiredDeleteMarker) ||
-			hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpirationDays) {
-			matches = append(matches, routeSoleSurvivorMarker(ctx, snap, ev, keys, lister)...)
+		if logicalKey, ok := logicalKeyFromVersionPath(ev.Key); ok && hasSoleMarkerAction(snap, keys) {
+			matches = append(matches, routeSoleSurvivorMarker(ctx, snap, ev, logicalKey, keys, lister)...)
 		}
 		return matches
+	}
+
+	// Deleting the bare null version can leave a delete marker as the only version.
+	if versioned && ev.NewEntry == nil && ev.OldEntry != nil && (!ev.OldEntry.IsDirectory || ev.OldEntry.IsDirectoryKeyObject()) && hasSoleMarkerAction(snap, keys) {
+		return routeSoleSurvivorMarker(ctx, snap, ev, ev.Key, keys, lister)
 	}
 
 	if ev.NewEntry == nil {
@@ -591,13 +595,18 @@ func routeVersionFileExpiration(snap *engine.Snapshot, ev *reader.Event, keys []
 	return matches
 }
 
+func hasSoleMarkerAction(snap *engine.Snapshot, keys []s3lifecycle.ActionKey) bool {
+	return hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpiredDeleteMarker) ||
+		hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpirationDays)
+}
+
 // routeSoleSurvivorMarker emits an EXP_DM or Expiration Days Match against the LOGICAL key
 // (so the dispatcher can call deleteSpecificObjectVersion) with the
-// marker's version_id. Handles two events: a marker create (the new
-// entry IS the marker) and a noncurrent hard-delete that leaves the
+// marker's version_id. Handles a marker create (the new entry IS the
+// marker) and a noncurrent or bare null-version delete that leaves the
 // marker behind (the listing's lone entry IS the marker). The server
 // re-checks before deleting.
-func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, keys []s3lifecycle.ActionKey, lister SiblingLister) []Match {
+func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, logicalKey string, keys []s3lifecycle.ActionKey, lister SiblingLister) []Match {
 	if lister == nil {
 		return nil
 	}
@@ -605,10 +614,6 @@ func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *rea
 	// sole-survivor marker: a regular non-marker version create/update
 	// always lands at Count >= 2.
 	if ev.NewEntry != nil && !isDeleteMarkerEntry(ev.NewEntry) {
-		return nil
-	}
-	logicalKey, ok := logicalKeyFromVersionPath(ev.Key)
-	if !ok {
 		return nil
 	}
 	s, err := lister.Survivors(ctx, ev.Bucket, logicalKey)

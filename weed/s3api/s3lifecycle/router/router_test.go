@@ -792,6 +792,34 @@ func TestRouteVersionedExpirationDaysSchedulesSoleMarker(t *testing.T) {
 	}
 }
 
+// Deleting the bare null version under a marker leaves the marker alone,
+// so the delete schedules it.
+func TestRouteVersionedBareNullDeleteSchedulesSoleMarker(t *testing.T) {
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 30}
+	snap := compileWithVersioned(rule, activatedPrior(rule))
+
+	now := time.Now()
+	ev := &reader.Event{TsNs: now.UnixNano(), Bucket: "bk", Key: "logs/gone", OldEntry: &filer_pb.Entry{Name: "gone"}}
+	lister := &recordingLister{survivors: Survivors{
+		Count:     1,
+		LoneEntry: markerLoneEntry("2026-05-09-abc", now.Unix(), now.UnixNano()),
+	}}
+
+	matches := Route(context.Background(), snap, ev, now, lister)
+	if len(matches) != 1 || matches[0].VersionID != "2026-05-09-abc" || matches[0].ObjectKey != "logs/gone" {
+		t.Fatalf("want the marker scheduled, got %v", matches)
+	}
+	if len(lister.calls) != 1 {
+		t.Fatalf("lister calls=%v", lister.calls)
+	}
+
+	ev.OldEntry.IsDirectory = true
+	lister.calls = nil
+	if got := Route(context.Background(), snap, ev, now, lister); len(got) != 0 || len(lister.calls) != 0 {
+		t.Fatalf("a folder delete must not list, got %v calls=%v", got, lister.calls)
+	}
+}
+
 func TestRouteVersionedExpiredDeleteMarkerListerErrorSuppressed(t *testing.T) {
 	rule := &s3lifecycle.Rule{
 		ID:                        "r",
