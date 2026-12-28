@@ -51,6 +51,8 @@ type cluster struct {
 	group   string // of the filers whose buckets are asked for
 	filers  []*filerNode
 	next    *atomic.Uint32
+	spare   []int // ports for more volume servers
+	retries bool  // clients send again what is answered with 503
 	client  filer_pb.SeaweedFilerClient
 	s3      *s3.Client
 }
@@ -96,7 +98,8 @@ func startServers(t *testing.T, store string, masters, filers int, groups ...str
 	for i := range masters {
 		names = append(names, fmt.Sprint("master", i))
 	}
-	ports := testutil.MustFreeMiniPorts(t, names)
+	ports := testutil.MustFreeMiniPorts(t, append(names, "volume0", "volume1", "volume2", "volume3"))
+	c.spare = ports[len(names):]
 	port := func(i int) string { return strconv.Itoa(ports[i]) }
 	var addresses []string
 	for i := range masters {
@@ -116,7 +119,7 @@ func startServers(t *testing.T, store string, masters, filers int, groups ...str
 		c.startMaster(n)
 	}
 	c.start("volume", "volume", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-port="+port(0), "-dir="+filepath.Join(c.dir, "volume"),
-		"-max=100", "-master="+c.master)
+		"-max=100", "-master="+c.master, "-volume.allowUntrustedRemoteEndpoints") // to copy volumes from this host
 
 	for i := range filers {
 		n := &filerNode{name: names[1+2*i], address: "127.0.0.1:" + port(1+2*i), s3: "127.0.0.1:" + port(2+2*i),
@@ -196,12 +199,16 @@ func (c *cluster) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (c *cluster) start(name string, args ...string) *process {
-	log, err := os.OpenFile(filepath.Join(c.dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	require.NoError(c.t, err)
 	if !strings.HasPrefix(args[0], "-config_dir=") {
 		args = append([]string{"-config_dir=" + filepath.Join(c.dir, "config")}, args...)
 	}
-	cmd := exec.Command(c.weed, args...)
+	return c.startBinary(name, c.weed, args...)
+}
+
+func (c *cluster) startBinary(name, binary string, args ...string) *process {
+	log, err := os.OpenFile(filepath.Join(c.dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(c.t, err)
+	cmd := exec.Command(binary, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = c.dir, log, log
 	require.NoError(c.t, cmd.Start())
 	p := &process{cmd: cmd, done: make(chan struct{})}

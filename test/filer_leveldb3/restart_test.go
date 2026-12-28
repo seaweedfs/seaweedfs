@@ -31,6 +31,7 @@ type clients struct {
 	web   http.Client
 
 	mu      sync.Mutex
+	again   []string // requests that were answered with 503
 	written map[string]bool
 	failed  map[string][]string
 	longest map[string]time.Duration
@@ -66,20 +67,28 @@ func (c *cluster) startClients(phase string, buckets ...string) *clients {
 }
 
 func (l *clients) send(n *filerNode, method, path, data string) (string, error) {
-	req, err := http.NewRequest(method, "http://"+n.address+path, strings.NewReader(data))
-	if err != nil {
-		return "", err
+	for tries := 0; ; tries++ {
+		req, err := http.NewRequest(method, "http://"+n.address+path, strings.NewReader(data))
+		if err != nil {
+			return "", err
+		}
+		resp, err := l.web.Do(req)
+		if err != nil {
+			return "", err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil && resp.StatusCode >= 300 {
+			err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, body)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable || !l.c.retries || tries == 10 {
+			return string(body), err
+		}
+		l.mu.Lock()
+		l.again = append(l.again, fmt.Sprintf("at %v by %s: %v", time.Since(l.began).Round(time.Millisecond), n.name, err))
+		l.mu.Unlock()
+		time.Sleep(100 * time.Millisecond)
 	}
-	resp, err := l.web.Do(req)
-	if err != nil {
-		return "", err
-	}
-	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err == nil && resp.StatusCode >= 300 {
-		err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, body)
-	}
-	return string(body), err
 }
 
 func (l *clients) expect(n *filerNode, path, data string) error {

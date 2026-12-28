@@ -47,10 +47,13 @@ jobs:
           - name: restarts
             tests: -test.run '(RestartInTurn|StaysDown)$'
           - name: operations
-            tests: -test.skip '^Test(Bucket|Cop|Filers|Master|Owner|Mount|NFS)'
+            tests: -test.skip '^Test(Bucket|Cop|Filers|Master|Owner|Mount|NFS|Volumes)'
           - name: mounts and NFS
             tests: -test.run '^Test(Mount|NFS)'
             as: sudo env "PATH=$PATH"
+          - name: volumes move
+            tests: -test.run '^TestVolumes'
+            rust: true
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -71,7 +74,33 @@ jobs:
         sudo systemctl restart nfs-server
         sudo cat /proc/fs/nfsd/versions
 
+    - name: Install Rust toolchain
+      if: matrix.rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Fingerprint build toolchain
+      if: matrix.rust
+      id: toolchain
+      run: echo "fingerprint=$(getconf GNU_LIBC_VERSION | tr ' ' '-')-rustc-$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+    - name: Cache cargo registry and target
+      if: matrix.rust && runner.environment == 'github-hosted'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          seaweed-volume/target
+        key: rust-4byte-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('seaweed-volume/Cargo.lock', 'seaweed-common/Cargo.lock') }}
+
+    # weed is built without 5BytesOffset below, and volumes move between the two
+    - name: Build Rust volume server
+      if: matrix.rust
+      run: cd seaweed-volume && cargo build --release --no-default-features
+
     - name: Run tests
+      env:
+        RUST_VOLUME_BINARY: ${{ github.workspace }}/seaweed-volume/target/release/weed-volume
       run: |
         go build -o "$RUNNER_TEMP/weed" ./weed
         go test -c -o "$RUNNER_TEMP/filer.test" ./test/filer_leveldb3
