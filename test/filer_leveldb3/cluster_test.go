@@ -35,7 +35,7 @@ type process struct {
 	done chan struct{}
 }
 
-// cluster is a master, a volume server and a filer on a leveldb3 store.
+// cluster is a master, a volume server and a filer on a leveldb store.
 type cluster struct {
 	t         *testing.T
 	weed      string
@@ -48,7 +48,7 @@ type cluster struct {
 	s3        *s3.Client
 }
 
-func startCluster(t *testing.T) *cluster {
+func startCluster(t *testing.T, store string) *cluster {
 	weed, err := framework.FindOrBuildWeedBinary()
 	require.NoError(t, err)
 	c := &cluster{t: t, weed: weed, dir: t.TempDir()}
@@ -57,7 +57,7 @@ func startCluster(t *testing.T) *cluster {
 		require.NoError(t, os.MkdirAll(filepath.Join(c.dir, d), 0o755))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(config, "filer.toml"),
-		[]byte(fmt.Sprintf("[leveldb3]\nenabled = true\ndir = %q\n", filepath.Join(c.dir, "store"))), 0o644))
+		[]byte(fmt.Sprintf("[%s]\nenabled = true\ndir = %q\n", store, filepath.Join(c.dir, "store"))), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(config, "security.toml"), nil, 0o644))
 	s3Config, err := testutil.WriteIAMConfig(config, accessKey, secretKey)
 	require.NoError(t, err)

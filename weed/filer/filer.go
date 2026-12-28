@@ -618,6 +618,16 @@ func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	return !ok || fsw.defaultStoreHoldsTree(path)
 }
 
+// CountLinkName counts entry's name once more among its file's names, where
+// a rename could not delete it after storing the moved name.
+func (f *Filer) CountLinkName(ctx context.Context, entry *Entry) error {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return nil
+	}
+	return fsw.CountLinkName(ctx, entry)
+}
+
 // CanAddLink reports whether a name at path would share the record of the file
 // hardLinkId names, and not start another one for a file in another bucket.
 func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId) (bool, error) {

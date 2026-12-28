@@ -269,26 +269,9 @@ func (comp *AggregationComputer) computeGlobalMin(spec AggregationSpec, dataSour
 	// Step 1: Get minimum from parquet statistics
 	for _, fileStats := range dataSources.ParquetFiles {
 		for _, fileStat := range fileStats {
-			// Try case-insensitive column lookup
-			var colStats *ParquetColumnStats
-			var found bool
-
-			// First try exact match
-			if stats, exists := fileStat.ColumnStats[spec.Column]; exists {
-				colStats = stats
-				found = true
-			} else {
-				// Try case-insensitive lookup
-				for colName, stats := range fileStat.ColumnStats {
-					if strings.EqualFold(colName, spec.Column) {
-						colStats = stats
-						found = true
-						break
-					}
-				}
-			}
-
-			if found && colStats != nil && colStats.MinValue != nil {
+			// the column is spelled as its field is; a file without that field holds only NULLs
+			colStats := fileStat.ColumnStats[spec.Column]
+			if colStats != nil && colStats.MinValue != nil {
 				if globalMinValue == nil || comp.engine.compareValues(colStats.MinValue, globalMinValue) < 0 {
 					globalMinValue = colStats.MinValue
 					extractedValue := comp.engine.extractRawValue(colStats.MinValue)
@@ -341,26 +324,9 @@ func (comp *AggregationComputer) computeGlobalMax(spec AggregationSpec, dataSour
 	// Step 1: Get maximum from parquet statistics
 	for _, fileStats := range dataSources.ParquetFiles {
 		for _, fileStat := range fileStats {
-			// Try case-insensitive column lookup
-			var colStats *ParquetColumnStats
-			var found bool
-
-			// First try exact match
-			if stats, exists := fileStat.ColumnStats[spec.Column]; exists {
-				colStats = stats
-				found = true
-			} else {
-				// Try case-insensitive lookup
-				for colName, stats := range fileStat.ColumnStats {
-					if strings.EqualFold(colName, spec.Column) {
-						colStats = stats
-						found = true
-						break
-					}
-				}
-			}
-
-			if found && colStats != nil && colStats.MaxValue != nil {
+			// the column is spelled as its field is; a file without that field holds only NULLs
+			colStats := fileStat.ColumnStats[spec.Column]
+			if colStats != nil && colStats.MaxValue != nil {
 				if globalMaxValue == nil || comp.engine.compareValues(colStats.MaxValue, globalMaxValue) > 0 {
 					globalMaxValue = colStats.MaxValue
 					extractedValue := comp.engine.extractRawValue(colStats.MaxValue)

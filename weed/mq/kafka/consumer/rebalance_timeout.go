@@ -46,9 +46,9 @@ func (rtm *RebalanceTimeoutManager) checkGroupRebalanceTimeout(group *ConsumerGr
 			rebalanceTimeout = time.Duration(rtm.coordinator.rebalanceTimeoutMs) * time.Millisecond
 		}
 
-		// For members in pending state during rebalance, check against join time
+		// A pending member has the rebalance timeout from the start of this rebalance
 		if member.State == MemberStatePending {
-			if now.Sub(member.JoinedAt) > rebalanceTimeout {
+			if now.Sub(rebalanceSince(group, member)) > rebalanceTimeout {
 				expiredMembers = append(expiredMembers, memberID)
 			}
 		}
@@ -64,6 +64,15 @@ func (rtm *RebalanceTimeoutManager) checkGroupRebalanceTimeout(group *ConsumerGr
 	if len(expiredMembers) > 0 {
 		rtm.evictExpiredMembers(group, expiredMembers)
 	}
+}
+
+// rebalanceSince is when member's rebalance timeout began: when the running rebalance started,
+// or when the member joined if that was later
+func rebalanceSince(group *ConsumerGroup, member *GroupMember) time.Time {
+	if member.JoinedAt.After(group.RebalanceStartedAt) {
+		return member.JoinedAt
+	}
+	return group.RebalanceStartedAt
 }
 
 // evictExpiredMembers removes expired members and updates group state
@@ -96,6 +105,7 @@ func (rtm *RebalanceTimeoutManager) evictExpiredMembers(group *ConsumerGroup, ex
 			// Reset to preparing rebalance to restart the process
 			group.State = GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 
 			// Mark remaining members as pending
 			for _, member := range group.Members {
@@ -178,7 +188,7 @@ func (rtm *RebalanceTimeoutManager) GetRebalanceStatus(groupID string) *Rebalanc
 		memberStatus.SessionTimeRemaining = sessionTimeRemaining
 
 		// Calculate time until rebalance timeout
-		rebalanceTimeRemaining := memberStatus.RebalanceTimeout - now.Sub(member.JoinedAt)
+		rebalanceTimeRemaining := memberStatus.RebalanceTimeout - now.Sub(rebalanceSince(group, member))
 		if rebalanceTimeRemaining < 0 {
 			rebalanceTimeRemaining = 0
 		}
