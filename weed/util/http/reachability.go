@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 // unreachableRetryInterval is how long a server that failed to answer is tried
@@ -54,10 +56,25 @@ func recordReachable(host string) {
 	unreachable.Delete(machineOf(host))
 }
 
+type httpClientKey struct{}
+
+// WithHttpClient makes the reads under ctx use client instead of the global
+// one. A nil client leaves ctx as it is.
+func WithHttpClient(ctx context.Context, client *util_http_client.HTTPClient) context.Context {
+	if client == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, httpClientKey{}, client)
+}
+
 // DoRecordingReachability sends a read and records whether its host answered,
 // for ReachableFirst. A read cut by its own context says nothing about the host.
 func DoRecordingReachability(req *http.Request) (*http.Response, error) {
-	resp, err := GetGlobalHttpClient().Do(req)
+	client, ok := req.Context().Value(httpClientKey{}).(*util_http_client.HTTPClient)
+	if !ok {
+		client = GetGlobalHttpClient()
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if req.Context().Err() == nil {
 			recordUnreachable(req.URL.Host, err)
