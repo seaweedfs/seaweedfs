@@ -78,6 +78,11 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
+	// Replace the file a symlink points to, not the symlink itself.
+	if resolved, evalErr := filepath.EvalSymlinks(fileName); evalErr == nil {
+		fileName = resolved
+	}
+
 	useAtomicReplace := true
 	existingMode := os.FileMode(0644)
 	if info, statErr := os.Stat(fileName); statErr == nil {

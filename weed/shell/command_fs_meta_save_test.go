@@ -282,3 +282,29 @@ func TestFsMetaSaveListErrorPreservesExistingBackup(t *testing.T) {
 	assert.Equal(t, original, got)
 	assertOnlyExpectedFiles(t, tmpDir, "copy.meta.gz")
 }
+
+func TestFsMetaSaveKeepsSymlinkedOutput(t *testing.T) {
+	filerServer := &fsMetaSaveTestFilerServer{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/emptybucket": {Name: "emptybucket", IsDirectory: true},
+		},
+	}
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	tmpDir := t.TempDir()
+	realPath := filepath.Join(tmpDir, "real.meta.gz")
+	linkPath := filepath.Join(tmpDir, "link.meta.gz")
+	require.NoError(t, os.WriteFile(realPath, []byte("old"), 0644))
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", linkPath, "/buckets/emptybucket"}, commandEnv, &out))
+
+	info, err := os.Lstat(linkPath)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "symlink must stay a symlink")
+	assert.Len(t, readSavedMetaGzip(t, realPath), 1)
+}
