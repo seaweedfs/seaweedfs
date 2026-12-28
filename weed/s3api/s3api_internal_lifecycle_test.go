@@ -786,8 +786,7 @@ func TestLifecycleDelete_NoncurrentNullRewrittenBeforeDeleteSurvives(t *testing.
 			}}
 			addr := startFakeFiler(t, fake)
 			s3a := newPutTestServer(t, addr)
-			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			publisher := withNotifications(t, s3a, &BucketConfig{Versioning: s3_constants.VersioningSuspended})
 			if routed {
 				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
 				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
@@ -822,14 +821,18 @@ func TestLifecycleDelete_NoncurrentNullRewrittenBeforeDeleteSurvives(t *testing.
 			if tc.canceled {
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
 				require.Equal(t, "3,01637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
+				require.Empty(t, publisher.published())
 				return
 			}
 			if !rewritten {
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
 				require.NotContains(t, fake.entries, "/buckets/b/obj")
+				require.Equal(t, "null", publishedRecords(t, publisher)["expired"].VersionID)
 				return
 			}
 			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+			require.Equal(t, "STALE_IDENTITY", resp.Reason)
+			require.Empty(t, publisher.published())
 			require.Contains(t, fake.entries, "/buckets/b/obj")
 			require.Equal(t, "3,03637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
 		})
