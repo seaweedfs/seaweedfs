@@ -1071,8 +1071,8 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				glog.Errorf("completeMultipartUpload %s upload %s prepare removal: %v", *input.Bucket, *input.UploadId, err)
 				return s3err.ErrInternalError
 			}
-			// The condition checks the null slot first, then the latest version,
-			// same resolution the gateway's conditional check performs.
+			// The condition is checked on the current version, the entry the
+			// gateway's conditional check resolves.
 			versionsDir := dirName + "/" + entryName + s3_constants.VersionsFolder
 			var finalize []*filer_pb.ObjectMutation
 			if owner != "" {

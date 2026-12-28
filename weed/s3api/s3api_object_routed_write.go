@@ -310,8 +310,8 @@ var errObjectPrecondition = errors.New("object precondition failed")
 // routeKey must be the same key the caller used to resolve owner, so owner
 // selection and forwarding stay consistent. cond is the request's write
 // condition, enforced on the owner under the transaction lock; condAltKey is
-// the .versions directory a conditional check falls back to when the bucket
-// tracks versions. It returns the commit's filer stamp, 0 off the owner.
+// the .versions directory of a bucket that tracks versions, whose pointer names
+// the current object. It returns the commit's filer stamp, 0 off the owner.
 func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	if owner != "" {
 		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey, finalize)

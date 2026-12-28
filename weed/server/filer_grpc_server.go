@@ -804,12 +804,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				current, findErr = nil, filer_pb.ErrNotFound
 			}
 		}
-		// The caller can name a fallback evaluated when the primary is absent —
-		// a suspended-versioning write checks "the null slot if present, else
-		// the latest version" atomically under this lock. condition_alt_key is
-		// the object's .versions directory, and the latest it resolves to is
-		// read from the pointer maintained by the same lock, so a concurrent
-		// version delete cannot move which entry the condition sees.
+		// condition_alt_key is the object's .versions directory, checked when
+		// the primary is absent, or first with condition_prefer_alt. The latest
+		// it resolves to is read from the pointer maintained by the same lock,
+		// so a concurrent version delete cannot move which entry the condition
+		// sees.
 		if req.ConditionAltKey != "" {
 			altEntry, altPath, altErr := fs.latestVersionedConditionEntry(ctx, util.FullPath(req.ConditionAltKey))
 			if req.ConditionPreferAlt {
