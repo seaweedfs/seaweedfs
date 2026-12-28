@@ -232,39 +232,7 @@ func (e *SQLEngine) Position(substring, value *schema_pb.Value) (*schema_pb.Valu
 	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
 		pos = strings.Index(str, substr) + 1
 	} else {
-		// Only a match that starts and ends on character boundaries counts,
-		// so a needle cannot match the middle of a multi-byte character.
-		// start (character i) and end walk the boundaries forward and never
-		// go back, so each byte of str is decoded at most twice. A valid
-		// UTF-8 needle only matches between characters, so its first
-		// strings.Index candidate is the answer; only an invalid one can need
-		// more.
-		start, end, i := 0, 0, 1
-		for {
-			idx := strings.Index(str[start:], substr)
-			if idx < 0 {
-				break
-			}
-			at := start + idx
-			for start < at {
-				start += runeLen(str[start:])
-				i++
-			}
-			if start > at {
-				continue // the match starts inside a character
-			}
-			end = max(end, start)
-			for end < at+len(substr) {
-				end += runeLen(str[end:])
-			}
-			if end == at+len(substr) {
-				pos = i
-				break
-			}
-			// The match ends inside a character; look past its first one.
-			start += runeLen(str[start:])
-			i++
-		}
+		pos = textPosition(str, substr)
 	}
 
 	return &schema_pb.Value{
@@ -384,4 +352,58 @@ func unitOffset(value *schema_pb.Value, str string, n int64) int {
 func runeLen(s string) int {
 	_, size := utf8.DecodeRuneInString(s)
 	return size
+}
+
+// textPosition returns the character position (from 1) of the first match of
+// substr in str that starts and ends on character boundaries, or 0. A valid
+// UTF-8 needle only matches between characters, so its first byte match is
+// the answer. An invalid one can match inside characters many times, so its
+// candidates come from a KMP scan, which keeps the search linear.
+func textPosition(str, substr string) int {
+	if utf8.ValidString(substr) {
+		idx := strings.Index(str, substr)
+		if idx < 0 {
+			return 0
+		}
+		return utf8.RuneCountInString(str[:idx]) + 1
+	}
+	fail := make([]int, len(substr))
+	for i, k := 1, 0; i < len(substr); i++ {
+		for k > 0 && substr[i] != substr[k] {
+			k = fail[k-1]
+		}
+		if substr[i] == substr[k] {
+			k++
+		}
+		fail[i] = k
+	}
+	start, end, chars := 0, 0, 1
+	for i, k := 0, 0; i < len(str); i++ {
+		for k > 0 && str[i] != substr[k] {
+			k = fail[k-1]
+		}
+		if str[i] == substr[k] {
+			k++
+		}
+		if k < len(substr) {
+			continue
+		}
+		k = fail[k-1]
+		at := i + 1 - len(substr)
+		for start < at {
+			start += runeLen(str[start:])
+			chars++
+		}
+		if start != at {
+			continue
+		}
+		end = max(end, start)
+		for end <= i {
+			end += runeLen(str[end:])
+		}
+		if end == i+1 {
+			return chars
+		}
+	}
+	return 0
 }

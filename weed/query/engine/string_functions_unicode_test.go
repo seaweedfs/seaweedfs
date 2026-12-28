@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"math"
+	"math/rand"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -108,6 +110,10 @@ func TestStringFunctionsCountCharacters(t *testing.T) {
 			{"é", "aé", 2},
 			{"é\xc3", "éé", 0},
 			{"é\xc3", "éé\xc3", 2},
+			{"\xc3", "é", 0},
+			{"\xc3", "aé", 0},
+			{"\xa9é", "éé", 0},
+			{"\xa9é", "é\xa9é", 2},
 		} {
 			result, err := engine.Position(text(tc.needle), text(tc.haystack))
 			if err != nil {
@@ -115,6 +121,47 @@ func TestStringFunctionsCountCharacters(t *testing.T) {
 			}
 			if got := result.GetInt64Value(); got != tc.want {
 				t.Errorf("POSITION(%q IN %q) = %d, want %d", tc.needle, tc.haystack, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("POSITION matches a boundary-by-boundary search", func(t *testing.T) {
+		pieces := []string{"a", "é", "\xc3", "\xa9", "\xe2\x82", "€"}
+		rng := rand.New(rand.NewSource(1))
+		randomText := func(n int) string {
+			var b strings.Builder
+			for range n {
+				b.WriteString(pieces[rng.Intn(len(pieces))])
+			}
+			return b.String()
+		}
+		for range 2000 {
+			haystack, needle := randomText(rng.Intn(8)), randomText(rng.Intn(3))
+			want := int64(0)
+			for at, i := 0, int64(1); ; i++ {
+				if rest := haystack[at:]; strings.HasPrefix(rest, needle) {
+					end := 0
+					for end < len(needle) {
+						_, size := utf8.DecodeRuneInString(rest[end:])
+						end += size
+					}
+					if end == len(needle) {
+						want = i
+						break
+					}
+				}
+				if at == len(haystack) {
+					break
+				}
+				_, size := utf8.DecodeRuneInString(haystack[at:])
+				at += size
+			}
+			result, err := engine.Position(text(needle), text(haystack))
+			if err != nil {
+				t.Fatalf("POSITION failed: %v", err)
+			}
+			if got := result.GetInt64Value(); got != want {
+				t.Fatalf("POSITION(%q IN %q) = %d, want %d", needle, haystack, got, want)
 			}
 		}
 	})
