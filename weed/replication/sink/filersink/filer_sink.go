@@ -378,8 +378,9 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 		var existing *filer_pb.Entry
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
 			existing = resp.Entry
-			// one without a link may be from before the file was linked
-			if (len(entry.HardLinkId) == 0 || fs.sameLink(existing, entry)) && satisfied(existing, entry) {
+			// One without a link may be from before the file was linked, unless it was written since.
+			isNewer := getEntryMtimeNs(existing) > getEntryMtimeNs(entry)
+			if (len(entry.HardLinkId) == 0 || fs.sameLink(existing, entry) || isNewer) && satisfied(existing, entry) {
 				glog.V(3).Infof("skip overwriting %s", key)
 				return nil
 			}
@@ -574,11 +575,14 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		}
 		var linked *filer_pb.Entry
 		if linkId = fs.targetLinkId(newEntry.HardLinkId); len(linkId) > 0 {
-			// a write of the linked file, but the target has put a newer one here
-			if isNewer && !isLive && bytes.Equal(oldEntry.GetHardLinkId(), newEntry.HardLinkId) {
-				nameReused = true
-			}
 			err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+				if isNewer && !isLive {
+					// the target has put another file here, unless the linked one is not there yet
+					if linked, err = linkedFile(client, util.FullPath(targetKey), linkId); err != nil {
+						return err
+					}
+					nameReused = nameReused || linked != nil || bytes.Equal(oldEntry.GetHardLinkId(), newEntry.HardLinkId)
+				}
 				if nameReused {
 					return fs.writeLinkedFile(client, targetKey, newEntry, signatures, func(linked *filer_pb.Entry) bool {
 						return stale(linked) || destinationHoldsContent(linked, newEntry)

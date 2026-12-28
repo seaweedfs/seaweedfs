@@ -160,7 +160,7 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 		return err
 	}
 	// named by the link id, so that an interrupted run's is found again
-	ownKey, own, err := freeLinkName(client, key, linkId)
+	ownKey, own, err := fs.freeLinkName(client, key, linkId)
 	if err != nil {
 		return err
 	}
@@ -181,9 +181,9 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	return errors.Join(err, fs.deleteEntry(ownKey, true, false, signatures))
 }
 
-// freeLinkName returns a path near key, in a directory that exists, that holds
-// nothing or, as own, a name of the file linkId.
-func freeLinkName(client filer_pb.SeaweedFilerClient, key string, linkId []byte) (ownKey string, own *filer_pb.Entry, err error) {
+// freeLinkName returns a path near key, in a directory that exists or the
+// synced one, that holds nothing or, as own, a name of the file linkId.
+func (fs *FilerSink) freeLinkName(client filer_pb.SeaweedFilerClient, key string, linkId []byte) (ownKey string, own *filer_pb.Entry, err error) {
 	lookup := func(path util.FullPath) (*filer_pb.Entry, error) {
 		dir, name := path.DirAndName()
 		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
@@ -193,12 +193,12 @@ func freeLinkName(client filer_pb.SeaweedFilerClient, key string, linkId []byte)
 		return resp.GetEntry(), err
 	}
 	parent, _ := util.FullPath(key).DirAndName()
-	for parent != "/" {
+	for parent != "/" && parent != strings.TrimSuffix(fs.dir, "/") {
 		entry, err := lookup(util.FullPath(parent))
 		if err != nil {
 			return "", nil, err
 		}
-		if entry != nil {
+		if entry.GetIsDirectory() {
 			break
 		}
 		parent, _ = util.FullPath(parent).DirAndName()
