@@ -2,11 +2,13 @@ package mount
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -115,7 +117,45 @@ func TestRemovalItsWriteOwnerMadeBeforeItWentDownSucceeds(t *testing.T) {
 
 // notOwnerErr is the refusal of a filer that is not the entry's write owner.
 // It has changed nothing.
-var notOwnerErr = status.Error(codes.Unavailable, filer_pb.NotWriteOwnerMessage+"/in: 127.0.0.1:8888 is")
+var notOwnerErr = func() error {
+	st, err := status.New(codes.Unavailable, filer_pb.NotWriteOwnerMessage+"/in: 127.0.0.1:8888 is").
+		WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason, Domain: "seaweedfs"})
+	if err != nil {
+		panic(err)
+	}
+	return st.Err()
+}()
+
+// failingOnce fails the first delete or rename it gets with fail, after what
+// happened to the name meanwhile.
+type failingOnce struct {
+	filer_pb.SeaweedFilerServer
+	fail      error
+	meanwhile func()
+	once      sync.Once
+}
+
+func (s *failingOnce) first() (err error) {
+	s.once.Do(func() {
+		s.meanwhile()
+		err = s.fail
+	})
+	return err
+}
+
+func (s *failingOnce) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	if err := s.first(); err != nil {
+		return nil, err
+	}
+	return s.SeaweedFilerServer.DeleteEntry(ctx, r)
+}
+
+func (s *failingOnce) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	if err := s.first(); err != nil {
+		return err
+	}
+	return s.SeaweedFilerServer.StreamRenameEntry(r, stream)
+}
 
 // The second send of an open file's delete finds no file. If the owner had
 // deleted it before it went away, the handle is one of a deleted file. If the
@@ -130,34 +170,54 @@ func TestUnlinkSentAgainFindsNoFile(t *testing.T) {
 		{"its owner deleted it", status.Error(codes.Unavailable, "error reading from server: EOF"), true},
 		{"another client renamed it", notOwnerErr, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wfs, fake, fh, _ := openLinkTestFile(t)
-			wfs.answersTell.Store(true)
-			wfs.streamMutate = answeringMux(t, wfs, func(req *filer_pb.StreamMutateEntryRequest) *filer_pb.StreamMutateEntryResponse {
-				if _, err := fake.DeleteEntry(context.Background(), req.GetDeleteRequest()); err != nil {
-					t.Errorf("the name goes: %v", err)
+		for _, first := range []string{"stream", "unary"} {
+			t.Run(tc.name+", "+first, func(t *testing.T) {
+				wfs, fake, fh, _ := openLinkTestFile(t)
+				wfs.answersTell.Store(true)
+				nameGoes := func() {
+					if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/", Name: "tmp"}); err != nil {
+						t.Errorf("the name goes: %v", err)
+					}
 				}
-				return &filer_pb.StreamMutateEntryResponse{IsLast: true, Error: tc.fail.Error(), Errno: int32(syscall.EIO),
-					Response: &filer_pb.StreamMutateEntryResponse_DeleteResponse{DeleteResponse: &filer_pb.DeleteEntryResponse{Error: tc.fail.Error()}}}
+				if first == "stream" {
+					wfs.streamMutate = answeringMux(t, wfs, func(*filer_pb.StreamMutateEntryRequest) *filer_pb.StreamMutateEntryResponse {
+						nameGoes()
+						return &filer_pb.StreamMutateEntryResponse{IsLast: true, Error: tc.fail.Error(), Errno: int32(syscall.EIO),
+							Response: &filer_pb.StreamMutateEntryResponse_DeleteResponse{DeleteResponse: &filer_pb.DeleteEntryResponse{Error: tc.fail.Error()}}}
+					})
+				} else {
+					startFakeFiler(t, wfs, &failingOnce{SeaweedFilerServer: fake, fail: tc.fail, meanwhile: nameGoes})
+				}
+				if st := wfs.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp"); st != fuse.OK {
+					t.Fatalf("unlink = %v, want OK", st)
+				}
+				if fh.isDeleted != tc.deleted {
+					t.Fatalf("the handle is marked deleted: %v, want %v", fh.isDeleted, tc.deleted)
+				}
 			})
-			if st := wfs.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp"); st != fuse.OK {
-				t.Fatalf("unlink = %v, want OK", st)
-			}
-			if fh.isDeleted != tc.deleted {
-				t.Fatalf("the handle is marked deleted: %v, want %v", fh.isDeleted, tc.deleted)
-			}
-		})
+		}
 	}
 }
 
 // A filer that is not the write owner has moved nothing, so what the second
 // send of the rename is told stands.
 func TestRenameRefusedAfterNotWriteOwnerKeepsItsError(t *testing.T) {
-	wfs, store, streamed := ownerDownRemoveMount(t, false, notOwnerErr, false)
-	store.swapEntries(map[util.FullPath]*filer_pb.Entry{}) // another client removed the file
-	if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.ENOENT || streamed.Load() != 1 {
-		t.Fatalf("rename = %v after %d sends on the stream, want ENOENT", st, streamed.Load())
-	}
+	t.Run("stream", func(t *testing.T) {
+		wfs, store, streamed := ownerDownRemoveMount(t, false, notOwnerErr, false)
+		store.swapEntries(map[util.FullPath]*filer_pb.Entry{}) // another client removed the file
+		if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.ENOENT || streamed.Load() != 1 {
+			t.Fatalf("rename = %v after %d sends on the stream, want ENOENT", st, streamed.Load())
+		}
+	})
+	t.Run("unary", func(t *testing.T) {
+		store := newLostRenameStore()
+		wfs := newLostRenameWFS(t, store, nil, lostRenameFile("in", lostRenameInode))
+		startFakeFiler(t, wfs, &failingOnce{SeaweedFilerServer: &lostRenameFiler{renameRaceFiler: store}, fail: notOwnerErr,
+			meanwhile: func() { store.swapEntries(map[util.FullPath]*filer_pb.Entry{}) }})
+		if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.ENOENT {
+			t.Fatalf("rename = %v, want ENOENT", st)
+		}
+	})
 }
 
 // A refusal over the stream is the filer's answer and stays final, also when

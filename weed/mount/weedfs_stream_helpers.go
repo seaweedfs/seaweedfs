@@ -131,6 +131,9 @@ func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntry
 		var err error
 		resp, err = client.DeleteEntry(ctx, req)
 		if err != nil {
+			if filer_pb.IsNotWriteOwner(err) {
+				sends.Add(-1) // this one has removed nothing either
+			}
 			return err
 		}
 		// A refused delete arrives in the response, as the stream branch above.

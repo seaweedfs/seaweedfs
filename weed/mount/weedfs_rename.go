@@ -190,8 +190,9 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 			}
 			return fmt.Errorf("dir AtomicRenameEntry %s => %s : %v", oldPath, newPath, streamErr)
 		}
+		notOwner := false // as above: nothing was moved
 		defer func() {
-			if err != nil && renameRefusal(err, request) == fuse.EIO {
+			if err != nil && !notOwner && renameRefusal(err, request) == fuse.EIO {
 				lostReply = err
 			}
 		}()
@@ -205,7 +206,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 					answerLost.Store(true)
 					return fmt.Errorf("dir Rename %s => %s: no event for %s", oldPath, newPath, wfs.filerRPCWait())
 				}
-				if renameAnswerLost(recvErr) {
+				if notOwner = filer_pb.IsNotWriteOwner(recvErr); !notOwner && renameAnswerLost(recvErr) {
 					answerLost.Store(true)
 				}
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
