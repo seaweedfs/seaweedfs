@@ -775,7 +775,8 @@ func (t *Topology) IsLeader() bool {
 		}
 		// Directly check leader to avoid re-acquiring lock via MaybeLeader()
 		leader := pb.ServerAddress(t.RaftServer.Leader())
-		if leader != "" {
+		// a stopped leader still names itself, while the others elect the next
+		if leader != "" && t.RaftServer.State() != raft.Stopped {
 			if pb.ServerAddress(t.RaftServer.Name()).Equals(leader) {
 				return true
 			}
@@ -875,6 +876,8 @@ func (t *Topology) MaybeLeader() (l pb.ServerAddress, err error) {
 		l = pb.ServerAddress(t.RaftServer.Leader())
 		if l == "" && t.RaftServer.State() == raft.Leader {
 			l = pb.ServerAddress(t.RaftServer.Name())
+		} else if t.RaftServer.State() == raft.Stopped && pb.ServerAddress(t.RaftServer.Name()).Equals(l) {
+			l = ""
 		}
 	} else if t.HashicorpRaft != nil {
 		l = pb.ServerAddress(t.HashicorpRaft.Leader())
