@@ -64,6 +64,18 @@ public class SeaweedWriteIntegrationTest {
     }
 
     @Test(timeout = 30000)
+    public void testChunkOrdersAfterTheEntrysChunks() throws Exception {
+        try (UploadServer server = new UploadServer(false, 0, 201, null, false)) {
+            long ahead = SeaweedWrite.nextModifiedTsNs() + TimeUnit.HOURS.toNanos(1);
+            FilerProto.Entry.Builder entry = FilerProto.Entry.newBuilder().addChunks(FilerProto.FileChunk.newBuilder()
+                    .setFileId("3,100000000").setOffset(0).setSize(64).setModifiedTsNs(ahead));
+            SeaweedWrite.writeData(entry, "", "", server.client, 23, BYTES, 7, PAYLOAD.length, "/upload");
+            assertEquals(2, entry.getChunksCount());
+            assertTrue(entry.getChunks(1).getModifiedTsNs() > ahead);
+        }
+    }
+
+    @Test(timeout = 30000)
     public void testUnprovenConflictDoesNotRetry() throws Exception {
         for (String outcome : new String[]{null, "unknown", "REFUSED-BEFORE-APPEND"}) {
             try (UploadServer server = new UploadServer(false, 1, 409, outcome, false)) {

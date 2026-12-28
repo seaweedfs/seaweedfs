@@ -39,6 +39,14 @@ public class SeaweedWrite {
         return lastModifiedTsNs.updateAndGet(last -> Math.max(last + 1, nowNs));
     }
 
+    static long latestModifiedTsNs(List<FilerProto.FileChunk> chunks) {
+        long tsNs = 0;
+        for (FilerProto.FileChunk chunk : chunks) {
+            tsNs = Math.max(tsNs, chunk.getModifiedTsNs());
+        }
+        return tsNs;
+    }
+
     public static void writeData(FilerProto.Entry.Builder entry,
             final String replication,
             String collection,
@@ -56,6 +64,10 @@ public class SeaweedWrite {
                         replication, collection, filerClient, offset, bytes, bytesOffset, bytesLength, path);
                 lastException = null;
                 synchronized (entry) {
+                    long after = latestModifiedTsNs(entry.getChunksList());
+                    if (chunkBuilder.getModifiedTsNs() <= after) {
+                        chunkBuilder.setModifiedTsNs(after + 1);
+                    }
                     entry.addChunks(chunkBuilder);
                 }
                 break;
