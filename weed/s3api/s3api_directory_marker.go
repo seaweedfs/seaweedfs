@@ -112,6 +112,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 		// The removal below takes every entry under the key, so each has to be clear
 		// of a lock of its own.
 		versionsDir := markerDir + "/" + s3_constants.VersionsFolder
+		var checked []string
 		for startFrom := ""; ; {
 			entries, isLast, listErr := s3a.listObjectScopedEntriesRoutedByKey(bucket, trimmedObject, versionsDir, "", startFrom, false, 1000)
 			if listErr != nil {
@@ -120,6 +121,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 			}
 			for _, entry := range entries {
 				startFrom = entry.Name
+				checked = append(checked, entry.Name)
 				versionId, named := entry.Extended[s3_constants.ExtVersionIdKey]
 				if !named {
 					// An entry an older build left without a version id is what this
@@ -140,7 +142,15 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 				break
 			}
 		}
-		if rmErr := s3a.rm(r.Context(), markerDir, s3_constants.VersionsFolder, true, true); rmErr != nil {
+		// Only the entries checked go: a key written under the history meanwhile
+		// takes another lock than this one, and keeps the filer from removing it.
+		for _, name := range checked {
+			if rmErr := s3a.rm(r.Context(), versionsDir, name, true, false); rmErr != nil {
+				glog.Errorf("deleteDirectoryMarker: failed to remove %s from the stale history of %s/%s: %v", name, bucket, object, rmErr)
+				return s3err.ErrInternalError
+			}
+		}
+		if rmErr := s3a.rm(r.Context(), markerDir, s3_constants.VersionsFolder, true, false); rmErr != nil {
 			glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s: %v", bucket, object, rmErr)
 			return s3err.ErrInternalError
 		}

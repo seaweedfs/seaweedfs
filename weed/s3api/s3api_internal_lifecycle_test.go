@@ -847,12 +847,14 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 		name, mime                                string
 		history, dataVersion, rewrite, lookupFail bool
 		versionsObject                            bool // "dir/.versions" is an object of an unversioned bucket
+		writtenUnder                              bool // a key is written under the history while it is dropped
 		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
 		object                                    bool // "dir/" is still an object afterwards
 	}{
 		{name: "folder object", mime: folder, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
 		{name: "folder object under a delete marker", mime: folder, history: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
 		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
+		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
 		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
 		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
 		{name: "folder object beside the object dir/.versions", mime: folder, versionsObject: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
@@ -872,6 +874,11 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 				}}
 				if tc.dataVersion {
 					delete(fake.entries["/buckets/b/dir/.versions/v_m1"].Extended, s3_constants.ExtDeleteMarkerKey)
+				}
+			}
+			if tc.writtenUnder {
+				fake.beforeDelete = func() {
+					fake.entries["/buckets/b/dir/.versions/young"] = &filer_pb.Entry{Name: "young", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
 				}
 			}
 			versioning := s3_constants.VersioningEnabled
@@ -920,6 +927,9 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			}
 			if tc.versionsObject {
 				require.Contains(t, fake.entries, "/buckets/b/dir/.versions", "the object dir/.versions is kept")
+			}
+			if tc.writtenUnder {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/young", "a key written meanwhile is kept")
 			}
 		})
 	}
