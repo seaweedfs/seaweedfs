@@ -1124,3 +1124,61 @@ func TestVolumeLoadsWithoutSpaceForItsLevelDb(t *testing.T) {
 		t.Errorf("write after a compaction without space: %v", err)
 	}
 }
+
+// An idle index is closed, and the next access opens it again.
+func TestIdleLevelDbNeedleMapIsReadWithoutSpace(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.OpenFile(filepath.Join(dir, "1.idx"), os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewLevelDbNeedleMap(filepath.Join(dir, "1.ldb"), indexFile, nil, 1, needle.GetCurrentVersion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+		t.Fatal(err)
+	}
+	unloadLdb(m)
+
+	openLevelDb = func(string, *opt.Options) (levelDbRows, error) { return nil, syscall.ENOSPC }
+	defer func() { openLevelDb = openReopeningLevelDb }()
+	if _, found := m.Get(1); !found {
+		t.Error("needle 1 is not found while there is no space")
+	}
+	if err := m.Put(2, types.ToOffset(2048), 100); err != nil {
+		t.Errorf("put with space again: %v", err)
+	}
+	for id := types.NeedleId(1); id <= 2; id++ {
+		if _, found := m.Get(id); !found {
+			t.Errorf("needle %d is not found", id)
+		}
+	}
+}
+
+// Of the calls that find the database closed only one opens it.
+func TestReopeningLevelDbServesEveryReadOfARace(t *testing.T) {
+	disk := &spaceStorage{Storage: storage.NewMemStorage()}
+	db, err := leveldb.Open(disk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	d := &reopeningLevelDb{files: disk, db: db, unusable: true}
+	defer d.Close()
+	var reads sync.WaitGroup
+	for range 20 {
+		reads.Add(1)
+		go func() {
+			defer reads.Done()
+			if value, err := d.Get([]byte("k"), nil); err != nil || string(value) != "v" {
+				t.Errorf("read %q: %v", value, err)
+			}
+		}()
+	}
+	reads.Wait()
+}
