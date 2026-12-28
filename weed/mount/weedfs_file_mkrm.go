@@ -635,6 +635,9 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		// nothing about this one.
 		old := event.GetEventNotification().GetOldEntry()
 		last := old.GetHardLinkCounter() == 1 && bytes.Equal(old.GetHardLinkId(), entry.HardLinkId)
+		if _, status := wfs.inodeToPath.GetPath(markedInode); status != fuse.OK && !last {
+			wfs.findOtherName(ctx, markedInode)
+		}
 		wfs.refreshOtherNames(ctx, markedInode, entry, event.GetTsNs(), entryFullPath, last)
 		// A name looked up meanwhile keeps the handle publishing as well.
 		if _, status := wfs.inodeToPath.GetPath(markedInode); status == fuse.OK {
@@ -696,6 +699,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 			TtlSec:   wfs.option.TtlSec,
 			Rdev:     rdev,
 			Inode:    inode,
+			Indexed:  wfs.indexesInodes(context.Background()),
 		},
 	}
 
