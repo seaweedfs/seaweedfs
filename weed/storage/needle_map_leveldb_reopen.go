@@ -57,19 +57,22 @@ func openReopeningLevelDb(path string, opts *opt.Options) (levelDbRows, error) {
 }
 
 // openIdleLevelDb opens the database of a map in use. Without space for that it
-// is opened for reads, and takes writes once there is some.
+// is opened for reads, and takes writes once there is some. It returns ENOSPC
+// if neither works.
 func openIdleLevelDb(path string, opts *opt.Options) (levelDbRows, error) {
 	rows, err := openOrRecoverLevelDb(path, opts)
 	if !errors.Is(err, syscall.ENOSPC) {
 		return rows, err
 	}
 	glog.Warningf("open %s for reads: %v", path, err)
-	files, err := storage.OpenFile(path, false)
-	if err != nil {
+	files, readErr := storage.OpenFile(path, false)
+	if readErr != nil {
+		glog.Errorf("open %s for reads: %v", path, readErr)
 		return nil, err
 	}
-	db, err := openLevelDbForReads(files, opts)
-	if err != nil {
+	db, readErr := openLevelDbForReads(files, opts)
+	if readErr != nil {
+		glog.Errorf("open %s for reads: %v", path, readErr)
 		files.Close()
 		return nil, err
 	}

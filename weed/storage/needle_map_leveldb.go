@@ -1,10 +1,12 @@
 package storage
 
 import (
+	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb/errors"
@@ -570,7 +572,10 @@ func reloadLdb(m *LevelDbNeedleMap) (err error) {
 	glog.V(1).Infof("reloading leveldb %s", m.dbFileName)
 	m.accessFlag = 1
 	if m.db, err = openIdleLevelDb(m.dbFileName, m.ldbOpts); err != nil {
-		glog.Fatalf("RecoverFile %s failed:%v", m.dbFileName, err)
+		// a full disk is no reason to stop serving the other volumes
+		if !stderrors.Is(err, syscall.ENOSPC) {
+			glog.Fatalf("RecoverFile %s failed:%v", m.dbFileName, err)
+		}
 		return err
 	}
 	return nil

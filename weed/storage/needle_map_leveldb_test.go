@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1154,6 +1155,37 @@ func TestIdleLevelDbNeedleMapIsReadWithoutSpace(t *testing.T) {
 		if _, found := m.Get(id); !found {
 			t.Errorf("needle %d is not found", id)
 		}
+	}
+}
+
+// If it cannot be opened for reads either, only the calls to this map fail.
+func TestIdleLevelDbNeedleMapThatCannotBeOpenedWithoutSpace(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.OpenFile(filepath.Join(dir, "1.idx"), os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewLevelDbNeedleMap(filepath.Join(dir, "1.ldb"), indexFile, nil, 1, needle.GetCurrentVersion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	unloadLdb(m)
+
+	openLevelDb = func(string, *opt.Options) (levelDbRows, error) { return nil, syscall.ENOSPC }
+	defer func() { openLevelDb = openReopeningLevelDb }()
+	current := filepath.Join(dir, "1.ldb", "CURRENT")
+	if err := os.Rename(current, current+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(1, types.ToOffset(1024), 100); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("put returned %v, want no space", err)
+	}
+	if err := os.Rename(current+".away", current); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+		t.Errorf("put after that: %v", err)
 	}
 }
 
