@@ -137,6 +137,9 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 	if err != nil {
 		return nil, fmt.Errorf("DATE_TRUNC function time conversion error: %v", err)
 	}
+	// Truncate in time.Local, in which the result is read back, even for a
+	// string parsed as UTC, so truncating the result again leaves it unchanged.
+	t = t.In(time.Local)
 
 	var truncated time.Time
 
@@ -152,18 +155,23 @@ func (e *SQLEngine) DateTrunc(precision string, value *schema_pb.Value) (*schema
 		truncated = t.Truncate(time.Minute)
 	case "hour", "hours":
 		// t.Truncate(time.Hour) cuts on UTC hours, which fall on :30 or :45 in
-		// zones like +05:30. Subtract the local minutes instead, as day and the
-		// coarser precisions work in local time; unlike time.Date, this keeps
-		// the offset of a repeated hour at a DST change.
+		// zones like +05:30. Subtract the minutes of the local hour instead;
+		// unlike time.Date, this keeps the offset of a repeated hour at a DST
+		// change.
 		truncated = t.Add(-(time.Duration(t.Minute())*time.Minute +
 			time.Duration(t.Second())*time.Second +
 			time.Duration(t.Nanosecond())))
 		// If the offset changed inside the hour (a 30-minute DST change, or a
 		// zone dropping a seconds offset), the hour starts when the current
-		// offset took effect. This keeps the result at or before t, and
-		// truncating it again returns it unchanged.
-		if start, _ := t.ZoneBounds(); !start.IsZero() && truncated.Before(start) {
-			truncated = start
+		// offset took effect, which keeps the result at or before t. ZoneBounds
+		// also reports boundaries where the offset stays the same, such as the
+		// start of a year under a DST rule, so look past those.
+		_, offset := t.Zone()
+		for start, _ := t.ZoneBounds(); !start.IsZero() && truncated.Before(start); start, _ = start.Add(-time.Nanosecond).ZoneBounds() {
+			if _, before := start.Add(-time.Nanosecond).Zone(); before != offset {
+				truncated = start
+				break
+			}
 		}
 	case "day", "days":
 		truncated = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
