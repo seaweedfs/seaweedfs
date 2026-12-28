@@ -3,6 +3,7 @@ package filer_sync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,14 @@ import (
 )
 
 const waitTimeout = 20 * time.Second
+
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+func requestContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
 
 // cluster is a master, a volume server and a filer in one process.
 type cluster struct {
@@ -48,8 +57,19 @@ func weedBinary(t *testing.T) string {
 	return bin
 }
 
-// startWeed runs weed until the test ends, or stop is called, and prints the end of its log if the test failed.
-func startWeed(t *testing.T, name string, args ...string) (stop func()) {
+// process is a running weed.
+type process struct {
+	cmd    *exec.Cmd
+	exited chan struct{}
+}
+
+func (p *process) stop() {
+	p.cmd.Process.Kill()
+	<-p.exited
+}
+
+// startWeed runs weed until the test ends or stop, and prints the end of its log if the test failed.
+func startWeed(t *testing.T, name string, args ...string) *process {
 	logPath := filepath.Join(t.TempDir(), name+".log")
 	logFile, err := os.Create(logPath)
 	if err != nil {
@@ -61,53 +81,69 @@ func startWeed(t *testing.T, name string, args ...string) (stop func()) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stop = sync.OnceFunc(func() {
-		cmd.Process.Kill()
+	p := &process{cmd: cmd, exited: make(chan struct{})}
+	go func() {
 		cmd.Wait()
 		logFile.Close()
-	})
+		close(p.exited)
+	}()
 	t.Cleanup(func() {
-		stop()
+		p.stop()
 		if t.Failed() {
 			content, _ := os.ReadFile(logPath)
-			t.Logf("--- %s ---\n%s", name, content[max(0, len(content)-6000):])
+			t.Logf("--- %s ---\n%s", name, content[max(0, len(content)-20000):])
 		}
 	})
-	return stop
+	return p
 }
 
-// ports are allocated together, or clusters started side by side get the same.
-var ports = sync.OnceValue(func() chan int {
-	allocated, err := testutil.AllocateMiniPorts(90)
-	if err != nil {
-		panic(err)
+var (
+	portsLock sync.Mutex
+	portsUsed = map[int]bool{}
+)
+
+// freePorts returns ports no other cluster of this run has been given.
+func freePorts(t *testing.T, count int) (ports []int) {
+	portsLock.Lock()
+	defer portsLock.Unlock()
+	for len(ports) < count {
+		allocated, err := testutil.AllocateMiniPorts(count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, port := range allocated {
+			if !portsUsed[port] && len(ports) < count {
+				portsUsed[port] = true
+				ports = append(ports, port)
+			}
+		}
 	}
-	free := make(chan int, len(allocated))
-	for _, port := range allocated {
-		free <- port
-	}
-	return free
-})
+	return ports
+}
 
 // startCluster starts a cluster; store, if any, is the filer.toml it runs with.
 func startCluster(t *testing.T, name, dir, store string) *cluster {
-	pool := ports()
-	ports := []int{<-pool, <-pool, <-pool}
-	t.Cleanup(func() { // after weed has stopped
-		for _, port := range ports {
-			pool <- port
-		}
-	})
-	c := &cluster{t: t, name: name, dir: dir, filer: fmt.Sprintf("127.0.0.1:%d", ports[2])}
 	config := t.TempDir()
 	if store != "" {
 		if err := os.WriteFile(filepath.Join(config, "filer.toml"), []byte(store), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	startWeed(t, name, "-config_dir="+config, "server", "-ip=127.0.0.1", "-dir="+dir, "-master.volumeSizeLimitMB=32",
-		"-volume.max=100", "-filer", fmt.Sprintf("-master.port=%d", ports[0]), fmt.Sprintf("-volume.port=%d", ports[1]),
-		fmt.Sprintf("-filer.port=%d", ports[2]))
+	c := &cluster{t: t, name: name, dir: dir}
+	for attempt := 1; ; attempt++ {
+		ports := freePorts(t, 3)
+		c.filer = fmt.Sprintf("127.0.0.1:%d", ports[2])
+		server := startWeed(t, name, "-config_dir="+config, "server", "-ip=127.0.0.1", "-dir="+dir, "-master.volumeSizeLimitMB=32",
+			"-volume.max=100", "-filer", fmt.Sprintf("-master.port=%d", ports[0]), fmt.Sprintf("-volume.port=%d", ports[1]),
+			fmt.Sprintf("-filer.port=%d", ports[2]))
+		if c.waitReady(server) {
+			break
+		}
+		if attempt == 3 {
+			t.Fatalf("%s does not start", name)
+		}
+		t.Logf("%s exited, another program may have taken a port: starting it on others", name)
+	}
 
 	conn, err := grpc.NewClient(pb.ServerAddress(c.filer).ToGrpcAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -115,8 +151,22 @@ func startCluster(t *testing.T, name, dir, store string) *cluster {
 	}
 	t.Cleanup(func() { conn.Close() })
 	c.client = filer_pb.NewSeaweedFilerClient(conn)
-	c.eventually("takes writes", func() error { return c.put("/ready", "yes") })
 	return c
+}
+
+// waitReady waits until the cluster takes writes; false if its server exited.
+func (c *cluster) waitReady(server *process) bool {
+	exited := false
+	c.eventually("takes writes", func() error {
+		select {
+		case <-server.exited:
+			exited = true
+			return nil
+		default:
+			return c.put("/ready", "yes")
+		}
+	})
+	return !exited
 }
 
 // in returns the cluster to use in a subtest.
@@ -149,7 +199,7 @@ func (c *cluster) put(path, content string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -161,7 +211,7 @@ func (c *cluster) put(path, content string) error {
 }
 
 func (c *cluster) read(path string) (string, error) {
-	resp, err := http.Get("http://" + c.filer + path)
+	resp, err := httpClient.Get("http://" + c.filer + path)
 	if err != nil {
 		return "", err
 	}
@@ -175,7 +225,7 @@ func (c *cluster) read(path string) (string, error) {
 
 func (c *cluster) entry(path string) (*filer_pb.Entry, error) {
 	dir, name := util.FullPath(path).DirAndName()
-	resp, err := filer_pb.LookupEntry(context.Background(), c.client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+	resp, err := filer_pb.LookupEntry(requestContext(c.t), c.client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -188,7 +238,7 @@ func (c *cluster) update(path string, change func(entry *filer_pb.Entry)) {
 	c.must(err)
 	change(entry)
 	dir, _ := util.FullPath(path).DirAndName()
-	_, err = c.client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry})
+	_, err = c.client.UpdateEntry(requestContext(c.t), &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry})
 	c.must(err)
 }
 
@@ -220,20 +270,20 @@ func (c *cluster) link(path, newPath string, id []byte) {
 	c.must(err)
 	dir, name := util.FullPath(newPath).DirAndName()
 	entry.Name = name
-	c.must(filer_pb.CreateEntry(context.Background(), c.client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry, OExcl: true}))
+	c.must(filer_pb.CreateEntry(requestContext(c.t), c.client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry, OExcl: true}))
 }
 
 func (c *cluster) remove(path string) {
 	c.t.Helper()
 	dir, name := util.FullPath(path).DirAndName()
-	c.must(filer_pb.DoRemove(context.Background(), c.client, dir, name, true, false, false, false, nil))
+	c.must(filer_pb.DoRemove(requestContext(c.t), c.client, dir, name, true, false, false, false, nil))
 }
 
 func (c *cluster) rename(path, newPath string) {
 	c.t.Helper()
 	oldDir, oldName := util.FullPath(path).DirAndName()
 	newDir, newName := util.FullPath(newPath).DirAndName()
-	_, err := c.client.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+	_, err := c.client.AtomicRenameEntry(requestContext(c.t), &filer_pb.AtomicRenameEntryRequest{
 		OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName})
 	c.must(err)
 }
@@ -241,10 +291,11 @@ func (c *cluster) rename(path, newPath string) {
 func (c *cluster) waitGone(path string) {
 	c.t.Helper()
 	c.eventually(path+" is deleted", func() error {
-		if entry, err := c.entry(path); err == nil {
-			return fmt.Errorf("still there: %v", entry)
+		entry, err := c.entry(path)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
 		}
-		return nil
+		return fmt.Errorf("still there: %v, %v", entry, err)
 	})
 }
 

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/viper"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	leveldb "github.com/seaweedfs/seaweedfs/weed/filer/leveldb2"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -17,9 +19,9 @@ const leveldb3Toml = "[leveldb3]\nenabled = true\ndir = \"%s/filerldb3\"\n"
 // seedOldFile stores a file as filers did before entries had an inode number.
 func seedOldFile(t *testing.T, clusterDir, path string, created time.Time) {
 	store := &leveldb.LevelDB2Store{}
-	viper := util.GetViper()
-	viper.Set("seed.dir", clusterDir+"/filerldb2")
-	if err := store.Initialize(viper, "seed."); err != nil {
+	config := util.NewViperProxy(viper.New())
+	config.Set("dir", clusterDir+"/filerldb2")
+	if err := store.Initialize(config, ""); err != nil {
 		t.Fatal(err)
 	}
 	defer store.Shutdown()
@@ -34,7 +36,7 @@ func shownInode(entry *filer_pb.Entry, path string) uint64 {
 	return filer.FromPbEntry(dir, entry).ShownInode()
 }
 
-func startSync(t *testing.T, a, b *cluster, aPath, bPath string, oneWay bool, more ...string) (stop func()) {
+func startSync(t *testing.T, a, b *cluster, aPath, bPath string, oneWay bool, more ...string) *process {
 	return startWeed(t, "sync", append([]string{"filer.sync", "-a=" + a.filer, "-b=" + b.filer, "-a.path=" + aPath, "-b.path=" + bPath, fmt.Sprintf("-isActivePassive=%v", oneWay)}, more...)...)
 }
 
@@ -126,9 +128,9 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 		b.waitGone(bPath + "/sub/f3")
 		b.waitContent("other", bPath+"/f2")
 		b.eventually("the record goes with the last name", func() error {
-			resp, err := b.client.KvGet(context.Background(), &filer_pb.KvGetRequest{Key: id})
-			if err == nil && len(resp.Value) > 0 {
-				err = fmt.Errorf("%d bytes left", len(resp.Value))
+			resp, err := b.client.KvGet(requestContext(t), &filer_pb.KvGetRequest{Key: id})
+			if err == nil && (resp.Error != "" || len(resp.Value) > 0) {
+				err = fmt.Errorf("%d bytes left, %s", len(resp.Value), resp.Error)
 			}
 			return err
 		})
@@ -148,6 +150,20 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 	})
 
 	if oneWay {
+		t.Run("a snapshot on the target", func(t *testing.T) {
+			a, b := a.in(t), b.in(t)
+			a.must(a.put(aPath+"/s", "one"))
+			b.waitContent("one", bPath+"/s")
+			b.link(bPath+"/s", bPath+"/.snapshot/s", filer.NewHardLinkId())
+			a.write(aPath+"/s", "two")
+			b.waitContent("two", bPath+"/s")
+			b.waitLinked("one", bPath+"/.snapshot/s")
+			kept, err := b.entry(bPath + "/.snapshot/s")
+			b.must(err)
+			if now, err := b.entry(bPath + "/s"); err != nil || now.Attributes.Inode == kept.Attributes.Inode {
+				t.Errorf("two files with inode %d, %v", kept.Attributes.Inode, err)
+			}
+		})
 		return
 	}
 	t.Run("both sides change a linked file", func(t *testing.T) {
@@ -203,11 +219,11 @@ func TestLateSyncAndReplay(t *testing.T) {
 			a.must(a.put("/data/f1", "one"))
 			a.link("/data/f1", "/data/f2", filer.NewHardLinkId())
 			a.link("/data/f1", "/data/f3", nil)
-			stop := startSync(t, a, b, "/data", bPath, false)
+			running := startSync(t, a, b, "/data", bPath, false)
 			b.waitLinked("one", bPath+"/f1", bPath+"/f2", bPath+"/f3")
 			a.must(a.put("/data/h1", "one"))
 			b.waitContent("one", bPath+"/h1")
-			stop()
+			running.stop()
 
 			a.link("/data/h1", "/data/h2", filer.NewHardLinkId())
 			b.write(bPath+"/h1", "newer")
@@ -218,7 +234,7 @@ func TestLateSyncAndReplay(t *testing.T) {
 			a.write("/data/g1", "kept")
 			a.remove("/data/g1")
 			a.must(a.put("/data/g1", "another file"))
-			stop = startSync(t, a, b, "/data", bPath, false)
+			running = startSync(t, a, b, "/data", bPath, false)
 			b.waitContent("another file", bPath+"/g1")
 			id := b.waitLinked("two", bPath+"/f2", bPath+"/f3")
 			b.waitLinked("kept", bPath+"/g2")
@@ -226,7 +242,7 @@ func TestLateSyncAndReplay(t *testing.T) {
 			b.waitLinked("newer", bPath+"/h1", bPath+"/h2")
 			before, err := b.entry(bPath + "/f2")
 			b.must(err)
-			stop()
+			running.stop()
 
 			a.must(a.put("/data/last", "last"))
 			startSync(t, a, b, "/data", bPath, false, "-a.fromTsMs=1", "-b.fromTsMs=1")
@@ -261,4 +277,12 @@ func TestLinkAcrossBuckets(t *testing.T) {
 	a.write("/buckets/second/f2", "three")
 	b.waitContent("two", "/buckets/first/f1")
 	b.waitContent("three", "/buckets/second/f2")
+	b.waitContent("two", "/buckets/first/f1")
+	first, err := b.entry("/buckets/first/f1")
+	b.must(err)
+	second, err := b.entry("/buckets/second/f2")
+	b.must(err)
+	if len(second.HardLinkId) > 0 && string(first.HardLinkId) == string(second.HardLinkId) {
+		t.Errorf("both buckets have link %x", first.HardLinkId)
+	}
 }
