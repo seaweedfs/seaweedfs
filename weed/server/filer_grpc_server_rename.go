@@ -258,7 +258,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	if err != nil {
 		return nil, lockRefusalStatus(err)
 	}
-	lastEventTsNs := fs.finishRename(afterCommitCtx, effects, req.Signatures)
+	lastEventTsNs := fs.finishRename(afterCommitCtx, newParent.Child(req.NewName), effects, req.Signatures)
 	if req.IsMoved {
 		return &filer_pb.AtomicRenameEntryResponse{TsNs: lastEventTsNs}, nil
 	}
@@ -428,7 +428,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	var lastEventTsNs int64
 	go func() {
 		defer close(finished)
-		lastEventTsNs = fs.finishRename(afterCommitCtx, effects, req.Signatures)
+		lastEventTsNs = fs.finishRename(afterCommitCtx, newParent.Child(req.NewName), effects, req.Signatures)
 	}()
 	if held != nil {
 		err = held.release()
@@ -562,13 +562,13 @@ func retryableRename(oldEntry *filer.Entry, effects *renameEffects) bool {
 
 // finishRename does what a committed rename leaves for after its commit and
 // returns the log position of the last event it emitted.
-func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects, signatures []int32) int64 {
+func (fs *FilerServer) finishRename(ctx context.Context, target util.FullPath, effects *renameEffects, signatures []int32) int64 {
 	// Chunks from an overwritten rename target are only deletable after the
 	// rename transaction has committed: anything that fails mid-rename (move,
 	// child moves, oldPath delete, CommitTransaction) would otherwise leave
 	// live metadata pointing at freshly-deleted chunks.
 	if len(effects.pendingChunkDeletes) > 0 {
-		fs.filer.DeleteChunksNotRecursive(effects.pendingChunkDeletes)
+		fs.filer.DeleteReplacedChunks(target, effects.pendingChunkDeletes)
 	}
 	for _, event := range effects.metadataEvents {
 		if event.checkParents {

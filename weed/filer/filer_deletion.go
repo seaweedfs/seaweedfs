@@ -87,6 +87,7 @@ type DeletionRetryItem struct {
 	heapIndex int  // index in the heap (for heap.Interface)
 	inFlight  bool // true when item is being processed, prevents duplicate additions
 	manifest  *filer_pb.FileChunk
+	path      util.FullPath // of the entry that had the manifest
 	fsync     bool
 }
 
@@ -209,10 +210,10 @@ func retryDelay(retryCount int) time.Duration {
 // AddOrUpdate adds a new failed deletion or updates an existing one
 // Time complexity: O(log N) for insertion/update
 func (q *DeletionRetryQueue) AddOrUpdate(fileId string, errorMsg string, ledgerEpoch uint64) {
-	q.addOrUpdate(fileId, errorMsg, ledgerEpoch, nil, false)
+	q.addOrUpdate("", fileId, errorMsg, ledgerEpoch, nil, false)
 }
 
-func (q *DeletionRetryQueue) addOrUpdate(fileId string, errorMsg string, ledgerEpoch uint64, manifest *filer_pb.FileChunk, fsync bool) {
+func (q *DeletionRetryQueue) addOrUpdate(path util.FullPath, fileId string, errorMsg string, ledgerEpoch uint64, manifest *filer_pb.FileChunk, fsync bool) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
@@ -248,6 +249,7 @@ func (q *DeletionRetryQueue) addOrUpdate(fileId string, errorMsg string, ledgerE
 		ledgerEpoch: ledgerEpoch,
 		inFlight:    false,
 		manifest:    manifest,
+		path:        path,
 		fsync:       fsync,
 	}
 	heap.Push(&q.heap, item)
@@ -764,7 +766,7 @@ func (f *Filer) loopProcessingDeletionRetry(lookupFunc func([]string) (map[strin
 					// recorded. A surviving newer record still needs work, so
 					// it goes back through the hot queue.
 					if !f.forgetDeletionEpoch(item.FileId, item.ledgerEpoch) {
-						f.queueDeletions(false, item.FileId)
+						f.queueDeletions("", false, item.FileId)
 					}
 				}
 				if len(readyItems) == 0 {
@@ -842,7 +844,7 @@ func (f *Filer) processRetryBatch(readyItems []*DeletionRetryItem, lookupFunc fu
 			// gave up: drop the record, unless the id was re-queued meanwhile
 			// — a surviving newer record goes back through the hot queue.
 			if !f.forgetDeletionEpoch(item.FileId, item.ledgerEpoch) {
-				f.queueDeletions(false, item.FileId)
+				f.queueDeletions("", false, item.FileId)
 			}
 			glog.Warningf("permanent error on retry for %s after %d attempts: %s", item.FileId, item.RetryCount, outcome.errorMsg)
 		}
@@ -872,12 +874,17 @@ func (f *Filer) processRetryBatch(readyItems []*DeletionRetryItem, lookupFunc fu
 // although they failed, and no other upload's chunk that has the id.
 func (f *Filer) DeleteFailedUploads(fileIds ...string) {
 	for _, fileId := range fileIds {
-		f.queueDeletions(false, failedUploadMark+fileId)
+		f.queueDeletions("", false, failedUploadMark+fileId)
 	}
 }
 
+// DeleteFileIds deletes chunks that HoldDeletions held.
+func (f *Filer) DeleteFileIds(fsync bool, fileIds ...string) {
+	f.queueDeletions("", fsync, fileIds...)
+}
+
 func (f *Filer) DeleteUncommittedChunks(ctx context.Context, chunks []*filer_pb.FileChunk) {
-	f.doDeleteChunks(ctx, chunks, false)
+	f.doDeleteChunks(ctx, "", chunks, false)
 }
 
 func (f *Filer) DeleteChunks(ctx context.Context, fullpath util.FullPath, chunks []*filer_pb.FileChunk) {
@@ -885,13 +892,13 @@ func (f *Filer) DeleteChunks(ctx context.Context, fullpath util.FullPath, chunks
 	if rule.DisableChunkDeletion {
 		return
 	}
-	f.doDeleteChunks(ctx, chunks, rule.GetFsync())
+	f.doDeleteChunks(ctx, fullpath, chunks, rule.GetFsync())
 }
 
-func (f *Filer) doDeleteChunks(ctx context.Context, chunks []*filer_pb.FileChunk, fsync bool) {
+func (f *Filer) doDeleteChunks(ctx context.Context, path util.FullPath, chunks []*filer_pb.FileChunk, fsync bool) {
 	for _, chunk := range chunks {
 		if !chunk.IsChunkManifest {
-			f.queueDeletions(fsync, chunk.GetFileIdString())
+			f.queueDeletions(path, fsync, chunk.GetFileIdString())
 			continue
 		}
 		// The manifest needle is the only record of its sub-chunks, so it
@@ -899,10 +906,10 @@ func (f *Filer) doDeleteChunks(ctx context.Context, chunks []*filer_pb.FileChunk
 		fileIds, err := f.manifestFileIds(ctx, chunk)
 		if err != nil {
 			glog.WarningfCtx(ctx, "failed to resolve manifest %s, will retry: %v", chunk.GetFileIdString(), err)
-			f.manifestRetries().addOrUpdate(chunk.GetFileIdString(), err.Error(), 0, chunk, fsync)
+			f.manifestRetries().addOrUpdate(path, chunk.GetFileIdString(), err.Error(), 0, chunk, fsync)
 			continue
 		}
-		f.queueDeletions(fsync, fileIds...)
+		f.queueDeletions(path, fsync, fileIds...)
 	}
 }
 
@@ -946,7 +953,7 @@ func (f *Filer) processManifestRetries(ctx context.Context) {
 	for passCtx.Err() == nil {
 		ready, expired := q.GetReadyItems(1)
 		for _, item := range expired {
-			f.queueDeletions(item.fsync, item.FileId)
+			f.queueDeletions(item.path, item.fsync, item.FileId)
 		}
 		if len(ready) == 0 {
 			if len(expired) == 0 {
@@ -974,16 +981,23 @@ func (f *Filer) retryManifest(ctx context.Context, q *DeletionRetryQueue, item *
 	}
 	for {
 		fsync := q.fsyncOf(item)
-		f.queueDeletions(fsync, fileIds...)
+		f.queueDeletions(item.path, fsync, fileIds...)
 		if q.removeUnlessFsyncChanged(item, fsync) {
 			return
 		}
 	}
 }
 
+// DeleteChunksNotRecursive is for chunks that no entry has had.
 func (f *Filer) DeleteChunksNotRecursive(chunks []*filer_pb.FileChunk) {
+	f.DeleteReplacedChunks("", chunks)
+}
+
+// DeleteReplacedChunks deletes chunks that the entry at path had, and of a
+// manifest only the manifest.
+func (f *Filer) DeleteReplacedChunks(path util.FullPath, chunks []*filer_pb.FileChunk) {
 	for _, chunk := range chunks {
-		f.queueDeletions(false, chunk.GetFileIdString())
+		f.queueDeletions(path, false, chunk.GetFileIdString())
 	}
 }
 
@@ -1014,6 +1028,6 @@ func (f *Filer) DeleteChunksIfNotNew(ctx context.Context, oldEntry, newEntry *En
 	// as DeleteChunks: the old entry's path decides fsync
 	fsync := f.FilerConf.MatchStorageRule(string(oldEntry.FullPath)).GetFsync()
 	for _, chunk := range toDelete {
-		f.queueDeletions(fsync, chunk.GetFileIdString())
+		f.queueDeletions(oldEntry.FullPath, fsync, chunk.GetFileIdString())
 	}
 }

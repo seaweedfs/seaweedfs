@@ -26,6 +26,8 @@ var (
 	logPrefix = []byte("\x00log")
 	// position of the first record since a change that was not logged
 	logBeganKey = []byte("\x00began")
+	// chunks to delete once the copies have the change that let go of them
+	deletionsPrefix = []byte("\x00del")
 )
 
 const (

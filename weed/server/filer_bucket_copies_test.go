@@ -175,6 +175,106 @@ func TestCopyIsBehindAfterTheOwnerStartsAgain(t *testing.T) {
 	require.True(t, c.bucket("b").isUpToDate(copied, false))
 }
 
+func TestChunksAreDeletedOnceTheCopiesKnow(t *testing.T) {
+	master := &shardMaster{leaseMs: 10_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	var filers []*FilerServer
+	for i := range 3 {
+		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
+		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
+		fs.filer.HoldDeletions = fs.holdDeletions
+		filers = append(filers, fs)
+	}
+	owner, next, third := filers[0], filers[1], filers[2]
+	write := func(fs *FilerServer, name string, fileIds ...string) {
+		t.Helper()
+		entry := &filer_pb.Entry{Name: name, Attributes: raceFileAttributes()}
+		for i, fileId := range fileIds {
+			entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{FileId: fileId, Offset: int64(i), Size: 1, ModifiedTsNs: time.Now().UnixNano()})
+		}
+		_, err := fs.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: entry})
+		require.NoError(t, err)
+	}
+	all := map[string]bool{}
+	deleted := func(fs *FilerServer, fileId string) bool {
+		fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) {
+			for _, id := range fileIds {
+				all[string(fs.option.Host)+id] = true
+			}
+		})
+		return all[string(fs.option.Host)+fileId]
+	}
+	requireDeleted := func(fs *FilerServer, fileId string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return deleted(fs, fileId) }, 20*time.Second, 20*time.Millisecond, fileId)
+	}
+
+	write(owner, "f", "1,0100000001")
+	write(owner, "f", "1,0200000002")
+	requireDeleted(owner, "1,0100000001") // a bucket without copies
+
+	master.move(owner.option.Host, next.option.Host, third.option.Host)
+	stop := make([]context.CancelFunc, 3)
+	for i, fs := range filers {
+		fs.startBucketLease(fs.masterCtx)
+		var following context.Context
+		following, stop[i] = context.WithCancel(fs.masterCtx)
+		go fs.followBucketOwners(following)
+		go fs.keepBucketCopies(fs.masterCtx)
+		go fs.keepBucketDeletions(fs.masterCtx)
+	}
+	require.Eventually(t, func() bool { return master.isUpToDate(next, third) }, 20*time.Second, 20*time.Millisecond)
+	write(owner, "f", "1,0300000003")
+	requireDeleted(owner, "1,0200000002")
+
+	// one copy no longer hears of the changes, and may take over all the same
+	stop[1]()
+	time.Sleep(100 * time.Millisecond)
+	write(owner, "f", "1,0400000004")
+	time.Sleep(3 * time.Second)
+	require.True(t, master.isUpToDate(next, third))
+	require.False(t, deleted(owner, "1,0300000003"))
+	master.move(next.option.Host, owner.option.Host, third.option.Host)
+	for _, fs := range filers {
+		require.NoError(t, fs.renewBucketLease(t.Context()))
+	}
+	entry, err := next.filer.Store.FindEntry(t.Context(), "/buckets/b/f")
+	require.NoError(t, err)
+	require.Equal(t, "1,0300000003", entry.GetChunks()[0].GetFileIdString())
+	require.True(t, owner.holdDeletions("b", false, []string{"1,0300000003"}), "of a write that was under way")
+	require.Eventually(t, func() bool { return master.isUpToDate(owner, third) }, 20*time.Second, 20*time.Millisecond)
+	require.False(t, deleted(owner, "1,0300000003"))
+
+	// the next owner deletes what the last one stored
+	db, err := third.bucketLogStore().BucketLog("b")
+	require.NoError(t, err)
+	stop[0]()
+	time.Sleep(100 * time.Millisecond)
+	write(next, "f", "1,0500000005")
+	require.Eventually(t, func() bool {
+		rows := 0
+		require.NoError(t, db.EachDeletions(func(_ uint64, value []byte) {
+			if slices.Contains(toHeldFileIds(0, value).fileIds, "1,0300000003") {
+				rows++
+			}
+		}))
+		return rows == 1
+	}, 5*time.Second, 20*time.Millisecond)
+	require.False(t, deleted(next, "1,0300000003"))
+	master.move(third.option.Host) // it has no copies, but the file ids that it got
+	for _, fs := range filers {
+		require.NoError(t, fs.renewBucketLease(t.Context()))
+	}
+	requireDeleted(third, "1,0300000003")
+	require.Eventually(t, func() bool {
+		rows := 0
+		require.NoError(t, db.EachDeletions(func(uint64, []byte) { rows++ }))
+		return rows == 0
+	}, 5*time.Second, 20*time.Millisecond)
+	require.False(t, deleted(owner, "1,0300000003"))
+	require.False(t, deleted(third, "1,0500000005"))
+}
+
 func TestCopyThatFallsBehind(t *testing.T) {
 	a, b := pb.ServerAddress("a:1.2"), pb.ServerAddress("b:1.2")
 	c := &bucketCopies{}

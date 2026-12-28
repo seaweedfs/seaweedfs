@@ -427,8 +427,8 @@ func (f *Filer) deleteChunksOfRemovedChildren(ctx context.Context, dir util.Full
 			chunks = append(chunks, owner.chunks...)
 		}
 	}
-	f.doDeleteChunks(ctx, chunks, false)
-	f.doDeleteChunks(ctx, fsyncChunks, true)
+	f.doDeleteChunks(ctx, dir, chunks, false)
+	f.doDeleteChunks(ctx, dir, fsyncChunks, true)
 }
 
 func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isDeletingBucket, isFromOtherCluster bool, signatures []int32, children *multipartRemoval) (err error) {
@@ -547,8 +547,8 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	}
 	if !f.FilerConf.MatchStorageRule(string(entry.FullPath)).DisableChunkDeletion {
 		// a child's own path decides fsync, as when it is deleted alone
-		f.doDeleteChunks(ctx, chunksToDelete, false)
-		f.doDeleteChunks(ctx, fsyncChunksToDelete, true)
+		f.doDeleteChunks(ctx, entry.FullPath, chunksToDelete, false)
+		f.doDeleteChunks(ctx, entry.FullPath, fsyncChunksToDelete, true)
 	}
 
 	return nil

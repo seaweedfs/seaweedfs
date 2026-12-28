@@ -37,6 +37,7 @@ type bucketLogStore interface {
 	CopyBucket(ctx context.Context, bucket string, each func(changes []byte) error) (leveldb_handle.LogRecord, error)
 	ReplaceBucket(ctx context.Context, bucket string, fill func(add func(changes []byte) error) (leveldb_handle.LogRecord, error)) error
 	ApplyBucketLog(ctx context.Context, bucket string, record leveldb_handle.LogRecord) error
+	Write(ctx context.Context, db *leveldb_handle.DB, keys, values [][]byte) error
 }
 
 // bucketCopies is what this filer knows of the copies of the buckets it owns.
@@ -46,11 +47,14 @@ type bucketCopies struct {
 	mu      sync.Mutex
 	buckets map[string]*copiedBucket
 	streams map[*followStream]struct{}
+
+	deletions bucketDeletions
 }
 
 type copiedBucket struct {
 	last      uint64 // position of the last record since this filer runs, 0 for none
 	trimmedAt uint64 // last when the log was trimmed
+	released  uint64 // chunks are deleted that copies behind this may list
 	copies    map[pb.ServerAddress]*bucketCopy
 }
 
@@ -60,6 +64,7 @@ type bucketCopy struct {
 	endAt      time.Time
 	caughtUpAt time.Time // when the copy last had all there was
 	caughtUp   bool      // false while caughtUpAt is only when it was first named
+	claimed    bool      // the master may take it for up to date
 }
 
 // followStream is a filer that has copies of buckets this one owns.
@@ -129,13 +134,19 @@ func (c *bucketCopies) onRecord(bucket string, position uint64) {
 	}
 }
 
+// startOver is for a copy that needs all of the bucket again.
+func (b *copiedBucket) startOver(filer pb.ServerAddress) {
+	copied := b.of(filer)
+	*copied = bucketCopy{claimed: copied.claimed}
+}
+
 // isUpToDate has mu held.
 func (b *copiedBucket) isUpToDate(filer pb.ServerAddress, was bool) bool {
 	copied := b.of(filer)
 	if copied.reached != 0 && copied.reached >= b.last {
 		return true
 	}
-	return (was || copied.caughtUp) && time.Since(copied.caughtUpAt) < bucketCopyMaxDelay
+	return (was || copied.caughtUp && copied.reached >= b.released) && time.Since(copied.caughtUpAt) < bucketCopyMaxDelay
 }
 
 func (fs *FilerServer) bucketLogStore() bucketLogStore {
@@ -151,15 +162,17 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 	if store == nil {
 		return
 	}
-	c, logs := &fs.bucketCopies, make(map[string]uint64)
+	c, logs, ofOthers := &fs.bucketCopies, make(map[string]uint64), make(map[string]bool)
 	if onlyStart {
 		for bucket, term := range c.logs {
 			logs[bucket] = term
 		}
 	}
 	for _, shard := range shards {
-		switch isOwner := fs.option.Host.Equals(pb.ServerAddress(shard.Owner)); {
-		case isOwner && len(shard.Copies) > 0:
+		isOwner := fs.option.Host.Equals(pb.ServerAddress(shard.Owner))
+		ofOthers[shard.Bucket] = !isOwner
+		switch {
+		case isOwner: // also without copies: file ids to delete may have come with the bucket
 			logs[shard.Bucket] = shard.Term
 		case !isOwner && !onlyStart && hasFiler(shard.Copies, fs.option.Host):
 			logs[shard.Bucket] = 0
@@ -174,6 +187,7 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 	c.mu.Unlock()
 	c.logs = logs
 	store.SetBucketLogs(logs, c.onRecord)
+	fs.holdDeletionsOf(logs, ofOthers)
 }
 
 func hasFiler(filers []string, filer pb.ServerAddress) bool {
@@ -273,6 +287,7 @@ func (c *bucketCopies) report(s *followStream, req *filer_pb.FollowBucketsReques
 	copied := c.bucket(req.Bucket).of(s.filer)
 	if position := req.Last.GetPosition(); position > copied.reached {
 		copied.reached = position
+		c.deletions.progress(req.Bucket)
 	}
 	if copied.end != 0 && copied.reached >= copied.end {
 		copied.caughtUpAt, copied.caughtUp = copied.endAt, true
@@ -326,7 +341,7 @@ func (fs *FilerServer) sendBucketLog(store bucketLogStore, s *followStream, buck
 	if resp.Refused || resp.CopyFirst {
 		delete(s.sent, bucket)
 		if resp.CopyFirst {
-			*c.bucket(bucket).of(s.filer) = bucketCopy{}
+			c.bucket(bucket).startOver(s.filer)
 		}
 	} else {
 		s.sent[bucket] = last
@@ -364,7 +379,7 @@ func (fs *FilerServer) CopyBucket(req *filer_pb.CopyBucketRequest, stream filer_
 	}
 	c := &fs.bucketCopies
 	c.mu.Lock()
-	*c.bucket(req.Bucket).of(copy) = bucketCopy{}
+	c.bucket(req.Bucket).startOver(copy)
 	c.mu.Unlock()
 	if err := fs.updateUpToDate(stream.Context(), req.Bucket); err != nil {
 		return err
@@ -397,8 +412,15 @@ func (fs *FilerServer) updateUpToDate(ctx context.Context, bucket string) error 
 				upToDate = append(upToDate, copied)
 			}
 		}
+		isStored := len(upToDate) == len(shard.UpToDate) && !slices.ContainsFunc(upToDate, func(f string) bool { return !slices.Contains(shard.UpToDate, f) })
+		if found {
+			for _, copied := range shard.Copies {
+				state := b.of(pb.ServerAddress(copied))
+				state.claimed = slices.Contains(upToDate, copied) || state.claimed && !isStored
+			}
+		}
 		c.mu.Unlock()
-		if len(upToDate) == len(shard.UpToDate) && !slices.ContainsFunc(upToDate, func(f string) bool { return !slices.Contains(shard.UpToDate, f) }) {
+		if isStored {
 			return nil
 		}
 		next := &master_pb.BucketShard{Bucket: bucket, Version: shard.Version, Owner: shard.Owner, Copies: shard.Copies, UpToDate: upToDate}

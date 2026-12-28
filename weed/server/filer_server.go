@@ -469,9 +469,11 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		shard, leased, _ := fs.bucketShards.get(fs.filer.DetectBucket(path))
 		return pb.ServerAddress(shard.GetOwner()), leased
 	}
+	fs.filer.HoldDeletions = fs.holdDeletions
 	fs.startBucketLease(fs.masterCtx)
 	go fs.followBucketOwners(fs.masterCtx)
 	go fs.keepBucketCopies(fs.masterCtx)
+	go fs.keepBucketDeletions(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this
