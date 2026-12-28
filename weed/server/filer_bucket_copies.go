@@ -38,6 +38,7 @@ type bucketLogStore interface {
 	CopyBucket(ctx context.Context, bucket string, each func(changes []byte) error) (leveldb_handle.LogRecord, error)
 	ReplaceBucket(ctx context.Context, bucket string, fill func(add func(changes []byte) error) (leveldb_handle.LogRecord, error)) error
 	ApplyBucketLog(ctx context.Context, bucket string, record leveldb_handle.LogRecord) error
+	FormerChanges(bucket string, within time.Duration) (paths map[util.FullPath]bool, from uint64, err error)
 	Write(ctx context.Context, db *leveldb_handle.DB, keys, values [][]byte) error
 }
 
@@ -48,6 +49,7 @@ type bucketCopies struct {
 	mu      sync.Mutex
 	buckets map[string]*copiedBucket
 	streams map[*followStream]struct{}
+	repeats map[string]bool // buckets this filer got, until their last events are sent again
 
 	deletions bucketDeletions
 }
@@ -187,6 +189,14 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 	for bucket := range c.buckets {
 		if logs[bucket] == 0 || logs[bucket] != c.logs[bucket] {
 			delete(c.buckets, bucket)
+		}
+	}
+	for bucket, term := range logs {
+		if term != 0 && term != c.logs[bucket] {
+			if c.repeats == nil {
+				c.repeats = make(map[string]bool)
+			}
+			c.repeats[bucket] = true
 		}
 	}
 	c.mu.Unlock()
@@ -492,6 +502,10 @@ func (fs *FilerServer) trimBucketLog(store bucketLogStore, bucket string) error 
 	shard, _, _ := fs.bucketShards.get(bucket)
 	c, before := &fs.bucketCopies, uint64(math.MaxUint64)
 	c.mu.Lock()
+	if c.repeats[bucket] {
+		c.mu.Unlock()
+		return nil
+	}
 	b := c.bucket(bucket)
 	last := b.last
 	for _, copied := range shard.GetCopies() {
@@ -499,6 +513,7 @@ func (fs *FilerServer) trimBucketLog(store bucketLogStore, bucket string) error 
 			before = reached
 		}
 	}
+	before = min(before, uint64(time.Now().Add(-bucketEventsRepeated).UnixNano()))
 	isDone := b.trimmedAt == last && before >= last
 	c.mu.Unlock()
 	if isDone {

@@ -2,10 +2,13 @@ package leveldb
 
 import (
 	"context"
+	"crypto/md5"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 
@@ -221,6 +224,39 @@ func (store *LevelDB3Store) ApplyBucketLog(ctx context.Context, bucket string, r
 		return err
 	}
 	return db.ApplyLog(record, nil)
+}
+
+// FormerChanges returns the entries that the owner before changed last, within
+// the given time, unless it handed the bucket over. from is when that time began.
+func (store *LevelDB3Store) FormerChanges(bucket string, within time.Duration) (paths map[weed_util.FullPath]bool, from uint64, err error) {
+	db, err := store.BucketLog(bucket)
+	if err != nil {
+		return nil, 0, err
+	}
+	paths = make(map[weed_util.FullPath]bool)
+	from, err = db.FormerLog(within, func(record leveldb_handle.LogRecord) error {
+		changed, err := toChangedKeys(record.Changes)
+		if err != nil {
+			return err
+		}
+		dirs := make(map[string]weed_util.FullPath)
+		for i, key := range changed.keys {
+			if dir, found := leveldb_handle.ToChangedDir(key, changed.values[i]); found {
+				dirs[string(hashToBytes(dir))] = weed_util.FullPath("/buckets/" + bucket + strings.TrimSuffix(dir, "/"))
+			}
+		}
+		for _, key := range changed.keys {
+			if leveldb_handle.IsHandedOver(key) {
+				clear(paths)
+			} else if len(key) > md5.Size {
+				if dir, found := dirs[string(key[:md5.Size])]; found {
+					paths[dir.Child(getNameFromKey(key))] = true
+				}
+			}
+		}
+		return nil
+	})
+	return paths, from, err
 }
 
 // changedKeys collects the changes of a batch.

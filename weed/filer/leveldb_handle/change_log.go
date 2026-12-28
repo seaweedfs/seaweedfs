@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"sync"
 	"time"
@@ -28,6 +29,9 @@ var (
 	logBeganKey = []byte("\x00began")
 	// chunks to delete once the copies have the change that let go of them
 	deletionsPrefix = []byte("\x00del")
+	// only in records, which put these to tell what their changes are of
+	changedDirPrefix = []byte("\x00dir")
+	handedOverKey    = []byte("\x00over")
 )
 
 const (
@@ -53,6 +57,9 @@ type changeLog struct {
 	mu     sync.Mutex
 	last   LogRecord
 	lastOf *leveldb.DB // that last was read from, nil if unknown
+
+	former    uint64 // position of the last record from before StartLog
+	hasFormer bool   // false until the first record after it
 
 	onRecord func(position uint64)
 	hasLease func() bool // nil for always
@@ -112,7 +119,92 @@ func (d *DB) StopLog() {
 func (d *DB) setLog(term uint64, follows bool) {
 	d.commitMu.Lock()
 	defer d.commitMu.Unlock()
+	d.setLogLocked(term, follows)
+}
+
+func (d *DB) setLogLocked(term uint64, follows bool) {
+	d.log.mu.Lock()
+	defer d.log.mu.Unlock()
+	if term != d.log.term {
+		d.log.hasFormer = false
+	}
 	d.log.term, d.log.follows = term, follows
+}
+
+// HandOverLog is FollowLog for an owner that has sent the events of all its
+// changes. Its last record says so.
+func (d *DB) HandOverLog() error {
+	d.commitMu.Lock()
+	defer d.commitMu.Unlock()
+	batch := new(leveldb.Batch)
+	batch.Delete(handedOverKey)
+	if d.log.term != 0 {
+		if err := d.writeLogged(batch, nil); err != nil {
+			return err
+		}
+	}
+	d.setLogLocked(0, true)
+	return nil
+}
+
+// ChangedDirKey is written, with the directory as its value, beside the changes
+// in a directory. Their own keys only have its hash. It is shorter than any key
+// of a store, so that it is never taken for one.
+func ChangedDirKey(dir string) []byte {
+	h := fnv.New64a()
+	h.Write([]byte(dir))
+	return h.Sum(changedDirPrefix[:len(changedDirPrefix):len(changedDirPrefix)])
+}
+
+func ToChangedDir(key, value []byte) (dir string, found bool) {
+	if !isChangedDir(key) {
+		return "", false
+	}
+	return string(value), true
+}
+
+func isChangedDir(key []byte) bool {
+	return len(key) == len(changedDirPrefix)+8 && bytes.HasPrefix(key, changedDirPrefix)
+}
+
+func IsHandedOver(key []byte) bool {
+	return bytes.Equal(key, handedOverKey)
+}
+
+// isForLog has commitMu held.
+func (d *DB) isForLog(key []byte) bool {
+	return d.log.term != 0 || !isChangedDir(key)
+}
+
+// FormerLog hands on the last records from before StartLog, those of the time
+// within, and returns the position they start at.
+func (d *DB) FormerLog(within time.Duration, each func(LogRecord) error) (from uint64, err error) {
+	last, err := d.LastLog()
+	if err != nil {
+		return 0, err
+	}
+	d.log.mu.Lock()
+	former := last.Position
+	if d.log.hasFormer {
+		former = d.log.former
+	}
+	d.log.mu.Unlock()
+	if former == 0 {
+		return 0, nil
+	}
+	from = former - min(former, uint64(within))
+	iter := d.NewIterator(&leveldb_util.Range{Start: logKey(from), Limit: logKey(former + 1)}, nil)
+	defer iter.Release()
+	for iter.Next() {
+		record, err := toLogRecord(iter.Key(), iter.Value())
+		if err == nil && record.Term != 0 {
+			err = each(record)
+		}
+		if err != nil {
+			return from, err
+		}
+	}
+	return from, iter.Error()
 }
 
 // LastLog returns the last record without its changes, a zero one for none.
@@ -213,7 +305,11 @@ func (d *DB) writeNextRecord(wo *opt.WriteOptions, next func(last LogRecord) (Lo
 		}
 		batch := new(leveldb.Batch)
 		if len(record.Changes) > 0 {
-			if err := batch.Load(slices.Clip(record.Changes)); err != nil {
+			logged := new(leveldb.Batch)
+			if err := logged.Load(slices.Clip(record.Changes)); err != nil {
+				return fmt.Errorf("change %d: %w", record.Position, err)
+			}
+			if err := logged.Replay(storedChanges{batch}); err != nil {
 				return fmt.Errorf("change %d: %w", record.Position, err)
 			}
 		}
@@ -226,11 +322,31 @@ func (d *DB) writeNextRecord(wo *opt.WriteOptions, next func(last LogRecord) (Lo
 			return err
 		}
 		record.Changes = nil
+		if d.log.term != 0 && !d.log.hasFormer {
+			d.log.former, d.log.hasFormer = last.Position, true
+		}
 		d.log.last, d.log.lastOf = record, db
 		position = record.Position
 		return nil
 	})
 	return position, err
+}
+
+// storedChanges leaves out what is only for the log.
+type storedChanges struct {
+	*leveldb.Batch
+}
+
+func (s storedChanges) Put(key, value []byte) {
+	if !isChangedDir(key) {
+		s.Batch.Put(key, value)
+	}
+}
+
+func (s storedChanges) Delete(key []byte) {
+	if !IsHandedOver(key) {
+		s.Batch.Delete(key)
+	}
 }
 
 // ApplyLog makes the change of another DB's record here, and keeps the record.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -389,6 +391,11 @@ func TestFilersRestartInTurn(t *testing.T) {
 		}
 		require.Equal(t, written, found, n.name)
 	}
+	for _, n := range c.filers {
+		log, err := os.ReadFile(filepath.Join(c.dir, n.name+".log"))
+		require.NoError(t, err)
+		require.NotContains(t, string(log), "sent the events of", "no owner died")
+	}
 }
 
 // The master gives owners to buckets that are used, once it is told to, and
@@ -613,6 +620,34 @@ func TestClientsGoToTheOwner(t *testing.T) {
 	require.Eventually(t, func() bool { return call() == nil }, 10*time.Second, 100*time.Millisecond)
 }
 
+// hear returns the names that a subscriber of n knows of in dir.
+func (c *cluster) hear(n *filerNode, dir string) *sync.Map {
+	ctx, cancel := context.WithCancel(context.Background())
+	c.t.Cleanup(cancel)
+	clientId := int32(c.next.Add(1))
+	stream, err := filer_pb.NewSeaweedFilerClient(n.conn).SubscribeMetadata(ctx, &filer_pb.SubscribeMetadataRequest{
+		ClientName: "test", PathPrefix: dir + "/", SinceNs: time.Now().UnixNano(), ClientId: clientId, ClientEpoch: 1})
+	require.NoError(c.t, err)
+	names := &sync.Map{}
+	go func() {
+		for {
+			resp, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			for _, event := range append([]*filer_pb.SubscribeMetadataResponse{resp}, resp.Events...) {
+				if old := event.GetEventNotification().GetOldEntry(); old != nil && event.Directory == dir {
+					names.Delete(old.Name)
+				}
+				if entry := event.GetEventNotification().GetNewEntry(); entry != nil && filer_pb.MetadataEventTargetDirectory(event) == dir {
+					names.Store(entry.Name, true)
+				}
+			}
+		}
+	}()
+	return names
+}
+
 // The owner is killed while it is written to. Every change it has answered is
 // at the filer that goes on.
 func TestOwnerIsKilledAsItAnswers(t *testing.T) {
@@ -625,6 +660,7 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 		c.awaitCopies("one", c.filers[1], c.filers[2])
 		dir := fmt.Sprintf("/buckets/one/round%d", round)
 		ctx, cancel := context.WithCancel(context.Background())
+		heard := []*sync.Map{c.hear(c.filers[1], dir), c.hear(c.filers[2], dir)}
 		var writing sync.WaitGroup
 		answered := make([][]string, 48)
 		for w := range answered {
@@ -675,7 +711,20 @@ func TestOwnerIsKilledAsItAnswers(t *testing.T) {
 		t.Logf("round %d: %d answered, %d lost at %s", round, len(all), len(lost), next.name)
 		require.Greater(t, len(all), 100)
 		require.Empty(t, lost)
+		there := slices.Sorted(maps.Keys(c.only(next).list(t, dir)))
 		c.startFiler(owner)
+		// a filer that is down holds the events of the others back for a while
+		for k, names := range heard {
+			var toldOf []string
+			if !assert.Eventually(t, func() bool {
+				toldOf = nil
+				names.Range(func(name, _ any) bool { toldOf = append(toldOf, name.(string)); return true })
+				slices.Sort(toldOf)
+				return slices.Equal(there, toldOf)
+			}, 20*time.Second, 200*time.Millisecond) {
+				t.Fatalf("subscriber of %s knows of %d files, there are %d", c.filers[k+1].name, len(toldOf), len(there))
+			}
+		}
 	}
 
 	c.awaitOwner("one", owner)
