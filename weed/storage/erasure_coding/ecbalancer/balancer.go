@@ -334,7 +334,7 @@ func Plan(topo *Topology, opts Options) []Move {
 			if isFrozen(vk, nodes) {
 				continue
 			}
-			m := meetPlacement(vk, nodes, racks, opts.DiskType, dataShardsByVolume[vk], opts.ReplicaPlacement)
+			m := meetPlacement(vk, nodes, racks, opts.DiskType, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
 		}
@@ -834,9 +834,10 @@ func pickBestNodeForVolume(nodes []*Node, vk volKey, rp *super_block.ReplicaPlac
 // meetPlacement moves the shards that the spreading leaves over the limits of rp,
 // SameRackCount per node and DiffRackCount per rack, to nodes with room under
 // both. Spreading does not see that a rack can have too few nodes for its share,
-// or that the room left is in another rack. As long as the nodes can hold the
-// volume under rp at all, there is always such a node.
-func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, rp *super_block.ReplicaPlacement) []*move {
+// or that the room left is in another rack. A move never takes a machine past
+// both parityShards and the count of the source machine, so a volume that
+// survives the loss of a machine still does.
+func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards, parityShards int, rp *super_block.ReplicaPlacement) []*move {
 	if rp == nil || rp.SameRackCount <= 0 && rp.DiffRackCount <= 0 {
 		return nil
 	}
@@ -863,6 +864,7 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 		}
 		held := slices.Collect(src.shards[vk].shardBits.All())
 		shardID := int(held[len(held)-1])
+		machineLimit := max(parityShards, machineVolumeCount(racks[src.rack], src.host, vk))
 		var dst *Node
 		var best []int
 		for _, n := range all {
@@ -873,7 +875,7 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 			if n.rack != src.rack || n.host != src.host {
 				onMachine++
 			}
-			if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) {
+			if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) || onMachine > machineLimit {
 				continue
 			}
 			if rank := []int{total, onMachine, count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
