@@ -662,7 +662,7 @@ func TestFilterMetricsByVolumeState(t *testing.T) {
 			expectedIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8},
 		},
 		{
-			name:        "ACTIVE keeps volumes with room left",
+			name:        "ACTIVE keeps volumes more than 1% below the size limit",
 			state:       "ACTIVE",
 			expectedIDs: []uint32{1, 7},
 		},
