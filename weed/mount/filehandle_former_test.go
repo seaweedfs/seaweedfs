@@ -25,6 +25,7 @@ type formerTest struct {
 	*kernelAttrTest
 	fh    uint64
 	mtime int64
+	ends  []*formerEnd // of the handles opened
 }
 
 func formerTestEntry(fill byte, size int, mtime int64) *filer_pb.Entry {
@@ -37,6 +38,7 @@ func formerTestEntry(fill byte, size int, mtime int64) *filer_pb.Entry {
 // has looked up before.
 func newFormerTest(t *testing.T, fill byte, size int) *formerTest {
 	f := &formerTest{kernelAttrTest: newKernelAttrTest(t), mtime: 1000}
+	t.Cleanup(f.settle) // before newKernelAttrTest's
 	f.version++
 	if err := f.wfs.metaCache.InsertEntry(t.Context(), filer.FromPbEntry("/dir", formerTestEntry(fill, size, f.mtime)), f.version); err != nil {
 		t.Fatalf("store entry: %v", err)
@@ -54,6 +56,24 @@ func (f *formerTest) openFile() {
 		f.t.Fatalf("Open: %v", status)
 	}
 	f.fh = out.Fh
+	f.ends = append(f.ends, &f.wfs.GetHandle(FileHandleId(f.fh)).formerEnd)
+}
+
+// settle waits for the pages that are being dropped.
+func (f *formerTest) settle() {
+	for _, end := range f.ends {
+		end.mu.Lock()
+		settled := end.settled
+		end.mu.Unlock()
+		if settled == nil {
+			continue
+		}
+		select {
+		case <-settled:
+		case <-time.After(10 * time.Second):
+			f.t.Error("a page is still being dropped")
+		}
+	}
 }
 
 func (f *formerTest) replace(fill byte, size int) {
@@ -392,8 +412,9 @@ func TestTheKernelHearsOfALongerFileOnceThePageIsGone(t *testing.T) {
 		gone.Store(true)
 	})
 	f.replace('b', 300)
-	if sent := f.notified(); len(sent) != 2 || sent[0].off != 0 || sent[1].off != -1 {
-		t.Fatalf("notifies %+v, want one for the page and one for the attributes", sent)
+	// The open may ask for the attributes as well.
+	if sent := f.notified(); len(sent) < 2 || sent[0].off != 0 || slices.ContainsFunc(sent[1:], func(n kernelAttrNotify) bool { return n.off != -1 }) {
+		t.Fatalf("notifies %+v, want one for the page before the one for the attributes", sent)
 	}
 	<-opened
 	for name, ask := range asks {
@@ -546,6 +567,7 @@ func TestALongerFileWrittenHereIsNotHeldBack(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
+	setFormerEndWait(t, time.Minute)
 	f := newFormerTest(t, 'a', 100)
 	fh := f.wfs.GetHandle(FileHandleId(f.fh))
 	f.duringPageDrop(func() {
@@ -553,7 +575,45 @@ func TestALongerFileWrittenHereIsNotHeldBack(t *testing.T) {
 		if attr := f.getAttr(); attr.Size != 300 {
 			t.Errorf("attribute reply size %d, want 300", attr.Size)
 		}
+		// Another client's change after it is, at the end that the kernel has now.
+		f.replace('c', 500)
+		if attr := f.getAttr(); attr.Size != 300 {
+			t.Errorf("attribute reply size %d after another client's change, want 300", attr.Size)
+		}
 	})
 	f.replace('b', 300)
 	f.notified()
+}
+
+// What an open takes over from the record of the attribute replies does not undo
+// a change through the handle it made, which another open can find already.
+func TestAnOpenDoesNotBringBackTheSizeBeforeAWrite(t *testing.T) {
+	k := newKernelAttrTest(t)
+	k.store(100, 1000, 0)
+	k.getAttr()
+	k.wfs.openMtimeMu.Lock() // the record
+	opened, written := make(chan struct{}), make(chan struct{})
+	var fh *FileHandle
+	go func() {
+		defer close(opened)
+		k.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}}, &fuse.OpenOut{})
+	}()
+	go func() {
+		defer close(written)
+		for found := false; !found; time.Sleep(time.Millisecond) {
+			if fh, found = k.wfs.fhMap.FindFileHandle(k.inode); found {
+				fh.changedHere()
+			}
+		}
+	}()
+	select {
+	case <-written:
+	case <-time.After(100 * time.Millisecond):
+	}
+	k.wfs.openMtimeMu.Unlock()
+	<-opened
+	<-written
+	if size := fh.kernelSize.Load(); size != 0 {
+		t.Fatalf("the kernel has %d bytes as of before the write", size-1)
+	}
 }

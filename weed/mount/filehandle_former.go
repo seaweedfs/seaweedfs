@@ -249,9 +249,12 @@ func (fh *FileHandle) holdBack(end int64) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.drops == 0 {
-		f.since, f.size, f.settled = time.Now(), max(end, fh.servedSize()), make(chan struct{})
+		f.since, f.size, f.settled = time.Now(), 0, make(chan struct{})
 	} else if f.late() {
 		return false
+	}
+	if f.size == 0 { // also after forget
+		f.size = max(end, fh.servedSize())
 	}
 	f.drops++
 	return true
