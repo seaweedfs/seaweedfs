@@ -75,6 +75,18 @@ func TestPickTargetSkipsSourceExcludedAndFull(t *testing.T) {
 	}
 }
 
+func TestPickTargetSkipsServersInMaintenance(t *testing.T) {
+	topo := placementTopo(
+		placementNode("a1", 10, 1, 1000, 900),
+		placementNode("a2", 10, 1, 1000, 100),
+	)
+	topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].Maintenance = true
+	got := PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType})
+	if got.GetId() != "a2" {
+		t.Fatalf("got %q, want a2, the node not in maintenance", got.GetId())
+	}
+}
+
 func TestPickTargetReturnsNilWhenNothingFits(t *testing.T) {
 	topo := placementTopo(placementNode("a1", 5, 5, 1000, 900))
 	if got := PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType}); got != nil {

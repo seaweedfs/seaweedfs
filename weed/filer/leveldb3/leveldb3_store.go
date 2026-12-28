@@ -9,8 +9,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/filter"
@@ -27,6 +29,9 @@ import (
 
 const (
 	DEFAULT = "_main"
+
+	unusedBucketInterval = 5 * time.Minute
+	maxUnusedBuckets     = 100 // left open, as opening one takes some 15 ms
 )
 
 func init() {
@@ -34,14 +39,15 @@ func init() {
 }
 
 type LevelDB3Store struct {
-	dir      string
-	dbs      map[string]*leveldb_handle.DB
-	dbsLock  sync.RWMutex
+	leveldb_handle.Transactions
+	dir     string
+	dbs     map[string]*leveldb_handle.DB
+	dbsLock sync.RWMutex
+
+	stopClosing chan struct{} // ends closeUnusedBuckets
+
 	ReadOnly bool
 	emptyDB  *leveldb_handle.DB
-
-	// a commit checks and writes its buckets under their locks; other writes share them
-	commitLocks [64]sync.RWMutex
 
 	// with another buckets_folder, files may be renamed between what are buckets here
 	linksInDefaultDB bool
@@ -96,6 +102,9 @@ func (store *LevelDB3Store) buildOptions(name string) *opt.Options {
 	if name != DEFAULT {
 		opts.BlockCacheCapacity = 16 * 1024 * 1024 // default value is 8MiB
 		opts.WriteBuffer = 8 * 1024 * 1024         // default value is 4MiB
+		if len(store.dbs) > maxUnusedBuckets {
+			opts.WriteBuffer = 1024 * 1024 // allocated in full for each open bucket
+		}
 	}
 	if store.blockCacheSizeMB > 0 {
 		opts.BlockCacheCapacity = store.blockCacheSizeMB * 1024 * 1024
@@ -241,8 +250,45 @@ func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) 
 	}
 
 	store.dbs[bucket] = db
+	if store.stopClosing == nil {
+		store.stopClosing = make(chan struct{})
+		go store.closeUnusedBuckets(store.stopClosing)
+	}
 
 	return db, nil
+}
+
+// closeUnusedBuckets keeps the memory of many buckets low: each open one holds
+// a write buffer.
+func (store *LevelDB3Store) closeUnusedBuckets(stop chan struct{}) {
+	ticker := time.NewTicker(unusedBucketInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			store.closeUnusedBucketsOver(maxUnusedBuckets)
+		}
+	}
+}
+
+func (store *LevelDB3Store) closeUnusedBucketsOver(limit int) {
+	store.dbsLock.RLock()
+	var open []*leveldb_handle.DB
+	for name, db := range store.dbs {
+		if name != DEFAULT {
+			open = append(open, db)
+		}
+	}
+	store.dbsLock.RUnlock()
+	open = slices.DeleteFunc(open, func(db *leveldb_handle.DB) bool { return !db.IsOpen() })
+	left := len(open)
+	for _, db := range open {
+		if left > limit && db.CloseIfUnused() {
+			left--
+		}
+	}
 }
 
 func (store *LevelDB3Store) closeDB(bucket string) {
@@ -257,21 +303,12 @@ func (store *LevelDB3Store) closeDB(bucket string) {
 
 }
 
-var syncWriteOptions = &opt.WriteOptions{Sync: true}
-
-func writeOptions(ctx context.Context) *opt.WriteOptions {
-	if filer.SyncWrite(ctx) {
-		return syncWriteOptions
-	}
-	return nil
-}
-
 func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, bucket, shortPath, err := store.findDB(entry.FullPath, false)
+	db, _, shortPath, err := store.findDB(entry.FullPath, false)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", entry.FullPath, err)
 	}
@@ -288,7 +325,7 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 		value = weed_util.MaybeGzipData(value)
 	}
 
-	err = store.write(ctx, db, bucket, [][]byte{key}, [][]byte{value})
+	err = store.Write(ctx, db, [][]byte{key}, [][]byte{value})
 
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -306,7 +343,7 @@ func (store *LevelDB3Store) UpdateEntry(ctx context.Context, entry *filer.Entry)
 
 func (store *LevelDB3Store) FindEntry(ctx context.Context, fullpath weed_util.FullPath) (entry *filer.Entry, err error) {
 
-	db, bucket, shortPath, err := store.findDB(fullpath, false)
+	db, _, shortPath, err := store.findDB(fullpath, false)
 	if err != nil {
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -314,7 +351,7 @@ func (store *LevelDB3Store) FindEntry(ctx context.Context, fullpath weed_util.Fu
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	data, err := store.get(ctx, db, bucket, key)
+	data, err := store.Get(ctx, db, key)
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer_pb.ErrNotFound
@@ -341,7 +378,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, bucket, shortPath, err := store.findDB(fullpath, false)
+	db, _, shortPath, err := store.findDB(fullpath, false)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -349,7 +386,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	err = store.write(ctx, db, bucket, [][]byte{key}, [][]byte{nil})
+	err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -410,7 +447,7 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 	var keys [][]byte
 
 	// Bounded, or the iterator walks deleted keys past the directory up to the next live one.
-	err = store.scan(ctx, db, bucket, leveldb_util.BytesPrefix(directoryPrefix), func(key, value []byte) bool {
+	err = store.Scan(ctx, db, leveldb_util.BytesPrefix(directoryPrefix), func(key, value []byte) bool {
 		if getNameFromKey(key) != "" {
 			keys = append(keys, bytes.Clone(key))
 		}
@@ -420,7 +457,7 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
 
-	err = store.write(ctx, db, bucket, keys, make([][]byte, len(keys)))
+	err = store.Write(ctx, db, keys, make([][]byte, len(keys)))
 
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
@@ -435,7 +472,7 @@ func (store *LevelDB3Store) ListDirectoryEntries(ctx context.Context, dirPath we
 
 func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath weed_util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
-	db, bucket, shortPath, err := store.findDB(dirPath, true)
+	db, _, shortPath, err := store.findDB(dirPath, true)
 	if err != nil {
 		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
@@ -451,7 +488,7 @@ func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, di
 		return lastFileName, nil
 	}
 	decode := filer.ListedEntryDecoder(ctx)
-	scanErr := store.scan(ctx, db, bucket, &leveldb_util.Range{Start: lastFileStart, Limit: end}, func(key, value []byte) bool {
+	scanErr := store.Scan(ctx, db, &leveldb_util.Range{Start: lastFileStart, Limit: end}, func(key, value []byte) bool {
 		fileName := getNameFromKey(key)
 		if fileName == "" {
 			return true
@@ -517,6 +554,12 @@ func hashToBytes(dir string) []byte {
 }
 
 func (store *LevelDB3Store) Shutdown() {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
+	if store.stopClosing != nil {
+		close(store.stopClosing)
+		store.stopClosing = nil
+	}
 	for _, db := range store.dbs {
 		db.Close()
 	}

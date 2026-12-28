@@ -271,8 +271,12 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 		allLocations = filterLocationsByDataCenter(allLocations, opts.ToDataCenter)
 	}
 	keepDataNodesSorted(allLocations, opts.ToDiskType)
+	reportMaintenanceServers(writer, topologyInfo)
 	if len(allLocations) == 0 {
 		return nil, fmt.Errorf("no volume server found with disk type %s%s", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
+	}
+	if len(volumeIds) > 0 && !slices.ContainsFunc(allLocations, func(l location) bool { return !l.dataNode.Maintenance }) {
+		return nil, fmt.Errorf("every volume server with disk type %s%s is in maintenance mode", opts.ToDiskType.ReadableString(), dataCenterSuffix(opts.ToDataCenter))
 	}
 
 	var movedLock sync.Mutex
@@ -480,15 +484,23 @@ func copiesAskedFor(replicationString string, replicas []*VolumeReplica) (want i
 
 // keptOnCompletion returns the target-tier replicas completing a move keeps:
 // ensureReplicationFulfilled keeps only the anchor when one copy is asked for.
+// A kept replica on a server in maintenance mode would stay read-only while the
+// others are deleted, so the move is not completed.
 func keptOnCompletion(anchor *VolumeReplica, onTarget, replicas []*VolumeReplica, replicationString string) ([]*VolumeReplica, error) {
 	copies, err := copiesAskedFor(replicationString, replicas)
 	if err != nil {
 		return nil, err
 	}
+	kept := onTarget
 	if copies <= 1 {
-		return []*VolumeReplica{anchor}, nil
+		kept = []*VolumeReplica{anchor}
 	}
-	return onTarget, nil
+	for _, r := range kept {
+		if r.location.dataNode.Maintenance {
+			return nil, fmt.Errorf("its replica on %s is on a server in maintenance mode", r.location.dataNode.Id)
+		}
+	}
+	return kept, nil
 }
 
 func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, allLocations []location, replicas []*VolumeReplica, replicationString string, applyChanges bool) (err error) {
@@ -843,7 +855,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(ctx context.Context, 
 		var spare []location
 		for _, l := range allLocations {
 			d := l.dataNode.DiskInfos[string(toDiskType)]
-			if d != nil && d.VolumeCount < d.MaxVolumeCount && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
+			if d != nil && d.VolumeCount < d.MaxVolumeCount && !l.dataNode.Maintenance && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
 				spare = append(spare, l)
 			}
 		}

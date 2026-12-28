@@ -318,7 +318,7 @@ func TestStreamMutateRetiresStreamBeforeTokenExpiry(t *testing.T) {
 	_, err := wfs.streamMutate.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
 		Directory: "/dir", Entry: &filer_pb.Entry{Name: "refused"},
 	})
-	if !errors.Is(err, ErrStreamTransport) {
+	if !errors.Is(err, ErrStreamTransport) || !errors.Is(err, errStreamNotSent) {
 		t.Fatalf("stream create near expiry = %v, want a transport error before sending", err)
 	}
 	if err := createThroughMount(wfs, "late"); err != nil {
@@ -399,6 +399,9 @@ func TestStreamMutateReplyLostNearExpiryIsNotReplayed(t *testing.T) {
 	if err == nil || errors.Is(err, ErrStreamTransport) {
 		t.Fatalf("create whose reply was lost near expiry = %v, want a failure that is not resent", err)
 	}
+	if !createUnanswered(err) {
+		t.Errorf("create whose reply was lost near expiry = %v, taken for one the filer answered", err)
+	}
 	wantRecords(t, records,
 		mutateRecord{stream: 1, token: "Bearer " + string(token), name: "early"},
 		mutateRecord{stream: 1, token: "Bearer " + string(token), name: "held"})
@@ -430,8 +433,8 @@ func TestStreamMutateSendLoopHoldsBackRequestOnceMarginIsGone(t *testing.T) {
 	if err := <-slow; err != nil {
 		t.Fatalf("slow send: %v", err)
 	}
-	if err := <-late; !errors.Is(err, ErrStreamTransport) {
-		t.Fatalf("send after the margin was gone = %v, want a transport error", err)
+	if err := <-late; !errors.Is(err, ErrStreamTransport) || !errors.Is(err, errStreamNotSent) {
+		t.Fatalf("send after the margin was gone = %v, want a transport error before sending", err)
 	}
 	if sent := stream.sentNames(); len(sent) != 1 || sent[0] != "slow" {
 		t.Fatalf("stream sent %v, want only slow", sent)

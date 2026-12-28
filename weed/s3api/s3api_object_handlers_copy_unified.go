@@ -50,23 +50,29 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 		sizeCalc.EncryptionOverhead, sizeCalc.CanPreallocate)
 
 	// Execute strategy
+	var dstChunks []*filer_pb.FileChunk
+	var dstMetadata map[string][]byte
 	switch strategy {
 	case CopyStrategyDirect:
-		chunks, err := s3a.copyChunks(r.Context(), entry, dstPath)
-		return chunks, nil, err
+		dstChunks, err = s3a.copyChunks(r.Context(), entry, dstPath)
 
 	case CopyStrategyKeyRotation, CopyStrategyReencrypt:
-		return s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
+		dstChunks, dstMetadata, err = s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
 
 	case CopyStrategyEncrypt:
-		return s3a.executeEncryptCopy(entry, r, state, dstBucket, dstPath)
+		dstChunks, dstMetadata, err = s3a.executeEncryptCopy(entry, r, state, dstBucket, dstPath)
 
 	case CopyStrategyDecrypt:
-		return s3a.executeDecryptCopy(entry, r, state, dstPath)
+		dstChunks, dstMetadata, err = s3a.executeDecryptCopy(entry, r, state, dstPath)
 
 	default:
-		return nil, nil, fmt.Errorf("unknown unified copy strategy: %v", strategy)
+		err = fmt.Errorf("unknown unified copy strategy: %v", strategy)
 	}
+	if err != nil {
+		return nil, nil, err
+	}
+	keepChunkPrecedence(dstChunks, entry.GetChunks())
+	return dstChunks, dstMetadata, nil
 }
 
 // isDirectCopy reports whether executeUnifiedCopyStrategy will copy the chunks as

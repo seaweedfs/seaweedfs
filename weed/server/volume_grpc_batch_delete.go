@@ -39,7 +39,14 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 		}
 
 		n := new(needle.Needle)
-		volumeId, _ := needle.NewVolumeId(vid)
+		volumeId, err := needle.NewVolumeId(vid)
+		if err != nil {
+			resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+				FileId: fid,
+				Status: http.StatusBadRequest,
+				Error:  err.Error()})
+			continue
+		}
 		var fidCookie types.Cookie
 		if req.SkipCookieCheck {
 			n.Id, fidCookie, err = needle.ParseNeedleIdCookie(id_cookie)

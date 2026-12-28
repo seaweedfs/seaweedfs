@@ -1,12 +1,15 @@
 package shell
 
 import (
+	"bytes"
 	"io"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testFixLocation(dc, rack, id string, maxVolumes int64) location {
@@ -99,6 +102,49 @@ func TestReserveTargetSpreadsAcrossServers(t *testing.T) {
 	if len(s.inflight) != 0 {
 		t.Errorf("all copies released, but %d still in flight", len(s.inflight))
 	}
+}
+
+func TestReserveTargetSkipsServersInMaintenance(t *testing.T) {
+	src := testFixLocation("dc1", "r1", "dn0", 0)
+	maintenance := testFixLocation("dc1", "r1", "dn1", 10)
+	maintenance.dataNode.Maintenance = true
+	allLocations := []location{src, maintenance, testFixLocation("dc1", "r1", "dn2", 3)}
+	replicas := []*VolumeReplica{
+		{location: &src, info: &master_pb.VolumeInformationMessage{Id: 1}},
+	}
+	rp, _ := super_block.NewReplicaPlacementFromString("001")
+
+	dst := newVolumeCopyScheduler(1).reserveTarget(rp, replicas, allLocations, "", false)
+	if dst == nil || dst.dataNode.Id != "dn2" {
+		t.Fatalf("reserved %v, want dn2, the server not in maintenance", dst)
+	}
+}
+
+// With the only server that could take the missing copy in maintenance, nothing
+// is copied and the command fails.
+func TestFixReplicationFailsWhenOnlyAServerInMaintenanceHasRoom(t *testing.T) {
+	if testing.Short() {
+		t.Skip("collects the topology after 15 seconds")
+	}
+	node := func(id string, volumes ...*master_pb.VolumeInformationMessage) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{
+			"": {MaxVolumeCount: 10, VolumeCount: int64(len(volumes)), VolumeInfos: volumes},
+		}}
+	}
+	maintenance := node("maintenance:8080")
+	maintenance.Maintenance = true
+	commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, &fullNodeMaster{nodes: []*master_pb.DataNodeInfo{
+		node("a:8080", &master_pb.VolumeInformationMessage{Id: 1, ReplicaPlacement: 1}),
+		maintenance,
+	}}), 10*time.Second)
+	defer cancel()
+	commandEnv.ForceNoLock()
+
+	var out bytes.Buffer
+	err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, &out)
+	require.ErrorContains(t, err, "no progress made", out.String())
+	assert.Contains(t, out.String(), "maintenance:8080 is in maintenance mode")
+	assert.NotContains(t, out.String(), "replicating volume")
 }
 
 func TestFixUnderReplicatedVolumesInParallel(t *testing.T) {

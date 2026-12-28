@@ -29,7 +29,8 @@ var (
 
 	// ErrReadOnly is filer_pb.ErrReadOnly so errors.Is matches on either side
 	// of the gRPC boundary.
-	ErrReadOnly = filer_pb.ErrReadOnly
+	ErrReadOnly   = filer_pb.ErrReadOnly
+	errInvalidTTL = errors.New("invalid ttl")
 )
 
 type FilerPostResult struct {
@@ -116,6 +117,8 @@ func (fs *FilerServer) PostHandler(w http.ResponseWriter, r *http.Request, conte
 	if err != nil {
 		if errors.Is(err, ErrReadOnly) {
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
+		} else if errors.Is(err, errInvalidTTL) {
+			writeJsonError(w, r, http.StatusBadRequest, err)
 		} else {
 			glog.V(1).InfolnCtx(ctx, "post", r.RequestURI, ":", err.Error())
 			w.WriteHeader(http.StatusInternalServerError)
@@ -304,6 +307,14 @@ func (fs *FilerServer) bucketDefaultCollection(requestURI string) string {
 	return fmt.Sprintf("%s_%s", fs.option.FilerGroup, bucket)
 }
 
+func filerTTLSeconds(value string) (int32, error) {
+	seconds, err := needle.ReadTTLSeconds(value)
+	if err != nil {
+		return 0, fmt.Errorf("%w %q: %v", errInvalidTTL, value, err)
+	}
+	return seconds, nil
+}
+
 func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCollection, qReplication string, ttlSeconds int32, diskType, dataCenter, rack, dataNode string) (*operation.StorageOption, error) {
 
 	rule := fs.filer.FilerConf.MatchStorageRule(requestURI)
@@ -329,11 +340,11 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 	bucketDefaultCollection := fs.bucketDefaultCollection(requestURI)
 
 	if ttlSeconds == 0 {
-		ttl, err := needle.ReadTTL(rule.GetTtl())
+		var err error
+		ttlSeconds, err = filerTTLSeconds(rule.GetTtl())
 		if err != nil {
-			glog.ErrorfCtx(ctx, "fail to parse %s ttl setting %s: %v", rule.LocationPrefix, rule.Ttl, err)
+			return nil, fmt.Errorf("ttl setting for %s: %w", rule.LocationPrefix, err)
 		}
-		ttlSeconds = int32(ttl.Minutes()) * 60
 	}
 
 	collection := util.Nvl(qCollection, rule.Collection, bucketDefaultCollection, fs.option.Collection)
@@ -372,12 +383,12 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 
 func (fs *FilerServer) detectStorageOption0(ctx context.Context, requestURI, qCollection, qReplication string, qTtl string, diskType string, fsync string, dataCenter, rack, dataNode, saveInside string) (*operation.StorageOption, error) {
 
-	ttl, err := needle.ReadTTL(qTtl)
+	ttlSeconds, err := filerTTLSeconds(qTtl)
 	if err != nil {
-		glog.ErrorfCtx(ctx, "fail to parse ttl %s: %v", qTtl, err)
+		return nil, err
 	}
 
-	so, err := fs.detectStorageOption(ctx, requestURI, qCollection, qReplication, int32(ttl.Minutes())*60, diskType, dataCenter, rack, dataNode)
+	so, err := fs.detectStorageOption(ctx, requestURI, qCollection, qReplication, ttlSeconds, diskType, dataCenter, rack, dataNode)
 	if so != nil {
 		if fsync == "false" {
 			so.Fsync = false

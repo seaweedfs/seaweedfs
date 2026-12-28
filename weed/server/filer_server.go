@@ -392,6 +392,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	// replaced by https://github.com/seaweedfs/seaweedfs/wiki/Path-Specific-Configuration
 	// fs.filer.FsyncBuckets = v.GetStringSlice("filer.options.buckets_fsync")
 	isFresh := fs.filer.LoadConfiguration(v)
+	fs.filer.SetLinkLock(fs.lockLinkOnRing)
 
 	notification.LoadConfiguration(v, "notification.")
 

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -49,11 +50,19 @@ func (c *cluster) own(bucket string, n *filerNode) {
 }
 
 func TestOperationsOnBucketOwners(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	testOperations(t, c, func() {
 		c.own("one", c.filers[1])
 		c.own("two", c.filers[2])
 	})
+
+	synced, err := c.lookup("/buckets/one/moved")
+	require.NoError(t, err)
+	synced = &filer_pb.Entry{Attributes: synced.Attributes, HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 1}
+	synced.Attributes.FileMode = 0o644
+	require.NoError(t, c.addName(synced, "/buckets/one/synced"), "filer.sync creates the first name of a linked file")
+	synced.HardLinkCounter++
+	require.NoError(t, c.addName(synced, "/buckets/one/synced2"))
 
 	c.own("one", c.filers[2])
 	require.NoError(t, c.tryPut("/buckets/one/after", []byte("move")))
@@ -65,13 +74,13 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 }
 
 func TestS3OperationsOnBucketOwners(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	testS3Operations(t, c, func() { c.own("objects", c.filers[1]) })
 }
 
 // A client that was named the owner needs the filer it dialed no more.
 func TestClientsGoToTheOwner(t *testing.T) {
-	c := startFilers(t, 3)
+	c := startFilers(t, "leveldb3", 3)
 	ctx, creds := context.Background(), grpc.WithTransportCredentials(insecure.NewCredentials())
 	_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("one")})
 	require.NoError(t, err)

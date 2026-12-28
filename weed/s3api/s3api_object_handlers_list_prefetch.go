@@ -41,6 +41,8 @@ type listPrefetcher struct {
 	window   uint32
 	maxAhead int
 	workers  int
+	// descends picks the children of a directory that the walk enters
+	descends func(*filer_pb.Entry) bool
 
 	running  sync.WaitGroup
 	mu       sync.Mutex
@@ -48,6 +50,7 @@ type listPrefetcher struct {
 	streamed *sync.Cond
 	closed   bool
 	started  bool
+	broken   bool // a read failed, the walk lists the rest itself
 	ahead    int
 	pos      string
 	queued   []string
@@ -61,11 +64,12 @@ type prefetchedWindow struct {
 	err     error
 }
 
-func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, maxKeys uint16) *listPrefetcher {
+func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, maxKeys uint16, descends func(*filer_pb.Entry) bool) *listPrefetcher {
 	p := &listPrefetcher{
 		client:   client,
 		window:   min(uint32(listPrefetchWindow), uint32(maxKeys)+2),
 		maxAhead: min(listPrefetchAhead, int(maxKeys)),
+		descends: descends,
 		windows:  map[string]*prefetchedWindow{},
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
@@ -206,7 +210,7 @@ func (p *listPrefetcher) run() {
 	defer p.running.Done()
 	for {
 		p.mu.Lock()
-		for !p.closed && (len(p.queued) == 0 || len(p.windows) >= p.ahead) {
+		for !p.closed && (p.broken || len(p.queued) == 0 || len(p.windows) >= p.ahead) {
 			p.wake.Wait()
 		}
 		if p.closed {
@@ -220,6 +224,11 @@ func (p *listPrefetcher) run() {
 		p.mu.Unlock()
 
 		p.read(strings.TrimSuffix(key, "/"), w)
+		if w.err != nil && !isFilerNotFound(w.err) {
+			p.mu.Lock()
+			p.broken = true
+			p.mu.Unlock()
+		}
 	}
 }
 
@@ -252,7 +261,7 @@ func (p *listPrefetcher) read(dir string, w *prefetchedWindow) {
 		}
 	}
 	for _, entry := range w.entries {
-		if listWalkDescends(entry) {
+		if p.descends(entry) {
 			p.add(dir + "/" + entry.Name)
 		}
 	}
