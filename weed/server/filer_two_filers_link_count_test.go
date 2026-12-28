@@ -606,6 +606,30 @@ func TestLostLinkLockUndoesNothing(t *testing.T) {
 	}
 }
 
+func TestLostLinkLockKeepsALinkedTarget(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	target, z := r.nameOwnedBy("t", h.addrA), r.nameOwnedBy("z", h.addrA)
+	if err := r.link(h.addrA, "x", target); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.create(h.addrA, &filer_pb.Entry{Name: z, Attributes: raceFileAttributes(), Content: []byte(z)}, false); err != nil {
+		t.Fatal(err)
+	}
+	h.fsA.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return false }, nil
+	})
+	if err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: z, NewDirectory: r.dir, NewName: target})
+		return err
+	}); err == nil {
+		t.Error("replaced a linked file without its lock")
+	}
+	if entry, err := r.lookup(h.addrA, target); err != nil || entry.HardLinkCounter != 3 {
+		t.Errorf("%s after a refused rename: %v, %v", target, entry, err)
+	}
+}
+
 func TestLinkLockTakenAgainIsNotTheOneHeld(t *testing.T) {
 	h := newLinkingFilers(t, newMapStore(t))
 	id := filer.NewHardLinkId()

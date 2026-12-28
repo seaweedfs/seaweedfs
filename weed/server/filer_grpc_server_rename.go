@@ -904,9 +904,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			}
 			existingTarget.Extended[filer.ExtKeepRemoteObjectKey] = []byte("true")
 		}
-		// the store refuses the new name without the lock, after the target is gone
-		if err := filer.CheckLinkHeld(ctx, entry.HardLinkId); err != nil {
-			return err
+		// without the locks the store refuses the new name, and the target's count
+		// is left as it is, after the target is gone
+		for _, id := range []filer.HardLinkId{entry.HardLinkId, existingTarget.HardLinkId} {
+			if err := filer.CheckLinkHeld(ctx, id); err != nil {
+				return err
+			}
 		}
 		if deleteErr := fs.filer.DeleteEntryMetaAndData(
 			targetCtx,
