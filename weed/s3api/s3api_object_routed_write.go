@@ -278,19 +278,28 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 			return 0, err
 		}
 	}
-	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
-		if resp.FailedMutation == nil {
-			return 0, errObjectPrecondition
-		}
-		return 0, errUploadRemoved
-	}
-	if resp.Error != "" {
-		if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
-			return 0, fmt.Errorf("routed mkfile %s/%s: %w", parentDir, name, sentinel)
-		}
-		return 0, fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
+	if err = routedPutError(resp); err != nil {
+		return 0, fmt.Errorf("routed mkfile %s/%s: %w", parentDir, name, err)
 	}
 	return resp.LogTsNs, nil
+}
+
+// routedPutError is the error a routed PUT was answered with, nil when it
+// committed.
+func routedPutError(resp *filer_pb.ObjectTransactionResponse) error {
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		if resp.FailedMutation == nil {
+			return errObjectPrecondition
+		}
+		return errUploadRemoved
+	}
+	if resp.Error == "" {
+		return nil
+	}
+	if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+		return sentinel
+	}
+	return errors.New(resp.Error)
 }
 
 // errUploadRemoved is a routed commit rejected because the upload directory's

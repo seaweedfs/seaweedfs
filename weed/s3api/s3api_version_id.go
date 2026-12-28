@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	s3_constants "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -168,21 +169,28 @@ func (s3a *S3ApiServer) getVersionFileName(versionId string) string {
 // For new .versions directories, returns true (use new format).
 // For existing directories, infers format from the latest version ID.
 func (s3a *S3ApiServer) getVersionIdFormat(bucket, object string) (bool, error) {
+	useInvertedFormat, _, err := s3a.lookupVersionIdFormat(bucket, object)
+	return useInvertedFormat, err
+}
+
+// lookupVersionIdFormat is getVersionIdFormat that also returns the .versions
+// directory entry, nil when there is none.
+func (s3a *S3ApiServer) lookupVersionIdFormat(bucket, object string) (useInvertedFormat bool, versionsEntry *filer_pb.Entry, err error) {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsPath := object + s3_constants.VersionsFolder
 
 	// Try to get the .versions directory entry
-	versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, bucketDir, versionsPath)
+	versionsEntry, err = s3a.getObjectScopedEntryRoutedByKey(bucket, object, bucketDir, versionsPath)
 	if err != nil {
 		if isObjectEntryMiss(err) {
-			return true, nil
+			return true, nil, nil
 		}
-		return false, err
+		return false, nil, err
 	}
 
 	latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
 	if latest != "" && latest != "null" {
-		return isNewFormatVersionId(latest), nil
+		return isNewFormatVersionId(latest), versionsEntry, nil
 	}
 
 	// A suspended PUT clears the pointer and a suspended DELETE leaves v_null
@@ -192,12 +200,12 @@ func (s3a *S3ApiServer) getVersionIdFormat(bucket, object string) (bool, error) 
 	dir := s3a.getVersionedObjectDir(bucket, object)
 	entries, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, dir, "v_", "", false, 2)
 	if err != nil {
-		return false, fmt.Errorf("determine version ID format in %s: %w", dir, err)
+		return false, nil, fmt.Errorf("determine version ID format in %s: %w", dir, err)
 	}
 	for _, entry := range entries {
 		if id := versionIdFromEntry(entry); id != "" && id != "null" {
-			return isNewFormatVersionId(id), nil
+			return isNewFormatVersionId(id), versionsEntry, nil
 		}
 	}
-	return true, nil
+	return true, versionsEntry, nil
 }
