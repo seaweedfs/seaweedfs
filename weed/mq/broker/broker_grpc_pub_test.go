@@ -171,3 +171,16 @@ func TestPublishRefusesWhatALostFollowerDidNotHold(t *testing.T) {
 		t.Fatalf("the first message the follower did not hold answered %v", answers[3])
 	}
 }
+
+// The follower is lost after it held every message, and the publisher is idle.
+func TestPublishEndsAnIdleStreamWhenTheFollowerIsLost(t *testing.T) {
+	answers := publishToPair(t, slowFollower{count: 3, lost: true}, 3, 4)
+	for i, answer := range answers[:3] {
+		if answer.Error != "" || answer.AssignedOffset != int64(i) {
+			t.Fatalf("message %d, which the follower holds, answered %v", i, answer)
+		}
+	}
+	if answers[3].ErrorCode != BrokerErrorGenerationEnded {
+		t.Fatalf("the idle stream ended with %v", answers[3])
+	}
+}

@@ -246,7 +246,26 @@ type publishAck struct {
 
 // sendPublishAcks sends the acks in order, each once the follower, if there is one, holds the message too.
 func sendPublishAcks(stream mq_pb.SeaweedMessaging_PublishMessageServer, acks <-chan publishAck, replica *topic.Replicator, publisher *topic.LocalPublisher) error {
-	for ack := range acks {
+	var broken <-chan struct{}
+	if replica != nil {
+		broken = replica.Broken()
+	}
+	for {
+		var ack publishAck
+		var more bool
+		select {
+		case ack, more = <-acks:
+		case <-broken:
+			// what waits here may be messages the follower holds
+			select {
+			case ack, more = <-acks:
+			default:
+				return replica.Err()
+			}
+		}
+		if !more {
+			return nil
+		}
 		if replica != nil {
 			if err := replica.WaitAcked(ack.offset); err != nil {
 				return err
@@ -261,7 +280,6 @@ func sendPublishAcks(stream mq_pb.SeaweedMessaging_PublishMessageServer, acks <-
 			publisher.UpdatePublishedOffset(ack.offset)
 		}
 	}
-	return nil
 }
 
 // validateRecordValue validates the structure and content of a RecordValue message
