@@ -739,7 +739,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	var deletedChunks, newChunks []*filer_pb.FileChunk
 	if action == updateNormal {
 		// source-side chunks resolve via source filer; sink volume IDs may collide.
-		deletedChunks, newChunks, err = fs.compareChunks(context.Background(), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
+		deletedChunks, newChunks, err = fs.compareChunks(util_http.WithHttpClient(context.Background(), fs.filerSource.HttpClient()), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
 		if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
 			// The incoming entry can be copied without resolving old manifests
 			// that are only needed to compute the diff.
@@ -835,7 +835,7 @@ func (fs *FilerSink) compareChunks(ctx context.Context, lookupFileIdFn wdclient.
 		return urls, err
 	}
 	resolve := func(entry *filer_pb.Entry) (data, manifests []*filer_pb.FileChunk, err error) {
-		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil)
+		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil, false)
 		for _, manifest := range manifests {
 			fs.sourceServed(manifest.GetFileIdString())
 		}
