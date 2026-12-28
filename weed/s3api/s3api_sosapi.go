@@ -195,6 +195,7 @@ func (s3a *S3ApiServer) getCapacityInfo(ctx context.Context, bucket string) (cap
 func collectBucketUsageFromTopology(t *master_pb.TopologyInfo, collectionName string) (used int64) {
 	seenVolumes := make(map[uint32]bool)
 	ecVolumes := make(map[uint32]*erasure_coding.ShardsInfo)
+	ecDataShards := make(map[uint32]int)
 	for _, dc := range t.DataCenterInfos {
 		for _, r := range dc.RackInfos {
 			for _, dn := range r.DataNodeInfos {
@@ -215,6 +216,7 @@ func collectBucketUsageFromTopology(t *master_pb.TopologyInfo, collectionName st
 						existing := ecVolumes[ec.Id]
 						if existing == nil {
 							ecVolumes[ec.Id] = shards
+							ecDataShards[ec.Id] = erasure_coding.EcShardsVolumeDataShards(ec)
 							continue
 						}
 						// A replica may report a shard before its size is known.
@@ -234,7 +236,7 @@ func collectBucketUsageFromTopology(t *master_pb.TopologyInfo, collectionName st
 			used += erasure_coding.EcShardsDataSize(&master_pb.VolumeEcShardInformationMessage{
 				EcIndexBits: shards.Bitmap(),
 				ShardSizes:  shards.SizesInt64(),
-			}, 0)
+			}, ecDataShards[id])
 		}
 	}
 	return
