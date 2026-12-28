@@ -2,6 +2,7 @@ package seaweed.hdfs;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSInputStream;
+import org.apache.hadoop.fs.FileAlreadyExistsException;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
@@ -207,40 +208,70 @@ public class SeaweedFileSystemStore {
                 overwrite,
                 permission.toString());
 
+        if (path.isRoot()) {
+            throw new FileAlreadyExistsException("/ is a directory");
+        }
+
         UserGroupInformation userGroupInformation = UserGroupInformation.getCurrentUser();
         long now = System.currentTimeMillis() / 1000L;
 
-        FilerProto.Entry.Builder entry = null;
-        long writePosition = 0;
-        if (!overwrite) {
-            FilerProto.Entry existingEntry = lookupEntry(path);
-            LOG.debug("createFile merged entry path:{} existingEntry:{}", path, existingEntry);
-            if (existingEntry != null) {
-                entry = FilerProto.Entry.newBuilder();
-                entry.mergeFrom(existingEntry);
-                entry.clearContent();
-                entry.getAttributesBuilder().setMtime(now);
-                LOG.debug("createFile merged entry path:{} entry:{} from:{}", path, entry, existingEntry);
-                writePosition = SeaweedRead.fileSize(existingEntry);
-            }
+        FilerProto.Entry.Builder entry = FilerProto.Entry.newBuilder()
+                .setName(path.getName())
+                .setIsDirectory(false)
+                .setAttributes(FilerProto.FuseAttributes.newBuilder()
+                        .setFileMode(permissionToMode(permission, false))
+                        .setCrtime(now)
+                        .setMtime(now)
+                        .setUserName(userGroupInformation.getUserName())
+                        .clearGroupName()
+                        .addAllGroupName(Arrays.asList(userGroupInformation.getGroupNames())));
+
+        // the filer decides whether the file exists, so only one of several clients creates it
+        FilerProto.CreateEntryResponse response = filerClient.getBlockingStub().createEntry(
+                FilerProto.CreateEntryRequest.newBuilder()
+                        .setDirectory(getParentDirectory(path))
+                        .setEntry(entry)
+                        .setOExcl(!overwrite)
+                        .build());
+        // filers before the error codes send only the text
+        if (response.getErrorCode() == FilerProto.FilerError.ENTRY_ALREADY_EXISTS
+                || response.getError().startsWith("EEXIST: ")) {
+            throw new FileAlreadyExistsException(path + " already exists");
         }
-        if (entry == null) {
-            entry = FilerProto.Entry.newBuilder()
-                    .setName(path.getName())
-                    .setIsDirectory(false)
-                    .setAttributes(FilerProto.FuseAttributes.newBuilder()
-                            .setFileMode(permissionToMode(permission, false))
-                            .setCrtime(now)
-                            .setMtime(now)
-                            .setUserName(userGroupInformation.getUserName())
-                            .clearGroupName()
-                            .addAllGroupName(Arrays.asList(userGroupInformation.getGroupNames())));
-            SeaweedWrite.writeMeta(filerClient, getParentDirectory(path), entry);
+        if (response.getErrorCode() == FilerProto.FilerError.EXISTING_IS_DIRECTORY) {
+            throw new FileAlreadyExistsException(path + " is a directory");
+        }
+        if (!response.getError().isEmpty()) {
+            throw new IOException(response.getError());
         }
 
-        
-        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, writePosition, bufferSize,
-                replication);
+        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, 0, bufferSize, replication);
+
+    }
+
+    public OutputStream appendFile(final Path path, int bufferSize) throws IOException {
+
+        LOG.debug("appendFile path: {}", path);
+
+        FilerProto.Entry existingEntry = lookupEntry(path);
+        if (existingEntry == null) {
+            throw new FileNotFoundException("append to non-exist file " + path);
+        }
+        if (existingEntry.getIsDirectory()) {
+            throw new FileNotFoundException(path + " is a directory");
+        }
+
+        FilerProto.Entry.Builder entry = existingEntry.toBuilder().clearContent();
+        entry.getAttributesBuilder().setMtime(System.currentTimeMillis() / 1000L).setMtimeNs(0);
+
+        // content the filer keeps in the entry moves into the first chunk, as far as the file goes
+        long size = SeaweedRead.fileSize(existingEntry);
+        byte[] content = existingEntry.getContent().toByteArray();
+        long inFile = Math.min(content.length, size);
+        if (inFile > 0) {
+            SeaweedWrite.writeData(entry, "", "", filerClient, 0, content, 0, inFile, path.toUri().getPath());
+        }
+        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, size, bufferSize, "");
 
     }
 
