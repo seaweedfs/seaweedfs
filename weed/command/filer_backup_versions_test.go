@@ -496,6 +496,26 @@ func TestFlattenVersionsRenameKeepsOldKeyForSSEC(t *testing.T) {
 	require.Empty(t, rs.deleted)
 }
 
+// A rename onto a key whose latest version is SSE-C keeps the old key.
+func TestFlattenRenameKeepsOldKeyWhenNewIsSSEC(t *testing.T) {
+	f, rs := newFlattener(map[string]*filer_pb.Entry{
+		"/buckets/b/b.versions": {
+			Name:        "b.versions",
+			IsDirectory: true,
+			Extended:    map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_2")},
+		},
+		"/buckets/b/b.versions/v_2": {Name: "v_2", Content: []byte("ciphertext"),
+			Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}},
+	})
+
+	resp := event("/buckets/b", "/buckets/b", &filer_pb.Entry{Name: "a"}, &filer_pb.Entry{Name: "b"})
+	handled, err := f.process(resp)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Empty(t, rs.created)
+	require.Empty(t, rs.deleted)
+}
+
 func TestFlattenRenameBothSidesVersioned(t *testing.T) {
 	versionA := &filer_pb.Entry{Name: "v_2", Chunks: []*filer_pb.FileChunk{{FileId: "1,02"}}}
 	versionB := &filer_pb.Entry{Name: "v_9", Chunks: []*filer_pb.FileChunk{{FileId: "1,09"}}}

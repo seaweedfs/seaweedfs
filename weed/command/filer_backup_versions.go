@@ -188,12 +188,20 @@ func objectKeyOf(versionsDir util.FullPath) util.FullPath {
 // no .versions sibling are left to the generic path entirely.
 func (f *s3VersionFlattener) processRegularPath(resp *filer_pb.SubscribeMetadataResponse, targetDir string, message *filer_pb.EventNotification) (bool, error) {
 	oldHandled, err := f.refreshIfVersioned(util.FullPath(resp.Directory), message.OldEntry, message.Signatures)
+	if skipSSEC(string(util.FullPath(resp.Directory).Child(message.OldEntry.GetName())), err) {
+		// only this key: the new one may still need a copy
+		err = nil
+	}
 	if err != nil {
 		return true, err
 	}
 	newHandled := oldHandled
 	if !filer_pb.IsUpdate(resp) {
 		newHandled, err = f.refreshIfVersioned(util.FullPath(targetDir), message.NewEntry, message.Signatures)
+		if skipSSEC(string(util.FullPath(targetDir).Child(message.NewEntry.GetName())), err) {
+			// like a rename whose new name cannot be written, keep the old key
+			return true, nil
+		}
 		if err != nil {
 			return true, err
 		}
@@ -229,12 +237,7 @@ func (f *s3VersionFlattener) refreshIfVersioned(dir util.FullPath, entry *filer_
 		}
 		return true, err
 	}
-	err = f.applyLatest(versionsDir, dirEntry, false, signatures)
-	if skipSSEC(string(versionsDir), err) {
-		// only this key: the event's other key may still need a copy
-		return true, nil
-	}
-	return true, err
+	return true, f.applyLatest(versionsDir, dirEntry, false, signatures)
 }
 
 // applyLatest writes the object a .versions pointer currently names to the
