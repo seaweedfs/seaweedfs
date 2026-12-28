@@ -38,7 +38,7 @@ public class SeaweedRead {
             if (startOffset < chunkView.logicOffset) {
                 long gap = chunkView.logicOffset - startOffset;
                 LOG.debug("zero [{},{})", startOffset, startOffset + gap);
-                buf.position(buf.position() + (int) gap);
+                putZeros(buf, gap);
                 readCount += gap;
                 startOffset += gap;
             }
@@ -62,7 +62,7 @@ public class SeaweedRead {
         if (startOffset < limit) {
             long gap = limit - startOffset;
             LOG.debug("zero2 [{},{})", startOffset, startOffset + gap);
-            buf.position(buf.position() + (int) gap);
+            putZeros(buf, gap);
             readCount += gap;
             startOffset += gap;
         }
@@ -241,6 +241,15 @@ public class SeaweedRead {
 
         return data;
 
+    }
+
+    private static final byte[] ZEROS = new byte[64 * 1024];
+
+    // the buffer may hold what an earlier read left in it
+    private static void putZeros(ByteBuffer buf, long count) {
+        for (; count > 0; count -= ZEROS.length) {
+            buf.put(ZEROS, 0, (int) Math.min(count, ZEROS.length));
+        }
     }
 
     protected static List<ChunkView> viewFromVisibles(List<VisibleInterval> visibleIntervals, long offset, long size) {
