@@ -521,7 +521,8 @@ func TestReadPartViaFilerProxySendsBasicAuth(t *testing.T) {
 	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
 		t.Fatalf("DoInitialize: %v", err)
 	}
-	filerSource.SetFilerJwtProvider(util_http.WithFilerBasicAuth(nil, security.FilerBasicAuth("admin", "secret")))
+	noJwt := func(bool) security.EncodedJwt { return "" }
+	filerSource.SetFilerJwtProvider(util_http.WithFilerBasicAuth(noJwt, security.FilerBasicAuth("admin", "secret")))
 
 	_, _, resp, err := filerSource.ReadPart("3,01637037d6", 0)
 	if err != nil {

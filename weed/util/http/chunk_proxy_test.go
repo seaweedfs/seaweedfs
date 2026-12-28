@@ -1,6 +1,7 @@
 package http
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -76,7 +77,10 @@ func TestJwtForFilerServerWithoutKeys(t *testing.T) {
 func TestWithFilerBasicAuth(t *testing.T) {
 	loadFilerJwtConfigOnce.Do(func() {})
 	write, read := filerSigningKey, filerReadSigningKey
-	t.Cleanup(func() { filerSigningKey, filerReadSigningKey = write, read })
+	t.Cleanup(func() {
+		filerSigningKey, filerReadSigningKey = write, read
+		loadFilerJwtConfigOnce = sync.Once{}
+	})
 	filerSigningKey, filerReadSigningKey = nil, nil
 	basic := security.FilerBasicAuth("admin", "secret")
 
