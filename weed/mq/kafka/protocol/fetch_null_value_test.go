@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 )
 
 type recordValueHandler struct {
@@ -20,8 +21,8 @@ type recordValueHandler struct {
 	stored []byte
 }
 
-func (h *recordValueHandler) ProduceRecordValue(_ context.Context, _ string, _ int32, _, value []byte) (int64, error) {
-	h.stored = value
+func (h *recordValueHandler) ProduceRecords(_ context.Context, _ string, _ int32, records []*mq_pb.DataMessage) (int64, error) {
+	h.stored = records[len(records)-1].Value
 	return 0, nil
 }
 
@@ -120,7 +121,7 @@ func TestFetchEncodesRecordsWithNulls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, nil, message); err != nil {
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{Value: message}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.decodeRecordValueToKafkaMessage("events", stored.stored, false, func() bool { return h.hasValueSchema("events") }); !bytes.Equal(got, message) {

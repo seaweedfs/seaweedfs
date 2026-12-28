@@ -150,7 +150,12 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	}
 
 	if newVersionsDir != "" {
-		if err := f.applyLatest(util.FullPath(newVersionsDir), message.NewEntry, message.OldEntry == nil, message.Signatures); err != nil {
+		err := f.applyLatest(util.FullPath(newVersionsDir), message.NewEntry, message.OldEntry == nil, message.Signatures)
+		if skipSSEC(newVersionsDir, err) {
+			// like a rename whose new name cannot be written, keep the old key
+			return true, nil
+		}
+		if err != nil {
 			return true, err
 		}
 	}
@@ -183,12 +188,20 @@ func objectKeyOf(versionsDir util.FullPath) util.FullPath {
 // no .versions sibling are left to the generic path entirely.
 func (f *s3VersionFlattener) processRegularPath(resp *filer_pb.SubscribeMetadataResponse, targetDir string, message *filer_pb.EventNotification) (bool, error) {
 	oldHandled, err := f.refreshIfVersioned(util.FullPath(resp.Directory), message.OldEntry, message.Signatures)
+	if skipSSEC(string(util.FullPath(resp.Directory).Child(message.OldEntry.GetName())), err) {
+		// only this key: the new one may still need a copy
+		err = nil
+	}
 	if err != nil {
 		return true, err
 	}
 	newHandled := oldHandled
 	if !filer_pb.IsUpdate(resp) {
 		newHandled, err = f.refreshIfVersioned(util.FullPath(targetDir), message.NewEntry, message.Signatures)
+		if skipSSEC(string(util.FullPath(targetDir).Child(message.NewEntry.GetName())), err) {
+			// like a rename whose new name cannot be written, keep the old key
+			return true, nil
+		}
 		if err != nil {
 			return true, err
 		}

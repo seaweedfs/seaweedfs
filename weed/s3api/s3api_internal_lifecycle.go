@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"path"
 	"strings"
 
@@ -38,7 +39,15 @@ func (s3a *S3ApiServer) LifecycleDelete(ctx context.Context, req *s3_lifecycle_p
 		return noopResolved("INVALID_KEY"), nil
 	}
 
-	entry, err := s3a.getObjectEntry(req.Bucket, req.ObjectPath, req.VersionId)
+	// the object "dir/" is the directory entry itself, whatever its history says
+	folderObject := strings.HasSuffix(req.ObjectPath, "/") && req.VersionId == ""
+	var entry *filer_pb.Entry
+	var err error
+	if folderObject {
+		entry, err = s3a.fetchObjectEntryRequired(req.Bucket, req.ObjectPath)
+	} else {
+		entry, err = s3a.getObjectEntry(req.Bucket, req.ObjectPath, req.VersionId)
+	}
 	if req.ActionKind == s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER && req.VersionId == "null" && isObjectEntryMiss(err) {
 		// A suspended delete files its null marker apart from the null version.
 		if entry, err = s3a.nullDeleteMarkerEntry(req.Bucket, req.ObjectPath); err == nil && entry == nil {
@@ -73,6 +82,9 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 	metadataOnly := entryUsesMetadataOnlyDelete(entry)
 	switch req.ActionKind {
 	case s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, s3_lifecycle_pb.ActionKind_EXPIRATION_DATE:
+		if strings.HasSuffix(req.ObjectPath, "/") && req.VersionId == "" {
+			return s3a.lifecycleDeleteFolderObject(ctx, req, entry), nil
+		}
 		// Current-version expiration: Enabled -> delete marker; Suspended
 		// -> delete null + new marker; Off -> remove. Filer errors classify
 		// as RETRY_LATER; the worker's budget promotes to BLOCKED.
@@ -280,6 +292,54 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 	default:
 		return blocked("FATAL_EVENT_ERROR: unknown action_kind " + req.ActionKind.String()), nil
 	}
+}
+
+// lifecycleDeleteFolderObject expires the object "<dir>/" as DeleteObject removes
+// it, versioned bucket or not; the directory stays while other keys are under it.
+func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, entry *filer_pb.Entry) *s3_lifecycle_pb.LifecycleDeleteResponse {
+	if !isDirectoryMarkerOnly(entry) {
+		return noopResolved("NOT_FOUND")
+	}
+	// no header asks to bypass retention
+	r := (&http.Request{Header: http.Header{}}).WithContext(ctx)
+	resolved := ""
+	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
+		// PutObject takes the same lock and may have written the object again
+		live, err := s3a.fetchObjectEntryRequired(req.Bucket, req.ObjectPath)
+		switch {
+		case errors.Is(err, filer_pb.ErrNotFound):
+			resolved = "NOT_FOUND"
+			return s3err.ErrNone
+		case err != nil:
+			glog.Warningf("lifecycleDeleteFolderObject: cannot read %s/%s: %v", req.Bucket, req.ObjectPath, err)
+			return s3err.ErrInternalError
+		case !identityMatches(computeEntryIdentity(live), req.ExpectedIdentity):
+			resolved = "STALE_IDENTITY"
+			return s3err.ErrNone
+		}
+		// the stale history goes with the key, but not versions with data in it
+		return s3a.deleteDirectoryMarker(r, req.Bucket, req.ObjectPath, req)
+	})
+	if resolved != "" {
+		return noopResolved(resolved)
+	}
+	if code == s3err.ErrNoSuchKey {
+		return noopResolved("STALE_IDENTITY")
+	}
+	if code == s3err.ErrNotImplemented {
+		return noopResolved("NO_OBJECT_TRANSACTION")
+	}
+	if code == s3err.ErrPreconditionFailed {
+		return noopResolved("HOLDS_VERSIONS")
+	}
+	if code == s3err.ErrAccessDenied {
+		return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, Reason: "locked"}
+	}
+	if code != s3err.ErrNone {
+		return retryLater("TRANSPORT_ERROR: deleteDirectoryMarker: " + s3err.GetAPIError(code).Code)
+	}
+	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
+	return done()
 }
 
 // lifecycleDeleteMarker writes an expiration's delete marker as a

@@ -838,6 +838,150 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 	}
 }
 
+// The object "dir/" is not versioned: expiring it removes it, as DeleteObject
+// does, also over a history an earlier delete marker left. A plain directory
+// is left alone, and so is an object "dir/.versions" beside it.
+func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
+	folder := s3_constants.FolderMimeType
+	for _, tc := range []struct {
+		name, mime                                string
+		history, dataVersion, rewrite, lookupFail bool
+		versionsObject                            bool   // "dir/.versions" is an object of an unversioned bucket
+		versionsKeys                              bool   // keys under "dir/.versions/" of an unversioned bucket
+		writtenUnder                              bool   // a key is written under the history while it is dropped
+		writtenMeanwhile                          bool   // "dir/" is written again while the history is dropped, the lock lapsed
+		versionsPut                               string // "dir/.versions/" is written as a folder object while the history is dropped: "read" before its removal reads it, "commit" as the removal commits
+		noTransactions                            bool   // the filer predates ObjectTransaction
+		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
+		reason                                    string
+		object                                    bool // "dir/" is still an object afterwards
+	}{
+		{name: "folder object", mime: folder, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker", mime: folder, history: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "HOLDS_VERSIONS", object: true},
+		{name: "folder object written again while its history is dropped", mime: folder, history: true, writtenMeanwhile: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY", object: true},
+		{name: "folder object on a filer without transactions", mime: folder, noTransactions: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "NO_OBJECT_TRANSACTION", object: true},
+		{name: "folder object under a delete marker, with dir/.versions/ written meanwhile", mime: folder, history: true, versionsPut: "read", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker, with dir/.versions/ written as its history is removed", mime: folder, history: true, versionsPut: "commit", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
+		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
+		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
+		{name: "folder object beside the object dir/.versions", mime: folder, versionsObject: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object over keys under dir/.versions/", mime: folder, versionsKeys: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "plain directory", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{"/buckets/b/dir": proto.Clone(entry).(*filer_pb.Entry)}}
+			if tc.history {
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				}}
+				fake.entries["/buckets/b/dir/.versions/v_m1"] = &filer_pb.Entry{Name: "v_m1", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("m1"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				}}
+				if tc.dataVersion {
+					delete(fake.entries["/buckets/b/dir/.versions/v_m1"].Extended, s3_constants.ExtDeleteMarkerKey)
+				}
+			}
+			if tc.noTransactions {
+				fake.txnNoApply, fake.txnErr = true, status.Error(codes.Unimplemented, "ObjectTransaction")
+			}
+			if tc.writtenMeanwhile {
+				fake.beforeDelete = func() {
+					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+			}
+			putVersionsObject := func() {
+				if e := fake.entries["/buckets/b/dir/.versions"]; e != nil {
+					e.Attributes.Mime = folder
+				}
+			}
+			switch tc.versionsPut {
+			case "read":
+				fake.beforeDelete = putVersionsObject
+			case "commit":
+				fake.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+					if req.LockKey == "/buckets/b/dir/.versions" {
+						putVersionsObject()
+					}
+				}
+			}
+			if tc.writtenUnder {
+				fake.beforeDelete = func() {
+					fake.entries["/buckets/b/dir/.versions/young"] = &filer_pb.Entry{Name: "young", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+				}
+			}
+			versioning := s3_constants.VersioningEnabled
+			if tc.versionsObject {
+				versioning = ""
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+			}
+			if tc.versionsKeys {
+				versioning = ""
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				fake.entries["/buckets/b/dir/.versions/photo"] = &filer_pb.Entry{Name: "photo", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				if tc.rewrite {
+					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+				if tc.lookupFail {
+					// only the first read under the lock fails
+					fake.lookupErr, fake.lookupFailKey = status.Error(codes.Unavailable, "filer unavailable"), "/buckets/b/dir"
+					failed := false
+					fake.beforeLookup = func(key string) {
+						if key == fake.lookupFailKey {
+							if failed {
+								fake.lookupErr = nil
+							}
+							failed = true
+						}
+					}
+				}
+				return nil, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "dir/",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(entry),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			if tc.reason != "" {
+				require.Equal(t, tc.reason, resp.Reason)
+			}
+			left := fake.entries["/buckets/b/dir"]
+			require.Equal(t, tc.object, left != nil && left.IsDirectoryKeyObject())
+			if tc.mime == "" {
+				require.Len(t, fake.entries, 1, "no delete marker is written")
+			}
+			if tc.dataVersion {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/v_m1", "a version with data is kept")
+			}
+			if tc.versionsObject {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions", "the object dir/.versions is kept")
+			}
+			if tc.versionsKeys {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/photo", "a key under dir/.versions/ is kept")
+			}
+			if tc.writtenUnder {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/young", "a key written meanwhile is kept")
+			}
+			if tc.versionsPut != "" {
+				require.True(t, fake.entries["/buckets/b/dir/.versions"].IsDirectoryKeyObject(), "the folder object dir/.versions/ written meanwhile is kept")
+			}
+		})
+	}
+}
+
 // A timed-out attempt can still be running when its retry writes the marker;
 // the stale attempt's commit then finds the pointer moved and adds no second one.
 func TestLifecycleDelete_OverlappingAttemptWritesOneMarker(t *testing.T) {
