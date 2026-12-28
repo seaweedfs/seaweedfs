@@ -102,7 +102,8 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 		}
 	}()
 
-	skippedNodes, err := doEcEncode(env, writer, volumeIdToCollection, volumeIds, maxParallelization, topologyInfo)
+	originals := &originalSizes{}
+	skippedNodes, err := doEcEncode(env, writer, volumeIdToCollection, volumeIds, maxParallelization, topologyInfo, originals)
 	if err != nil {
 		return fmt.Errorf("ec encode for volumes %v: %w", volumeIds, err)
 	}
@@ -128,7 +129,7 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 	// tear the shards down.
 	committed = true
 	fmt.Printf("Deleting original volumes after EC encoding...\n")
-	if err := doDeleteVolumesWithLocations(env, volumeIds, volumeLocationsMap, maxParallelization); err != nil {
+	if err := doDeleteVolumesWithLocations(env, volumeIds, volumeLocationsMap, originals, maxParallelization); err != nil {
 		return fmt.Errorf("delete original volumes after EC encoding: %w", err)
 	}
 	fmt.Printf("Successfully completed EC encoding for %d volumes\n", len(volumeIds))
@@ -273,7 +274,40 @@ func collectSourceFreeVolumeCounts(topologyInfo *master_pb.TopologyInfo, volumeI
 	return freeVolumeCountMap
 }
 
-func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.VolumeId]string, volumeIds []needle.VolumeId, maxParallelization int, topologyInfo *master_pb.TopologyInfo) (skippedNodes map[pb.ServerAddress]struct{}, err error) {
+// originalSizes keeps how large the volumes were when they were marked readonly.
+// One that has another size at the end took writes that its shards may not have.
+type originalSizes struct {
+	mu    sync.Mutex
+	sizes map[string][2]uint64
+}
+
+func readVolumeFileSizes(env *Env, vid needle.VolumeId, l wdclient.Location) ([2]uint64, error) {
+	status, err := volume_move.NewMover(env.GrpcDialOption).ReadVolumeFileStatus(context.Background(), vid, l.ServerAddress())
+	return [2]uint64{status.GetDatFileSize(), status.GetIdxFileSize()}, err
+}
+
+func (o *originalSizes) record(env *Env, vid needle.VolumeId, l wdclient.Location) error {
+	size, err := readVolumeFileSizes(env, vid, l)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.sizes == nil {
+		o.sizes = make(map[string][2]uint64)
+	}
+	o.sizes[fmt.Sprintf("%d-%s", vid, l.Url)] = size
+	return err
+}
+
+func (o *originalSizes) check(env *Env, vid needle.VolumeId, l wdclient.Location) error {
+	o.mu.Lock()
+	before, found := o.sizes[fmt.Sprintf("%d-%s", vid, l.Url)]
+	o.mu.Unlock()
+	if now, err := readVolumeFileSizes(env, vid, l); found && err == nil && now != before {
+		return fmt.Errorf("volume %d on %s has changed since the encode began (.dat and .idx of %v bytes => %v): not deleted, run ec.encode for it once more", vid, l.Url, before, now)
+	}
+	return nil
+}
+
+func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.VolumeId]string, volumeIds []needle.VolumeId, maxParallelization int, topologyInfo *master_pb.TopologyInfo, originals *originalSizes) (skippedNodes map[pb.ServerAddress]struct{}, err error) {
 	if !env.isLocked() {
 		return nil, fmt.Errorf("lock is lost")
 	}
@@ -319,6 +353,9 @@ func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.Volu
 			ewg.Add(func() error {
 				if err := markVolumeReplicaWritable(context.Background(), env.GrpcDialOption, vid, l, false, true); err != nil {
 					return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, l.Url, err)
+				}
+				if err := originals.record(env, vid, l); err != nil {
+					return fmt.Errorf("read the size of volume %d on %s: %v", vid, l.Url, err)
 				}
 				return nil
 			})
@@ -956,7 +993,7 @@ func verifyEcShardsBeforeDelete(env *Env, volumeIds []needle.VolumeId, diskType 
 
 // doDeleteVolumesWithLocations deletes volumes using pre-collected location information
 // This avoids race conditions where master metadata is updated after EC encoding
-func doDeleteVolumesWithLocations(env *Env, volumeIds []needle.VolumeId, volumeLocationsMap map[needle.VolumeId][]wdclient.Location, maxParallelization int) error {
+func doDeleteVolumesWithLocations(env *Env, volumeIds []needle.VolumeId, volumeLocationsMap map[needle.VolumeId][]wdclient.Location, originals *originalSizes, maxParallelization int) error {
 	if !env.isLocked() {
 		return fmt.Errorf("lock is lost")
 	}
@@ -971,6 +1008,9 @@ func doDeleteVolumesWithLocations(env *Env, volumeIds []needle.VolumeId, volumeL
 
 		for _, l := range locations {
 			ewg.Add(func() error {
+				if err := originals.check(env, vid, l); err != nil {
+					return err
+				}
 				if err := deleteVolume(context.Background(), env.GrpcDialOption, vid, l.ServerAddress(), false, false); err != nil {
 					return fmt.Errorf("deleteVolume %s volume %d: %v", l.Url, vid, err)
 				}

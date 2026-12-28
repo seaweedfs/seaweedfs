@@ -18,7 +18,17 @@ import (
 // and the encode: what is left of the mark then is what was persisted.
 type restartedVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	readonly, readonlyAtEncode, encoded bool
+	readonly, readonlyAtEncode, encoded, deleted bool
+	datSize                                      uint64
+}
+
+func (s *restartedVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{DatFileSize: s.datSize}, nil
+}
+
+func (s *restartedVolumeServer) VolumeDelete(context.Context, *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
+	s.deleted = true
+	return &volume_server_pb.VolumeDeleteResponse{}, nil
 }
 
 func (s *restartedVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -73,10 +83,22 @@ func TestEcEncodeKeepsTheVolumeReadonlyAcrossARestart(t *testing.T) {
 		},
 	}
 
-	if _, err := doEcEncode(env, io.Discard, map[needle.VolumeId]string{1: ""}, []needle.VolumeId{1}, 1, topology); err != nil {
+	originals, volumeIds := &originalSizes{}, []needle.VolumeId{1}
+	if _, err := doEcEncode(env, io.Discard, map[needle.VolumeId]string{1: ""}, volumeIds, 1, topology, originals); err != nil {
 		t.Fatal(err)
 	}
 	if !server.encoded || !server.readonlyAtEncode {
 		t.Errorf("encoded = %v, readonly then = %v; want a volume that takes no writes", server.encoded, server.readonlyAtEncode)
+	}
+
+	// whatever let a write in, the original that has it is not deleted
+	locations, _ := volumeLocations(env, volumeIds)
+	server.datSize += 8
+	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err == nil || server.deleted {
+		t.Errorf("error = %v, deleted = %v for an original that has grown; want an error and the volume kept", err, server.deleted)
+	}
+	server.datSize -= 8
+	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err != nil || !server.deleted {
+		t.Errorf("error = %v, deleted = %v for an unchanged original; want it deleted", err, server.deleted)
 	}
 }
