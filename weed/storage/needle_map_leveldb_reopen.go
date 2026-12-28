@@ -35,9 +35,13 @@ type reopeningLevelDb struct {
 
 	mu         sync.RWMutex // exclusive while db is opened again
 	db         *leveldb.DB
+	unusable   bool // it could not be opened again, not even for reads
 	closed     bool
 	nextReopen time.Time
 }
+
+// openLevelDb is a variable so that a test can have a full disk.
+var openLevelDb = openReopeningLevelDb
 
 func openReopeningLevelDb(path string, opts *opt.Options) (levelDbRows, error) {
 	files, err := storage.OpenFile(path, false)
@@ -52,18 +56,20 @@ func openReopeningLevelDb(path string, opts *opt.Options) (levelDbRows, error) {
 	return &reopeningLevelDb{files: files, opts: opts, db: db}, nil
 }
 
-func (d *reopeningLevelDb) Get(key []byte, ro *opt.ReadOptions) ([]byte, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.db.Get(key, ro)
+func (d *reopeningLevelDb) Get(key []byte, ro *opt.ReadOptions) (value []byte, err error) {
+	err = d.run(func(db *leveldb.DB) (err error) {
+		value, err = db.Get(key, ro)
+		return err
+	})
+	return value, err
 }
 
 func (d *reopeningLevelDb) Put(key, value []byte, wo *opt.WriteOptions) error {
-	return d.write(func(db *leveldb.DB) error { return db.Put(key, value, wo) })
+	return d.run(func(db *leveldb.DB) error { return db.Put(key, value, wo) })
 }
 
 func (d *reopeningLevelDb) Delete(key []byte, wo *opt.WriteOptions) error {
-	return d.write(func(db *leveldb.DB) error { return db.Delete(key, wo) })
+	return d.run(func(db *leveldb.DB) error { return db.Delete(key, wo) })
 }
 
 func (d *reopeningLevelDb) Close() error {
@@ -77,9 +83,9 @@ func (d *reopeningLevelDb) Close() error {
 	return err
 }
 
-func (d *reopeningLevelDb) write(store func(*leveldb.DB) error) error {
+func (d *reopeningLevelDb) run(call func(*leveldb.DB) error) error {
 	d.mu.RLock()
-	err := store(d.db)
+	err := call(d.db)
 	d.mu.RUnlock()
 	// the last two are what a reopen without space for it leaves
 	if !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, leveldb.ErrReadOnly) && !errors.Is(err, leveldb.ErrClosed) {
@@ -90,10 +96,13 @@ func (d *reopeningLevelDb) write(store func(*leveldb.DB) error) error {
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return store(d.db)
+	if again := call(d.db); !errors.Is(again, leveldb.ErrReadOnly) {
+		return again
+	}
+	return err
 }
 
-// reopen reports whether the database takes writes again.
+// reopen reports whether it has opened the database, be it for reads only.
 func (d *reopeningLevelDb) reopen() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -101,27 +110,30 @@ func (d *reopeningLevelDb) reopen() bool {
 		return false
 	}
 	d.nextReopen = time.Now().Add(levelDbReopenInterval)
-	if d.probe() != nil {
+	if d.probe() == nil {
+		d.db.Close()
+		db, err := leveldb.Open(d.files, d.opts)
+		if err == nil {
+			d.db, d.unusable = db, false
+			return true
+		}
+		glog.Errorf("open leveldb again after a full disk: %v", err)
+	} else if !d.unusable {
 		return false
 	}
-	d.db.Close()
-	db, err := leveldb.Open(d.files, d.opts)
-	if err == nil {
-		d.db = db
-		return true
-	}
-	glog.Errorf("open leveldb again after a full disk: %v", err)
 	readOnly := opt.Options{}
 	if d.opts != nil {
 		readOnly = *d.opts
 	}
 	readOnly.ReadOnly = true
-	if db, err = leveldb.Open(d.files, &readOnly); err != nil {
+	db, err := leveldb.Open(d.files, &readOnly)
+	d.unusable = err != nil
+	if err != nil {
 		glog.Errorf("open leveldb for reads after a full disk: %v", err)
 		return false
 	}
 	d.db = db
-	return false
+	return true
 }
 
 // probe writes as much as opening the database can: the rows of two journals.

@@ -396,7 +396,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 				}
 				if v.tmpNm != nil {
 					glog.V(0).Infoln("updating leveldb index", v.FileName(".ldb"))
-					err = v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
+					err = v.updateLevelDbIndex(indexFile, opts)
 				} else {
 					glog.V(0).Infoln("loading leveldb index", v.FileName(".ldb"))
 					err = v.loadLevelDbIndex(indexFile, opts)
@@ -410,7 +410,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 				}
 				if v.tmpNm != nil {
 					glog.V(0).Infoln("updating leveldb medium index", v.FileName(".ldb"))
-					err = v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
+					err = v.updateLevelDbIndex(indexFile, opts)
 				} else {
 					glog.V(0).Infoln("loading leveldb medium index", v.FileName(".ldb"))
 					err = v.loadLevelDbIndex(indexFile, opts)
@@ -424,7 +424,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 				}
 				if v.tmpNm != nil {
 					glog.V(0).Infoln("updating leveldb large index", v.FileName(".ldb"))
-					err = v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
+					err = v.updateLevelDbIndex(indexFile, opts)
 				} else {
 					glog.V(0).Infoln("loading leveldb large index", v.FileName(".ldb"))
 					err = v.loadLevelDbIndex(indexFile, opts)
@@ -473,28 +473,45 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 // when its disk has no space for it, they are indexed in memory until the next
 // load.
 func (v *Volume) loadLevelDbIndex(indexFile *os.File, opts *opt.Options) error {
-	levelDbMap, err := newLevelDbNeedleMap(v.FileName(".ldb"), indexFile, opts, v.ldbTimeout, v.Version())
+	levelDbMap, err := NewLevelDbNeedleMap(v.FileName(".ldb"), indexFile, opts, v.ldbTimeout, v.Version())
 	if err == nil {
 		v.nm = levelDbMap
 		return nil
 	}
 	glog.V(0).Infof("loading leveldb %s error: %v", v.FileName(".ldb"), err)
 	if errors.Is(err, syscall.ENOSPC) {
-		glog.Warningf("volume %d: no space for %s, indexing in memory instead", v.Id, v.FileName(".ldb"))
-		var memoryMap *NeedleMap
-		if memoryMap, err = LoadCompactNeedleMap(indexFile, v.Version()); err == nil {
-			v.nm = memoryMap
-			return nil
-		}
-		glog.V(0).Infof("loading index %s to memory error: %v", v.FileName(".idx"), err)
+		return v.indexInMemory(indexFile)
 	}
 	v.nm = nil
 	indexFile.Close()
 	return err
 }
 
-// newLevelDbNeedleMap is a variable so that a test can have a full disk.
-var newLevelDbNeedleMap = NewLevelDbNeedleMap
+// updateLevelDbIndex is loadLevelDbIndex with the index that a compaction made.
+func (v *Volume) updateLevelDbIndex(indexFile *os.File, opts *opt.Options) error {
+	err := v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
+	if !errors.Is(err, syscall.ENOSPC) {
+		return err
+	}
+	glog.V(0).Infof("updating leveldb %s error: %v", v.FileName(".ldb"), err)
+	if indexFile, err = backend.OpenVolumeFile(v.FileName(".idx"), os.O_RDWR|os.O_CREATE); err != nil { // it was closed
+		return err
+	}
+	return v.indexInMemory(indexFile)
+}
+
+func (v *Volume) indexInMemory(indexFile *os.File) error {
+	glog.Warningf("volume %d: no space for %s, indexing in memory instead", v.Id, v.FileName(".ldb"))
+	memoryMap, err := LoadCompactNeedleMap(indexFile, v.Version())
+	if err != nil {
+		glog.V(0).Infof("loading index %s to memory error: %v", v.FileName(".idx"), err)
+		v.nm = nil
+		indexFile.Close()
+		return err
+	}
+	v.nm = memoryMap
+	return nil
+}
 
 func datFileLoadError(fileName string, err error) error {
 	if os.IsPermission(err) {

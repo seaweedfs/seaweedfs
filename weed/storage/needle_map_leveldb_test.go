@@ -954,7 +954,14 @@ func TestLevelDbNeedleMapSavedCountersMtimeChanged(t *testing.T) {
 // spaceStorage has no space for a while, as a full disk.
 type spaceStorage struct {
 	storage.Storage
-	full, fullAfterProbe atomic.Bool
+	full, fullAfterProbe, broken atomic.Bool
+}
+
+func (s *spaceStorage) Open(fd storage.FileDesc) (storage.Reader, error) {
+	if s.broken.Load() {
+		return nil, syscall.EIO
+	}
+	return s.Storage.Open(fd)
 }
 
 func (s *spaceStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
@@ -1028,6 +1035,23 @@ func TestLevelDbNeedleMapWritesAgainAfterAFullDisk(t *testing.T) {
 			}
 		}
 	}
+
+	// it can not be opened at all for a while, and then a read is enough
+	disk.full.Store(true)
+	m.Put(100, types.ToOffset(1024), 100)
+	disk.full.Store(false)
+	disk.fullAfterProbe.Store(true)
+	disk.broken.Store(true)
+	if err := m.Put(101, types.ToOffset(1024), 100); err == nil {
+		t.Fatal("put into a database that can not be opened succeeded")
+	}
+	if _, found := m.Get(stored[0]); found {
+		t.Fatal("the database can still be read")
+	}
+	disk.broken.Store(false)
+	if _, found := m.Get(stored[0]); !found {
+		t.Error("the database is not opened again for a read")
+	}
 }
 
 // Without space for the database, which only repeats the .idx, a volume is
@@ -1046,13 +1070,12 @@ func TestVolumeLoadsWithoutSpaceForItsLevelDb(t *testing.T) {
 	}
 	v.Close()
 
-	saved := newLevelDbNeedleMap
-	defer func() { newLevelDbNeedleMap = saved }()
+	defer func() { openLevelDb = openReopeningLevelDb }()
 	for _, tc := range []struct {
 		err   error
 		loads bool
 	}{{syscall.ENOSPC, true}, {syscall.EAGAIN, false}} { // EAGAIN: another process has it open
-		newLevelDbNeedleMap = func(string, *os.File, *opt.Options, int64, needle.Version) (*LevelDbNeedleMap, error) {
+		openLevelDb = func(string, *opt.Options) (levelDbRows, error) {
 			return nil, fmt.Errorf("rebuild: %w", &os.PathError{Op: "write", Err: tc.err})
 		}
 		v, err := open()
@@ -1071,17 +1094,33 @@ func TestVolumeLoadsWithoutSpaceForItsLevelDb(t *testing.T) {
 		v.Close()
 	}
 
-	newLevelDbNeedleMap = saved
+	openLevelDb = openReopeningLevelDb
 	if v, err = open(); err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
-	if _, isLevelDb := v.nm.(*LevelDbNeedleMap); !isLevelDb {
-		t.Errorf("index is a %T with space again", v.nm)
-	}
-	for _, id := range []uint64{1, 2} {
-		if _, found := v.nm.Get(types.Uint64ToNeedleId(id)); !found {
-			t.Errorf("needle %d is gone", id)
+	check := func(when string, wantLevelDb bool) {
+		t.Helper()
+		if _, isLevelDb := v.nm.(*LevelDbNeedleMap); isLevelDb != wantLevelDb {
+			t.Errorf("%s: index is a %T", when, v.nm)
 		}
+		for _, id := range []uint64{1, 2} {
+			if _, found := v.nm.Get(types.Uint64ToNeedleId(id)); !found {
+				t.Errorf("%s: needle %d is gone", when, id)
+			}
+		}
+	}
+	check("with space again", true)
+
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatal(err)
+	}
+	openLevelDb = func(string, *opt.Options) (levelDbRows, error) { return nil, syscall.ENOSPC }
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit of a compaction: %v", err)
+	}
+	check("after a compaction without space", false)
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(3), true, false, false); err != nil {
+		t.Errorf("write after a compaction without space: %v", err)
 	}
 }

@@ -57,7 +57,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	// database holds every row.
 	var mm *mapMetric
 	var ok bool
-	if m.db, err = openReopeningLevelDb(dbFileName, opts); err == nil {
+	if m.db, err = openLevelDb(dbFileName, opts); err == nil {
 		if mm, ok, err = takeMetricSnapshot(m.db, idxStat); !ok {
 			m.db.Close()
 		}
@@ -74,7 +74,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 		if mm, err = newNeedleMapMetricFromIndexFile(indexFile, version); err != nil {
 			return nil, err
 		}
-		if m.db, err = openReopeningLevelDb(dbFileName, opts); err != nil {
+		if m.db, err = openLevelDb(dbFileName, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -443,8 +443,7 @@ func (m *LevelDbNeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *
 	watermark := (m.recordCount / watermarkBatchSize) * watermarkBatchSize
 	err = setWatermark(db, uint64(watermark))
 	if err != nil {
-		glog.Fatalf("setting watermark failed %s: %v", indexFile.Name(), err)
-		return err
+		return fmt.Errorf("set watermark for %s: %w", levelDbFile, err)
 	}
 	v.nm = m
 	v.tmpNm = nil
@@ -578,7 +577,7 @@ func reloadLdb(m *LevelDbNeedleMap) (err error) {
 }
 
 func openOrRecoverLevelDb(dbFileName string, opts *opt.Options) (levelDbRows, error) {
-	db, err := openReopeningLevelDb(dbFileName, opts)
+	db, err := openLevelDb(dbFileName, opts)
 	if !errors.IsCorrupted(err) {
 		return db, err
 	}
@@ -589,7 +588,7 @@ func openOrRecoverLevelDb(dbFileName string, opts *opt.Options) (levelDbRows, er
 	if err = recovered.Close(); err != nil {
 		return nil, err
 	}
-	return openReopeningLevelDb(dbFileName, opts)
+	return openLevelDb(dbFileName, opts)
 }
 
 func unloadLdb(m *LevelDbNeedleMap) (err error) {
