@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
-	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -115,12 +114,11 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	// with a follower that would be a round trip each. The messages are received apart from here,
 	// so that a follower that fails ends the stream while no message comes in.
 	acks := make(chan publishAck, maxPendingAcks)
-	var publishing sync.Mutex
 	received := make(chan struct{})
 	var last *mq_pb.PublishMessageResponse
 	var receiveErr error
 	go func() {
-		last, receiveErr = b.receiveMessages(stream, initMessage, localTopicPartition, acks, &publishing)
+		last, receiveErr = b.receiveMessages(stream, initMessage, localTopicPartition, acks)
 		close(received)
 		close(acks)
 	}()
@@ -146,7 +144,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 	}()
 
-	if err := sendPublishAcks(stream, acks, &publishing, localTopicPartition.Replica, publisher); err != nil {
+	if err := sendPublishAcks(stream, acks, localTopicPartition.Replica, publisher); err != nil {
 		if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
 			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, err))
 			return stream.Send(response)
@@ -168,7 +166,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 // receiveMessages stores the messages of a publish stream and queues their acks, until the stream
 // ends or a message is refused. It returns the response to send after the acks, or the error to
 // end the stream with, if any.
-func (b *MessageQueueBroker) receiveMessages(stream mq_pb.SeaweedMessaging_PublishMessageServer, initMessage *mq_pb.PublishMessageRequest_InitMessage, localTopicPartition *topic.LocalPartition, acks chan<- publishAck, publishing *sync.Mutex) (last *mq_pb.PublishMessageResponse, err error) {
+func (b *MessageQueueBroker) receiveMessages(stream mq_pb.SeaweedMessaging_PublishMessageServer, initMessage *mq_pb.PublishMessageRequest_InitMessage, localTopicPartition *topic.LocalPartition, acks chan<- publishAck) (last *mq_pb.PublishMessageResponse, err error) {
 	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
 	last = &mq_pb.PublishMessageResponse{}
 
@@ -211,13 +209,9 @@ func (b *MessageQueueBroker) receiveMessages(stream mq_pb.SeaweedMessaging_Publi
 
 		ack := publishAck{response: &mq_pb.PublishMessageResponse{AckTsNs: dataMessage.TsNs}, offset: -1}
 		// a bare close marker is acked, not logged
-		stored := dataMessage.Ctrl == nil || len(dataMessage.Key) > 0 || len(dataMessage.Value) > 0
-		if stored {
-			// held until the ack is queued, so the sender does not end the stream between the two
-			publishing.Lock()
+		if dataMessage.Ctrl == nil || len(dataMessage.Key) > 0 || len(dataMessage.Value) > 0 {
 			assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
 			if err != nil {
-				publishing.Unlock()
 				if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
 					last.ErrorCode, last.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replica.Err()))
 					return last, nil
@@ -236,13 +230,7 @@ func (b *MessageQueueBroker) receiveMessages(stream mq_pb.SeaweedMessaging_Publi
 		select {
 		case acks <- ack:
 		case <-stream.Context().Done():
-			if stored {
-				publishing.Unlock()
-			}
 			return nil, nil
-		}
-		if stored {
-			publishing.Unlock()
 		}
 	}
 }
@@ -257,7 +245,7 @@ type publishAck struct {
 }
 
 // sendPublishAcks sends the acks in order, each once the follower, if there is one, holds the message too.
-func sendPublishAcks(stream mq_pb.SeaweedMessaging_PublishMessageServer, acks <-chan publishAck, publishing *sync.Mutex, replica *topic.Replicator, publisher *topic.LocalPublisher) error {
+func sendPublishAcks(stream mq_pb.SeaweedMessaging_PublishMessageServer, acks <-chan publishAck, replica *topic.Replicator, publisher *topic.LocalPublisher) error {
 	var broken <-chan struct{}
 	if replica != nil {
 		broken = replica.Broken()
@@ -272,15 +260,7 @@ func sendPublishAcks(stream mq_pb.SeaweedMessaging_PublishMessageServer, acks <-
 			select {
 			case ack, more = <-acks:
 			default:
-				// a message stored before the break has its ack queued once publishing is free
-				publishing.Lock()
-				select {
-				case ack, more = <-acks:
-				default:
-					publishing.Unlock()
-					return replica.Err()
-				}
-				publishing.Unlock()
+				return replica.Err()
 			}
 		}
 		if !more {
