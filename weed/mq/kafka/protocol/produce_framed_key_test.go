@@ -17,25 +17,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
-// keyCapture keeps the last record produced
-type keyCapture struct {
-	FastMockHandler
-	key, data []byte
-}
-
-// no broker address: the gateway registers topic schemas with brokers, which a test must not reach
-func (c *keyCapture) GetBrokerAddresses() []string { return nil }
-
-func (c *keyCapture) ProduceRecord(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
-	c.key, c.data = key, value
-	return 0, nil
-}
-
-func (c *keyCapture) ProduceRecordValue(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
-	c.key, c.data = key, value
-	return 0, nil
-}
-
 // A framed key is stored as it was produced, so Fetch returns its bytes, also from a gateway that
 // has not seen its schema. A record key's fields are columns of the record; a "string" key has none.
 // A tombstone stays a null value.
@@ -56,7 +37,7 @@ func TestProduceKeepsFramedKeys(t *testing.T) {
 		}
 	}))
 	t.Cleanup(registry.Close)
-	gateway := func(mq *keyCapture) *Handler {
+	gateway := func(mq *storingHandler) *Handler {
 		h := NewTestHandlerWithMock(mq)
 		t.Cleanup(h.groupCoordinator.Close)
 		if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
@@ -80,21 +61,21 @@ func TestProduceKeepsFramedKeys(t *testing.T) {
 		{"long key", longKey, value, []string{"name"}},
 		{"record key of a tombstone", recordKey, nil, nil},
 	} {
-		stored := &keyCapture{}
+		stored := &storingHandler{}
 		if _, err := gateway(stored).produceSchemaBasedRecord(context.Background(), "events", 0, tc.key, tc.value); err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
 		}
 		restarted := gateway(stored)
 		restarted.isSchematizedTopic("events") // as Fetch does first
-		if got := restarted.decodeRecordValueToKafkaMessage("events", stored.key); !bytes.Equal(got, tc.key) {
+		if got := restarted.decodeRecordValueToKafkaMessage("events", stored.key, true); !bytes.Equal(got, tc.key) {
 			t.Errorf("%s: fetched key %q, produced %q", tc.name, got, tc.key)
 		}
-		if (stored.data == nil) != (tc.value == nil) {
-			t.Errorf("%s: stored value %q, produced %q", tc.name, stored.data, tc.value)
+		if (stored.value == nil) != (tc.value == nil) {
+			t.Errorf("%s: stored value %q, produced %q", tc.name, stored.value, tc.value)
 		}
 		record := &schema_pb.RecordValue{}
-		if err := proto.Unmarshal(stored.data, record); err != nil {
+		if err := proto.Unmarshal(stored.value, record); err != nil {
 			t.Fatalf("%s: stored record: %v", tc.name, err)
 		}
 		if columns := slices.Sorted(maps.Keys(record.Fields)); !slices.Equal(columns, tc.columns) {
