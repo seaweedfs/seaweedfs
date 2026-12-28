@@ -131,22 +131,41 @@ func setHostClockWrong(f *Filer, ahead time.Duration) {
 	f.metaLogInflight.clock.offset = -ahead
 }
 
-// The readers of the log skip a chunk whose time is long before what they look for.
+// The readers of the log skip a chunk whose time is long before what they look for. How
+// long its file is kept goes by the clock of the host, as it does for all files.
 func TestLogChunkIsNotOlderThanItsStamps(t *testing.T) {
-	for _, ahead := range []time.Duration{-140 * time.Second, 140 * time.Second} {
-		t.Run(ahead.String(), func(t *testing.T) {
+	const off = 140 * time.Second
+	for _, tc := range []struct {
+		name          string
+		before, after time.Duration // how far the host is known to be ahead when stamping, and when writing
+	}{
+		{"host behind", -off, -off},
+		{"host ahead", off, off},
+		{"host found to be behind after stamping", 0, -off},
+		{"host found to be ahead after stamping", 0, off},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
 			f, _, _ := newMetaLogUploadFiler(t)
-			setHostClockWrong(f, ahead)
+			if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: SystemLogDir + "/", Ttl: "1m"}); err != nil {
+				t.Fatal(err)
+			}
+			setHostClockWrong(f, tc.before)
 			stamp := f.metaLogInflight.stamp()
-			chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("an event"))
+			setHostClockWrong(f, tc.after)
+			if err := f.appendToFile(ctx, string(appendTestLog), []byte("an event")); err != nil {
+				t.Fatalf("append to a log that is kept for a minute: %v", err)
+			}
+			entry, err := f.FindEntry(ctx, appendTestLog)
 			if err != nil {
-				t.Fatalf("upload: %v", err)
+				t.Fatalf("find the log after that: %v", err)
 			}
-			if later := time.Duration(chunk.ModifiedTsNs - stamp); later < 0 || later > 10*time.Second {
-				t.Fatalf("the chunk is %v later than a stamp in it", later)
+			if kept := time.Until(entry.Crtime.Add(time.Minute)); kept < 50*time.Second || kept > time.Minute {
+				t.Errorf("the log is kept for %v, want a minute", kept)
 			}
-			if err := f.commitAppendedChunk(context.Background(), appendTestLog, chunk, 60); err != nil {
-				t.Fatalf("commit it to a log that is kept for a minute: %v", err)
+			latest := max(stamp, f.Now().UnixNano()) + int64(time.Second)
+			if chunk := entry.GetChunks()[0]; chunk.ModifiedTsNs < stamp || chunk.ModifiedTsNs > latest {
+				t.Errorf("the chunk is %v later than the stamp in it", time.Duration(chunk.ModifiedTsNs-stamp))
 			}
 		})
 	}
