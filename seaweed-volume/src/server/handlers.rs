@@ -1133,6 +1133,42 @@ fn delete_authorization_refusal(
 struct ReplicationError {
     message: String,
     overloaded: bool,
+    reason: ReplicationFailure,
+}
+
+/// The `reason` of a failed replication, as Go's `classifyReplicationError`
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplicationFailure {
+    Timeout,
+    ConnectionRefused,
+    ServerError,
+}
+
+impl ReplicationFailure {
+    fn of(err: &reqwest::Error) -> Self {
+        if err.is_timeout() {
+            return Self::Timeout;
+        }
+        let mut source = std::error::Error::source(err);
+        while let Some(e) = source {
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+            {
+                return Self::ConnectionRefused;
+            }
+            source = e.source();
+        }
+        Self::ServerError
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::ConnectionRefused => "connection_refused",
+            Self::ServerError => "server_error",
+        }
+    }
 }
 
 impl std::fmt::Display for ReplicationError {
@@ -1146,6 +1182,7 @@ impl From<String> for ReplicationError {
         Self {
             message,
             overloaded: false,
+            reason: ReplicationFailure::ServerError,
         }
     }
 }
@@ -1218,7 +1255,8 @@ struct AdmittedReplicas {
 }
 
 /// Helper to synchronously replicate a request to peer volume servers. They are
-/// looked up here unless the write was admitted to them already.
+/// looked up here unless the write was admitted to them already. The
+/// replication time is observed from `started` when it is given.
 async fn do_replicated_request(
     state: &VolumeServerState,
     vid: u32,
@@ -1229,6 +1267,7 @@ async fn do_replicated_request(
     body: Option<bytes::Bytes>,
     replica_jwt: Option<&ReplicaJwt>,
     admitted: Option<AdmittedReplicas>,
+    started: Option<std::time::Instant>,
 ) -> Result<(), ReplicationError> {
     let allow_delete = method == axum::http::Method::DELETE;
     let AdmittedReplicas {
@@ -1241,17 +1280,69 @@ async fn do_replicated_request(
             probes: Vec::new(),
         },
     };
-    let probes = &probes;
+    metrics::REPLICATION_TARGETS.observe(remote_locations.len() as f64);
     if remote_locations.is_empty() {
         return Ok(());
     }
+    let start = std::time::Instant::now();
+    let sent = forward_to_replicas(
+        state,
+        method,
+        path,
+        query,
+        headers,
+        body,
+        replica_jwt,
+        remote_locations,
+        &probes,
+    )
+    .await;
+    let elapsed = start.elapsed().as_secs_f64();
+    let operation = if allow_delete { "delete" } else { "write" };
+    if let Some(started) = started {
+        metrics::REPLICATION_SECONDS
+            .with_label_values(&[operation])
+            .observe(started.elapsed().as_secs_f64());
+    }
+    let result = if sent.is_ok() { "success" } else { "failure" };
+    metrics::REPLICATION_OPERATIONS
+        .with_label_values(&[operation, result])
+        .inc();
+    if let Err(e) = &sent {
+        metrics::REPLICATION_FAILURES
+            .with_label_values(&[operation, e.reason.label()])
+            .inc();
+    }
+    if !allow_delete {
+        metrics::REQUEST_DURATION
+            .with_label_values(&[metrics::WRITE_TO_REPLICAS])
+            .observe(elapsed);
+        if sent.is_err() {
+            metrics::HANDLER_COUNTER
+                .with_label_values(&[metrics::ERROR_WRITE_TO_REPLICAS])
+                .inc();
+        }
+    }
+    sent
+}
+
+/// Sends the request to every one of `remote_locations` and waits for all.
+async fn forward_to_replicas(
+    state: &VolumeServerState,
+    method: axum::http::Method,
+    path: &str,
+    query: &str,
+    headers: &axum::http::HeaderMap,
+    body: Option<bytes::Bytes>,
+    replica_jwt: Option<&ReplicaJwt>,
+    remote_locations: Vec<VolumeLocation>,
+    probes: &[upload_pace::ReplicaProbe],
+) -> Result<(), ReplicationError> {
+    let allow_delete = method == axum::http::Method::DELETE;
     if allow_delete
         && let Some(message) = delete_authorization_refusal(state, headers, &remote_locations)
     {
-        return Err(ReplicationError {
-            message,
-            overloaded: false,
-        });
+        return Err(message.into());
     }
 
     let new_query = override_query_fields(query, &[("type", "replicate".to_string())], &["src"])?;
@@ -1339,36 +1430,44 @@ async fn do_replicated_request(
                         .inc();
                     let overloaded = r.status() == StatusCode::TOO_MANY_REQUESTS
                         || r.status() == StatusCode::SERVICE_UNAVAILABLE;
-                    Err((peer_refusal(&url, r).await, overloaded))
+                    Err(ReplicationError {
+                        message: peer_refusal(&url, r).await,
+                        overloaded,
+                        reason: ReplicationFailure::ServerError,
+                    })
                 }
                 Err(e) => {
                     crate::metrics::UPLOAD_ERROR_COUNTER
                         .with_label_values(&["0"])
                         .inc();
-                    Err((format!("{} failed: {}", url, e), false))
+                    Err(ReplicationError {
+                        message: format!("{} failed: {}", url, e),
+                        overloaded: false,
+                        reason: ReplicationFailure::of(&e),
+                    })
                 }
             }
         });
     }
 
-    let results = futures::future::join_all(futures).await;
-    let mut errors = Vec::new();
-    let mut overloaded = false;
-    for res in results {
-        if let Err((e, refused)) = res {
-            errors.push(e);
-            overloaded |= refused;
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(ReplicationError {
-            message: errors.join(", "),
-            overloaded,
-        });
-    }
-
-    Ok(())
+    use futures::StreamExt;
+    let failed: Vec<ReplicationError> = futures::stream::FuturesUnordered::from_iter(futures)
+        .filter_map(|sent| async move { sent.err() })
+        .collect()
+        .await;
+    // Go's DistributedOperation fails fast, so its reason is the first failure's.
+    let Some(reason) = failed.first().map(|e| e.reason) else {
+        return Ok(());
+    };
+    Err(ReplicationError {
+        overloaded: failed.iter().any(|e| e.overloaded),
+        reason,
+        message: failed
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join(", "),
+    })
 }
 
 /// A peer's refusal as Go's uploader reports it: with the error of its JSON
@@ -4793,6 +4892,7 @@ async fn store_upload(
     // The fan-out runs concurrently with the local needle write, like Go's
     // ReplicatedWrite: replicas get the stored bytes with their compression
     // state, so they keep it instead of re-deriving it. The ack waits for both.
+    let replication_started = std::time::Instant::now();
     let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
         let path_clone = raw_path.clone();
@@ -4855,18 +4955,29 @@ async fn store_upload(
         let charge = upload_charge.clone();
         Some(tokio::spawn(async move {
             let _charge = charge;
-            do_replicated_request(
+            let query = override_query_fields(&query_clone, &overrides, &[])?;
+            let admitted = match admitted {
+                Some(admitted) => admitted,
+                None => AdmittedReplicas {
+                    locations: replica_locations(&state_clone, vid.0, false).await?,
+                    probes: Vec::new(),
+                },
+            };
+            let forwarded = !admitted.locations.is_empty();
+            let sent = do_replicated_request(
                 &state_clone,
                 vid.0,
                 Method::POST,
                 &path_clone,
-                &override_query_fields(&query_clone, &overrides, &[])?,
+                &query,
                 &replica_headers,
                 Some(replica_body),
                 replica_jwt.as_ref(),
-                admitted,
+                Some(admitted),
+                None,
             )
-            .await
+            .await;
+            Ok::<_, ReplicationError>((forwarded, sent))
         }))
     } else {
         None
@@ -4882,15 +4993,27 @@ async fn store_upload(
             }
         }
     };
+    if replication.is_none() && !refused_before_append {
+        metrics::REPLICATION_TARGETS.observe(0.0);
+    }
 
     // No leader-known gate: when the lookup cannot run, the write must fail
     // rather than be acknowledged on fewer copies than required. The local
-    // write result takes precedence, matching Go's error ordering.
+    // write result takes precedence, matching Go's error ordering. The time
+    // covers the local write as well, like Go's ReplicatedWrite.
     let replication_result = match replication {
         Some(task) => Some(
             task.await
                 .map_err(|e| ReplicationError::from(format!("replication task failed: {}", e)))
-                .flatten(),
+                .flatten()
+                .and_then(|(forwarded, sent)| {
+                    if forwarded {
+                        metrics::REPLICATION_SECONDS
+                            .with_label_values(&["write"])
+                            .observe(replication_started.elapsed().as_secs_f64());
+                    }
+                    sent
+                }),
         ),
         None => None,
     };
@@ -5419,6 +5542,7 @@ pub async fn delete_handler(
                         None,
                         None,
                         replicas,
+                        Some(std::time::Instant::now()),
                     )
                     .await
                 {
@@ -5477,6 +5601,7 @@ pub async fn delete_handler(
         replicas => replicas,
     };
 
+    let delete_started = std::time::Instant::now();
     let delete_result = {
         let vol = {
             let store = state.store.read().unwrap();
@@ -5504,6 +5629,9 @@ pub async fn delete_handler(
         }
     };
 
+    if delete_result.is_ok() && replicas.is_none() {
+        metrics::REPLICATION_TARGETS.observe(0.0);
+    }
     if delete_result.is_ok()
         && replicas.is_some()
         && let Err(e) = do_replicated_request(
@@ -5516,6 +5644,7 @@ pub async fn delete_handler(
             None,
             None,
             replicas,
+            Some(delete_started),
         )
         .await
     {
@@ -7080,6 +7209,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await;
             assert_eq!(sent.is_ok(), done, "{method}: {sent:?}");
@@ -7185,6 +7315,7 @@ pub(crate) mod tests {
                 file_id: "1,01ab".to_string(),
             }),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7222,6 +7353,7 @@ pub(crate) mod tests {
             Some(body),
             None,
             None,
+            None,
         )
         .await;
         let took = started.elapsed();
@@ -7234,6 +7366,7 @@ pub(crate) mod tests {
         );
         let error = sent.expect_err("a silent replica cannot ack the write");
         assert!(!error.overloaded, "{error}");
+        assert_eq!(error.reason, ReplicationFailure::Timeout, "{error}");
         assert!(error.to_string().contains(&peer.to_string()), "{error}");
         assert!(
             took >= bound && took < bound + std::time::Duration::from_secs(5),
@@ -7279,6 +7412,7 @@ pub(crate) mod tests {
             "",
             &axum::http::HeaderMap::new(),
             Some(body.clone()),
+            None,
             None,
             None,
         )
@@ -7334,6 +7468,7 @@ pub(crate) mod tests {
                 "",
                 &axum::http::HeaderMap::new(),
                 Some(bytes::Bytes::from_static(b"abc")),
+                None,
                 None,
                 None,
             )
@@ -7425,6 +7560,7 @@ pub(crate) mod tests {
             Some(bytes::Bytes::from_static(b"abc")),
             None,
             None,
+            None,
         )
         .await
         .expect_err("the replica refused");
@@ -7433,6 +7569,63 @@ pub(crate) mod tests {
             "{}",
             err.message
         );
+        assert_eq!(err.reason, ReplicationFailure::ServerError);
+    }
+
+    /// Tests run in parallel, so a counter can only be checked to have moved.
+    #[tokio::test]
+    async fn test_replications_are_counted() {
+        let app = axum::Router::new().fallback(|| async { StatusCode::CREATED });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down = closed.local_addr().unwrap();
+        drop(closed);
+
+        for (peer, method, operation, result) in [
+            (up, Method::POST, "write", "success"),
+            (up, Method::DELETE, "delete", "success"),
+            (down, Method::POST, "write", "failure"),
+            (down, Method::DELETE, "delete", "failure"),
+        ] {
+            let operations =
+                metrics::REPLICATION_OPERATIONS.with_label_values(&[operation, result]);
+            let failures =
+                metrics::REPLICATION_FAILURES.with_label_values(&[operation, "connection_refused"]);
+            let seconds = metrics::REPLICATION_SECONDS.with_label_values(&[operation]);
+            let targets = &*metrics::REPLICATION_TARGETS;
+            let counted = || {
+                [
+                    operations.get(),
+                    seconds.get_sample_count(),
+                    targets.get_sample_count(),
+                    failures.get(),
+                ]
+            };
+            let before = counted();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+            let sent = do_replicated_request(
+                &state,
+                1,
+                method,
+                "/1,01ab",
+                "",
+                &HeaderMap::new(),
+                None,
+                None,
+                None,
+                Some(std::time::Instant::now()),
+            )
+            .await;
+            assert_eq!(sent.is_ok(), result == "success", "{operation}: {sent:?}");
+            let after = counted();
+            let moved = if result == "failure" { 4 } else { 3 };
+            for (before, after) in before.iter().zip(after).take(moved) {
+                assert!(after > *before, "{operation} {result}: {before} {after}");
+            }
+        }
     }
 
     /// A peer that accepts the connection but never answers (a silent
@@ -10464,6 +10657,23 @@ pub(crate) mod tests {
         let admitted = upload_pace::admit_to_replicas(std::iter::once(url.as_str()), now);
         assert_eq!(admitted.unwrap().len(), 1, "still silent and due a probe");
         upload_pace::forget_replica(&url);
+    }
+
+    /// Tests run in parallel, so the histogram can only be checked to have moved.
+    #[tokio::test]
+    async fn http_replicated_write_is_timed() {
+        let app = axum::Router::new().fallback(|| async { StatusCode::CREATED });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = replicated_test_state(&tmp, peer, UploadPace::new(false)).await;
+        let seconds = metrics::REPLICATION_SECONDS.with_label_values(&["write"]);
+        let before = seconds.get_sample_count();
+
+        let response = replicated_write(&state, 1).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert!(seconds.get_sample_count() > before);
     }
 
     /// While a replica is behind, a write whose replicas cannot be looked up
