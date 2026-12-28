@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -87,6 +88,13 @@ func runUpload(cmd *Command, args []string) bool {
 	if len(args) == 0 {
 		if *upload.dir == "" {
 			return false
+		}
+		if pattern := *upload.include; pattern != "" {
+			// Match can stop at a '*' after a mismatch. Use '?' to check the entire pattern's syntax.
+			if _, err := filepath.Match(strings.ReplaceAll(pattern, "*", "?"), ""); err != nil {
+				fmt.Fprintf(os.Stderr, "upload: invalid -include pattern %q: %v\n", pattern, err)
+				return false
+			}
 		}
 		var filePaths []string
 		err = filepath.Walk(util.ResolvePath(*upload.dir), func(path string, info os.FileInfo, err error) error {
