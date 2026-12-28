@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -297,6 +298,54 @@ func TestPutObjectHandlerDoesNotPublishAFailedWrite(t *testing.T) {
 	s3a.PutObjectHandler(w, r)
 	require.NotEqual(t, http.StatusOK, w.Code)
 	require.Empty(t, publisher.published())
+}
+
+// Each member an extraction writes is published as created, also when the
+// request fails on a later one.
+func TestExtractPublishesObjectCreatedPerMember(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	zipped := makeZipArchive(t, map[string]string{"x": "hello", "sub/y": "world!"})
+	for _, tc := range []struct {
+		name, versioning string
+		archive          []byte
+		status           int
+		want             map[string]int64
+	}{
+		{"zip", "", zipped, http.StatusOK, map[string]int64{"in/x": 5, "in/sub/y": 6}},
+		{"versioned", s3_constants.VersioningEnabled, zipped, http.StatusOK, map[string]int64{"in/x": 5, "in/sub/y": 6}},
+		{"tar with a folder", "", makeTarArchive(t, &tar.Header{Name: "d/", Typeflag: tar.TypeDir}, &tar.Header{Name: "d/x"}),
+			http.StatusOK, map[string]int64{"in/d/": 0, "in/d/x": 14}},
+		{"failed request", "", makeTarArchive(t, &tar.Header{Name: "x"}, &tar.Header{Name: "../y"}),
+			http.StatusBadRequest, map[string]int64{"in/x": 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerImpl := newStampingFiler(t)
+			addr := startFakeFiler(t, filerImpl)
+			s3a := newPutTestServer(t, addr)
+			s3a.iam = &IdentityAccessManagement{}
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			publisher := withNotifications(t, s3a, &BucketConfig{Versioning: tc.versioning})
+
+			r := httptest.NewRequest(http.MethodPut, "/b/in/archive", bytes.NewReader(tc.archive))
+			r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+			r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "in/archive"})
+			w := httptest.NewRecorder()
+			s3a.PutObjectHandler(w, r)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+
+			got := map[string]int64{}
+			for _, m := range publisher.published() {
+				column := func(name string) string { return m.Value.Fields[name].GetStringValue() }
+				key := column(s3notification.ColumnObjectKey)
+				require.Equal(t, "ObjectCreated:Put", column(s3notification.ColumnEventName))
+				require.NotEmpty(t, column(s3notification.ColumnObjectETag), key)
+				require.Equal(t, tc.versioning == s3_constants.VersioningEnabled, column(s3notification.ColumnObjectVersionID) != "", key)
+				got[key] = m.Value.Fields[s3notification.ColumnObjectSize].GetInt64Value()
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // routedNotificationServer is a gateway whose writes to bucket b route to one

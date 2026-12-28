@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"mime"
@@ -24,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/net/http/httpguts"
 )
@@ -285,6 +287,21 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		result.Errors = append(result.Errors, member+": "+s3err.GetAPIError(code).Code)
 		failed, failedMember = code, member
 	}
+	// A member written is an object created. The events go out one DeleteObjects
+	// worth at a time, so an archive does not overflow a target's queue, and
+	// those of a failed request are sent too.
+	var events []s3notification.Event
+	publish := func() {
+		s3a.publishObjectEvent(r, events...)
+		events = nil
+	}
+	defer publish()
+	created := func(event s3notification.Event) {
+		event.Name, event.Bucket = s3notification.EventObjectCreatedPut, bucket
+		if events = append(events, event); len(events) == deleteMultipleObjectsLimit {
+			publish()
+		}
+	}
 	writeMember := func(r *http.Request, rel string, memberReader io.Reader, memberSize int64) {
 		memberKey := join(rel)
 		if authCode := authorizeMember(r, memberKey); authCode != s3err.ErrNone {
@@ -307,11 +324,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		})
 		memberReq.Header.Set("Content-Type", memberContentType)
 		memberReq.ContentLength = memberSize
-		var etag string
+		memberReq, commit := withObjectCommit(memberReq)
+		var etag, versionId string
 		var errCode s3err.ErrorCode
 		switch versioningState {
 		case s3_constants.VersioningEnabled:
-			_, etag, errCode, _ = s3a.putVersionedObject(memberReq, bucket, memberKey, memberReader, memberContentType)
+			versionId, etag, errCode, _ = s3a.putVersionedObject(memberReq, bucket, memberKey, memberReader, memberContentType)
 		case s3_constants.VersioningSuspended:
 			etag, errCode, _ = s3a.putSuspendedVersioningObject(memberReq, bucket, memberKey, memberReader, memberContentType)
 		default:
@@ -324,6 +342,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		result.Extracted = append(result.Extracted, &extractMemberResult{Name: memberKey, Size: memberSize, ETag: etag})
+		logTsNs, size := commit.noted()
+		created(s3notification.Event{Key: memberKey, ETag: etag, VersionID: versionId, Size: size, LogTsNs: logTsNs})
 	}
 	mkdirMember := func(memberKey string) {
 		// Policies see a directory marker under its S3 key, which ends with a slash.
@@ -367,7 +387,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		})
 		if markerCode != s3err.ErrNone {
 			fail(memberKey, markerCode)
+			return
 		}
+		created(s3notification.Event{Key: memberKey + "/", ETag: fmt.Sprintf("%x", md5.Sum(nil))})
 	}
 
 	// memberName applies the prefix option and the path rules to a member name.
@@ -456,6 +478,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
+	publish()
 	w.Header().Set(s3_constants.SeaweedFSExtractedCount, strconv.Itoa(len(result.Extracted)))
 	if isTar {
 		// Answered as the PutObject it is: S3 SDKs take a 200 whose body is
