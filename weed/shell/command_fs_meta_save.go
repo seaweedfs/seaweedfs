@@ -78,26 +78,32 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	// Resolve symlinks (including dangling ones) so atomic rename updates the
-	// link target instead of replacing the symlink itself, while keeping
-	// fileName unchanged for format detection (.gz/.gzip) and log output.
-	targetPath, resolveErr := resolveOutputTarget(fileName)
-	if resolveErr != nil {
-		return fmt.Errorf("failed to resolve output path %s: %v", fileName, resolveErr)
-	}
-
+	targetPath := fileName
 	useAtomicReplace := true
 	hasExistingMode := false
 	var existingMode os.FileMode
-	if info, statErr := os.Stat(targetPath); statErr == nil {
+	if info, statErr := os.Stat(fileName); statErr == nil {
 		if !info.Mode().IsRegular() {
+			// Preserve direct opening for non-regular outputs (e.g. /dev/null,
+			// FIFOs, /dev/fd/N) without resolving kernel descriptor links.
 			useAtomicReplace = false
 		} else {
 			existingMode = info.Mode().Perm()
 			hasExistingMode = true
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("failed to stat file %s: %v", targetPath, statErr)
+		return fmt.Errorf("failed to stat file %s: %v", fileName, statErr)
+	}
+
+	if useAtomicReplace {
+		// Resolve symlinks (including dangling ones) so atomic rename updates the
+		// link target instead of replacing the symlink itself, while keeping
+		// fileName unchanged for format detection (.gz/.gzip) and log output.
+		var resolveErr error
+		targetPath, resolveErr = resolveOutputTarget(fileName)
+		if resolveErr != nil {
+			return fmt.Errorf("failed to resolve output path %s: %v", fileName, resolveErr)
+		}
 	}
 
 	var f *os.File
@@ -105,7 +111,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	committed := false
 	if useAtomicReplace {
 		var openErr error
-		f, openErr = os.CreateTemp(filepath.Dir(targetPath), "."+filepath.Base(targetPath)+".*.tmp")
+		f, openErr = os.CreateTemp(filepath.Dir(targetPath), ".fs-meta-save-*.tmp")
 		if openErr != nil {
 			return fmt.Errorf("failed to create temp file for %s: %v", targetPath, openErr)
 		}

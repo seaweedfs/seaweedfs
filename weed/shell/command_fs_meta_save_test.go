@@ -375,13 +375,20 @@ func TestFsMetaSaveNewFileKeepsRestrictiveMode(t *testing.T) {
 	defer cleanup()
 
 	tmpDir := t.TempDir()
+	refFile, err := os.CreateTemp(tmpDir, "ref-*")
+	require.NoError(t, err)
+	refInfo, err := refFile.Stat()
+	require.NoError(t, err)
+	require.NoError(t, refFile.Close())
+	require.NoError(t, os.Remove(refFile.Name()))
+
 	newPath := filepath.Join(tmpDir, "new.meta.gz")
 	var out bytes.Buffer
 	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", newPath, "/buckets/emptybucket"}, commandEnv, &out))
 
 	info, err := os.Stat(newPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	assert.Equal(t, refInfo.Mode().Perm(), info.Mode().Perm())
 
 	existingPath := filepath.Join(tmpDir, "existing.meta.gz")
 	require.NoError(t, os.WriteFile(existingPath, []byte("old"), 0640))
