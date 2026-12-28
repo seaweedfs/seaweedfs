@@ -663,6 +663,7 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 		for len(namespaces) < maxNamespaces {
 			resp, err := client.ListEntries(r.Context(), &filer_pb.ListEntriesRequest{
 				Directory:          bucketPath,
+				Prefix:             req.Prefix,
 				Limit:              uint32(maxNamespaces * 2),
 				StartFromFileName:  lastFileName,
 				InclusiveStartFrom: lastFileName == "" || lastFileName == req.ContinuationToken,
