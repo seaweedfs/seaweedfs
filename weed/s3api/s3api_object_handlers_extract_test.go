@@ -126,15 +126,19 @@ func TestExtractZipPutObject(t *testing.T) {
 // with the archive's ETag and no body, and a member that fails fails the request
 // unless errors are ignored.
 func TestExtractSnowballZipAnswersAsPutObject(t *testing.T) {
+	refused := map[string]string{"a.txt": "hello", "../b": "x"}
 	for _, tc := range []struct {
 		name         string
 		members      map[string]string
 		ignoreErrors bool
 		status       int
+		byName       string // a selector that asks for the report
 	}{
-		{"all members written", map[string]string{"a.txt": "hello"}, false, http.StatusOK},
-		{"a member refused", map[string]string{"a.txt": "hello", "../b": "x"}, false, http.StatusBadRequest},
-		{"errors ignored", map[string]string{"a.txt": "hello", "../b": "x"}, true, http.StatusOK},
+		{"all members written", map[string]string{"a.txt": "hello"}, false, http.StatusOK, ""},
+		{"a member refused", refused, false, http.StatusBadRequest, ""},
+		{"errors ignored", refused, true, http.StatusOK, ""},
+		{"report asked for by header", refused, false, http.StatusOK, "header"},
+		{"report asked for by query", refused, false, http.StatusOK, "query"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s3a, filerImpl := newExtractTestServer(t)
@@ -144,13 +148,24 @@ func TestExtractSnowballZipAnswersAsPutObject(t *testing.T) {
 			if tc.ignoreErrors {
 				r.Header.Set(s3_constants.AmzMetaSnowballIgnoreErrors, "true")
 			}
+			switch tc.byName {
+			case "header":
+				r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			case "query":
+				r.URL.RawQuery = "extract=zip"
+			}
 			rec := httptest.NewRecorder()
 			s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
 
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.status, rec.Body.String())
 			}
-			if tc.status == http.StatusOK {
+			if tc.byName != "" {
+				var result extractZipResult
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Errors) != 1 {
+					t.Fatalf("report = %v %v, want the refused member; body: %s", result.Errors, err, rec.Body.String())
+				}
+			} else if tc.status == http.StatusOK {
 				wantETag := []string{fmt.Sprintf("\"%x\"", md5.Sum(body))}
 				if rec.Body.Len() != 0 || !reflect.DeepEqual(rec.Header()["ETag"], wantETag) {
 					t.Fatalf("ETag = %v, want %v; body: %s", rec.Header()["ETag"], wantETag, rec.Body.String())

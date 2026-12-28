@@ -29,11 +29,14 @@ import (
 )
 
 func isExtractZip(r *http.Request) bool {
-	if r.URL.Query().Get("extract") == "zip" ||
-		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip" {
-		return true
-	}
-	return isSnowball(r)
+	return namesZipExtract(r) || isSnowball(r)
+}
+
+// namesZipExtract: ?extract=zip or X-Seaweedfs-Extract, which are answered with
+// the report of the members.
+func namesZipExtract(r *http.Request) bool {
+	return r.URL.Query().Get("extract") == "zip" ||
+		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip"
 }
 
 // isSnowball: AWS Snowball auto-extract, header presence requests extraction.
@@ -454,14 +457,16 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			memberReader.Close()
 		}
 	}
-	// A snowball client reads the status, not a report of the members.
-	if snowball && failed != s3err.ErrNone && !ignoreErrors {
+	// A snowball client reads the status, not a report of the members, unless it
+	// asked for the report by name. A tar has none.
+	asPut := isTar || snowball && !namesZipExtract(r)
+	if asPut && failed != s3err.ErrNone && !ignoreErrors {
 		s3err.WriteErrorResponseWithMessage(w, r, failed, failedMember+": "+s3err.GetAPIError(failed).Description)
 		return
 	}
 
 	w.Header().Set(s3_constants.SeaweedFSExtractedCount, strconv.Itoa(len(result.Extracted)))
-	if snowball {
+	if asPut {
 		// Answered as the PutObject it is: S3 SDKs take a 200 whose body is
 		// not XML for an error.
 		setEtag(w, hex.EncodeToString(archiveETag.Sum(nil)))
