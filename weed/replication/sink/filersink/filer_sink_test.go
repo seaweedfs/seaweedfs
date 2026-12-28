@@ -226,6 +226,7 @@ func TestChooseUpdateAction(t *testing.T) {
 		// a manifest the destination made itself cannot follow a truncate
 		{"source shrank, dest has its own manifest -> repair", manifestEntry(100, 10, ""), sized(srcEntry(100, "A"), 10), srcEntry(200), updateRepair},
 		{"equal-mtime shrink, dest has its own manifest -> deferred (normal)", manifestEntry(200, 10, ""), sized(srcEntry(200, "A"), 10), srcEntry(200), updateNormal},
+		{"newer growth after a deferred shrink, dest has its own manifest -> repair", manifestEntry(200, 10, ""), srcEntry(200), sized(srcEntry(300), 20), updateRepair},
 		{"source grew, dest has its own manifest -> normal", manifestEntry(100, 1, ""), srcEntry(100, "A"), srcEntry(200, "A", "B"), updateNormal},
 		{"source shrank, dest has a copy of a source manifest -> normal", manifestEntry(100, 10, "A"), srcEntry(100, "A", "B"), srcEntry(200), updateNormal},
 		// in-sync fast path: destination holds exactly oldEntry's chunks → normal

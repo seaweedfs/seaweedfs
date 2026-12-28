@@ -781,9 +781,10 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 		}
 		// The destination filer may have folded copies into a manifest of its
 		// own, which no diff can take them out of. Where the file got shorter,
-		// their bytes would still be read. At equal mtime the destination may
-		// hold a local write instead, so defer as above.
-		if exNs < inNs && filer.FileSize(existing) > filer.FileSize(incoming) && holdsOwnManifest(existing) {
+		// now or in a deferred event, their bytes would still be read. At equal
+		// mtime the destination may hold a local write instead, so defer as above.
+		if exNs < inNs && holdsOwnManifest(existing) &&
+			(filer.FileSize(existing) > filer.FileSize(incoming) || filer.FileSize(existing) > filer.FileSize(oldEntry)) {
 			return updateRepair
 		}
 	}
