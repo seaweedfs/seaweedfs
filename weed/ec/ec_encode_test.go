@@ -751,6 +751,9 @@ func TestEncodeReplicaPlacement(t *testing.T) {
 		// no more than 2 shards on a server.
 		{name: "002 on 7 servers", replication: "002", racks: []int{4, 3}},
 		{name: "002 on 6 servers", replication: "002", racks: []int{3, 3}, refused: true},
+		{name: "012 on 8 servers in 4 racks", replication: "012", racks: []int{3, 2, 2, 1}, refused: true},
+		{name: "012 on 14 servers in 4 racks", replication: "012", racks: []int{4, 4, 4, 2}, want: "041"},
+		{name: "020 on 6 racks", replication: "020", racks: []int{2, 2, 2, 2, 2, 2}, refused: true},
 		{name: "011 on 14 servers in 4 racks", replication: "011", racks: []int{4, 4, 4, 2}, want: "041"},
 		{name: "011 on 16 servers in 4 racks", replication: "011", racks: []int{5, 5, 5, 1}, want: "042"},
 		{name: "011 on 7 servers in 4 racks", replication: "011", racks: []int{2, 2, 2, 1}, want: "042"},

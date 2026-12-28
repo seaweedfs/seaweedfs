@@ -789,18 +789,31 @@ func EncodeReplicaPlacement(writer io.Writer, topoInfo *master_pb.TopologyInfo, 
 	if holds(rp.SameRackCount, rp.DiffRackCount) {
 		return rp
 	}
-	perServer, perRack := rp.SameRackCount, rp.DiffRackCount
-	if perServer > 0 {
-		perServer = max(perServer, erasure_coding.ParityShardsCount/(rp.GetCopyCount()-1))
+	// The default survives the loss of as many servers as there are extra copies,
+	// and of as many racks as they are on. A volume does with at most this many
+	// shards on each.
+	perServer, perRack := erasure_coding.ParityShardsCount/(rp.GetCopyCount()-1), 0
+	if rp.DiffRackCount > 0 {
+		perRack = erasure_coding.ParityShardsCount / rp.DiffRackCount
 	}
-	if perRack > 0 {
-		perRack = max(perRack, erasure_coding.ParityShardsCount/rp.DiffRackCount)
+	if perServer == 0 || rp.DiffRackCount > 0 && perRack == 0 {
+		return rp
+	}
+	// a limit of the default stays where it is the tighter one
+	keep := func(limit, survives int) int {
+		if limit > 0 {
+			return min(limit, survives)
+		}
+		return survives
 	}
 	for _, eased := range []super_block.ReplicaPlacement{
-		{SameRackCount: perServer, DiffRackCount: rp.DiffRackCount},
-		{SameRackCount: rp.SameRackCount, DiffRackCount: perRack},
+		{SameRackCount: keep(rp.SameRackCount, perServer), DiffRackCount: perRack},
+		{SameRackCount: perServer, DiffRackCount: keep(rp.DiffRackCount, perRack)},
 		{SameRackCount: perServer, DiffRackCount: perRack},
 	} {
+		if eased.DiffRackCount > 0 && eased.SameRackCount >= eased.DiffRackCount {
+			eased.SameRackCount = 0 // the limit of the rack is enough
+		}
 		if holds(eased.SameRackCount, eased.DiffRackCount) {
 			fmt.Fprintf(writer, "%d volume servers in %d racks cannot hold the %d shards of a volume with the master default replication %s: using %s, under which a volume survives the loss of as many servers or racks; -shardReplicaPlacement sets another limit\n",
 				servers, len(freeByRack), erasure_coding.TotalShardsCount, rp, &eased)
