@@ -138,6 +138,10 @@ const (
 	connContextKey contextKey = "connectionContext"
 )
 
+// errCloseConnection ends the connection without a reply, as Kafka does for a request it cannot
+// read: no reply of the request's layout would tell the client that
+var errCloseConnection = errors.New("closing the connection")
+
 // kafkaRequest represents a Kafka API request to be processed
 type kafkaRequest struct {
 	correlationID uint32
@@ -250,6 +254,9 @@ type TopicSchemaConfig struct {
 	KeySchemaID     uint32
 	KeySchemaFormat schema.Format
 	HasKeySchema    bool // indicates if key schema is configured
+
+	// the ID is the registry's latest, recorded by a Fetch: the next produce still registers its schema
+	valueFromRegistry, keyFromRegistry bool
 }
 
 // Legacy accessors for backward compatibility
@@ -345,7 +352,7 @@ func NewHandler() *Handler {
 func NewTestHandlerWithMock(mockHandler SeaweedMQHandlerInterface) *Handler {
 	return &Handler{
 		seaweedMQHandler:      mockHandler,
-		consumerOffsetStorage: nil, // Unit tests don't need offset storage
+		consumerOffsetStorage: newOffsetStorageAdapter(consumer_offset.NewMemoryStorage()),
 		groupCoordinator:      consumer.NewGroupCoordinator(),
 		registeredSchemas:     make(map[string]bool),
 		topicSchemaConfigs:    make(map[string]*TopicSchemaConfig),
@@ -650,6 +657,12 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 					// Send this response
 					var respBody []byte
+					if errors.Is(readyResp.err, errCloseConnection) {
+						glog.Warningf("[%s] correlation=%d: %v", connectionID, readyResp.correlationID, readyResp.err)
+						conn.Close() // the request reader ends with this
+						correlationQueueMu.Unlock()
+						return
+					}
 					if readyResp.err != nil {
 						glog.Errorf("[%s] Error processing correlation=%d: %v", connectionID, readyResp.correlationID, readyResp.err)
 						// Build an API-versioned error response so the body matches
@@ -1221,12 +1234,12 @@ var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyFindCoordinator, 0, 3}, // FindCoordinator - v3+ supports flexible responses
 	{APIKeyJoinGroup, 0, 6},       // JoinGroup
 	{APIKeySyncGroup, 0, 5},       // SyncGroup
-	{APIKeyOffsetCommit, 0, 2},    // OffsetCommit
+	{APIKeyOffsetCommit, 2, 2},    // OffsetCommit: v0 and v1 lay their requests out differently
 	{APIKeyOffsetFetch, 0, 5},     // OffsetFetch
 	{APIKeyHeartbeat, 0, 4},       // Heartbeat
 	{APIKeyLeaveGroup, 0, 4},      // LeaveGroup
-	{APIKeyDescribeGroups, 0, 5},  // DescribeGroups
-	{APIKeyListGroups, 0, 4},      // ListGroups
+	{APIKeyDescribeGroups, 0, 4},  // DescribeGroups: v5 is flexible, which the handler does not speak
+	{APIKeyListGroups, 0, 2},      // ListGroups: v3+ is flexible
 	{APIKeyDescribeConfigs, 0, 4}, // DescribeConfigs
 	{APIKeyInitProducerId, 0, 4},  // InitProducerId - support up to v4 for transactional producers
 	{APIKeyDescribeCluster, 0, 1}, // DescribeCluster - for AdminClient compatibility (KIP-919)
@@ -2845,12 +2858,12 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 		APIKeyFindCoordinator: {0, 3}, // FindCoordinator: v0-v3 (v3+ uses flexible format)
 		APIKeyJoinGroup:       {0, 6}, // JoinGroup: cap to v6 (first flexible version)
 		APIKeySyncGroup:       {0, 5}, // SyncGroup: v0-v5
-		APIKeyOffsetCommit:    {0, 2}, // OffsetCommit: v0-v2
+		APIKeyOffsetCommit:    {2, 2}, // OffsetCommit: v2, which every client since Kafka 0.9 has
 		APIKeyOffsetFetch:     {0, 5}, // OffsetFetch: v0-v5 (updated to match implementation)
 		APIKeyHeartbeat:       {0, 4}, // Heartbeat: v0-v4
 		APIKeyLeaveGroup:      {0, 4}, // LeaveGroup: v0-v4
-		APIKeyDescribeGroups:  {0, 5}, // DescribeGroups: v0-v5
-		APIKeyListGroups:      {0, 4}, // ListGroups: v0-v4
+		APIKeyDescribeGroups:  {0, 4}, // DescribeGroups: v0-v4
+		APIKeyListGroups:      {0, 2}, // ListGroups: v0-v2
 		APIKeyDescribeConfigs: {0, 4}, // DescribeConfigs: v0-v4
 		APIKeyInitProducerId:  {0, 4}, // InitProducerId: v0-v4
 		APIKeyDescribeCluster: {0, 1}, // DescribeCluster: v0-v1 (KIP-919, AdminClient compatibility)
@@ -2870,6 +2883,15 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 
 // buildUnsupportedVersionResponse creates a proper Kafka error response
 func (h *Handler) buildUnsupportedVersionResponse(correlationID uint32, apiKey, apiVersion uint16) ([]byte, error) {
+	// A client newer than the gateway opens with an ApiVersions version unknown here and can only
+	// read the v0 layout then: the error and the versions there are, to ask again (KIP-511)
+	if APIKey(apiKey) == APIKeyApiVersions {
+		response, err := h.handleApiVersions(correlationID, 0)
+		if err == nil {
+			binary.BigEndian.PutUint16(response, uint16(ErrorCodeUnsupportedVersion))
+		}
+		return response, err
+	}
 	errorMsg := fmt.Sprintf("Unsupported version %d for API key", apiVersion)
 	return BuildErrorResponseWithMessage(correlationID, ErrorCodeUnsupportedVersion, errorMsg), nil
 }

@@ -43,6 +43,7 @@ type ttlRule struct {
 	ttlSec int32
 	sizeGT int64
 	sizeLT int64
+	gtZero bool // ObjectSizeGreaterThan 0, which skips empty objects
 }
 
 // NewLifecycleTTLResolver pre-filters and pre-sorts rules. Returns nil
@@ -90,6 +91,7 @@ func NewLifecycleTTLResolver(rules []*s3lifecycle.Rule, versioned bool) *Lifecyc
 			ttlSec: int32(secs),
 			sizeGT: r.FilterSizeGreaterThan,
 			sizeLT: r.FilterSizeLessThan,
+			gtZero: r.FilterSizeGreaterThanZero,
 		})
 	}
 	if len(out) == 0 {
@@ -118,7 +120,7 @@ func (r *LifecycleTTLResolver) Resolve(objectKey string, size int64) int32 {
 		// Size filter: unevaluable when Content-Length is unknown
 		// (size<0) and the rule has any size predicate; otherwise
 		// either bound short-circuits.
-		if rule.sizeGT > 0 || rule.sizeLT > 0 {
+		if rule.sizeGT > 0 || rule.sizeLT > 0 || rule.gtZero {
 			if size < 0 {
 				continue
 			}
@@ -126,6 +128,9 @@ func (r *LifecycleTTLResolver) Resolve(objectKey string, size int64) int32 {
 				continue
 			}
 			if rule.sizeLT > 0 && size >= rule.sizeLT {
+				continue
+			}
+			if rule.gtZero && size == 0 {
 				continue
 			}
 		}

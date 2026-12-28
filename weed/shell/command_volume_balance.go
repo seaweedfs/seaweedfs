@@ -166,6 +166,7 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 		return err
 	}
 
+	reportMaintenanceServers(writer, topologyInfo)
 	volumeServers := collectVolumeServersByDcRackNode(topologyInfo, *f.dc, *f.racks, *f.nodes)
 	volumeReplicas, _ := collectVolumeReplicaLocations(topologyInfo)
 	diskTypes := collectVolumeDiskTypes(topologyInfo)
@@ -309,6 +310,16 @@ func (c *commandVolumeBalance) balanceVolumeServersByDiskType(diskType types.Dis
 	return nil
 }
 
+// reportMaintenanceServers names the volume servers no volume is moved or
+// copied to.
+func reportMaintenanceServers(writer io.Writer, topologyInfo *master_pb.TopologyInfo) {
+	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		if dn.Maintenance {
+			fmt.Fprintf(writer, "volume server %s is in maintenance mode, no volume goes to it\n", dn.Id)
+		}
+	})
+}
+
 // splitCSVSet parses a comma-separated list into a set for exact-match filtering.
 // Whitespace around items is trimmed and empty items are skipped, so callers
 // can use len(set) > 0 to test whether any filter was specified.
@@ -383,21 +394,33 @@ type volumeBalanceMove struct {
 type CapacityFunc func(*master_pb.DataNodeInfo) float64
 type DensityFunc func(*master_pb.DataNodeInfo) (float64, uint64)
 
-func capacityByMinVolumeDensity(diskType types.DiskType, volumeSizeLimitMb uint64) DensityFunc {
-	return func(info *master_pb.DataNodeInfo) (float64, uint64) {
+// LoadFunc is what a server holds and its size, by the measure its DensityFunc
+// ranks with but not rounded down to whole volumes.
+type LoadFunc func(*master_pb.DataNodeInfo) (used, size float64)
+
+func capacityByMinVolumeDensity(diskType types.DiskType, volumeSizeLimitMb uint64) (DensityFunc, LoadFunc) {
+	density := func(info *master_pb.DataNodeInfo) (float64, uint64) {
 		diskInfo, found := info.DiskInfos[string(diskType)]
 		if !found {
 			return 0, 0
 		}
-		var volumeSizes uint64
-		for _, volumeInfo := range diskInfo.VolumeInfos {
-			volumeSizes += volumeInfo.Size
-		}
 		if volumeSizeLimitMb == 0 {
 			volumeSizeLimitMb = util.VolumeSizeLimitGB * util.KiByte
 		}
-		return balancer.VolumeDensity(diskInfo.MaxVolumeCount, volumeSizes, volumeSizeLimitMb*util.MiByte)
+		return balancer.VolumeDensity(diskInfo.MaxVolumeCount, totalVolumeSize(diskInfo), volumeSizeLimitMb*util.MiByte)
 	}
+	load := func(info *master_pb.DataNodeInfo) (float64, float64) {
+		diskInfo := info.DiskInfos[string(diskType)]
+		return float64(totalVolumeSize(diskInfo)), float64(diskInfo.GetMaxVolumeCount())
+	}
+	return density, load
+}
+
+func totalVolumeSize(diskInfo *master_pb.DiskInfo) (size uint64) {
+	for _, volumeInfo := range diskInfo.GetVolumeInfos() {
+		size += volumeInfo.Size
+	}
+	return
 }
 
 // capacityByDiskUsage ranks servers by reported physical disk used percentage.
@@ -409,7 +432,7 @@ func capacityByMinVolumeDensity(diskType types.DiskType, volumeSizeLimitMb uint6
 // scales would rank non-reporting servers as orders of magnitude fuller, and
 // normalizing the fallback by MaxVolumeCount instead would reintroduce the
 // over-configured-maxVolumeCount distortion this flag exists to avoid.
-func capacityByDiskUsage(diskType types.DiskType, volumeSizeLimitMb uint64, nodes []*Node) DensityFunc {
+func capacityByDiskUsage(diskType types.DiskType, volumeSizeLimitMb uint64, nodes []*Node) (DensityFunc, LoadFunc) {
 	if volumeSizeLimitMb == 0 {
 		volumeSizeLimitMb = util.VolumeSizeLimitGB * util.KiByte
 	}
@@ -421,25 +444,32 @@ func capacityByDiskUsage(diskType types.DiskType, volumeSizeLimitMb uint64, node
 			break
 		}
 	}
-	return func(info *master_pb.DataNodeInfo) (float64, uint64) {
-		diskInfo, found := info.DiskInfos[string(diskType)]
-		if !found || diskInfo == nil {
-			return 0, 0
-		}
-		if allReportDiskBytes && diskInfo.DiskTotalBytes > 0 {
+	// used and total bytes of a server's disk, or the sum of its volume sizes
+	// against a total of one when disk bytes are not all reported
+	load := func(info *master_pb.DataNodeInfo) (float64, float64) {
+		diskInfo := info.DiskInfos[string(diskType)]
+		if allReportDiskBytes && diskInfo.GetDiskTotalBytes() > 0 {
 			usedBytes := uint64(0)
 			if diskInfo.DiskFreeBytes < diskInfo.DiskTotalBytes {
 				usedBytes = diskInfo.DiskTotalBytes - diskInfo.DiskFreeBytes
 			}
-			return float64(diskInfo.DiskTotalBytes) / float64(volumeSizeLimitBytes),
-				balancer.UsedVolumeEquivalents(usedBytes, volumeSizeLimitBytes)
+			return float64(usedBytes), float64(diskInfo.DiskTotalBytes)
 		}
-		var volumeSizes uint64
-		for _, volumeInfo := range diskInfo.VolumeInfos {
-			volumeSizes += volumeInfo.Size
-		}
-		return 1, balancer.UsedVolumeEquivalents(volumeSizes, volumeSizeLimitBytes)
+		return float64(totalVolumeSize(diskInfo)), 1
 	}
+	density := func(info *master_pb.DataNodeInfo) (float64, uint64) {
+		diskInfo, found := info.DiskInfos[string(diskType)]
+		if !found || diskInfo == nil {
+			return 0, 0
+		}
+		used, total := load(info)
+		if allReportDiskBytes && diskInfo.DiskTotalBytes > 0 {
+			return total / float64(volumeSizeLimitBytes),
+				balancer.UsedVolumeEquivalents(uint64(used), volumeSizeLimitBytes)
+		}
+		return 1, balancer.UsedVolumeEquivalents(uint64(used), volumeSizeLimitBytes)
+	}
+	return density, load
 }
 
 func capacityByMaxVolumeCount(diskType types.DiskType) CapacityFunc {
@@ -456,10 +486,12 @@ func capacityByMaxVolumeCount(diskType types.DiskType) CapacityFunc {
 	}
 }
 
+// capacityByFreeVolumeCount is how many volumes a server can take: none while
+// it is in maintenance mode.
 func capacityByFreeVolumeCount(diskType types.DiskType) CapacityFunc {
 	return func(info *master_pb.DataNodeInfo) float64 {
 		diskInfo, found := info.DiskInfos[string(diskType)]
-		if !found {
+		if !found || info.Maintenance {
 			return 0
 		}
 		var ecShardCount int
@@ -556,15 +588,15 @@ func selectVolumesByActive(volumeSize uint64, volumeByActive *bool, volumeSizeLi
 
 // planBalance computes the state shared by sequential and parallel execution:
 // eligible nodes, the density function used to rank them, and the ideal ratio.
-func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Node) (nodesWithCapacity []*Node, capacityFunc DensityFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, ok bool) {
+func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Node) (nodesWithCapacity []*Node, capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, ok bool) {
 	selectedVolumeCount, volumeCapacities := uint64(0), float64(0)
 	volumeSizeLimitMb = c.volumeSizeLimitMb
 	if volumeSizeLimitMb == 0 {
 		volumeSizeLimitMb = util.VolumeSizeLimitGB * util.KiByte
 	}
-	capacityFunc = capacityByMinVolumeDensity(diskType, volumeSizeLimitMb)
+	capacityFunc, loadFunc = capacityByMinVolumeDensity(diskType, volumeSizeLimitMb)
 	if c.byDiskUsage {
-		capacityFunc = capacityByDiskUsage(diskType, volumeSizeLimitMb, nodes)
+		capacityFunc, loadFunc = capacityByDiskUsage(diskType, volumeSizeLimitMb, nodes)
 	}
 	for _, dn := range nodes {
 		capacity, volumeCount := capacityFunc(dn.info)
@@ -575,33 +607,34 @@ func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Nod
 		selectedVolumeCount += volumeCount
 	}
 	if volumeCapacities == 0 {
-		return nil, nil, 0, volumeSizeLimitMb, false
+		return nil, nil, nil, 0, volumeSizeLimitMb, false
 	}
-	idealVolumeRatio = float64(selectedVolumeCount) / volumeCapacities
-	if c.byDiskUsage {
-		idealVolumeRatio = idealRatioOfReceivingServers(diskType, nodesWithCapacity, capacityFunc, selectedVolumeCount, volumeCapacities)
-	}
+	idealVolumeRatio = c.idealRatioOfReceivingServers(diskType, nodesWithCapacity, capacityFunc, selectedVolumeCount, volumeCapacities)
 
 	if c.commandEnv != nil && c.commandEnv.verbose {
 		fmt.Fprintf(os.Stdout, "selected nodes %d, volumes:%d, cap:%d, idealVolumeRatio %f\n", len(nodesWithCapacity), selectedVolumeCount, int64(volumeCapacities), idealVolumeRatio*100)
 	}
-	return nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, true
+	return nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, true
 }
 
-// idealRatioOfReceivingServers is the ideal ratio of a -byDiskUsage run.
-// planBalanceMove never picks a server without a free volume slot as a target,
-// so such a server below the ideal stays there, and counting its share of the
-// capacity holds the ideal under the level the other servers can reach: the
-// targets' next ratio then exceeds it and no move is planned. These servers are
-// left out until none is below the ideal of the rest; one above it still counts,
-// as a source.
-func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capacityFunc DensityFunc, usedVolumes uint64, capacity float64) float64 {
+// canReceive reports whether a volume may be moved onto n.
+func (c *commandVolumeBalance) canReceive(n *Node, diskType types.DiskType) bool {
+	return !n.info.Maintenance && (!c.byDiskUsage || n.hasFreeVolumeSlot(diskType))
+}
+
+// idealRatioOfReceivingServers is the ideal ratio of a run. planBalanceMove
+// never picks a server that cannot receive as a target, so such a server below
+// the ideal stays there, and counting its share of the capacity holds the ideal
+// under the level the other servers can reach: the targets' next ratio then
+// exceeds it and no move is planned. These servers are left out until none is
+// below the ideal of the rest; one above it still counts, as a source.
+func (c *commandVolumeBalance) idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capacityFunc DensityFunc, usedVolumes uint64, capacity float64) float64 {
 	ideal := float64(usedVolumes) / capacity
 	leftOut := make(map[*Node]bool)
 	for {
 		changed := false
 		for _, n := range nodes {
-			if leftOut[n] || n.hasFreeVolumeSlot(diskType) {
+			if leftOut[n] || c.canReceive(n, diskType) {
 				continue
 			}
 			// the ratio the ideal is made of: DensityRatio puts a floor under a
@@ -624,7 +657,7 @@ func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capaci
 
 // planBalanceMove selects one volume move without mutating the topology. The
 // caller reserves the returned move before handing it to the shared executor.
-func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) *volumeBalanceMove {
+func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) *volumeBalanceMove {
 	slices.SortFunc(nodesWithCapacity, func(a, b *Node) int {
 		return cmp.Compare(a.localVolumeDensityRatio(capacityFunc), b.localVolumeDensityRatio(capacityFunc))
 	})
@@ -632,20 +665,24 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 		return nil
 	}
 
-	var fullNode *Node
-	var fullNodeIndex int
-	for fullNodeIndex = len(nodesWithCapacity) - 1; fullNodeIndex >= 0; fullNodeIndex-- {
-		fullNode = nodesWithCapacity[fullNodeIndex]
-		if len(fullNode.selectedVolumes) == 0 {
+	// Fullest first. When a source only has moves that don't even out, the next
+	// one is tried.
+	for i := len(nodesWithCapacity) - 1; i >= 0; i-- {
+		if node := nodesWithCapacity[i]; len(node.selectedVolumes) == 0 || node.isOneVolumeOnly() {
 			continue
 		}
-		if !fullNode.isOneVolumeOnly() {
-			break
+		move, uneven := c.planBalanceMoveFrom(i, diskType, volumeReplicas, nodesWithCapacity, sortCandidatesFn, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
+		if move != nil || !uneven {
+			return move
 		}
 	}
-	if fullNodeIndex == -1 {
-		return nil
-	}
+	return nil
+}
+
+// planBalanceMoveFrom selects a move from one source, and reports whether it
+// refused one because it would not even things out.
+func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) (move *volumeBalanceMove, uneven bool) {
+	fullNode := nodesWithCapacity[fullNodeIndex]
 
 	var candidateVolumes []*master_pb.VolumeInformationMessage
 	for _, v := range fullNode.selectedVolumes {
@@ -655,12 +692,13 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 		candidateVolumes = append(candidateVolumes, v)
 	}
 	sortCandidatesFn(candidateVolumes)
+	sourceUsed, sourceSize := loadFunc(fullNode.info)
 
 	for _, emptyNode := range nodesWithCapacity[:fullNodeIndex] {
 		if _, failed := failedTargets[emptyNode.info.Id]; failed {
 			continue
 		}
-		if c.byDiskUsage && !emptyNode.hasFreeVolumeSlot(diskType) {
+		if !c.canReceive(emptyNode, diskType) {
 			continue
 		}
 		if c.targetDiskTooFull(emptyNode, diskType, volumeSizeLimitMb) {
@@ -675,9 +713,14 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 			}
 			break
 		}
+		targetUsed, targetSize := loadFunc(emptyNode.info)
 
 		for _, v := range candidateVolumes {
 			if _, found := emptyNode.selectedVolumes[v.Id]; found {
+				continue
+			}
+			if !evensOut(sourceUsed, sourceSize, targetUsed, targetSize, v.Size) {
+				uneven = true
 				continue
 			}
 			if v.ReplicaPlacement > 0 {
@@ -686,10 +729,21 @@ func (c *commandVolumeBalance) planBalanceMove(diskType types.DiskType, volumeRe
 					continue
 				}
 			}
-			return &volumeBalanceMove{volume: v, source: fullNode, target: emptyNode}
+			return &volumeBalanceMove{volume: v, source: fullNode, target: emptyNode}, uneven
 		}
 	}
-	return nil
+	return nil, uneven
+}
+
+// evensOut reports whether moving size bytes from source to target leaves the
+// cluster more even: with half of them the target still has to be less full than
+// the source without that half. The ratios of planBalanceMove count whole
+// volumes and can ask for a move that only swaps the two servers, which the
+// next one takes back. Each move that evens out lowers the sum of used²/size
+// over the servers, so no layout comes back.
+func evensOut(sourceUsed, sourceSize, targetUsed, targetSize float64, size uint64) bool {
+	half := float64(size) / 2
+	return (targetUsed+half)/targetSize < (sourceUsed-half)/sourceSize
 }
 
 func (c *commandVolumeBalance) printBalanceMove(diskType types.DiskType, move volumeBalanceMove, capacityFunc DensityFunc, idealVolumeRatio float64) {
@@ -703,7 +757,7 @@ func (c *commandVolumeBalance) printBalanceMove(diskType types.DiskType, move vo
 }
 
 func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodes []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage)) error {
-	nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, ok := c.planBalance(diskType, nodes)
+	nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, ok := c.planBalance(diskType, nodes)
 	if !ok {
 		return nil
 	}
@@ -715,7 +769,7 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 
 	for {
 		moves := c.reserveBalanceMoves(maxParallelization, diskType, volumeReplicas, nodesWithCapacity,
-			sortCandidatesFn, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
+			sortCandidatesFn, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
 		if len(moves) == 0 {
 			return nil
 		}
@@ -725,7 +779,7 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 		if c.volumesGone {
 			// The ideal counted them, and is too high for the rest.
 			c.volumesGone = false
-			nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, ok = c.planBalance(diskType, nodes)
+			nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, ok = c.planBalance(diskType, nodes)
 			if !ok {
 				return nil
 			}
@@ -733,14 +787,14 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 	}
 }
 
-func (c *commandVolumeBalance) reserveBalanceMoves(maxMoves int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) []volumeBalanceMove {
+func (c *commandVolumeBalance) reserveBalanceMoves(maxMoves int, diskType types.DiskType, volumeReplicas map[uint32][]*VolumeReplica, nodesWithCapacity []*Node, sortCandidatesFn func(volumes []*master_pb.VolumeInformationMessage), capacityFunc DensityFunc, loadFunc LoadFunc, idealVolumeRatio float64, volumeSizeLimitMb uint64, failedTargets map[string]struct{}) []volumeBalanceMove {
 	c.balanceMu.Lock()
 	defer c.balanceMu.Unlock()
 
 	moves := make([]volumeBalanceMove, 0, maxMoves)
 	for len(moves) < maxMoves && (c.volumesPerExec == 0 || c.movedCount < c.volumesPerExec) {
 		move := c.planBalanceMove(diskType, volumeReplicas, nodesWithCapacity, sortCandidatesFn,
-			capacityFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
+			capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, failedTargets)
 		if move == nil {
 			break
 		}

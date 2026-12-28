@@ -2,10 +2,12 @@ package seaweed.hdfs;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSInputStream;
+import org.apache.hadoop.fs.FileAlreadyExistsException;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.ParentNotDirectoryException;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.PathIsNotEmptyDirectoryException;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.fs.permission.FsCreateModes;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -107,7 +109,12 @@ public class SeaweedFileSystemStore {
 
         List<FileStatus> fileStatuses = new ArrayList<FileStatus>();
 
-        List<FilerProto.Entry> entries = filerClient.listEntries(path.toUri().getPath());
+        List<FilerProto.Entry> entries;
+        try {
+            entries = filerClient.listEntries(path.toUri().getPath());
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to list " + path + ": " + e.getMessage(), e);
+        }
 
         for (FilerProto.Entry entry : entries) {
 
@@ -132,24 +139,27 @@ public class SeaweedFileSystemStore {
         return fileStatus;
     }
 
-    public boolean deleteEntries(final Path path, boolean isDirectory, boolean recursive) {
-        LOG.debug("deleteEntries path: {} isDirectory {} recursive: {}",
-                path,
-                String.valueOf(isDirectory),
-                String.valueOf(recursive));
+    /** Deletes an existing path other than the root, or throws. */
+    public void deleteEntry(final Path path, boolean recursive) throws IOException {
+        LOG.debug("deleteEntry path: {} recursive: {}", path, recursive);
 
-        if (path.isRoot()) {
-            return true;
+        String error;
+        try {
+            error = filerClient.getBlockingStub().deleteEntry(FilerProto.DeleteEntryRequest.newBuilder()
+                    .setDirectory(getParentDirectory(path))
+                    .setName(path.getName())
+                    .setIsDeleteData(true)
+                    .setIsRecursive(recursive)
+                    .build()).getError();
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to delete " + path + ": " + e.getMessage(), e);
         }
-
-        if (recursive && isDirectory) {
-            List<FilerProto.Entry> entries = filerClient.listEntries(path.toUri().getPath());
-            for (FilerProto.Entry entry : entries) {
-                deleteEntries(new Path(path, entry.getName()), entry.getIsDirectory(), true);
-            }
+        if (error.startsWith("fail to delete non-empty folder")) {
+            throw new PathIsNotEmptyDirectoryException(path.toString());
         }
-
-        return filerClient.deleteEntry(getParentDirectory(path), path.getName(), true, recursive, true);
+        if (!error.isEmpty()) {
+            throw new IOException("Failed to delete " + path + ": " + error);
+        }
     }
 
     private FileStatus doGetFileStatus(Path path, FilerProto.Entry entry) {
@@ -167,27 +177,48 @@ public class SeaweedFileSystemStore {
                 modification_time, access_time, permission, owner, group, null, path);
     }
 
-    public FilerProto.Entry lookupEntry(Path path) {
+    /** Returns null for a missing path; a filer that cannot tell is an IOException. */
+    public FilerProto.Entry lookupEntry(Path path) throws IOException {
 
-        return filerClient.lookupEntry(getParentDirectory(path), path.getName());
+        try {
+            return filerClient.lookupEntry(getParentDirectory(path), path.getName());
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to look up " + path + ": " + e.getMessage(), e);
+        }
 
     }
 
-    public void rename(Path source, Path destination) {
+    /** Returns whether the filer renamed source. An existing destination is not replaced. */
+    public boolean rename(Path source, Path destination) throws IOException {
 
         LOG.debug("rename source: {} destination:{}", source, destination);
 
         if (source.isRoot()) {
-            return;
+            return false;
         }
 
         FilerProto.Entry entry = lookupEntry(source);
         if (entry == null) {
             LOG.warn("rename non-existing source: {}", source);
-            return;
+            return false;
         }
 
-        filerClient.mv(source.toUri().getPath(), destination.toUri().getPath());
+        return filerClient.atomicRenameEntry(getParentDirectory(source), source.getName(),
+                getParentDirectory(destination), destination.getName(), true);
+    }
+
+    /**
+     * Returns whether the closest existing path above the given one is a file. The
+     * filer would turn that file into a directory.
+     */
+    boolean isBelowFile(Path path) throws IOException {
+        for (Path parent = path.getParent(); parent != null && !parent.isRoot(); parent = parent.getParent()) {
+            FilerProto.Entry entry = lookupEntry(parent);
+            if (entry != null) {
+                return !entry.getIsDirectory();
+            }
+        }
+        return false;
     }
 
     public OutputStream createFile(final Path path,
@@ -204,40 +235,70 @@ public class SeaweedFileSystemStore {
                 overwrite,
                 permission.toString());
 
+        if (path.isRoot()) {
+            throw new FileAlreadyExistsException("/ is a directory");
+        }
+
         UserGroupInformation userGroupInformation = UserGroupInformation.getCurrentUser();
         long now = System.currentTimeMillis() / 1000L;
 
-        FilerProto.Entry.Builder entry = null;
-        long writePosition = 0;
-        if (!overwrite) {
-            FilerProto.Entry existingEntry = lookupEntry(path);
-            LOG.debug("createFile merged entry path:{} existingEntry:{}", path, existingEntry);
-            if (existingEntry != null) {
-                entry = FilerProto.Entry.newBuilder();
-                entry.mergeFrom(existingEntry);
-                entry.clearContent();
-                entry.getAttributesBuilder().setMtime(now);
-                LOG.debug("createFile merged entry path:{} entry:{} from:{}", path, entry, existingEntry);
-                writePosition = SeaweedRead.fileSize(existingEntry);
-            }
+        FilerProto.Entry.Builder entry = FilerProto.Entry.newBuilder()
+                .setName(path.getName())
+                .setIsDirectory(false)
+                .setAttributes(FilerProto.FuseAttributes.newBuilder()
+                        .setFileMode(permissionToMode(permission, false))
+                        .setCrtime(now)
+                        .setMtime(now)
+                        .setUserName(userGroupInformation.getUserName())
+                        .clearGroupName()
+                        .addAllGroupName(Arrays.asList(userGroupInformation.getGroupNames())));
+
+        // the filer decides whether the file exists, so only one of several clients creates it
+        FilerProto.CreateEntryResponse response = filerClient.getBlockingStub().createEntry(
+                FilerProto.CreateEntryRequest.newBuilder()
+                        .setDirectory(getParentDirectory(path))
+                        .setEntry(entry)
+                        .setOExcl(!overwrite)
+                        .build());
+        // filers before the error codes send only the text
+        if (response.getErrorCode() == FilerProto.FilerError.ENTRY_ALREADY_EXISTS
+                || response.getError().startsWith("EEXIST: ")) {
+            throw new FileAlreadyExistsException(path + " already exists");
         }
-        if (entry == null) {
-            entry = FilerProto.Entry.newBuilder()
-                    .setName(path.getName())
-                    .setIsDirectory(false)
-                    .setAttributes(FilerProto.FuseAttributes.newBuilder()
-                            .setFileMode(permissionToMode(permission, false))
-                            .setCrtime(now)
-                            .setMtime(now)
-                            .setUserName(userGroupInformation.getUserName())
-                            .clearGroupName()
-                            .addAllGroupName(Arrays.asList(userGroupInformation.getGroupNames())));
-            SeaweedWrite.writeMeta(filerClient, getParentDirectory(path), entry);
+        if (response.getErrorCode() == FilerProto.FilerError.EXISTING_IS_DIRECTORY) {
+            throw new FileAlreadyExistsException(path + " is a directory");
+        }
+        if (!response.getError().isEmpty()) {
+            throw new IOException(response.getError());
         }
 
-        
-        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, writePosition, bufferSize,
-                replication);
+        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, 0, bufferSize, replication);
+
+    }
+
+    public OutputStream appendFile(final Path path, int bufferSize) throws IOException {
+
+        LOG.debug("appendFile path: {}", path);
+
+        FilerProto.Entry existingEntry = lookupEntry(path);
+        if (existingEntry == null) {
+            throw new FileNotFoundException("append to non-exist file " + path);
+        }
+        if (existingEntry.getIsDirectory()) {
+            throw new FileNotFoundException(path + " is a directory");
+        }
+
+        FilerProto.Entry.Builder entry = existingEntry.toBuilder().clearContent();
+        entry.getAttributesBuilder().setMtime(System.currentTimeMillis() / 1000L).setMtimeNs(0);
+
+        // content the filer keeps in the entry moves into the first chunk, as far as the file goes
+        long size = SeaweedRead.fileSize(existingEntry);
+        byte[] content = existingEntry.getContent().toByteArray();
+        long inFile = Math.min(content.length, size);
+        if (inFile > 0) {
+            SeaweedWrite.writeData(entry, "", "", filerClient, 0, content, 0, inFile, path.toUri().getPath());
+        }
+        return new SeaweedHadoopOutputStream(filerClient, path.toString(), entry, size, bufferSize, "");
 
     }
 
@@ -250,6 +311,9 @@ public class SeaweedFileSystemStore {
         if (entry == null) {
             throw new FileNotFoundException("read non-exist file " + path);
         }
+        if (entry.getIsDirectory()) {
+            throw new FileNotFoundException(path + " is a directory");
+        }
 
         return new SeaweedHadoopInputStream(filerClient,
                 statistics,
@@ -257,7 +321,7 @@ public class SeaweedFileSystemStore {
                 entry);
     }
 
-    public void setOwner(Path path, String owner, String group) {
+    public void setOwner(Path path, String owner, String group) throws IOException {
 
         LOG.debug("setOwner path:{} owner:{} group:{}", path, owner, group);
 
@@ -286,7 +350,7 @@ public class SeaweedFileSystemStore {
 
     }
 
-    public void setPermission(Path path, FsPermission permission) {
+    public void setPermission(Path path, FsPermission permission) throws IOException {
 
         LOG.debug("setPermission path:{} permission:{}", path, permission);
 

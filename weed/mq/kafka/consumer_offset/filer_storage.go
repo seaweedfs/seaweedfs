@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"math"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
@@ -114,11 +114,10 @@ func (f *FilerStorage) FetchAllOffsets(group string) (map[TopicPartition]OffsetM
 	result := make(map[TopicPartition]OffsetMetadata)
 	groupPath := f.getGroupPath(group)
 
-	// List all topics for this group
+	// List all topics for this group; a group that has stored nothing lists as empty
 	topics, err := f.listDirectory(groupPath)
 	if err != nil {
-		// Group doesn't exist, return empty map
-		return result, nil
+		return nil, fmt.Errorf("list the topics of group %s: %w", group, err)
 	}
 
 	// For each topic, list all partitions
@@ -126,7 +125,7 @@ func (f *FilerStorage) FetchAllOffsets(group string) (map[TopicPartition]OffsetM
 		topicPath := fmt.Sprintf("%s/%s", groupPath, topicName)
 		partitions, err := f.listDirectory(topicPath)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("list the partitions of %s for group %s: %w", topicName, group, err)
 		}
 
 		// For each partition, read the offset
@@ -137,10 +136,18 @@ func (f *FilerStorage) FetchAllOffsets(group string) (map[TopicPartition]OffsetM
 				continue
 			}
 
-			offset, metadata, err := f.FetchOffset(group, topicName, partition)
-			if err == nil && offset >= 0 {
+			// read here, as FetchOffset answers "nothing committed" for a read that failed
+			data, err := f.readFile(f.getOffsetPath(group, topicName, partition))
+			if filer_pb.IsLookupMiss(err) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("read the offset of %s partition %d for group %s: %w", topicName, partition, group, err)
+			}
+			var position KafkaConsumerPosition
+			if json.Unmarshal(data, &position) == nil && position.Value >= 0 {
 				tp := TopicPartition{Topic: topicName, Partition: partition}
-				result[tp] = OffsetMetadata{Offset: offset, Metadata: metadata}
+				result[tp] = OffsetMetadata{Offset: position.Value, Metadata: position.Metadata}
 			}
 		}
 	}
@@ -264,28 +271,12 @@ func (f *FilerStorage) listDirectory(path string) ([]string, error) {
 	var entries []string
 
 	err := f.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: path,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
+		return filer_pb.SeaweedList(context.Background(), client, path, "", func(entry *filer_pb.Entry, isLast bool) error {
+			if entry.IsDirectory {
+				entries = append(entries, entry.Name)
 			}
-			if err != nil {
-				return err
-			}
-
-			if resp.Entry != nil && resp.Entry.IsDirectory {
-				entries = append(entries, resp.Entry.Name)
-			}
-		}
-
-		return nil
+			return nil
+		}, "", false, math.MaxInt32) // the filer pages through the directory itself
 	})
 
 	return entries, err

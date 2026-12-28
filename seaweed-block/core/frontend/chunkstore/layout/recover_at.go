@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// WhereACopyMayBe: where a local copy that a start does not see can still be.
+// A refusal names it before it names a restore, which gives writes up.
+const WhereACopyMayBe = "its disk may not be mounted, another disk or another --durable-root may be in its place, or the copy may lie under a mount point that was empty when the volume was last started (look there only when nothing uses the mount); keep the volume's unit stopped meanwhile. Not finding it there does not prove that it is lost"
+
 // Restore is what an operator was shown of a Live record and typed back to
 // recover the volume on another copy (Block 1.2, the named restore): the
 // record's id and generation, its history number, the holder's host it gives
@@ -20,8 +24,10 @@ type Restore struct {
 }
 
 // The two forms of the fence an operator may state: the old
-// holder is powered off or its process is stopped; or its links to the guests
-// and to the store are cut and held until it exits.
+// holder is powered off and stays off, or its process has exited and is kept
+// from restarting; or its links to the guests and to the store are both cut and
+// stay cut until its process has exited and is kept from restarting. A stop
+// request or a suspended process is no exit.
 const (
 	FencedOff   = "off"
 	FencedLinks = "links"
@@ -30,7 +36,7 @@ const (
 var (
 	// ErrRestoreUnfenced: the restore carries no statement that the old
 	// holder is fenced; refused before anything is read.
-	ErrRestoreUnfenced = errors.New("layout: a restore needs the operator's statement that the old holder is fenced: off (powered off or its process stopped) or links (its links to the guests and to the store cut and held until it exits)")
+	ErrRestoreUnfenced = errors.New("layout: a restore needs the operator's statement that the old holder is fenced: off (powered off and staying off, or its process has exited and is kept from restarting) or links (its links to the guests and to the store both cut and staying cut until its process has exited and is kept from restarting)")
 	// ErrNotAtRestore: the record is not the Live record the restore names
 	// (its id, generation, history number or holder differ, or it is not
 	// Live): final, before any write.
