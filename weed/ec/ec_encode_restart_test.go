@@ -11,7 +11,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // restartedVolumeServer is started again between the readonly mark of its volume
@@ -20,10 +22,11 @@ type restartedVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	readonly, readonlyAtEncode, encoded, deleted bool
 	datSize                                      uint64
+	statusErr                                    error
 }
 
 func (s *restartedVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
-	return &volume_server_pb.ReadVolumeFileStatusResponse{DatFileSize: s.datSize}, nil
+	return &volume_server_pb.ReadVolumeFileStatusResponse{DatFileSize: s.datSize}, s.statusErr
 }
 
 func (s *restartedVolumeServer) VolumeDelete(context.Context, *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
@@ -98,6 +101,11 @@ func TestEcEncodeKeepsTheVolumeReadonlyAcrossARestart(t *testing.T) {
 		t.Errorf("error = %v, deleted = %v for an original that has grown; want an error and the volume kept", err, server.deleted)
 	}
 	server.datSize -= 8
+	server.statusErr = status.Error(codes.Unavailable, "connection reset")
+	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err == nil || server.deleted {
+		t.Errorf("error = %v, deleted = %v for an original of unknown size; want an error and the volume kept", err, server.deleted)
+	}
+	server.statusErr = nil
 	if err := doDeleteVolumesWithLocations(env, volumeIds, locations, originals, 1); err != nil || !server.deleted {
 		t.Errorf("error = %v, deleted = %v for an unchanged original; want it deleted", err, server.deleted)
 	}

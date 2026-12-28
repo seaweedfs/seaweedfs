@@ -27,6 +27,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // markVolumeReplicaWritable marks one replica writable/readonly with a progress
@@ -282,8 +284,8 @@ type originalSizes struct {
 }
 
 func readVolumeFileSizes(env *Env, vid needle.VolumeId, l wdclient.Location) ([2]uint64, error) {
-	status, err := volume_move.NewMover(env.GrpcDialOption).ReadVolumeFileStatus(context.Background(), vid, l.ServerAddress())
-	return [2]uint64{status.GetDatFileSize(), status.GetIdxFileSize()}, err
+	files, err := volume_move.NewMover(env.GrpcDialOption).ReadVolumeFileStatus(context.Background(), vid, l.ServerAddress())
+	return [2]uint64{files.GetDatFileSize(), files.GetIdxFileSize()}, err
 }
 
 func (o *originalSizes) record(env *Env, vid needle.VolumeId, l wdclient.Location) error {
@@ -301,7 +303,18 @@ func (o *originalSizes) check(env *Env, vid needle.VolumeId, l wdclient.Location
 	o.mu.Lock()
 	before, found := o.sizes[fmt.Sprintf("%d-%s", vid, l.Url)]
 	o.mu.Unlock()
-	if now, err := readVolumeFileSizes(env, vid, l); found && err == nil && now != before {
+	if !found {
+		return nil
+	}
+	now, err := readVolumeFileSizes(env, vid, l)
+	if code := status.Code(err); code == codes.Unknown || code == codes.NotFound {
+		// see ProbeVolume: the server has no such volume loaded, and the delete says so
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the size of volume %d on %s, not deleted: %w", vid, l.Url, err)
+	}
+	if now != before {
 		return fmt.Errorf("volume %d on %s has changed since the encode began (.dat and .idx of %v bytes => %v): not deleted, run ec.encode for it once more", vid, l.Url, before, now)
 	}
 	return nil
