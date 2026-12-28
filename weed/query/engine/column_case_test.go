@@ -192,4 +192,24 @@ func TestColumnNamesThatDifferOnlyInCase(t *testing.T) {
 	if got := result.Rows[0][0].ToString() + "," + result.Rows[0][1].ToString(); !result.Rows[0][0].IsNull() || got != ",7" {
 		t.Errorf("UserID, userId = %q, want NULL,7", got)
 	}
+
+	seven := &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: 7}}
+	sources := &TopicDataSources{ParquetFiles: map[string][]*ParquetFileStats{"p": {{
+		ColumnStats: map[string]*ParquetColumnStats{"userId": {MinValue: seven, MaxValue: seven}},
+	}}}}
+	comp := NewAggregationComputer(engine)
+	for _, column := range []string{"UserID", "userId"} {
+		spec := AggregationSpec{Column: column}
+		minimum, err := comp.computeGlobalMin(spec, sources, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		maximum, err := comp.computeGlobalMax(spec, sources, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]any{"UserID": nil, "userId": int64(7)}[column]; minimum != want || maximum != want {
+			t.Errorf("MIN, MAX of %s from parquet statistics = %v, %v, want %v", column, minimum, maximum, want)
+		}
+	}
 }
