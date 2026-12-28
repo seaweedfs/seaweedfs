@@ -124,6 +124,16 @@ service SeaweedFiler {
     rpc ReplicateLock(ReplicateLockRequest) returns (ReplicateLockResponse) {
     }
 
+    // FollowBuckets sends the changes of buckets from their owner's log to a
+    // filer that has copies of them. CopyBucket sends all a bucket has.
+    rpc FollowBuckets (stream FollowBucketsRequest) returns (stream FollowBucketsResponse) {
+    }
+    rpc CopyBucket (CopyBucketRequest) returns (stream CopyBucketResponse) {
+    }
+    // LookupBucketLogs tells how far the copies of this filer are.
+    rpc LookupBucketLogs (LookupBucketLogsRequest) returns (LookupBucketLogsResponse) {
+    }
+
     // Peer chunk sharing — tier 1: mount-server registry.
     // See design-weed-mount-peer-chunk-sharing.md for details.
     rpc MountRegister (MountRegisterRequest) returns (MountRegisterResponse) {
@@ -967,6 +977,7 @@ message LocateBrokerResponse {
 /////////////////////////
 message KvGetRequest {
     bytes key = 1;
+    string directory = 2; // that it was put with
 }
 message KvGetResponse {
     bytes value = 1;
@@ -975,6 +986,7 @@ message KvGetResponse {
 message KvPutRequest {
     bytes key = 1;
     bytes value = 2;
+    string directory = 3; // keep it with the bucket this is in
 }
 message KvPutResponse {
     string error = 1;
@@ -1004,6 +1016,9 @@ message FilerConf {
         optional bool worm = 14;
         uint64 worm_grace_period_seconds = 15;
         uint64 worm_retention_time_seconds = 16;
+        // how many copies of the bucket, besides its owner filer, have a change
+        // before it is answered; unset inherits from the enclosing path rule
+        optional uint32 filer_copies = 17;
     }
     repeated PathConf locations = 2;
 }
@@ -1184,4 +1199,45 @@ message LookupDirectoryEntriesResponse {
     // present the matching token to a Volume instead of treating a shared
     // service credential as authority to read arbitrary needles.
     map<string, string> read_auth = 3;
+}
+
+// BucketLogRecord is one write to the leveldb of a bucket.
+message BucketLogRecord {
+    uint64 position = 1; // rises with every record, never used again
+    uint64 after = 2;    // position of the record before
+    uint64 term = 3;     // of the owner that made the change
+    bytes changes = 4;   // a leveldb batch
+}
+
+message FollowBucketsRequest {
+    string filer = 1;  // that has the copies, in the first request
+    string bucket = 2;
+    BucketLogRecord last = 3; // that the copy has, without its changes
+    bool start = 4;    // send what comes after it, or else it is only reported
+}
+
+message FollowBucketsResponse {
+    string bucket = 1;
+    repeated BucketLogRecord records = 2;
+    bool refused = 3;    // this filer does not own the bucket, or not for that copy
+    bool copy_first = 4; // the log does not continue the copy: CopyBucket, then start again
+    uint64 trimmed_before = 5; // no copy needs the records before this position
+}
+
+message LookupBucketLogsRequest {
+    repeated string buckets = 1;
+    int64 heard_since_ns = 2; // only tell what this filer got events of since then
+}
+message LookupBucketLogsResponse {
+    map<string, BucketLogRecord> last = 1; // without their changes, none for a bucket this filer has no log of
+    repeated string heard = 2; // the paths of the entries
+}
+message CopyBucketRequest {
+    string filer = 1; // that will have the copy
+    string bucket = 2;
+}
+
+message CopyBucketResponse {
+    bytes changes = 1;        // a leveldb batch
+    BucketLogRecord last = 2; // in the last message: the record this is the state after
 }

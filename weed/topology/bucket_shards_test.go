@@ -36,6 +36,7 @@ func TestBucketShardChanges(t *testing.T) {
 		"no name":              {Owner: "f1"},
 		"a path":               {Bucket: "b/c", Owner: "f1"},
 		"owner is a copy":      {Bucket: "c", Owner: "f1", Copies: []string{"f1"}},
+		"home, no copy":        {Bucket: "c", Owner: "f1", Copies: []string{"f2"}, Home: "f3"},
 		"up to date, no copy":  {Bucket: "c", Owner: "f1", UpToDate: []string{"f2"}},
 		"removing what is not": {Bucket: "c"},
 		"outdated owner":       {Bucket: "b", Version: first.Version, Owner: "f3"},

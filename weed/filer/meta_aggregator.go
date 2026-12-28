@@ -103,8 +103,10 @@ type MetaAggregator struct {
 	// waitingReleaseAt, or is not set when that is 0.
 	waitingReleaseAt    int64
 	waitingReleaseTimer *time.Timer
-	peerWatermarksLock  sync.Mutex
-	peerWg              sync.WaitGroup
+	// superseded is what the filers that DropDeadPeer dropped may still bring.
+	superseded         map[pb.ServerAddress]supersededEvents
+	peerWatermarksLock sync.Mutex
+	peerWg             sync.WaitGroup
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe
 	// start without a live peer.
 	peerSubscribeLoop func(f *Filer, self, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{})
@@ -145,6 +147,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 		peerFlushWatermarks: make(map[pb.ServerAddress]int64),
 		peerRemovedAtNs:     make(map[pb.ServerAddress]int64),
 		peerResumeTsNs:      make(map[pb.ServerAddress]int64),
+		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
@@ -1096,6 +1099,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			event.MutationTsNs = peerTsNs
 		}
 		f.notePeerWrites(event)
+		if ma.isSuperseded(peer, event) {
+			return nil
+		}
 		tsNs, err := ma.addPeerEvent(event, data)
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
@@ -1344,6 +1350,9 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 // An applied entry keeps the sender's commit time on its stamp so a later
 // peer replay orders against it rather than the entry's mtime.
 func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs int64) error {
+	if dir, _ := entry.DirAndName(); f.bucketLogHas(util.FullPath(dir), peerTsNs) {
+		return nil
+	}
 	unlock := f.lockReplayPaths(entry.FullPath, "")
 	defer unlock()
 	localTsNs, err := f.localCommitTsNs(ctx, entry.FullPath)

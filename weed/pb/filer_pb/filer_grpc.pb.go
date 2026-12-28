@@ -56,6 +56,9 @@ const (
 	SeaweedFiler_FindLockOwner_FullMethodName                   = "/filer_pb.SeaweedFiler/FindLockOwner"
 	SeaweedFiler_TransferLocks_FullMethodName                   = "/filer_pb.SeaweedFiler/TransferLocks"
 	SeaweedFiler_ReplicateLock_FullMethodName                   = "/filer_pb.SeaweedFiler/ReplicateLock"
+	SeaweedFiler_FollowBuckets_FullMethodName                   = "/filer_pb.SeaweedFiler/FollowBuckets"
+	SeaweedFiler_CopyBucket_FullMethodName                      = "/filer_pb.SeaweedFiler/CopyBucket"
+	SeaweedFiler_LookupBucketLogs_FullMethodName                = "/filer_pb.SeaweedFiler/LookupBucketLogs"
 	SeaweedFiler_MountRegister_FullMethodName                   = "/filer_pb.SeaweedFiler/MountRegister"
 	SeaweedFiler_MountList_FullMethodName                       = "/filer_pb.SeaweedFiler/MountList"
 )
@@ -109,6 +112,12 @@ type SeaweedFilerClient interface {
 	// distributed lock management internal use only
 	TransferLocks(ctx context.Context, in *TransferLocksRequest, opts ...grpc.CallOption) (*TransferLocksResponse, error)
 	ReplicateLock(ctx context.Context, in *ReplicateLockRequest, opts ...grpc.CallOption) (*ReplicateLockResponse, error)
+	// FollowBuckets sends the changes of buckets from their owner's log to a
+	// filer that has copies of them. CopyBucket sends all a bucket has.
+	FollowBuckets(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[FollowBucketsRequest, FollowBucketsResponse], error)
+	CopyBucket(ctx context.Context, in *CopyBucketRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CopyBucketResponse], error)
+	// LookupBucketLogs tells how far the copies of this filer are.
+	LookupBucketLogs(ctx context.Context, in *LookupBucketLogsRequest, opts ...grpc.CallOption) (*LookupBucketLogsResponse, error)
 	// Peer chunk sharing — tier 1: mount-server registry.
 	// See design-weed-mount-peer-chunk-sharing.md for details.
 	MountRegister(ctx context.Context, in *MountRegisterRequest, opts ...grpc.CallOption) (*MountRegisterResponse, error)
@@ -550,6 +559,48 @@ func (c *seaweedFilerClient) ReplicateLock(ctx context.Context, in *ReplicateLoc
 	return out, nil
 }
 
+func (c *seaweedFilerClient) FollowBuckets(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[FollowBucketsRequest, FollowBucketsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SeaweedFiler_ServiceDesc.Streams[7], SeaweedFiler_FollowBuckets_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[FollowBucketsRequest, FollowBucketsResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SeaweedFiler_FollowBucketsClient = grpc.BidiStreamingClient[FollowBucketsRequest, FollowBucketsResponse]
+
+func (c *seaweedFilerClient) CopyBucket(ctx context.Context, in *CopyBucketRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CopyBucketResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SeaweedFiler_ServiceDesc.Streams[8], SeaweedFiler_CopyBucket_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[CopyBucketRequest, CopyBucketResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SeaweedFiler_CopyBucketClient = grpc.ServerStreamingClient[CopyBucketResponse]
+
+func (c *seaweedFilerClient) LookupBucketLogs(ctx context.Context, in *LookupBucketLogsRequest, opts ...grpc.CallOption) (*LookupBucketLogsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LookupBucketLogsResponse)
+	err := c.cc.Invoke(ctx, SeaweedFiler_LookupBucketLogs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *seaweedFilerClient) MountRegister(ctx context.Context, in *MountRegisterRequest, opts ...grpc.CallOption) (*MountRegisterResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(MountRegisterResponse)
@@ -619,6 +670,12 @@ type SeaweedFilerServer interface {
 	// distributed lock management internal use only
 	TransferLocks(context.Context, *TransferLocksRequest) (*TransferLocksResponse, error)
 	ReplicateLock(context.Context, *ReplicateLockRequest) (*ReplicateLockResponse, error)
+	// FollowBuckets sends the changes of buckets from their owner's log to a
+	// filer that has copies of them. CopyBucket sends all a bucket has.
+	FollowBuckets(grpc.BidiStreamingServer[FollowBucketsRequest, FollowBucketsResponse]) error
+	CopyBucket(*CopyBucketRequest, grpc.ServerStreamingServer[CopyBucketResponse]) error
+	// LookupBucketLogs tells how far the copies of this filer are.
+	LookupBucketLogs(context.Context, *LookupBucketLogsRequest) (*LookupBucketLogsResponse, error)
 	// Peer chunk sharing — tier 1: mount-server registry.
 	// See design-weed-mount-peer-chunk-sharing.md for details.
 	MountRegister(context.Context, *MountRegisterRequest) (*MountRegisterResponse, error)
@@ -743,6 +800,15 @@ func (UnimplementedSeaweedFilerServer) TransferLocks(context.Context, *TransferL
 }
 func (UnimplementedSeaweedFilerServer) ReplicateLock(context.Context, *ReplicateLockRequest) (*ReplicateLockResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReplicateLock not implemented")
+}
+func (UnimplementedSeaweedFilerServer) FollowBuckets(grpc.BidiStreamingServer[FollowBucketsRequest, FollowBucketsResponse]) error {
+	return status.Error(codes.Unimplemented, "method FollowBuckets not implemented")
+}
+func (UnimplementedSeaweedFilerServer) CopyBucket(*CopyBucketRequest, grpc.ServerStreamingServer[CopyBucketResponse]) error {
+	return status.Error(codes.Unimplemented, "method CopyBucket not implemented")
+}
+func (UnimplementedSeaweedFilerServer) LookupBucketLogs(context.Context, *LookupBucketLogsRequest) (*LookupBucketLogsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LookupBucketLogs not implemented")
 }
 func (UnimplementedSeaweedFilerServer) MountRegister(context.Context, *MountRegisterRequest) (*MountRegisterResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method MountRegister not implemented")
@@ -1384,6 +1450,42 @@ func _SeaweedFiler_ReplicateLock_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SeaweedFiler_FollowBuckets_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SeaweedFilerServer).FollowBuckets(&grpc.GenericServerStream[FollowBucketsRequest, FollowBucketsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SeaweedFiler_FollowBucketsServer = grpc.BidiStreamingServer[FollowBucketsRequest, FollowBucketsResponse]
+
+func _SeaweedFiler_CopyBucket_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(CopyBucketRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SeaweedFilerServer).CopyBucket(m, &grpc.GenericServerStream[CopyBucketRequest, CopyBucketResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SeaweedFiler_CopyBucketServer = grpc.ServerStreamingServer[CopyBucketResponse]
+
+func _SeaweedFiler_LookupBucketLogs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LookupBucketLogsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedFilerServer).LookupBucketLogs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedFiler_LookupBucketLogs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedFilerServer).LookupBucketLogs(ctx, req.(*LookupBucketLogsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SeaweedFiler_MountRegister_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(MountRegisterRequest)
 	if err := dec(in); err != nil {
@@ -1548,6 +1650,10 @@ var SeaweedFiler_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _SeaweedFiler_ReplicateLock_Handler,
 		},
 		{
+			MethodName: "LookupBucketLogs",
+			Handler:    _SeaweedFiler_LookupBucketLogs_Handler,
+		},
+		{
 			MethodName: "MountRegister",
 			Handler:    _SeaweedFiler_MountRegister_Handler,
 		},
@@ -1591,6 +1697,17 @@ var SeaweedFiler_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "SubscribeLocalMetadata",
 			Handler:       _SeaweedFiler_SubscribeLocalMetadata_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "FollowBuckets",
+			Handler:       _SeaweedFiler_FollowBuckets_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "CopyBucket",
+			Handler:       _SeaweedFiler_CopyBucket_Handler,
 			ServerStreams: true,
 		},
 	},
