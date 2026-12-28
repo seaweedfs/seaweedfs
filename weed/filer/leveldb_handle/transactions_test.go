@@ -112,7 +112,8 @@ func TestCommitRacingAClose(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		kept, err := OpenFile(t.TempDir(), nil)
 		require.NoError(t, err)
-		dropped, err := OpenFile(t.TempDir(), nil)
+		droppedDir := t.TempDir()
+		dropped, err := OpenFile(droppedDir, nil)
 		require.NoError(t, err)
 		s := &Transactions{}
 		ctx, err := s.BeginTransaction(context.Background())
@@ -126,6 +127,10 @@ func TestCommitRacingAClose(t *testing.T) {
 		_, getErr := kept.Get([]byte("a"), nil)
 		if err == nil {
 			require.NoError(t, getErr)
+			reopened, err := OpenFile(droppedDir, nil)
+			require.NoError(t, err)
+			expectValue(t, reopened, "a", "1")
+			require.NoError(t, reopened.Close())
 		} else {
 			require.ErrorIs(t, err, filer.ErrTransactionConflict)
 			require.ErrorIs(t, getErr, leveldb.ErrNotFound)
