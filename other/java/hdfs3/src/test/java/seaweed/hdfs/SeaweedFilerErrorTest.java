@@ -35,7 +35,15 @@ public class SeaweedFilerErrorTest {
             @Override
             public void lookupDirectoryEntry(FilerProto.LookupDirectoryEntryRequest request,
                     StreamObserver<FilerProto.LookupDirectoryEntryResponse> observer) {
-                observer.onError(Status.UNAVAILABLE.withDescription("the store is down").asRuntimeException());
+                if (request.getName().equals("dir")) {
+                    observer.onNext(FilerProto.LookupDirectoryEntryResponse.newBuilder()
+                            .setEntry(FilerProto.Entry.newBuilder().setName("dir").setIsDirectory(true)).build());
+                    observer.onCompleted();
+                } else if (request.getName().equals("absent")) {
+                    observer.onError(Status.NOT_FOUND.asRuntimeException());
+                } else {
+                    observer.onError(Status.UNAVAILABLE.withDescription("the store is down").asRuntimeException());
+                }
             }
         }).build().start();
         Configuration conf = new Configuration();
@@ -49,6 +57,7 @@ public class SeaweedFilerErrorTest {
             fails("open", () -> fs.open(p));
             fails("delete", () -> fs.delete(p, true));
             fails("rename", () -> fs.rename(p, new Path("/dir/other")));
+            fails("rename to a missing path", () -> fs.rename(p, new Path("/dir/absent")));
             fails("mkdirs", () -> fs.mkdirs(p));
             fails("setPermission", () -> {
                 fs.setPermission(p, FsPermission.getFileDefault());

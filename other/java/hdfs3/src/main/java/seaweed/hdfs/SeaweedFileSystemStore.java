@@ -171,7 +171,7 @@ public class SeaweedFileSystemStore {
     }
 
     /** Returns whether the filer renamed source. An existing destination is not replaced. */
-    public boolean rename(Path source, Path destination) {
+    public boolean rename(Path source, Path destination) throws IOException {
 
         LOG.debug("rename source: {} destination:{}", source, destination);
 
@@ -179,7 +179,7 @@ public class SeaweedFileSystemStore {
             return false;
         }
 
-        FilerProto.Entry entry = filerClient.lookupEntry(getParentDirectory(source), source.getName());
+        FilerProto.Entry entry = lookupEntry(source);
         if (entry == null) {
             LOG.warn("rename non-existing source: {}", source);
             return false;
