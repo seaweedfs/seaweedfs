@@ -494,8 +494,8 @@ func TestFilerCopyChecksTheBucketCollection(t *testing.T) {
 
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			if accepted := len(fake.created) > 0; accepted != tc.accepted {
-				t.Fatalf("copied %v, want %v", accepted, tc.accepted)
+			if accepted := len(fake.created) > 0; accepted != tc.accepted || accepted != (CommandExitStatus() == 0) {
+				t.Fatalf("copied %v with exit status %d, want copied %v", accepted, CommandExitStatus(), tc.accepted)
 			}
 		})
 	}

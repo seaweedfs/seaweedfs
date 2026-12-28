@@ -120,6 +120,7 @@ func runCopy(cmd *Command, args []string) bool {
 			}
 			if *copyOptions.collection != "" && *copyOptions.collection != expectedCollection {
 				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedCollection, *copyOptions.collection)
+				SetCommandExitStatus(1)
 				return true
 			}
 		}
