@@ -84,10 +84,12 @@ enabled = true
 # (an Origin other than the filer's own host) can use these credentials only if
 # its origin is listed in cors.allowed_origins. filer.sync and filer.backup with
 # -filerProxy send these credentials for an access level that has no filer JWT
-# key; filer.sync reads them from -a.security and -b.security, else from this
-# file. Other components that call the filer HTTP port (mount, sftp,
-# volume.fsck) authenticate with the filer JWT, so set jwt.filer_signing.key,
-# and jwt.filer_signing.read.key for their reads, if you run them.
+# key; filer.sync takes them from a side's -a.security / -b.security file when
+# given, else from this file. Basic Auth sends the password in every request,
+# so serve the filer over HTTPS on an untrusted network. Other components that
+# call the filer HTTP port (mount, sftp, volume.fsck) authenticate with the
+# filer JWT, so set jwt.filer_signing.key, and jwt.filer_signing.read.key for
+# their reads, if you run them.
 # Env: WEED_FILER_BASIC_AUTH_USER, WEED_FILER_BASIC_AUTH_PASSWORD
 [filer.basic_auth]
 user = ""
