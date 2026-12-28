@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
+
+var bucketOwners = regexp.MustCompile(`(?m)^(?:> )*one owner:(\S+)`)
 
 func TestVolumesMoveAsOwnersChange(t *testing.T) {
 	testVolumesMoveAsOwnersChange(t, func(c *cluster) (string, []string) {
@@ -128,10 +132,11 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		return err
 	})
 
-	stop, moves := make(chan struct{}), make(chan int, 1)
+	var moves atomic.Int32
+	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
-		count := 0
-		defer func() { moves <- count }()
+		defer close(stopped)
+		show := "s3.bucket.filer -bucket=one"
 		for i := 1; ; i++ {
 			select {
 			case <-stop:
@@ -140,11 +145,13 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 				return
 			case <-time.After(time.Second):
 			}
-			out := c.shell("s3.bucket.filer -bucket=one -filer=" + c.filers[i%3].address)
-			if strings.Contains(out, "error") {
-				t.Logf("to %s: %s", c.filers[i%3].name, out)
-			} else {
-				count++
+			target := c.filers[i%3]
+			out := c.shell(show + "\n" + show + " -filer=" + target.address + "\n" + show)
+			owners := bucketOwners.FindAllStringSubmatch(out, -1)
+			if len(owners) < 2 || owners[len(owners)-1][1] != target.address {
+				t.Logf("to %s: %s", target.name, out)
+			} else if owners[0][1] != target.address {
+				moves.Add(1)
 			}
 		}
 	}()
@@ -210,14 +217,14 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		}, 20*time.Second, 200*time.Millisecond, "%s", out)
 		t.Logf("round %d: whole again in %v", round, time.Since(start).Round(time.Millisecond))
 	}
+	require.Eventually(t, func() bool { return moves.Load() >= 6 }, time.Minute, 100*time.Millisecond, "moves of the bucket")
 	close(stop)
-	count := <-moves
+	<-stopped
 	written := l.end(t)
-	t.Logf("the bucket moved %d times, %d files written, %d requests sent again", count, len(written), len(l.again))
+	t.Logf("the bucket moved %d times, %d files written, %d requests sent again", moves.Load(), len(written), len(l.again))
 	for _, again := range l.again {
 		t.Log(again)
 	}
-	require.GreaterOrEqual(t, count, 6)
 
 	for _, path := range written {
 		kept[path] = path
