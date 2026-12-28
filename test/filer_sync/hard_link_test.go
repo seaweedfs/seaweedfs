@@ -3,6 +3,7 @@ package filer_sync
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,15 +129,15 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 		b.waitContent("newer", bPath+"/sub/f3")
 		a.link(aPath+"/sub/f3", aPath+"/f4", nil)
 		b.waitLinked("newer", bPath+"/sub/f3", bPath+"/f4")
+		a.must(a.put("/unsynced/old", "old"))
+		old, err := a.entry("/unsynced/old")
+		a.must(err)
 		a.update(aPath+"/f4", func(entry *filer_pb.Entry) { // replaced by a file with an older time
-			old, err := a.entry(aPath + "/f2")
-			a.must(err)
 			entry.HardLinkId, entry.HardLinkCounter, entry.Chunks, entry.Content = nil, 0, old.Chunks, old.Content
 			entry.Attributes = old.Attributes
 			entry.Attributes.Mtime -= 1000
 		})
-		a.waitContent("other", aPath+"/f4")
-		b.waitContent("other", bPath+"/f4")
+		b.waitContent("old", bPath+"/f4")
 		b.waitLinked("newer", bPath+"/sub/f3")
 		a.remove(aPath + "/f4")
 		b.waitGone(bPath + "/f4")
@@ -180,6 +181,17 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 			if now, err := b.entry(bPath + "/s"); err != nil || now.Attributes.Inode == kept.Attributes.Inode {
 				t.Errorf("two files with inode %d, %v", kept.Attributes.Inode, err)
 			}
+
+			if strings.HasPrefix(aPath, "/buckets/") {
+				return // nothing is moved into a bucket
+			}
+			b.must(b.put(bPath+"/moved", "one"))
+			b.link(bPath+"/moved", bPath+"/.snapshot/moved", filer.NewHardLinkId())
+			a.must(a.put("/unsynced/linked", "linked"))
+			a.link("/unsynced/linked", "/unsynced/linked2", filer.NewHardLinkId())
+			a.rename("/unsynced/linked", aPath+"/moved")
+			b.waitContent("linked", bPath+"/moved")
+			b.waitLinked("one", bPath+"/.snapshot/moved")
 		})
 		return
 	}
@@ -213,20 +225,22 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 // replaces: the write reaches the file, and the name stays as the other left it.
 func TestNameReplacedOnTheOtherSide(t *testing.T) {
 	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
-	for _, name := range []string{"deleted", "replaced", "taken"} {
+	names := []string{"gone/deleted", "replaced", "taken"}
+	for _, name := range names {
 		a.must(a.put("/data/"+name, "one"))
-		a.link("/data/"+name, "/data/"+name+"2", filer.NewHardLinkId())
+		a.link("/data/"+name, "/data/linked/"+name, filer.NewHardLinkId())
 	}
 	running := startSync(t, a, b, "/data", "/copy", false)
-	for _, name := range []string{"deleted", "replaced", "taken"} {
-		b.waitLinked("one", "/copy/"+name, "/copy/"+name+"2")
+	for _, name := range names {
+		b.waitLinked("one", "/copy/"+name, "/copy/linked/"+name)
 	}
 	running.stop()
 
-	a.write("/data/deleted", "two")
-	b.remove("/copy/deleted")
+	a.write("/data/gone/deleted", "two")
+	b.remove("/copy/gone/deleted")
+	b.remove("/copy/gone")
 	running = startSync(t, b, a, "/copy", "/data", true) // else a may send the name again first
-	a.waitGone("/data/deleted")
+	a.waitGone("/data/gone")
 	running.stop()
 
 	a.write("/data/replaced", "two")
@@ -239,27 +253,34 @@ func TestNameReplacedOnTheOtherSide(t *testing.T) {
 		entry.HardLinkId, entry.HardLinkCounter = nil, 0
 		entry.Attributes, entry.Chunks, entry.Content = other.Attributes, other.Chunks, other.Content
 	})
-	b.write("/copy/taken2", "two")
+	b.write("/copy/linked/taken", "two")
+	linked, err := b.entry("/copy/linked/gone/deleted")
+	b.must(err)
+	ownName := fmt.Sprintf("/copy/.sync-%x-", linked.HardLinkId)
+	b.must(b.put(ownName+"0", "not of the sync"))
 	startSync(t, a, b, "/data", "/copy", false)
 	for _, c := range []struct {
 		*cluster
 		dir string
 	}{{a, "/data"}, {b, "/copy"}} {
-		c.waitContent("two", c.dir+"/deleted2", c.dir+"/replaced2", c.dir+"/taken2")
+		c.waitContent("two", c.dir+"/linked/gone/deleted", c.dir+"/linked/replaced", c.dir+"/linked/taken")
 		c.waitContent("another file", c.dir+"/replaced")
 		c.waitContent("older than the write", c.dir+"/taken")
-		c.waitGone(c.dir + "/deleted")
 	}
 	time.Sleep(3 * time.Second) // nothing comes later that changes a name back
 	b.waitContent("another file", "/copy/replaced")
-	b.waitGone("/copy/deleted")
-	for _, name := range []string{"deleted2", "replaced2", "taken2"} {
-		entry, err := b.entry("/copy/" + name)
-		b.must(err)
-		b.waitGone(fmt.Sprintf("/copy/.sync-%x", entry.HardLinkId))
-		if entry.HardLinkCounter != 1 {
-			t.Errorf("%s has %d names, want 1", name, entry.HardLinkCounter)
-		}
+	b.waitContent("not of the sync", ownName+"0")
+	b.waitGone(ownName + "1")
+	a.waitGone("/data/gone")
+	b.waitGone("/copy/gone")
+	for _, name := range names {
+		b.eventually(name+" has one name left", func() error {
+			entry, err := b.entry("/copy/linked/" + name)
+			if err == nil && entry.HardLinkCounter != 1 {
+				err = fmt.Errorf("%d names", entry.HardLinkCounter)
+			}
+			return err
+		})
 	}
 }
 
