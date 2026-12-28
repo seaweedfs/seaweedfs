@@ -3,10 +3,12 @@ package broker
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -182,5 +184,38 @@ func TestPublishEndsAnIdleStreamWhenTheFollowerIsLost(t *testing.T) {
 	}
 	if answers[3].ErrorCode != BrokerErrorGenerationEnded {
 		t.Fatalf("the idle stream ended with %v", answers[3])
+	}
+}
+
+// A message stored before the follower is lost, whose ack is not queued yet, is acked before the refusal.
+func TestPublishAcksAMessageStoredJustBeforeTheFollowerIsLost(t *testing.T) {
+	follower, _ := startFollower(t, slowFollower{count: 1, lost: true})
+	replica := startReplica(t, follower)
+	if err := replica.Send(&filer_pb.LogEntry{TsNs: time.Now().UnixNano(), Offset: 0}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-replica.Broken():
+	case <-time.After(10 * time.Second):
+		t.Fatal("pair not broken after the follower went")
+	}
+
+	var publishing sync.Mutex
+	publishing.Lock()
+	acks := make(chan publishAck, maxPendingAcks)
+	stream := &publishStream{}
+	sent := make(chan error, 1)
+	go func() {
+		sent <- sendPublishAcks(stream, acks, &publishing, replica, topic.NewLocalPublisher())
+	}()
+	time.Sleep(100 * time.Millisecond)
+	acks <- publishAck{response: &mq_pb.PublishMessageResponse{AckTsNs: 1}, offset: 0}
+	publishing.Unlock()
+
+	if err := <-sent; err == nil {
+		t.Fatal("the lost follower ended the stream without an error")
+	}
+	if len(stream.responses) != 1 || stream.responses[0].AckTsNs != 1 {
+		t.Fatalf("answered %v, want the ack of the message the follower holds", stream.responses)
 	}
 }
