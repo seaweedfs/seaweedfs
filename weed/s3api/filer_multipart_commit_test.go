@@ -472,3 +472,31 @@ func TestCompleteMultipartUploadChecksObjectSize(t *testing.T) {
 		})
 	}
 }
+
+// A completion is sent again when its answer is lost. The upload is gone by
+// then, and the object it committed says what it was created with.
+func TestUploadEncryptionIsReadFromTheCommittedObject(t *testing.T) {
+	s3a, f := newVersionedCommitTestServer(t, s3_constants.VersioningEnabled)
+	committed := func(uploadID string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "v_3a1b", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.SeaweedFSUploadId:        []byte(uploadID),
+			s3_constants.ExtVersionIdKey:          []byte("3a1b"),
+			s3_constants.SeaweedFSSSES3Encryption: []byte(s3_constants.SSEAlgorithmAES256),
+		}}
+	}
+	pointLatestVersion(f, s3a, "3a1b", committed("u1"))
+	f.put(s3a.bucketDir("b"), &filer_pb.Entry{Name: "plain.bin", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.SeaweedFSUploadId: []byte("u2"),
+	}})
+
+	for _, c := range []struct{ key, uploadID, want string }{
+		{"a.bin", "u1", s3_constants.SSEAlgorithmAES256},
+		{"a.bin", "another upload", ""},
+		{"plain.bin", "u2", ""},
+		{"missing.bin", "u1", ""},
+	} {
+		if got := s3a.getMultipartSSEAlgorithm("b", c.key, c.uploadID); got != c.want {
+			t.Errorf("upload %s of %s: %q, want %q", c.uploadID, c.key, got, c.want)
+		}
+	}
+}
