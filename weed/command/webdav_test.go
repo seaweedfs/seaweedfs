@@ -30,9 +30,16 @@ func TestWebDavListensOnAnIPv6Address(t *testing.T) {
 		cacheDir: &cacheDir, cacheSizeMB: &cacheMB, maxMB: &maxMB,
 		shutdownCtx: ctx, skipAutoSSE: true,
 	}
-	stopped := make(chan bool)
+	stopped := make(chan bool, 1)
 	go func() { stopped <- webdav.startWebDav() }()
-	t.Cleanup(func() { cancel(); <-stopped })
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Error("webdav did not stop")
+		}
+	})
 
 	require.Eventually(t, func() bool {
 		conn, err := net.Dial("tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
