@@ -1407,8 +1407,8 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 	if entry.Remote != nil {
 		entry.TtlSec = 0
 	}
-	if isDeleteRecord(entry) && fs.readOnlyForQuotaOnly(ctx, entry.FullPath) {
-		ctx = context.WithValue(ctx, pastQuotaKey{}, true)
+	if quotaRule := fs.quotaRuleToPass(ctx, entry); quotaRule != "" {
+		ctx = context.WithValue(ctx, pastQuotaKey{}, quotaRule)
 	}
 	so, err := fs.detectStorageOption(ctx, string(entry.FullPath), "", "", entry.TtlSec, "", "", "", "")
 	if err != nil {
@@ -1418,28 +1418,42 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 	return so, nil
 }
 
-// pastQuotaKey marks a write that a bucket over its quota still takes.
+// pastQuotaKey carries the rule quota enforcement set, which the write may pass
+// where no other rule makes its path read-only.
 type pastQuotaKey struct{}
 
 // isDeleteRecord reports whether entry is what a delete in a versioned bucket
-// stores: the delete marker, or the .versions folder pointing at it. Neither
-// holds data.
+// stores: the delete marker in a .versions folder, or that folder pointing at
+// it. Neither holds data.
 func isDeleteRecord(entry *filer.Entry) bool {
-	return len(entry.GetChunks()) == 0 && len(entry.Content) == 0 &&
-		(string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true" ||
-			string(entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true")
-}
-
-// readOnlyForQuotaOnly reports whether path is read-only because its bucket is
-// over quota and for no other reason: quota enforcement sets the flag on the
-// bucket's own rule, and only for a bucket that has a quota.
-func (fs *FilerServer) readOnlyForQuotaOnly(ctx context.Context, path util.FullPath) bool {
-	bucket := fs.filer.DetectBucket(path)
-	if bucket == "" || !fs.filer.FilerConf.ReadOnlyOnlyAt(string(path), fs.filer.DirBucketsPath+"/"+bucket+"/") {
+	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil {
 		return false
 	}
-	entry, err := fs.filer.FindEntry(ctx, util.NewFullPath(fs.filer.DirBucketsPath, bucket))
-	return err == nil && entry.Quota > 0
+	dir, name := entry.FullPath.DirAndName()
+	if entry.IsDirectory() {
+		return strings.HasSuffix(name, s3_constants.VersionsFolder) &&
+			string(entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true"
+	}
+	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && strings.HasPrefix(name, "v_") &&
+		string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true"
+}
+
+// quotaRuleToPass is the rule of entry's bucket, when entry is what a delete
+// stores, its path is read-only and the bucket has a quota: enforcement sets the
+// flag on that rule, and a bucket over quota still takes deletes.
+func (fs *FilerServer) quotaRuleToPass(ctx context.Context, entry *filer.Entry) string {
+	if !isDeleteRecord(entry) || !fs.filer.FilerConf.MatchStorageRule(string(entry.FullPath)).ReadOnly {
+		return ""
+	}
+	bucket := fs.filer.DetectBucket(entry.FullPath)
+	if bucket == "" {
+		return ""
+	}
+	bucketEntry, err := fs.filer.FindEntry(ctx, util.NewFullPath(fs.filer.DirBucketsPath, bucket))
+	if err != nil || bucketEntry.Quota <= 0 {
+		return ""
+	}
+	return fs.filer.DirBucketsPath + "/" + bucket + "/"
 }
 
 // applyObjectMutation applies a single mutation while the transaction's path

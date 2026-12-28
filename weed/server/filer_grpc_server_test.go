@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -136,7 +137,7 @@ func TestCreateEntryReadOnlyReturnsErrorCode(t *testing.T) {
 // A bucket over quota still takes deletes. In a versioned bucket a delete stores
 // a marker, so the flag quota enforcement sets lets that through and nothing else.
 func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
-	const bucketRule = "/buckets/b/"
+	const bucketRule = "/buckets/bkt/"
 	marker := &filer_pb.Entry{
 		Name:       "v_1",
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0770},
@@ -149,6 +150,11 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 		Extended:    map[string][]byte{s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true")},
 	}
 	emptyObject := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileMode: 0770}}
+	// entries carrying a delete's attribute without being what a delete stores
+	remoteMarker := proto.Clone(marker).(*filer_pb.Entry)
+	remoteMarker.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 1 << 20}
+	markedObject := &filer_pb.Entry{Name: "k", Attributes: marker.Attributes, Extended: marker.Extended}
+	pointingFile := &filer_pb.Entry{Name: markerFolder.Name, Attributes: emptyObject.Attributes, Extended: markerFolder.Extended}
 
 	for _, tc := range []struct {
 		name  string
@@ -158,17 +164,20 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 		entry *filer_pb.Entry
 		taken bool
 	}{
-		{"delete marker", 1, []string{bucketRule}, "/buckets/b/k.versions", marker, true},
-		{"versions folder naming a marker", 1, []string{bucketRule}, "/buckets/b", markerFolder, true},
-		{"empty object", 1, []string{bucketRule}, "/buckets/b", emptyObject, false},
-		{"locked by hand, no quota", 0, []string{bucketRule}, "/buckets/b/k.versions", marker, false},
-		{"locked by hand, quota disabled", -1, []string{bucketRule}, "/buckets/b/k.versions", marker, false},
-		{"locked above the bucket", 1, []string{bucketRule, "/buckets/"}, "/buckets/b/k.versions", marker, false},
-		{"locked inside the bucket", 1, []string{bucketRule, "/buckets/b/k"}, "/buckets/b/k.versions", marker, false},
+		{"delete marker", 1, []string{bucketRule}, "/buckets/bkt/k.versions", marker, true},
+		{"versions folder naming a marker", 1, []string{bucketRule}, "/buckets/bkt", markerFolder, true},
+		{"empty object", 1, []string{bucketRule}, "/buckets/bkt", emptyObject, false},
+		{"remote-backed marker", 1, []string{bucketRule}, "/buckets/bkt/k.versions", remoteMarker, false},
+		{"object marked as a delete marker", 1, []string{bucketRule}, "/buckets/bkt", markedObject, false},
+		{"file marked as a versions folder", 1, []string{bucketRule}, "/buckets/bkt", pointingFile, false},
+		{"locked by hand, no quota", 0, []string{bucketRule}, "/buckets/bkt/k.versions", marker, false},
+		{"locked by hand, quota disabled", -1, []string{bucketRule}, "/buckets/bkt/k.versions", marker, false},
+		{"locked above the bucket", 1, []string{bucketRule, "/buckets/"}, "/buckets/bkt/k.versions", marker, false},
+		{"locked inside the bucket", 1, []string{bucketRule, "/buckets/bkt/k"}, "/buckets/bkt/k.versions", marker, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _ := newTxnTestServer(t, map[string]*filer.Entry{
-				"/buckets/b": {Attr: filer.Attr{Mode: os.ModeDir | 0755}, Quota: tc.quota},
+				"/buckets/bkt": {Attr: filer.Attr{Mode: os.ModeDir | 0755}, Quota: tc.quota},
 			})
 			for _, prefix := range tc.rules {
 				mustSetObjectTxnStorageConf(t, fs, &filer_pb.FilerConf_PathConf{LocationPrefix: prefix, ReadOnly: true})
@@ -182,20 +191,67 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 				Directory: tc.dir,
 				Entry:     proto.Clone(tc.entry).(*filer_pb.Entry),
 			})
-			if err != nil || created.ErrorCode != want {
+			if err != nil || created.ErrorCode != want || tc.taken && created.Error != "" {
 				t.Errorf("CreateEntry = %v %q %v, want %v", created.GetErrorCode(), created.GetError(), err, want)
 			}
 
 			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
-				LockKey: "/buckets/b/k",
+				LockKey: "/buckets/bkt/k",
 				Mutations: []*filer_pb.ObjectMutation{
 					{Type: filer_pb.ObjectMutation_PUT, Directory: tc.dir, Entry: proto.Clone(tc.entry).(*filer_pb.Entry)},
 				},
 			})
-			if err != nil || resp.ErrorCode != want {
+			if err != nil || resp.ErrorCode != want || tc.taken && resp.Error != "" {
 				t.Errorf("ObjectTransaction = %v %q %v, want %v", resp.GetErrorCode(), resp.GetError(), err, want)
 			}
+			_, err = fs.filer.FindEntry(context.Background(), util.NewFullPath(tc.dir, tc.entry.Name))
+			if (err == nil) != tc.taken {
+				t.Errorf("stored = %v (%v), want %v", err == nil, err, tc.taken)
+			}
 		})
+	}
+}
+
+// lookupHookStore calls onLookup when bucket b is looked up.
+type lookupHookStore struct {
+	*renameTestStore
+	onLookup func()
+}
+
+func (s *lookupHookStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if p == "/buckets/bkt" {
+		s.onLookup()
+	}
+	return s.renameTestStore.FindEntry(ctx, p)
+}
+
+// A lock that arrives while the bucket's quota is read refuses the marker: the
+// exemption is judged on the rules that refuse.
+func TestOverQuotaExemptionSeesTheRulesThatRefuse(t *testing.T) {
+	rules := func(prefixes ...string) *filer.FilerConf {
+		fc := filer.NewFilerConf()
+		for _, prefix := range prefixes {
+			if err := fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: prefix, ReadOnly: true}); err != nil {
+				t.Fatalf("set location conf: %v", err)
+			}
+		}
+		return fc
+	}
+	store := &lookupHookStore{renameTestStore: newRenameTestStore()}
+	store.entries["/buckets/bkt"] = &filer.Entry{FullPath: "/buckets/bkt", Attr: filer.Attr{Mode: os.ModeDir | 0755}, Quota: 1}
+	f := newRenameTestFiler(t, store)
+	f.DirBucketsPath, f.FilerConf = "/buckets", rules("/buckets/bkt/")
+	fs := &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+	// as a filer.conf reload does, during the lookup
+	store.onLookup = func() { f.FilerConf = rules("/buckets/bkt/", "/buckets/bkt/k") }
+
+	resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: "/buckets/bkt/k.versions",
+		Entry: &filer_pb.Entry{Name: "v_1", Attributes: &filer_pb.FuseAttributes{FileMode: 0770},
+			Extended: map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}},
+	})
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_READ_ONLY {
+		t.Fatalf("CreateEntry = %v %q %v, want READ_ONLY", resp.GetErrorCode(), resp.GetError(), err)
 	}
 }
 

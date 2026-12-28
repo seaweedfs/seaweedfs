@@ -395,8 +395,8 @@ func (fc *FilerConf) ApplyBucketQuotaReadOnly(locationPrefix string, usedSize, q
 
 // ReadOnlyOnlyAt reports whether the rule at locationPrefix is the only one that
 // makes path read-only.
-func (fc *FilerConf) ReadOnlyOnlyAt(path, locationPrefix string) (only bool) {
-	fc.Snapshot().trie.MatchPrefix([]byte(path), func(_ []byte, rule *filer_pb.FilerConf_PathConf) bool {
+func (rules StorageRules) ReadOnlyOnlyAt(path, locationPrefix string) (only bool) {
+	rules.trie.MatchPrefix([]byte(path), func(_ []byte, rule *filer_pb.FilerConf_PathConf) bool {
 		if !rule.ReadOnly {
 			return true
 		}
