@@ -69,6 +69,43 @@ func TestCommitIsRefusedOnceADBItReadIsClosed(t *testing.T) {
 	require.ErrorIs(t, err, leveldb.ErrNotFound)
 }
 
+func TestCommitIsRefusedOnceADBItWroteIsClosed(t *testing.T) {
+	kept, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer kept.Close()
+	dropped, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	s := &Transactions{}
+	ctx, err := s.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, s.Write(ctx, kept, [][]byte{[]byte("a")}, [][]byte{[]byte("1")}))
+	require.NoError(t, s.Write(ctx, dropped, [][]byte{[]byte("a")}, [][]byte{[]byte("1")}))
+	require.NoError(t, dropped.Close())
+	require.ErrorIs(t, s.CommitTransaction(ctx), filer.ErrTransactionConflict)
+	_, err = kept.Get([]byte("a"), nil)
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
+}
+
+// A commit stopped by a failed write keeps what it wrote before, as the filer's
+// writes did before there were transactions: a new name before the old one goes.
+func TestCommitWritesInTheOrderTheyWereMade(t *testing.T) {
+	failing, stor := openFailing(t)
+	db, err := OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, failing.Put([]byte("old"), []byte("1"), nil))
+	s := &Transactions{}
+	ctx, err := s.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, s.Write(ctx, db, [][]byte{[]byte("new")}, [][]byte{[]byte("1")}))
+	require.NoError(t, s.Write(ctx, failing, [][]byte{[]byte("old")}, [][]byte{nil}))
+	stor.fail.Store(true)
+	require.Error(t, s.CommitTransaction(ctx))
+	expectValue(t, db, "new", "1")
+	stor.fail.Store(false)
+	expectValue(t, failing, "old", "1")
+}
+
 func TestReadAfterCommit(t *testing.T) {
 	read, err := OpenFile(t.TempDir(), nil)
 	require.NoError(t, err)
