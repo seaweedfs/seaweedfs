@@ -63,6 +63,7 @@ const defaultMetaLogCollection = "_meta"
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
+	inodes              util.InodeRun
 	Store               VirtualFilerStore
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
@@ -618,6 +619,16 @@ func (f *Filer) RefusesConflictingCommits(ctx context.Context, path util.FullPat
 func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
 	return !ok || fsw.defaultStoreHoldsTree(path)
+}
+
+// CountLinkName counts entry's name once more among its file's names, where
+// a rename could not delete it after storing the moved name.
+func (f *Filer) CountLinkName(ctx context.Context, entry *Entry) error {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return nil
+	}
+	return fsw.CountLinkName(ctx, entry)
 }
 
 // CanAddLink reports whether a name at path would share the record of the file
@@ -1197,12 +1208,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {
 		entry.Attr.Crtime = oldEntry.Attr.Crtime
-		if oldEntry.Attr.Inode != 0 {
-			// Object identity must not change on in-place updates.
-			entry.Attr.Inode = oldEntry.Attr.Inode
-		} else {
-			f.ensureEntryInode(entry)
-		}
+		f.inheritInode(oldEntry, entry)
 		// A type conflict is reported through the sentinel, and callers act on it -
 		// an S3 write of a key other keys are nested under retries as a prefix object -
 		// so it is the caller's outcome that decides whether anything went wrong.

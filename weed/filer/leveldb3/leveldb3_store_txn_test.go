@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
 )
 
 func openLevelDB3(t *testing.T, dir string) *LevelDB3Store {
@@ -287,9 +288,8 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	require.Equal(t, int32(1), entry.HardLinkCounter)
 }
 
-// Writes that go to a bucket, elsewhere and to the bucket again are stored in
-// that order: an old name removed after its new one is kept when the new one
-// could not be stored.
+// Writes that go to a bucket, elsewhere and to the bucket again are not stored
+// at all when a db they go to was closed before the commit.
 func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	store := openLevelDB3(t, t.TempDir())
 	ctx := context.Background()
@@ -301,10 +301,10 @@ func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/moved", 1)))
 	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
 	require.NoError(t, store.dbs[DEFAULT].Close())
-	require.Error(t, store.CommitTransaction(txCtx))
+	require.ErrorIs(t, store.CommitTransaction(txCtx), filer.ErrTransactionConflict)
 
 	_, err = store.dbs["x"].Get(genKey("/", "a"), nil)
 	require.NoError(t, err)
 	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
 }

@@ -851,7 +851,8 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 		t.Fatalf("stored entry after SetAttr = %+v", stored.GetAttributes())
 	}
 
-	// Verify FUSE cancel channel interrupts resizeCSIEncryptedFile immediately.
+	// Verify FUSE cancel channel interrupts resizeCSIEncryptedFile.
+	endInterrupted(t, 0)
 	gw.block = make(chan struct{})
 	defer close(gw.block)
 	cancel := make(chan struct{})

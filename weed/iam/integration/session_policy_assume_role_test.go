@@ -40,7 +40,8 @@ func TestSessionPolicyBoundsAssumeRole(t *testing.T) {
 
 	readOnly := sessionWithPolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["*"]}]}`)
 	assert.True(t, denied(readOnly, "sts:AssumeRole", readerRole), "a session policy that does not allow AssumeRole must refuse it")
-	assert.False(t, denied(readOnly, "s3:PutObject", "arn:aws:s3:::bucket/key"), "only an explicit Deny refuses an S3 action granted elsewhere")
+	assert.True(t, denied(readOnly, "s3:PutObject", "arn:aws:s3:::bucket/key"), "a session policy that does not allow an S3 action refuses it even when granted elsewhere")
+	assert.False(t, denied(readOnly, "s3:GetObject", "arn:aws:s3:::bucket/key"))
 
 	scoped := sessionWithPolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["` + readerRole + `"]}]}`)
 	assert.False(t, denied(scoped, "sts:AssumeRole", readerRole))

@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
-
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -49,15 +47,8 @@ func TestEnsureVisitedRefusesOversizedDirectory(t *testing.T) {
 		t.Error("oversized directory reported cached")
 	}
 	// The aborted build must leave no partial children to be served later.
-	count := 0
-	if _, err := mc.ListDirectoryEntries(context.Background(), util.FullPath("/dir"), "", false, 100, func(e *filer.Entry) (bool, error) {
-		count++
-		return true, nil
-	}); err != nil {
-		t.Fatalf("list: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("local store still holds %d children of the aborted build", count)
+	if left := cachedChildNames(t, mc, "/dir"); len(left) != 0 {
+		t.Errorf("local store still holds %d children of the aborted build", len(left))
 	}
 
 	// A second visit fails fast without streaming to the limit again.

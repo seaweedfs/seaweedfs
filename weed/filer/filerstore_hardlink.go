@@ -315,6 +315,41 @@ func (fsw *FilerStoreWrapper) recordLinkNames(ctx context.Context, names *linkNa
 	return fsw.writeLinkNames(ctx, names.id, names.count)
 }
 
+// CountLinkName counts entry's name once more among its file's names while the
+// store still holds it: a rename stored the moved name without counting it
+// (WithMovedLink) and could not delete this one.
+func (fsw *FilerStoreWrapper) CountLinkName(ctx context.Context, entry *Entry) error {
+	if !fsw.countsLinks || len(entry.HardLinkId) == 0 || entry.IsDirectory() {
+		return nil
+	}
+	ctx = WithKvPath(ctx, entry.FullPath)
+	return fsw.lockLinkRecord(ctx, entry.HardLinkId, func(txCtx context.Context) error {
+		if !fsw.nameStoredAnyway(ctx, entry) {
+			return nil
+		}
+		value, err := fsw.KvGet(txCtx, entry.HardLinkId)
+		if errors.Is(err, ErrKvNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		shared := &Entry{FullPath: entry.FullPath}
+		if err = shared.DecodeAttributesAndChunks(value); err != nil {
+			return err
+		}
+		shared.HardLinkId = entry.HardLinkId
+		names, err := fsw.countLink(txCtx, shared, true)
+		if err != nil {
+			return err
+		}
+		if err = fsw.recordLinkNames(txCtx, names); err != nil {
+			return err
+		}
+		return fsw.setHardLink(txCtx, shared)
+	}, nil)
+}
+
 // storeCountedName stores, with write, entry's name, which recordLinkNames
 // has counted. A name the store does not take is counted off again, from what
 // is recorded by then: a caller past the change that counted (inChange false,
