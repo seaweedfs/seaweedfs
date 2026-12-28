@@ -73,8 +73,10 @@ type FilerSink struct {
 	// missingNeedles records when each file id first came back not-found from an
 	// answering volume: only that needle serving again resets it, so a live
 	// volume's other needles neither shorten nor restart the wait.
-	missingNeedles sync.Map                // source file id -> time.Time first answered not-found
-	linkLocks      *util.LockTable[string] // by source link id
+	missingNeedles sync.Map // source file id -> time.Time first answered not-found
+	// targetCipher is the target filer's -encryptVolumeData, nil until it answered
+	targetCipher atomic.Pointer[bool]
+	linkLocks    *util.LockTable[string] // by source link id
 }
 
 func init() {
@@ -134,6 +136,27 @@ func (fs *FilerSink) TargetDigest() (digest string, err error) {
 		return nil
 	})
 	return
+}
+
+// targetEncrypts reports whether what is uploaded for the target filer must be
+// encrypted, as that filer does with what it writes itself.
+func (fs *FilerSink) targetEncrypts() (bool, error) {
+	if known := fs.targetCipher.Load(); known != nil {
+		return *known, nil
+	}
+	var cipher bool
+	if err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		cipher = resp.Cipher
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("read target filer configuration: %w", err)
+	}
+	fs.targetCipher.Store(&cipher)
+	return cipher, nil
 }
 
 // SetUploader sets a custom uploader for this sink, used when the target
