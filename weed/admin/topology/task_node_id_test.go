@@ -26,3 +26,21 @@ func TestAssignTaskRestoredWithTheAddressesOfNamedNodes(t *testing.T) {
 	require.NoError(t, at.AssignTask("task"))
 	require.Equal(t, before-1, at.GetEffectiveAvailableCapacity("node2", 0), "the task holds its slot on the target")
 }
+
+// A failed task is synced again for its retry while the topology is known; it
+// holds its slot on the target while it waits.
+func TestRestoredTaskOfNamedNodesHoldsItsSlotWhilePending(t *testing.T) {
+	at := NewActiveTopology(10)
+	node := func(id, address string) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: id, Address: address, GrpcPort: 19000, DiskInfos: map[string]*master_pb.DiskInfo{"": {MaxVolumeCount: 10, FreeVolumeCount: 10}}}
+	}
+	require.NoError(t, at.UpdateTopology(&master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{Id: "dc1", RackInfos: []*master_pb.RackInfo{{
+		Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{node("node1", "10.0.0.1:8080"), node("node2", "10.0.0.2:8080")},
+	}}}}}))
+	before := at.GetEffectiveAvailableCapacity("node2", 0)
+
+	require.NoError(t, at.RestoreMaintenanceTask("task", 7, TaskTypeBalance, TaskStatusPending,
+		[]TaskSource{{SourceServer: "10.0.0.1:8080", StorageChange: StorageSlotChange{VolumeSlots: -1}}},
+		[]TaskDestination{{TargetServer: "10.0.0.2:8080", StorageChange: StorageSlotChange{VolumeSlots: 1}}}, 0))
+	require.Equal(t, before-1, at.GetEffectiveAvailableCapacity("node2", 0), "the pending task holds its slot on the target")
+}
