@@ -245,6 +245,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	// PutObject of that key would face: IAM, table layout, bucket policy,
 	// object-lock header permissions, and existing-entry protections.
 	authorizeMember := func(r *http.Request, memberKey string) s3err.ErrorCode {
+		if !s3_constants.IsValidObjectKey(memberKey) {
+			return s3err.ErrInvalidRequest
+		}
 		if code := s3a.iam.AuthorizeObjectWrite(r, identity, bucket, memberKey); code != s3err.ErrNone {
 			return code
 		}

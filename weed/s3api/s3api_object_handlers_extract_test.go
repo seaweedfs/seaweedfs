@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,6 +299,67 @@ func TestExtractZipOverLockedMarkerFailsClosedOnLookupError(t *testing.T) {
 			}
 			if !tc.absent && (entry.Attributes.Mime != "locked" || string(entry.Extended[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn) {
 				t.Fatalf("locked marker replaced: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestExtractZipMembersStayOutOfReservedFolders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		path    string
+		member  string
+		entry   *filer_pb.Entry
+		wantErr string
+	}{
+		{
+			name:    "upload folder",
+			path:    "/buckets/b/.uploads/abc",
+			member:  ".uploads/abc/",
+			entry:   &filer_pb.Entry{Name: "abc", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("target.bin")}},
+			wantErr: ".uploads/abc: InvalidRequest",
+		},
+		{
+			name:    "upload part",
+			path:    "/buckets/b/.uploads/abc/0001_x.part",
+			member:  ".uploads/abc/0001_x.part",
+			wantErr: ".uploads/abc/0001_x.part: InvalidRequest",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filerImpl := newExtractTestServer(t)
+			if tc.entry != nil {
+				filerImpl.entries[tc.path] = tc.entry
+			}
+
+			content := "x"
+			if strings.HasSuffix(tc.member, "/") {
+				content = ""
+			}
+			body := makeZipArchive(t, map[string]string{tc.member: content, "payload/hello.txt": "hello"})
+			r := httptest.NewRequest(http.MethodPut, "/b/archive.zip", bytes.NewReader(body))
+			r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "archive.zip", r.Body)
+
+			var result extractZipResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatalf("status %d: %v; body: %s", rec.Code, err, rec.Body.String())
+			}
+			if !reflect.DeepEqual(result.Errors, []string{tc.wantErr}) {
+				t.Fatalf("errors = %v, want [%s]", result.Errors, tc.wantErr)
+			}
+			filerImpl.mu.Lock()
+			defer filerImpl.mu.Unlock()
+			entry := filerImpl.entries[tc.path]
+			if tc.entry == nil {
+				if entry != nil {
+					t.Fatalf("member %s was written: %+v", tc.member, entry)
+				}
+				return
+			}
+			if !reflect.DeepEqual(entry.Extended, tc.entry.Extended) {
+				t.Fatalf("%s replaced: %+v", tc.path, entry)
 			}
 		})
 	}
