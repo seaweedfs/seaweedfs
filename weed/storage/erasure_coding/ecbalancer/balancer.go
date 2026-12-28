@@ -847,53 +847,64 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 	}
 	var moves []*move
 	all := sortedNodeSlice(nodes)
-	for _, src := range all {
-		for over(volumeShardCount(src, vk), rp.SameRackCount) || over(inRack[src.rack], rp.DiffRackCount) && volumeShardCount(src, vk) > 0 {
-			held := slices.Collect(src.shards[vk].shardBits.All())
-			shardID := int(held[len(held)-1])
-			var dst *Node
-			var best []int
-			for _, n := range all {
-				count, total := volumeShardCount(n, vk), inRack[n.rack]
-				if n.rack != src.rack {
-					total++
-				}
-				if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) {
-					continue
-				}
-				if rank := []int{total, machineVolumeCount(racks[n.rack], n.host, vk), count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
-					dst, best = n, rank
-				}
+	stuck := make(map[*Node]bool) // nodes whose shards fit nowhere else
+	for {
+		// the fullest node that is over its limit, or whose rack is
+		var src *Node
+		for _, n := range all {
+			if count := volumeShardCount(n, vk); !stuck[n] && count > 0 &&
+				(over(count, rp.SameRackCount) || over(inRack[n.rack], rp.DiffRackCount)) &&
+				(src == nil || count > volumeShardCount(src, vk)) {
+				src = n
 			}
-			if dst == nil {
-				break
-			}
-			phase := "cross_rack"
-			if dst.rack == src.rack {
-				phase = "within_rack"
-			}
-			dstDisk := pickBestDiskOnNode(dst, vk, diskType, shardID, dataShards)
-			moves = append(moves, &move{
-				volumeID:   vk.vid,
-				shardID:    shardID,
-				collection: vk.collection,
-				source:     src,
-				sourceDisk: shardDiskID(src, vk, shardID),
-				target:     dst,
-				targetDisk: dstDisk,
-				phase:      phase,
-			})
-			releaseShard(src, vk, shardID)
-			reserveShard(dst, vk, shardID, dstDisk)
-			src.freeSlots++
-			dst.freeSlots--
-			racks[src.rack].freeSlots++
-			racks[dst.rack].freeSlots--
-			inRack[src.rack]--
-			inRack[dst.rack]++
 		}
+		if src == nil {
+			return moves
+		}
+		held := slices.Collect(src.shards[vk].shardBits.All())
+		shardID := int(held[len(held)-1])
+		var dst *Node
+		var best []int
+		for _, n := range all {
+			count, total := volumeShardCount(n, vk), inRack[n.rack]
+			if n.rack != src.rack {
+				total++
+			}
+			if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) {
+				continue
+			}
+			if rank := []int{total, machineVolumeCount(racks[n.rack], n.host, vk), count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
+				dst, best = n, rank
+			}
+		}
+		if dst == nil {
+			stuck[src] = true
+			continue
+		}
+		phase := "cross_rack"
+		if dst.rack == src.rack {
+			phase = "within_rack"
+		}
+		dstDisk := pickBestDiskOnNode(dst, vk, diskType, shardID, dataShards)
+		moves = append(moves, &move{
+			volumeID:   vk.vid,
+			shardID:    shardID,
+			collection: vk.collection,
+			source:     src,
+			sourceDisk: shardDiskID(src, vk, shardID),
+			target:     dst,
+			targetDisk: dstDisk,
+			phase:      phase,
+		})
+		releaseShard(src, vk, shardID)
+		reserveShard(dst, vk, shardID, dstDisk)
+		src.freeSlots++
+		dst.freeSlots--
+		racks[src.rack].freeSlots++
+		racks[dst.rack].freeSlots--
+		inRack[src.rack]--
+		inRack[dst.rack]++
 	}
-	return moves
 }
 
 // detectWithinRackImbalance spreads a volume's shards within each rack, data then
