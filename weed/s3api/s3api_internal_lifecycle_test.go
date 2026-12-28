@@ -846,11 +846,12 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	for _, tc := range []struct {
 		name, mime                                string
 		history, dataVersion, rewrite, lookupFail bool
-		versionsObject                            bool // "dir/.versions" is an object of an unversioned bucket
-		versionsKeys                              bool // keys under "dir/.versions/" of an unversioned bucket
-		writtenUnder                              bool // a key is written under the history while it is dropped
-		writtenMeanwhile                          bool // "dir/" is written again while the history is dropped, the lock lapsed
-		noTransactions                            bool // the filer predates ObjectTransaction
+		versionsObject                            bool   // "dir/.versions" is an object of an unversioned bucket
+		versionsKeys                              bool   // keys under "dir/.versions/" of an unversioned bucket
+		writtenUnder                              bool   // a key is written under the history while it is dropped
+		writtenMeanwhile                          bool   // "dir/" is written again while the history is dropped, the lock lapsed
+		versionsPut                               string // "dir/.versions/" is written as a folder object while the history is dropped: "read" before its removal reads it, "commit" as the removal commits
+		noTransactions                            bool   // the filer predates ObjectTransaction
 		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
 		reason                                    string
 		object                                    bool // "dir/" is still an object afterwards
@@ -860,6 +861,8 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "HOLDS_VERSIONS", object: true},
 		{name: "folder object written again while its history is dropped", mime: folder, history: true, writtenMeanwhile: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY", object: true},
 		{name: "folder object on a filer without transactions", mime: folder, noTransactions: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "NO_OBJECT_TRANSACTION", object: true},
+		{name: "folder object under a delete marker, with dir/.versions/ written meanwhile", mime: folder, history: true, versionsPut: "read", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker, with dir/.versions/ written as its history is removed", mime: folder, history: true, versionsPut: "commit", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
 		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
 		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
 		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
@@ -889,6 +892,21 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			if tc.writtenMeanwhile {
 				fake.beforeDelete = func() {
 					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+			}
+			putVersionsObject := func() {
+				if e := fake.entries["/buckets/b/dir/.versions"]; e != nil {
+					e.Attributes.Mime = folder
+				}
+			}
+			switch tc.versionsPut {
+			case "read":
+				fake.beforeDelete = putVersionsObject
+			case "commit":
+				fake.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+					if req.LockKey == "/buckets/b/dir/.versions" {
+						putVersionsObject()
+					}
 				}
 			}
 			if tc.writtenUnder {
@@ -956,6 +974,9 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			}
 			if tc.writtenUnder {
 				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/young", "a key written meanwhile is kept")
+			}
+			if tc.versionsPut != "" {
+				require.True(t, fake.entries["/buckets/b/dir/.versions"].IsDirectoryKeyObject(), "the folder object dir/.versions/ written meanwhile is kept")
 			}
 		})
 	}

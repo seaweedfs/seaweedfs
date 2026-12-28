@@ -165,7 +165,14 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 				return s3err.ErrInternalError
 			}
 		}
-		if rmErr := s3a.rm(r.Context(), markerDir, s3_constants.VersionsFolder, true, false); rmErr != nil {
+		rmErr := s3a.removeStaleHistory(r.Context(), bucket, trimmedObject, markerDir)
+		if errors.Is(rmErr, errNoObjectTransaction) {
+			if expiration != nil {
+				return s3err.ErrNotImplemented
+			}
+			rmErr = s3a.rm(r.Context(), markerDir, s3_constants.VersionsFolder, true, false)
+		}
+		if rmErr != nil {
 			glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s: %v", bucket, object, rmErr)
 			return s3err.ErrInternalError
 		}
@@ -313,6 +320,50 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 		return errors.New(resp.Error)
 	}
 	return nil
+}
+
+// removeStaleHistory removes the emptied history "<markerDir>/.versions" only
+// while it is still a plain directory. A PutObject of the key "dir/.versions/"
+// commits on the same write owner under the same path lock, so the folder
+// object it writes there stays.
+func (s3a *S3ApiServer) removeStaleHistory(ctx context.Context, bucket, object, markerDir string) error {
+	versionsKey := object + "/" + s3_constants.VersionsFolder
+	owner := s3a.routableWriteOwner(bucket, versionsKey)
+	routeKey := ""
+	if owner != "" {
+		routeKey = s3a.objectRouteKey(bucket, versionsKey)
+	}
+	return s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
+		for attempt := 1; ; attempt++ {
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: markerDir, Name: s3_constants.VersionsFolder})
+			switch {
+			case errors.Is(err, filer_pb.ErrNotFound):
+				return nil
+			case err != nil:
+				return err
+			case !resp.Entry.IsDirectory || resp.Entry.IsDirectoryKeyObject():
+				return nil
+			}
+			txn, err := sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
+				RequestId: uuid.NewString(),
+				LockKey:   markerDir + "/" + s3_constants.VersionsFolder,
+				RouteKey:  routeKey,
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: markerDir, Name: s3_constants.VersionsFolder, IsDeleteData: true,
+					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}}}}},
+			})
+			switch {
+			case err != nil:
+				return err
+			case txn.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && attempt < directoryMarkerRemoveAttempts:
+				continue
+			case txn.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+				return errDirectoryMarkerChanged
+			case txn.Error != "":
+				return errors.New(txn.Error)
+			}
+			return nil
+		}
+	})
 }
 
 // isDirectoryMarkerOnly reports whether entry stores the key "<dir>/" and nothing
