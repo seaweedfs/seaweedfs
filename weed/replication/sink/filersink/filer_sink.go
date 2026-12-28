@@ -393,6 +393,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			// pointer, or a chunk stored again under a new file id. Bring the
 			// metadata over without copying any data.
 			var updated *filer_pb.Entry
+			var sourceErr error
 			holdsContent := false
 			// a name of another file on the target is decided below: an update would change all its names
 			sameFile := fs.sameLink(resp.Entry, entry)
@@ -404,17 +405,19 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 					current, gone, err := fs.catchUpSource(key, entry)
 					if err != nil {
 						glog.Warningf("look up source of %s before metadata update, taking only a stronger lock: %v", key, err)
+						sourceErr = fmt.Errorf("look up source of %s: %w", key, err)
 					}
 					switch {
 					case gone || err != nil:
 						// The source deleted the entry since or cannot be read, so
 						// nothing but the event tells its lock: the copy takes the
 						// stronger lock and the later WORM stamp, which roll nothing
-						// back, and keeps the rest as it is.
+						// back, and keeps the rest as it is. An unread source
+						// retries the event for the rest.
 						updated = keepStrongerLockOnly(resp.Entry, entry, time.Now())
 						if updated == nil {
 							glog.V(1).Infof("skip %s, the copy holds the event's lock", key)
-							return nil
+							return sourceErr
 						}
 					case current != entry:
 						// other live content is decided on the replayed event, as
@@ -462,7 +465,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 					}
 					return fmt.Errorf("update metadata of %s: %w", key, err)
 				}
-				return nil
+				return sourceErr
 			}
 			// One without a link may be from before the file was linked, unless it was written since.
 			isNewer := getEntryMtimeNs(existing) > getEntryMtimeNs(entry)

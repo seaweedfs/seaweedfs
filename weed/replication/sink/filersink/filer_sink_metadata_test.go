@@ -641,7 +641,8 @@ func TestCreateEntryWritesCurrentSourceVersion(t *testing.T) {
 // When the source deleted the entry before the event is replayed, or cannot be
 // read, the event still tells the entry's lock: the copy takes the stronger
 // lock and the later WORM stamp, and keeps its other metadata and its chunks,
-// which an older event would roll back. The event is not retried.
+// which an older event would roll back. A source that cannot be read retries
+// the event for the rest.
 func TestCreateEntryUnreadableSourceKeepsStrongerLock(t *testing.T) {
 	now := time.Now().Unix()
 	const gov, comp = s3_constants.RetentionModeGovernance, s3_constants.RetentionModeCompliance
@@ -655,12 +656,13 @@ func TestCreateEntryUnreadableSourceKeepsStrongerLock(t *testing.T) {
 		return e
 	}
 	answers := []struct {
-		name string
-		err  error
+		name    string
+		err     error
+		retried bool
 	}{
-		{"deleted", filer_pb.ErrNotFound},
-		{"failed lookup", errors.New("source unavailable")},
-		{"not-found text on another status", status.Error(codes.Unavailable, filer_pb.ErrNotFound.Error())},
+		{"deleted", filer_pb.ErrNotFound, false},
+		{"failed lookup", errors.New("source unavailable"), true},
+		{"not-found text on another status", status.Error(codes.Unavailable, filer_pb.ErrNotFound.Error()), true},
 	}
 	for _, tt := range []struct {
 		name               string
@@ -686,8 +688,8 @@ func TestCreateEntryUnreadableSourceKeepsStrongerLock(t *testing.T) {
 			lookupFn := func(dir, name string) (*filer_pb.Entry, error) { return nil, answer.err }
 			t.Run(tt.name+", "+answer.name, func(t *testing.T) {
 				fs, dst, volumeLookups := metadataSinkWithSource(t, tt.existing, &sourceFilerServer{lookupFn: lookupFn})
-				if err := fs.CreateEntry("/buckets/b/o.versions/v_1", tt.replayed, nil); err != nil {
-					t.Fatalf("CreateEntry: %v", err)
+				if err := fs.CreateEntry("/buckets/b/o.versions/v_1", tt.replayed, nil); (err != nil) != answer.retried {
+					t.Fatalf("CreateEntry error %v, want retried %v", err, answer.retried)
 				}
 				if dst.creates.Load() != 0 || volumeLookups.Load() != 0 {
 					t.Fatalf("nothing may be copied: creates %d volume lookups %d", dst.creates.Load(), volumeLookups.Load())
