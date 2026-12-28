@@ -873,6 +873,12 @@ func maybeMoveOneVolume(commandEnv *CommandEnv, volumeReplicas map[uint32][]*Vol
 	return
 }
 
+// isRefusedForSpace reports a move that left the volume on the source as it was,
+// since the target had no space for it.
+func isRefusedForSpace(err error) bool {
+	return volume_move.IsNoSpaceLeftError(err) && !errors.Is(err, volume_move.ErrSourceKeptReadonly)
+}
+
 func moveVolume(commandEnv *CommandEnv, v *master_pb.VolumeInformationMessage, fullNode *Node, emptyNode *Node, ioBytePerSecond int64, applyChange bool) error {
 	collectionPrefix := v.Collection + "_"
 	if v.Collection == "" {

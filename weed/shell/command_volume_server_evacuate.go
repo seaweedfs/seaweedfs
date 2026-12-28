@@ -11,7 +11,6 @@ import (
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/ec"
-	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
@@ -518,7 +517,7 @@ func moveAwayOneNormalVolume(commandEnv *CommandEnv, volumeReplicas map[uint32][
 			continue
 		}
 		hasMoved, err = maybeMoveOneVolume(commandEnv, volumeReplicas, thisNode, vol, emptyNode, applyChange)
-		if volume_move.IsNoSpaceLeftError(err) && !errors.Is(err, volume_move.ErrSourceKeptReadonly) {
+		if isRefusedForSpace(err) {
 			fmt.Fprintf(os.Stdout, "  %s has no space for volume %d\n", emptyNode.info.Id, vol.Id)
 			emptyNode.refused++
 			noSpace = err
