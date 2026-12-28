@@ -134,7 +134,8 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 }
 
 // sendRename runs the rename on the filer, the mux first and unary after a
-// transport error, and sets answerLost when an attempt failed without the
+// transport error or when the filer could not reach the write owner
+// (writeOwnerDown), and sets answerLost when an attempt failed without the
 // filer's answer: such an attempt may have moved the entry all the same.
 // A retry refused after an attempt that sent the rename and failed without a
 // refusal keeps that failure in its error: the earlier attempt may have moved
@@ -145,12 +146,19 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return err // success or application error
 		}
-		answerLost.Store(true)
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
-		streamErr = err
+		// A filer that is not the write owner has moved nothing. An owner that
+		// went away may have, like one whose answer was lost.
+		if !filer_pb.IsNotWriteOwner(err) {
+			answerLost.Store(true)
+			streamErr = err
+			if !errors.Is(err, ErrStreamTransport) {
+				streamErr = fmt.Errorf("%w: %v", ErrStreamTransport, err)
+			}
+		}
 	}
 	var lostReply error
 	err := wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) (err error) {

@@ -225,7 +225,7 @@ func checkMovedLocally(t *testing.T, wfs *WFS, oldName, newName string, inode ui
 	}
 }
 
-// The zhongwei case: one filer address, the rename goes out on the mutation
+// The plain case: one filer address, the rename goes out on the mutation
 // mux to a filer that commits it and then stalls. The mux gives up, the unary
 // fallback reaches the store again and finds no source. The rename happened,
 // so it succeeds, and the mount's view moves as the lost events would have
@@ -303,7 +303,7 @@ func roundRobinProxy(t *testing.T, backends ...pb.ServerAddress) pb.ServerAddres
 	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
 }
 
-// The zhongwei shape in full: the mount knows one address, a Service that
+// The same behind one address: the mount knows one address, a Service that
 // hands each connection to a filer in turn. The rename goes out on the mux to
 // the first filer, which commits it and then answers nothing, lookups
 // included; the unary fallback reaches the other filer and finds no source.

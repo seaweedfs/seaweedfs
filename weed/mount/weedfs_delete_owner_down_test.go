@@ -1,0 +1,177 @@
+package mount
+
+import (
+	"context"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// removeKinds are the calls that take the name "in" from the mount's root.
+var removeKinds = []struct {
+	name    string
+	dir     bool // "in" is a directory
+	renames bool // to "out"
+	call    func(wfs *WFS) fuse.Status
+}{
+	{"unlink", false, false, func(wfs *WFS) fuse.Status { return wfs.Unlink(make(chan struct{}), rootHeader(), "in") }},
+	{"rmdir", true, false, func(wfs *WFS) fuse.Status { return wfs.Rmdir(make(chan struct{}), rootHeader(), "in") }},
+	{"rename", false, true, func(wfs *WFS) fuse.Status { return renameFile(wfs, 1, 1, "in", "out") }},
+	{"rename of a directory", true, true, func(wfs *WFS) fuse.Status { return renameFile(wfs, 1, 1, "in", "out") }},
+}
+
+func rootHeader() *fuse.InHeader {
+	return &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}}
+}
+
+// ownerDownRemoveMount is a mount whose mutation stream answers deletes and
+// renames with fail, rendered as the filer's stream handler renders an error,
+// after the write owner has made the change when ownerMade is set. The unary
+// call reaches a filer on the same store.
+func ownerDownRemoveMount(t *testing.T, dir bool, fail error, ownerMade bool) (*WFS, *renameRaceFiler, *atomic.Int32) {
+	t.Helper()
+	store := newLostRenameStore()
+	entry := lostRenameFile("in", lostRenameInode)
+	if dir {
+		entry.IsDirectory, entry.Content = true, nil
+		entry.Attributes.FileMode, entry.Attributes.FileSize = uint32(0o755|1<<31), 0
+	}
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{{renameRaceFiler: store}}, entry)
+	streamed := new(atomic.Int32)
+	wfs.streamMutate = answeringMux(t, wfs, func(req *filer_pb.StreamMutateEntryRequest) *filer_pb.StreamMutateEntryResponse {
+		streamed.Add(1)
+		resp := &filer_pb.StreamMutateEntryResponse{IsLast: true, Error: fail.Error(), Errno: int32(syscall.EIO)}
+		var err error
+		if r := req.GetRenameRequest(); r != nil {
+			resp.Response = &filer_pb.StreamMutateEntryResponse_RenameResponse{RenameResponse: &filer_pb.StreamRenameEntryResponse{}}
+			if ownerMade {
+				err = store.StreamRenameEntry(r, silentRenameStream{})
+			}
+		} else {
+			resp.Response = &filer_pb.StreamMutateEntryResponse_DeleteResponse{DeleteResponse: &filer_pb.DeleteEntryResponse{Error: fail.Error()}}
+			if ownerMade {
+				_, err = store.DeleteEntry(context.Background(), req.GetDeleteRequest())
+			}
+		}
+		if err != nil {
+			t.Errorf("the owner's change: %v", err)
+		}
+		return resp
+	})
+	return wfs, store, streamed
+}
+
+// The filer could not pass a delete or a rename on to the entry's write owner.
+// That lasts until the lock ring names another owner, so it goes out again over
+// the unary call, whose retries wait for it, and does not fail the caller.
+func TestRemovalIsSentAgainWhenItsWriteOwnerIsDown(t *testing.T) {
+	for _, down := range []error{
+		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 127.0.0.1:18888: connect: connection refused"`),
+		status.Error(codes.Canceled, "grpc: the client connection is closing"),
+	} {
+		for _, tc := range removeKinds {
+			t.Run(tc.name+" "+status.Code(down).String(), func(t *testing.T) {
+				wfs, store, streamed := ownerDownRemoveMount(t, tc.dir, down, false)
+				if st := tc.call(wfs); st != fuse.OK {
+					t.Fatalf("%s = %v, want OK", tc.name, st)
+				}
+				if streamed.Load() != 1 || store.stored("/in") != nil || tc.renames != (store.stored("/out") != nil) {
+					t.Fatalf("sent %d times on the stream, stored /in %v, /out %v", streamed.Load(), store.stored("/in"), store.stored("/out"))
+				}
+			})
+		}
+	}
+}
+
+// The write owner made the change and went away before it answered: the second
+// send finds the name gone. That is the call's own doing, no failure. Of a
+// directory's rename the mount cannot tell, and must not say ENOENT either: its
+// caller would take the directory for one that somebody else removed.
+func TestRemovalItsWriteOwnerMadeBeforeItWentDownSucceeds(t *testing.T) {
+	gone := status.Error(codes.Unavailable, "error reading from server: EOF")
+	for _, tc := range removeKinds {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, _, _ := ownerDownRemoveMount(t, tc.dir, gone, true)
+			want := fuse.OK
+			if tc.dir && tc.renames {
+				want = fuse.EIO
+			}
+			if st := tc.call(wfs); st != want {
+				t.Fatalf("%s = %v, want %v", tc.name, st, want)
+			}
+			if want == fuse.OK && tc.renames {
+				checkMovedLocally(t, wfs, "in", "out", lostRenameInode)
+			}
+		})
+	}
+}
+
+// notOwnerErr is the refusal of a filer that is not the entry's write owner.
+// It has changed nothing.
+var notOwnerErr = status.Error(codes.Unavailable, filer_pb.NotWriteOwnerMessage+"/in: 127.0.0.1:8888 is")
+
+// The second send of an open file's delete finds no file. If the owner had
+// deleted it before it went away, the handle is one of a deleted file. If the
+// first send was refused, another client has taken the name from the file, which
+// lives on under another one.
+func TestUnlinkSentAgainFindsNoFile(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fail    error
+		deleted bool
+	}{
+		{"its owner deleted it", status.Error(codes.Unavailable, "error reading from server: EOF"), true},
+		{"another client renamed it", notOwnerErr, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, fh, _ := openLinkTestFile(t)
+			wfs.answersTell.Store(true)
+			wfs.streamMutate = answeringMux(t, wfs, func(req *filer_pb.StreamMutateEntryRequest) *filer_pb.StreamMutateEntryResponse {
+				if _, err := fake.DeleteEntry(context.Background(), req.GetDeleteRequest()); err != nil {
+					t.Errorf("the name goes: %v", err)
+				}
+				return &filer_pb.StreamMutateEntryResponse{IsLast: true, Error: tc.fail.Error(), Errno: int32(syscall.EIO),
+					Response: &filer_pb.StreamMutateEntryResponse_DeleteResponse{DeleteResponse: &filer_pb.DeleteEntryResponse{Error: tc.fail.Error()}}}
+			})
+			if st := wfs.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp"); st != fuse.OK {
+				t.Fatalf("unlink = %v, want OK", st)
+			}
+			if fh.isDeleted != tc.deleted {
+				t.Fatalf("the handle is marked deleted: %v, want %v", fh.isDeleted, tc.deleted)
+			}
+		})
+	}
+}
+
+// A filer that is not the write owner has moved nothing, so what the second
+// send of the rename is told stands.
+func TestRenameRefusedAfterNotWriteOwnerKeepsItsError(t *testing.T) {
+	wfs, store, streamed := ownerDownRemoveMount(t, false, notOwnerErr, false)
+	store.swapEntries(map[util.FullPath]*filer_pb.Entry{}) // another client removed the file
+	if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.ENOENT || streamed.Load() != 1 {
+		t.Fatalf("rename = %v after %d sends on the stream, want ENOENT", st, streamed.Load())
+	}
+}
+
+// A refusal over the stream is the filer's answer and stays final, also when
+// its message names a path with a word that a connection failure has.
+func TestRemovalRefusedOnTheStreamIsNotSentAgain(t *testing.T) {
+	for _, tc := range removeKinds {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, store, streamed := ownerDownRemoveMount(t, tc.dir, status.Error(codes.PermissionDenied, "not for this mount: /transport/in"), false)
+			if st := tc.call(wfs); st == fuse.OK {
+				t.Fatalf("%s succeeded", tc.name)
+			}
+			if streamed.Load() != 1 || store.stored("/in") == nil {
+				t.Fatalf("sent %d times on the stream, stored %v", streamed.Load(), store.stored("/in"))
+			}
+		})
+	}
+}
