@@ -31,10 +31,13 @@ public class SeaweedWriteIntegrationTest {
     public void testProvenRefusalReassignsOnce() throws Exception {
         for (boolean cipher : new boolean[]{false, true}) {
             try (UploadServer server = new UploadServer(cipher, 1, 409, PROOF, false)) {
+                long before = System.currentTimeMillis();
                 FilerProto.Entry.Builder entry = server.write();
                 server.assertAttempts(2);
                 assertEquals(1, entry.getChunksCount());
                 FilerProto.FileChunk chunk = entry.getChunks(0);
+                long written = TimeUnit.NANOSECONDS.toMillis(chunk.getModifiedTsNs());
+                assertTrue("chunk time " + written, before <= written && written <= System.currentTimeMillis());
                 assertEquals("7,200000000", chunk.getFileId());
                 assertEquals(23, chunk.getOffset());
                 assertEquals(PAYLOAD.length, chunk.getSize());
@@ -47,6 +50,28 @@ public class SeaweedWriteIntegrationTest {
                 }
                 assertArrayEquals(PAYLOAD, uploaded);
             }
+        }
+    }
+
+    @Test
+    public void testLaterChunkHasALaterTime() {
+        long last = 0;
+        for (int i = 0; i < 100000; i++) {
+            long time = SeaweedWrite.nextModifiedTsNs();
+            assertTrue(time + " after " + last, time > last);
+            last = time;
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testChunkOrdersAfterTheEntrysChunks() throws Exception {
+        try (UploadServer server = new UploadServer(false, 0, 201, null, false)) {
+            long ahead = SeaweedWrite.nextModifiedTsNs() + TimeUnit.HOURS.toNanos(1);
+            FilerProto.Entry.Builder entry = FilerProto.Entry.newBuilder().addChunks(FilerProto.FileChunk.newBuilder()
+                    .setFileId("3,100000000").setOffset(0).setSize(64).setModifiedTsNs(ahead));
+            SeaweedWrite.writeData(entry, "", "", server.client, 23, BYTES, 7, PAYLOAD.length, "/upload");
+            assertEquals(2, entry.getChunksCount());
+            assertTrue(entry.getChunks(1).getModifiedTsNs() > ahead);
         }
     }
 

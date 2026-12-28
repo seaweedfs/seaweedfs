@@ -17,14 +17,35 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.SecureRandom;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.List;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class SeaweedWrite {
 
     private static final Logger LOG = LoggerFactory.getLogger(SeaweedWrite.class);
 
     private static final SecureRandom random = new SecureRandom();
+
+    private static final AtomicLong lastModifiedTsNs = new AtomicLong();
+
+    // Where chunks overlap the latest one counts. So this is the time of day, as other clients set it,
+    // and later than that of any chunk this process wrote before, also when the clock steps back.
+    static long nextModifiedTsNs() {
+        Instant now = Instant.now();
+        long nowNs = TimeUnit.SECONDS.toNanos(now.getEpochSecond()) + now.getNano();
+        return lastModifiedTsNs.updateAndGet(last -> Math.max(last + 1, nowNs));
+    }
+
+    static long latestModifiedTsNs(List<FilerProto.FileChunk> chunks) {
+        long tsNs = 0;
+        for (FilerProto.FileChunk chunk : chunks) {
+            tsNs = Math.max(tsNs, chunk.getModifiedTsNs());
+        }
+        return tsNs;
+    }
 
     public static void writeData(FilerProto.Entry.Builder entry,
             final String replication,
@@ -43,6 +64,10 @@ public class SeaweedWrite {
                         replication, collection, filerClient, offset, bytes, bytesOffset, bytesLength, path);
                 lastException = null;
                 synchronized (entry) {
+                    long after = latestModifiedTsNs(entry.getChunksList());
+                    if (chunkBuilder.getModifiedTsNs() <= after) {
+                        chunkBuilder.setModifiedTsNs(after + 1);
+                    }
                     entry.addChunks(chunkBuilder);
                 }
                 break;
@@ -141,7 +166,7 @@ public class SeaweedWrite {
                 .setFileId(fileId)
                 .setOffset(offset)
                 .setSize(bytesLength)
-                .setModifiedTsNs(System.nanoTime())
+                .setModifiedTsNs(nextModifiedTsNs())
                 .setETag(etag)
                 .setCipherKey(cipherKeyString);
     }
