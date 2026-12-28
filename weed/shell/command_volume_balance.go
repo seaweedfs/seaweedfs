@@ -678,6 +678,7 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 		candidateVolumes = append(candidateVolumes, v)
 	}
 	sortCandidatesFn(candidateVolumes)
+	sourceUsed, sourceSize := loadFunc(fullNode.info)
 
 	for _, emptyNode := range nodesWithCapacity[:fullNodeIndex] {
 		if _, failed := failedTargets[emptyNode.info.Id]; failed {
@@ -698,12 +699,13 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 			}
 			break
 		}
+		targetUsed, targetSize := loadFunc(emptyNode.info)
 
 		for _, v := range candidateVolumes {
 			if _, found := emptyNode.selectedVolumes[v.Id]; found {
 				continue
 			}
-			if !evensOut(loadFunc, fullNode, emptyNode, v.Size) {
+			if !evensOut(sourceUsed, sourceSize, targetUsed, targetSize, v.Size) {
 				uneven = true
 				continue
 			}
@@ -725,9 +727,7 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 // volumes and can ask for a move that only swaps the two servers, which the
 // next one takes back. Each move that evens out lowers the sum of used²/size
 // over the servers, so no layout comes back.
-func evensOut(loadFunc LoadFunc, source, target *Node, size uint64) bool {
-	sourceUsed, sourceSize := loadFunc(source.info)
-	targetUsed, targetSize := loadFunc(target.info)
+func evensOut(sourceUsed, sourceSize, targetUsed, targetSize float64, size uint64) bool {
 	half := float64(size) / 2
 	return (targetUsed+half)/targetSize < (sourceUsed-half)/sourceSize
 }
