@@ -839,9 +839,15 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// Each read path holds at its own watermark: persisted logs are complete
 	// only up to every peer's flush watermark, the ring only up to every
 	// peer's delivery watermark.
-	holdMemTsNs := lastKnownHold(func() int64 {
+	askMemHold := func() int64 {
 		return resolveAggReadHoldTsNs(fs.filer.MetaAggregator.PeerLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)
-	})
+	}
+	holdMemTsNs := lastKnownHold(askMemHold)
+	if req.UntilNs != 0 {
+		// The end of such a read says that it had all events until then, so it
+		// waits for what a peer that comes back meanwhile still brings.
+		holdMemTsNs = func(int64) int64 { return askMemHold() }
+	}
 	// deliveredUpToTsNs tracks the newest position actually handed to the
 	// sender (or intentionally skipped by the gap machinery), so a held read
 	// can rewind to a position that skips nothing.
