@@ -48,6 +48,27 @@ func JwtForFilerServer(isWrite bool) string {
 	return string(security.GenJwtForFilerServer(filerReadSigningKey, filerReadSigningKeyExpires))
 }
 
+// WithFilerBasicAuth returns a provider that sends basic, a filer's
+// [filer.basic_auth] credentials, for an access level that provider (or
+// jwt.filer_signing when provider is nil) has no signing key for.
+func WithFilerBasicAuth(provider security.FilerJwtProvider, basic security.EncodedJwt) security.FilerJwtProvider {
+	if basic == "" {
+		return provider
+	}
+	return func(isWrite bool) security.EncodedJwt {
+		var token security.EncodedJwt
+		if provider != nil {
+			token = provider(isWrite)
+		} else {
+			token = security.EncodedJwt(JwtForFilerServer(isWrite))
+		}
+		if token == "" {
+			return basic
+		}
+		return token
+	}
+}
+
 // ProxyChunkUrl builds the request that reads or writes one chunk through a
 // filer instead of the volume server holding it.
 func ProxyChunkUrl(filerAddress string, fileId string) string {
