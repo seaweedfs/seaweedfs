@@ -42,9 +42,10 @@ const EvictionGatedOffset = -7
 // before it falls out of the ring.
 const flushQueueBudget = 16 * BufferSize
 
-// flushQueueDepth is not to be reached before the budget: a window is sealed
-// every flushInterval, however little it holds. A filer whose cluster is full
-// cannot write its log, and has to go on taking deletes to get out of that.
+// flushQueueDepth bounds the count of the queued windows. A window is sealed
+// every flushInterval however little it holds, so small windows reach this
+// before the budget; it leaves room for days of them, since a filer whose
+// cluster is full cannot write its log and has to go on taking deletes.
 const flushQueueDepth = 4096
 
 // Errors that can be returned by log buffer operations
