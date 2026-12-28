@@ -637,11 +637,13 @@ func TestFilterMetricsByLocation(t *testing.T) {
 func TestFilterMetricsByVolumeState(t *testing.T) {
 	metrics := []*workertypes.VolumeHealthMetrics{
 		{VolumeID: 1, FullnessRatio: 0.5},   // active
-		{VolumeID: 2, FullnessRatio: 1.0},   // active (below 1.01)
-		{VolumeID: 3, FullnessRatio: 1.009}, // active (below 1.01)
-		{VolumeID: 4, FullnessRatio: 1.01},  // full (exactly at threshold)
+		{VolumeID: 2, FullnessRatio: 1.0},   // full (at the size limit)
+		{VolumeID: 3, FullnessRatio: 1.009}, // full
+		{VolumeID: 4, FullnessRatio: 1.01},  // full
 		{VolumeID: 5, FullnessRatio: 1.5},   // full
 		{VolumeID: 6, FullnessRatio: 2.0},   // full
+		{VolumeID: 7, FullnessRatio: 0.99},  // active (more than 1% below the limit)
+		{VolumeID: 8, FullnessRatio: 0.995}, // full (within 1% of the limit)
 	}
 
 	tests := []struct {
@@ -652,27 +654,27 @@ func TestFilterMetricsByVolumeState(t *testing.T) {
 		{
 			name:        "ALL returns everything",
 			state:       "ALL",
-			expectedIDs: []uint32{1, 2, 3, 4, 5, 6},
+			expectedIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8},
 		},
 		{
 			name:        "empty string returns everything",
 			state:       "",
-			expectedIDs: []uint32{1, 2, 3, 4, 5, 6},
+			expectedIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8},
 		},
 		{
-			name:        "ACTIVE keeps FullnessRatio below 1.01",
+			name:        "ACTIVE keeps volumes below 1/1.01 of the size limit",
 			state:       "ACTIVE",
-			expectedIDs: []uint32{1, 2, 3},
+			expectedIDs: []uint32{1, 7},
 		},
 		{
-			name:        "FULL keeps FullnessRatio at or above 1.01",
+			name:        "FULL keeps volumes at the size limit",
 			state:       "FULL",
-			expectedIDs: []uint32{4, 5, 6},
+			expectedIDs: []uint32{2, 3, 4, 5, 6, 8},
 		},
 		{
 			name:        "unknown value returns everything",
 			state:       "INVALID",
-			expectedIDs: []uint32{1, 2, 3, 4, 5, 6},
+			expectedIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8},
 		},
 	}
 
