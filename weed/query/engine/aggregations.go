@@ -903,7 +903,8 @@ func (e *SQLEngine) canUseParquetStatsForAggregation(spec AggregationSpec) bool 
 		// statistics count rows, so counting a column, which may hold NULLs, needs a scan
 		return spec.Column == "*" || e.isSystemColumn(spec.Column)
 	case FuncMIN, FuncMAX:
-		return e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column)
+		// statistics and log rows name the timestamp _ts_ns, so _ts is answered by a scan
+		return !strings.EqualFold(spec.Column, SW_DISPLAY_NAME_TIMESTAMP) && (e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column))
 	case FuncSUM, FuncAVG:
 		// These require scanning actual values, not just min/max
 		return false
