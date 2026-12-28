@@ -1,6 +1,7 @@
 package ecbalancer
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -1111,5 +1112,77 @@ func TestGlobalSameMachineMoveSkipsASiblingHoldingTheVolume(t *testing.T) {
 		if m.volumeID == 1 {
 			t.Errorf("moved shard 1.%d %s -> %s onto a server holding the volume", m.shardID, m.source.id, m.target.id)
 		}
+	}
+}
+
+// TestPlanSettles: volumes start on one server each, as ec.encode generates
+// them. After one Plan another has nothing left to move: the global phase leaves
+// the spread of data and parity shards as the within-rack phase wants it.
+func TestPlanSettles(t *testing.T) {
+	for _, racks := range [][]int{{6}, {10}, {5, 5}, {4, 4, 4}} {
+		for _, slots := range [][]int{{5000}, {3000, 6000, 12000}} {
+			topo := NewTopology()
+			var nodes []*Node
+			for r, servers := range racks {
+				for i := range servers {
+					free := slots[len(nodes)%len(slots)]
+					n := topo.AddNode(fmt.Sprintf("n%d-%02d", r, i), "dc1", fmt.Sprintf("dc1:rack%d", r), free)
+					n.AddDisk(0, "", free, 0)
+					nodes = append(nodes, n)
+				}
+			}
+			for vid := range 100 {
+				n := nodes[vid*7%len(nodes)]
+				n.AddShards(uint32(vid), "c1", 0, allBits(erasure_coding.TotalShardsCount))
+				n.freeSlots -= erasure_coding.TotalShardsCount
+				n.disks[0].freeSlots -= erasure_coding.TotalShardsCount
+				n.disks[0].shardCount += erasure_coding.TotalShardsCount
+			}
+			opts := Options{GlobalUtilizationBased: true}
+			first := Plan(topo, opts)
+			if again := Plan(topo, opts); len(first) == 0 || len(again) != 0 {
+				t.Errorf("racks of %v servers with %v slots: %d moves, then %d more", racks, slots, len(first), len(again))
+			}
+		}
+	}
+}
+
+// TestGlobalRelievesAFullNodeOnASharedMachine: the within-rack phase spreads the
+// sum of the shards over machines with several nodes, so there the global phase
+// may move any shard. a1 is full, the others are half full.
+func TestGlobalRelievesAFullNodeOnASharedMachine(t *testing.T) {
+	topo := NewTopology()
+	var nodes []*Node
+	for _, n := range []struct {
+		id, host string
+		slots    int
+		shards   []int
+	}{
+		{"a1", "a", 14, []int{0}},
+		{"a2", "a", 84, []int{1, 2, 10}},
+		{"b", "b", 84, []int{3, 11, 12}},
+		{"c", "c", 84, []int{4, 5, 13}},
+		{"d", "d", 112, []int{6, 7, 8, 9}},
+	} {
+		free := n.slots - 14*len(n.shards)
+		node := topo.AddNode(n.id, "dc1", "dc1:rack1", free)
+		node.SetHost(n.host)
+		node.AddDisk(0, "", free, 14*len(n.shards))
+		for vid := range 14 {
+			node.AddShards(uint32(vid), "c1", 0, bits(n.shards...))
+		}
+		nodes = append(nodes, node)
+	}
+	opts := Options{GlobalUtilizationBased: true}
+	Plan(topo, opts)
+	held := 0
+	for _, info := range nodes[0].shards {
+		held += info.shardBits.Count()
+	}
+	if held > 8 {
+		t.Errorf("a1 still has %d of 14 shards", held)
+	}
+	if again := Plan(topo, opts); len(again) != 0 {
+		t.Errorf("a second Plan has %d moves", len(again))
 	}
 }

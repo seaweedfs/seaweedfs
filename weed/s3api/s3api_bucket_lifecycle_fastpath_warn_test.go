@@ -142,6 +142,15 @@ func TestFastpathWarn_PrefixChanged_Warns(t *testing.T) {
 	}
 }
 
+// Excluding empty objects narrows the rule; theirs keep the old TTL.
+func TestFastpathWarn_SizeGreaterThanZeroAdded_Warns(t *testing.T) {
+	old := lcXML("r1", "", 7)
+	new := []byte("<LifecycleConfiguration><Rule><ID>r1</ID><Status>Enabled</Status><Filter><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></Filter><Expiration><Days>7</Days></Expiration></Rule></LifecycleConfiguration>")
+	if got := fastpathConfigChangeLeavesStampedObjects(old, new); !strings.Contains(got, "filter changed") {
+		t.Fatalf("adding the bound must warn, got %q", got)
+	}
+}
+
 func TestFastpathWarn_OverflowDays_NoWarn(t *testing.T) {
 	// ~68 years overflows int32 seconds; such a rule is never on the fast
 	// path, so changing it must not warn.

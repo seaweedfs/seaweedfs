@@ -618,18 +618,20 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	// runs, and a job should not change settings halfway through. Both reads
 	// fail the job rather than fall back, since without the configuration a
 	// disabled operation would run anyway, and without the properties the
-	// operations would rewrite the table to a size it did not ask for.
+	// operations would rewrite the table to a size it did not ask for. The
+	// record comes first: the operations refuse a table registered again
+	// after it, so the settings cannot come from a later registration.
+	state, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath)
+	if err != nil {
+		return fmt.Errorf("read table properties for %s/%s: %w", bucketName, tablePath, err)
+	}
 	maintenance, err := loadMaintenanceConfiguration(ctx, filerClient, bucketName, tablePath)
 	if err != nil {
 		return fmt.Errorf("read maintenance configuration for %s/%s: %w", bucketName, tablePath, err)
 	}
 	ops = filterDisabledOperations(ops, maintenance)
-
-	state, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath)
-	if err != nil {
-		return fmt.Errorf("read table properties for %s/%s: %w", bucketName, tablePath, err)
-	}
 	workerConfig = resolveTableConfig(workerConfig, state.Metadata.Properties(), maintenance)
+	workerConfig.registration = &state.CreatedAt
 
 	var results []string
 	if len(ops) == 0 {

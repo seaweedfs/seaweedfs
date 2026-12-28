@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 )
@@ -64,9 +65,10 @@ func LoadCompileInputs(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 				return nil
 			}
 			inputs = append(inputs, engine.CompileInput{
-				Bucket:    entry.Name,
-				Rules:     rules,
-				Versioned: IsBucketVersioned(entry),
+				Bucket:     entry.Name,
+				Rules:      rules,
+				Versioned:  IsBucketVersioned(entry),
+				ObjectLock: s3_objectlock.IsObjectLockEnabled(entry),
 			})
 			return nil
 		}, startFrom, false, pageSize)
@@ -92,11 +94,14 @@ func IsBucketVersioned(entry *filer_pb.Entry) bool {
 			return true
 		}
 	}
-	return string(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == s3_constants.ObjectLockEnabled
+	return s3_objectlock.IsObjectLockEnabled(entry)
 }
 
 // AllActivePriorStates seeds every compiled action as bootstrap-complete +
 // event-driven so the scheduler dispatches whatever fires immediately.
+// Actions of disabled rules and dated actions keep the mode Compile gives
+// them: disabled, so enabling the rule changes the replay hash and walks the
+// bucket, and scan_at_date, so the replay leaves them to the walker.
 // Production bootstrap walks set this incrementally per bucket; the
 // scheduler runs out-of-band of that flow for now.
 func AllActivePriorStates(inputs []engine.CompileInput) map[s3lifecycle.ActionKey]engine.PriorState {
@@ -105,6 +110,9 @@ func AllActivePriorStates(inputs []engine.CompileInput) map[s3lifecycle.ActionKe
 		for _, rule := range in.Rules {
 			hash := s3lifecycle.RuleHash(rule)
 			for _, kind := range s3lifecycle.RuleActionKinds(rule) {
+				if rule.Status != s3lifecycle.StatusEnabled || kind == s3lifecycle.ActionKindExpirationDate {
+					continue
+				}
 				key := s3lifecycle.ActionKey{Bucket: in.Bucket, RuleHash: hash, ActionKind: kind}
 				prior[key] = engine.PriorState{
 					BootstrapComplete: true,

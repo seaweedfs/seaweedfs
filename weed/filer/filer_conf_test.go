@@ -234,6 +234,7 @@ func TestClonePathConf(t *testing.T) {
 		Worm:                     proto.Bool(true),
 		WormGracePeriodSeconds:   3600,
 		WormRetentionTimeSeconds: 86400,
+		FilerCopies:              proto.Uint32(2),
 	}
 
 	clone := ClonePathConf(src)
@@ -955,4 +956,17 @@ func TestClearReadOnlyWithoutQuota_UnlocksPastAFailedBucket(t *testing.T) {
 	require.NoError(t, fc.LoadFromBytes([]byte(readFilerConfText(fake))))
 	assert.True(t, fc.MatchStorageRule("/buckets/a/").ReadOnly)
 	assert.False(t, fc.MatchStorageRule("/buckets/b/").ReadOnly)
+}
+
+func TestFilerCopiesInheritance(t *testing.T) {
+	fc := NewFilerConf()
+	fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/", FilerCopies: proto.Uint32(2)})
+	fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/inherits/", Ttl: "1d"})
+	fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/tmp/", FilerCopies: proto.Uint32(0)})
+	assert.Nil(t, fc.MatchStorageRule("/buckets/other/x").FilerCopies)
+	assert.Equal(t, uint32(2), fc.MatchStorageRule("/buckets/b/x").GetFilerCopies())
+	assert.Equal(t, uint32(2), fc.MatchStorageRule("/buckets/b/inherits/x").GetFilerCopies())
+	none := fc.MatchStorageRule("/buckets/b/tmp/x").FilerCopies
+	assert.NotNil(t, none)
+	assert.Zero(t, *none)
 }

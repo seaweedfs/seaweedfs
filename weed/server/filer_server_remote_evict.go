@@ -29,6 +29,9 @@ const (
 // When vids is set, only entries holding chunks on those volumes count toward
 // the freed bytes, and entries contributing nothing are left untouched.
 func (fs *FilerServer) uncacheRemoteEntry(ctx context.Context, fullPath util.FullPath, minCacheAge time.Duration, vids map[uint32]struct{}) (freedBytes int64, err error) {
+	if fs.ownedElsewhere(fullPath) {
+		return 0, nil
+	}
 	// With its ancestors: a rename above would move the entry it listed, with
 	// the chunks queued for deletion here.
 	unlock, _ := fs.lockEntryWrite("uncacheRemoteEntry", fullPath)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strings"
 	"testing"
 	"time"
 
@@ -793,5 +794,22 @@ func TestRetriedFetchChunkDataNotFoundEverywhere(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path, http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+
+	if _, _, rc, err := DownloadFile(server.URL+"/3,01637037d6", ""); err == nil || !strings.Contains(err.Error(), "301") {
+		CloseResponse(rc)
+		t.Errorf("DownloadFile: got %v, want the 301", err)
+	}
+	if _, retryable, err := GetAuthenticated(context.Background(), server.URL+"/3,01637037d6", ""); err == nil || !strings.Contains(err.Error(), "301") || !retryable {
+		t.Errorf("GetAuthenticated: got %v retryable %v, want a retryable 301", err, retryable)
 	}
 }

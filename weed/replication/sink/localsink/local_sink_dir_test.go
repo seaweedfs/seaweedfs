@@ -69,7 +69,9 @@ func TestLocalSinkDoesNotFollowSymlinksOutOfDir(t *testing.T) {
 	}
 	sink := &LocalSink{}
 	sink.initialize(dir, false)
-	sink.SetSourceFiler(&source.FilerSource{})
+	// the source has folders where the backup has links, and none where they point
+	folder := &filer_pb.Entry{IsDirectory: true}
+	sink.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{byPath: map[string]*filer_pb.Entry{"/src/link": folder, "/src/inner": folder}}))
 
 	entry := &filer_pb.Entry{
 		Name:       "marker.txt",
@@ -119,7 +121,8 @@ func TestLocalSinkFollowsAbsoluteSymlinksInsideDir(t *testing.T) {
 	}
 	sink := &LocalSink{}
 	sink.initialize(dir, false)
-	sink.SetSourceFiler(&source.FilerSource{})
+	// the source has a folder where the backup has a link, and none where it points
+	sink.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{byPath: map[string]*filer_pb.Entry{"/src/abs": {IsDirectory: true}}}))
 
 	entry := &filer_pb.Entry{
 		Name:       "marker.txt",
@@ -142,5 +145,43 @@ func TestLocalSinkFollowsAbsoluteSymlinksInsideDir(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "abs")); err != nil {
 		t.Fatalf("symlink itself removed: %v", err)
+	}
+}
+
+func TestLocalSinkWritesFileOverEmptiedFolder(t *testing.T) {
+	sink := &LocalSink{}
+	sink.initialize(t.TempDir(), false)
+	sink.SetSourceFiler(&source.FilerSource{})
+	file := func() *filer_pb.Entry {
+		return &filer_pb.Entry{Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4}}
+	}
+	key := func(path ...string) string {
+		return filepath.Join(append([]string{sink.Dir}, path...)...)
+	}
+	for _, name := range []string{key("d", "a"), key("d", "sub", "b"), key("kept", "c")} {
+		if err := sink.CreateEntry(name, file(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the files of d moved away one by one
+	for _, name := range []string{key("d", "a"), key("d", "sub", "b")} {
+		if err := sink.DeleteEntry(name, false, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := sink.CreateEntry(key("d"), file(), nil); err != nil {
+		t.Fatalf("write a file over the emptied folder: %v", err)
+	}
+	if info, err := os.Stat(key("d")); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("d: %v, %v, want a file", info, err)
+	}
+
+	// a folder that still holds a file is left alone
+	if err := sink.CreateEntry(key("kept"), file(), nil); err == nil {
+		t.Fatal("wrote a file over a folder that holds a file")
+	}
+	if _, err := os.Stat(key("kept", "c")); err != nil {
+		t.Fatalf("kept/c: %v", err)
 	}
 }

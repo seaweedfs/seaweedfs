@@ -20,7 +20,7 @@ import (
 // the write, so the shared record is gone exactly when replaced was the last
 // link, whatever link count replaced carried when it was read.
 func (f *Filer) hardLinkStillHeld(ctx context.Context, replaced, replacement *Entry) bool {
-	return replacesHardLink(replaced, replacement) && !f.hardLinkIsOrphaned(ctx, replaced.HardLinkId)
+	return replacesHardLink(replaced, replacement) && !f.hardLinkIsOrphaned(ctx, replaced)
 }
 
 // replacesHardLink reports whether replacement unlinks a hard-linked
@@ -45,7 +45,7 @@ func (f *Filer) KeepHardLinkedChunks(ctx context.Context, replaced, replacement 
 	if len(garbage) == 0 || !replacesHardLink(replaced, replacement) {
 		return garbage
 	}
-	value, err := f.Store.KvGet(ctx, replaced.HardLinkId)
+	value, err := f.Store.KvGet(WithKvPath(ctx, replaced.FullPath), replaced.HardLinkId)
 	if errors.Is(err, ErrKvNotFound) {
 		return garbage
 	}

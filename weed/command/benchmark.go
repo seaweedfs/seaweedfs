@@ -322,7 +322,7 @@ func readFiles(fileIdLineChan chan string, s *stat) {
 		}
 		var bytes []byte
 		for _, url := range urls {
-			bytes, _, err = util_http.Get(url)
+			bytes, _, err = util_http.GetAuthenticated(context.Background(), url, readJwt(fid))
 			if err == nil {
 				break
 			}

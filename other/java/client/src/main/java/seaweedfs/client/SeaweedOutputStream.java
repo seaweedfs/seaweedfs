@@ -46,7 +46,7 @@ public class SeaweedOutputStream extends OutputStream {
 
         this.filerClient = filerClient;
         this.replication = replication;
-        this.path = path;
+        this.path = pathOf(path);
         this.position = position;
         this.closed = false;
         this.lastError = null;
@@ -89,6 +89,25 @@ public class SeaweedOutputStream extends OutputStream {
     }
 
     /**
+     * Lets the file and its data expire this many seconds after the file was created. Set it before the first write.
+     * A file that replaces an older one keeps the older one's creation time, and the ttl counts from it.
+     */
+    public synchronized void setTtlSec(int ttlSec) {
+        if (ttlSec < 0) {
+            throw new IllegalArgumentException("negative ttl " + ttlSec + " for " + path);
+        }
+        synchronized (entry) {
+            if (ttlSec == entry.getAttributes().getTtlSec()) {
+                return;
+            }
+            if (position > 0 || (buffer != null && buffer.position() > 0) || entry.getChunksCount() > 0) {
+                throw new IllegalStateException("the ttl of " + path + " can only be set before its first write");
+            }
+            entry.getAttributesBuilder().setTtlSec(ttlSec);
+        }
+    }
+
+    /**
      * Get the current position in the output stream.
      * This returns the total position including both flushed and buffered data.
      * 
@@ -104,16 +123,19 @@ public class SeaweedOutputStream extends OutputStream {
         return position + buffer.position();
     }
 
-    public static String getParentDirectory(String path) {
-        int protoIndex = path.indexOf("://");
-        if (protoIndex >= 0) {
-            int pathStart = path.indexOf("/", protoIndex + 3);
-            if (pathStart < 0) {
-                // No path segment; treat as root (e.g., "seaweedfs://host")
-                return "/";
-            }
-            path = path.substring(pathStart);
+    // The path of a location such as "seaweedfs://host:port/dir/file", which is how Hadoop names a file.
+    private static String pathOf(String location) {
+        int protoIndex = location.indexOf("://");
+        if (protoIndex < 0 || location.startsWith("/")) {
+            return location;
         }
+        int pathStart = location.indexOf("/", protoIndex + 3);
+        // No path segment; treat as root (e.g., "seaweedfs://host")
+        return pathStart < 0 ? "/" : location.substring(pathStart);
+    }
+
+    public static String getParentDirectory(String path) {
+        path = pathOf(path);
         if (path.equals("/")) {
             return path;
         }
@@ -141,7 +163,7 @@ public class SeaweedOutputStream extends OutputStream {
             attrBuilder.setFileSize(offset);
             entry.setAttributes(attrBuilder);
 
-            SeaweedWrite.writeMeta(filerClient, getParentDirectory(path), entry);
+            SeaweedWrite.writeMeta(replication, collection, filerClient, getParentDirectory(path), entry);
         } catch (Exception ex) {
             throw new IOException(ex);
         }

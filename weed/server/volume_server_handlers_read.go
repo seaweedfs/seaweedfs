@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/images"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -113,8 +114,15 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 	location := fmt.Sprintf("%s:%d", vs.store.Ip, vs.store.Port)
 	for _, loc := range lookupResult.Locations {
 		if !strings.Contains(loc.Url, location) {
-			rawURL, _ := util_http.NormalizeUrl(loc.Url)
-			targetUrl, _ = url.Parse(rawURL)
+			rawURL, err := util_http.NormalizeUrl(loc.Url)
+			if err != nil {
+				continue
+			}
+			parsedURL, err := url.Parse(rawURL)
+			if err != nil || parsedURL.Host == "" {
+				continue
+			}
+			targetUrl = parsedURL
 			break
 		}
 	}
@@ -462,6 +470,11 @@ func (vs *VolumeServer) tryHandleChunkedFile(n *needle.Needle, fileName string, 
 
 	chunkedFileReader := operation.NewChunkedFileReader(chunkManifest.Chunks, vs.GetMaster(context.Background()), vs.grpcDialOption)
 	defer chunkedFileReader.Close()
+	// The request was authorized for the manifest; its chunks are read with
+	// this server's own token for each.
+	chunkedFileReader.ReadJwt = func(fileId string) string {
+		return string(security.GenJwtForVolumeServer(vs.guard.ReadSigningKey(), vs.guard.ReadExpiresAfterSec(), baseFid(fileId)))
+	}
 
 	rs := conditionallyCropImages(chunkedFileReader, ext, r)
 	rs = conditionallyResizeImages(rs, ext, r)

@@ -43,6 +43,11 @@ func TestParseConfluentEnvelope(t *testing.T) {
 			expectOK: false,
 		},
 		{
+			name:     "a LongSerializer 42, whose schema ID would be 0",
+			input:    []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a},
+			expectOK: false,
+		},
+		{
 			name:         "minimal valid message",
 			input:        []byte{0x00, 0x00, 0x00, 0x00, 0x01}, // schema ID 1, empty payload
 			expectOK:     true,

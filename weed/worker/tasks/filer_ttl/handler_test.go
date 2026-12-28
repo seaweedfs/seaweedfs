@@ -439,6 +439,20 @@ func TestTTLRulesOwnerAndOutermost(t *testing.T) {
 	}
 }
 
+// The fast path leaves empty objects alone under ObjectSizeGreaterThan 0.
+func TestLifecycleExpiresSizeGreaterThanZero(t *testing.T) {
+	l := &lifecycleBuckets{dir: "/buckets/", rules: map[string][]*s3lifecycle.Rule{
+		"cam": {{ExpirationDays: 1, FilterSizeGreaterThanZero: true}},
+	}}
+	for size, want := range map[uint64]bool{0: false, 1: true} {
+		entry := &filer.Entry{FullPath: "/buckets/cam/k", Attr: filer.Attr{FileSize: size, TtlSec: secondsPerDay},
+			Extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}}
+		if got := l.expires(entry); got != want {
+			t.Fatalf("size=%d: got %v, want %v", size, got, want)
+		}
+	}
+}
+
 func TestLifecycleSignatureTellsRuleListsApart(t *testing.T) {
 	signature := func(rules ...*s3lifecycle.Rule) int64 {
 		l := &lifecycleBuckets{dir: "/buckets/", rules: map[string][]*s3lifecycle.Rule{"cam": rules}}

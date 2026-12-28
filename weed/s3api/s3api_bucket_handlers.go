@@ -1372,6 +1372,16 @@ func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
 		// S3 gives a rule without an ID one of its own
 		ids[rule.ID] = rule.ID != ""
 
+		// all but one of several predicates would be ignored
+		sizeGT, sizeLT, hasSizeLT := rule.Filter.SizeRange()
+		if !rule.Filter.Single() || sizeGT < 0 || hasSizeLT && sizeLT <= sizeGT {
+			return s3err.ErrMalformedXML
+		}
+		// S3 takes the rule's Prefix or a Filter; a filter prefix would replace it
+		if rule.Prefix.Val() != "" && !rule.Filter.Empty() {
+			return s3err.ErrMalformedXML
+		}
+
 		expiration, noncurrent, abort := rule.Expiration, rule.NoncurrentVersionExpiration, rule.AbortIncompleteMultipartUpload
 		if !expiration.Set() && !noncurrent.Set() && !abort.Set() && !rule.Transition.Set() && !rule.NoncurrentVersionTransition.Set() {
 			return s3err.ErrInvalidRequest

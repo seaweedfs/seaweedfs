@@ -15,10 +15,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 
@@ -130,8 +132,8 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	defer CloseResponse(response)
 	progress.answer()
 
-	if response.StatusCode >= 400 {
-		retryable := response.StatusCode >= 500
+	if response.StatusCode >= http.StatusMultipleChoices {
+		retryable := response.StatusCode >= 500 || response.StatusCode < 400
 		if response.StatusCode == http.StatusNotFound {
 			// same text as before; errors.Is(err, ErrNotFound) now holds, as
 			// it does on the unencrypted read paths
@@ -315,8 +317,8 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		}
 	}
 
-	// the body of an error status is not the file
-	if response.StatusCode >= http.StatusBadRequest {
+	// the body of an error status, or of a redirect the client did not follow, is not the file
+	if response.StatusCode >= http.StatusMultipleChoices {
 		CloseResponse(response)
 		if response.StatusCode == http.StatusNotFound {
 			return "", nil, nil, fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)
@@ -325,12 +327,10 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 	}
 
 	header = response.Header
-	contentDisposition := response.Header["Content-Disposition"]
-	if len(contentDisposition) > 0 {
-		idx := strings.Index(contentDisposition[0], "filename=")
-		if idx != -1 {
-			filename = contentDisposition[0][idx+len("filename="):]
-			filename = strings.Trim(filename, "\"")
+	if _, params, err := mime.ParseMediaType(header.Get("Content-Disposition")); err == nil {
+		name := params["filename"]
+		if name != "." && name != ".." && utf8.ValidString(name) && !strings.ContainsAny(name, "/\\\x00\r\n") {
+			filename = name
 		}
 	}
 	resp = response

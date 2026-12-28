@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -102,7 +103,11 @@ func runCopy(cmd *Command, args []string) bool {
 
 	copyOptions.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
-	masters, collection, replication, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
+	if err := checkIncludePattern(*copyOptions.include); err != nil {
+		fmt.Fprintf(os.Stderr, "filer.copy: %v\n", err)
+		return false
+	}
+	masters, dirBuckets, filerGroup, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
 	if err != nil {
 		fmt.Printf("read from filer %s: %v\n", filerAddress, err)
 		return false
@@ -115,20 +120,19 @@ func runCopy(cmd *Command, args []string) bool {
 		restPath := urlPath[len(dirBuckets)+1:]
 		if strings.Index(restPath, "/") > 0 {
 			expectedBucket := restPath[:strings.Index(restPath, "/")]
-			if *copyOptions.collection == "" {
-				*copyOptions.collection = expectedBucket
-			} else if *copyOptions.collection != expectedBucket {
-				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedBucket, *copyOptions.collection)
+			expectedCollection := expectedBucket
+			if filerGroup != "" {
+				expectedCollection = fmt.Sprintf("%s_%s", filerGroup, expectedBucket)
+			}
+			if c := *copyOptions.collection; c != "" && c != expectedCollection && c != expectedBucket {
+				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedCollection, *copyOptions.collection)
+				SetCommandExitStatus(1)
 				return true
 			}
 		}
 	}
-	if *copyOptions.collection == "" {
-		*copyOptions.collection = collection
-	}
-	if *copyOptions.replication == "" {
-		*copyOptions.replication = replication
-	}
+	// A collection or replication left empty is the filer's to pick, by the
+	// path's rule and then its own defaults.
 	if *copyOptions.maxMB == 0 {
 		*copyOptions.maxMB = int(maxMB)
 	}
@@ -190,14 +194,14 @@ func runCopy(cmd *Command, args []string) bool {
 	return true
 }
 
-func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, collection, replication string, dirBuckets string, maxMB uint32, cipher bool, digest string, err error) {
+func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, dirBuckets, filerGroup string, maxMB uint32, cipher bool, digest string, err error) {
 	err = pb.WithGrpcFilerClient(false, 0, filerGrpcAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return fmt.Errorf("get filer %s configuration: %v", filerGrpcAddress, err)
 		}
-		masters, collection, replication, maxMB = resp.Masters, resp.Collection, resp.Replication, resp.MaxMb
-		dirBuckets = resp.DirBuckets
+		masters, maxMB = resp.Masters, resp.MaxMb
+		dirBuckets, filerGroup = resp.DirBuckets, resp.FilerGroup
 		cipher = resp.Cipher
 		digest = resp.Digest
 		return nil
@@ -354,9 +358,12 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 
 	var chunks []*filer_pb.FileChunk
 
+	if task.fileMode.IsRegular() {
+		mimeType = detectMimeType(f)
+	}
+
 	if task.fileMode&os.ModeDir == 0 && task.fileSize > 0 {
 
-		mimeType = detectMimeType(f)
 		data, err := io.ReadAll(f)
 		if err != nil {
 			return err
@@ -375,7 +382,7 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 				Collection:  *worker.options.collection,
 				TtlSec:      worker.options.ttlSec,
 				DiskType:    *worker.options.diskType,
-				Path:        task.destinationUrlPath,
+				Path:        task.destinationUrlPath + fileName,
 			},
 			&operation.UploadOption{
 				Filename:          fileName,
@@ -498,7 +505,10 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		return uploadError
 	}
 
-	manifestedChunks, manifestErr := manifestizeCopyChunks(worker.saveDataAsChunk, worker.deleteChunks, chunks)
+	saveManifest := func(reader io.Reader, _ string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+		return worker.saveDataAsChunk(reader, task.destinationUrlPath+fileName, offset, tsNs, size)
+	}
+	manifestedChunks, manifestErr := manifestizeCopyChunks(saveManifest, worker.deleteChunks, chunks)
 	if manifestErr != nil {
 		return fmt.Errorf("create manifest: %w", manifestErr)
 	}
@@ -568,7 +578,12 @@ func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks 
 	return manifested, nil
 }
 
+// detectMimeType goes by the file name, as the filer does for a file stored
+// without a type, and looks at the content when the name says nothing.
 func detectMimeType(f *os.File) string {
+	if byName := mime.TypeByExtension(filepath.Ext(f.Name())); byName != "" && byName != "application/octet-stream" {
+		return byName
+	}
 	head := make([]byte, 512)
 	f.Seek(0, io.SeekStart)
 	n, err := f.Read(head)
@@ -587,7 +602,7 @@ func detectMimeType(f *os.File) string {
 	return mimeType
 }
 
-func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
+func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, filePath string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
 	uploader, uploaderErr := operation.NewUploader()
 	if uploaderErr != nil {
 		return nil, fmt.Errorf("upload data: %w", uploaderErr)
@@ -601,10 +616,9 @@ func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, off
 			Collection:  *worker.options.collection,
 			TtlSec:      worker.options.ttlSec,
 			DiskType:    *worker.options.diskType,
-			Path:        name,
+			Path:        filePath,
 		},
 		&operation.UploadOption{
-			Filename:          name,
 			WantMd5:           true,
 			Cipher:            worker.options.cipher,
 			IsInputCompressed: false,

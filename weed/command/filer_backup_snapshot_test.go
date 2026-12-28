@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 )
@@ -154,6 +156,16 @@ type liveTreeKvFiler struct {
 	kvFilerServer
 	tree   snapshotListFiler
 	walked atomic.Int32
+	events []*filer_pb.SubscribeMetadataResponse // sent to a subscription, which then ends
+}
+
+func (f *liveTreeKvFiler) SubscribeMetadata(_ *filer_pb.SubscribeMetadataRequest, stream grpc.ServerStreamingServer[filer_pb.SubscribeMetadataResponse]) error {
+	for _, event := range f.events {
+		if err := stream.Send(event); err != nil {
+			return err
+		}
+	}
+	return errors.New("end of events")
 }
 
 func (f *liveTreeKvFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
@@ -234,5 +246,46 @@ func TestFilerBackup_CheckpointSkipsWalk(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(destination, "live")); !os.IsNotExist(err) {
 		t.Fatalf("resumed backup seeded the destination: %v", err)
+	}
+}
+
+// Only the client holds the key of an SSE-C object, so it is skipped and the
+// backup goes on.
+func TestFilerBackup_SkipsSSECObjects(t *testing.T) {
+	encrypted := &filer_pb.Entry{Name: "secret", Content: []byte("ciphertext"),
+		Extended:   map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")},
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10}}
+	plain := &filer_pb.Entry{Name: "z.txt", Content: []byte("plain"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}}
+	for _, inWalk := range []bool{true, false} {
+		t.Run(fmt.Sprintf("in the first walk=%t", inWalk), func(t *testing.T) {
+			fake, _, dial, destination, options := startLiveTreeBackup(t)
+			lastTsNs := time.Now().UnixNano()
+			if inWalk {
+				fake.tree.dirs["/live"] = []*filer_pb.Entry{encrypted, plain}
+			} else {
+				fake.tree.dirs["/live"] = nil
+				for _, entry := range []*filer_pb.Entry{encrypted, plain} {
+					lastTsNs++
+					fake.events = append(fake.events, &filer_pb.SubscribeMetadataResponse{Directory: "/live", TsNs: lastTsNs,
+						EventNotification: &filer_pb.EventNotification{NewEntry: entry, NewParentPath: "/live"}})
+				}
+			}
+
+			resumeTsNs, err := doFilerBackup(dial, &options, nil, nil, nil, 1, 1, 0)
+			if err == nil || !strings.Contains(err.Error(), "end of events") {
+				t.Fatalf("doFilerBackup = %v, want it to reach the end of the events", err)
+			}
+			if _, err := os.Stat(filepath.Join(destination, "live", "z.txt")); err != nil {
+				t.Errorf("the file after the SSE-C object is not backed up: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(destination, "live", "secret")); !os.IsNotExist(err) {
+				t.Errorf("the SSE-C object was written: %v", err)
+			}
+			// the newest event is replayed after a restart
+			if !inWalk && resumeTsNs < lastTsNs-1 {
+				t.Errorf("resume position %d is held before the last event %d", resumeTsNs, lastTsNs)
+			}
+		})
 	}
 }

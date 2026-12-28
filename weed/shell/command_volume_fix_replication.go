@@ -180,6 +180,9 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 			}
 		}
 		underReplicatedVolumeIdsCount = len(underReplicatedVolumeIds)
+		if underReplicatedVolumeIdsCount > 0 {
+			reportMaintenanceServers(writer, topologyInfo)
+		}
 
 		if !commandEnv.isLocked() {
 			return fmt.Errorf("lock is lost")
@@ -246,8 +249,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 		// loop forever, e.g. when no destination can accept a replica; stop
 		// instead. Deletions count as progress since they free up slots.
 		if underReplicatedVolumeIdsCount > 0 && len(fixedVolumeReplicas) == 0 && deletedVolumeReplicas.Load() == 0 {
-			fmt.Fprintf(writer, "no progress made on %d under replicated volumes, stopping; free up capacity or adjust replica placement, then re-run\n", underReplicatedVolumeIdsCount)
-			break
+			return fmt.Errorf("no progress made on %d under replicated volumes, stopping; free up capacity or adjust replica placement, then re-run", underReplicatedVolumeIdsCount)
 		}
 	}
 	return nil

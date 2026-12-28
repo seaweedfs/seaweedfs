@@ -5,7 +5,30 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 )
+
+// useNodeIdsUnsafe names the servers of a task by their node ids, as the disks
+// are. A task restored before the topology was known has their addresses.
+func (at *ActiveTopology) useNodeIdsUnsafe(task *taskState) {
+	nodeIds := make(map[string]string, len(at.nodes))
+	for nodeId, node := range at.nodes {
+		nodeIds[pb.NewServerAddressFromDataNode(node.nodeInfo).ToHttpAddress()] = nodeId
+	}
+	for nodeId := range at.nodes {
+		nodeIds[nodeId] = nodeId
+	}
+	for i := range task.Sources {
+		if nodeId, found := nodeIds[task.Sources[i].SourceServer]; found {
+			task.Sources[i].SourceServer = nodeId
+		}
+	}
+	for i := range task.Destinations {
+		if nodeId, found := nodeIds[task.Destinations[i].TargetServer]; found {
+			task.Destinations[i].TargetServer = nodeId
+		}
+	}
+}
 
 // AssignTask moves a task from pending to assigned and reserves capacity
 func (at *ActiveTopology) AssignTask(taskID string) error {
@@ -16,6 +39,7 @@ func (at *ActiveTopology) AssignTask(taskID string) error {
 	if !exists {
 		return fmt.Errorf("pending task %s not found", taskID)
 	}
+	at.useNodeIdsUnsafe(task)
 
 	// Skip capacity check if topology hasn't been populated yet
 	if len(at.disks) == 0 {
@@ -273,16 +297,16 @@ func (at *ActiveTopology) HasAnyTask(volumeID uint32) bool {
 }
 
 // GetTaskServerAdjustments returns per-server volume count adjustments for
-// pending and assigned tasks of the given type. For each task, source servers
-// are decremented and destination servers are incremented, reflecting the
-// projected volume distribution once in-flight tasks complete.
-func (at *ActiveTopology) GetTaskServerAdjustments(taskType TaskType) map[string]int {
+// pending and assigned tasks of the given type on the given volumes. For each
+// task, source servers are decremented and destination servers are incremented,
+// reflecting the projected volume distribution once in-flight tasks complete.
+func (at *ActiveTopology) GetTaskServerAdjustments(taskType TaskType, volumeIDs map[uint32]bool) map[string]int {
 	at.mutex.RLock()
 	defer at.mutex.RUnlock()
 
 	adjustments := make(map[string]int)
 	for _, task := range at.pendingTasks {
-		if task.TaskType != taskType {
+		if task.TaskType != taskType || !volumeIDs[task.VolumeID] {
 			continue
 		}
 		for _, src := range task.Sources {
@@ -293,7 +317,7 @@ func (at *ActiveTopology) GetTaskServerAdjustments(taskType TaskType) map[string
 		}
 	}
 	for _, task := range at.assignedTasks {
-		if task.TaskType != taskType {
+		if task.TaskType != taskType || !volumeIDs[task.VolumeID] {
 			continue
 		}
 		for _, src := range task.Sources {

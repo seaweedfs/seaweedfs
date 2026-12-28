@@ -38,12 +38,26 @@ public class SeaweedHadoopInputStream extends FSInputStream {
 
     @Override
     public int read() throws IOException {
-        return seaweedInputStream.read();
+        int value = seaweedInputStream.read();
+        if (value >= 0) {
+            countRead(1);
+        }
+        return value;
     }
 
     @Override
     public int read(final byte[] b, final int off, final int len) throws IOException {
-        return seaweedInputStream.read(b, off, len);
+        int count = seaweedInputStream.read(b, off, len);
+        if (count > 0) {
+            countRead(count);
+        }
+        return count;
+    }
+
+    private void countRead(int count) {
+        if (statistics != null) {
+            statistics.incrementBytesRead(count);
+        }
     }
 
     /**

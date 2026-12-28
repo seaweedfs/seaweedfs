@@ -92,32 +92,6 @@ func TestParseOperations(t *testing.T) {
 	}
 }
 
-func TestExtractMetadataVersion(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected int
-	}{
-		{"v1.metadata.json", 1},
-		{"v5.metadata.json", 5},
-		{"v100.metadata.json", 100},
-		{"v0.metadata.json", 0},
-		{"invalid.metadata.json", 0},
-		{"metadata.json", 0},
-		{"", 0},
-		{"v.metadata.json", 0},
-		{"v7-1709766000.metadata.json", 7},
-		{"v42-abc123.metadata.json", 42},
-		{"v5-.metadata.json", 5},
-	}
-
-	for _, tc := range tests {
-		result := extractMetadataVersion(tc.input)
-		if result != tc.expected {
-			t.Errorf("extractMetadataVersion(%q) = %d, want %d", tc.input, result, tc.expected)
-		}
-	}
-}
-
 func TestNeedsMaintenanceNoSnapshots(t *testing.T) {
 	config := Config{
 		SnapshotRetentionMs: hoursToMs(24),

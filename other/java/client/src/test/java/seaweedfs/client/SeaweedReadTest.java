@@ -1,11 +1,16 @@
 package seaweedfs.client;
 
+import com.google.protobuf.ByteString;
+import io.grpc.Server;
+import io.grpc.ServerBuilder;
+import io.grpc.stub.StreamObserver;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 
@@ -16,10 +21,6 @@ public class SeaweedReadTest {
     @Test
     public void testReadChunkShorterThanViewFailsCleanly() throws IOException {
         String fileId = "7,readchunkshort01";
-        SeaweedRead.volumeIdCache.setLocations("7",
-                FilerProto.Locations.newBuilder()
-                        .addLocations(FilerProto.Location.newBuilder().setUrl("localhost:0").build())
-                        .build());
         // seed the chunk cache with an empty body so the fetch is skipped
         SeaweedRead.chunkCache.setChunk(fileId, new byte[0]);
 
@@ -34,6 +35,83 @@ public class SeaweedReadTest {
             Assert.assertTrue(e.getMessage(), e.getMessage().contains(fileId));
             Assert.assertTrue(e.getMessage(), e.getMessage().contains("[0,175)"));
         }
+    }
+
+    // The caller's buffer is larger than the content and holds other bytes.
+    @Test
+    public void testReadInlineContent() throws Exception {
+        FilerProto.Entry entry = FilerProto.Entry.newBuilder()
+                .setContent(ByteString.copyFromUtf8("content"))
+                .setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(7))
+                .build();
+        Assert.assertEquals("content", readAll(entry));
+
+        // extended past its content
+        entry = entry.toBuilder().setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(10)).build();
+        Assert.assertEquals("content\0\0\0", readAll(entry));
+    }
+
+    @Test
+    public void testReadHolesAsZeros() throws Exception {
+        SeaweedRead.chunkCache.setChunk("7,readholes01", "data".getBytes());
+        Assert.assertEquals("\0\0data\0\0\0", readAll(FilerProto.Entry.newBuilder()
+                .addChunks(FilerProto.FileChunk.newBuilder().setFileId("7,readholes01").setOffset(2).setSize(4))
+                .setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(9))
+                .build()));
+    }
+
+    // The filer fetches a remote file and answers with its chunks, named by fid only.
+    @Test
+    public void testReadRemoteFile() throws Exception {
+        SeaweedRead.chunkCache.setChunk("7,100000002", "remote data".getBytes());
+        Assert.assertEquals("remote data", readAll(FilerProto.Entry.newBuilder()
+                .setRemoteEntry(FilerProto.RemoteEntry.newBuilder().setRemoteSize(11))
+                .setAttributes(FilerProto.FuseAttributes.newBuilder().setFileSize(11))
+                .build()));
+    }
+
+    private static String readAll(FilerProto.Entry entry) throws Exception {
+        Server filer = ServerBuilder.forPort(0).addService(new SeaweedFilerGrpc.SeaweedFilerImplBase() {
+            @Override
+            public void getFilerConfiguration(FilerProto.GetFilerConfigurationRequest request,
+                    StreamObserver<FilerProto.GetFilerConfigurationResponse> observer) {
+                observer.onNext(FilerProto.GetFilerConfigurationResponse.getDefaultInstance());
+                observer.onCompleted();
+            }
+
+            @Override
+            public void lookupVolume(FilerProto.LookupVolumeRequest request,
+                    StreamObserver<FilerProto.LookupVolumeResponse> observer) {
+                observer.onNext(FilerProto.LookupVolumeResponse.newBuilder()
+                        .putLocationsMap("7", FilerProto.Locations.newBuilder()
+                                .addLocations(FilerProto.Location.newBuilder().setUrl("localhost:0")).build())
+                        .build());
+                observer.onCompleted();
+            }
+
+            @Override
+            public void cacheRemoteObjectToLocalCluster(FilerProto.CacheRemoteObjectToLocalClusterRequest request,
+                    StreamObserver<FilerProto.CacheRemoteObjectToLocalClusterResponse> observer) {
+                observer.onNext(FilerProto.CacheRemoteObjectToLocalClusterResponse.newBuilder()
+                        .setEntry(entry.toBuilder().addChunks(FilerProto.FileChunk.newBuilder().setSize(11)
+                                .setFid(FilerProto.FileId.newBuilder().setVolumeId(7).setFileKey(1).setCookie(2))))
+                        .build());
+                observer.onCompleted();
+            }
+        }).build().start();
+        FilerClient filerClient = new FilerClient("localhost", filer.getPort());
+        StringBuilder read = new StringBuilder();
+        try (SeaweedInputStream in = new SeaweedInputStream(filerClient, "/dir/file", entry)) {
+            byte[] buf = new byte[64];
+            Arrays.fill(buf, (byte) 'x');
+            for (int n; (n = in.read(buf)) >= 0; Arrays.fill(buf, (byte) 'x')) {
+                read.append(new String(buf, 0, n));
+            }
+        } finally {
+            filerClient.shutdown();
+            filer.shutdownNow().awaitTermination();
+        }
+        return read.toString();
     }
 
     @Test
@@ -179,6 +257,42 @@ public class SeaweedReadTest {
         }
 
     }
+
+    // Many chunks share a time: the latest counts for each byte, of equal ones the last in the list.
+    @Test
+    public void testChunksWithEqualTimes() throws IOException {
+        Random random = new Random(1);
+        for (int round = 0; round < 1000; round++) {
+            int[] expected = new int[100];
+            Arrays.fill(expected, -1);
+            List<FilerProto.FileChunk> chunks = new ArrayList<>();
+            for (int i = 0; i < 1 + random.nextInt(8); i++) {
+                int start = random.nextInt(10) * 10;
+                int size = random.nextInt(4) * 10;
+                long ts = random.nextInt(3);
+                chunks.add(FilerProto.FileChunk.newBuilder().setFileId("" + i)
+                        .setOffset(start).setSize(size).setModifiedTsNs(ts).build());
+                for (int x = start; x < Math.min(start + size, expected.length); x++) {
+                    if (expected[x] < 0 || chunks.get(expected[x]).getModifiedTsNs() <= ts) {
+                        expected[x] = i;
+                    }
+                }
+            }
+
+            int[] actual = new int[expected.length];
+            Arrays.fill(actual, -1);
+            for (SeaweedRead.VisibleInterval visible : ReadChunks.readResolvedChunks(chunks)) {
+                int i = Integer.parseInt(visible.fileId);
+                Assert.assertEquals(visible.start - chunks.get(i).getOffset(), visible.chunkOffset);
+                for (long x = visible.start; x < Math.min(visible.stop, actual.length); x++) {
+                    Assert.assertEquals("byte " + x + " is visible twice", -1, actual[(int) x]);
+                    actual[(int) x] = i;
+                }
+            }
+            Assert.assertArrayEquals("round " + round + ": " + chunks, expected, actual);
+        }
+    }
+
     private FilerProto.FileChunk randomWrite(long[] array, int start, int size, long ts) {
         for (int i=start;i<start+size;i++) {
             array[i] = ts;

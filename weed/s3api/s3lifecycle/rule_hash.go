@@ -31,6 +31,9 @@ func RuleHash(rule *Rule) [8]byte {
 		writeBytes(h, fieldTagValue, []byte(rule.FilterTags[k]))
 	}
 	writeInt64(h, fieldSizeGT, rule.FilterSizeGreaterThan)
+	if rule.FilterSizeGreaterThanZero { // only then, so other hashes stay
+		writeBool(h, fieldSizeGTZero, true)
+	}
 	writeInt64(h, fieldSizeLT, rule.FilterSizeLessThan)
 	writeInt64(h, fieldExpDays, int64(rule.ExpirationDays))
 	writeBytes(h, fieldExpDate, []byte(canonicalTime(rule.ExpirationDate)))
@@ -54,6 +57,7 @@ const (
 	fieldTagValue        byte = 0x04
 	fieldSizeGT          byte = 0x05
 	fieldSizeLT          byte = 0x06
+	fieldSizeGTZero      byte = 0x07
 	fieldExpDays         byte = 0x10
 	fieldExpDate         byte = 0x11
 	fieldExpDeleteMarker byte = 0x12

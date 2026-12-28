@@ -1,8 +1,12 @@
 package protocol
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -70,6 +74,7 @@ type OffsetFetchRequest struct {
 	GroupID         string
 	GroupInstanceID string // Optional static membership ID
 	Topics          []OffsetFetchTopic
+	AllTopics       bool // topics is null: every partition with a committed offset
 	RequireStable   bool // Only fetch stable offsets
 }
 
@@ -107,12 +112,13 @@ func (h *Handler) handleOffsetCommit(correlationID uint32, apiVersion uint16, re
 	// Parse OffsetCommit request
 	req, err := h.parseOffsetCommitRequest(requestBody, apiVersion)
 	if err != nil {
-		return h.buildOffsetCommitErrorResponse(correlationID, ErrorCodeInvalidCommitOffsetSize, apiVersion), nil
+		// no partition is known to carry an error code, and a reply that names none reads as success
+		return nil, fmt.Errorf("%w: parse OffsetCommit v%d: %v", errCloseConnection, apiVersion, err)
 	}
 
 	// Validate request
-	if req.GroupID == "" || req.MemberID == "" {
-		return h.buildOffsetCommitErrorResponse(correlationID, ErrorCodeInvalidGroupID, apiVersion), nil
+	if req.GroupID == "" {
+		return h.buildOffsetCommitErrorResponse(req, ErrorCodeInvalidGroupID, apiVersion), nil
 	}
 
 	// Get or create consumer group
@@ -126,14 +132,20 @@ func (h *Handler) handleOffsetCommit(correlationID uint32, apiVersion uint16, re
 	// Update group's last activity
 	group.LastActivity = time.Now()
 
-	// Check generation compatibility
-	// Allow commits for empty groups (no active members) to support simple consumers
-	// that commit offsets without formal group membership
-	groupIsEmpty := len(group.Members) == 0
-	generationMatches := groupIsEmpty || (req.GenerationID == group.Generation)
+	glog.V(3).Infof("[OFFSET_COMMIT] Group check: id=%s member=%s reqGen=%d groupGen=%d members=%d",
+		req.GroupID, req.MemberID, req.GenerationID, group.Generation, len(group.Members))
 
-	glog.V(3).Infof("[OFFSET_COMMIT] Group check: id=%s reqGen=%d groupGen=%d members=%d empty=%v matches=%v",
-		req.GroupID, req.GenerationID, group.Generation, len(group.Members), groupIsEmpty, generationMatches)
+	// While a group has members only they commit, at its current generation. A group without members
+	// takes any commit: from an admin client or a consumer that assigns its partitions itself, which
+	// name no member, and from members the gateway has forgotten over a restart
+	if len(group.Members) > 0 {
+		if group.Members[req.MemberID] == nil {
+			return h.buildOffsetCommitErrorResponse(req, ErrorCodeUnknownMemberID, apiVersion), nil
+		}
+		if req.GenerationID != group.Generation {
+			return h.buildOffsetCommitErrorResponse(req, ErrorCodeIllegalGeneration, apiVersion), nil
+		}
+	}
 
 	// Process offset commits
 	resp := OffsetCommitResponse{
@@ -157,33 +169,19 @@ func (h *Handler) handleOffsetCommit(correlationID uint32, apiVersion uint16, re
 				ConsumerGroupInstance: req.GroupInstanceID,
 			}
 
-			// Commit offset synchronously for immediate consistency
+			// The offset is stored before it counts: one kept in memory alone is lost with the
+			// gateway, so the client is asked to commit again
 			var errCode int16 = ErrorCodeNone
-			if generationMatches {
-				// Store in in-memory map for immediate response
-				// This is the primary committed offset position for consumers
-				if err := h.commitOffset(group, t.Name, p.Index, p.Offset, p.Metadata); err != nil {
-					errCode = ErrorCodeOffsetMetadataTooLarge
-					glog.V(2).Infof("[OFFSET_COMMIT] Failed to commit offset: group=%s topic=%s partition=%d offset=%d err=%v",
-						req.GroupID, t.Name, p.Index, p.Offset, err)
-				} else {
-					// Also persist to SMQ storage for durability across broker restarts
-					// This is done synchronously to ensure offset is not lost
-					if err := h.commitOffsetToSMQ(key, p.Offset, p.Metadata); err != nil {
-						// Log the error but don't fail the commit
-						// In-memory commit is the source of truth for active consumers
-						// SMQ persistence is best-effort for crash recovery
-						glog.V(3).Infof("[OFFSET_COMMIT] SMQ persist failed (non-fatal): group=%s topic=%s partition=%d offset=%d err=%v",
-							req.GroupID, t.Name, p.Index, p.Offset, err)
-					}
-					glog.V(3).Infof("[OFFSET_COMMIT] Committed: group=%s topic=%s partition=%d offset=%d gen=%d",
-						req.GroupID, t.Name, p.Index, p.Offset, group.Generation)
-				}
+			if err := h.commitOffsetToSMQ(key, p.Offset, p.Metadata); err != nil {
+				errCode = ErrorCodeCoordinatorNotAvailable
+				glog.Warningf("[OFFSET_COMMIT] storing offset %d of group %s, %s[%d]: %v", p.Offset, req.GroupID, t.Name, p.Index, err)
+			} else if err := h.commitOffset(group, t.Name, p.Index, p.Offset, p.Metadata); err != nil {
+				errCode = ErrorCodeOffsetMetadataTooLarge
+				glog.V(2).Infof("[OFFSET_COMMIT] Failed to commit offset: group=%s topic=%s partition=%d offset=%d err=%v",
+					req.GroupID, t.Name, p.Index, p.Offset, err)
 			} else {
-				// Do not store commit if generation mismatch
-				errCode = 22 // IllegalGeneration
-				glog.V(2).Infof("[OFFSET_COMMIT] Rejected - generation mismatch: group=%s expected=%d got=%d members=%d",
-					req.GroupID, group.Generation, req.GenerationID, len(group.Members))
+				glog.V(3).Infof("[OFFSET_COMMIT] Committed: group=%s topic=%s partition=%d offset=%d gen=%d",
+					req.GroupID, t.Name, p.Index, p.Offset, group.Generation)
 			}
 
 			topicResp.Partitions = append(topicResp.Partitions, OffsetCommitPartitionResponse{
@@ -216,8 +214,23 @@ func (h *Handler) handleOffsetFetch(correlationID uint32, apiVersion uint16, req
 	// Kafka allows offset fetches for groups that haven't joined yet (e.g., simple consumers).
 	group := h.groupCoordinator.GetOrCreateGroup(request.GroupID)
 
+	// Listing every stored offset reads the filer for a while: do it before the group is locked,
+	// so that its heartbeats and commits do not wait
+	var stored map[TopicPartition]OffsetMetadata
+	if request.AllTopics && h.consumerOffsetStorage != nil {
+		if stored, err = h.consumerOffsetStorage.FetchAllOffsets(request.GroupID); err != nil {
+			glog.Warningf("[OFFSET_FETCH] listing the stored offsets of group %s: %v", request.GroupID, err)
+			// an empty answer would say that the group has no offsets; the client asks again
+			return h.buildOffsetFetchResponse(OffsetFetchResponse{ErrorCode: ErrorCodeOffsetLoadInProgress}, apiVersion), nil
+		}
+	}
+
 	group.Mu.RLock()
 	defer group.Mu.RUnlock()
+
+	if request.AllTopics {
+		return h.buildOffsetFetchResponse(OffsetFetchResponse{Topics: committedOffsets(group, stored)}, apiVersion), nil
+	}
 
 	glog.V(4).Infof("[OFFSET_FETCH] Request: group=%s topics=%d", request.GroupID, len(request.Topics))
 
@@ -360,11 +373,11 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 	}
 
 	// Topics array
-	var topicsCount uint32
-	if len(data) >= offset+4 {
-		topicsCount = binary.BigEndian.Uint32(data[offset : offset+4])
-		offset += 4
+	if len(data) < offset+4 {
+		return nil, fmt.Errorf("missing topics")
 	}
+	topicsCount := binary.BigEndian.Uint32(data[offset : offset+4])
+	offset += 4
 
 	topics := make([]OffsetCommitTopic, 0)
 
@@ -417,16 +430,18 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 			}
 
 			// Parse metadata (string)
+			if len(data) < offset+2 {
+				break
+			}
 			var metadata string = ""
-			if len(data) >= offset+2 {
-				metadataLength := int16(binary.BigEndian.Uint16(data[offset : offset+2]))
-				offset += 2
-				if metadataLength == -1 {
-					metadata = ""
-				} else if metadataLength >= 0 && len(data) >= offset+int(metadataLength) {
-					metadata = string(data[offset : offset+int(metadataLength)])
-					offset += int(metadataLength)
+			metadataLength := int16(binary.BigEndian.Uint16(data[offset : offset+2]))
+			offset += 2
+			if metadataLength > 0 {
+				if len(data) < offset+int(metadataLength) {
+					break
 				}
+				metadata = string(data[offset : offset+int(metadataLength)])
+				offset += int(metadataLength)
 			}
 
 			partitions = append(partitions, OffsetCommitPartition{
@@ -436,10 +451,16 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 				Metadata:    metadata,
 			})
 		}
+		if uint32(len(partitions)) != partitionsCount {
+			return nil, fmt.Errorf("topic %s ends after %d of %d partitions", topicName, len(partitions), partitionsCount)
+		}
 		topics = append(topics, OffsetCommitTopic{
 			Name:       topicName,
 			Partitions: partitions,
 		})
+	}
+	if uint32(len(topics)) != topicsCount {
+		return nil, fmt.Errorf("request ends after %d of %d topics", len(topics), topicsCount)
 	}
 
 	return &OffsetCommitRequest{
@@ -475,6 +496,10 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 	topicsCount := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
 
+	allTopics := topicsCount == math.MaxUint32 // a null array, from v2
+	if allTopics {
+		topicsCount = 0
+	}
 	topics := make([]OffsetFetchTopic, 0)
 
 	for i := uint32(0); i < topicsCount && offset < len(data); i++ {
@@ -532,8 +557,35 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 	return &OffsetFetchRequest{
 		GroupID:       groupID,
 		Topics:        topics,
+		AllTopics:     allTopics,
 		RequireStable: requireStable,
 	}, nil
+}
+
+// committedOffsets answers for every partition the group has a committed offset for. One committed
+// in memory wins over the stored one.
+func committedOffsets(group *consumer.ConsumerGroup, stored map[TopicPartition]OffsetMetadata) []OffsetFetchTopicResponse {
+	committed := make(map[TopicPartition]OffsetMetadata, len(stored))
+	maps.Copy(committed, stored)
+	for topic, partitions := range group.OffsetCommits {
+		for partition, commit := range partitions {
+			if commit.Offset >= 0 {
+				committed[TopicPartition{Topic: topic, Partition: partition}] = OffsetMetadata{Offset: commit.Offset, Metadata: commit.Metadata}
+			}
+		}
+	}
+
+	var topics []OffsetFetchTopicResponse
+	for _, tp := range slices.SortedFunc(maps.Keys(committed), func(a, b TopicPartition) int {
+		return cmp.Or(cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Partition, b.Partition))
+	}) {
+		if len(topics) == 0 || topics[len(topics)-1].Name != tp.Topic {
+			topics = append(topics, OffsetFetchTopicResponse{Name: tp.Topic})
+		}
+		topic := &topics[len(topics)-1]
+		topic.Partitions = append(topic.Partitions, OffsetFetchPartitionResponse{Index: tp.Partition, Offset: committed[tp].Offset, Metadata: committed[tp].Metadata})
+	}
+	return topics
 }
 
 func (h *Handler) commitOffset(group *consumer.ConsumerGroup, topic string, partition int32, offset int64, metadata string) error {
@@ -711,17 +763,16 @@ func (h *Handler) buildOffsetFetchResponse(response OffsetFetchResponse, apiVers
 	return result
 }
 
-func (h *Handler) buildOffsetCommitErrorResponse(correlationID uint32, errorCode int16, apiVersion uint16) []byte {
-	response := OffsetCommitResponse{
-		CorrelationID: correlationID,
-		Topics: []OffsetCommitTopicResponse{
-			{
-				Name: "",
-				Partitions: []OffsetCommitPartitionResponse{
-					{Index: 0, ErrorCode: errorCode},
-				},
-			},
-		},
+// buildOffsetCommitErrorResponse refuses every partition of the request with errorCode. Clients take
+// a partition the reply does not name as committed.
+func (h *Handler) buildOffsetCommitErrorResponse(req *OffsetCommitRequest, errorCode int16, apiVersion uint16) []byte {
+	response := OffsetCommitResponse{}
+	for _, t := range req.Topics {
+		topic := OffsetCommitTopicResponse{Name: t.Name}
+		for _, p := range t.Partitions {
+			topic.Partitions = append(topic.Partitions, OffsetCommitPartitionResponse{Index: p.Index, ErrorCode: errorCode})
+		}
+		response.Topics = append(response.Topics, topic)
 	}
 
 	return h.buildOffsetCommitResponse(response, apiVersion)

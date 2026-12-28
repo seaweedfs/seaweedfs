@@ -257,6 +257,9 @@ func init() {
 	filerS3Options.iamReadOnly = cmdFiler.Flag.Bool("s3.iam.readOnly", true, "disable IAM write operations on this server")
 	filerS3Options.portIceberg = cmdFiler.Flag.Int("s3.port.iceberg", 8181, "Iceberg REST Catalog server listen port (0 to disable)")
 	filerS3Options.portLance = cmdFiler.Flag.Int("s3.port.lance", 9101, "Lance Namespace server listen port (0 to disable)")
+	filerS3Options.icebergCredentialRole = cmdFiler.Flag.String("s3.iceberg.credentialRole", "", "IAM role ARN the Iceberg catalog assumes to vend table-scoped credentials (empty disables vending)")
+	filerS3Options.icebergCredentialDuration = cmdFiler.Flag.Int("s3.iceberg.credentialDurationSeconds", 3600, "lifetime of credentials vended by the Iceberg catalog")
+	filerS3Options.icebergCredentialMinDuration = cmdFiler.Flag.Int("s3.iceberg.credentialMinDurationSeconds", 900, "shortest session a client may ask the Iceberg catalog to vend (header X-SeaweedFS-Credential-Duration-Seconds); 1-900, other STS actions keep 900")
 	filerS3Options.region = cmdFiler.Flag.String("s3.region", "", "the region clients must sign for, e.g. eu-west-1. Signatures scoped to another region are refused with the region named in the error, and it is the region GetBucketLocation and the Iceberg and Lance catalogs report. Empty accepts any region. Falls back to S3_REGION env var.")
 	filerS3Options.externalUrl = cmdFiler.Flag.String("s3.externalUrl", "", "the external URL clients use to connect (e.g. https://api.example.com:9000). Advertised to Iceberg and Lance clients, and tried first when verifying S3 signatures behind a reverse proxy. Falls back to S3_EXTERNAL_URL env var.")
 	filerS3Options.defaultFileMode = cmdFiler.Flag.String("s3.defaultFileMode", "", "default file mode for S3 uploaded objects, e.g. 0660, 0644, 0666")
@@ -607,6 +610,7 @@ func (fo *FilerOptions) startFiler() {
 	grpcTLSOption, grpcTLSReloadOption := security.LoadServerTLS(util.GetViper(), "grpc.filer")
 	grpcOptions := append([]grpc.ServerOption{grpcTLSOption, grpcTLSReloadOption}, weed_server.FilerGrpcMetricsServerOptions()...)
 	grpcOptions = append(grpcOptions, fs.GrpcScopeServerOptions()...)
+	grpcOptions = append(grpcOptions, fs.GrpcBucketServerOptions()...)
 	grpcS := pb.NewGrpcServer(grpcOptions...)
 	filer_pb.RegisterSeaweedFilerServer(grpcS, fs)
 
@@ -716,7 +720,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, tlsConfig)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.HandOverBuckets, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
 
@@ -745,7 +749,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, nil)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.HandOverBuckets, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
 
@@ -768,14 +772,16 @@ func (fo *FilerOptions) startFiler() {
 // It starts persisting the metadata log at once: the steps below can outlast
 // the termination grace period, and a kill before the final flush would drop
 // every event since the last periodic one from all aggregated streams.
-// The filer leaves the lock ring first: peers and S3 gateways route keys to it
+// Its buckets go to other filers first, while it can still pass requests on.
+// Then the filer leaves the lock ring: peers and S3 gateways route keys to it
 // until the ring changes, and would hit refused connections once gRPC stops.
 // Then it ends its metadata subscriptions, so gRPC GracefulStop does not wait
 // out its timeout on streams whose subscribers sit in this same process.
-func newFilerShutdown(flushMetadataLog, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
+func newFilerShutdown(flushMetadataLog, handOverBuckets, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
 	drain := newGracefulShutdown(15*time.Second, stopGrpc, shutdownFiler, httpServers...)
 	return sync.OnceFunc(func() {
 		go flushMetadataLog()
+		handOverBuckets()
 		leaveLockRing()
 		stopSubscriptions()
 		drain()

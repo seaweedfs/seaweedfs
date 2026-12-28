@@ -93,9 +93,12 @@ func (h *Handler) handleHeartbeat(correlationID uint32, apiVersion uint16, reque
 	// (via ErrRebalanceInProgress -> heartbeatLoop cancels session -> newSession)
 	// rather than tear down on ErrIllegalGeneration, which would exit the caller's
 	// Consume() entirely since Consume does not internally re-enter on that error.
+	// The same goes for an older generation of a stable group: its leader completed
+	// the new one without waiting for this member to join it.
 	if request.GenerationID != group.Generation {
-		switch group.State {
-		case consumer.GroupStatePreparingRebalance, consumer.GroupStateCompletingRebalance:
+		switch {
+		case request.GenerationID < group.Generation,
+			group.State == consumer.GroupStatePreparingRebalance, group.State == consumer.GroupStateCompletingRebalance:
 			return h.buildHeartbeatErrorResponseV(correlationID, ErrorCodeRebalanceInProgress, apiVersion), nil
 		default:
 			return h.buildHeartbeatErrorResponseV(correlationID, ErrorCodeIllegalGeneration, apiVersion), nil
@@ -217,6 +220,7 @@ func (h *Handler) handleLeaveGroup(correlationID uint32, apiVersion uint16, requ
 		} else {
 			group.State = consumer.GroupStatePreparingRebalance
 			group.Generation++
+			group.RebalanceStartedAt = time.Now()
 			if leaderLeft {
 				for memberID := range group.Members {
 					group.Leader = memberID
@@ -565,9 +569,16 @@ func (h *Handler) buildHeartbeatResponseV(response HeartbeatResponse, apiVersion
 }
 
 func (h *Handler) buildLeaveGroupResponse(response LeaveGroupResponse, apiVersion uint16) []byte {
-	// LeaveGroup v0 only includes correlation_id and error_code (no throttle_time_ms, no members)
-	if apiVersion == 0 {
-		return h.buildLeaveGroupV0Response(response)
+	// v0-v2 have no member list: a member's error is the response's. v0 is the error code alone.
+	if apiVersion <= 2 {
+		if response.ErrorCode == ErrorCodeNone && len(response.Members) > 0 {
+			response.ErrorCode = response.Members[0].ErrorCode
+		}
+		body := h.buildLeaveGroupV0Response(response)
+		if apiVersion >= 1 {
+			body = append([]byte{0, 0, 0, 0}, body...) // throttle_time_ms
+		}
+		return body
 	}
 
 	// v4+ uses flexible encoding (compact strings/arrays + tagged fields).
@@ -575,7 +586,7 @@ func (h *Handler) buildLeaveGroupResponse(response LeaveGroupResponse, apiVersio
 		return h.buildLeaveGroupFlexibleResponse(response)
 	}
 
-	// v1-v3 use the full non-flexible response format.
+	// v3 uses the full non-flexible response format.
 	return h.buildLeaveGroupFullResponse(response)
 }
 
@@ -658,7 +669,7 @@ func (h *Handler) buildLeaveGroupFullResponse(response LeaveGroupResponse) []byt
 	// NOTE: Correlation ID is handled by writeResponseWithCorrelationID
 	// Do NOT include it in the response body
 
-	// For LeaveGroup v1+, throttle_time_ms comes first (4 bytes)
+	// throttle_time_ms comes first (4 bytes)
 	result = append(result, 0, 0, 0, 0)
 
 	// Error code (2 bytes)

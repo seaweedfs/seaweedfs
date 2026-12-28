@@ -144,7 +144,7 @@ jobs:
       - name: Run Client Unit Tests
         working-directory: other/java/client
         run: |
-          mvn test -Dtest=SeaweedReadTest,SeaweedCipherTest
+          mvn test -Dtest=SeaweedReadTest,SeaweedCipherTest,VolumeLocationTest
       
       - name: Run Client Integration Tests
         working-directory: other/java/client
@@ -153,10 +153,12 @@ jobs:
         run: |
           mvn test -Dtest=*IntegrationTest
       
-      - name: Run HDFS3 Configuration Tests
+      - name: Run HDFS3 Tests
         working-directory: other/java/hdfs3
+        env:
+          SEAWEEDFS_TEST_ENABLED: true
         run: |
-          mvn test -Dtest=SeaweedFileSystemConfigTest -Dmaven.javadoc.skip=true -Dgpg.skip=true
+          mvn test -Dtest='SeaweedFileSystemConfigTest,*ContractTest' -Dmaven.javadoc.skip=true -Dgpg.skip=true
       
       - name: Run S3 ETag Validation Tests (Issue #7768)
         working-directory: other/java/s3copier

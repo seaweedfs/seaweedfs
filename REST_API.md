@@ -314,12 +314,26 @@ volume URL from `dir/assign` or `dir/lookup`.
 
 ```bash
 curl -F file=@/home/chris/myphoto.jpg "http://127.0.0.1:8080/3,01637037d6"
-{"name":"myphoto.jpg","size":43234,"eTag":"0x6c656...","mime":"image/jpeg","contentMd5":"..."}
+{"name":"myphoto.jpg","size":43234,"eTag":"1cc0118e","mime":"image/jpeg"}
 ```
 
 PUT or POST the body (or a multipart `file` part) to `/{vid},{fid}`.
-`204 No Content` is returned when the content is unchanged. `?ts=<unix>`
-sets the stored modification time.
+`?ts=<unix>` sets the stored modification time.
+
+`201 Created` returns a JSON object with these fields. The server omits
+optional fields when their values are empty.
+
+| Field | JSON type | Required | Description |
+|-------|-----------|----------|-------------|
+| `size` | number (integer) | Yes | Original file size in bytes, including `0` for an empty file |
+| `name` | string | No | File name |
+| `eTag` | string | Yes | Entity tag |
+| `mime` | string | No | MIME type |
+| `contentMd5` | string | No | Content-MD5 checksum |
+
+If the content is unchanged, the server returns `204 No Content` with no
+response body. Upload errors return a 4xx or 5xx status and a JSON object
+with a single required string field, `error`, containing the error message.
 
 ### Read
 

@@ -12,7 +12,10 @@ func (store *LevelDB2Store) KvPut(ctx context.Context, key []byte, value []byte)
 
 	partitionId := bucketKvKey(key, store.dbCount)
 
-	err = store.dbs[partitionId].Put(key, value, nil)
+	if value == nil {
+		value = []byte{}
+	}
+	err = store.Write(ctx, store.dbs[partitionId], [][]byte{key}, [][]byte{value})
 
 	if err != nil {
 		return fmt.Errorf("kv bucket %d put: %v", partitionId, err)
@@ -25,7 +28,7 @@ func (store *LevelDB2Store) KvGet(ctx context.Context, key []byte) (value []byte
 
 	partitionId := bucketKvKey(key, store.dbCount)
 
-	value, err = store.dbs[partitionId].Get(key, nil)
+	value, err = store.Get(ctx, store.dbs[partitionId], key)
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer.ErrKvNotFound
@@ -47,7 +50,7 @@ func (store *LevelDB2Store) KvDelete(ctx context.Context, key []byte) (err error
 
 	partitionId := bucketKvKey(key, store.dbCount)
 
-	err = store.dbs[partitionId].Delete(key, nil)
+	err = store.Write(ctx, store.dbs[partitionId], [][]byte{key}, [][]byte{nil})
 
 	if err != nil {
 		return fmt.Errorf("kv bucket %d delete: %v", partitionId, err)

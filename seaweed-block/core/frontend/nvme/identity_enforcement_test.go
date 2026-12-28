@@ -160,8 +160,8 @@ func TestT2Process_NVMe_ConnectWithWrongSubNQN_Rejected(t *testing.T) {
 	}
 	gotSCT := uint8((resp.Status >> 9) & 0x07)
 	gotSC := uint8((resp.Status >> 1) & 0xFF)
-	if gotSCT != nvme.SCTCommandSpecific || gotSC != nvme.SCConnectInvalidParameters {
-		t.Fatalf("wrong SubNQN status=0x%04x SCT=%d SC=0x%02x want CommandSpecific/ConnectInvalidParameters (1/0x80)",
+	if gotSCT != 1 || gotSC != 0x82 {
+		t.Fatalf("wrong SubNQN status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (Connect Invalid Parameters)",
 			resp.Status, gotSCT, gotSC)
 	}
 }

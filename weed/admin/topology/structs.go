@@ -78,6 +78,9 @@ type ActiveTopology struct {
 	// Structured topology for easy access (private)
 	nodes map[string]*activeNode // NodeID -> activeNode
 	disks map[string]*activeDisk // "NodeID:DiskID" -> activeDisk
+	// slotsReported: some disk has volume slots, so an empty one without any
+	// fails or is full, rather than not having reported them yet
+	slotsReported bool
 
 	// Performance indexes for O(1) lookups (private)
 	volumeIndex  map[uint32][]string // VolumeID -> list of "NodeID:DiskID" where volume replicas exist

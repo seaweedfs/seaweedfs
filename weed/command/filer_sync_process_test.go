@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -536,6 +537,48 @@ func TestGenProcessFunctionSyncCursorRenames(t *testing.T) {
 			}
 			if !equalSyncStrings(dataSink.createKeys, tt.wantCreate) || !equalSyncStrings(dataSink.deleteKeys, tt.wantDelete) || len(dataSink.updateKeys) > 0 {
 				t.Fatalf("create %v delete %v update %v, want create %v delete %v", dataSink.createKeys, dataSink.deleteKeys, dataSink.updateKeys, tt.wantCreate, tt.wantDelete)
+			}
+		})
+	}
+}
+
+func TestGenProcessFunctionKeepsDeletesOffFolderTimesOut(t *testing.T) {
+	folder := func(mime string, mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "a", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: mime, Mtime: mtime}}
+	}
+	for name, tc := range map[string]struct {
+		newEntry *filer_pb.Entry
+		want     []string
+	}{
+		"times saved":         {folder(s3_constants.FolderMimeType, 2), nil},
+		"folder object added": {folder("text/plain", 1), []string{"/dest/dir/a"}},
+		"mode changed": {func() *filer_pb.Entry {
+			entry := folder(s3_constants.FolderMimeType, 2)
+			entry.Attributes.FileMode = 0700
+			return entry
+		}(), []string{"/dest/dir/a"}},
+		"remote object changed": {func() *filer_pb.Entry {
+			entry := folder(s3_constants.FolderMimeType, 1)
+			entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: "new", RemoteSize: 4}
+			return entry
+		}(), []string{"/dest/dir/a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dataSink := &recordingSyncSink{}
+			processFn := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, false, false)
+			err := processFn(&filer_pb.SubscribeMetadataResponse{
+				Directory: "/foo/dir",
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      folder(s3_constants.FolderMimeType, 1),
+					NewEntry:      tc.newEntry,
+					NewParentPath: "/foo/dir",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !equalSyncStrings(dataSink.createKeys, tc.want) || len(dataSink.ordered) != len(tc.want) {
+				t.Fatalf("calls = %v creates = %v, want creates %v", dataSink.ordered, dataSink.createKeys, tc.want)
 			}
 		})
 	}

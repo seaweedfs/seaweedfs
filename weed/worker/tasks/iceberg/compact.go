@@ -55,6 +55,9 @@ func (h *Handler) compactDataFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
+	}
 	meta, dataPath := state.Metadata, state.DataPath
 	if mainIsBehind(meta) {
 		return skippedMainBehind, nil, nil

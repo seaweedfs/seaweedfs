@@ -9,8 +9,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -206,4 +209,84 @@ func TestPeriodicGrowthKeepsHTTPAssignLayoutWritable(t *testing.T) {
 	assert.Zero(t, crowded)
 	assert.GreaterOrEqual(t, writable, n,
 		"after the batch went full the scan must restore the %d writable volumes the client asked for, not leave %d to take every write", n, writable)
+}
+
+// volume.deleteEmpty removes the empty volumes of a collection nobody writes to.
+// The periodic growth scan created new ones within minutes, one or two for each
+// rack without any.
+func TestPeriodicGrowthLeavesAnIdleCollectionAlone(t *testing.T) {
+	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), assignTestVolumeSizeLimit, 5, false)
+	topo.RaftServer = growthRaftServer{topo: topo}
+	ms := newLeaderMaster()
+	ms.Topo = topo
+	ms.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	ms.vg = topology.NewDefaultVolumeGrowth()
+
+	var stubs []*growingVolumeServer
+	var nodes []*topology.DataNode
+	for i := range 2 {
+		stub := &growingVolumeServer{volumes: make(map[uint32]string)}
+		grpcPort := serveGrpc(t, func(s *grpc.Server) {
+			volume_server_pb.RegisterVolumeServerServer(s, stub)
+		})
+		stubs = append(stubs, stub)
+		nodes = append(nodes, topo.GetOrCreateDataCenter("dc1").GetOrCreateRack(fmt.Sprintf("rack%d", i)).
+			GetOrCreateDataNode("127.0.0.1", grpcPort-10000, grpcPort, "", fmt.Sprintf("vs%d", i), map[string]uint32{"": 10}))
+	}
+	// A volume with data, on one of the two racks.
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 1, Collection: "c", Version: 3}}, nodes[0])
+
+	// scan runs the per-layout growth steps of ProcessGrowRequest.
+	scan := func() (created int) {
+		ctx := context.Background()
+		for _, vlc := range topo.ListVolumeLayoutCollections() {
+			vl := vlc.VolumeLayout
+			if !vl.TakeAssigned() {
+				continue
+			}
+			vgr := vlc.ToVolumeGrowRequest()
+			writable, crowded := vl.GetWritableVolumeCount()
+			if count, _ := periodicGrowCount(vl.GetLastGrowCount(), writable, crowded); count > 0 {
+				vgr.WritableVolumeCount = count
+				_, err := ms.VolumeGrow(ctx, vgr)
+				require.NoError(t, err)
+			}
+			for _, plan := range vl.PlanRackAwareGrowth(topo.ListDCAndRacks(), vl.GetLastGrowCount(), volumeGrowStepCount) {
+				vgr.DataCenter = plan.DataCenter
+				vgr.Rack = plan.Rack
+				vgr.WritableVolumeCount = plan.WritableVolumeCount
+				_, err := ms.VolumeGrow(ctx, vgr)
+				require.NoError(t, err)
+			}
+		}
+		for _, stub := range stubs {
+			stub.mu.Lock()
+			created += len(stub.volumes)
+			stub.mu.Unlock()
+		}
+		return created
+	}
+
+	// deleteEmpty removes the volumes the scans created.
+	deleteEmpty := func() {
+		for i, stub := range stubs {
+			var deleted []*master_pb.VolumeShortInformationMessage
+			stub.mu.Lock()
+			for vid, collection := range stub.volumes {
+				deleted = append(deleted, &master_pb.VolumeShortInformationMessage{Id: vid, Collection: collection, Version: 3})
+			}
+			clear(stub.volumes)
+			stub.mu.Unlock()
+			topo.IncrementalSyncDataNodeRegistration(nil, deleted, nodes[i])
+		}
+	}
+
+	assert.Zero(t, scan(), "volumes created for an idle collection")
+
+	_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Collection: "c", Replication: "000"})
+	require.NoError(t, err)
+	assert.NotZero(t, scan(), "volumes created ahead of the next writes")
+
+	deleteEmpty()
+	assert.Zero(t, scan(), "volumes created again although nobody has written since")
 }

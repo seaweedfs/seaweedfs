@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -54,7 +56,7 @@ func DefaultDiskIOProbeConfig() DiskIOProbeConfig {
 	return DiskIOProbeConfig{
 		Enabled:     false,
 		Timeout:     2 * time.Second,
-		Interval:    30 * time.Second,
+		Interval:    5 * time.Second,
 		SlowLatency: 100 * time.Millisecond,
 
 		Window:     time.Minute,
@@ -100,7 +102,6 @@ type diskState struct {
 	// IO probe
 	isIOChecking   bool
 	ioCheckID      uint64
-	lastIOCheck    time.Time
 	ioFailureCount int
 	lastIOErr      error
 	ioDegraded     bool
@@ -229,42 +230,36 @@ func diskProbe(disk *volume_server_pb.DiskStatus, config DiskIOProbeConfig) {
 		return
 	}
 
-	shouldCheckIO := false
-	ioCheckID := uint64(0)
-
-	if time.Since(state.lastIOCheck) >= config.Interval {
-		if state.isIOChecking {
-			degraded := state.observeLatencyLocked(
-				config.Timeout,
-				true,
-				config,
-			)
-
-			state.ioDegraded = degraded
-			state.lastIOCheck = time.Now()
-
-			if degraded {
-				state.ioFailureCount++
-				state.lastIOErr = errors.New("disk io still in progress")
-			} else {
-				state.ioFailureCount = 0
-				state.lastIOErr = nil
-			}
-		} else {
-			state.isIOChecking = true
-			state.ioCheckID++
-			ioCheckID = state.ioCheckID
-			state.lastIOCheck = time.Now()
-			shouldCheckIO = true
-		}
-	}
-
 	state.updateErrorLocked(disk, config)
 	state.mu.Unlock()
+}
 
-	if shouldCheckIO {
-		checkDiskIOLatency(state, disk, ioCheckID, config)
+// ProbeDiskIO writes to the disk holding path once. The next check of the disk
+// takes the result into account.
+func ProbeDiskIO(path string, config DiskIOProbeConfig) {
+	disk := &volume_server_pb.DiskStatus{Dir: path}
+	actual, _ := diskRegistry.LoadOrStore(disk.Dir, &diskState{})
+	state := actual.(*diskState)
+
+	state.mu.Lock()
+	if state.isIOChecking {
+		state.ioDegraded = state.observeLatencyLocked(config.Timeout, true, config)
+		if state.ioDegraded {
+			state.ioFailureCount++
+			state.lastIOErr = errors.New("disk io still in progress")
+		} else {
+			state.ioFailureCount = 0
+			state.lastIOErr = nil
+		}
+		state.mu.Unlock()
+		return
 	}
+	state.isIOChecking = true
+	state.ioCheckID++
+	ioCheckID := state.ioCheckID
+	state.mu.Unlock()
+
+	checkDiskIOLatency(state, disk, ioCheckID, config)
 }
 
 type ioProbeResult struct {
@@ -281,6 +276,10 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 	go func() {
 		start := time.Now()
 		err := runIOProbe(disk.Dir)
+		// a full disk still serves reads, and -minFreeSpace stops the writes
+		if isDiskFull(err) {
+			err = nil
+		}
 		ch <- ioProbeResult{
 			err:     err,
 			latency: time.Since(start),
@@ -289,7 +288,6 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 		state.mu.Lock()
 		if state.ioCheckID == checkID {
 			state.isIOChecking = false
-			state.lastIOCheck = time.Now()
 		}
 		state.mu.Unlock()
 	}()
@@ -304,7 +302,6 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 		}
 
 		state.isIOChecking = false
-		state.lastIOCheck = time.Now()
 
 		if result.err != nil {
 			degraded := state.observeLatencyLocked(
@@ -378,12 +375,20 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 				state.lastIOErr = nil
 			}
 
-			state.lastIOCheck = time.Now()
 			state.updateErrorLocked(disk, config)
 		}
 
 		state.mu.Unlock()
 	}
+}
+
+func isDiskFull(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return true
+	}
+	// Windows has its own numbers: ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL
+	var errno syscall.Errno
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 39 || errno == 112)
 }
 
 func runIOProbe(dir string) error {

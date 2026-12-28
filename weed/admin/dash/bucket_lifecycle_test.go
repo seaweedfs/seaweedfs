@@ -188,6 +188,18 @@ func TestValidateBucketLifecycleRules_NoAction(t *testing.T) {
 	}
 }
 
+// A bound of 0 skips empty objects; editing rules in the admin UI must keep it.
+func TestBucketLifecycleRuleKeepsSizeGreaterThanZero(t *testing.T) {
+	in := &s3lifecycle.Rule{Status: s3lifecycle.StatusEnabled, ExpirationDays: 1, FilterSizeGreaterThanZero: true}
+	out, err := fromBucketLifecycleRule(toBucketLifecycleRule(in))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !out.FilterSizeGreaterThanZero {
+		t.Fatalf("the bound of 0 was dropped: %+v", out)
+	}
+}
+
 func TestFromBucketLifecycleRule_MapsAllFields(t *testing.T) {
 	rule := BucketLifecycleRule{
 		ID:                              "rule-1",

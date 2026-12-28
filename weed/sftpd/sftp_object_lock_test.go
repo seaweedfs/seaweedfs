@@ -533,3 +533,41 @@ func TestChmodKeepsEntryType(t *testing.T) {
 		}
 	}
 }
+
+func TestSetstatRefusesResizeInReadOnlyLocation(t *testing.T) {
+	entries := map[string]*filer_pb.Entry{
+		"/etc/seaweedfs/filer.conf": {Name: "filer.conf", Content: []byte(`{"locations":[{"locationPrefix":"/buckets/ro/","readOnly":true}]}`), Attributes: &filer_pb.FuseAttributes{}},
+		"/buckets/ro":               {Name: "ro", IsDirectory: true},
+		"/buckets/ro/f":             {Name: "f", Content: []byte("original"), Attributes: &filer_pb.FuseAttributes{FileSize: 8, FileMode: 0644, Uid: 1000}},
+		"/buckets/ro/short":         {Name: "short", Content: []byte("original"), Attributes: &filer_pb.FuseAttributes{FileSize: 4, FileMode: 0644, Uid: 1000}},
+		"/buckets/b":                {Name: "b", IsDirectory: true},
+		"/buckets/b/f":              {Name: "f", Content: []byte("original"), Attributes: &filer_pb.FuseAttributes{FileSize: 8, FileMode: 0644, Uid: 1000}},
+	}
+	fs, fake := newLockTestServer(t, entries)
+	for _, size := range []uint64{0, 100} {
+		err := fs.setFileStat("/buckets/ro/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: size})
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("resize to %d in a read-only location: got %v, want os.ErrPermission", size, err)
+		}
+	}
+	// the recorded size, but the inline content past it would be cut
+	if err := fs.setFileStat("/buckets/ro/short", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 4}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("cut of inline content in a read-only location: got %v, want os.ErrPermission", err)
+	}
+	if fake.updates != 0 {
+		t.Fatalf("a resize in a read-only location reached the filer")
+	}
+	for _, tc := range []struct {
+		path  string
+		flags sftp.FileAttrFlags
+		attrs sftp.FileStat
+	}{
+		{"/buckets/ro/f", sftp.FileAttrFlags{Size: true}, sftp.FileStat{Size: 8}},
+		{"/buckets/ro/f", sftp.FileAttrFlags{Permissions: true}, sftp.FileStat{Mode: 0600}},
+		{"/buckets/b/f", sftp.FileAttrFlags{Size: true}, sftp.FileStat{Size: 0}},
+	} {
+		if err := fs.setFileStat(tc.path, tc.flags, &tc.attrs); err != nil {
+			t.Errorf("setstat of %s with %+v: %v", tc.path, tc.flags, err)
+		}
+	}
+}

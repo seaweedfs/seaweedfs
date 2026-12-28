@@ -13,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -112,6 +114,19 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 	var masters []pb.ServerAddress
 	masters = append(masters, commandEnv.MasterClient.GetMasters(context.Background())...)
 
+	failed := 0
+	report := func(err error) {
+		if err == nil {
+			return
+		}
+		fmt.Fprintf(writer, "%v\n", err)
+		// A server refuses to ping a peer it does not know, such as a volume
+		// server that holds no volume yet. No connection was tried.
+		if status.Code(err) != codes.InvalidArgument {
+			failed++
+		}
+	}
+
 	// check from master to volume servers
 	for _, master := range masters {
 		for _, volumeServer := range volumeServers {
@@ -126,9 +141,7 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 				}
 				return err
 			})
-			if err != nil {
-				fmt.Fprintf(writer, "%v\n", err)
-			}
+			report(err)
 		}
 	}
 
@@ -149,9 +162,7 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 				}
 				return err
 			})
-			if err != nil {
-				fmt.Fprintf(writer, "%v\n", err)
-			}
+			report(err)
 		}
 	}
 
@@ -169,9 +180,7 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 				}
 				return err
 			})
-			if err != nil {
-				fmt.Fprintf(writer, "%v\n", err)
-			}
+			report(err)
 		}
 	}
 
@@ -189,9 +198,7 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 				}
 				return err
 			})
-			if err != nil {
-				fmt.Fprintf(writer, "%v\n", err)
-			}
+			report(err)
 		}
 	}
 
@@ -209,9 +216,7 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 				}
 				return err
 			})
-			if err != nil {
-				fmt.Fprintf(writer, "%v\n", err)
-			}
+			report(err)
 		}
 	}
 
@@ -235,12 +240,13 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 				}
 				return err
 			})
-			if err != nil {
-				fmt.Fprintf(writer, "%v\n", err)
-			}
+			report(err)
 		}
 	}
 
+	if failed > 0 {
+		return fmt.Errorf("%d check(s) failed", failed)
+	}
 	return nil
 }
 

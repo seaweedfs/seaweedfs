@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -121,9 +122,20 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 		return localDeleteError(key, oldEntry, err)
 	}
 	defer root.Close()
+	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
+		return err
+	}
 	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
 	if oldEntry != nil {
-		if _, statErr := root.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
+		// ENOTDIR: a file has taken the folder's place since, so this delete is
+		// delivered again if the source no longer has the path either
+		info, statErr := root.Lstat(rel)
+		if errors.Is(statErr, fs.ErrNotExist) ||
+			errors.Is(statErr, syscall.ENOTDIR) && localsink.sourceGone(sourceKey) {
+			return nil
+		}
+		// a file written where the folder was is newer than the folder's delete
+		if statErr == nil && oldEntry.IsDirectory && !info.IsDir() {
 			return nil
 		}
 		recreated, lookupErr := localsink.sourceRecreated(sourceKey, oldEntry, tsNs)
@@ -197,14 +209,27 @@ func (localsink *LocalSink) sourceNewer(sourcePath util.FullPath, oldEntry *file
 	return mtimeNs(live) > mtimeNs(oldEntry), nil
 }
 
+// sourceGone reports that the live source answers it has nothing at key.
+func (localsink *LocalSink) sourceGone(key string) bool {
+	sourcePath, ok := localsink.sourcePath(key)
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
+	defer cancel()
+	_, _, _, err := filer_pb.GetEntry(ctx, localsink.filerSource, sourcePath)
+	return errors.Is(err, filer_pb.ErrNotFound)
+}
+
 // sourcePath maps a sink key back to the source path it replicates. Incremental
 // keys carry a date directory and do not map back.
 func (localsink *LocalSink) sourcePath(key string) (util.FullPath, bool) {
 	if localsink.filerSource == nil || localsink.isIncremental {
 		return "", false
 	}
+	// not filepath.IsLocal: on Windows it refuses the colons source names keep
 	rel, err := filepath.Rel(filepath.Clean(localsink.Dir), filepath.Clean(key))
-	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", false
 	}
 	return util.FullPath(localsink.filerSource.Dir).Child(filepath.ToSlash(rel)), true
@@ -215,16 +240,26 @@ func mtimeNs(entry *filer_pb.Entry) int64 {
 }
 
 func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
-	return localsink.createEntry(key, entry, "")
+	return localsink.createEntry(key, entry, "", false)
+}
+
+// CreateEntryLatest writes what the caller resolved as current, possibly at
+// another source path than the key's, as a flattened latest version is: a file
+// in the way is then no sign of an outdated event.
+func (localsink *LocalSink) CreateEntryLatest(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return localsink.createEntry(key, entry, "", true)
 }
 
 func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
-	return localsink.createEntry(key, entry, sourcePath)
+	return localsink.createEntry(key, entry, sourcePath, false)
 }
 
-func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renameSource util.FullPath) error {
-	key = sanitizeFsKey(key)
-	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
+func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry, renameSource util.FullPath, latest bool) error {
+	key := sanitizeFsKey(sourceKey)
+	if entry.IsDirectory {
+		return localsink.removeReplacedLink(sourceKey, key)
+	}
+	if localsink.isMultiPartEntry(key) {
 		return nil
 	}
 	rel, ok := localsink.isInsideDir(key)
@@ -242,20 +277,37 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	}
 	defer root.Close()
 
+	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
+		return err
+	}
+	if err := localsink.removeDatedParentLink(root, rel); err != nil {
+		return err
+	}
 	rel = localsink.resolveInsideDir(rel)
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, 0755); err != nil {
+		// an event delivered again can name a path below what is a file by now
+		if !latest && (errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR)) && localsink.sourceGone(sourceKey) {
+			glog.V(0).Infof("skip %s, the source no longer has it: %v", key, err)
+			return nil
+		}
 		return err
 	}
 
 	mode := os.FileMode(entry.Attributes.FileMode)
 	shortFileName := util.ToShortFileName(rel)
 
+	// A folder rename reaches the sink before the renames of its files, so the
+	// emptied folders stay behind and can be where a file has to go now.
+	if info, statErr := root.Lstat(shortFileName); statErr == nil && info.IsDir() {
+		removeEmptyFolders(root, shortFileName)
+	}
+
 	// A redelivered rename may follow a successful write at the new name.
 	// Only check existing targets, before resolving potentially stale chunks.
 	// A newer live version may belong to a different incremental date.
 	if renameSource != "" && !localsink.isIncremental && localsink.filerSource != nil {
-		if info, statErr := root.Lstat(shortFileName); statErr == nil && info.Mode().IsRegular() {
+		if info, statErr := root.Lstat(shortFileName); statErr == nil && !info.IsDir() {
 			if newer, err := localsink.sourceNewer(renameSource, entry, 0); err != nil || newer {
 				return err
 			}
@@ -264,16 +316,32 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 		}
 	}
 
+	// Write to a temp file in the same directory, then atomically rename
+	// on success. This prevents leaving a truncated/empty file if
+	// decryption or chunk copy fails.
+	tmpName := filepath.Join(dir, fmt.Sprintf(".seaweedfs-tmp-%d", rand.Uint64()))
+
+	if target := entry.Attributes.SymlinkTarget; mode&os.ModeSymlink != 0 && target != "" {
+		err := root.Symlink(target, tmpName)
+		if err == nil {
+			if err = root.Rename(tmpName, shortFileName); err != nil {
+				root.Remove(tmpName)
+			}
+			return err
+		}
+		if !symlinkUnsupported(err) {
+			return err
+		}
+		// a rename deletes the old name once the new one is written
+		glog.Warningf("local sink: write symlink %s as a file: %v", key, err)
+	}
+
 	totalSize := filer.FileSize(entry)
 	chunkViews, err := filer.ViewFromChunks(context.Background(), localsink.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
 	if err != nil {
 		return fmt.Errorf("resolve chunks of %s: %w", key, err)
 	}
 
-	// Write to a temp file in the same directory, then atomically rename
-	// on success. This prevents leaving a truncated/empty file if
-	// decryption or chunk copy fails.
-	tmpName := filepath.Join(dir, fmt.Sprintf(".seaweedfs-tmp-%d", rand.Uint64()))
 	tmpFile, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -316,6 +384,12 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	}
 	tmpFile = nil // prevent deferred cleanup
 
+	// not worth failing the backup: some file systems refuse to set times
+	mtime := time.Unix(entry.Attributes.Mtime, int64(entry.Attributes.MtimeNs))
+	if err := root.Chtimes(tmpName, time.Time{}, mtime); err != nil {
+		glog.Warningf("local sink: set modification time of %s: %v", key, err)
+	}
+
 	// Atomic rename into final destination
 	if err := root.Rename(tmpName, shortFileName); err != nil {
 		root.Remove(tmpName)
@@ -325,8 +399,202 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	return nil
 }
 
-func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
-	key = sanitizeFsKey(key)
+// removeReplacedLink removes a link the backup holds where the source now has a
+// folder. A link the source replaced with a folder stays when deletes are off,
+// and the folder's files would otherwise be written where the link points.
+// Like any folder, it is made when its first file is written.
+func (localsink *LocalSink) removeReplacedLink(sourceKey, key string) error {
+	rel, ok := localsink.isInsideDir(key)
+	if !ok || rel == "." {
+		return nil
+	}
+	root, err := os.OpenRoot(localsink.Dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
+		return err
+	}
+	rel = localsink.resolveInsideDir(rel)
+	if util.ToShortFileName(rel) != rel {
+		// no file is written under a name this long, and its short name may
+		// belong to another entry
+		return nil
+	}
+	info, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil
+	}
+	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		return err
+	}
+	if err := root.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// replayedUnderLink reports an event under a parent the backup holds as a link
+// where the source has no folder, or where the link points to the copy of
+// another source entry. The source has no entries under a file or link, so the
+// event is a replay of one from before that folder was replaced or removed; a
+// folder made again in its place keeps the link until its own event, and
+// following the link would change the files it points to.
+func (localsink *LocalSink) replayedUnderLink(sourceKey, rel string) (bool, error) {
+	if localsink.filerSource == nil || localsink.isIncremental {
+		return false, nil
+	}
+	names := strings.Split(filepath.Dir(rel), string(filepath.Separator))
+	sourceNames := names
+	if sourceRel, err := filepath.Rel(filepath.Clean(localsink.Dir), filepath.Clean(sourceKey)); err == nil {
+		if s := strings.Split(filepath.Dir(sourceRel), string(filepath.Separator)); len(s) == len(names) {
+			sourceNames = s
+		}
+	}
+	for i, name := range names {
+		if name == "." {
+			return false, nil
+		}
+		link := filepath.Join(append([]string{localsink.Dir}, names[:i+1]...)...)
+		info, err := os.Lstat(link)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			continue
+		}
+		sourcePath, ok := localsink.sourcePath(filepath.Join(append([]string{localsink.Dir}, sourceNames[:i+1]...)...))
+		if !ok {
+			return false, nil
+		}
+		live, err := localsink.sourceEntry(sourcePath)
+		if err != nil {
+			return false, err
+		}
+		if live == nil || !live.IsDirectory {
+			glog.V(1).Infof("local sink: skip %s, the source has no folder %s", sourceKey, sourcePath)
+			return true, nil
+		}
+		targetPath, ok := localsink.linkTargetSourcePath(link)
+		if !ok {
+			continue
+		}
+		if targetPath != "" {
+			target, err := localsink.sourceEntry(targetPath)
+			if err != nil {
+				return false, err
+			}
+			if target == nil {
+				continue
+			}
+		}
+		glog.V(1).Infof("local sink: skip %s, the backup link %s points to the copy of a source entry", sourceKey, link)
+		return true, nil
+	}
+	return false, nil
+}
+
+// linkTargetSourcePath maps the folder a backup link points to back to the
+// source path it holds the copy of; an empty path is the source root. It is
+// not ok for a link that does not resolve inside the sink directory.
+func (localsink *LocalSink) linkTargetSourcePath(link string) (util.FullPath, bool) {
+	base, err := filepath.EvalSymlinks(localsink.Dir)
+	if err != nil {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		return "", false
+	}
+	inside, err := filepath.Rel(base, resolved)
+	if err != nil || !filepath.IsLocal(inside) {
+		return "", false
+	}
+	if inside == "." {
+		return "", true
+	}
+	return localsink.sourcePath(filepath.Join(localsink.Dir, inside))
+}
+
+// removeDatedParentLink removes a link among the parents of an incremental
+// write. Deletes are not applied there and each entry goes to the date of its
+// own mtime, so a folder that replaced a link can get a file in the link's date
+// folder, which would otherwise be written where the link points.
+func (localsink *LocalSink) removeDatedParentLink(root *os.Root, rel string) error {
+	if !localsink.isIncremental {
+		return nil
+	}
+	names := strings.Split(filepath.Dir(rel), string(filepath.Separator))
+	if names[0] == "." {
+		return nil
+	}
+	for i := range names {
+		parent := filepath.Join(names[:i+1]...)
+		info, err := root.Lstat(parent)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			continue
+		}
+		if i == 0 {
+			// the date folder itself
+			return nil
+		}
+		if err := root.Remove(parent); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return nil
+}
+
+func (localsink *LocalSink) sourceEntry(sourcePath util.FullPath) (*filer_pb.Entry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
+	defer cancel()
+	live, _, _, err := filer_pb.GetEntry(ctx, localsink.filerSource, sourcePath)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("look up source %s: %w", sourcePath, err)
+	}
+	return live, nil
+}
+
+// removeEmptyFolders removes path and the folders below it, as far as they
+// hold no files.
+func removeEmptyFolders(root *os.Root, path string) {
+	dir, err := root.Open(path)
+	if err != nil {
+		return
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			removeEmptyFolders(root, filepath.Join(path, entry.Name()))
+		}
+	}
+	// fails unless nothing is left in it
+	_ = root.Remove(path)
+}
+
+func (localsink *LocalSink) UpdateEntry(sourceKey string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
+	key := sanitizeFsKey(sourceKey)
 	if localsink.isMultiPartEntry(key) {
 		return true, nil
 	}
@@ -335,7 +603,8 @@ func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, ne
 	}
 	glog.V(4).Infof("Update Entry key: %s", key)
 	// do delete and create
-	foundExistingEntry = util.FileExists(key)
-	err = localsink.CreateEntry(key, newEntry, signatures)
+	_, statErr := os.Lstat(key)
+	foundExistingEntry = !errors.Is(statErr, fs.ErrNotExist)
+	err = localsink.CreateEntry(sourceKey, newEntry, signatures)
 	return
 }

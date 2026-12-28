@@ -74,7 +74,7 @@ require (
 	github.com/peterh/liner v1.2.3
 	github.com/pierrec/lz4/v4 v4.1.33
 	github.com/pingcap/kvproto v0.0.0-20230403051650-e166ae588106
-	github.com/pkg/sftp v1.13.12
+	github.com/pkg/sftp v1.13.13
 	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10
 	github.com/posener/complete v1.2.3
 	github.com/pquerna/cachecontrol v0.2.0
@@ -89,7 +89,7 @@ require (
 	github.com/seaweedfs/cockroachdb-parser v0.0.0-20260225204133-2f342c5ea564
 	github.com/seaweedfs/go-fuse/v2 v2.9.6
 	github.com/seaweedfs/goexif v1.0.3
-	github.com/seaweedfs/raft v1.2.5
+	github.com/seaweedfs/raft v1.2.6
 	github.com/shirou/gopsutil/v4 v4.26.10
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1

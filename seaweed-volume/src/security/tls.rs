@@ -2,17 +2,19 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::UnixTime;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{
     CipherSuite, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
     SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
 };
+use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,6 +31,41 @@ pub struct GrpcClientAuthPolicy {
     /// Pass the handshake like allowed_common_names, but HealthCheckOnlyLayer
     /// lets them call only the gRPC health service.
     pub health_check_common_names: Vec<String>,
+}
+
+/// Which servers an outgoing gRPC connection accepts, beyond the certificate
+/// chaining to `grpc.ca`. As in Go, the host dialed is compared with the
+/// certificate only when `verify_host` is set: component certificates often
+/// name the component, not its address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrpcServerAuthPolicy {
+    pub verify_host: bool,
+    /// Comma-separated.
+    pub allowed_common_names: String,
+    pub allowed_wildcard_domain: String,
+    /// An allowlist that is set for one kind of server only. The volume server
+    /// dials all of them with one, and does not start rather than ignore it.
+    pub unapplied_allowlist: Option<String>,
+}
+
+impl GrpcServerAuthPolicy {
+    /// These settings of a component, with the general ones where it has none.
+    pub fn or(self, general: Self) -> Self {
+        Self {
+            verify_host: self.verify_host || general.verify_host,
+            allowed_common_names: if self.allowed_common_names.is_empty() {
+                general.allowed_common_names
+            } else {
+                self.allowed_common_names
+            },
+            allowed_wildcard_domain: if self.allowed_wildcard_domain.is_empty() {
+                general.allowed_wildcard_domain
+            } else {
+                self.allowed_wildcard_domain
+            },
+            unapplied_allowlist: self.unapplied_allowlist,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +158,126 @@ impl ClientCertVerifier for CommonNameVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+/// Go's `advancedtls` client options: the chain, the host when asked for, and
+/// `Authenticator.AuthenticateServer`.
+#[derive(Debug)]
+struct ServerIdentityVerifier {
+    roots: RootCertStore,
+    provider: Arc<CryptoProvider>,
+    verify_host: bool,
+    allowed_common_names: HashSet<String>,
+    allowed_wildcard_domain: String,
+}
+
+impl ServerCertVerifier for ServerIdentityVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        if self.verify_host {
+            verify_server_name(&cert, server_name)?;
+        }
+        if self.allowed_common_names.is_empty() && self.allowed_wildcard_domain.is_empty() {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let (names, uris) = server_identities(end_entity)
+            .map_err(|e| rustls::Error::General(format!("parse server certificate failed: {e}")))?;
+        // A URI has to be listed: one that happens to end in the wildcard
+        // domain is not a name under it.
+        if names.iter().any(|name| {
+            common_name_is_allowed(
+                name,
+                &self.allowed_common_names,
+                &self.allowed_wildcard_domain,
+            )
+        }) || uris
+            .iter()
+            .any(|uri| self.allowed_common_names.contains(uri))
+        {
+            return Ok(ServerCertVerified::assertion());
+        }
+        Err(rustls::Error::General(format!(
+            "AuthenticateServer: untrusted server identity {:?}",
+            names.into_iter().chain(uris).collect::<Vec<_>>()
+        )))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The certificate check of outgoing gRPC connections.
+pub fn build_grpc_server_verifier(
+    ca_path: &str,
+    policy: &GrpcServerAuthPolicy,
+) -> Result<Arc<dyn ServerCertVerifier>, TlsPolicyError> {
+    let allowed_common_names: HashSet<String> = policy
+        .allowed_common_names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect();
+    if allowed_common_names.is_empty()
+        && policy.allowed_wildcard_domain.is_empty()
+        && let Some(key) = &policy.unapplied_allowlist
+    {
+        return Err(TlsPolicyError(format!(
+            "{key} is set, but grpc.volume dials every server with one allowlist: set grpc.volume.allowed_server_commonNames"
+        )));
+    }
+    Ok(Arc::new(ServerIdentityVerifier {
+        roots: read_root_store(ca_path)?,
+        provider: Arc::new(seaweed_common::tls::crypto_provider()),
+        verify_host: policy.verify_host,
+        allowed_common_names,
+        allowed_wildcard_domain: policy.allowed_wildcard_domain.clone(),
+    }))
 }
 
 // aws-lc-rs and ring both get linked transitively, so rustls can't auto-select
@@ -474,6 +631,38 @@ pub(crate) fn parse_common_name(cert: &CertificateDer<'_>) -> Result<String, Tls
     }
 }
 
+/// The names a server certificate carries: the common name with the DNS names,
+/// and the URIs.
+fn server_identities(
+    cert: &CertificateDer<'_>,
+) -> Result<(Vec<String>, Vec<String>), TlsPolicyError> {
+    let (_, certificate) = X509Certificate::from_der(cert.as_ref())
+        .map_err(|e| TlsPolicyError(format!("parse X.509 certificate failed: {}", e)))?;
+    // Go's Subject.CommonName holds the last CN of the subject.
+    let common_name = certificate
+        .subject()
+        .iter_common_name()
+        .filter_map(|common_name| common_name.as_str().ok())
+        .last()
+        .unwrap_or_default();
+    let mut names = vec![common_name.to_string()];
+    let mut uris = Vec::new();
+    if let Ok(Some(san)) = certificate.subject_alternative_name() {
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::DNSName(dns) => names.push(dns.to_string()),
+                // Go's url.Parse lowercases the scheme.
+                GeneralName::URI(uri) => uris.push(match uri.split_once(':') {
+                    Some((scheme, rest)) => format!("{}:{rest}", scheme.to_ascii_lowercase()),
+                    None => uri.to_string(),
+                }),
+                _ => {}
+            }
+        }
+    }
+    Ok((names, uris))
+}
+
 fn common_name_is_allowed(
     common_name: &str,
     allowed_common_names: &HashSet<String>,
@@ -537,10 +726,14 @@ fn go_tls_version_for_supported(version: &SupportedProtocolVersion) -> GoTlsVers
 #[cfg(test)]
 mod tests {
     use super::{
-        ReloadableCert, TlsPolicy, build_crypto_provider_for, build_rustls_server_config,
-        build_supported_versions, common_name_is_allowed, parse_cipher_suites, reload_all,
+        GrpcServerAuthPolicy, ReloadableCert, TlsPolicy, build_crypto_provider_for,
+        build_grpc_server_verifier, build_rustls_server_config, build_supported_versions,
+        common_name_is_allowed, install_default_crypto_provider, parse_cipher_suites, reload_all,
+        server_identities,
     };
+    use crate::server::grpc_client::tests::{CA_PEM, COMPONENT_CERT_PEM};
     use rustls::crypto::aws_lc_rs;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use seaweed_common::fips::FipsMode;
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -713,6 +906,82 @@ mod tests {
             cert_path.to_string_lossy().into_owned(),
             key_path.to_string_lossy().into_owned(),
         )
+    }
+
+    /// Go's advancedtls options of weed's gRPC clients, rule by rule.
+    #[test]
+    fn test_grpc_server_verifier_checks_what_go_checks() {
+        install_default_crypto_provider();
+        let dir = tempfile::TempDir::new().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let accepts = |ca_pem: &str, policy: &GrpcServerAuthPolicy, dialed: &str| {
+            std::fs::write(&ca, ca_pem).unwrap();
+            build_grpc_server_verifier(ca.to_str().unwrap(), policy)
+                .unwrap()
+                .verify_server_cert(
+                    &CertificateDer::from(leaf_der(COMPONENT_CERT_PEM)),
+                    &[],
+                    &ServerName::try_from(dialed.to_string()).unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_ok()
+        };
+        let any = GrpcServerAuthPolicy::default();
+        let host = GrpcServerAuthPolicy {
+            verify_host: true,
+            ..Default::default()
+        };
+        let names = |names: &str| GrpcServerAuthPolicy {
+            allowed_common_names: names.to_string(),
+            ..Default::default()
+        };
+        let domain = |domain: &str| GrpcServerAuthPolicy {
+            allowed_wildcard_domain: domain.to_string(),
+            ..Default::default()
+        };
+
+        assert!(accepts(CA_PEM, &any, "127.0.0.1"));
+        assert!(!accepts(FIRST_CERT_PEM, &any, "127.0.0.1"), "another CA");
+        assert!(!accepts(CA_PEM, &host, "127.0.0.1"));
+        assert!(accepts(CA_PEM, &host, "master01.dev"));
+        for (policy, ok) in [
+            (names("volume01.dev, master01.dev"), true),
+            (names("volume01.dev"), false),
+            (names("spiffe://cluster/master"), true),
+            (domain(".dev"), true),
+            (domain(".prod"), false),
+            // the URI ends in it, but is not a name under it
+            (domain("cluster/master"), false),
+        ] {
+            assert_eq!(accepts(CA_PEM, &policy, "127.0.0.1"), ok, "{policy:?}");
+        }
+
+        let mut unapplied = GrpcServerAuthPolicy {
+            unapplied_allowlist: Some("grpc.volume.master_allowed_server_commonnames".into()),
+            ..Default::default()
+        };
+        let err = build_grpc_server_verifier(ca.to_str().unwrap(), &unapplied).unwrap_err();
+        assert!(err.0.contains("master_allowed_server_commonnames is set"));
+        unapplied.allowed_common_names = "master01.dev".into();
+        assert!(accepts(CA_PEM, &unapplied, "127.0.0.1"));
+    }
+
+    #[test]
+    fn test_server_identity_uses_the_last_common_name() {
+        const TWO_CN_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBpjCCAU2gAwIBAgIUWUgoi3RI9VxYnXr/TjJLYddd+9gwCgYIKoZIzj0EAwIw\nKDEPMA0GA1UEAwwGbGVnYWN5MRUwEwYDVQQDDAxtYXN0ZXIwMS5kZXYwIBcNMjYx\nMjI3MTcxOTI1WhgPMjEyNjEyMDMxNzE5MjVaMCgxDzANBgNVBAMMBmxlZ2FjeTEV\nMBMGA1UEAwwMbWFzdGVyMDEuZGV2MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nVSXMsHoCDv1jAwtlQwHBOqB4PsdCpAuA7GsnVJT6xq/lXAc5cJ/Ji7zAXi2GMe61\nEOgDKTpoYDpm3MHZAdQoWqNTMFEwHQYDVR0OBBYEFOqyu0yrywWwcwvo/fYVt8cx\n7CINMB8GA1UdIwQYMBaAFOqyu0yrywWwcwvo/fYVt8cx7CINMA8GA1UdEwEB/wQF\nMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIhAPPry63ccT/QHTrjl0mSP2xucxd2YyBU\nGYNqRvsxNSsjAh8tGGmoEjqWR1b/7Laf0Ojp+7go5Grs6Oig27TmIus2\n-----END CERTIFICATE-----\n";
+        let cert = CertificateDer::from(leaf_der(TWO_CN_PEM));
+        assert_eq!(server_identities(&cert).unwrap().0, vec!["master01.dev"]);
+    }
+
+    #[test]
+    fn test_server_identity_uri_scheme_is_lowercased() {
+        const URI_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBoTCCAUegAwIBAgIUNtvtiGnyBE0olwkGz4P0wGZfTuEwCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIdm9sdW1lMDEwIBcNMjYxMjI3MTczMjQ4WhgPMjEyNjEyMDMx\nNzMyNDhaMBMxETAPBgNVBAMMCHZvbHVtZTAxMFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAE9DOpRS8RuIPnV3OgZbawGn9mqRYx16df9xC+F3Ggp3THsd9WFf0UFG/l\nzz+elSg1VhGGaZIVMqi6LkC3VsDoBqN3MHUwHQYDVR0OBBYEFIOvWQKFgyDnI+Qa\nY5moKLDE5dnGMB8GA1UdIwQYMBaAFIOvWQKFgyDnI+QaY5moKLDE5dnGMA8GA1Ud\nEwEB/wQFMAMBAf8wIgYDVR0RBBswGYYXU1BJRkZFOi8vY2x1c3Rlci9NYXN0ZXIw\nCgYIKoZIzj0EAwIDSAAwRQIhAMghuYkBNrnvFLu49Eyh6cUsj+CgEfhsXTz3MppU\nE39OAiANOUy/rxowmnmXDF+6vnxkO51mpN4fTFSQFprMv6RZ3Q==\n-----END CERTIFICATE-----\n";
+        let cert = CertificateDer::from(leaf_der(URI_PEM));
+        assert_eq!(
+            server_identities(&cert).unwrap().1,
+            vec!["spiffe://cluster/Master"]
+        );
     }
 
     fn leaf_der(pem: &str) -> Vec<u8> {

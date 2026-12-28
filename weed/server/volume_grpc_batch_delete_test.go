@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -104,4 +106,43 @@ func TestBatchDeleteFsyncsOnlyWhenAsked(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBatchDelete_RejectsOverflowingVolumeId(t *testing.T) {
+	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "", storage.NeedleMapInMemory,
+		[]types.DiskType{types.HardDriveType}, nil, 0, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.Version3, 0, types.HardDriveType, 0))
+
+	n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("chunk")}
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := store.WriteVolumeNeedle(1, n, true, false)
+	require.NoError(t, err)
+
+	// 4294967297 == 1<<32 + 1 would truncate to volume 1 if parsed as uint64.
+	overflowFid := fmt.Sprintf("4294967297,%s", needle.NewFileIdFromNeedle(1, n).GetNeedleIdCookie())
+	resp, err := (&VolumeServer{store: store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+		FileIds: []string{overflowFid},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+	require.Equal(t, int32(http.StatusBadRequest), resp.Results[0].Status, resp.Results[0].Error)
+
+	check := &needle.Needle{Id: 1, Cookie: 0x1234}
+	_, err = store.ReadVolumeNeedle(1, check, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("chunk"), check.Data)
+}
+
+func TestDeleteHandlerAndQuery_RejectOverflowingVolumeId(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/4294967297,0100001234", nil)
+	(&VolumeServer{}).DeleteHandler(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	err := (&VolumeServer{}).Query(&volume_server_pb.QueryRequest{
+		FromFileIds: []string{"4294967297,0100001234"},
+	}, nil)
+	require.ErrorIs(t, err, strconv.ErrRange)
 }

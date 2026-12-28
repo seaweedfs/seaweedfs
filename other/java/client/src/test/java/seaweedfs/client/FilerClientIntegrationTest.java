@@ -172,6 +172,9 @@ public class FilerClientIntegrationTest {
         assertTrue("Directory should exist", filerClient.exists(testDir));
         assertTrue("File should exist", filerClient.exists(testDir + "/file.txt"));
 
+        assertFalse("A delete that is not recursive should fail", filerClient.rm(testDir, false, true));
+        assertTrue("File should still exist", filerClient.exists(testDir + "/file.txt"));
+
         boolean success = filerClient.rm(testDir, true, true);
 
         assertTrue("Delete should succeed", success);

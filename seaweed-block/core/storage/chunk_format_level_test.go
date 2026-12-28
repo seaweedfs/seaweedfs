@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -177,9 +180,16 @@ func TestAttachAtLevelZeroOfAV11HeadOverAnUnmarkedStore(t *testing.T) {
 	f.mu.Lock()
 	f.headV11 = true // the volume's HEAD is already version 1
 	f.mu.Unlock()
+	var out bytes.Buffer
+	prior := log.Writer()
+	log.SetOutput(&out)
 	l, err := levelAttach(t, s, f, 0)
+	log.SetOutput(prior)
 	if err != nil {
 		t.Fatalf("level 0 over a version-1 HEAD: %v, want served", err)
+	}
+	if n := strings.Count(out.String(), "level=WARN storage: chunk layer attach: format_level_behind_volume"); n != 1 {
+		t.Fatalf("a volume with an assigned level 0 over a version-1 HEAD: %d warnings, want 1:\n%s", n, out.String())
 	}
 	if !l.v11 || !storeMarked(t, s) || !l.Stats().FormatLevelBehindVolume || !l.Stats().FormatV11 {
 		t.Fatalf("level 0 over a version-1 HEAD: v1.1 %v, marked %v, behind %v; want served as v1.1, reported", l.v11, storeMarked(t, s), l.Stats().FormatLevelBehindVolume)

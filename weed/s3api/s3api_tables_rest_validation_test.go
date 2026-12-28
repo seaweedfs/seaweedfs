@@ -96,6 +96,9 @@ func TestHandleRestOperationReturnsBadRequestForInvalidNamespaceQuery(t *testing
 			if got, want := body["__type"], s3tables.ErrCodeInvalidRequest; got != want {
 				t.Fatalf("expected __type=%q, got %q", want, got)
 			}
+			if got, want := rr.Header().Get("X-Amzn-ErrorType"), s3tables.ErrCodeBadRequestException; got != want {
+				t.Fatalf("expected X-Amzn-ErrorType=%q, got %q", want, got)
+			}
 			if !strings.Contains(body["message"], "invalid namespace") {
 				t.Fatalf("expected invalid namespace error message, got %q", body["message"])
 			}

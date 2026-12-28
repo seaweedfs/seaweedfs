@@ -25,6 +25,7 @@ import (
 type liveSourceFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	live    *filer_pb.Entry
+	byPath  map[string]*filer_pb.Entry
 	err     error
 	lookups atomic.Int32
 	asked   atomic.Value
@@ -35,6 +36,12 @@ func (s *liveSourceFiler) LookupDirectoryEntry(ctx context.Context, req *filer_p
 	s.asked.Store(req.Directory + "/" + req.Name)
 	if s.err != nil {
 		return nil, s.err
+	}
+	if s.byPath != nil {
+		if entry := s.byPath[req.Directory+"/"+req.Name]; entry != nil {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+		}
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
 	if s.live == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -197,6 +204,20 @@ func TestDeleteEntryVersionKeepsNonEmptyDirectory(t *testing.T) {
 	}
 }
 
+func TestDeleteEntryVersionOfAFolderKeepsAFileInItsPlace(t *testing.T) {
+	sink := &LocalSink{Dir: t.TempDir()}
+	file := filepath.Join(sink.Dir, "d")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.DeleteEntryVersion(file, stampedEntry("d", 100, 10, true), 200, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "x" {
+		t.Fatalf("d = %q, %v, want the file kept", got, err)
+	}
+}
+
 func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 	renamed := stampedEntry("new", 100, 10, false)
 	renamed.Content = []byte("old")
@@ -211,6 +232,7 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 		{"same version", renamed, nil, "old"},
 		{"source behind", stampedEntry("new", 50, 10, false), nil, "old"},
 		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "newer"},
+		{"newer link", stampedEntry("new", 200, 10, false), nil, "newer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
@@ -219,6 +241,15 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 			key := filepath.Join(dst.Dir, "new")
 			if err := os.WriteFile(key, []byte("newer"), 0600); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "newer link" {
+				// reads the same through a link
+				if err := os.Rename(key, key+".target"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("new.target", key); err != nil {
+					t.Skipf("symlink: %v", err)
+				}
 			}
 			err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil)
 			if (err != nil) != (tc.lookup != nil) {
@@ -272,5 +303,46 @@ func TestDeleteEntryVersionRemovesShortenedLongName(t *testing.T) {
 	}
 	if names, err := os.ReadDir(filepath.Join(dst.Dir, "sub")); err != nil || len(names) != 0 {
 		t.Fatalf("left %v, %v", names, err)
+	}
+}
+
+// after a file took a folder's place, events from before that are delivered again
+func TestReplayedEventsBelowAFile(t *testing.T) {
+	file := stampedEntry("d", 100, 10, false)
+	file.Content = []byte("x")
+	file.Attributes.FileSize = 1
+	for _, tc := range []struct {
+		name    string
+		live    *filer_pb.Entry
+		wantErr bool
+	}{
+		{name: "source has nothing below the file"},
+		{name: "source still has the path", live: stampedEntry("a", 300, 30, false), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := &LocalSink{Dir: t.TempDir()}
+			src := &liveSourceFiler{live: tc.live}
+			dst.SetSourceFiler(startLiveSourceFiler(t, src))
+			if err := dst.CreateEntry(filepath.Join(dst.Dir, "d"), file, nil); err != nil {
+				t.Fatal(err)
+			}
+			below := filepath.Join(dst.Dir, "d", "a")
+			if err := dst.CreateEntry(below, file, nil); (err != nil) != tc.wantErr {
+				t.Fatalf("create below the file: %v, want error %v", err, tc.wantErr)
+			}
+			if asked := src.asked.Load(); asked != "/src/d/a" {
+				t.Fatalf("asked the source for %v, want /src/d/a", asked)
+			}
+			// a latest version resolved elsewhere at the source is never outdated
+			if err := sink.CreateEntryLatest(dst, below, file, nil); err == nil {
+				t.Fatal("reported a latest version below a file as written")
+			}
+			if err := dst.DeleteEntryVersion(below, file, 200, false, nil); err != nil {
+				t.Fatalf("delete below the file: %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dst.Dir, "d")); err != nil || string(got) != "x" {
+				t.Fatalf("d = %q, %v, want it kept", got, err)
+			}
+		})
 	}
 }

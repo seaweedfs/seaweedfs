@@ -26,8 +26,7 @@ import (
 //	lostNames, lostNamesSwept               dropped: what is noted there matters for a second.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
-//	nextInodeId                             unused: inodes are derived from the path hash and
-//	                                        probed for collisions against inode2path.
+//	inodes                                  rebuilt: the new process counts from its own start.
 //	cacheMetaTtlSec                         configuration of the new process.
 
 func (i *InodeToPath) exportHandover(e *handoverEncoder) error {

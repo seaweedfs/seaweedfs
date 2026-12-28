@@ -83,6 +83,10 @@ func TestCompileWildcardPattern(t *testing.T) {
 		{"s3:Get*", "s3:GetObject", true},
 		{"s3:Get?bject", "s3:GetObject", true},
 		{"s3:*Object*", "s3:GetObjectAcl", true},
+		{"arn:aws:s3:::bucket/*", "arn:aws:s3:::bucket/x\ny.txt", true},
+		{"arn:aws:s3:::bucket/secret*", "arn:aws:s3:::bucket/secret\n", true},
+		{"arn:aws:s3:::bucket/a?b", "arn:aws:s3:::bucket/a\nb", true},
+		{"arn:aws:s3:::bucket/a", "arn:aws:s3:::bucket/a\n", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.pattern, func(t *testing.T) {

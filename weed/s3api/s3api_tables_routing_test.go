@@ -304,7 +304,6 @@ var unroutedS3TablesOperations = []struct {
 	path   string
 	body   string
 }{
-	{"UpdateTableMetadataLocation", http.MethodPut, "/tables/" + routingTestTableBucketARN + "/ns/t/metadata-location", `{"versionToken":"v","metadataLocation":"s3://b/m.json"}`},
 	{"PutTableBucketEncryption", http.MethodPut, "/buckets/" + routingTestTableBucketARN + "/encryption", `{"encryptionConfiguration":{"sseAlgorithm":"AES256"}}`},
 	{"GetTableBucketEncryption", http.MethodGet, "/buckets/" + routingTestTableBucketARN + "/encryption", ""},
 	{"DeleteTableBucketEncryption", http.MethodDelete, "/buckets/" + routingTestTableBucketARN + "/encryption", ""},
@@ -541,6 +540,35 @@ func TestRouting_GetTableMetadataLocationRESTReachesS3Tables(t *testing.T) {
 	if got := match.Vars["bucket"]; got != "tables" {
 		tmpl, _ := match.Route.GetPathTemplate()
 		t.Fatalf("GET signed for s3 matched %q with bucket %q; want the S3 route for bucket \"tables\"", tmpl, got)
+	}
+}
+
+func TestRouting_UpdateTableMetadataLocationRESTReachesS3Tables(t *testing.T) {
+	router, filer := newS3TablesServeTestServer(t, "")
+	const target = "/tables/" + routingTestTableBucketARN + "/ns/t/metadata-location"
+	const body = `{"versionToken":"v","metadataLocation":"s3://table-bucket/ns/t/metadata/v1.metadata.json"}`
+
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, newRoutingTestRequest(t, http.MethodPut, "localhost:8333", target, body, "s3tables"))
+	var resp struct {
+		Type string `json:"__type"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode body %q: %v", rr.Body.String(), err)
+	}
+	// The recording filer holds no tables, an answer only the handler gives.
+	if rr.Code != http.StatusNotFound || resp.Type != s3tables.ErrCodeNoSuchTable {
+		t.Fatalf("status %d __type %q, want 404 %s from the handler; body %s", rr.Code, resp.Type, s3tables.ErrCodeNoSuchTable, rr.Body.String())
+	}
+	if len(filer.Calls()) == 0 {
+		t.Fatal("the handler never looked the table up")
+	}
+
+	// UpdateTable takes a request without a version token, this operation does not
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, newRoutingTestRequest(t, http.MethodPut, "localhost:8333", target, `{"metadataLocation":"s3://table-bucket/ns/t/metadata/v1.metadata.json"}`, "s3tables"))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status %d without a version token, want 400; body %s", rr.Code, rr.Body.String())
 	}
 }
 

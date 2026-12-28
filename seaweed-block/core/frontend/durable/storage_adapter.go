@@ -333,6 +333,11 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		snapshot := reporter.CheckpointPersistence()
 		checkpoint = &snapshot
 	}
+	var localWrites *storage.LocalWriteStatus
+	if reporter, ok := b.storage.(interface{ LocalWrites() storage.LocalWriteStatus }); ok {
+		st := reporter.LocalWrites()
+		localWrites = &st
+	}
 	var walHold *storage.WALHoldStatus
 	if reporter, ok := b.storage.(interface{ WALHoldStatus() storage.WALHoldStatus }); ok {
 		st := reporter.WALHoldStatus()
@@ -391,6 +396,7 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		Closed:                closed,
 		WriteProfile:          writeProfile,
 		CheckpointPersistence: checkpoint,
+		LocalWrites:           localWrites,
 		DataSync:              dataSync,
 	}
 }

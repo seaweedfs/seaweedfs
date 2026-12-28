@@ -71,6 +71,8 @@ func TestIsBucketVersioned_ObjectLockImpliesVersioned(t *testing.T) {
 		s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled),
 	}}
 	assert.True(t, IsBucketVersioned(e))
+	e.Extended[s3_constants.ExtObjectLockEnabledKey] = []byte("true")
+	assert.True(t, IsBucketVersioned(e))
 	e.Extended[s3_constants.ExtObjectLockEnabledKey] = []byte("false")
 	assert.False(t, IsBucketVersioned(e))
 }
@@ -81,7 +83,7 @@ func TestAllActivePriorStates_EmptyInputs(t *testing.T) {
 }
 
 func TestAllActivePriorStates_SeedsAllActionsAsActive(t *testing.T) {
-	// Every (bucket, ruleHash, actionKind) tuple from the inputs must
+	// Every action of an enabled days rule must
 	// receive a PriorState with BootstrapComplete=true and
 	// Mode=ModeEventDriven so the scheduler dispatches matched events
 	// immediately rather than waiting for a per-action bootstrap walk.
@@ -195,6 +197,46 @@ func TestLoadCompileInputs_VersioningAttrPropagates(t *testing.T) {
 	assert.Empty(t, perr)
 	require.Len(t, inputs, 1)
 	assert.True(t, inputs[0].Versioned)
+}
+
+// A locked version is skipped when its event comes due, and the event is spent:
+// a locked bucket's noncurrent rules are walked as well as replayed.
+func TestLoadCompileInputs_ObjectLockNoncurrentRulesAreWalked(t *testing.T) {
+	const xml = `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter></Filter>
+<Expiration><Days>1</Days></Expiration>
+<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>
+</Rule></LifecycleConfiguration>`
+	client := &fakeFilerClient{tree: map[string][]*filer_pb.Entry{testBucketsRoot: {
+		bucketEntry("locked", map[string][]byte{
+			BucketLifecycleConfigurationXMLKey:   []byte(xml),
+			s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled),
+		}),
+		bucketEntry("legacy", map[string][]byte{
+			BucketLifecycleConfigurationXMLKey:   []byte(xml),
+			s3_constants.ExtVersioningKey:        []byte("Enabled"),
+			s3_constants.ExtObjectLockEnabledKey: []byte("true"),
+		}),
+		bucketEntry("plain", map[string][]byte{
+			BucketLifecycleConfigurationXMLKey: []byte(xml),
+			s3_constants.ExtVersioningKey:      []byte("Enabled"),
+		}),
+	}}}
+	inputs, _, err := LoadCompileInputs(context.Background(), client, testBucketsRoot)
+	require.NoError(t, err)
+	snap := engine.New().Compile(inputs, engine.CompileOptions{PriorStates: AllActivePriorStates(inputs)})
+
+	replay, walk := snap.RulesForShard(0, 30*s3lifecycle.DaysToDuration(1))
+	require.Len(t, replay.AllActions(), 6)
+	require.NotNil(t, walk)
+	require.Len(t, walk.AllActions(), 2)
+	walked := map[string]s3lifecycle.ActionKind{}
+	for _, a := range walk.AllActions() {
+		walked[a.Bucket] = a.Key.ActionKind
+	}
+	assert.Equal(t, map[string]s3lifecycle.ActionKind{
+		"locked": s3lifecycle.ActionKindNoncurrentDays,
+		"legacy": s3lifecycle.ActionKindNoncurrentDays,
+	}, walked)
 }
 
 func TestLoadCompileInputs_MalformedXMLBecomesParseError(t *testing.T) {

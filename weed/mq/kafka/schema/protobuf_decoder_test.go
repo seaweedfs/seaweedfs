@@ -1,13 +1,18 @@
 package schema
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // TestProtobufDecoder_BasicDecoding tests basic protobuf decoding functionality
@@ -123,6 +128,54 @@ func TestProtobufDecoder_Caching(t *testing.T) {
 		// Errors should be identical (indicating cache usage)
 		assert.Equal(t, err1.Error(), err2.Error())
 	})
+}
+
+// A message type that holds itself, here directly and through another one, has no finite
+// RecordType; the type then comes from the message.
+func TestProtobufDecoder_RecursiveMessage(t *testing.T) {
+	const schemaText = `syntax = "proto3";
+message Node { string name = 1; Node next = 2; Branch branch = 3; }
+message Branch { Node root = 1; }`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]string{"schema": schemaText, "schemaType": "PROTOBUF"})
+	}))
+	defer server.Close()
+	manager, err := NewManager(ManagerConfig{RegistryURL: server.URL})
+	require.NoError(t, err)
+	decoder, err := NewProtobufDecoderFromString(schemaText)
+	require.NoError(t, err)
+
+	produced := dynamicpb.NewMessage(decoder.descriptor)
+	require.NoError(t, protojson.Unmarshal([]byte(`{"name": "a", "next": {"name": "b", "next": {"name": "c"}},
+		"branch": {"root": {"name": "d"}}}`), produced))
+	payload, err := proto.Marshal(produced)
+	require.NoError(t, err)
+
+	decoded, err := manager.DecodeMessage(CreateConfluentEnvelope(FormatProtobuf, 1, nil, payload))
+	require.NoError(t, err)
+	assert.Len(t, decoded.RecordType.GetFields(), 3, "the record type has the fields of the message")
+	encoded, err := manager.EncodeMessage(decoded.RecordValue, 1, FormatProtobuf)
+	require.NoError(t, err)
+	fetched := dynamicpb.NewMessage(decoder.descriptor)
+	require.NoError(t, proto.Unmarshal(encoded[5:], fetched))
+	assert.True(t, proto.Equal(produced, fetched), "fetched %v, produced %v", fetched, produced)
+}
+
+func TestProtobufDecoder_InferRecordTypeCycles(t *testing.T) {
+	indirect, err := NewProtobufDecoderFromString(`syntax = "proto3";
+message A { B b = 1; }
+message B { A a = 1; }`)
+	require.NoError(t, err)
+	_, err = indirect.InferRecordType()
+	assert.Error(t, err, "a cycle through another type is recursive")
+
+	shared, err := NewProtobufDecoderFromString(`syntax = "proto3";
+message A { B first = 1; B second = 2; map<string, B> byName = 3; }
+message B { string s = 1; }`)
+	require.NoError(t, err)
+	recordType, err := shared.InferRecordType()
+	require.NoError(t, err, "a type used by several fields is not recursive")
+	assert.Len(t, recordType.GetFields(), 3)
 }
 
 // Helper function to create a complex test FileDescriptorSet

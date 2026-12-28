@@ -3,6 +3,7 @@ package lifecycle
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -13,17 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestLifecycleSkipsObjectLockedObjects: an object under Object Lock
-// retention must NOT be expired by the lifecycle worker. The handler's
-// enforceObjectLockProtections check (s3api_internal_lifecycle.go:47)
-// returns an error which the dispatcher classifies as
-// SKIPPED_OBJECT_LOCK. Pinning the integration end-to-end so a
-// regression in either the lock state lookup or the dispatcher's
-// outcome handling is caught.
-//
-// Companion positive control: a second object in the same bucket
-// without retention is expired by the same sweep — proves the rule
-// is firing AND that the lock check is selective, not a blanket skip.
+// TestLifecycleSkipsObjectLockedObjects: expiring the current version of a
+// versioned object adds a delete marker whether or not the version is locked,
+// as DeleteObject does. The locked version itself stays.
 func TestLifecycleSkipsObjectLockedObjects(t *testing.T) {
 	c := s3Client(t)
 	fc, fcClose := filerClient(t)
@@ -90,8 +83,7 @@ func TestLifecycleSkipsObjectLockedObjects(t *testing.T) {
 	freeVersionID := aws.ToString(freePut.VersionId)
 	require.NotEmpty(t, freeVersionID)
 
-	// Backdate both so they would otherwise both expire under the
-	// 1-day rule. The lock check is what distinguishes them.
+	// Backdate both so they expire under the 1-day rule.
 	// Versioning-enabled buckets store entries under .versions/v_<id>,
 	// not at the bare key path, so use backdateVersionedMtime.
 	backdateVersionedMtime(t, fc, bucket, lockedKey, aws.ToString(lockedPut.VersionId), 30)
@@ -100,19 +92,22 @@ func TestLifecycleSkipsObjectLockedObjects(t *testing.T) {
 	out := runLifecycleShard(t)
 	t.Logf("shell output:\n%s", out)
 
-	// Free object expires (positive control).
-	require.Eventuallyf(t, func() bool {
-		_, err := c.HeadObject(context.Background(), &s3.HeadObjectInput{
-			Bucket: aws.String(bucket), Key: aws.String(freeKey),
-		})
-		return isS3NotFound(err)
-	}, 30*time.Second, 500*time.Millisecond, "unlocked object must expire (control)")
+	for _, key := range []string{freeKey, lockedKey} {
+		require.Eventuallyf(t, func() bool {
+			_, err := c.HeadObject(context.Background(), &s3.HeadObjectInput{
+				Bucket: aws.String(bucket), Key: aws.String(key),
+			})
+			return isS3NotFound(err)
+		}, 30*time.Second, 500*time.Millisecond, "%s must expire", key)
+	}
 
-	// Locked object survives — Object Lock retention overrides the
-	// lifecycle rule. HEAD without versionId returns the still-current
-	// object data, not a 404.
-	_, err = c.HeadObject(context.Background(), &s3.HeadObjectInput{
-		Bucket: aws.String(bucket), Key: aws.String(lockedKey),
+	locked, err := c.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(lockedKey), VersionId: lockedPut.VersionId,
 	})
-	require.NoError(t, err, "object under GOVERNANCE retention must survive the sweep")
+	require.NoError(t, err, "version under GOVERNANCE retention must survive the sweep")
+	defer locked.Body.Close()
+	body, err := io.ReadAll(locked.Body)
+	require.NoError(t, err)
+	require.Equal(t, "locked", string(body))
+	require.Equal(t, types.ObjectLockModeGovernance, locked.ObjectLockMode)
 }

@@ -23,6 +23,8 @@ var (
 	// refused transaction were committed; an unknown commit result must not
 	// carry this sentinel. Running the transaction again reads the other write.
 	ErrTransactionConflict = errors.New("transaction conflict")
+	// ErrFollowsLog refuses a change to a copy that is not from its owner's log.
+	ErrFollowsLog = errors.New("a copy is changed by its owner's log only")
 )
 
 type ListEachEntryFunc func(entry *Entry) (bool, error)
@@ -197,6 +199,41 @@ func WithConflictsRefused(ctx context.Context) context.Context {
 // ConflictsRefused reports whether ctx carries WithConflictsRefused.
 func ConflictsRefused(ctx context.Context) bool {
 	return ctx.Value(conflictsRefusedKey{}) != nil
+}
+
+// BucketLinkStore is implemented by a store that keeps a file's hard link
+// record with the bucket, so that all names of the file have to be there. A
+// KvGet of the link id without a path finds the record in any bucket.
+type BucketLinkStore interface {
+	KeepsLinksInBucket() bool
+	// LinkBucket returns the bucket that has the record of a hard link, empty
+	// for a record that is in none or not there.
+	LinkBucket(ctx context.Context, hardLinkId HardLinkId) (bucket string, err error)
+}
+
+// BucketLogStore is implemented by a store that can keep a bucket as a copy of
+// another filer's, by that filer's log of the changes.
+type BucketLogStore interface {
+	// FollowsBucketLog reports whether the bucket is such a copy, and refuses
+	// other changes.
+	FollowsBucketLog(bucket string) bool
+	// BucketLogHas reports whether a change to the bucket at tsNs is in the log
+	// of this filer or of the owner it follows, or was lost with a former owner.
+	BucketLogHas(bucket string, tsNs int64) bool
+}
+
+type kvPathKey struct{}
+
+// WithKvPath says which entry the key-value records used under ctx belong to,
+// for a store that keeps a bucket's records with the bucket.
+func WithKvPath(ctx context.Context, path util.FullPath) context.Context {
+	return context.WithValue(ctx, kvPathKey{}, path)
+}
+
+// KvPath returns the path given to WithKvPath, or "".
+func KvPath(ctx context.Context) util.FullPath {
+	path, _ := ctx.Value(kvPathKey{}).(util.FullPath)
+	return path
 }
 
 // ExpiredLeftoverStore is implemented by a store whose rows expire on their

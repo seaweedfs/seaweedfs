@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 func TestChunkManifestExpansionAndBypass(t *testing.T) {
@@ -90,6 +91,63 @@ func TestChunkManifestExpansionAndBypass(t *testing.T) {
 	}
 	if len(gotManifest.Chunks) != 1 || gotManifest.Chunks[0].Fid != chunkFID {
 		t.Fatalf("manifest bypass read payload mismatch: %+v", gotManifest)
+	}
+}
+
+// With jwt.signing.read set, the server reads a manifest's chunks with a token
+// of its own, whether it holds the chunk or a peer does.
+func TestChunkManifestReadWithReadJWT(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	profile := matrix.P3()
+	clusterHarness := framework.StartMultiVolumeClusterAuto(t, profile, 2)
+	client := framework.NewHTTPClient()
+	// one volume on each server
+	volumeIDs := []uint32{111, 112}
+	for i, volumeID := range volumeIDs {
+		conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress(i))
+		defer conn.Close()
+		framework.AllocateVolume(t, grpcClient, volumeID, "")
+		if !waitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), volumeID, 1, 10*time.Second) {
+			t.Fatalf("master did not report volume %d within deadline", volumeID)
+		}
+	}
+
+	upload := func(server int, fid, query string, body []byte) {
+		req := newUploadRequest(t, clusterHarness.VolumeAdminURL(server)+"/"+fid+query, body)
+		req.Header.Set("Authorization", "Bearer "+string(security.GenJwtForVolumeServer(security.SigningKey(profile.JWTSigningKey), 60, fid)))
+		resp := framework.DoRequest(t, client, req)
+		answer := framework.ReadAllAndClose(t, resp)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload %s: %d %s", fid, resp.StatusCode, answer)
+		}
+	}
+	localFID := framework.NewFileID(volumeIDs[0], 772011, 0x5E6F7081)
+	peerFID := framework.NewFileID(volumeIDs[1], 772012, 0x6F708192)
+	upload(0, localFID, "", []byte("held here, "))
+	upload(1, peerFID, "", []byte("held by a peer"))
+	manifestBytes, err := json.Marshal(&operation.ChunkManifest{
+		Name: "manifest.bin",
+		Size: 25,
+		Chunks: []*operation.ChunkInfo{
+			{Fid: localFID, Offset: 0, Size: 11},
+			{Fid: peerFID, Offset: 11, Size: 14},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal chunk manifest: %v", err)
+	}
+	manifestFID := framework.NewFileID(volumeIDs[0], 772013, 0x708192A3)
+	upload(0, manifestFID, "?cm=true", manifestBytes)
+
+	req := mustNewRequest(t, http.MethodGet, clusterHarness.VolumeAdminURL(0)+"/"+manifestFID)
+	req.Header.Set("Authorization", "Bearer "+string(security.GenJwtForVolumeServer(security.SigningKey(profile.JWTReadKey), 60, manifestFID)))
+	resp := framework.DoRequest(t, client, req)
+	body := framework.ReadAllAndClose(t, resp)
+	if resp.StatusCode != http.StatusOK || string(body) != "held here, held by a peer" {
+		t.Fatalf("manifest read = %d %q", resp.StatusCode, body)
 	}
 }
 

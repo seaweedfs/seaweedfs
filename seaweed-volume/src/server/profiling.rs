@@ -177,6 +177,7 @@ mod tests {
             grpc_allowed_wildcard_domain: String::new(),
             grpc_volume_allowed_common_names: vec![],
             grpc_health_check_common_names: vec![],
+            grpc_server_auth: Default::default(),
             tls_policy: TlsPolicy::default(),
             security_file: String::new(),
             security_file_name: String::new(),

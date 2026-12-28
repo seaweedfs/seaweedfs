@@ -23,6 +23,17 @@ import (
 // advanced since planning. The caller should not retry the same plan.
 var errStalePlan = errors.New("stale plan: table head changed since planning")
 
+// bindRegistration ties config to the registration state was read from; a
+// state of another registration is a stale plan.
+func (c *Config) bindRegistration(state *tableState) error {
+	if c.registration == nil {
+		c.registration = &state.CreatedAt
+	} else if !state.CreatedAt.Equal(*c.registration) {
+		return fmt.Errorf("%w: table registered again", errStalePlan)
+	}
+	return nil
+}
+
 // errMetadataVersionConflict is returned when the xattr update detects a
 // concurrent metadata version change (compare-and-swap failure).
 var errMetadataVersionConflict = errors.New("metadata version conflict")
@@ -48,6 +59,9 @@ func (h *Handler) expireSnapshots(
 	state, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
+	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
 	}
 	meta, dataPath := state.Metadata, state.DataPath
 
@@ -97,6 +111,10 @@ func (h *Handler) expireSnapshots(
 	for f := range keptFiles {
 		addFilerPathSpellings(keptFilerPaths, bucketName, dataPath, f)
 	}
+	plannedLists := make(map[int64]string, len(snapshots))
+	for _, snap := range snapshots {
+		plannedLists[snap.SnapshotID] = snap.ManifestList
+	}
 
 	// Use MetadataBuilder to remove snapshots and create new metadata
 	err = h.commitWithRetry(ctx, filerClient, bucketName, tablePath, state.MetadataFileName, config, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
@@ -114,13 +132,26 @@ func (h *Handler) expireSnapshots(
 				return errStalePlan
 			}
 		}
+		// The kept files were collected from the planned snapshots; one
+		// added since can reference files this plan deletes.
+		for _, snap := range currentMeta.Snapshots() {
+			if list, ok := plannedLists[snap.SnapshotID]; !ok || list != snap.ManifestList {
+				return errStalePlan
+			}
+		}
 		return builder.RemoveSnapshots(toExpire, false)
 	})
 	if err != nil {
 		return "", nil, fmt.Errorf("commit snapshot expiration: %w", err)
 	}
 
-	// Delete files exclusively referenced by expired snapshots (best-effort)
+	// Delete files exclusively referenced by expired snapshots (best-effort).
+	// A table dropped since the commit can leave its files to a registration
+	// that took the same root, and that one may still reference them.
+	if current, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath); err != nil || !current.CreatedAt.Equal(state.CreatedAt) {
+		glog.Warningf("iceberg maintenance: keeping the files of expired snapshots of %s/%s, its registration changed after the commit: %v", bucketName, tablePath, err)
+		expiredFiles = nil
+	}
 	tableBase := path.Join(s3tables.TablesPath, bucketName, dataPath) + "/"
 	deletedCount := 0
 	for filePath := range expiredFiles {
@@ -316,6 +347,9 @@ func (h *Handler) removeOrphans(
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
+	}
 	roots, err := s3tables.CatalogRecordRoots(ctx, filerClient, bucketName)
 	if err != nil {
 		return "", nil, fmt.Errorf("list catalog records: %w", err)
@@ -428,6 +462,9 @@ func (h *Handler) rewriteManifests(
 	state, err := loadCurrentMetadata(ctx, filerClient, bucketName, tablePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
+	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
 	}
 	meta, dataPath := state.Metadata, state.DataPath
 	if mainIsBehind(meta) {
@@ -749,11 +786,19 @@ func (h *Handler) commitWithOptions(
 		if err != nil {
 			return fmt.Errorf("load metadata (attempt %d): %w", attempt, err)
 		}
+		if config.registration != nil {
+			if err := config.bindRegistration(state); err != nil {
+				return err
+			}
+		}
 		meta, metaFileName, dataPath := state.Metadata, state.MetadataFileName, state.DataPath
 
 		// Build new metadata — pass the current metadata file location so the
 		// metadata log correctly records where the previous version lives.
 		currentMetaFilePath := absoluteIcebergPath(bucketName, dataPath, "metadata", metaFileName)
+		if rel, err := normalizeIcebergPath(state.MetadataLocation, bucketName, dataPath); state.MetadataLocation != "" && err == nil {
+			currentMetaFilePath = absoluteIcebergPath(bucketName, rel)
+		}
 		builder, err := table.MetadataBuilderFromBase(meta, currentMetaFilePath)
 		if err != nil {
 			return fmt.Errorf("create metadata builder (attempt %d): %w", attempt, err)
@@ -781,7 +826,7 @@ func (h *Handler) commitWithOptions(
 
 		// Determine new metadata file name. Include a timestamp suffix so
 		// concurrent writers stage to distinct files instead of clobbering.
-		currentVersion := extractMetadataVersion(metaFileName)
+		currentVersion := state.MetadataVersion
 		newVersion := currentVersion + 1
 		newMetadataFileName := fmt.Sprintf("v%d-%d.metadata.json", newVersion, time.Now().UnixNano())
 
@@ -802,7 +847,7 @@ func (h *Handler) commitWithOptions(
 		// Update the table entry's xattr with new metadata (CAS on version)
 		tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 		newMetadataLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", newMetadataFileName)
-		err = updateTableMetadataXattrWith(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation, opts)
+		err = updateTableMetadataXattrWith(ctx, filerClient, tableDir, currentVersion, state.VersionToken, metadataBytes, newMetadataLocation, opts)
 		if err != nil {
 			// Use a detached context for cleanup so staged files are removed
 			// even if the original context was canceled.

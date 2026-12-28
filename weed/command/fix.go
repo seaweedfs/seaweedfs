@@ -215,16 +215,22 @@ func selectVolumeFile(name, ext, collection string, volumeId int64) (vf volumeFi
 	return vf, true, nil
 }
 
-// fixEcxFromShardsInDir finds EC volumes in files (identified by their .ec00
-// data shard) and regenerates the .ecx (and .vif when missing) for each,
+// fixEcxFromShardsInDir finds EC volumes in files (identified by any of their
+// .ec## shards) and regenerates the .ecx (and .vif when missing) for each,
 // honoring the -collection and -volumeId filters.
 func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
-	const shard0Ext = ".ec00"
+	seen := make(map[string]bool)
 	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), shard0Ext) {
+		// any shard names the volume: .ec00 may be one of those to reconstruct
+		ext := path.Ext(file.Name())
+		if id, err := strconv.Atoi(strings.TrimPrefix(ext, ".ec")); err != nil || id < 0 || id >= erasure_coding.MaxShardCount || ext != erasure_coding.ToExt(id) {
 			continue
 		}
-		baseFileName := file.Name()[:len(file.Name())-len(shard0Ext)]
+		baseFileName := strings.TrimSuffix(file.Name(), ext)
+		if seen[baseFileName] {
+			continue
+		}
+		seen[baseFileName] = true
 		collection, volumeIdStr := splitVolumeFileName(baseFileName)
 		if *fixVolumeCollection != "" && collection != *fixVolumeCollection {
 			continue
@@ -232,7 +238,7 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 		volumeId, parseErr := strconv.ParseInt(volumeIdStr, 10, 64)
 		if parseErr != nil {
 			fmt.Printf("Failed to parse volume id from %s: %v\n", baseFileName, parseErr)
-			if *fixIgnoreError {
+			if *fixIgnoreError || !util.FileExists(path.Join(basePath, baseFileName+erasure_coding.ToExt(0))) {
 				SetCommandExitStatus(1)
 				continue
 			}
@@ -420,13 +426,16 @@ func doFixOneVolume(basepath string, baseFileName string, collection string, vol
 func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int64) {
 	base := path.Join(basePath, baseFileName)
 
+	// Only volumes holding shard 0 were looked at before, so the others must not
+	// stop the repair of the rest.
+	shardZero, shardZeroErr := os.Stat(base + erasure_coding.ToExt(0))
+	stopOnError := !*fixIgnoreError && shardZeroErr == nil && shardZero.Size() > 0
 	fail := func(err error) {
-		if *fixIgnoreError {
-			glog.Error(err)
-			SetCommandExitStatus(1)
-		} else {
+		if stopOnError {
 			glog.Fatal(err)
 		}
+		glog.Error(err)
+		SetCommandExitStatus(1)
 	}
 
 	ecxName := base + ".ecx"

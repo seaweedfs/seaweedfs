@@ -74,7 +74,7 @@ func buildVacuumVolumeListResponse(t *testing.T, serverAddress string, volumeID 
 				Size:             volumeSize,
 				DeletedByteCount: deletedBytes,
 				ModifiedAtSecond: volumeModifiedAt,
-				ReplicaPlacement: 1,
+				ReplicaPlacement: 0,
 				ReadOnly:         false,
 			},
 		},

@@ -112,6 +112,9 @@ public class SeaweedFileSystem extends FileSystem {
             // This ensures proper position tracking for positioned reads (critical for
             // Parquet)
             return new FSDataInputStream(new BufferedFSInputStream(inputStream, 4 * seaweedBufferSize));
+        } catch (IOException ex) {
+            // callers tell a FileNotFoundException from other failures
+            throw ex;
         } catch (Exception ex) {
             LOG.error("Failed to open file: {} bufferSize:{}", path, bufferSize, ex);
             throw new IOException("Failed to open file: " + path, ex);
@@ -143,6 +146,9 @@ public class SeaweedFileSystem extends FileSystem {
                     overwrite, permission,
                     seaweedBufferSize, replicaPlacement);
             return new FSDataOutputStream(outputStream, statistics);
+        } catch (IOException ex) {
+            // callers tell a FileAlreadyExistsException from other failures
+            throw ex;
         } catch (Exception ex) {
             LOG.error("Failed to create file: {} bufferSize:{} blockSize:{}", path, bufferSize, blockSize, ex);
             throw new IOException("Failed to create file: " + path, ex);
@@ -185,9 +191,10 @@ public class SeaweedFileSystem extends FileSystem {
         final Path finalPath = path; // For use in anonymous inner class
         try {
             int seaweedBufferSize = this.getConf().getInt(FS_SEAWEED_BUFFER_SIZE, FS_SEAWEED_DEFAULT_BUFFER_SIZE);
-            SeaweedHadoopOutputStream outputStream = (SeaweedHadoopOutputStream) seaweedFileSystemStore.createFile(path,
-                    false, null, seaweedBufferSize, "");
+            OutputStream outputStream = seaweedFileSystemStore.appendFile(path, seaweedBufferSize);
             return new FSDataOutputStream(outputStream, statistics);
+        } catch (IOException ex) {
+            throw ex;
         } catch (Exception ex) {
             LOG.error("Failed to append to file: {} bufferSize:{}", path, bufferSize, ex);
             throw new IOException("Failed to append to file: " + path, ex);
@@ -195,35 +202,39 @@ public class SeaweedFileSystem extends FileSystem {
     }
 
     @Override
+    public boolean hasPathCapability(Path path, String capability) throws IOException {
+        return CommonPathCapabilities.FS_APPEND.equalsIgnoreCase(capability)
+                || super.hasPathCapability(path, capability);
+    }
+
+    @Override
     public boolean rename(Path src, Path dst) throws IOException {
 
         LOG.debug("rename path: {} => {}", src, dst);
+
+        src = qualify(src);
+        dst = qualify(dst);
 
         if (src.isRoot()) {
             return false;
         }
 
         if (src.equals(dst)) {
-            return true;
+            return seaweedFileSystemStore.lookupEntry(src) != null;
         }
         FilerProto.Entry entry = seaweedFileSystemStore.lookupEntry(dst);
 
-        Path adjustedDst = dst;
-
-        if (entry != null) {
-            FileStatus dstFileStatus = getFileStatus(dst);
-            String sourceFileName = src.getName();
-            if (!dstFileStatus.isDirectory()) {
+        if (entry == null) {
+            if (seaweedFileSystemStore.isBelowFile(dst)) {
                 return false;
             }
-            adjustedDst = new Path(dst, sourceFileName);
+        } else if (!entry.getIsDirectory()) {
+            return false;
+        } else {
+            dst = new Path(dst, src.getName());
         }
 
-        Path qualifiedSrcPath = qualify(src);
-        Path qualifiedDstPath = qualify(adjustedDst);
-
-        seaweedFileSystemStore.rename(qualifiedSrcPath, qualifiedDstPath);
-        return true;
+        return seaweedFileSystemStore.rename(src, dst);
     }
 
     @Override
@@ -233,15 +244,13 @@ public class SeaweedFileSystem extends FileSystem {
 
         path = qualify(path);
 
-        FilerProto.Entry entry = seaweedFileSystemStore.lookupEntry(path);
-
-        if (entry == null) {
-            return true;
+        // false says that nothing was deleted
+        if (path.isRoot() || seaweedFileSystemStore.lookupEntry(path) == null) {
+            return false;
         }
 
-        FileStatus fileStatus = getFileStatus(path);
-
-        return seaweedFileSystemStore.deleteEntries(path, fileStatus.isDirectory(), recursive);
+        seaweedFileSystemStore.deleteEntry(path, recursive);
+        return true;
 
     }
 
@@ -340,6 +349,20 @@ public class SeaweedFileSystem extends FileSystem {
         path = qualify(path);
 
         seaweedFileSystemStore.setPermission(path, permission);
+    }
+
+    /**
+     * Set the modification and the access time of a path.
+     *
+     * @param path  The path
+     * @param mtime The modification time in milliseconds, or -1 to leave it as it is
+     * @param atime The access time in milliseconds, or -1 to leave it as it is
+     */
+    @Override
+    public void setTimes(Path path, long mtime, long atime) throws IOException {
+        LOG.debug("setTimes path: {}", path);
+
+        seaweedFileSystemStore.setTimes(qualify(path), mtime, atime);
     }
 
     Path qualify(Path path) {

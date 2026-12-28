@@ -284,7 +284,7 @@ func TestResolveDotNameFromRecordOfEarlierMount(t *testing.T) {
 	if status != fuse.OK || path != file || gotInode != inode {
 		t.Fatalf("resolveDotName(.) = %q, %d, %v; want %q, %d, OK", path, gotInode, status, file, inode)
 	}
-	wfs.inodeToPath.RememberForgotten(inode, file)
+	wfs.inodeToPath.RememberForgotten(inode, file, "")
 	if !wfs.inodeToPath.LookupHandle(file, inode, false) {
 		t.Fatalf("LookupHandle refused the recorded path")
 	}
@@ -296,8 +296,10 @@ func TestResolveDotNameFromRecordOfEarlierMount(t *testing.T) {
 		t.Fatalf("unrecorded inode: status %v, want ESTALE", status)
 	}
 	kv.err = errors.New("store unavailable")
-	if _, _, status := wfs.resolveDotName(context.Background(), inode+2, "."); status != fuse.EIO {
-		t.Fatalf("store error: status %v, want EIO", status)
+	for _, name := range []string{".", ".."} {
+		if status := wfs.Lookup(nil, &fuse.InHeader{NodeId: inode + 2}, name, &fuse.EntryOut{}); status != fuse.Status(syscall.ETIMEDOUT) {
+			t.Fatalf("store error: status %v of %s, want ETIMEDOUT", status, name)
+		}
 	}
 }
 
