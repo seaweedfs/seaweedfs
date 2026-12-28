@@ -66,10 +66,12 @@ type FilerSink struct {
 	uploader          *operation.Uploader
 	jwtForFiler       security.FilerJwtProvider
 	filerTokenSource  security.FilerTokenSource
-	// lastServedFileId is the most recent chunk the source did serve, the probe
-	// sourceStillServesChunks re-checks before writing an entry off.
-	lastServedFileId atomic.Pointer[string]
-	missingVolumes   sync.Map // source volume id -> time.Time first found unlocatable
+	// servedProbes are the chunks the source did serve most recently, newest
+	// first and one per volume: the probes sourceStillServesChunks re-checks
+	// before writing an entry off.
+	servedMu       sync.Mutex
+	servedProbes   []string
+	missingVolumes sync.Map // source volume id -> time.Time first found unlocatable
 	// missingNeedles records when each file id first came back not-found from an
 	// answering volume: only that needle serving again resets it, so a live
 	// volume's other needles neither shorten nor restart the wait.

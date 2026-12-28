@@ -717,19 +717,82 @@ func (fs *FilerSink) sourceNeedleMissingSince(fileId string) time.Time {
 	return since.(time.Time)
 }
 
-// sourceServed records a chunk the source did serve: the probe
+// maxServedProbes bounds the probes kept. They are of different volumes, so
+// the volume of the newest one being down does not decide alone.
+const maxServedProbes = 8
+
+// sourceServed records a chunk the source did serve: a probe
 // sourceStillServesChunks re-checks, proof its volume is locatable again, and
 // proof the needle itself is back if it had been reported missing.
 func (fs *FilerSink) sourceServed(fileId string) {
-	fs.lastServedFileId.Store(&fileId)
+	fs.rememberServed(fileId)
 	fs.missingVolumes.Delete(filer.VolumeId(fileId))
 	fs.missingNeedles.Delete(fileId)
 }
 
-// sourceStillServesChunks reports whether the source cluster can still produce the
-// last chunk it served. A volume with no locations reads the same whether it was
-// vacuumed away or every replica is down, so before an entry is written off the
-// sink re-reads a file id the source did serve: if that one cannot be produced
+// rememberServed makes fileId the newest probe, in place of an older one of
+// its volume.
+func (fs *FilerSink) rememberServed(fileId string) {
+	volumeId := filer.VolumeId(fileId)
+	fs.servedMu.Lock()
+	defer fs.servedMu.Unlock()
+	if len(fs.servedProbes) > 0 && filer.VolumeId(fs.servedProbes[0]) == volumeId {
+		fs.servedProbes[0] = fileId
+		return
+	}
+	probes := make([]string, 0, maxServedProbes)
+	probes = append(probes, fileId)
+	for _, probe := range fs.servedProbes {
+		if len(probes) == maxServedProbes {
+			break
+		}
+		if filer.VolumeId(probe) != volumeId {
+			probes = append(probes, probe)
+		}
+	}
+	fs.servedProbes = probes
+}
+
+// ServedChunks returns the probes, newest first, for the sync cursor: a
+// restarted sync takes them back with SeedServedChunks.
+func (fs *FilerSink) ServedChunks() []string {
+	fs.servedMu.Lock()
+	defer fs.servedMu.Unlock()
+	return append([]string(nil), fs.servedProbes...)
+}
+
+// SeedServedChunks takes the probes a previous run of the sync kept in its
+// cursor. A sync that has served nothing since it started has no probe of its
+// own, so without them it could never write off an entry whose volume has no
+// location, however long the rest of the source keeps serving. They queue
+// behind the chunks served since, which stay newer.
+func (fs *FilerSink) SeedServedChunks(fileIds []string) {
+	fs.servedMu.Lock()
+	defer fs.servedMu.Unlock()
+	for _, fileId := range fileIds {
+		if len(fs.servedProbes) == maxServedProbes {
+			return
+		}
+		if fileId == "" || fs.hasProbeOfVolumeLocked(filer.VolumeId(fileId)) {
+			continue
+		}
+		fs.servedProbes = append(fs.servedProbes, fileId)
+	}
+}
+
+func (fs *FilerSink) hasProbeOfVolumeLocked(volumeId string) bool {
+	for _, probe := range fs.servedProbes {
+		if filer.VolumeId(probe) == volumeId {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceStillServesChunks reports whether the source cluster can still produce one
+// of the last chunks it served. A volume with no locations reads the same whether it
+// was vacuumed away or every replica is down, so before an entry is written off the
+// sink re-reads file ids the source did serve: if none of them can be produced
 // either the source is in an outage, and skipping would drop live files wholesale.
 // It is a read and not a lookup because a lookup only proves the master still has
 // the topology, not that a volume server answers.
@@ -737,17 +800,16 @@ func (fs *FilerSink) sourceStillServesChunks() bool {
 	if fs.filerSource == nil {
 		return false
 	}
-	probe := fs.lastServedFileId.Load()
-	if probe == nil {
-		return false
+	for _, probe := range fs.ServedChunks() {
+		_, _, resp, err := fs.filerSource.ReadPart(probe, 0)
+		if err != nil {
+			glog.V(0).Infof("source cannot serve %s either, so it is not only the one chunk: %v", probe, err)
+			continue
+		}
+		util_http.CloseResponse(resp)
+		return true
 	}
-	_, _, resp, err := fs.filerSource.ReadPart(*probe, 0)
-	if err != nil {
-		glog.V(0).Infof("source cannot serve %s either, so it is not only the one chunk: %v", *probe, err)
-		return false
-	}
-	util_http.CloseResponse(resp)
-	return true
+	return false
 }
 
 // sourceDroppedChunk reports whether the live source entry still exists but no

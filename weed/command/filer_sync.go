@@ -422,6 +422,13 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
 
 	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
+	// a restarted sync has served nothing yet: the chunks its previous run
+	// served are its probes until it serves some itself
+	if previous, err := loadSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName); err == nil {
+		filerSink.SeedServedChunks(previous.ServedChunks)
+	} else if !errors.Is(err, filer_pb.ErrNotFound) {
+		glog.V(0).Infof("read sync position on %s: %v", sourceFiler, err)
+	}
 	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
 	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
 	host, _ := os.Hostname()
@@ -446,6 +453,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 		cursor.Checkpointed = checkpointed
 		cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
 		cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
+		cursor.ServedChunks = filerSink.ServedChunks()
 		return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
 	})
 

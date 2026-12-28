@@ -44,6 +44,20 @@ func saveSyncCursor(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerA
 	return err
 }
 
+// loadSyncCursor reads the cursor a previous run of the sync kept on the source filer.
+func loadSyncCursor(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, name string) (cursor filer.SyncCursor, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = pb.WithGrpcFilerClient(false, 0, sourceFiler, sourceGrpcDialOption, sourceTokenSource, func(client filer_pb.SeaweedFilerClient) error {
+		content, err := filer.ReadInsideFiler(ctx, client, filer.SyncCursorDir, name)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(content, &cursor)
+	})
+	return
+}
+
 // keepSyncCursor saves the cursor once the sync has a position, retries a
 // failed save on the next tick, and then rewrites it hourly even when the
 // position is stuck, so the purge keeps honoring a running sync and lets a

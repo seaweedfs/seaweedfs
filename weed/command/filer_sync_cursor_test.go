@@ -1,10 +1,16 @@
 package command
 
 import (
+	"context"
 	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 type cursorSave struct {
@@ -85,4 +91,55 @@ func TestKeepSyncCursorRetriesFailedSave(t *testing.T) {
 	tick <- time.Now()
 	tick <- time.Now()
 	expectNoCursorSave(t, saves)
+}
+
+// entryFilerServer keeps the entries SaveInsideFiler writes, so that
+// ReadInsideFiler reads them back.
+type entryFilerServer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[string]*filer_pb.Entry
+}
+
+func (s *entryFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.entries[req.Directory+"/"+req.Name]}, nil
+}
+
+func (s *entryFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[req.Directory+"/"+req.Entry.Name] = req.Entry
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (s *entryFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[req.Directory+"/"+req.Entry.Name] = req.Entry
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+// The next run of the sync reads back the chunks the source served, its probes
+// until it serves some itself.
+func TestSyncCursorKeepsServedChunksForTheNextRun(t *testing.T) {
+	address, dial := startFiler(t, &entryFilerServer{entries: map[string]*filer_pb.Entry{}})
+	name := syncCursorName(7, "/buckets")
+
+	if _, err := loadSyncCursor(dial, address, nil, name); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("a sync that never ran has no cursor, got %v", err)
+	}
+	for _, served := range [][]string{{"5,01abc", "3,02def"}, {"6,04aaa"}} {
+		if err := saveSyncCursor(dial, address, nil, name, filer.SyncCursor{TsNs: 100, ServedChunks: served}); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+		got, err := loadSyncCursor(dial, address, nil, name)
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if got.TsNs != 100 || !slices.Equal(got.ServedChunks, served) {
+			t.Fatalf("read back %+v, want the served chunks %v", got, served)
+		}
+	}
 }

@@ -1095,8 +1095,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 
 	t.Run("source still serving", func(t *testing.T) {
 		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
 			t.Fatalf("expected the entry to be skipped, got %v", err)
@@ -1127,8 +1126,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 
 	t.Run("source locating nothing", func(t *testing.T) {
 		fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst"}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
 			t.Fatalf("expected the error to be held for a retry, got %v", err)
@@ -1144,8 +1142,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 			filerSource: startSourceFiler(t, 5, strings.TrimPrefix(gone.URL, "http://"), "5616"),
 			dir:         "/dst",
 		}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
 			t.Fatalf("a volume the master lists but no server answers must not license a skip, got %v", err)
@@ -1159,6 +1156,66 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 			t.Fatalf("expected the error to be held with no probe to check, got %v", err)
 		}
 	})
+
+	t.Run("newest probe down, an older one of another volume serving", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
+		fs.rememberServed(probe)
+		fs.rememberServed("5618,03abc")
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
+			t.Fatalf("one probe the source still serves shows it is not an outage, got %v", err)
+		}
+	})
+
+	t.Run("restarted with the probes of its previous run", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
+		fs.SeedServedChunks([]string{"5618,03abc", probe})
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
+			t.Fatalf("a restarted sync that has served nothing yet must still skip, got %v", err)
+		}
+	})
+
+	t.Run("restarted, the source serving none of the probes", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst"}
+		fs.SeedServedChunks([]string{"5618,03abc", probe})
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
+			t.Fatalf("expected the error to be held while no probe can be read, got %v", err)
+		}
+	})
+}
+
+// The probes are the newest served chunks, one per volume and at most
+// maxServedProbes; those taken from a previous run never push out a chunk served
+// since.
+func TestServedChunksOnePerVolume(t *testing.T) {
+	fs := &FilerSink{}
+	fs.rememberServed("1,01")
+	fs.rememberServed("2,01")
+	fs.rememberServed("1,02")
+	require.Equal(t, []string{"1,02", "2,01"}, fs.ServedChunks())
+
+	fs = &FilerSink{}
+	for v := 1; v <= maxServedProbes+2; v++ {
+		fs.rememberServed(fmt.Sprintf("%d,01", v))
+	}
+	fs.rememberServed("3,02")
+	fs.rememberServed("3,03")
+	require.Equal(t, []string{"3,03", "10,01", "9,01", "8,01", "7,01", "6,01", "5,01", "4,01"}, fs.ServedChunks())
+
+	fs = &FilerSink{}
+	fs.rememberServed("7,05")
+	fs.SeedServedChunks([]string{"7,01", "", "8,01", "8,02"})
+	require.Equal(t, []string{"7,05", "8,01"}, fs.ServedChunks())
+
+	seeds := make([]string, 0, maxServedProbes+2)
+	for v := 1; v <= maxServedProbes+2; v++ {
+		seeds = append(seeds, fmt.Sprintf("%d,01", v))
+	}
+	fs.SeedServedChunks(seeds)
+	require.Len(t, fs.ServedChunks(), maxServedProbes)
+	require.Equal(t, "7,05", fs.ServedChunks()[0])
 }
 
 // An incremental sink's dated target keys cannot be mapped back to a source path,
