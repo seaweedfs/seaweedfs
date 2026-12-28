@@ -176,12 +176,15 @@ func (vs *VolumeServer) lookupReadTargets(ctx context.Context, volumeId needle.V
 			listed = true
 			continue
 		}
-		rawURL, _ := util_http.NormalizeUrl(loc.Url)
-		if target, parseErr := url.Parse(rawURL); parseErr == nil {
+		rawURL, normalizeErr := util_http.NormalizeUrl(loc.Url)
+		if normalizeErr != nil {
+			continue
+		}
+		if target, parseErr := url.Parse(rawURL); parseErr == nil && target.Host != "" {
 			targets = append(targets, target)
 		}
 	}
-	if listed && len(targets) == 0 {
+	if len(lookupResult.Locations) > 0 && len(targets) == 0 {
 		stats.VolumeServerHandlerCounter.WithLabelValues(stats.EmptyReadProxyLoc).Inc()
 		glog.V(0).Infof("no other server has volume %d: %+v, %s", volumeId, lookupResult.Locations, location)
 	}
