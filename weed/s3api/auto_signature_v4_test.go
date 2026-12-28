@@ -2164,7 +2164,7 @@ func TestSignedHostRetargetThroughRouter(t *testing.T) {
 		{"virtual host forwarded onto the same host on another port", "s3.test:8333,files.s3.test:9000", "", "alpha-bkt.files.s3.test:8333", "/report.txt", "alpha-bkt.files.s3.test:9000", "alpha-bkt.files.s3.test:8333", s3err.ErrAccessDenied},
 		{"virtual host forwarded back onto the same host on another port", "s3.test:8333,files.s3.test:9000", "", "alpha-bkt.files.s3.test:9000", "/report.txt", "alpha-bkt.files.s3.test:8333", "alpha-bkt.files.s3.test:9000", s3err.ErrAccessDenied},
 		{"path style forwarded onto the same host on a port domain", "s3.test:9000", "", "alpha-bkt.s3.test:8333", "/beta-bkt/report.txt", "alpha-bkt.s3.test:9000", "alpha-bkt.s3.test:8333", s3err.ErrAccessDenied},
-		{"virtual host forwarded with a lowercased host on a default port domain", "s3.test:443", "", "alpha-bkt.S3.TEST", "/report.txt", "alpha-bkt.s3.test:443", "alpha-bkt.S3.TEST", s3err.ErrNone},
+		{"path style on a mixed-case host forwarded onto a default port host", "s3.test:443", "", "alpha-bkt.S3.TEST", "/beta-bkt/report.txt", "alpha-bkt.s3.test:443", "alpha-bkt.S3.TEST", s3err.ErrAccessDenied},
 		{"virtual host forwarded onto an uppercased bucket on a default port domain", "s3.test:443", "", "alpha-bkt.s3.test", "/report.txt", "ALPHA-BKT.s3.test:443", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
 	}
 	for _, tt := range tests {
