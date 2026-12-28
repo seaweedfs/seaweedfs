@@ -227,3 +227,106 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	require.NoError(t, err)
 	require.Empty(t, lease(f1, kept.Version).Shards)
 }
+
+// Three filers report their loads, and do what the master asks for.
+func TestMasterMovesBucketsOffABusyFiler(t *testing.T) {
+	mc := NewMasterCluster(t, false)
+	masters := make(map[string]pb.ServerAddress)
+	for i := range 3 {
+		mc.StartNode(i)
+		masters[mc.NodeAddress(i)] = pb.ServerAddress(mc.NodeAddress(i))
+	}
+	require.NoError(t, mc.WaitForLeader(leaderElectionTimeout))
+	filers := []string{"127.0.0.1:18891", "127.0.0.1:18892", "127.0.0.1:18893"}
+	join := func(filer string) {
+		filerClient := wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", cluster.FilerType, pb.ServerAddress(filer), "", "", *pb.NewServiceDiscoveryFromMap(masters))
+		go filerClient.KeepConnectedToMaster(t.Context())
+	}
+	rates := map[string]uint64{"hot": 9000, "warm": 3000, "cool": 50, "fixed": 4000}
+	var shards []*master_pb.BucketShard
+	step := func(joined []string) {
+		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+			resp, err := client.LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{})
+			if err != nil {
+				return err
+			}
+			shards = resp.Shards
+			for _, filer := range joined {
+				loads := make(map[string]*master_pb.BucketLoad)
+				for _, s := range shards {
+					if s.Owner == filer {
+						loads[s.Bucket] = &master_pb.BucketLoad{Requests: rates[s.Bucket]}
+					}
+				}
+				if _, err = client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: filer, HasBucketLogs: true, Loads: loads, LoadsMs: 1000}); err != nil {
+					return err
+				}
+			}
+			for _, s := range shards {
+				owner, next := s.Owner, &master_pb.BucketShard{Bucket: s.Bucket, Version: s.Version, Owner: s.Owner, Copies: s.Copies, UpToDate: s.Copies, Home: s.Home}
+				switch {
+				case s.Home != "":
+					next.Owner, next.Home, next.Copies = s.Home, "", []string{s.Owner}
+					for _, copied := range s.Copies {
+						if copied != s.Home {
+							next.Copies = append(next.Copies, copied)
+						}
+					}
+					next.UpToDate = next.Copies
+				case !s.Starting && len(s.UpToDate) == len(s.Copies):
+					continue
+				}
+				if _, err = client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: owner, Shard: next}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		time.Sleep(time.Second)
+	}
+	owners := func() map[string]string {
+		all := make(map[string]string)
+		for _, s := range shards {
+			all[s.Bucket] = s.Owner
+		}
+		return all
+	}
+
+	join(filers[0])
+	join(filers[1])
+	onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+		if _, err := client.SetBucketAssignment(ctx, &master_pb.SetBucketAssignmentRequest{Assignment: "auto"}); err != nil {
+			return err
+		}
+		_, err := client.SetBucketAssignment(ctx, &master_pb.SetBucketAssignmentRequest{Bucket: "fixed", Assignment: "never"})
+		return err
+	})
+	for bucket := range rates {
+		onLeader(t, mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+			_, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: filers[0], Shard: &master_pb.BucketShard{Bucket: bucket, Owner: filers[0]}})
+			return err
+		})
+	}
+	step(filers[:2])
+	join(filers[2])
+	require.Eventually(t, func() bool {
+		step(filers)
+		for _, s := range shards {
+			if len(s.Copies) != 2 || len(s.UpToDate) != 2 {
+				return false
+			}
+		}
+		return len(shards) == len(rates)
+	}, time.Minute, time.Millisecond, "a copy at the filer that joined")
+	for _, owner := range owners() {
+		require.Equal(t, filers[0], owner)
+	}
+
+	require.Eventually(t, func() bool { step(filers); return owners()["hot"] != filers[0] }, 2*time.Minute, time.Millisecond)
+	for range 10 {
+		step(filers)
+	}
+	for bucket, owner := range owners() {
+		require.Equal(t, bucket == "hot", owner != filers[0], bucket)
+	}
+}

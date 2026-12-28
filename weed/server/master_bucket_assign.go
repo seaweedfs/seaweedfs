@@ -43,6 +43,7 @@ type bucketLoads struct {
 type filerLoad struct {
 	at      time.Time
 	total   float64            // requests a second
+	busy    time.Time          // since when, zero if it is not
 	buckets map[string]float64 // by group and bucket
 }
 
@@ -66,8 +67,9 @@ func (l *bucketLoads) report(req *master_pb.LeaseBucketShardsRequest, now time.T
 	}
 	maps.DeleteFunc(l.buckets, func(_ string, b *bucketLoad) bool { return now.Sub(b.last) > bucketLoadForget })
 	maps.DeleteFunc(l.filers, func(_ string, f *filerLoad) bool { return now.Sub(f.at) > bucketLoadStale })
-	from := &filerLoad{at: now, buckets: make(map[string]float64, len(req.Loads))}
-	l.filers[req.FilerGroup+"/"+topology.FilerKey(req.Filer)] = from
+	from, filer := &filerLoad{at: now, buckets: make(map[string]float64, len(req.Loads))}, req.FilerGroup+"/"+topology.FilerKey(req.Filer)
+	before := l.filers[filer]
+	l.filers[filer] = from
 	for bucket, load := range req.Loads {
 		key, rate := req.FilerGroup+"/"+bucket, float64(load.Requests)*1000/float64(req.LoadsMs)
 		from.buckets[key], from.total = rate, from.total+rate
@@ -88,6 +90,41 @@ func (l *bucketLoads) report(req *master_pb.LeaseBucketShardsRequest, now time.T
 			b.hold = now.Add(bucketAssignQuiet)
 		}
 	}
+	if from.total > filerBusyRate {
+		from.busy = now
+		if before != nil && !before.busy.IsZero() {
+			from.busy = before.busy
+		}
+	}
+}
+
+// busiest returns the filer with the most load of those busy for a while, and
+// what each filer serves.
+func (l *bucketLoads) busiest(filerGroup string, now time.Time) (busy string, loads map[string]float64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	loads = make(map[string]float64)
+	for key, f := range l.filers {
+		filer, found := strings.CutPrefix(key, filerGroup+"/")
+		if !found || now.Sub(f.at) > bucketLoadStale {
+			continue
+		}
+		loads[filer] = f.total
+		if !f.busy.IsZero() && now.Sub(f.busy) >= bucketAssignSeen && (busy == "" || f.total > loads[busy]) {
+			busy = filer
+		}
+	}
+	return busy, loads
+}
+
+func (l *bucketLoads) of(filerGroup, bucket string) (rate float64, bytes uint64) {
+	rate = l.rate(filerGroup, bucket)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b := l.buckets[filerGroup+"/"+bucket]; b != nil {
+		bytes = b.bytes
+	}
+	return rate, bytes
 }
 
 // assignable returns the buckets of a group that may get an owner, and what each
@@ -154,33 +191,49 @@ func (ms *MasterServer) SetBucketAssignment(ctx context.Context, req *master_pb.
 	return &master_pb.SetBucketAssignmentResponse{}, nil
 }
 
-// assignBuckets gives owners to buckets that one filer can serve.
+// assignBuckets gives owners to buckets that one filer can serve, and copies to
+// those that lack some.
 func (ms *MasterServer) assignBuckets(ctx context.Context) {
 	ticker := time.NewTicker(bucketAssignInterval)
 	defer ticker.Stop()
+	balance := newBucketBalance()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		for _, filerGroup := range ms.Topo.BucketShards.Groups() {
+			if _, err := ms.leadBucketShards(); err != nil {
+				balance = newBucketBalance()
+				break
+			}
+			ms.keepCopiesOf(ctx, balance, filerGroup, time.Now())
+		}
 		for _, filerGroup := range ms.Topo.BucketShards.AutoGroups() {
 			if _, err := ms.leadBucketShards(); err != nil {
 				break
 			}
 			ms.assignBucketsOf(ctx, filerGroup, time.Now())
+			ms.balanceBuckets(ctx, balance, filerGroup, time.Now())
 		}
 	}
 }
 
-func (ms *MasterServer) assignBucketsOf(ctx context.Context, filerGroup string, now time.Time) {
-	var filers []string
+// filersWithBucketLogs returns the filers of a group, none if one can not own
+// buckets.
+func (ms *MasterServer) filersWithBucketLogs(filerGroup string) (filers []string) {
 	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(filerGroup), cluster.FilerType) {
 		if known := ms.bucketLeases.known(filerGroup, string(node.Address)); known == nil || !known.HasBucketLogs {
-			return
+			return nil
 		}
 		filers = append(filers, string(node.Address))
 	}
+	return filers
+}
+
+func (ms *MasterServer) assignBucketsOf(ctx context.Context, filerGroup string, now time.Time) {
+	filers := ms.filersWithBucketLogs(filerGroup)
 	if len(filers) < bucketAssignFilers {
 		return
 	}
