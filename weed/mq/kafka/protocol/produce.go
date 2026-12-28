@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/compression"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/protobuf/proto"
 )
@@ -88,30 +89,32 @@ func (h *Handler) parseRecordSet(recordSetData []byte) (recordCount int32, total
 	return batch.RecordCount, int32(len(recordSetData)), nil
 }
 
-// produceToSeaweedMQ publishes a single record to SeaweedMQ (simplified for Phase 2)
+// produceToSeaweedMQ stores the records of a batch and returns the offset of the first. All of them
+// are decoded before one is stored, so a record that cannot be decoded refuses the whole batch.
 // ctx controls the publish timeout - if client cancels, produce operation is cancelled
-func (h *Handler) produceToSeaweedMQ(ctx context.Context, topic string, partition int32, recordSetData []byte) (int64, error) {
-	// Extract all records from the record set and publish each one
-	// extractAllRecords handles fallback internally for various cases
-	records := h.extractAllRecords(recordSetData)
-
-	if len(records) == 0 {
-		return 0, fmt.Errorf("failed to parse Kafka record set: no records extracted")
-	}
-
-	// Publish all records and return the offset of the first record (base offset)
-	var baseOffset int64
-	for idx, kv := range records {
-		offsetProduced, err := h.produceSchemaBasedRecord(ctx, topic, partition, kv.Key, kv.Value)
+func (h *Handler) produceToSeaweedMQ(ctx context.Context, topic string, partition int32, records []struct{ Key, Value []byte }) (int64, error) {
+	messages := make([]*mq_pb.DataMessage, 0, len(records))
+	var schemas [][2]*schema.DecodedMessage
+	for _, kv := range records {
+		// a record can ask the schema registry
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		key, value, keySchema, valueSchema, err := h.schemaBasedRecord(topic, kv.Key, kv.Value)
 		if err != nil {
 			return 0, err
 		}
-		if idx == 0 {
-			baseOffset = offsetProduced
+		messages = append(messages, &mq_pb.DataMessage{Key: key, Value: value, TsNs: time.Now().UnixNano()})
+		if n := len(schemas); (keySchema != nil || valueSchema != nil) &&
+			(n == 0 || !sameSchema(schemas[n-1][0], keySchema) || !sameSchema(schemas[n-1][1], valueSchema)) {
+			schemas = append(schemas, [2]*schema.DecodedMessage{schemaOf(keySchema), schemaOf(valueSchema)})
 		}
 	}
-
-	return baseOffset, nil
+	// a refused batch leaves the topic's schemas as they were, and Fetch has them before a record is stored
+	for _, s := range schemas {
+		h.storeRecordSchemas(topic, s[0], s[1])
+	}
+	return h.seaweedMQHandler.ProduceRecords(ctx, topic, partition, messages)
 }
 
 // extractAllRecords parses a Kafka record batch and returns all records' key/value pairs
@@ -580,43 +583,28 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 				if parseErr != nil {
 					errorCode = uint16(ErrorCodeInvalidRecord)
 				} else if recordCount > 0 {
-					// Extract all records from the record set and publish each one
+					// Extract all records from the record set and publish them
 					// extractAllRecords handles fallback internally for various cases
 					records := h.extractAllRecords(recordSetData)
 
 					if len(records) == 0 {
 						errorCode = uint16(ErrorCodeInvalidRecord)
 					} else {
-						for idx, kv := range records {
-							offsetProduced, prodErr := h.produceSchemaBasedRecord(ctx, topicName, int32(partitionID), kv.Key, kv.Value)
-
-							if prodErr != nil {
-								// Check if this is a schema validation error and add delay to prevent overloading
-								if h.isSchemaValidationError(prodErr) {
-									time.Sleep(200 * time.Millisecond) // Brief delay for schema validation failures
-								}
-								errorCode = produceErrorCode(prodErr)
-								break
+						var prodErr error
+						if baseOffset, prodErr = h.produceToSeaweedMQ(ctx, topicName, int32(partitionID), records); prodErr != nil {
+							// Check if this is a schema validation error and add delay to prevent overloading
+							if h.isSchemaValidationError(prodErr) {
+								time.Sleep(200 * time.Millisecond) // Brief delay for schema validation failures
 							}
-
-							if idx == 0 {
-								baseOffset = offsetProduced
-							}
+							errorCode = produceErrorCode(prodErr)
 						}
 					}
 				} else {
 					// Try to extract anyway - this might be a Noop record
-					records := h.extractAllRecords(recordSetData)
-					if len(records) > 0 {
-						for idx, kv := range records {
-							offsetProduced, prodErr := h.produceSchemaBasedRecord(ctx, topicName, int32(partitionID), kv.Key, kv.Value)
-							if prodErr != nil {
-								errorCode = produceErrorCode(prodErr)
-								break
-							}
-							if idx == 0 {
-								baseOffset = offsetProduced
-							}
+					if records := h.extractAllRecords(recordSetData); len(records) > 0 {
+						var prodErr error
+						if baseOffset, prodErr = h.produceToSeaweedMQ(ctx, topicName, int32(partitionID), records); prodErr != nil {
+							errorCode = produceErrorCode(prodErr)
 						}
 					}
 				}
@@ -706,26 +694,26 @@ func (h *Handler) isSystemTopic(topicName string) bool {
 	return strings.HasPrefix(topicName, "_") || strings.HasPrefix(topicName, "__")
 }
 
-// produceSchemaBasedRecord produces a record using schema-based encoding to RecordValue
-// ctx controls the publish timeout - if client cancels, produce operation is cancelled
-func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, partition int32, key []byte, value []byte) (int64, error) {
+// schemaBasedRecord returns the key and value to store for a record: a RecordValue for framed
+// ones, others as they came. It also returns the decoded framed key and value, whose schemas
+// storeRecordSchemas records.
+func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]byte, []byte, *schema.DecodedMessage, *schema.DecodedMessage, error) {
 
 	// System topics should always bypass schema processing and be stored as-is
 	if h.isSystemTopic(topic) {
-		offset, err := h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
-		return offset, err
+		return key, value, nil, nil, nil
 	}
 
 	// If schema management is not enabled, fall back to raw message handling
 	isEnabled := h.IsSchemaEnabled()
 	if !isEnabled {
-		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
+		return key, value, nil, nil, nil
 	}
 
 	// A value that is not framed, a tombstone included, is stored as it came, and so is its key: a
 	// RecordValue holds the fields of a framed value, and would drop a plain value
 	if !h.schemaManager.IsSchematized(value) {
-		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
+		return key, value, nil, nil, nil
 	}
 
 	var keyDecodedMsg *schema.DecodedMessage
@@ -741,7 +729,7 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 			if err != nil && !errors.Is(err, schema.ErrNotRecord) {
 				// Add delay before returning schema decoding error to prevent overloading
 				time.Sleep(100 * time.Millisecond)
-				return 0, fmt.Errorf("failed to decode schematized key: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("failed to decode schematized key: %w", err)
 			}
 		}
 	}
@@ -756,7 +744,7 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 				// If message has schema ID (magic byte 0x00), decoding MUST succeed
 				// Do not fall back to raw storage - this would corrupt the data model
 				time.Sleep(100 * time.Millisecond)
-				return 0, fmt.Errorf("message has schema ID but decoding failed (schema registry may be unavailable): %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("message has schema ID but decoding failed (schema registry may be unavailable): %w", err)
 			}
 		}
 	}
@@ -764,20 +752,7 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 	// If neither key nor value is schematized, fall back to raw message handling
 	// This is OK for non-schematized messages (no magic byte 0x00)
 	if keyDecodedMsg == nil && valueDecodedMsg == nil {
-		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
-	}
-
-	// Process key schema if present
-	if keyDecodedMsg != nil {
-		// Store key schema information in memory cache for fetch path performance
-		if !h.hasTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat) {
-			err := h.storeTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat)
-			if err != nil {
-			}
-
-			// Schedule key schema registration in background (leader-only, non-blocking)
-			h.scheduleKeySchemaRegistration(topic, keyDecodedMsg.RecordType)
-		}
+		return key, value, nil, nil, nil
 	}
 
 	// Process value schema if present and create combined RecordValue with key fields
@@ -790,20 +765,7 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 		var err error
 		recordValueBytes, err = proto.Marshal(combinedRecordValue)
 		if err != nil {
-			return 0, fmt.Errorf("failed to marshal combined RecordValue: %w", err)
-		}
-
-		// Store value schema information in memory cache for fetch path performance
-		// Only store if not already cached to avoid mutex contention on hot path
-		hasConfig := h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
-		if !hasConfig {
-			err = h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
-			if err != nil {
-				// Log error but don't fail the produce
-			}
-
-			// Schedule value schema registration in background (leader-only, non-blocking)
-			h.scheduleSchemaRegistration(topic, valueDecodedMsg.RecordType)
+			return nil, nil, nil, nil, fmt.Errorf("failed to marshal combined RecordValue: %w", err)
 		}
 	} else if keyDecodedMsg != nil {
 		// If only key is schematized, create RecordValue with just key fields
@@ -812,23 +774,46 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 		var err error
 		recordValueBytes, err = proto.Marshal(combinedRecordValue)
 		if err != nil {
-			return 0, fmt.Errorf("failed to marshal key-only RecordValue: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to marshal key-only RecordValue: %w", err)
 		}
 	} else {
 		// If value is not schematized, use raw value
 		recordValueBytes = value
 	}
 
-	// Send to SeaweedMQ, the key as it was produced: the fields of a framed key are in the record,
-	// and Fetch hands out the stored bytes
-	if valueDecodedMsg != nil || keyDecodedMsg != nil {
-		// Store the DECODED RecordValue (not the original Confluent Wire Format)
-		// This enables SQL queries to work properly. Kafka consumers will receive the RecordValue
-		// which can be re-encoded to Confluent Wire Format during fetch if needed
-		return h.seaweedMQHandler.ProduceRecordValue(ctx, topic, partition, key, recordValueBytes)
-	} else {
-		// Send with raw format for non-schematized data
-		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, recordValueBytes)
+	// The key as it was produced: the fields of a framed key are in the record, and Fetch hands out
+	// the stored bytes. The value is the DECODED RecordValue (not the original Confluent Wire Format).
+	// This enables SQL queries to work properly. Kafka consumers will receive the RecordValue
+	// which can be re-encoded to Confluent Wire Format during fetch if needed
+	return key, recordValueBytes, keyDecodedMsg, valueDecodedMsg, nil
+}
+
+// schemaOf keeps what storeRecordSchemas needs of a decoded message, without its record.
+func schemaOf(m *schema.DecodedMessage) *schema.DecodedMessage {
+	if m == nil {
+		return nil
+	}
+	return &schema.DecodedMessage{SchemaID: m.SchemaID, SchemaFormat: m.SchemaFormat, RecordType: m.RecordType}
+}
+
+func sameSchema(a, b *schema.DecodedMessage) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.SchemaID == b.SchemaID && a.SchemaFormat == b.SchemaFormat
+}
+
+// storeRecordSchemas records the schemas of a framed key and value for Fetch, and registers them
+// with the brokers once.
+func (h *Handler) storeRecordSchemas(topic string, keyDecodedMsg, valueDecodedMsg *schema.DecodedMessage) {
+	// Only store if not already cached to avoid mutex contention on hot path
+	if keyDecodedMsg != nil && !h.hasTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat) {
+		h.storeTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat)
+		h.scheduleKeySchemaRegistration(topic, keyDecodedMsg.RecordType)
+	}
+	if valueDecodedMsg != nil && !h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat) {
+		h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
+		h.scheduleSchemaRegistration(topic, valueDecodedMsg.RecordType)
 	}
 }
 

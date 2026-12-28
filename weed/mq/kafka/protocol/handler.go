@@ -202,8 +202,8 @@ type SeaweedMQHandlerInterface interface {
 	GetTopicInfo(topic string) (*integration.KafkaTopicInfo, bool)
 	InvalidateTopicExistsCache(topic string)
 	// Ledger methods REMOVED - SMQ handles Kafka offsets natively
-	ProduceRecord(ctx context.Context, topicName string, partitionID int32, key, value []byte) (int64, error)
-	ProduceRecordValue(ctx context.Context, topicName string, partitionID int32, key []byte, recordValueBytes []byte) (int64, error)
+	// ProduceRecords stores the records of a batch in order and returns the offset of the first
+	ProduceRecords(ctx context.Context, topicName string, partitionID int32, records []*mq_pb.DataMessage) (int64, error)
 	// GetStoredRecords retrieves records from SMQ storage (optional - for advanced implementations)
 	// ctx is used to control the fetch timeout (should match Kafka fetch request's MaxWaitTime)
 	GetStoredRecords(ctx context.Context, topic string, partition int32, fromOffset int64, maxRecords int) ([]integration.SMQRecord, error)

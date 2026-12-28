@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -64,7 +65,7 @@ func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
 	longKey := []byte{0, 0, 0, 0, 3, 14}   // 7
 	framedValue := []byte{0, 0, 0, 0, 2, 2, 'a'}
 	// another record first, so the topic has a value schema
-	if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, recordKey, framedValue); err != nil {
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{recordKey, framedValue}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -76,7 +77,7 @@ func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
 		{"key of a schema that is not a record", longKey, []byte("hello")},
 		{"empty value", recordKey, []byte{}},
 	} {
-		if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, tc.key, tc.value); err != nil {
+		if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{tc.key, tc.value}}); err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
 		}
@@ -131,18 +132,14 @@ type storingHandler struct {
 	key, value []byte
 }
 
-func (h *storingHandler) ProduceRecord(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
-	h.key, h.value = key, value
+func (h *storingHandler) ProduceRecords(_ context.Context, _ string, _ int32, records []*mq_pb.DataMessage) (int64, error) {
+	last := records[len(records)-1]
+	h.key, h.value = last.Key, last.Value
 	return 0, nil
 }
 
 // GetBrokerAddresses names none, so that no schema is registered with a broker that happens to run here.
 func (h *storingHandler) GetBrokerAddresses() []string { return nil }
-
-func (h *storingHandler) ProduceRecordValue(_ context.Context, _ string, _ int32, key, value []byte) (int64, error) {
-	h.key, h.value = key, value
-	return 0, nil
-}
 
 // Java's LongSerializer writes longs below 2^32 with a leading 0x00 and four zero bytes, which
 // with schema management on looks like a frame of schema 0. There is none, so the bytes are kept.
@@ -158,10 +155,74 @@ func TestProduceKeepsLongSerializerKeysAndValues(t *testing.T) {
 
 	key := binary.BigEndian.AppendUint64(nil, 42)
 	value := binary.BigEndian.AppendUint64(nil, 7)
-	if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, key, value); err != nil {
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{key, value}}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(stored.key, key) || !bytes.Equal(stored.value, value) {
 		t.Fatalf("stored %x=%x, want %x=%x", stored.key, stored.value, key, value)
+	}
+}
+
+// A producer sends a refused batch again as a whole, so none of its records may stay behind.
+func TestProduceStoresNothingOfARefusedBatch(t *testing.T) {
+	registry := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(registry.Close)
+	manager, err := schema.NewManager(schema.ManagerConfig{RegistryURL: registry.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := &storingTopicHandler{}
+	h := &Handler{seaweedMQHandler: stored, schemaManager: manager, useSchema: true}
+
+	unknownSchema := []byte{0, 0, 0, 0, 9, 1}
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{
+		{nil, []byte("a")}, {nil, unknownSchema}, {nil, []byte("c")},
+	}); err == nil {
+		t.Fatal("a value of an unknown schema was accepted")
+	}
+	if len(stored.values) != 0 {
+		t.Fatalf("stored %q of the refused batch", stored.values)
+	}
+}
+
+// Nor does a refused batch change the schema Fetch frames the topic's stored values with.
+func TestProduceKeepsTheTopicSchemaOfARefusedBatch(t *testing.T) {
+	const valueSchema = `{"type":"record","name":"V","fields":[{"name":"name","type":"string"}]}`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/schemas/ids/2", "/schemas/ids/3":
+			json.NewEncoder(w).Encode(map[string]string{"schema": valueSchema})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	h := NewTestHandlerWithMock(&storingHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+	h.storeTopicSchemaConfig("events", 1, schema.FormatAvro)
+
+	ofSchema2 := []byte{0, 0, 0, 0, 2, 2, 'a'}
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{
+		{nil, ofSchema2}, {nil, []byte{0, 0, 0, 0, 9, 1}},
+	}); err == nil {
+		t.Fatal("a value of an unknown schema was accepted")
+	}
+	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 1 {
+		t.Fatalf("topic schema %+v (%v) after a refused batch, want ID 1", config, err)
+	}
+
+	ofSchema3 := []byte{0, 0, 0, 0, 3, 2, 'a'}
+	if _, err := h.produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{
+		{nil, ofSchema2}, {nil, ofSchema3}, {nil, ofSchema3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if config, err := h.getTopicSchemaConfig("events"); err != nil || config.ValueSchemaID != 3 {
+		t.Fatalf("topic schema %+v (%v) after a stored batch, want ID 3", config, err)
 	}
 }

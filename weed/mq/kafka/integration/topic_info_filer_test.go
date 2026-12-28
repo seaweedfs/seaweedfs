@@ -82,14 +82,12 @@ func TestPublishWithoutABrokerIsRetriable(t *testing.T) {
 	stopBroker()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := h.ProduceRecord(ctx, "events", 0, nil, []byte("v")); !errors.Is(err, ErrNotLeaderOrFollower) {
+	records := []*mq_pb.DataMessage{{Value: []byte("v")}}
+	if _, err := h.ProduceRecords(ctx, "events", 0, records); !errors.Is(err, ErrNotLeaderOrFollower) {
 		t.Fatalf("produce: got %v, want ErrNotLeaderOrFollower", err)
 	}
-	if _, err := h.ProduceRecordValue(ctx, "events", 0, nil, []byte("v")); !errors.Is(err, ErrNotLeaderOrFollower) {
-		t.Fatalf("produce record value: got %v, want ErrNotLeaderOrFollower", err)
-	}
 	// the topic can still be cached when the partition is looked up
-	if _, err := h.brokerClient.PublishRecord(ctx, "events", 0, nil, []byte("v"), 1); !errors.Is(err, ErrNotLeaderOrFollower) {
+	if _, err := h.brokerClient.PublishRecords(ctx, "events", 0, records); !errors.Is(err, ErrNotLeaderOrFollower) {
 		t.Fatalf("publish: got %v, want ErrNotLeaderOrFollower", err)
 	}
 }

@@ -62,7 +62,7 @@ func TestProduceKeepsFramedKeys(t *testing.T) {
 		{"record key of a tombstone", recordKey, nil, nil},
 	} {
 		stored := &storingHandler{}
-		if _, err := gateway(stored).produceSchemaBasedRecord(context.Background(), "events", 0, tc.key, tc.value); err != nil {
+		if _, err := gateway(stored).produceToSeaweedMQ(context.Background(), "events", 0, []struct{ Key, Value []byte }{{Key: tc.key, Value: tc.value}}); err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
 		}
