@@ -132,17 +132,39 @@ func TestReadJwtSignsBaseFileId(t *testing.T) {
 	}
 }
 
-func TestDownloadKeepsFileInSaveDir(t *testing.T) {
+func TestDownloadFileInSaveDir(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		fid    string
-		served string
-		saveAs string
+		name    string
+		fid     string
+		served  string
+		saveAs  string
+		list    bool
+		prepare func(t *testing.T, dir string)
 	}{
-		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "escaped.txt"},
-		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "escaped.txt"},
+		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "51,01deadbeef"},
+		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "52,01deadbeef"},
 		{name: "dot dot", fid: "53,01deadbeef", served: "..", saveAs: "53,01deadbeef"},
 		{name: "plain name", fid: "54,01deadbeef", served: "photo.jpg", saveAs: "photo.jpg"},
+		{name: "UTF-8", fid: "55,01deadbeef", served: "日报.txt", saveAs: "日报.txt"},
+		{name: "UTF-8 with list suffix", fid: "56,01deadbeef", served: "日报-list", saveAs: "日报-list"},
+		{name: "legacy list with path", fid: "57,01deadbeef", served: "dir/report-list/", saveAs: "57,01deadbeef", list: true},
+		{name: "name taken by a directory", fid: "58,01deadbeef", served: "taken.txt", saveAs: "58,01deadbeef",
+			prepare: func(t *testing.T, dir string) {
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "taken.txt"), 0755))
+			}},
+		{name: "name links outside", fid: "59,01deadbeef", served: "linked.txt", saveAs: "59,01deadbeef",
+			prepare: func(t *testing.T, dir string) {
+				outside := filepath.Join(t.TempDir(), "outside")
+				require.NoError(t, os.WriteFile(outside, []byte("keep"), 0644))
+				if err := os.Symlink(outside, filepath.Join(dir, "linked.txt")); err != nil {
+					t.Skip(err)
+				}
+				t.Cleanup(func() {
+					got, err := os.ReadFile(outside)
+					require.NoError(t, err)
+					require.Equal(t, "keep", string(got))
+				})
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vid, _, _ := strings.Cut(tc.fid, ",")
@@ -150,6 +172,10 @@ func TestDownloadKeepsFileInSaveDir(t *testing.T) {
 			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
 			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": tc.served}))
+				if tc.list && path.Base(r.URL.Path) == tc.fid {
+					w.Write([]byte(vid + ",02deadbeef"))
+					return
+				}
 				w.Write([]byte("content"))
 			}))
 			defer volumeServer.Close()
@@ -165,6 +191,9 @@ func TestDownloadKeepsFileInSaveDir(t *testing.T) {
 			parent := t.TempDir()
 			dir := filepath.Join(parent, "save")
 			require.NoError(t, os.Mkdir(dir, 0755))
+			if tc.prepare != nil {
+				tc.prepare(t, dir)
+			}
 
 			require.NoError(t, downloadToFile(func(context.Context) pb.ServerAddress { return master },
 				grpc.WithTransportCredentials(insecure.NewCredentials()), tc.fid, dir))
