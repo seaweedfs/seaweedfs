@@ -168,11 +168,7 @@ func isRecordOf(record *schema_pb.RecordValue, recordType *schema_pb.RecordType,
 		if !found {
 			return false
 		}
-		// a key kept framed, as it was produced, cannot be compared without its schema
-		if len(key) >= 5 && key[0] == 0 {
-			return true
-		}
-		// otherwise the key is the record of its fields
+		// the gateway stores such a key as the record of its fields
 		if keyRecord == nil {
 			keyRecord = &schema_pb.RecordValue{}
 			if proto.Unmarshal(key, keyRecord) != nil {

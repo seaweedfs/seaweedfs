@@ -599,7 +599,7 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 		{"a value of unknown bytes alone", nil, map[string]*schema_pb.Value{"age": onlyUnknown}, false},
 		{"unknown bytes in a nested record", nil, map[string]*schema_pb.Value{"addr": nested}, false},
 		{"the key's fields", keyRecord, map[string]*schema_pb.Value{"key_id": id}, true},
-		{"the fields of a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"key_id": id}, true},
+		{"a key_ field beside a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"key_id": id}, false},
 		{"another field", nil, map[string]*schema_pb.Value{"extra": str("e")}, false},
 		{"a key_ field the key does not have", []byte("plain"), map[string]*schema_pb.Value{"key_id": id}, false},
 		{"a key_ field with another value than the key's", keyRecord, map[string]*schema_pb.Value{"key_id": other}, false},
