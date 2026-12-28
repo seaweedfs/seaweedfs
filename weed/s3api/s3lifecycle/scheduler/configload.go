@@ -94,7 +94,7 @@ func IsBucketVersioned(entry *filer_pb.Entry) bool {
 			return true
 		}
 	}
-	return string(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == s3_constants.ObjectLockEnabled
+	return s3_objectlock.IsObjectLockEnabled(entry)
 }
 
 // AllActivePriorStates seeds every compiled action as bootstrap-complete +

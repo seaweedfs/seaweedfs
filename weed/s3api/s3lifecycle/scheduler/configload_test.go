@@ -71,6 +71,8 @@ func TestIsBucketVersioned_ObjectLockImpliesVersioned(t *testing.T) {
 		s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled),
 	}}
 	assert.True(t, IsBucketVersioned(e))
+	e.Extended[s3_constants.ExtObjectLockEnabledKey] = []byte("true")
+	assert.True(t, IsBucketVersioned(e))
 	e.Extended[s3_constants.ExtObjectLockEnabledKey] = []byte("false")
 	assert.False(t, IsBucketVersioned(e))
 }
