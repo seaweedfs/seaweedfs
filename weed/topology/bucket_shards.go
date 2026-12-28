@@ -27,6 +27,7 @@ type BucketShard struct {
 	Copies   []string `json:"copies,omitempty"`
 	UpToDate []string `json:"upToDate,omitempty"` // the copies that may take over
 	Home     string   `json:"home,omitempty"`     // the copy that gets the bucket back once it is up to date
+	Starting bool     `json:"starting,omitempty"` // the first owner does not have all changes yet
 }
 
 // FilerKey is the same for all ways to name a filer: with its gRPC port or not.
@@ -92,17 +93,17 @@ func (t *BucketShards) IsEmpty(filerGroup string) bool {
 	return true
 }
 
-// Owners returns each owner of a bucket of the group once.
-func (t *BucketShards) Owners(filerGroup string) []string {
+// Group returns the shards of a filer group, by bucket.
+func (t *BucketShards) Group(filerGroup string) (shards []BucketShard) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	owners := make(map[string]bool)
 	for _, s := range t.shards {
 		if s.FilerGroup == filerGroup {
-			owners[s.Owner] = true
+			shards = append(shards, s.clone())
 		}
 	}
-	return slices.Sorted(maps.Keys(owners))
+	slices.SortFunc(shards, func(a, b BucketShard) int { return strings.Compare(a.Bucket, b.Bucket) })
+	return shards
 }
 
 func (t *BucketShards) Table() *BucketShardTable {
@@ -160,7 +161,7 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 
 // Same reports whether s has what the change next asks for.
 func (s BucketShard) Same(next BucketShard) bool {
-	return s.Owner == next.Owner && (next.Owner == "" || s.Home == next.Home && slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate))
+	return s.Owner == next.Owner && (next.Owner == "" || s.Home == next.Home && s.Starting == next.Starting && slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate))
 }
 
 // Apply stores a change from the raft log, unless another one came first, or a

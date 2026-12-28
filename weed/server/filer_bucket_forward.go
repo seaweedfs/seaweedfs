@@ -210,7 +210,7 @@ func (s *readStream) RecvMsg(m any) error {
 // it, and has serve answer all others.
 func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
 	target := util.FullPath(r.URL.Path)
-	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" && !fs.bucketShards.isRefused() {
+	if fs.filer.DetectBucket(target) == "" {
 		serve(w, r)
 		return
 	}
