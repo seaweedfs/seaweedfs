@@ -58,7 +58,17 @@ func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
 	}
 }
 
-func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMapPublicationV3, err error) {
+func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicationV3, error) {
+	return s.prepareMapCheckpointV3(cp, false)
+}
+
+// mapFormatV1MaxBytes is the largest volume whose map is checkpointed in its
+// first format: each such checkpoint writes the whole root.
+const mapFormatV1MaxBytes = 256 << 30
+
+// prepareMapCheckpointV3 prepares the map's checkpoint at cp; seed says that
+// it is a seed's.
+func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *preparedMapPublicationV3, err error) {
 	phases := MapCheckpointPhases{}
 	captureStart := time.Now()
 	defer func() {
@@ -86,9 +96,11 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMap
 		return nil, mapCoverageRefusal("map_binding_changed")
 	}
 	// The legacy flat-root cost is bounded by its released geometry. The
-	// initial all-Unknown creation root remains valid; later large-store map
-	// publications require the modeled first-attach coverage upgrade.
-	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > 256<<30 {
+	// initial all-Unknown creation root remains valid, and so does the one that
+	// a seed writes of the same empty map (proven on the entries captured below,
+	// under the same locks); every other large-store map publication requires
+	// the modeled first-attach coverage upgrade.
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && !(seed && s.provenEmptyLocked(&v.pub.cur)) {
 		v.pub.descMu.Unlock()
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)
@@ -198,7 +210,7 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		}
 	}
 	endHooks(0)
-	prepared, err := s.prepareOwnedMapCheckpointV3(cp)
+	prepared, err := s.prepareMapCheckpointV3(cp, seed)
 	if err != nil {
 		return descriptorV3{}, err
 	}

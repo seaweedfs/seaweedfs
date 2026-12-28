@@ -48,7 +48,7 @@ func TestPathsJoinAnOlderCount(t *testing.T) {
 	id := linkedFile(t, store, "/d/x", "/d/y")
 	value := make([]byte, 4)
 	util.Uint32toBytes(value, 2)
-	require.NoError(t, store.KvPut(context.Background(), linkNamesKey(id), value))
+	require.NoError(t, store.KvPut(context.Background(), LinkNamesKey(id), value))
 	wrapper := countingWrapper(store)
 	require.NoError(t, wrapper.UpdateEntry(context.Background(), linkName(id, "/d/x", 2)))
 	require.Equal(t, []string{"/d/x"}, pathsRecorded(t, wrapper, id))
@@ -96,4 +96,73 @@ func TestFileCountedTooLowStaysWithItsNames(t *testing.T) {
 	_, err := store.KvGet(ctx, id)
 	require.ErrorIs(t, err, ErrKvNotFound)
 	require.EqualValues(t, -1, namesCounted(t, store, id))
+}
+
+// The file is not given up over a name that its store cannot be asked for.
+func TestPathInAnotherStoreCountsInsideATransaction(t *testing.T) {
+	store := newVersionedStore()
+	wrapper := countingWrapper(store)
+	wrapper.AddPathSpecificStore("/s/", "s", newVersionedStore())
+	f := &Filer{Store: wrapper}
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/s/y", 1)))
+	setLinkCount(t, store.stubFilerStore, id, 1)
+	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1, pathsRecorded(t, wrapper, id)))
+
+	txCtx, err := f.BeginTransaction(ctx)
+	require.NoError(t, err)
+	require.NoError(t, wrapper.DeleteEntry(txCtx, "/d/x"))
+	require.NoError(t, f.CommitTransaction(txCtx))
+	checkNames(t, wrapper, 1, "/s/y")
+}
+
+func TestRefusedRenameKeepsThePath(t *testing.T) {
+	store := newStubFilerStore()
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/y", 1)))
+	store.insertErr = storeRefusal
+	require.ErrorIs(t, wrapper.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/z", 2)), storeRefusal)
+	store.insertErr = nil
+	require.Contains(t, pathsRecorded(t, wrapper, id), "/d/x")
+	checkNames(t, wrapper, 2, "/d/x", "/d/y")
+	require.EqualValues(t, 2, namesCounted(t, store, id))
+}
+
+// slowLookupStore runs onFind before it looks an entry up.
+type slowLookupStore struct {
+	*stubFilerStore
+	onFind func(util.FullPath)
+}
+
+func (s *slowLookupStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if s.onFind != nil {
+		s.onFind(p)
+	}
+	return s.stubFilerStore.FindEntry(ctx, p)
+}
+
+func TestLockLostWhileTheNamesAreLookedUp(t *testing.T) {
+	store := &slowLookupStore{stubFilerStore: newStubFilerStore()}
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/y", 1)))
+	require.NoError(t, store.stubFilerStore.DeleteEntry(ctx, "/d/y"))
+	setLinkCount(t, store.stubFilerStore, id, 1)
+	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1, pathsRecorded(t, wrapper, id)))
+
+	held := true
+	wrapper.linkLock = func(context.Context, HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return held }, nil
+	}
+	store.onFind = func(p util.FullPath) { held = held && p != "/d/y" }
+	require.Error(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	_, err := store.KvGet(ctx, id)
+	require.NoError(t, err, "another filer may have counted a name since")
 }

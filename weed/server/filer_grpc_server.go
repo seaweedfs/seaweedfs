@@ -449,6 +449,13 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		ctx = filer.WithSyncWrite(ctx)
 	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
+	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
+		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId); linkErr != nil {
+			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, linkErr)
+		} else if !ok {
+			return &filer_pb.CreateEntryResponse{}, status.Errorf(codes.PermissionDenied, "%s: the linked file is not in this bucket", fullpath)
+		}
+	}
 	if req.OExcl && len(req.Entry.HardLinkId) > 0 && !req.RequireNoTtl && req.ExpectedCollection == "" {
 		// Another name for a hard-linked file. Its record keeps the chunks it
 		// has, so of those sent none is folded and none is garbage. A caller

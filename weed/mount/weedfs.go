@@ -48,6 +48,7 @@ type Option struct {
 	Takeover                    bool
 	FilerAddresses              []pb.ServerAddress
 	MountDirectory              string
+	FilerBucketsPath            string
 	GrpcDialOption              grpc.DialOption
 	FilerSigningKey             security.SigningKey
 	FilerSigningExpiresAfterSec int

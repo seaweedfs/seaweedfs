@@ -314,10 +314,13 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
 
   Alert on local free space. On a full local disk, a Linux guest's writes fail after about 75 s with an I/O error
   (EREMOTEIO; seen in a test of a volume started with a `blockmaster`, not a deadline), and the guest file system
-  may then go read-only. Tell the two cases apart before acting:
+  may then go read-only. A used-up disk quota counts as a full disk. While the volume runs, `LocalWrites.State` of its
+  entry in `GET /status/durable` says which case it is: `disk_full` is tried again and clears when a flush has written
+  its blocks; `retrying` is tried again too, for the cause in `LocalWrites.Cause`; `failed` does not clear, and the
+  second case below applies. Tell the two cases apart before acting:
   - **Refused before any store I/O** (the creation refusal above, which names both numbers): free space and start
     the unit again.
-  - **A write or sync to the local store failed** (kernel write errors on the disk, or an `io_error` status unless
+  - **A write or sync to the local store failed** (`LocalWrites.State` `failed`, kernel write errors on the disk, or an `io_error` status unless
     it meets the before-any-store-I/O conditions in [operations manual section 10](operations-manual.md#10-typed-errors-and-what-to-do)): freeing
     space does not show that a restart in the same boot is safe or that the store is still durable. Stop the
     application I/O, keep the volume from restarting by itself and save the logs. If the volume may have reopened
@@ -326,10 +329,10 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
     Otherwise resolve the storage fault, restart the host before reopening the volume, then verify the data. Both steps are in
     [after a local write or sync error](operations-manual.md#after-a-local-write-or-sync-error) and the
     [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error).
-- **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, background cuts
-  are refused (they fail closed). If the limiter cannot admit ordinary cuts, scheduled and default manual checkpoints
-  can fall behind. In a test with that directory's disk full, a manual cut reported `outcome_unknown` without naming
-  the full disk. If you see this answer, check the free space there.
+- **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, for
+  example because its disk is full, ordinary cuts are refused (they fail closed): the timer's and a scheduled
+  snapshot's checkpoints, and one started by hand, which answers `capture_refused` and names the file and the cause
+  (`no space left on device`). Guest I/O goes on, but nothing new reaches the store until there is space again.
 - **SeaweedFS space:** every cut and snapshot stores the chunks that changed since the previous one. Space comes
   back only by the holder's cleaning and then a SeaweedFS vacuum (below). An upload interrupted before its filer entry is
   created can leave an unreferenced needle; include this crash-window overhead in space accounting.
@@ -483,13 +486,20 @@ Rerun the snapshot with the same name and a larger `--timeout`: a name already i
 snapshot it names, so a rerun never takes a second one. A rerun keeps what a timed-out request already
 uploaded: it finds those chunks and sends only the rest. A large change can need more than one 5-minute
 request. With a
-`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot`, `cut` and `detach` repeat
-the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
+`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot` and a `detach` without
+`--plain` repeat the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
 answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour).
+
+A checkpoint started by hand (`sw-block ops chunk cut`) has no 5-minute bound and no total bound. Its `--timeout`,
+60 s by default, is a no-progress window: the checkpoint runs as long as it needs while its uploads and checks
+complete. When none has completed for that long, the holder ends it and answers `cut_stalled`, or the fuller cause
+it knows, such as `remote_full`. Give a slow store a longer `--timeout`. `--deadline` sets a total bound.
+`cut_stalled` is always the holder's own answer. When the command hears of no progress for that long and has no
+such answer, or `--deadline` ends, it says `outcome_unknown` (exit 3): the checkpoint may still have committed.
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
 default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk
-already stored is not. A cut or snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
+already stored is not. A snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
 rerun it, and each rerun sends only the chunks not yet stored. In 1.0.0 the pacing was charged for stored chunks too,
 so such a rerun did not finish either.
 

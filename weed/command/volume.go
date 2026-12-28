@@ -364,14 +364,11 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// set max
-	maxCountStrings := strings.Split(maxVolumeCounts, ",")
-	for _, maxString := range maxCountStrings {
-		if max, e := strconv.ParseInt(maxString, 10, 64); e == nil {
-			v.folderMaxLimits = append(v.folderMaxLimits, int32(max))
-		} else {
-			glog.Fatalf("The max specified in -max not a valid number %s", maxString)
-		}
+	folderMaxLimits, badMax, err := parseMaxVolumeCounts(maxVolumeCounts)
+	if err != nil {
+		glog.Fatalf("The max specified in -max not a valid number %s", badMax)
 	}
+	v.folderMaxLimits = append(v.folderMaxLimits, folderMaxLimits...)
 	if len(v.folderMaxLimits) == 1 && len(v.folders) > 1 {
 		for i := 0; i < len(v.folders)-1; i++ {
 			v.folderMaxLimits = append(v.folderMaxLimits, v.folderMaxLimits[0])
@@ -780,4 +777,17 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhi
 		}
 	}()
 	return clusterHttpServers, closeCert
+}
+
+func parseMaxVolumeCounts(maxVolumeCounts string) ([]int32, string, error) {
+	maxCountStrings := strings.Split(maxVolumeCounts, ",")
+	limits := make([]int32, 0, len(maxCountStrings))
+	for _, maxString := range maxCountStrings {
+		max, err := strconv.ParseInt(maxString, 10, 32)
+		if err != nil {
+			return nil, maxString, err
+		}
+		limits = append(limits, int32(max))
+	}
+	return limits, "", nil
 }

@@ -28,7 +28,7 @@ func TestTwoMountsLinkOneFile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping FUSE integration test in short mode")
 	}
-	c := startTestCluster(t, false)
+	c := startTestCluster(t)
 	const files, each = 5, 10
 	atOnce := func(do func(m, i int) error) {
 		var wg sync.WaitGroup

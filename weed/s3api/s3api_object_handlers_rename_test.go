@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -330,4 +333,32 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 		require.Contains(t, string(volume.stored[fmt.Sprintf("3,%016x%08x", fid.FileKey, fid.Cookie)]), data)
 	}
 	require.Greater(t, dst.Chunks[0].ModifiedTsNs, dst.Chunks[1].ModifiedTsNs)
+}
+
+// renameRefusingFiler refuses a rename as the filer does when the target's
+// storage rule would refuse a create.
+type renameRefusingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	refused error
+}
+
+func (f *renameRefusingFiler) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	return nil, status.Errorf(codes.FailedPrecondition, "%s/%s: %v", req.NewDirectory, req.NewName, f.refused)
+}
+
+// A rename the destination's rule refuses answers as a PUT there would.
+func TestRenameObjectRefusedByTheStorageRule(t *testing.T) {
+	for _, tc := range []struct {
+		refused error
+		want    s3err.ErrorCode
+	}{
+		{filer_pb.ErrReadOnly, s3err.ErrAccessDenied},
+		{filer_pb.ErrEntryNameTooLong, s3err.ErrKeyTooLongError},
+	} {
+		s3a := newPutTestServer(t, startFakeFiler(t, &renameRefusingFiler{refused: tc.refused}))
+		got := s3a.renameObjectEntry(context.Background(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, false)
+		if got != tc.want {
+			t.Errorf("rename refused with %v: %v, want %v", tc.refused, s3err.GetAPIError(got).Code, s3err.GetAPIError(tc.want).Code)
+		}
+	}
 }

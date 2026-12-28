@@ -43,9 +43,11 @@ type tableMetadataEnvelope struct {
 	// Format is the catalog's own record of what the table is. A native Lance
 	// table has no Iceberg metadata at all, so without this the parse below
 	// fails and the table is skipped as if it were corrupt.
-	Format           string `json:"format"`
-	MetadataVersion  int    `json:"metadataVersion"`
-	MetadataLocation string `json:"metadataLocation,omitempty"`
+	Format           string    `json:"format"`
+	MetadataVersion  int       `json:"metadataVersion"`
+	VersionToken     string    `json:"versionToken,omitempty"`
+	MetadataLocation string    `json:"metadataLocation,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
 	Metadata         *struct {
 		FullMetadata json.RawMessage `json:"fullMetadata,omitempty"`
 	} `json:"metadata,omitempty"`
@@ -57,9 +59,16 @@ type tableMetadataEnvelope struct {
 type tableState struct {
 	Metadata         table.Metadata
 	MetadataFileName string
+	// MetadataVersion and VersionToken are what the record holds, which a
+	// commit must still find there.
+	MetadataVersion int
+	VersionToken    string
 	// MetadataLocation is the record's metadata file pointer, and the only
 	// copy for a commit that outgrew the request-size limit.
 	MetadataLocation string
+	// CreatedAt identifies the registration: commits keep it, a drop and a new
+	// registration at the same path do not.
+	CreatedAt time.Time
 	// DataPath is the bucket-relative directory holding metadata/ and data/.
 	DataPath      string
 	PlanningIndex *planningIndex
@@ -122,7 +131,10 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	return &tableState{
 		Metadata:         meta,
 		MetadataFileName: metadataFileName,
+		MetadataVersion:  envelope.MetadataVersion,
+		VersionToken:     envelope.VersionToken,
 		MetadataLocation: envelope.MetadataLocation,
+		CreatedAt:        envelope.CreatedAt,
 		DataPath:         tableDataPath(bucketName, tablePath, envelope.MetadataLocation),
 		PlanningIndex:    index,
 	}, nil
