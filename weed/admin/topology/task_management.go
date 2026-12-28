@@ -259,7 +259,6 @@ func (at *ActiveTopology) RestoreMaintenanceTask(taskID string, volumeID uint32,
 	}
 
 	// Re-register task with disks for capacity tracking
-	at.useNodeIdsUnsafe(task)
 	at.assignTaskToDisk(task)
 
 	glog.V(1).Infof("Restored %s task %s in topology: volume %d, %d sources, %d destinations",
