@@ -1382,3 +1382,56 @@ func TestLifecycleDelete_UploadsKeyIsResolvedNotDeleted(t *testing.T) {
 	defer fake.mu.Unlock()
 	require.Contains(t, fake.entries, partPath)
 }
+
+// A suspended delete's null marker is a .versions file, not the bare object
+// the null version id names otherwise.
+func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unrouted", true: "routed"}[routed], func(t *testing.T) {
+			marker := &filer_pb.Entry{
+				Name:       "v_null",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000},
+				Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("null"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				},
+			}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/obj.versions": {
+					Name:        "obj" + s3_constants.VersionsFolder,
+					IsDirectory: true,
+					Attributes:  &filer_pb.FuseAttributes{},
+					Extended: map[string][]byte{
+						s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+						s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
+					},
+				},
+				"/buckets/b/obj.versions/v_null": proto.Clone(marker).(*filer_pb.Entry),
+			}}
+			var txns int
+			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { txns++ }
+			addr := startFakeFiler(t, fake)
+			s3a := newPutTestServer(t, addr)
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				VersionId:        "null",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+				ExpectedIdentity: computeEntryIdentity(marker),
+			})
+			require.NoError(t, err)
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.NotContains(t, fake.entries, "/buckets/b/obj.versions/v_null")
+			require.Equal(t, routed, txns > 0, "routed delete commits on the owner")
+		})
+	}
+}

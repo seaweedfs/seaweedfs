@@ -39,6 +39,12 @@ func (s3a *S3ApiServer) LifecycleDelete(ctx context.Context, req *s3_lifecycle_p
 	}
 
 	entry, err := s3a.getObjectEntry(req.Bucket, req.ObjectPath, req.VersionId)
+	if req.ActionKind == s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER && req.VersionId == "null" && isObjectEntryMiss(err) {
+		// A suspended delete files its null marker apart from the null version.
+		if entry, err = s3a.nullDeleteMarkerEntry(req.Bucket, req.ObjectPath); err == nil && entry == nil {
+			err = ErrObjectNotFound
+		}
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrObjectNotFound) || errors.Is(err, ErrVersionNotFound) || errors.Is(err, ErrLatestVersionNotFound) {
 			return noopResolved("NOT_FOUND"), nil
@@ -188,11 +194,19 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		// still holds the version. Lifecycle never bypasses retention.
 		versionDeleted := false
 		var logTsNs int64
+		nullMarker := req.VersionId == "null" && isDeleteMarkerEntry(entry)
 		if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 			if lockErr == nil {
-				// The "null" version is the object entry, not a .versions file.
-				if req.VersionId == "null" {
+				if nullMarker {
+					if tsNs, code, settled := s3a.routedDeleteNullMarker(owner, req.Bucket, req.ObjectPath, false, nil); settled {
+						if code != s3err.ErrNone {
+							return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
+						}
+						versionDeleted, logTsNs = true, tsNs
+					}
+				} else if req.VersionId == "null" {
+					// The "null" version is the object entry, not a .versions file.
 					tsNs, code, settled := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, nil)
 					if settled {
 						if code == s3err.ErrAccessDenied {
@@ -216,7 +230,13 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 		}
 		if !versionDeleted {
-			if err := s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, req.VersionId, metadataOnly); err != nil {
+			var err error
+			if nullMarker {
+				err = s3a.deleteVersionFile(ctx, req.Bucket, s3_constants.NormalizeObjectKey(req.ObjectPath), req.VersionId, metadataOnly)
+			} else {
+				err = s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, req.VersionId, metadataOnly)
+			}
+			if err != nil {
 				if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrVersionNotFound) || errors.Is(err, ErrObjectNotFound) {
 					return noopResolved("NOT_FOUND_AT_DELETE"), nil
 				}
