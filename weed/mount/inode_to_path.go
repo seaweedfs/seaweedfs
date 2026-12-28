@@ -246,11 +246,13 @@ func (i *InodeToPath) RememberForgotten(inode uint64, path, stale util.FullPath)
 	if _, taken := i.forgottenInodes[path]; taken {
 		return
 	}
-	if i.forgotten.Contains(inode) {
-		if stale != "" {
-			i.moveForgotten(stale, path, inode)
+	if retained, found := i.forgotten.Peek(inode); found {
+		if retained != stale {
+			return
 		}
-		return
+		if i.forgottenInodes[stale] == inode {
+			delete(i.forgottenInodes, stale)
+		}
 	}
 	i.forgotten.Add(inode, path)
 	i.forgottenInodes[path] = inode

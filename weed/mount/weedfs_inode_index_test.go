@@ -171,24 +171,33 @@ func TestHandleFromTheInodeIndex(t *testing.T) {
 }
 
 // A handle the mount remembers at a name that went stale, as for a file below a
-// directory renamed elsewhere, is found again through the index.
+// directory renamed elsewhere, is found again through the index, also when
+// another file has the name now and the mount forgot that one there too.
 func TestHandleOfARememberedFileMovedAway(t *testing.T) {
-	for _, replaced := range []bool{false, true} {
+	for _, replacement := range []string{"none", "stored", "forgotten"} {
 		wfs, fake := newInodeIndexMount(t, true, false)
 		wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
 		fake.store(&filer_pb.Entry{Name: "moved", Attributes: &filer_pb.FuseAttributes{Inode: 42, FileMode: 0o600, Crtime: 1, Mtime: 1, Indexed: true}})
-		if replaced {
+		if replacement != "none" {
 			fake.store(&filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Crtime: 1, Mtime: 1, Indexed: true}})
 		}
 		inode := wfs.inodeToPath.Lookup("/dir/f", 1, false, false, 42, true)
 		wfs.inodeToPath.Forget(inode, 1, nil, nil)
+		if replacement == "forgotten" {
+			wfs.inodeToPath.Forget(wfs.inodeToPath.Lookup("/dir/f", 1, false, false, 43, true), 1, nil, nil)
+		}
 
 		var out fuse.EntryOut
 		if code := wfs.Lookup(nil, &fuse.InHeader{NodeId: 42}, ".", &out); code != fuse.OK || out.NodeId != 42 {
-			t.Fatalf("old name replaced %v: node %d, %v", replaced, out.NodeId, code)
+			t.Fatalf("replacement %s: node %d, %v", replacement, out.NodeId, code)
 		}
 		if path, code := wfs.inodeToPath.GetPath(42); code != fuse.OK || path != "/moved" {
-			t.Fatalf("old name replaced %v: path %q, %v", replaced, path, code)
+			t.Fatalf("replacement %s: path %q, %v", replacement, path, code)
+		}
+		if replacement == "forgotten" {
+			if path, _ := wfs.inodeToPath.GetForgottenPath(43); path != "/dir/f" {
+				t.Fatalf("replacement %s: inode 43 retained at %q", replacement, path)
+			}
 		}
 	}
 }
