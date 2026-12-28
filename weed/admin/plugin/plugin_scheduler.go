@@ -892,6 +892,15 @@ func (r *Plugin) dispatchScheduledProposals(
 
 	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
 	for index, proposal := range proposals {
+		job := buildScheduledJobSpec(jobType, proposal, index)
+		if !r.schedulerExt().admitJob(job) {
+			continue
+		}
+		jobs = append(jobs, job)
+	}
+	jobs = r.reserveJobs(ctx, jobType, jobs)
+	defer func() { r.releaseJobs(jobs...) }()
+	for _, job := range jobs {
 		select {
 		case <-r.shutdownCh:
 			for _, job := range jobs {
@@ -900,12 +909,7 @@ func (r *Plugin) dispatchScheduledProposals(
 			return 0, 0, len(jobs)
 		default:
 		}
-		job := buildScheduledJobSpec(jobType, proposal, index)
-		if !r.schedulerExt().admitJob(job) {
-			continue
-		}
 		r.trackExecutionQueued(job)
-		jobs = append(jobs, job)
 	}
 
 	queues := r.assignJobsToWorkerQueues(jobType, jobs, policy)
@@ -994,6 +998,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					releaseJobLock, lockErr = r.acquireAdminLock(fmt.Sprintf("plugin scheduler %s job %s", jobType, item.job.JobId))
 					if lockErr != nil {
 						release()
+						r.releaseJobs(item.job)
 						statsMu.Lock()
 						errorCount++
 						statsMu.Unlock()
@@ -1027,6 +1032,8 @@ func (r *Plugin) dispatchScheduledProposals(
 					}
 					continue
 				}
+				// One that failed before it started still waits, but nothing will run it.
+				r.releaseJobs(item.job)
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 						r.cancelQueuedJob(item.job, err)
@@ -1692,6 +1699,67 @@ func (r *Plugin) countWaitingTrackedJobs(jobType string) int {
 	return waiting
 }
 
+// reserveJobs records the jobs that a dispatch holds in its queue and will run unless ctx
+// ends first, and returns them. It leaves out those whose work another run has taken since
+// this one filtered its proposals: checking and recording are one step, so two runs cannot
+// both take it. Jobs of one run can share a dedupe key.
+func (r *Plugin) reserveJobs(ctx context.Context, jobType string, jobs []*plugin_pb.JobSpec) []*plugin_pb.JobSpec {
+	now := time.Now().UTC()
+	reserved := make([]*plugin_pb.JobSpec, 0, len(jobs))
+
+	r.jobsMu.Lock()
+	activeKeys := r.activeJobKeysLocked(jobType)
+	for _, job := range jobs {
+		if _, taken := activeKeys[strings.TrimSpace(job.DedupeKey)]; taken {
+			continue
+		}
+		r.dispatchingJobs[job.JobId] = ctx
+		r.jobs[job.JobId] = &TrackedJob{
+			JobID:     job.JobId,
+			JobType:   job.JobType,
+			DedupeKey: job.DedupeKey,
+			State:     strings.ToLower(plugin_pb.JobState_JOB_STATE_PENDING.String()),
+			CreatedAt: timeToPtr(now),
+			UpdatedAt: timeToPtr(now),
+		}
+		reserved = append(reserved, job)
+	}
+	r.jobsMu.Unlock()
+
+	if skipped := len(jobs) - len(reserved); skipped > 0 {
+		r.appendActivity(JobActivity{
+			JobType:    jobType,
+			Source:     "admin_scheduler",
+			Message:    fmt.Sprintf("skipped %d job(s) that another run has just queued", skipped),
+			Stage:      "deduped_active_jobs",
+			OccurredAt: timeToPtr(now),
+		})
+	}
+	return reserved
+}
+
+// releaseJobs marks jobs that the dispatch which reserved them will not run any more.
+func (r *Plugin) releaseJobs(jobs ...*plugin_pb.JobSpec) {
+	r.jobsMu.Lock()
+	defer r.jobsMu.Unlock()
+	for _, job := range jobs {
+		delete(r.dispatchingJobs, job.JobId)
+	}
+}
+
+// isDispatchingLocked reports whether a dispatch holds the job and may still start it.
+// Its record can say otherwise: that of a job which failed an attempt and is retried, or
+// which expired while it waited, says "failed".
+func (r *Plugin) isDispatchingLocked(jobID string) bool {
+	ctx, ok := r.dispatchingJobs[jobID]
+	return ok && ctx.Err() == nil
+}
+
+// clearWaitingJobQueue cancels the waiting jobs that nothing will run any more. Those of
+// a manual run in progress are kept: it runs them whatever their state says, and as
+// waiting jobs they keep the scheduled run from proposing the same work again. The run
+// window of the manual run may end before it gets to them, so the next detection is
+// brought forward to find them again.
 func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	normalizedJobType := strings.TrimSpace(jobType)
 	if normalizedJobType == "" {
@@ -1700,6 +1768,7 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 
 	jobIDs := make([]string, 0)
 	seen := make(map[string]struct{})
+	kept := false
 
 	r.jobsMu.RLock()
 	for _, job := range r.jobs {
@@ -1709,11 +1778,16 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 		if strings.TrimSpace(job.JobType) != normalizedJobType {
 			continue
 		}
-		if !isWaitingTrackedJobState(job.State) {
-			continue
-		}
+		waiting := isWaitingTrackedJobState(job.State)
 		jobID := strings.TrimSpace(job.JobID)
 		if jobID == "" {
+			continue
+		}
+		if r.isDispatchingLocked(jobID) {
+			kept = kept || waiting || !isActiveTrackedJobState(job.State)
+			continue
+		}
+		if !waiting {
 			continue
 		}
 		if _, ok := seen[jobID]; ok {
@@ -1723,6 +1797,10 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 		jobIDs = append(jobIDs, jobID)
 	}
 	r.jobsMu.RUnlock()
+
+	if kept {
+		r.bringDetectionForward(normalizedJobType, capacityGiveUpRedetectDelay)
+	}
 
 	if len(jobIDs) == 0 {
 		return 0
@@ -1864,18 +1942,10 @@ func waitForShutdownOrTimerWithContext(shutdown <-chan struct{}, ctx context.Con
 	}
 }
 
-// filterProposalsWithActiveJobs removes proposals whose dedupe keys already have active jobs.
-// It first expires stale tracked jobs via expireStaleJobs, which can mutate scheduler state,
-// so callers should treat this method as a stateful operation.
-func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plugin_pb.JobProposal) ([]*plugin_pb.JobProposal, int) {
-	if len(proposals) == 0 {
-		return proposals, 0
-	}
-
-	r.expireStaleJobs(time.Now().UTC())
-
+// activeJobKeysLocked returns the dedupe keys of the jobs that are active, or that another
+// run still holds.
+func (r *Plugin) activeJobKeysLocked(jobType string) map[string]struct{} {
 	activeKeys := make(map[string]struct{})
-	r.jobsMu.RLock()
 	for _, job := range r.jobs {
 		if job == nil {
 			continue
@@ -1883,7 +1953,7 @@ func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plug
 		if strings.TrimSpace(job.JobType) != strings.TrimSpace(jobType) {
 			continue
 		}
-		if !isActiveTrackedJobState(job.State) {
+		if !isActiveTrackedJobState(job.State) && !r.isDispatchingLocked(job.JobID) {
 			continue
 		}
 
@@ -1896,6 +1966,22 @@ func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plug
 		}
 		activeKeys[key] = struct{}{}
 	}
+	return activeKeys
+}
+
+// filterProposalsWithActiveJobs removes proposals whose dedupe keys already have active jobs,
+// or jobs that another run still holds.
+// It first expires stale tracked jobs via expireStaleJobs, which can mutate scheduler state,
+// so callers should treat this method as a stateful operation.
+func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plugin_pb.JobProposal) ([]*plugin_pb.JobProposal, int) {
+	if len(proposals) == 0 {
+		return proposals, 0
+	}
+
+	r.expireStaleJobs(time.Now().UTC())
+
+	r.jobsMu.RLock()
+	activeKeys := r.activeJobKeysLocked(jobType)
 	r.jobsMu.RUnlock()
 
 	if len(activeKeys) == 0 {

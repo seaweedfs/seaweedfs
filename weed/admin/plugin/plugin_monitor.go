@@ -1112,6 +1112,7 @@ func (r *Plugin) cancelQueuedJob(job *plugin_pb.JobSpec, cause error) {
 	if cause != nil {
 		reason = cause.Error()
 	}
+	r.releaseJobs(job)
 	r.markJobCanceled(job, reason)
 }
 
@@ -1446,6 +1447,9 @@ func (r *Plugin) pruneTrackedJobsLocked() {
 	}
 	terminalJobs := make([]sortableJob, 0)
 	for jobID, job := range r.jobs {
+		if r.isDispatchingLocked(jobID) {
+			continue // its record keeps the work from being proposed again
+		}
 		if job.State == StateSucceeded ||
 			job.State == StateFailed ||
 			job.State == StateCanceled {
