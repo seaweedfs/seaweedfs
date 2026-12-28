@@ -21,14 +21,14 @@ import (
 // stale offset replays everything since the offset, and two writes through
 // different filers race within the replication lag. Apply each path's change
 // only when no newer local change is recorded, so a late event cannot revert
-// or resurrect entries.
+// an entry.
 //
-// Ordering uses the per-path commit timestamp recorded for every emitted
-// mutation (meta_path_ts.go), which survives deletes as a tombstone and is
-// not client-controllable the way entry mtime is — a mounted client can set
-// mtime into the future, and a rename keeps the source file's mtime on the
-// destination entry. Entries written before recording existed fall back to
-// their mtime.
+// Ordering uses the commit timestamp stamped on each entry (meta_path_ts.go),
+// which is not client-controllable the way entry mtime is — a mounted client
+// can set mtime into the future, and a rename keeps the source file's mtime on
+// the destination entry. Entries written before stamping existed fall back to
+// their mtime. A delete leaves no stamp, so a late create of a path deleted
+// since is applied.
 //
 // The check and the mutation run under the same per-path entry lock the
 // filer server's local writes hold, so they cannot be split by a concurrent

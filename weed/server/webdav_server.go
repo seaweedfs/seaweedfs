@@ -549,14 +549,22 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			// file, as curl -C - sends, is an ordinary PUT
 			if cr := r.Header.Get("Content-Range"); cr != "" {
 				size := r.ContentLength
-				if size < 0 { // a chunked body has no length to compare with
+				chunked := size < 0
+				if chunked { // a chunked body has no length to compare with
 					_, total, _ := strings.Cut(cr, "/")
-					size, _ = strconv.ParseInt(total, 10, 64)
-					r.Body = &sizedBody{ReadCloser: r.Body, left: size}
+					var err error
+					size, err = strconv.ParseInt(total, 10, 64)
+					if err != nil {
+						http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
+						return
+					}
 				}
-				if cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
+				if size < 0 || cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
 					http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
 					return
+				}
+				if chunked {
+					r.Body = &sizedBody{ReadCloser: r.Body, left: size}
 				}
 			}
 			outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime"))

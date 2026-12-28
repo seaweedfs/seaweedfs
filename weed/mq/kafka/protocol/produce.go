@@ -856,7 +856,7 @@ func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaForm
 	}
 
 	// Check if the schema matches (avoid re-registration of same schema)
-	return config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
+	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
 }
 
 // storeTopicSchemaConfig stores original Kafka schema metadata (ID + format) for fetch path
@@ -879,6 +879,7 @@ func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFo
 
 	config.ValueSchemaID = schemaID
 	config.ValueSchemaFormat = schemaFormat
+	config.valueFromRegistry = false
 
 	return nil
 }
@@ -901,6 +902,7 @@ func (h *Handler) storeTopicKeySchemaConfig(topic string, schemaID uint32, schem
 	config.KeySchemaID = schemaID
 	config.KeySchemaFormat = schemaFormat
 	config.HasKeySchema = true
+	config.keyFromRegistry = false
 
 	return nil
 }
@@ -916,7 +918,7 @@ func (h *Handler) hasTopicKeySchemaConfig(topic string, schemaID uint32, schemaF
 	}
 
 	// Check if the key schema matches
-	return config.HasKeySchema && config.KeySchemaID == schemaID && config.KeySchemaFormat == schemaFormat
+	return config.HasKeySchema && !config.keyFromRegistry && config.KeySchemaID == schemaID && config.KeySchemaFormat == schemaFormat
 }
 
 // scheduleSchemaRegistration registers value schema once per topic-schema combination

@@ -146,7 +146,7 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	})
 	if err != nil {
 		if isS3TablesNotFound(err) {
-			return nil, &icebergRequestError{http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName)}
+			return nil, &icebergRequestError{http.StatusNotFound, "NoSuchTableException", "Table does not exist: " + fullName(namespace, tableName)}
 		}
 		glog.V(1).Infof("Iceberg: CommitTransaction GetTable error: %v", err)
 		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", err.Error()}
@@ -207,7 +207,7 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 
 	for _, requirement := range requirements {
 		if err := requirement.Validate(currentMetadata); err != nil {
-			return nil, &icebergRequestError{http.StatusConflict, "CommitFailedException", "Requirement failed: " + err.Error()}
+			return nil, &icebergRequestError{http.StatusConflict, "CommitFailedException", requirementFailedMessage(err)}
 		}
 	}
 
