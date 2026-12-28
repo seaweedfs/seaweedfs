@@ -23,8 +23,8 @@ type vacuumTestServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	readOnly, diskSpaceLow, canDeleteMark bool
 
-	mu        sync.Mutex
-	compacted bool
+	mu                        sync.Mutex
+	compacted, markedWritable bool
 }
 
 func (s *vacuumTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
@@ -47,6 +47,9 @@ func (s *vacuumTestServer) VacuumVolumeCommit(context.Context, *volume_server_pb
 }
 
 func (s *vacuumTestServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.markedWritable = true
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
@@ -85,6 +88,32 @@ func TestVacuumTaskKeepsReadOnlyCopiesAsTheMasterDoes(t *testing.T) {
 			tt.server.mu.Lock()
 			defer tt.server.mu.Unlock()
 			assert.Equal(t, tt.want, tt.server.compacted, "compacted")
+		})
+	}
+}
+
+func TestVacuumTaskMarksWritableOnlyWhenNoCopyIsReadOnly(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		peer         *vacuumTestServer
+		wantWritable bool
+	}{
+		{"writable peer", &vacuumTestServer{}, true},
+		{"read-only peer", &vacuumTestServer{readOnly: true}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			writable := &vacuumTestServer{}
+			servers := []string{startVacuumTestServer(t, writable), startVacuumTestServer(t, tt.peer)}
+			task := NewVacuumTask("vacuum", servers, 7, "", grpc.WithTransportCredentials(insecure.NewCredentials()))
+			err := task.Execute(context.Background(), &worker_pb.TaskParams{
+				VolumeId:   7,
+				TaskParams: &worker_pb.TaskParams_VacuumParams{VacuumParams: &worker_pb.VacuumTaskParams{GarbageThreshold: 0.3}},
+			})
+			require.NoError(t, err)
+			writable.mu.Lock()
+			defer writable.mu.Unlock()
+			assert.True(t, writable.compacted, "compacted")
+			assert.Equal(t, tt.wantWritable, writable.markedWritable, "marked writable")
 		})
 	}
 }

@@ -271,8 +271,7 @@ func (t *VacuumTask) checkOneVacuumEligibility(ctx context.Context, server strin
 //	Phase 3 (Mark Writable): re-notify the master per replica so the
 //	volume re-enters the writable set, the worker analog of
 //	batchVacuumVolumeCommit's per-replica SetVolumeAvailable. Skipped
-//	when a replica came back read-only. Best-effort; never fails the
-//	task.
+//	when any replica is read-only. Best-effort; never fails the task.
 //
 // Interleaving Compact→Commit→Cleanup per replica (the prior behavior)
 // could leave a committed first replica beside an uncompacted second
@@ -316,8 +315,10 @@ func (t *VacuumTask) performVacuum(ctx context.Context) error {
 	// heartbeat — force-clearing the flag here would override that. The
 	// worker is not told the master's size limit, so the isFullCapacity
 	// guard is left to the next capacity heartbeat. Best-effort: the vacuum
-	// itself already succeeded.
-	if anyReadOnly {
+	// itself already succeeded. As in batchVacuumVolumeCommit, a replica left
+	// out of the vacuum that is read-only, or does not answer, keeps the
+	// volume out too.
+	if anyReadOnly || t.otherReplicaReadOnly(ctx) {
 		glog.V(0).Infof("post-vacuum: volume %d still read-only on a replica, leaving it out of writables", t.volumeID)
 		return nil
 	}
@@ -329,6 +330,39 @@ func (t *VacuumTask) performVacuum(ctx context.Context) error {
 		glog.V(0).Infof("post-vacuum marked volume %d writable on %s", t.volumeID, server)
 	}
 	return nil
+}
+
+func (t *VacuumTask) otherReplicaReadOnly(ctx context.Context) bool {
+	targets := make(map[string]bool, len(t.vacuumTargets))
+	for _, server := range t.vacuumTargets {
+		targets[server] = true
+	}
+	for _, server := range t.servers {
+		if targets[server] {
+			continue
+		}
+		readOnly := true
+		err := operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
+			func(client volume_server_pb.VolumeServerClient) error {
+				statusCtx, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				status, err := client.VolumeStatus(statusCtx, &volume_server_pb.VolumeStatusRequest{
+					VolumeId: t.volumeID,
+				})
+				if err != nil {
+					return err
+				}
+				readOnly = status.IsReadOnly
+				return nil
+			})
+		if err != nil {
+			glog.Warningf("post-vacuum status of volume %d on %s: %v", t.volumeID, server, err)
+		}
+		if readOnly {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *VacuumTask) compactOne(ctx context.Context, server string) error {
