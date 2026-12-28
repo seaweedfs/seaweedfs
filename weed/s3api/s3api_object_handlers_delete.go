@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -695,7 +696,8 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 		}
 
 		// Different keys go side by side, the versions of one key in the order of the
-		// request. Directory markers go last: their directory can hold other keys.
+		// request. Directory markers go last, the deepest first: their directory can
+		// hold other keys.
 		var objects, markers []string
 		byKey := make(map[string][]int)
 		for i, object := range deleteObjects.Objects {
@@ -710,7 +712,17 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 			}
 			byKey[key] = append(byKey[key], i)
 		}
-		for _, keys := range [][]string{objects, markers} {
+		slices.SortStableFunc(markers, func(a, b string) int {
+			return strings.Count(b, "/") - strings.Count(a, "/")
+		})
+		waves := [][]string{objects}
+		for i, marker := range markers {
+			if i == 0 || strings.Count(marker, "/") != strings.Count(markers[i-1], "/") {
+				waves = append(waves, nil)
+			}
+			waves[len(waves)-1] = append(waves[len(waves)-1], marker)
+		}
+		for _, keys := range waves {
 			var wg sync.WaitGroup
 			executor := util.NewLimitedConcurrentExecutor(deleteObjectsConcurrency)
 			for _, key := range keys {

@@ -516,6 +516,26 @@ func TestBatchDeleteKeepsDependentKeysInOrder(t *testing.T) {
 	require.Len(t, f.entries, 1, "only the bucket is left")
 }
 
+// A marker in the directory of another goes first, so both directories are empty when removed.
+func TestBatchDeleteRemovesNestedMarkersDeepestFirst(t *testing.T) {
+	s3a, f := batchDeleteServer(t, "dir", "dir/subdir")
+	parentDone := make(chan struct{})
+	s3a.newObjectWriteLock = func(_, object string) (objectWriteLock, error) {
+		if object == "dir/" {
+			return releaseObjectWriteLock(func() { close(parentDone) }), nil
+		}
+		select {
+		case <-parentDone:
+		case <-time.After(300 * time.Millisecond):
+		}
+		return noopObjectWriteLock{}, nil
+	}
+	response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "dir/"}, ObjectIdentifier{Key: "dir/subdir/"})
+	require.Empty(t, response.Errors)
+	require.Equal(t, []ObjectIdentifier{{Key: "dir/"}, {Key: "dir/subdir/"}}, response.DeletedObjects)
+	require.Len(t, f.entries, 1, "only the bucket is left")
+}
+
 // Like DeleteObject, the keys go to their write owner without the write lock, whose three round
 // trips are more than the delete itself takes.
 func TestBatchDeleteStaysOffTheWriteLock(t *testing.T) {
