@@ -435,8 +435,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	iam.policyEngine = policyEngine
 
 	// Give the policy engine a way to look up the SSE algorithm that was
-	// stored at CreateMultipartUpload time, so that UploadPart/UploadPartCopy
-	// policy conditions on s3:x-amz-server-side-encryption evaluate correctly.
+	// stored at CreateMultipartUpload time, so that policy conditions on
+	// s3:x-amz-server-side-encryption evaluate correctly for its parts and
+	// completion.
 	policyEngine.MultipartSSELookup = s3ApiServer.getMultipartSSEAlgorithm
 	policyEngine.RestrictsPublicBuckets = s3ApiServer.restrictsPublicBuckets
 
@@ -488,6 +489,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			// Create S3 IAM integration with the loaded IAM manager
 			// filerAddress not actually used, just for backward compatibility
 			s3iam := NewS3IAMIntegration(iamManager, "")
+			s3iam.multipartSSELookup = s3ApiServer.getMultipartSSEAlgorithm
 
 			// Set IAM integration in server
 			s3ApiServer.iamIntegration = s3iam

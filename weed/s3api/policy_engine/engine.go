@@ -302,7 +302,8 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 			args.ObjectTagUse()
 		}
 		condCtx := args.Conditions
-		// Multipart continuation actions (UploadPart, UploadPartCopy) inherit SSE
+		// Multipart continuation actions (UploadPart, UploadPartCopy,
+		// CompleteMultipartUpload) inherit SSE
 		// from CreateMultipartUpload and do not carry their own SSE header.
 		// Inject the real inherited algorithm so Null/StringEquals conditions
 		// evaluate against the value that was set at upload initiation.
@@ -752,14 +753,14 @@ func isDigits(s string) bool {
 // IsMultipartContinuationAction returns true for actions that do not carry
 // their own SSE header because SSE is inherited from CreateMultipartUpload.
 func IsMultipartContinuationAction(action string) bool {
-	return action == "s3:UploadPart" || action == "s3:UploadPartCopy"
+	return action == "s3:UploadPart" || action == "s3:UploadPartCopy" || action == "s3:CompleteMultipartUpload"
 }
 
 // injectSSEForMultipart returns a condition context augmented with the
 // inherited SSE algorithm for multipart continuation actions.
 //
-// UploadPart and UploadPartCopy do not re-send the SSE header because
-// encryption is set once at CreateMultipartUpload. The caller supplies
+// The parts and the completion of an upload do not re-send the SSE header
+// because encryption is set once at CreateMultipartUpload. The caller supplies
 // inheritedSSE (the canonical algorithm, e.g. "AES256" or "aws:kms") so
 // that Null/StringEquals conditions on s3:x-amz-server-side-encryption
 // evaluate against the real value.

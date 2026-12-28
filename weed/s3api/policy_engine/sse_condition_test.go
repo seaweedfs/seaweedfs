@@ -238,6 +238,18 @@ func TestSSEUploadPartCopyKMSExempt(t *testing.T) {
 	}
 }
 
+// TestSSECompleteMultipartUpload – the completion names no encryption either.
+func TestSSECompleteMultipartUpload(t *testing.T) {
+	engine := newEngineWithPolicy(t, multipartPolicy)
+
+	if result := engine.EvaluatePolicy("test-bucket", evalArgsWithSSE("s3:CompleteMultipartUpload", "AES256")); result == PolicyResultDeny {
+		t.Errorf("completion of an encrypted upload should not be Deny, got Deny")
+	}
+	if result := engine.EvaluatePolicy("test-bucket", evalArgsWithSSE("s3:CompleteMultipartUpload", "")); result != PolicyResultDeny {
+		t.Errorf("completion of an unencrypted upload should be Deny, got %v", result)
+	}
+}
+
 // TestSSEPutObjectStillBlockedWithoutHeader – regular PutObject still denied without SSE.
 func TestSSEPutObjectStillBlockedWithoutHeader(t *testing.T) {
 	engine := newEngineWithPolicy(t, multipartPolicy)

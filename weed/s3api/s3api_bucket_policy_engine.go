@@ -181,15 +181,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 			// Falling back to empty claims if not provided.
 		}
 
-		// For multipart continuation actions look up the SSE algorithm that was
-		// set at CreateMultipartUpload time. UploadPart/UploadPartCopy do not
-		// re-send the SSE header, so we inject the stored value so that bucket
-		// policy conditions on s3:x-amz-server-side-encryption evaluate correctly.
-		if policy_engine.IsMultipartContinuationAction(s3Action) && bpe.MultipartSSELookup != nil {
-			if uploadID := r.URL.Query().Get("uploadId"); uploadID != "" {
-				args.InheritedSSEAlgorithm = bpe.MultipartSSELookup(bucket, object, uploadID)
-			}
-		}
+		args.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, bpe.MultipartSSELookup)
 	}
 
 	result := bpe.engine.EvaluatePolicy(bucket, args)
@@ -237,4 +229,15 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 		}
 	}
 	return vars
+}
+
+// inheritedSSE is the encryption of the upload a request adds a part to or
+// completes. Such a request names none of its own, so a policy condition on
+// s3:x-amz-server-side-encryption means the upload's.
+func inheritedSSE(r *http.Request, s3Action, bucket, object string, lookup func(bucket, object, uploadID string) string) string {
+	uploadID := r.URL.Query().Get("uploadId")
+	if lookup == nil || uploadID == "" || !policy_engine.IsMultipartContinuationAction(s3Action) {
+		return ""
+	}
+	return lookup(bucket, object, uploadID)
 }
