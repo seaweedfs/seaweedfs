@@ -9,6 +9,7 @@ on:
       - 'weed/server/filer_*'
       - 'weed/server/master_*bucket*'
       - 'weed/topology/bucket_shards.go'
+      - 'weed/wdclient/**'
       - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
@@ -20,6 +21,7 @@ on:
       - 'weed/server/filer_*'
       - 'weed/server/master_*bucket*'
       - 'weed/topology/bucket_shards.go'
+      - 'weed/wdclient/**'
       - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
@@ -41,7 +43,9 @@ jobs:
       matrix:
         include:
           - name: owners change
-            tests: -test.run '^Test(Bucket|Cop|Filers|Master|Owner)'
+            tests: -test.run '^Test(Bucket|Cop|Filers|Master|Owner)' -test.skip 'RestartInTurn$'
+          - name: restarts
+            tests: -test.run 'RestartInTurn$'
           - name: operations
             tests: -test.skip '^Test(Bucket|Cop|Filers|Master|Owner|Mount|NFS)'
           - name: mounts and NFS
