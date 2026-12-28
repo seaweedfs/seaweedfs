@@ -2,6 +2,7 @@ package filersink
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -63,5 +64,64 @@ func TestTargetAttributes(t *testing.T) {
 		if tc.entry.Attributes.Inode == tc.want && tc.name == "new file without a number" {
 			t.Errorf("%s: the event was changed", tc.name)
 		}
+	}
+}
+
+type linkSourceServer struct {
+	sourceFilerServer
+	entry  *filer_pb.Entry // what the name holds
+	record []byte
+}
+
+func (s *linkSourceServer) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.entry == nil {
+		return nil, filer_pb.ErrNotFound
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.entry}, nil
+}
+
+func (s *linkSourceServer) KvGet(context.Context, *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	return &filer_pb.KvGetResponse{Value: s.record}, nil
+}
+
+// A write under a name that is gone or reused is judged by the linked file: a
+// failed transfer must not be dropped while the file has it under other names.
+func TestSourceVersionOfLinkedFile(t *testing.T) {
+	linkId := filer.NewHardLinkId()
+	version := func(mtime int64, chunk string) *filer_pb.Entry {
+		entry := srcEntry(mtime, chunk)
+		entry.Name, entry.HardLinkId = "f", linkId
+		return entry
+	}
+	record := func(entry *filer_pb.Entry) []byte {
+		value, err := filer.FromPbEntry("/src", entry).EncodeAttributesAndChunks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	replayed, other := version(5, "3,0a01"), srcEntry(9, "3,0b02")
+	for _, tc := range []struct {
+		name                    string
+		entry                   *filer_pb.Entry
+		record                  []byte
+		movedOn, hasLive, reuse bool
+	}{
+		{"the name holds the file", replayed, nil, false, false, false},
+		{"name gone, file unchanged", nil, record(replayed), false, false, true},
+		{"name reused, file unchanged", other, record(replayed), false, false, true},
+		{"name gone, file written again", nil, record(version(7, "3,0c03")), true, true, true},
+		{"file gone", other, nil, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &FilerSink{filerSource: startSourceFilerServer(t, &linkSourceServer{entry: tc.entry, record: tc.record}), dir: "/dst"}
+			live, movedOn, reused := fs.sourceVersion("/dst/f", replayed)
+			if movedOn != tc.movedOn || (live != nil) != tc.hasLive || reused != tc.reuse {
+				t.Errorf("live %v, moved on %v, name reused %v", live, movedOn, reused)
+			}
+			if live != nil && (len(live.Chunks) != 1 || !bytes.Equal(live.HardLinkId, linkId)) {
+				t.Errorf("live version %v", live)
+			}
+		})
 	}
 }

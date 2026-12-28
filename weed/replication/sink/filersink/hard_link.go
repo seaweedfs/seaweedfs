@@ -13,7 +13,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -64,32 +63,44 @@ func (fs *FilerSink) lockLink(entry *filer_pb.Entry) (unlock func()) {
 	return func() { fs.linkLocks.ReleaseLock(id, lock) }
 }
 
-// linkName makes key a name of the target's hard-linked file linkId and returns
-// it as stored. existing is what key holds now, isFile whether that is the file
-// to link. It returns nil when the target has no such file yet and existing
-// cannot become it.
-func (fs *FilerSink) linkName(client filer_pb.SeaweedFilerClient, key string, existing *filer_pb.Entry, isFile bool, linkId []byte, signatures []int32) (*filer_pb.Entry, error) {
-	resp, err := client.KvGet(context.Background(), &filer_pb.KvGetRequest{Key: linkId})
+// linkedFile returns the shared record of a hard-linked file as an entry at
+// path, or nil when the filer has no such file.
+func linkedFile(client filer_pb.SeaweedFilerClient, path util.FullPath, linkId []byte) (*filer_pb.Entry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
+	defer cancel()
+	resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: linkId})
 	if err == nil && resp.Error != "" {
 		err = errors.New(resp.Error)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read hard link %x: %w", linkId, err)
 	}
+	if len(resp.Value) == 0 {
+		return nil, nil
+	}
+	record := &filer.Entry{FullPath: path}
+	if err := record.DecodeAttributesAndChunks(resp.Value); err != nil {
+		return nil, fmt.Errorf("decode hard link %x: %w", linkId, err)
+	}
+	record.HardLinkId = linkId
+	return record.ToProtoEntry(), nil
+}
 
+// linkName makes key a name of the target's hard-linked file linkId and returns
+// it as stored. existing is what key holds now. It returns nil when the target
+// has no such file yet and existing cannot become it.
+func (fs *FilerSink) linkName(client filer_pb.SeaweedFilerClient, key string, existing *filer_pb.Entry, linkId []byte, signatures []int32) (*filer_pb.Entry, error) {
 	dir, name := util.FullPath(key).DirAndName()
-	var linked *filer_pb.Entry
-	if len(resp.Value) > 0 {
-		record := &filer.Entry{FullPath: util.FullPath(key)}
-		if err := record.DecodeAttributesAndChunks(resp.Value); err != nil {
-			return nil, fmt.Errorf("decode hard link %x: %w", linkId, err)
+	linked, err := linkedFile(client, util.FullPath(key), linkId)
+	if err != nil {
+		return nil, err
+	}
+	if linked == nil {
+		if existing == nil || len(existing.HardLinkId) > 0 {
+			return nil, nil
 		}
-		linked = record.ToProtoEntry()
-	} else if existing != nil && isFile && len(existing.HardLinkId) == 0 {
 		linked = proto.Clone(existing).(*filer_pb.Entry)
 		linked.HardLinkCounter = 0
-	} else {
-		return nil, nil
 	}
 	linked.Name, linked.HardLinkId = name, linkId
 	linked.HardLinkCounter++
@@ -115,17 +126,56 @@ func isLinkRefused(err error) bool {
 	return status.Code(err) == codes.PermissionDenied
 }
 
-// supersededBy is sourceVersion for an event about to be applied. A write of a
-// hard-linked file is sent under one name: when that name is gone or another
-// file by now, the write still counts for the other names. nameReused reports
-// that, and the target may hold that other file at the name already.
-func (fs *FilerSink) supersededBy(targetPath string, entry *filer_pb.Entry) (live *filer_pb.Entry, movedOn, nameReused bool) {
-	live, movedOn = fs.sourceVersion(targetPath, entry)
-	if movedOn && len(entry.HardLinkId) > 0 && !bytes.Equal(live.GetHardLinkId(), entry.HardLinkId) {
-		glog.V(1).Infof("%s is not hard link %x any more, applying its write", targetPath, entry.HardLinkId)
-		return nil, false, true
+// sourceFile looks up what replayed, an entry that was at sourcePath, is now. A
+// write of a hard-linked file is sent under one name: when that name is gone or
+// another file, nameReused, the file is looked up by its link instead.
+func (fs *FilerSink) sourceFile(sourcePath util.FullPath, replayed *filer_pb.Entry) (live *filer_pb.Entry, nameReused bool, err error) {
+	live, err = fs.sourceEntry(sourcePath)
+	linkId := replayed.GetHardLinkId()
+	if len(linkId) == 0 || err != nil && !isEntryNotFound(err) || err == nil && bytes.Equal(live.GetHardLinkId(), linkId) {
+		return live, false, err
 	}
-	return live, movedOn, false
+	err = fs.filerSource.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		live, err = linkedFile(client, sourcePath, linkId)
+		return err
+	})
+	if err == nil && live == nil {
+		err = filer_pb.ErrNotFound
+	}
+	return live, true, err
+}
+
+// needsNoWrite reports whether an event whose name is another file by now can
+// be left out: the target has the linked file with what satisfied accepts, or
+// under no name, and the names it still has come with events of their own.
+// Writing it would take the name from the file the target has there.
+func (fs *FilerSink) needsNoWrite(client filer_pb.SeaweedFilerClient, key string, entry *filer_pb.Entry, satisfied func(existing *filer_pb.Entry) bool) (bool, error) {
+	linkId := fs.targetLinkId(entry.HardLinkId)
+	if len(linkId) == 0 {
+		return false, nil
+	}
+	linked, err := linkedFile(client, util.FullPath(key), linkId)
+	return err == nil && (linked == nil || satisfied(linked)), err
+}
+
+// keepsLink reports whether existing, a hard-linked name on the target, stays
+// one after an update of a file that has no link in the event. In a two-way
+// sync the link may still be on its way to the source. Else the source decides:
+// it linked the file later, or the link was made on the target, as a snapshot
+// that must not change with the file.
+func (fs *FilerSink) keepsLink(targetKey string, existing *filer_pb.Entry) (bool, error) {
+	if fs.twoWay {
+		return true, nil
+	}
+	sourcePath, ok := fs.targetPathToSourcePath(targetKey)
+	if !ok {
+		return false, nil
+	}
+	live, err := fs.sourceEntry(sourcePath)
+	if err != nil && !isEntryNotFound(err) {
+		return false, err
+	}
+	return len(live.GetHardLinkId()) > 0 && fs.sameLink(existing, live), nil
 }
 
 // targetAttributes returns entry's attributes with the inode number key gets on

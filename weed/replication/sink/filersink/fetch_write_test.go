@@ -629,7 +629,7 @@ func startSourceFilerWithEntry(t *testing.T, entry *filer_pb.Entry, volumeUrl st
 	return startSourceFilerServer(t, &sourceFilerServer{volumeUrl: volumeUrl, resolvable: resolvable, entry: entry})
 }
 
-func startSourceFilerServer(t *testing.T, impl *sourceFilerServer) *source.FilerSource {
+func startSourceFilerServer(t *testing.T, impl filer_pb.SeaweedFilerServer) *source.FilerSource {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
