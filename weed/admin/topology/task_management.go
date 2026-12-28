@@ -5,7 +5,27 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 )
+
+// useNodeIdsUnsafe names the servers of a task by their node ids, as the disks
+// are. A task restored before the topology was known has their addresses.
+func (at *ActiveTopology) useNodeIdsUnsafe(task *taskState) {
+	nodeIds := make(map[string]string, len(at.nodes))
+	for nodeId, node := range at.nodes {
+		nodeIds[pb.NewServerAddressFromDataNode(node.nodeInfo).ToHttpAddress()] = nodeId
+	}
+	for i := range task.Sources {
+		if nodeId, found := nodeIds[task.Sources[i].SourceServer]; found {
+			task.Sources[i].SourceServer = nodeId
+		}
+	}
+	for i := range task.Destinations {
+		if nodeId, found := nodeIds[task.Destinations[i].TargetServer]; found {
+			task.Destinations[i].TargetServer = nodeId
+		}
+	}
+}
 
 // AssignTask moves a task from pending to assigned and reserves capacity
 func (at *ActiveTopology) AssignTask(taskID string) error {
@@ -16,6 +36,7 @@ func (at *ActiveTopology) AssignTask(taskID string) error {
 	if !exists {
 		return fmt.Errorf("pending task %s not found", taskID)
 	}
+	at.useNodeIdsUnsafe(task)
 
 	// Skip capacity check if topology hasn't been populated yet
 	if len(at.disks) == 0 {
