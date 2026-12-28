@@ -154,3 +154,42 @@ func TestIamGrpcStore_DeleteAccessKeyNotFound(t *testing.T) {
 		t.Fatalf("DeleteAccessKey with missing user: got %v, want ErrAccessKeyNotFound", err)
 	}
 }
+
+func TestIamGrpcStore_ServiceAccountNotFound(t *testing.T) {
+	const goodKey = "iam-admin-itest-key"
+
+	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+	if err != nil {
+		t.Fatalf("NewCredentialManager: %v", err)
+	}
+	defer cm.Shutdown()
+
+	iamSrv := weed_server.NewIamGrpcServer(cm, security.NewGuard(nil, goodKey, 0, "", 0, "", ""))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcSrv, iamSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	_, portStr, err := net.SplitHostPort(lis.Addr().String())
+	if err != nil {
+		t.Fatalf("split listener addr: %v", err)
+	}
+	serverAddr := pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%s", portStr))
+
+	store := &IamGrpcStore{}
+	store.SetFilerAddressFunc(func() pb.ServerAddress { return serverAddr }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	store.SetAdminSigning(security.SigningKey(goodKey), 0)
+
+	ctx := context.Background()
+	if _, err := store.GetServiceAccount(ctx, "sa:alice:missing"); !errors.Is(err, credential.ErrServiceAccountNotFound) {
+		t.Fatalf("GetServiceAccount of a missing account: got %v, want ErrServiceAccountNotFound", err)
+	}
+	if err := store.DeleteServiceAccount(ctx, "sa:alice:missing"); !errors.Is(err, credential.ErrServiceAccountNotFound) {
+		t.Fatalf("DeleteServiceAccount of a missing account: got %v, want ErrServiceAccountNotFound", err)
+	}
+}
