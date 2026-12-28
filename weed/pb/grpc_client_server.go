@@ -275,6 +275,22 @@ func init() {
 	experimental.SetDefaultBufferPool(util_mem.SlotPool{})
 }
 
+// NewGrpcListeners binds host:port for a gRPC server, as
+// util.NewIpAndLocalListeners does. A connection ends once the client's host has
+// not acknowledged what was sent for GrpcKeepAliveTimeout. gRPC asks the kernel
+// for that itself, but only on a bare *net.TCPConn, which a connection from these
+// listeners is not. Without it a client whose host is gone stays connected until
+// the keepalive, which first waits out GrpcKeepAliveTime.
+func NewGrpcListeners(host string, port int, listenOnLocalhost ...bool) (ipListener net.Listener, localListener net.Listener, err error) {
+	ipListener, localListener, err = util.NewIpAndLocalListeners(host, port, 0, listenOnLocalhost...)
+	for _, listener := range []net.Listener{ipListener, localListener} {
+		if l, ok := listener.(*util.Listener); ok {
+			l.AckTimeout = GrpcKeepAliveTimeout
+		}
+	}
+	return ipListener, localListener, err
+}
+
 func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
 	var options []grpc.ServerOption
 	options = append(options,
@@ -364,12 +380,20 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 // dialGrpcTcp is installed even before SetOutboundLocalIP so a cached conn
 // binds once it is set; the stock net.Dialer until then preserves gRPC's
 // default dial behavior.
-func dialGrpcTcp(ctx context.Context, addr string) (net.Conn, error) {
+func dialGrpcTcp(ctx context.Context, addr string) (conn net.Conn, err error) {
 	if util.OutboundLocalAddr() == nil {
 		var d net.Dialer
-		return d.DialContext(ctx, "tcp", addr)
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = util.OutboundDialContext(ctx, "tcp", addr)
 	}
-	return util.OutboundDialContext(ctx, "tcp", addr)
+	// gRPC sets the acknowledgement timeout on what it gets from here.
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		if err := tcpConn.SetKeepAliveConfig(util.AckTimeoutKeepAlive); err != nil {
+			glog.V(1).Infof("set the keepalive of the connection to %s: %v", addr, err)
+		}
+	}
+	return conn, err
 }
 
 func getOrCreateConnection(address string, waitForReady bool, opts ...grpc.DialOption) (*versionedGrpcClient, error) {

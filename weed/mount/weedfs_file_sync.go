@@ -26,9 +26,11 @@ import (
 // (CreateEntry and its retries) so an overwhelmed filer cannot wedge the
 // calling process forever. It is deliberately generous: a healthy CreateEntry
 // completes in well under a second, so this only fires on a genuinely stuck
-// filer, never on a normal flush. It is the flush's commitBudget, so it does
-// not cover the uploads that come first. A variable so tests can shorten it.
-var metadataFlushTimeout = 30 * time.Second
+// filer, never on a normal flush. It outlasts the loss of a filer's host: the
+// other filers take over its share of the files some 30 seconds later. It is
+// the flush's commitBudget, so it does not cover the uploads that come first. A
+// variable so tests can shorten it.
+var metadataFlushTimeout = 60 * time.Second
 
 // commitBudget is the time one flush may spend in the filer calls of its
 // metadata commit, added up over its attempts. Nothing else is charged to it:

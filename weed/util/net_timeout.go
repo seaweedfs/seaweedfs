@@ -21,7 +21,17 @@ import (
 type Listener struct {
 	net.Listener
 	Timeout time.Duration
+	// AckTimeout, if set, is how long the peer's host may leave data
+	// unacknowledged before the kernel ends the connection (Linux only).
+	AckTimeout time.Duration
 }
+
+// AckTimeoutKeepAlive is the keepalive that goes with such a timeout. The kernel
+// then ends an idle connection as well, once the peer has been silent for that
+// long and a probe is unanswered, whatever the count. Go sends one after 15 s and
+// repeats it 15 s later, so a single lost packet would do. This repeats it every
+// second, which costs nothing as long as the first one is answered.
+var AckTimeoutKeepAlive = net.KeepAliveConfig{Enable: true, Interval: time.Second}
 
 func (l *Listener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
@@ -29,6 +39,11 @@ func (l *Listener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	stats.ConnectionOpen()
+	if l.AckTimeout > 0 {
+		if err := setAckTimeout(c, l.AckTimeout); err != nil {
+			glog.V(1).Infof("set the acknowledgement timeout of the connection from %s: %v", c.RemoteAddr(), err)
+		}
+	}
 	tc := &Conn{
 		Conn:    c,
 		Timeout: l.Timeout,
