@@ -454,3 +454,43 @@ func TestRuleTtlOnAnExistingFileCountsFromTheWrite(t *testing.T) {
 		})
 	}
 }
+
+// An append that stores no chunk on a TTL volume leaves a file without a TTL
+// as it was: the file's own content is all it has.
+func TestRuleTtlAppendWithoutChunksKeepsTheFile(t *testing.T) {
+	const path = ttlRulePrefix + "inline.txt"
+	for _, body := range []string{"", "new"} {
+		t.Run(fmt.Sprintf("%q", body), func(t *testing.T) {
+			ctx := context.Background()
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			server, _ := newInlineAppendUploadServer(t, f, 1024, 1)
+			server.entryLockTable = util.NewLockTable[util.FullPath]()
+
+			old := newFileEntry(path, 11)
+			old.Content = []byte("old!")
+			old.FileSize = 4
+			old.Crtime = time.Now().Add(-time.Hour)
+			store.entries[path] = old
+			addTtlRule(t, f)
+
+			req := httptest.NewRequest(http.MethodPut, path+"?op=append", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, req, int64(len(body)))
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+
+			entry, err := f.FindEntry(ctx, path)
+			if err != nil {
+				t.Fatalf("the appended file is gone: %v", err)
+			}
+			if string(entry.Content) != "old!"+body || len(entry.GetChunks()) != 0 {
+				t.Fatalf("content = %q chunks = %d", entry.Content, len(entry.GetChunks()))
+			}
+			if entry.TtlSec != 0 {
+				t.Errorf("TtlSec = %d, want 0", entry.TtlSec)
+			}
+		})
+	}
+}
