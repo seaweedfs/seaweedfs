@@ -372,11 +372,13 @@ message M {
 	// what does not fit a field is an error, not a panic
 	text := &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: "1"}}
 	nulls := &schema_pb.Value{Kind: &schema_pb.Value_ListValue{ListValue: &schema_pb.ListValue{Values: []*schema_pb.Value{{}}}}}
+	sameKey := &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{
+		Fields: map[string]*schema_pb.Value{"1": text, "01": text}}}}
 	for _, c := range []struct {
 		field string
 		value *schema_pb.Value
 		fails bool
-	}{{"ids", text, true}, {"ids", nulls, true}, {"by_int32", text, true}, {"u32", text, false}} {
+	}{{"ids", text, true}, {"ids", nulls, true}, {"by_int32", text, true}, {"by_int32", sameKey, true}, {"u32", text, false}} {
 		record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{c.field: c.value}}
 		if _, err := manager.EncodeMessage(record, 1, FormatProtobuf); (err != nil) != c.fails {
 			t.Errorf("%s from %v: error %v", c.field, c.value, err)

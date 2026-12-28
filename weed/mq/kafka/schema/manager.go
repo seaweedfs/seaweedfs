@@ -566,6 +566,9 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 				if err != nil {
 					return fmt.Errorf("failed to convert map key %q of %s: %w", mk, key, err)
 				}
+				if mapValue.Has(mapKey.MapKey()) {
+					return fmt.Errorf("map field %s has key %q more than once", key, mk)
+				}
 
 				// Convert map value based on value type
 				valueDesc := fieldDesc.MapValue()
