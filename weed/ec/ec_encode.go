@@ -854,6 +854,37 @@ func ecShardPlacementViolations(vid needle.VolumeId, byNode map[pb.ServerAddress
 	return violations
 }
 
+// ecShardsLeftAfterLosingOne is how many distinct shards remain when the node or
+// rack that rp limits and that holds the most of them is lost, and which one it is.
+func ecShardsLeftAfterLosingOne(byNode map[pb.ServerAddress]erasure_coding.ShardBits, rackOf map[pb.ServerAddress]string, rp *super_block.ReplicaPlacement) (left int, lost string) {
+	without := func(drop func(pb.ServerAddress) bool) int {
+		var rest erasure_coding.ShardBits
+		for addr, bits := range byNode {
+			if !drop(addr) {
+				rest |= bits
+			}
+		}
+		return rest.Count()
+	}
+	left = without(func(pb.ServerAddress) bool { return false })
+	if rp == nil {
+		return left, ""
+	}
+	for addr := range byNode {
+		if rp.SameRackCount > 0 {
+			if n := without(func(a pb.ServerAddress) bool { return a == addr }); n < left {
+				left, lost = n, "node "+string(addr)
+			}
+		}
+		if rack := rackOf[addr]; rp.DiffRackCount > 0 {
+			if n := without(func(a pb.ServerAddress) bool { return rackOf[a] == rack }); n < left {
+				left, lost = n, "rack "+rack
+			}
+		}
+	}
+	return left, lost
+}
+
 // ecShardSummaryByNode says where a volume's shards are, one entry per node,
 // sorted so the message is stable. It names the ids and not just the count: a
 // set holding shards 0-9 and one holding 4-13 are both "10 shards", and which
@@ -968,8 +999,8 @@ func verifyEcShardsBeforeDelete(env *Env, volumeIds []needle.VolumeId, diskType 
 				union |= bits
 			}
 
-			totalShards := erasure_coding.TotalShardsCount
-			degraded, err := erasure_coding.RequireRecoverableShardSet(uint32(vid), union, erasure_coding.DataShardsCount, totalShards)
+			dataShards, totalShards := erasure_coding.DataShardsCount, erasure_coding.TotalShardsCount
+			degraded, err := erasure_coding.RequireRecoverableShardSet(uint32(vid), union, dataShards, totalShards)
 			if err != nil {
 				lastErr = fmt.Errorf("volume %d: %w (observed: %v)", vid, err, ecShardSummaryByNode(byNode))
 				break
@@ -993,6 +1024,10 @@ func verifyEcShardsBeforeDelete(env *Env, volumeIds []needle.VolumeId, diskType 
 				continue
 			}
 			if degraded {
+				if left, lost := ecShardsLeftAfterLosingOne(byNode, rackOf, rp); left < dataShards {
+					lastPlacement = append(lastPlacement, fmt.Sprintf("volume %d: %d/%d shards, %d left without %s", vid, union.Count(), totalShards, left, lost))
+					continue
+				}
 				lastDegraded = append(lastDegraded, fmt.Sprintf("volume %d: %d/%d shards", vid, union.Count(), totalShards))
 				continue
 			}

@@ -655,6 +655,24 @@ func TestVerifyEcShardsBeforeDeletePlacement(t *testing.T) {
 	err := verifyEcShardsBeforeDelete(envWith(topologyWith(map[string]uint32{"n1:8080": 0x3FFF})), []needle.VolumeId{vid}, types.HardDriveType, false, rp)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "does not meet the requested replica placement limits")
+
+	// 12 of 14 shards within a cap of 4 per node: losing the node with 4 leaves 8,
+	// too few to rebuild, so the source volume stays.
+	fourPerNode := &super_block.ReplicaPlacement{SameRackCount: 4}
+	degraded := map[string]uint32{"n0:8080": 0xF}
+	for i := 4; i < 12; i++ {
+		degraded[fmt.Sprintf("n%d:8080", i)] = 1 << i
+	}
+	err = verifyEcShardsBeforeDelete(envWith(topologyWith(degraded)), []needle.VolumeId{vid}, types.HardDriveType, false, fourPerNode)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "8 left without node n0:8080")
+
+	// The same 12 shards one per node survive the loss of any node.
+	spread := map[string]uint32{}
+	for i := 0; i < 12; i++ {
+		spread[fmt.Sprintf("n%d:8080", i)] = 1 << i
+	}
+	assert.NoError(t, verifyEcShardsBeforeDelete(envWith(topologyWith(spread)), []needle.VolumeId{vid}, types.HardDriveType, false, fourPerNode))
 }
 
 // The master's default placement holds only where the volume servers that can take
