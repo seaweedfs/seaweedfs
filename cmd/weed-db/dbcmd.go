@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -266,7 +267,8 @@ func runWithOptions(opts *Options) bool {
 			break
 		}
 	}
-	fmt.Printf("  postgresql://%s:%d/%s\n", opts.Host, opts.Port, opts.Database)
+	connURL := url.URL{Scheme: "postgresql", Host: util.JoinHostPort(opts.Host, opts.Port), Path: "/" + opts.Database}
+	fmt.Printf("  %s\n", connURL.String())
 
 	fmt.Printf("\nSupported Operations:\n")
 	fmt.Printf("  - SELECT queries on MQ topics\n")

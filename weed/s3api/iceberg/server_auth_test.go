@@ -28,6 +28,8 @@ func (m *mockS3Authenticator) AuthenticateRequest(r *http.Request) (string, inte
 
 func (m *mockS3Authenticator) DefaultAllow() bool { return false }
 
+func (m *mockS3Authenticator) AuthEnabled() bool { return true }
+
 func mintTestToken(t *testing.T, accessKey, secret string, issuedAt, expiresAt time.Time) string {
 	t.Helper()
 	key := deriveSigningKey(accessKey, secret)
