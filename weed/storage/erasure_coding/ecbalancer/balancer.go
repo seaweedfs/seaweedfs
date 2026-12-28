@@ -8,6 +8,7 @@ package ecbalancer
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -326,6 +327,14 @@ func Plan(topo *Topology, opts Options) []Move {
 				continue
 			}
 			m := detectWithinRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement)
+			applyMovesToTopology(m, racks)
+			all = append(all, m...)
+		}
+		for _, vk := range byCollection[collection] {
+			if isFrozen(vk, nodes) {
+				continue
+			}
+			m := meetPlacement(vk, nodes, racks, opts.DiskType, dataShardsByVolume[vk], opts.ReplicaPlacement)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
 		}
@@ -820,6 +829,71 @@ func pickBestNodeForVolume(nodes []*Node, vk volKey, rp *super_block.ReplicaPlac
 		}
 	}
 	return best
+}
+
+// meetPlacement moves the shards that the spreading leaves over the limits of rp,
+// SameRackCount per node and DiffRackCount per rack, to nodes with room under
+// both. Spreading does not see that a rack can have too few nodes for its share,
+// or that the room left is in another rack. As long as the nodes can hold the
+// volume under rp at all, there is always such a node.
+func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, rp *super_block.ReplicaPlacement) []*move {
+	if rp == nil || rp.SameRackCount <= 0 && rp.DiffRackCount <= 0 {
+		return nil
+	}
+	over := func(count, limit int) bool { return limit > 0 && count > limit }
+	inRack := make(map[string]int, len(racks))
+	for id, r := range racks {
+		inRack[id] = rackVolumeShardCount(r, vk)
+	}
+	var moves []*move
+	all := sortedNodeSlice(nodes)
+	for _, src := range all {
+		for over(volumeShardCount(src, vk), rp.SameRackCount) || over(inRack[src.rack], rp.DiffRackCount) && volumeShardCount(src, vk) > 0 {
+			held := slices.Collect(src.shards[vk].shardBits.All())
+			shardID := int(held[len(held)-1])
+			var dst *Node
+			var best []int
+			for _, n := range all {
+				count, total := volumeShardCount(n, vk), inRack[n.rack]
+				if n.rack != src.rack {
+					total++
+				}
+				if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) {
+					continue
+				}
+				if rank := []int{total, machineVolumeCount(racks[n.rack], n.host, vk), count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
+					dst, best = n, rank
+				}
+			}
+			if dst == nil {
+				break
+			}
+			phase := "cross_rack"
+			if dst.rack == src.rack {
+				phase = "within_rack"
+			}
+			dstDisk := pickBestDiskOnNode(dst, vk, diskType, shardID, dataShards)
+			moves = append(moves, &move{
+				volumeID:   vk.vid,
+				shardID:    shardID,
+				collection: vk.collection,
+				source:     src,
+				sourceDisk: shardDiskID(src, vk, shardID),
+				target:     dst,
+				targetDisk: dstDisk,
+				phase:      phase,
+			})
+			releaseShard(src, vk, shardID)
+			reserveShard(dst, vk, shardID, dstDisk)
+			src.freeSlots++
+			dst.freeSlots--
+			racks[src.rack].freeSlots++
+			racks[dst.rack].freeSlots--
+			inRack[src.rack]--
+			inRack[dst.rack]++
+		}
+	}
+	return moves
 }
 
 // detectWithinRackImbalance spreads a volume's shards within each rack, data then

@@ -1121,6 +1121,51 @@ func TestPlanGlobalPhaseKeepsARequestedLimit(t *testing.T) {
 	}
 }
 
+// TestPlanMeetsARequestedPlacement: one Plan brings a volume within the limits
+// of a requested placement whenever the nodes can hold it that way, from all
+// shards on one node, as ec.encode generates them.
+func TestPlanMeetsARequestedPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		sameRackCount, diffRackCount int
+		nodesPerRack                 []int
+	}{
+		{sameRackCount: 4, nodesPerRack: []int{2, 2, 1}},
+		{sameRackCount: 2, nodesPerRack: []int{5, 2, 2}},
+		{sameRackCount: 1, diffRackCount: 4, nodesPerRack: []int{1, 4, 4, 3, 2}},
+		{sameRackCount: 2, diffRackCount: 4, nodesPerRack: []int{2, 1, 3, 4}},
+		{diffRackCount: 4, nodesPerRack: []int{1, 1, 1, 1}},
+	} {
+		total := 0
+		for _, count := range tc.nodesPerRack {
+			total += count
+		}
+		for source := range total {
+			topo := NewTopology()
+			var nodes []*Node
+			for r, count := range tc.nodesPerRack {
+				for i := range count {
+					nodes = append(nodes, addCapNode(topo, fmt.Sprintf("n%d-%d", r, i), fmt.Sprintf("dc1:rack%d", r), 100))
+				}
+			}
+			putShards(nodes[source], 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+
+			rp := &super_block.ReplicaPlacement{SameRackCount: tc.sameRackCount, DiffRackCount: tc.diffRackCount}
+			opts := Options{ReplicaPlacement: rp, Ratio: ratio(10, 4), GlobalUtilizationBased: true}
+			Plan(topo, opts)
+			for _, n := range nodes {
+				if count := volumeShardCount(n, capTestVk); tc.sameRackCount > 0 && count > tc.sameRackCount {
+					t.Errorf("%s on racks of %v: node %s holds %d shards", rp, tc.nodesPerRack, n.id, count)
+				}
+			}
+			for rk, count := range shardTotalsPerRack(topo) {
+				if tc.diffRackCount > 0 && count > tc.diffRackCount {
+					t.Errorf("%s on racks of %v: %s holds %d shards", rp, tc.nodesPerRack, rk, count)
+				}
+			}
+		}
+	}
+}
+
 // TestGlobalMoveFreesTheSourceDisk: a shard moved off a server frees its disk
 // slot, so a later pick of that server can choose the disk again.
 func TestGlobalMoveFreesTheSourceDisk(t *testing.T) {
