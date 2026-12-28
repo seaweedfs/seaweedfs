@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -153,6 +155,34 @@ func TestFilerCopyBatchExitStatus(t *testing.T) {
 				t.Errorf("created entries = %v, want only good", fake.created)
 			}
 		})
+	}
+}
+
+// an empty file gets its type like any other, a folder none
+func TestFilerCopyTypesEmptyFiles(t *testing.T) {
+	fake := &copyTestFiler{}
+	filerAddress := startCopyTestFiler(t, fake)
+	initCopyTestOptions(t)
+
+	dir := filepath.Join(t.TempDir(), "site.css")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty.json"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !runCopy(cmdFilerCopy, []string{dir, "http://" + string(filerAddress) + "/dest/"}) || CommandExitStatus() != 0 {
+		t.Fatalf("copy failed, exit status %d", CommandExitStatus())
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	got := map[string]string{}
+	for _, entry := range fake.created {
+		got[entry.Name] = entry.Attributes.Mime
+	}
+	if want := map[string]string{"site.css": "", "empty.json": mime.TypeByExtension(".json")}; !maps.Equal(got, want) {
+		t.Errorf("types = %q, want %q", got, want)
 	}
 }
 
@@ -564,5 +594,40 @@ func TestGenFileCopyTaskCleansRedundantSourceComponents(t *testing.T) {
 	}
 	if want := []string{filepath.Join(root, "a.txt")}; !slices.Equal(got, want) {
 		t.Errorf("children read from %q, want %q", got, want)
+	}
+}
+
+func TestDetectMimeType(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"style.css", "body{color:red}", mime.TypeByExtension(".css")},
+		{"app.js", "console.log(1)", mime.TypeByExtension(".js")},
+		{"logo.SVG", "<svg xmlns='http://www.w3.org/2000/svg'/>", mime.TypeByExtension(".svg")},
+		{"empty.json", "", mime.TypeByExtension(".json")},
+		// no help from the name: go by the content
+		{"notes", "plain words", "text/plain; charset=utf-8"},
+		{"picture", "\x89PNG\r\n\x1a\n", "image/png"},
+		{"data.unheard-of", "\x00\x01\x02\x03", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name)
+			if err := os.WriteFile(path, []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if got := detectMimeType(f); got != tc.want {
+				t.Errorf("mime type = %q, want %q", got, tc.want)
+			}
+			if offset, err := f.Seek(0, io.SeekCurrent); err != nil || offset != 0 {
+				t.Errorf("file left at %d, %v", offset, err)
+			}
+		})
 	}
 }

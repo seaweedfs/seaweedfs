@@ -222,6 +222,6 @@ func compileWildcardPattern(pattern string) (*regexp.Regexp, error) {
 	escaped := regexp.QuoteMeta(pattern)
 	escaped = strings.ReplaceAll(escaped, `\*`, `.*`)
 	escaped = strings.ReplaceAll(escaped, `\?`, `.`)
-	escaped = "^" + escaped + "$"
+	escaped = "(?s)^" + escaped + "$"
 	return regexp.Compile(escaped)
 }

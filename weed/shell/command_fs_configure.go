@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"google.golang.org/protobuf/proto"
 )
@@ -144,6 +145,9 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 
 			if !match {
 				return fmt.Errorf("ttl should be of the following format [1 to 255][unit] (e.g., 5m, 2h, 180d, 1w, 2y)")
+			}
+			if _, err := needle.ReadTTLSeconds(*ttl); err != nil {
+				return fmt.Errorf("ttl %s: %w", *ttl, err)
 			}
 		}
 

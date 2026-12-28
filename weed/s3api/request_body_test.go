@@ -118,6 +118,26 @@ func TestSignedRequestBodyIsBoundToPayloadHash(t *testing.T) {
 	})
 }
 
+// The rest of a refused upload is read before the answer, or the client sees a
+// reset connection. That goes for a signed body over the handlers' limit too.
+func TestRefusedSignedUploadIsDrained(t *testing.T) {
+	iam := newSignedPayloadTestIAM(t)
+	for name, size := range map[string]int{"small": 100, "over the limit": iamRequestBodyLimit + 1} {
+		t.Run(name, func(t *testing.T) {
+			payload := make([]byte, size)
+			req := mustNewSignedRequest(http.MethodPut, "http://127.0.0.1:9000/warehouse/key", int64(size), bytes.NewReader(payload), t)
+			sent := bytes.NewReader(payload)
+			req.Body = io.NopCloser(sent)
+			_, errCode := iam.reqSignatureV4Verify(req)
+			require.Equal(t, s3err.ErrNone, errCode)
+
+			s3err.WriteErrorResponse(httptest.NewRecorder(), req, s3err.ErrAccessDenied)
+
+			require.Zero(t, sent.Len(), "bytes left unread")
+		})
+	}
+}
+
 func TestGetRequestDataReaderStreamsSignedUploads(t *testing.T) {
 	iam := newSignedPayloadTestIAM(t)
 	s3a := &S3ApiServer{iam: iam}

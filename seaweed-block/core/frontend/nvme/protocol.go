@@ -341,6 +341,12 @@ func (h *H2CDataHeader) Unmarshal(buf []byte) {
 
 // ---------- ConnectData (1024 bytes, payload of Fabric Connect) ----------
 
+// Byte offsets of the Connect data's fields that a refusal names.
+const (
+	connectDataCNTLID uint32 = 16
+	connectDataSubNQN uint32 = 256
+)
+
 type ConnectData struct {
 	HostID  [16]byte
 	CNTLID  uint16
