@@ -57,9 +57,11 @@ type DataNode struct {
 // stalledDisks are the disks of a server on which a write has been running for
 // several seconds, as its heartbeat tells.
 type stalledDisks struct {
-	ids map[uint32]bool
-	// otherSlots are the free volume slots on the other disks, by disk type
-	otherSlots map[types.DiskType]int64
+	// volumes are those the server reported on such a disk
+	volumes map[needle.VolumeId]bool
+	// slots are the free volume slots of the server at that time, by disk type,
+	// and otherSlots those on its other disks
+	slots, otherSlots map[types.DiskType]int64
 }
 
 type diskMeta struct {
@@ -603,24 +605,16 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 // onStalledDisk reports whether the node's copy of vid is on a stalled disk.
 func (dn *DataNode) onStalledDisk(vid needle.VolumeId) bool {
 	stalled := dn.stalledDisks.Load()
-	if stalled == nil {
-		return false
-	}
-	dn.RLock()
-	defer dn.RUnlock()
-	for _, c := range dn.children {
-		if c.(*Disk).reportedOn(vid, stalled.ids) {
-			return true
-		}
-	}
-	return false
+	return stalled != nil && stalled.volumes[vid]
 }
 
 // slotsOffStalledDisks lowers free, the volume slots left on the node for
-// diskType, to those left on disks that are not stalled.
+// diskType, to those left on disks that are not stalled. The server puts a new
+// volume on one of these first, so a slot taken since its report was there.
 func (dn *DataNode) slotsOffStalledDisks(diskType types.DiskType, free int64) int64 {
 	if stalled := dn.stalledDisks.Load(); stalled != nil {
-		return min(free, stalled.otherSlots[diskType])
+		taken := max(0, stalled.slots[diskType]-free)
+		return min(free, stalled.otherSlots[diskType]-taken)
 	}
 	return free
 }

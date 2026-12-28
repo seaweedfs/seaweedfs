@@ -170,26 +170,60 @@ func TestFreeSlotsBesideAStalledDisk(t *testing.T) {
 	}
 }
 
-// Growth registers a volume before the server has told its disk.
+// Growth registers a volume before the server has told its disk, which is not
+// taken for disk 0. Clients drop what they have in stock for it when it turns out
+// to be on a disk that was stalled before.
 func TestNewVolumeIsOnNoStalledDiskUntilReported(t *testing.T) {
-	topo, two, _, _ := stalledDiskTopology(t)
+	topo, two, _, vl := stalledDiskTopology(t)
+	option := &VolumeGrowOption{DiskType: types.HardDriveType}
 	topo.SetStalledDisks(two, diskTags(true, false))
-	for vid, disk := range map[uint32]uint32{4: 0, 5: 1} {
-		v := sizeTrackingVolume(vid, 0, false)
-		info, err := storage.NewVolumeInfo(v)
+	topo.TakeWritableChanges()
+	add := func(vid, disk uint32, reported bool) {
+		t.Helper()
+		info, err := storage.NewVolumeInfo(sizeTrackingVolume(vid, 0, false))
 		if err != nil {
 			t.Fatal(err)
 		}
-		two.AddProvisionalVolume(info)
-		if two.onStalledDisk(info.Id) {
-			t.Errorf("volume %d is on a stalled disk before it was reported", vid)
+		if info.DiskId = disk; reported {
+			two.AddOrUpdateVolume(info)
+		} else {
+			two.AddProvisionalVolume(info)
 		}
-		info.DiskId = disk
-		two.AddOrUpdateVolume(info)
-		if got := two.onStalledDisk(info.Id); got != (disk == 0) {
-			t.Errorf("volume %d reported on disk %d: on a stalled disk = %t", vid, disk, got)
+		topo.RegisterVolumeLayout(info, two)
+	}
+	check := func(when string, onStalled []needle.VolumeId, dropped []uint32, slots int64) {
+		t.Helper()
+		topo.SetStalledDisks(two, diskTags(true, false))
+		var got []needle.VolumeId
+		for _, vid := range []needle.VolumeId{1, 2, 4, 5} {
+			if vl.onStalledDisk(vid) {
+				got = append(got, vid)
+			}
+		}
+		if !slices.Equal(got, onStalled) {
+			t.Errorf("%s: volumes %v on a stalled disk, want %v", when, got, onStalled)
+		}
+		var drop []uint32
+		for _, location := range topo.TakeWritableChanges() {
+			drop = append(drop, location.UnwritableVids...)
+		}
+		if !slices.Equal(drop, dropped) {
+			t.Errorf("%s: clients drop %v, want %v", when, drop, dropped)
+		}
+		if free := two.AvailableSpaceFor(option); free != slots {
+			t.Errorf("%s: %d free slots, want %d", when, free, slots)
 		}
 	}
+	check("before", []needle.VolumeId{1}, nil, 49)
+	add(4, 0, false)
+	add(5, 0, false)
+	if free := two.AvailableSpaceFor(option); free != 47 {
+		t.Errorf("%d free slots after two volumes were made, want 47", free)
+	}
+	check("not reported yet", []needle.VolumeId{1}, nil, 47)
+	add(4, 0, true)
+	add(5, 1, true)
+	check("reported", []needle.VolumeId{1, 4}, []uint32{4}, 48)
 }
 
 // A filer that was away when the disk stalled learns it when it is back.
