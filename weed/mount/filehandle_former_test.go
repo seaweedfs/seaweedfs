@@ -2,6 +2,8 @@ package mount
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"syscall"
 	"testing"
 	"time"
@@ -184,6 +186,23 @@ func TestReadOfAFileMadeShorterAndWrittenHere(t *testing.T) {
 		t.Fatalf("Write: %d bytes, %v", n, status)
 	}
 	f.read("the page written", page, page, 0, append(mine, bytes.Repeat([]byte{'b'}, is-page-len(mine))...), fuse.OK)
+}
+
+// A truncate that fails leaves the file as it is, for the kernel too.
+func TestReadOfAFileMadeShorterAfterAFailedTruncate(t *testing.T) {
+	f := newFormerTest(t, 'a', 300000)
+	f.replace('b', 100000)
+	resolver := truncateManifestResolver
+	truncateManifestResolver = func(context.Context, *WFS, *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		return nil, errors.New("no volume server answers")
+	}
+	t.Cleanup(func() { truncateManifestResolver = resolver })
+	entry := kernelAttrTestEntry(100000, f.mtime, 0)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01", Size: 100000, IsChunkManifest: true}}
+	if _, status := f.wfs.resizeEntry(t.Context(), f.inode, "/dir/file", f.wfs.GetHandle(FileHandleId(f.fh)), entry, 50000); status != fuse.EIO {
+		t.Fatalf("truncate: %v, want EIO", status)
+	}
+	f.read("past the end", 131072, 131072, 0, bytes.Repeat([]byte{'a'}, 131072), fuse.OK)
 }
 
 // The kernel can be more than one change behind: a read for a file longer than

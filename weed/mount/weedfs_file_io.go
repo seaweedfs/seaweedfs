@@ -335,8 +335,9 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 		return
 	}
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
-		if told := int64(out.Size) + 1; fh.kernelSize.Swap(told) != told {
-			fh.kernelSizeSince.Store(time.Now())
+		if told := int64(out.Size) + 1; fh.kernelSize.Load() != told {
+			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
+			fh.kernelSize.Store(told)
 		}
 	}
 	sent := kernelAttr{size: out.Size, mtime: out.Mtime, mtimensec: out.Mtimensec}

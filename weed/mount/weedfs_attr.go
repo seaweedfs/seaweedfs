@@ -427,9 +427,6 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 	// Invalidate the open-mtime cache so the next Open does not set
 	// FOPEN_KEEP_CACHE with stale kernel page cache data.
 	wfs.invalidateOpenMtimeCache(inode)
-	if fh != nil {
-		fh.changedHere()
-	}
 	// Content inside the entry is cut to the new size, or stored as a
 	// chunk when the file grows past it.
 	if chunked, err := resizeInlineContent(entry, size, time.Now().UnixNano(), wfs.option.ChunkSizeLimit, wfs.saveDataAsChunk(path)); err != nil {
@@ -470,6 +467,9 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 	}
 	if size > oldFileSize && fh != nil {
 		fh.noteGrow()
+	}
+	if fh != nil {
+		fh.changedHere()
 	}
 	truncNow := time.Now()
 	entry.Attributes.Mtime = truncNow.Unix()

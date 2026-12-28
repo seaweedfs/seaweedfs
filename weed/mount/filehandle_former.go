@@ -33,7 +33,8 @@ var errFormerGone = errors.New("the file was replaced by a shorter one, and what
 // gone.
 type formerContent struct {
 	size int64
-	// late is set after formerLife, when the kernel has asked again.
+	// late is set after formerLife. The kernel has asked again by then, unless the
+	// file is only mapped, and its last page holds zeros behind the end anyway.
 	late atomic.Bool
 	// refused is set once a read of several pages failed: the kernel asks again
 	// for the ones it needs, one by one.
