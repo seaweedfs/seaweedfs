@@ -129,10 +129,9 @@ func (e *SQLEngine) Substring(value *schema_pb.Value, start *schema_pb.Value, le
 	if startPos < 1 {
 		startPos = 1
 	}
-	startIdx := int(startPos - 1)
-	units := textUnits(value, str)
+	rest := str[unitOffset(value, str, startPos-1):]
 
-	if startIdx >= len(units) {
+	if rest == "" {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: ""},
 		}, nil
@@ -148,15 +147,10 @@ func (e *SQLEngine) Substring(value *schema_pb.Value, start *schema_pb.Value, le
 		if lengthVal <= 0 {
 			result = ""
 		} else {
-			// Compare before adding, so a huge length cannot overflow endIdx
-			endIdx := len(units)
-			if lengthVal < int64(len(units)-startIdx) {
-				endIdx = startIdx + int(lengthVal)
-			}
-			result = strings.Join(units[startIdx:endIdx], "")
+			result = rest[:unitOffset(value, rest, lengthVal)]
 		}
 	} else {
-		result = strings.Join(units[startIdx:], "")
+		result = rest
 	}
 
 	return &schema_pb.Value{
@@ -240,16 +234,36 @@ func (e *SQLEngine) Position(substring, value *schema_pb.Value) (*schema_pb.Valu
 	} else {
 		// Only a match that starts and ends on character boundaries counts,
 		// so a needle cannot match the middle of a multi-byte character.
-		for offset, i := 0, 1; offset < len(str); i++ {
-			if strings.HasPrefix(str[offset:], substr) && endsOnBoundary(str[offset:], len(substr)) {
+		// start (character i) and end walk the boundaries forward and never
+		// go back, so each byte of str is decoded at most twice. A valid
+		// UTF-8 needle only matches between characters, so its first
+		// strings.Index candidate is the answer; only an invalid one can need
+		// more.
+		start, end, i := 0, 0, 1
+		for {
+			idx := strings.Index(str[start:], substr)
+			if idx < 0 {
+				break
+			}
+			at := start + idx
+			for start < at {
+				start += runeLen(str[start:])
+				i++
+			}
+			if start > at {
+				continue // the match starts inside a character
+			}
+			end = max(end, start)
+			for end < at+len(substr) {
+				end += runeLen(str[end:])
+			}
+			if end == at+len(substr) {
 				pos = i
 				break
 			}
-			_, size := utf8.DecodeRuneInString(str[offset:])
-			offset += size
-		}
-		if pos == 0 && substr == "" {
-			pos = 1
+			// The match ends inside a character; look past its first one.
+			start += runeLen(str[start:])
+			i++
 		}
 	}
 
@@ -280,16 +294,8 @@ func (e *SQLEngine) Left(value *schema_pb.Value, length *schema_pb.Value) (*sche
 		}, nil
 	}
 
-	units := textUnits(value, str)
-	if lengthVal > int64(len(units)) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_StringValue{StringValue: str},
-		}, nil
-	}
-
-	// Safe conversion after bounds check
 	return &schema_pb.Value{
-		Kind: &schema_pb.Value_StringValue{StringValue: strings.Join(units[:int(lengthVal)], "")},
+		Kind: &schema_pb.Value_StringValue{StringValue: str[:unitOffset(value, str, lengthVal)]},
 	}, nil
 }
 
@@ -315,17 +321,15 @@ func (e *SQLEngine) Right(value *schema_pb.Value, length *schema_pb.Value) (*sch
 		}, nil
 	}
 
-	units := textUnits(value, str)
-	if lengthVal > int64(len(units)) {
+	units := int64(textLength(value, str))
+	if lengthVal > units {
 		return &schema_pb.Value{
 			Kind: &schema_pb.Value_StringValue{StringValue: str},
 		}, nil
 	}
 
-	// Safe conversion after bounds check
-	startPos := len(units) - int(lengthVal)
 	return &schema_pb.Value{
-		Kind: &schema_pb.Value_StringValue{StringValue: strings.Join(units[startPos:], "")},
+		Kind: &schema_pb.Value_StringValue{StringValue: str[unitOffset(value, str, units-lengthVal):]},
 	}, nil
 }
 
@@ -351,7 +355,9 @@ func (e *SQLEngine) Reverse(value *schema_pb.Value) (*schema_pb.Value, error) {
 	}, nil
 }
 
-// textLength is len(textUnits(value, str)) without building the slice.
+// textLength counts the units of str that the string functions count and
+// slice: characters for text, and bytes for a bytes value, as PostgreSQL does
+// for text and bytea. Each invalid UTF-8 byte in text counts as one character.
 func textLength(value *schema_pb.Value, str string) int {
 	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
 		return len(str)
@@ -359,35 +365,23 @@ func textLength(value *schema_pb.Value, str string) int {
 	return utf8.RuneCountInString(str)
 }
 
-// endsOnBoundary reports whether byte offset n of text str, which starts on a
-// character boundary, falls between two characters, counting each invalid
-// UTF-8 byte as one character. It decodes only the first n bytes.
-func endsOnBoundary(str string, n int) bool {
-	offset := 0
-	for offset < n {
-		_, size := utf8.DecodeRuneInString(str[offset:])
-		offset += size
+// unitOffset returns the byte offset of unit n (counted from 0, as textLength
+// counts) in str, or len(str) if str has n units or fewer. Slicing at these
+// offsets keeps the original bytes, so invalid UTF-8 in text is passed through.
+func unitOffset(value *schema_pb.Value, str string, n int64) int {
+	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
+		return int(min(n, int64(len(str))))
 	}
-	return offset == n
+	offset := 0
+	for ; n > 0 && offset < len(str); n-- {
+		offset += runeLen(str[offset:])
+	}
+	return offset
 }
 
-// textUnits splits str into the units the string functions count and slice:
-// characters for text, and bytes for a bytes value, as PostgreSQL does for
-// text and bytea. Each unit keeps its original bytes, so invalid UTF-8 in
-// text is passed through rather than replaced.
-func textUnits(value *schema_pb.Value, str string) []string {
-	if _, isBytes := value.Kind.(*schema_pb.Value_BytesValue); isBytes {
-		units := make([]string, len(str))
-		for i := range len(str) {
-			units[i] = str[i : i+1]
-		}
-		return units
-	}
-	units := make([]string, 0, utf8.RuneCountInString(str))
-	for len(str) > 0 {
-		_, size := utf8.DecodeRuneInString(str)
-		units = append(units, str[:size])
-		str = str[size:]
-	}
-	return units
+// runeLen is the byte length of the first character of s, counting an invalid
+// UTF-8 byte as a character of its own.
+func runeLen(s string) int {
+	_, size := utf8.DecodeRuneInString(s)
+	return size
 }

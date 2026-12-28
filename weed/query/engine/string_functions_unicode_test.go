@@ -106,6 +106,8 @@ func TestStringFunctionsCountCharacters(t *testing.T) {
 			{"\xa9", "éé\xa9", 3},
 			{"", "é", 1},
 			{"é", "aé", 2},
+			{"é\xc3", "éé", 0},
+			{"é\xc3", "éé\xc3", 2},
 		} {
 			result, err := engine.Position(text(tc.needle), text(tc.haystack))
 			if err != nil {
