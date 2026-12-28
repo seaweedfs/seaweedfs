@@ -446,6 +446,44 @@ func TestCopyObjectOrdersItsVersionAtTheCommit(t *testing.T) {
 	}
 }
 
+// A conditional copy whose version keeps being overtaken is not committed
+// unguarded: its condition held on a version that would stay current.
+func TestCopyObjectConditionalVersionConflict(t *testing.T) {
+	const versions = "/buckets/" + keepAliveDst + "/" + keepAliveObject + ".versions"
+	f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}}
+	s3a, _, copied := copyLeakServer(t, f)
+	s3a.bucketConfigCache.Set(keepAliveDst, &BucketConfig{Name: keepAliveDst, Ownership: s3_constants.OwnershipObjectWriter, Versioning: s3_constants.VersioningEnabled})
+	owner := startFakeFiler(t, f)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+	f.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+		other := generateVersionId(true)
+		f.entries[versions] = &filer_pb.Entry{Name: keepAliveObject + ".versions", IsDirectory: true, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(other),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + other),
+		}}
+		f.entries[versions+"/v_"+other] = &filer_pb.Entry{Name: "v_" + other, Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(other)}}
+	}
+
+	req := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
+	req.Header.Set("If-None-Match", `"no-such-etag"`)
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, req)
+
+	if rr.Code != http.StatusConflict || f.txnCount != maxLatestGuardAttempts {
+		t.Fatalf("status = %d after %d transactions, want 409 after %d", rr.Code, f.txnCount, maxLatestGuardAttempts)
+	}
+	for name, entry := range f.entries {
+		if slices.Equal(filer_pb.FileIdsString(entry.Chunks), filer_pb.FileIdsString(copied)) {
+			t.Errorf("the refused copy is stored as %s", name)
+		}
+	}
+	if got := f.volume.deleted(); !slices.Equal(slices.Sorted(slices.Values(got)), fidsOf(copied)) {
+		t.Errorf("deleted chunks = %v, want the copied chunks %v", got, fidsOf(copied))
+	}
+}
+
 // lateFailureFiler applies its first transaction, and answers that the second
 // mutation of it failed.
 type lateFailureFiler struct {

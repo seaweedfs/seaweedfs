@@ -773,6 +773,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if errors.Is(finalizeErr, errObjectPrecondition) {
 			return s3err.ErrPreconditionFailed
 		}
+		if errors.Is(finalizeErr, errLatestVersionChanged) {
+			return s3err.ErrConditionalRequestConflict
+		}
 		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
@@ -952,7 +955,8 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		if owner != "" {
 			// One transaction writes the version file and makes it the latest. A
 			// version committed since versionsEntry was read may order after this
-			// one: the commit is refused then, and repeated with a new id.
+			// one: the commit is refused then, and repeated with a new id. A
+			// conditional copy never commits without that guard.
 			versionsDir := string(dstPath) + s3_constants.VersionsFolder
 			for attempt := 1; ; attempt++ {
 				versionEntry := &filer_pb.Entry{Name: s3a.getVersionFileName(versionId)}
@@ -970,6 +974,9 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 					return "", "", 0, err
 				}
 				if guard != nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation != nil && *resp.FailedMutation == 0 {
+					if cond != nil && attempt == maxLatestGuardAttempts {
+						return "", "", 0, errLatestVersionChanged
+					}
 					if useInvertedFormat, versionsEntry, err = s3a.lookupVersionIdFormat(dstBucket, normalizedObject); err != nil {
 						return "", "", 0, fmt.Errorf("%w: %w", errCopyVersionLookup, err)
 					}
