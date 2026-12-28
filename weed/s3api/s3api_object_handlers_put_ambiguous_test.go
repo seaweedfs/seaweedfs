@@ -538,9 +538,7 @@ func txnConditionHolds(cond *filer_pb.WriteCondition, current *filer_pb.Entry) b
 			ok = current != nil && etagCandidateMatch(clause.Etags, etag)
 		case filer_pb.WriteCondition_IF_ETAG_NOT_MATCH:
 			ok = current == nil || !etagCandidateMatch(clause.Etags, etag)
-		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
-			ok = (current == nil) == (clause.ExpectedEntry == nil) && (current == nil || proto.Equal(current, clause.ExpectedEntry))
-		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
 			ok = putConditionSatisfied(&filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}, current)
 		}
 		if !ok {

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -434,10 +436,50 @@ func TestObjectMetadataUpdateDoesNotRetryANamedRefusal(t *testing.T) {
 	require.Equal(t, 1, updates)
 }
 
-// A version file is written once and its data never replaced in place, so its
-// update stays unconditioned: a condition would be evaluated on the filer the
-// version file's own path routes to, which need not have the version yet.
-func TestObjectMetadataUpdateOfAVersionFileStaysUnconditioned(t *testing.T) {
+// Two updates of a version's metadata, both answered with success, are both
+// there afterwards: a legal hold or a retention is not undone by tags written at
+// the same time.
+func TestMetadataUpdatesOfAVersionKeepEachOther(t *testing.T) {
+	for _, op := range metadataUpdates {
+		t.Run(op.name, func(t *testing.T) {
+			s3a, filer := newMetadataUpdateServer(t, metadataUpdateBuckets[2].config)
+			owner := startFakeFiler(t, filer)
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+			const path = "/buckets/b/o.versions/v_v1"
+			version := objectWithData("3,0100000001", "e1", "owner")
+			version.Name = "v_v1"
+			version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
+			const other = "X-Amz-Meta-Written-Meanwhile"
+			filer.mu.Lock()
+			filer.entries["/buckets/b/o.versions"] = &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey: []byte("v1"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+			}}
+			filer.entries[path] = version
+			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				filer.entries[path].Extended[other] = []byte("yes")
+			}
+			filer.mu.Unlock()
+
+			rr := op.send(s3a, nil, "o")
+
+			require.Equal(t, op.ok, rr.Code, rr.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			stored := filer.entries[path]
+			op.check(t, stored)
+			require.Equal(t, "yes", string(stored.Extended[other]), "the update made meanwhile is undone")
+			require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
+			require.Equal(t, 2, filer.txnCount)
+			require.Empty(t, filer.updateConds, "UpdateEntry goes to the filer of the version file's own path")
+		})
+	}
+}
+
+// Without a write owner the update of a version file stays unconditioned: a
+// condition would be evaluated on the filer the version file's own path routes
+// to, which need not have the version yet.
+func TestObjectMetadataUpdateOfAVersionFileWithoutAnOwnerStaysUnconditioned(t *testing.T) {
 	for _, op := range []struct {
 		name, target, body string
 		serve              func(*S3ApiServer, http.ResponseWriter, *http.Request)
