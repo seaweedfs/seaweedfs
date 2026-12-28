@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -84,6 +85,11 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 // applied per bucket, with each entry's object resolved through its own
 // bucket's mount. Guards added to processUpdateEvent belong here too.
 func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *source.FilerSource) (pb.ProcessMetadataFunc, error) {
+
+	// The mounts of today that a replay has not come to yet. It goes through
+	// mount tables from before a bucket was mounted, and what happened in the
+	// bucket until then is told apart by the time of the mount.
+	later := maps.Clone(option.mappings.GetMappings())
 
 	handleCreateBucket := func(entry *filer_pb.Entry) error {
 		if !entry.IsDirectory {
@@ -194,11 +200,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if newMappings.PrimaryBucketStorageName == "" {
 					newMappings.PrimaryBucketStorageName = option.mappings.PrimaryBucketStorageName
 				}
-				// A replay comes past tables from before a bucket was mounted.
-				// What happened in the bucket until then is told apart by the
-				// time of its mount, so it stays known.
-				for bucket, mount := range option.mappings.GetMappings() {
-					if _, found := newMappings.Mappings[bucket]; !found && beforeMount(resp, mount) {
+				for bucket, mount := range later {
+					if now, found := newMappings.Mappings[bucket]; found && now.MountedAtNs == mount.MountedAtNs || !beforeMount(resp, mount) {
+						delete(later, bucket)
+					} else if !found {
 						newMappings.Mappings[bucket] = mount
 					}
 				}

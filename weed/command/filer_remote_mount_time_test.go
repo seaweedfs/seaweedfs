@@ -104,19 +104,31 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 	other := &remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "silver", Path: "/"}
 	content, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/silver": other}})
 	require.NoError(t, err)
-	for tableTime, known := range map[int64]bool{99: true, 101: false} {
-		option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
-		process, err := option.makeBucketedEventProcessor(nil)
-		require.NoError(t, err)
-		table := &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: content}
-		require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: tableTime,
-			EventNotification: &filer_pb.EventNotification{OldEntry: table, NewEntry: table, NewParentPath: filer.DirectoryEtcRemote}}))
-		require.Contains(t, option.mappings.Mappings, "/buckets/silver")
-		if known {
-			require.Contains(t, option.mappings.Mappings, bucket)
-		} else {
-			require.NotContains(t, option.mappings.Mappings, bucket)
-		}
+	withBucket, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}})
+	require.NoError(t, err)
+	type table struct {
+		content []byte
+		time    int64
+		mounted bool
+	}
+	for name, tables := range map[string][]table{
+		"a table from before the mount": {{content, 90, true}, {content, 99, true}, {withBucket, 99, true}},
+		"a table from after an unmount": {{content, 101, false}},
+		// The time of a mount is a little ahead, so the next change can seem older.
+		"unmounted right after the mount": {{withBucket, 98, true}, {content, 99, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
+			process, err := option.makeBucketedEventProcessor(nil)
+			require.NoError(t, err)
+			for _, table := range tables {
+				entry := &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: table.content}
+				require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: table.time,
+					EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: filer.DirectoryEtcRemote}}))
+				_, mounted := option.mappings.Mappings[bucket]
+				require.Equal(t, table.mounted, mounted, "at %d", table.time)
+			}
+		})
 	}
 }
 
