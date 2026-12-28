@@ -288,6 +288,15 @@ func TestFilerServer_tusUpload_KeepsChunkMetadata(t *testing.T) {
 			upload(partial, data)
 			tus(http.MethodPost, "/.tus/dir/joined.txt", map[string]string{"Upload-Concat": TusConcatFinalPrefix + partial}, "")
 			read("/dir/joined.txt", data)
+
+			// the second partial's chunk lands at a nonzero offset
+			other := strings.Repeat("another line, so the two halves differ\n", 40)
+			second := tus(http.MethodPost, "/.tus/dir/two.txt", map[string]string{"Upload-Length": strconv.Itoa(len(other)), "Upload-Concat": TusConcatPartial}, "")
+			upload(second, other)
+			first := tus(http.MethodPost, "/.tus/dir/two.txt", length, "")
+			upload(first, data)
+			tus(http.MethodPost, "/.tus/dir/two.txt", map[string]string{"Upload-Concat": TusConcatFinalPrefix + first + " " + second}, "")
+			read("/dir/two.txt", data+other)
 		})
 	}
 }
