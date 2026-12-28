@@ -618,3 +618,34 @@ func TestFindEmptySlotsForNamedRackAndDataNode(t *testing.T) {
 		}
 	}
 }
+
+// Slots held by another grow's reservations are not free for a named rack or data node.
+func TestFindEmptySlotsForNamedRackAndDataNodeWithReservations(t *testing.T) {
+	topo := setup(namedPlacementLayout)
+	vg := NewDefaultVolumeGrowth()
+	server21 := topo.GetOrCreateDataCenter("dc2").GetOrCreateRack("rackA").children["server21"].(*DataNode)
+	held, ok := server21.TryReserveCapacity(types.HardDriveType, 10)
+	if !ok {
+		t.Fatal("cannot hold the slots of server21")
+	}
+	defer server21.ReleaseReservedCapacity(held)
+
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	for i := 0; i < 100; i++ {
+		servers, reservation, err := vg.findEmptySlotsForOneVolume(topo, &VolumeGrowOption{
+			ReplicaPlacement: rp, Rack: "rackA",
+		}, true)
+		if err != nil {
+			t.Fatalf("rackA: %v", err)
+		}
+		reservation.releaseAllReservations()
+		if servers[0].Id() != "server22" {
+			t.Fatalf("rackA: placed on %s, want server22", servers[0].Id())
+		}
+		if _, _, err := vg.findEmptySlotsForOneVolume(topo, &VolumeGrowOption{
+			ReplicaPlacement: rp, DataNode: "server21",
+		}, true); err == nil {
+			t.Fatal("server21: placed on a data node whose slots are all held")
+		}
+	}
+}
