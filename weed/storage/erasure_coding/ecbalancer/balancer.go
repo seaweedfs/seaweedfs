@@ -331,7 +331,7 @@ func Plan(topo *Topology, opts Options) []Move {
 		}
 	}
 
-	all = append(all, detectGlobalImbalance(nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume, parityShardsByVolume, opts.GlobalMaxMovesPerRack, opts.GlobalUtilizationBased)...)
+	all = append(all, detectGlobalImbalance(nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume, parityShardsByVolume, opts.ReplicaPlacement, opts.GlobalMaxMovesPerRack, opts.GlobalUtilizationBased)...)
 
 	out := make([]Move, 0, len(all))
 	for _, m := range all {
@@ -1041,7 +1041,7 @@ func balanceShardTypeAcrossNodes(vk volKey, r *rack, diskType string, dataShards
 // detectGlobalImbalance balances total EC shard load across the nodes of each
 // rack (across all volumes), using utilization ratios so heterogeneous-capacity
 // nodes are compared fairly.
-func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShardsByVolume, parityShardsByVolume map[volKey]int, maxMovesPerRack int, byUtilization bool) []*move {
+func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShardsByVolume, parityShardsByVolume map[volKey]int, rp *super_block.ReplicaPlacement, maxMovesPerRack int, byUtilization bool) []*move {
 	var moves []*move
 
 	for _, rackID := range sortedKeys(racks) {
@@ -1091,7 +1091,7 @@ func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskT
 		spread := newRackSpread(r)
 		blocked := make(blockedPairs)
 		for i := 0; i < iterations; i++ {
-			m := planGlobalMove(r, spread, blocked, rackMachineCount, nodeShardCounts, nodeCapacity, diskType, dataShardsByVolume, parityShardsByVolume)
+			m := planGlobalMove(r, spread, blocked, rackMachineCount, nodeShardCounts, nodeCapacity, diskType, dataShardsByVolume, parityShardsByVolume, rp)
 			if m == nil {
 				break
 			}
@@ -1168,7 +1168,7 @@ func (b blockedPairs) forget(source, target *Node) {
 // fullest first and destinations emptiest first once they hold the shard, so a
 // node whose shards cannot go to the emptiest node still drains to the next one
 // that can take them, such as another disk on its own machine.
-func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachineCount int, counts, capacity map[string]int, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int) *move {
+func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachineCount int, counts, capacity map[string]int, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int, rp *super_block.ReplicaPlacement) *move {
 	util := func(n *Node, delta int) float64 {
 		return float64(counts[n.id]+delta) / float64(capacity[n.id])
 	}
@@ -1198,7 +1198,7 @@ func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachin
 			if blocked[pair] {
 				continue
 			}
-			if m := pickGlobalShard(spread, rackMachineCount, source, target, diskType, dataShardsByVolume, parityShardsByVolume); m != nil {
+			if m := pickGlobalShard(spread, rackMachineCount, source, target, diskType, dataShardsByVolume, parityShardsByVolume, rp); m != nil {
 				return m
 			}
 			blocked[pair] = true
@@ -1208,8 +1208,8 @@ func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachin
 }
 
 // pickGlobalShard returns a move of one of source's shards to target that keeps
-// each volume spread across machines, or nil.
-func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *Node, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int) *move {
+// each volume spread across machines and a node within rp's SameRackCount, or nil.
+func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *Node, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int, rp *super_block.ReplicaPlacement) *move {
 	sameMachine := source.host == target.host
 	// Prefer a volume absent from the target's machine (pass 0) before adding to
 	// one already there (pass 1), to keep volumes spread.
@@ -1220,6 +1220,11 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 				continue
 			}
 			targetInfo := target.shards[vk]
+			// A node at SameRackCount takes no more, unless the source is over it:
+			// where the limit cannot be met, this is what spreads the surplus.
+			if rp != nil && rp.SameRackCount > 0 && volumeShardCount(target, vk) >= rp.SameRackCount && volumeShardCount(source, vk) <= rp.SameRackCount {
+				continue
+			}
 			volumeOnTargetMachine := spread.machine[vk][target.host] > 0
 			if pass == 0 && volumeOnTargetMachine {
 				continue // pass 0: only volumes absent from the target machine
