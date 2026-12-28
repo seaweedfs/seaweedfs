@@ -306,11 +306,21 @@ func TestJoinGroupNewMetadataAfterTheLeaderRejoined(t *testing.T) {
 	h := NewTestHandlerWithMock(&FastMockHandler{})
 	t.Cleanup(h.groupCoordinator.Close)
 
-	leader := joinGroup(t, h, "l", "a", "", "consumer", "range")
-	follower := joinGroup(t, h, "l", "b", "", "consumer", "range=one")
-	h.groupCoordinator.GetGroup("l").State = consumer.GroupStateStable
-	again := joinGroup(t, h, "l", "a", leader.memberID, "consumer", "range")
-	if changed := joinGroup(t, h, "l", "b", follower.memberID, "consumer", "range=two"); changed.generation != again.generation+1 {
+	leader := joinGroup(t, h, "rejoined-leader", "a", "", "consumer", "sticky", "range")
+	follower := joinGroup(t, h, "rejoined-leader", "b", "", "consumer", "range=one")
+	group := h.groupCoordinator.GetGroup("rejoined-leader")
+	group.State = consumer.GroupStateStable
+	again := joinGroup(t, h, "rejoined-leader", "a", leader.memberID, "consumer", "range")
+	if changed := joinGroup(t, h, "rejoined-leader", "b", follower.memberID, "consumer", "range=two"); changed.generation != again.generation+1 {
 		t.Errorf("a follower with new metadata after the leader joined again: generation %d, want %d", changed.generation, again.generation+1)
+	}
+	stale := buildSyncGroupV5Request("rejoined-leader", again.generation, leader.memberID, "consumer", "range",
+		[]GroupAssignment{{MemberID: leader.memberID, Assignment: []byte{0}}, {MemberID: follower.memberID, Assignment: []byte{0}}})
+	response, err := h.handleSyncGroup(1, 5, stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := syncGroupResponseErrorCode(t, response, 5); code != ErrorCodeRebalanceInProgress || group.State == consumer.GroupStateStable {
+		t.Errorf("the leader's SyncGroup with the old metadata: error %d, group %s", code, group.State)
 	}
 }
