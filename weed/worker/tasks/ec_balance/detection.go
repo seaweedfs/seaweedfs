@@ -60,7 +60,7 @@ func Detection(
 
 	// Each disk type is balanced on its own, so a shard stays on the type it is
 	// on.
-	var moves []ecbalancer.Move
+	var perType [][]ecbalancer.Move
 	moveDiskType := make(map[ecbalancer.Move]string)
 	globalCap := globalMaxMovesPerRack(ecConfig, maxResults)
 	globalMoves := make(map[string]int) // rack -> global moves of the run
@@ -100,6 +100,7 @@ func Detection(
 				glog.Warningf("EC volume %d (collection %q): rack-total-cap raised to %d shards per rack, above the even %d: the racks lack room for an even spread", vid, collection, rackCap, evenCap)
 			},
 		})
+		var kept []ecbalancer.Move
 		for _, m := range typeMoves {
 			// The cap holds for the run, not for each disk type. A global move
 			// stays in its rack and ends the plan, so a rack's surplus can wait
@@ -111,18 +112,32 @@ func Detection(
 				globalMoves[m.SourceRack]++
 			}
 			moveDiskType[m] = diskType
-			moves = append(moves, m)
+			kept = append(kept, m)
 		}
+		// The global phase is capped per rack while the per-volume phases are not,
+		// so order it ahead of the within-rack moves: otherwise a long within-rack
+		// backlog pushes every global move past the detection cap, and a server that
+		// holds far more shards than its peers never drains.
+		if len(kept) > 0 {
+			sortMovesByPhase(kept)
+			perType = append(perType, kept)
+		}
+	}
+	// The disk types take turns, so the backlog of one does not fill a capped run.
+	var moves []ecbalancer.Move
+	for i := 0; len(perType) > 0; i++ {
+		remaining := perType[:0]
+		for _, typeMoves := range perType {
+			moves = append(moves, typeMoves[i])
+			if i+1 < len(typeMoves) {
+				remaining = append(remaining, typeMoves)
+			}
+		}
+		perType = remaining
 	}
 	if len(moves) == 0 {
 		return nil, false, nil
 	}
-
-	// The global phase is capped per rack while the per-volume phases are not,
-	// so order it ahead of the within-rack moves: otherwise a long within-rack
-	// backlog pushes every global move past the detection cap, and a server that
-	// holds far more shards than its peers never drains.
-	sortMovesByPhase(moves)
 
 	hasMore := false
 	if maxResults > 0 && len(moves) > maxResults {

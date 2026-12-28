@@ -89,3 +89,27 @@ func TestDetectionSharesTheGlobalCapBetweenDiskTypes(t *testing.T) {
 	}
 	assert.Equal(t, 3, global)
 }
+
+// A capped run takes the disk types in turn, so one type's backlog does not
+// keep the other waiting.
+func TestDetectionTakesDiskTypesInTurn(t *testing.T) {
+	whole := func(vids ...uint32) (shards []*master_pb.VolumeEcShardInformationMessage) {
+		for _, vid := range vids {
+			shards = append(shards, &master_pb.VolumeEcShardInformationMessage{Id: vid, FileCount: 1, EcIndexBits: 0x3FFF})
+		}
+		return shards
+	}
+	clusterInfo := oneRackTopology(t,
+		ecNode("a", map[string][]*master_pb.VolumeEcShardInformationMessage{"": whole(1, 2, 3), "ssd": whole(101, 102, 103)}),
+		ecNode("b", nil), ecNode("c", nil))
+
+	results, hasMore, err := Detection(context.Background(), nil, clusterInfo, NewDefaultConfig(), 4)
+
+	require.NoError(t, err)
+	assert.True(t, hasMore)
+	perType := make(map[string]int)
+	for _, result := range results {
+		perType[result.TypedParams.GetEcBalanceParams().DiskType]++
+	}
+	assert.Equal(t, map[string]int{"hdd": 2, "ssd": 2}, perType)
+}
