@@ -412,6 +412,7 @@ func (fsw *FilerStoreWrapper) storeCountedName(ctx context.Context, entry *Entry
 		if count < 0 {
 			count = 0
 		}
+		paths = slices.DeleteFunc(paths, func(path string) bool { return path == string(entry.FullPath) })
 		if names.oldPath != "" && !slices.Contains(paths, names.oldPath) {
 			paths = append(paths, names.oldPath)
 		}

@@ -128,7 +128,7 @@ func TestRefusedRenameKeepsThePath(t *testing.T) {
 	store.insertErr = storeRefusal
 	require.ErrorIs(t, wrapper.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/z", 2)), storeRefusal)
 	store.insertErr = nil
-	require.Contains(t, pathsRecorded(t, wrapper, id), "/d/x")
+	require.ElementsMatch(t, []string{"/d/x", "/d/y"}, pathsRecorded(t, wrapper, id))
 	checkNames(t, wrapper, 2, "/d/x", "/d/y")
 	require.EqualValues(t, 2, namesCounted(t, store, id))
 }
