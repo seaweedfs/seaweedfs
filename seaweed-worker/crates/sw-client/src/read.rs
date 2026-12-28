@@ -518,7 +518,7 @@ fn resolve_visibles(chunks: &[FileChunk]) -> Vec<Visible> {
     }
 
     let mut order: Vec<usize> = (0..chunks.len()).collect();
-    order.sort_by_key(|&i| (chunks[i].modified_ts_ns, chunks[i].offset));
+    order.sort_by_key(|&i| (chunks[i].modified_ts_ns, i));
 
     let mut visibles: Vec<Visible> = Vec::new();
     for &i in &order {
@@ -1256,6 +1256,22 @@ mod tests {
                 visibles[1].file_id.as_str()
             ),
             (4, 8, "1,new")
+        );
+    }
+
+    #[test]
+    fn resolve_equal_time_overlap_takes_the_later_chunk_in_the_list() {
+        let chunks = vec![chunk("1,first", 10, 10, 5), chunk("1,second", 0, 20, 5)];
+        let visibles = resolve_visibles(&chunks);
+
+        assert_eq!(visibles.len(), 1);
+        assert_eq!(
+            (
+                visibles[0].start,
+                visibles[0].stop,
+                visibles[0].file_id.as_str()
+            ),
+            (0, 20, "1,second")
         );
     }
 
