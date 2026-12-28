@@ -499,10 +499,8 @@ func TestRouteVersionedVersionFileWriteSchedulesExpiration(t *testing.T) {
 }
 
 func TestRouteVersionedMarkerCreateDoesNotFireExpiration(t *testing.T) {
-	// A delete marker is a version file too, but ExpirationDays never
-	// applies to a marker — only EXP_DM, handled by the sole-survivor
-	// path. Without the marker gate, the expiration match would pin a
-	// marker identity and dispatch would stack a second marker on top.
+	// A marker over older versions is left alone: only a sole marker is
+	// expired, so a second marker is never stacked on one.
 	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
 	snap := compileWithVersioned(rule, activatedPrior(rule))
 
@@ -510,12 +508,9 @@ func TestRouteVersionedMarkerCreateDoesNotFireExpiration(t *testing.T) {
 	old := now.AddDate(0, 0, -2)
 	ev := markerEvent("bk", "logs/gone", "2026-05-09-abc", old.Unix(), old.UnixNano())
 
-	lister := &recordingLister{survivors: Survivors{Count: 1}}
+	lister := &recordingLister{survivors: Survivors{Count: 2}}
 	if got := Route(context.Background(), snap, ev, now, lister); len(got) != 0 {
 		t.Fatalf("marker create must not fire EXPIRATION_DAYS, got %v", got)
-	}
-	if len(lister.calls) != 0 {
-		t.Fatalf("lister consulted without an EXP_DM rule: calls=%v", lister.calls)
 	}
 }
 
@@ -773,6 +768,60 @@ func TestRouteVersionedExpiredDeleteMarkerHardDeleteLoneNonMarkerNoFire(t *testi
 	}
 }
 
+// Expiration Days removes an expired object delete marker once it is old enough,
+// so a marker's events are routed for such a rule too.
+func TestRouteVersionedExpirationDaysSchedulesSoleMarker(t *testing.T) {
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 30}
+	snap := compileWithVersioned(rule, activatedPrior(rule))
+
+	now := time.Now()
+	ev := markerEvent("bk", "logs/gone", "2026-05-09-abc", now.Unix(), now.UnixNano())
+	lister := &recordingLister{survivors: Survivors{
+		Count:     1,
+		LoneEntry: markerLoneEntry("2026-05-09-abc", now.Unix(), now.UnixNano()),
+	}}
+
+	matches := Route(context.Background(), snap, ev, now, lister)
+	if len(matches) != 1 {
+		t.Fatalf("want the marker scheduled, got %v", matches)
+	}
+	m := matches[0]
+	if m.Result.Action != s3lifecycle.ActionExpireDeleteMarker || m.VersionID != "2026-05-09-abc" {
+		t.Fatalf("got %v version %q", m.Result, m.VersionID)
+	}
+	if want := time.Unix(0, now.UnixNano()).Add(s3lifecycle.DaysToDuration(30)); !m.DueTime.Equal(want) {
+		t.Fatalf("DueTime=%v, want %v", m.DueTime, want)
+	}
+}
+
+// Deleting the bare null version under a marker leaves the marker alone,
+// so the delete schedules it.
+func TestRouteVersionedBareNullDeleteSchedulesSoleMarker(t *testing.T) {
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 30}
+	snap := compileWithVersioned(rule, activatedPrior(rule))
+
+	now := time.Now()
+	ev := &reader.Event{TsNs: now.UnixNano(), Bucket: "bk", Key: "logs/gone", OldEntry: &filer_pb.Entry{Name: "gone"}}
+	lister := &recordingLister{survivors: Survivors{
+		Count:     1,
+		LoneEntry: markerLoneEntry("2026-05-09-abc", now.Unix(), now.UnixNano()),
+	}}
+
+	matches := Route(context.Background(), snap, ev, now, lister)
+	if len(matches) != 1 || matches[0].VersionID != "2026-05-09-abc" || matches[0].ObjectKey != "logs/gone" {
+		t.Fatalf("want the marker scheduled, got %v", matches)
+	}
+	if len(lister.calls) != 1 {
+		t.Fatalf("lister calls=%v", lister.calls)
+	}
+
+	ev.OldEntry.IsDirectory = true
+	lister.calls = nil
+	if got := Route(context.Background(), snap, ev, now, lister); len(got) != 0 || len(lister.calls) != 0 {
+		t.Fatalf("a folder delete must not list, got %v calls=%v", got, lister.calls)
+	}
+}
+
 func TestRouteVersionedExpiredDeleteMarkerListerErrorSuppressed(t *testing.T) {
 	rule := &s3lifecycle.Rule{
 		ID:                        "r",
@@ -842,7 +891,7 @@ func TestRouteVersionedRegularVersionCreateSkipsListing(t *testing.T) {
 }
 
 func TestRouteVersionedDeleteMarkerNoExpDMRuleSkipsListing(t *testing.T) {
-	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, NoncurrentVersionExpirationDays: 1}
 	snap := compileWithVersioned(rule, activatedPrior(rule))
 
 	now := time.Now()
