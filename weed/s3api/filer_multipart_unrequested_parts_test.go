@@ -564,7 +564,7 @@ func TestCompleteMultipartUploadRoutedDoesNotDeletePartsBeforeCommit(t *testing.
 			code1 := <-winner
 			second <- false
 			code2 := <-loser
-			if code1 != s3err.ErrNone || code2 != s3err.ErrNoSuchUpload {
+			if code1 != s3err.ErrNone || code2 != s3err.ErrNone {
 				t.Fatalf("completions = %v, %v", code1, code2)
 			}
 			if f.deletedData["0001.part"] || f.deletedData["u1"] || !slices.Equal(vf.selectedParts, []string{"0001.part"}) || slices.Contains(volume.deleted(), requestedPartFid) {

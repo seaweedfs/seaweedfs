@@ -1283,25 +1283,32 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 	}
 	var parentErr error
 	if finalizeCode != s3err.ErrNone {
-		// A finalize can fail after its commit. When the key now holds this
-		// upload's object, answer as a retry would.
+		// A finalize can fail after its commit, and it finds no upload when the
+		// client gave up waiting, sent the completion again, and the other
+		// request was faster. When the key now holds this upload's object,
+		// answer as a retry would.
 		var committed *CompleteMultipartUploadResult
 		var committedEntry *filer_pb.Entry
-		if completionState != nil && completionState.manifestsReferenced {
+		overtaken := finalizeCode == s3err.ErrNoSuchUpload
+		if overtaken || completionState != nil && completionState.manifestsReferenced {
 			committed, committedEntry = s3a.committedCompletion(r, input)
 		}
+		// this attempt's manifests are orphans unless a failed rollback left an entry holding them
+		if completionState != nil && !completionState.manifestsReferenced && len(completionState.newManifestChunks) > 0 {
+			s3a.deleteOrphanedChunks(context.Background(), completionState.newManifestChunks)
+		}
 		if committed == nil {
-			// this attempt's manifests are orphans unless a failed rollback left an entry holding them
-			if completionState != nil && !completionState.manifestsReferenced && len(completionState.newManifestChunks) > 0 {
-				s3a.deleteOrphanedChunks(context.Background(), completionState.newManifestChunks)
-			}
 			return nil, finalizeCode
 		}
 		glog.Warningf("completeMultipartUpload %s/%s upload %s: committed despite %s", *input.Bucket, *input.Key, *input.UploadId, s3err.GetAPIError(finalizeCode).Code)
+		if overtaken {
+			// the request that committed cleans up
+			completionState, finalizeCode = nil, s3err.ErrInternalError
+		}
 		// Another attempt of this upload may own the commit, and its parts can
 		// include ones this attempt counts as unused.
-		ownCommit := sameFileChunks(committedEntry.GetChunks(), completionState.finalParts)
-		if !ownCommit {
+		ownCommit := completionState != nil && sameFileChunks(committedEntry.GetChunks(), completionState.finalParts)
+		if !ownCommit && completionState != nil {
 			completionState.metadataOnlyCleanup = true
 			// On routed writes, leave upload removal to the winning attempt so a
 			// racing loser cannot strip the directory metadata-only before the
