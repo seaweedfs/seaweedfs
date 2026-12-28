@@ -12,10 +12,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// noUserIamServer knows no user and records the users it is asked to create.
+// noUserIamServer knows no user and records the users it is asked to create or delete.
 type noUserIamServer struct {
 	iam_pb.UnimplementedSeaweedIdentityAccessManagementServer
 	created []string
+	deleted []string
 }
 
 func (s *noUserIamServer) GetUser(_ context.Context, req *iam_pb.GetUserRequest) (*iam_pb.GetUserResponse, error) {
@@ -25,6 +26,11 @@ func (s *noUserIamServer) GetUser(_ context.Context, req *iam_pb.GetUserRequest)
 func (s *noUserIamServer) CreateUser(_ context.Context, req *iam_pb.CreateUserRequest) (*iam_pb.CreateUserResponse, error) {
 	s.created = append(s.created, req.Identity.Name)
 	return &iam_pb.CreateUserResponse{}, nil
+}
+
+func (s *noUserIamServer) DeleteUser(_ context.Context, req *iam_pb.DeleteUserRequest) (*iam_pb.DeleteUserResponse, error) {
+	s.deleted = append(s.deleted, req.Username)
+	return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
 }
 
 func TestS3ConfigureDeleteDoesNotCreateAnUnknownUser(t *testing.T) {
@@ -40,4 +46,14 @@ func TestS3ConfigureDeleteDoesNotCreateAnUnknownUser(t *testing.T) {
 		assert.ErrorContains(t, err, "user typo not found", "%v", args)
 	}
 	require.Empty(t, iamServer.created)
+}
+
+func TestS3ConfigureDeleteOfAWholeUnknownUserReachesTheFiler(t *testing.T) {
+	iamServer := &noUserIamServer{}
+	commandEnv := newUserDeleteTestCommandEnv(t, iamServer)
+
+	err := (&commandS3Configure{}).Do([]string{"-user=gone", "-delete", "-apply"}, commandEnv, io.Discard)
+	assert.Equal(t, codes.NotFound, status.Code(err))
+	assert.Equal(t, []string{"gone"}, iamServer.deleted)
+	assert.Empty(t, iamServer.created)
 }
