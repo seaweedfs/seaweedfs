@@ -90,6 +90,24 @@ func TestGetActionsWildcardPath(t *testing.T) {
 	assert.Equal(t, expectedActions, actions)
 }
 
+func TestGetActionsColonInPath(t *testing.T) {
+	policyDocument := policy_engine.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy_engine.PolicyStatement{
+			{
+				Effect:   policy_engine.PolicyEffectAllow,
+				Action:   policy_engine.NewStringOrStringSlice("s3:Get*"),
+				Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::shared/home/${aws:username}/*"),
+			},
+		},
+	}
+
+	actions, err := GetActions(&policyDocument)
+
+	assert.Nil(t, err)
+	assert.Equal(t, []string{"Read:shared/home/${aws:username}/*"}, actions)
+}
+
 func TestGetActionsInvalidAction(t *testing.T) {
 	policyDocument := policy_engine.PolicyDocument{
 		Version: "2012-10-17",

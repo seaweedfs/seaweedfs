@@ -2417,6 +2417,21 @@ func TestEmbeddedIamPutUserPolicyAllResourceWildcard(t *testing.T) {
 	assert.Contains(t, actions, ACTION_ADMIN, "s3:* should map to admin action")
 }
 
+// A resource path may hold colons, a policy variable among them. It was taken
+// for no S3 resource at all, and the policy was refused.
+func TestEmbeddedIamGetActionsColonInResourcePath(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	for _, path := range []string{"b/home/${aws:username}/*", "b/logs/at-12:00.txt"} {
+		policyDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + path + `"}]}`
+		policy, err := api.GetPolicyDocument(&policyDoc)
+		require.NoError(t, err)
+
+		actions, err := api.getActions(&policy)
+		require.NoError(t, err, path)
+		assert.Equal(t, []string{"Read:" + path}, actions)
+	}
+}
+
 // TestEmbeddedIamSetUserStatus tests enabling/disabling a user
 func TestEmbeddedIamSetUserStatus(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()

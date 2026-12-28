@@ -1391,7 +1391,8 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 	if resource == "*" {
 		return "*", true
 	}
-	res := strings.Split(resource, ":")
+	// the path may hold colons itself, as in ${aws:username}
+	res := strings.SplitN(resource, ":", 6)
 	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 		return "", false
 	}
