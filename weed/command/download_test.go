@@ -301,3 +301,56 @@ func TestDownloadFileInSaveDir(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveDownloadTarget(t *testing.T) {
+	write := func(f *os.File) error {
+		_, err := f.WriteString("download")
+		return err
+	}
+	for _, tc := range []struct {
+		name  string
+		links map[string]string
+		save  string
+		saved string
+	}{
+		{name: "link in the save dir", links: map[string]string{"link": "sub/file"}, save: "link", saved: "sub/file"},
+		{name: "link to a link", links: map[string]string{"link": "sub/next", "sub/next": "file"}, save: "link", saved: "sub/file"},
+		{name: "parent of a linked dir", links: map[string]string{"linkdir": "sub/deep", "sub/deep/up": "../file"}, save: "linkdir/up", saved: "sub/file"},
+		{name: "dangling link", links: map[string]string{"link": "missing"}, save: "link", saved: "fid"},
+		{name: "link loop", links: map[string]string{"link": "link"}, save: "link", saved: "fid"},
+		{name: "link to the parent", links: map[string]string{"link": "../outside"}, save: "link", saved: "fid"},
+		{name: "linked dir outside", links: map[string]string{"linkdir": ".."}, save: "linkdir/outside", saved: "fid"},
+		{name: "missing dir", save: "missing/file", saved: "fid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "save")
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub", "deep"), 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(parent, "outside"), []byte("keep"), 0644))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "sub", "file"), []byte("original"), 0644))
+			for link, to := range tc.links {
+				if err := os.Symlink(filepath.FromSlash(to), filepath.Join(dir, filepath.FromSlash(link))); err != nil {
+					t.Skip(err)
+				}
+			}
+			require.NoError(t, saveDownload(dir, filepath.FromSlash(tc.save), "fid", write))
+
+			got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.saved)))
+			require.NoError(t, err)
+			require.Equal(t, "download", string(got))
+			for link, to := range tc.links {
+				got, err := os.Readlink(filepath.Join(dir, filepath.FromSlash(link)))
+				require.NoError(t, err)
+				require.Equal(t, filepath.FromSlash(to), got)
+			}
+			got, err = os.ReadFile(filepath.Join(parent, "outside"))
+			require.NoError(t, err)
+			require.Equal(t, "keep", string(got))
+		})
+	}
+	t.Run("failed transfer", func(t *testing.T) {
+		dir := t.TempDir()
+		require.ErrorIs(t, saveDownload(dir, "file", "fid", func(*os.File) error { return io.ErrUnexpectedEOF }), io.ErrUnexpectedEOF)
+		requireDownloads(t, dir, nil)
+	})
+}
