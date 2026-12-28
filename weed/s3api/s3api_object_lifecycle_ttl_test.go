@@ -153,6 +153,15 @@ func TestResolve_SizeFilter(t *testing.T) {
 	if got := r.Resolve("logs/foo", -1); got != 0 {
 		t.Fatalf("unknown size with filter must skip, got %d", got)
 	}
+
+	// A bound of 0 skips empty objects, which no bound does not.
+	rule.FilterSizeGreaterThan, rule.FilterSizeGreaterThanZero = 0, true
+	r = mustResolver(t, rule)
+	for size, want := range map[int64]int32{-1: 0, 0: 0, 1: 7 * 86400} {
+		if got := r.Resolve("logs/foo", size); got != want {
+			t.Fatalf("size=%d: got %d, want %d", size, got, want)
+		}
+	}
 }
 
 func TestPutObjectLifecycleTTLUsesDecodedSize(t *testing.T) {

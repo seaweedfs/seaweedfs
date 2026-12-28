@@ -12,7 +12,7 @@ import (
 
 func pathsRecorded(t *testing.T, wrapper *FilerStoreWrapper, id HardLinkId) []string {
 	t.Helper()
-	_, paths, _, err := wrapper.readLinkNames(context.Background(), id)
+	paths, err := wrapper.readLinkPaths(context.Background(), id)
 	require.NoError(t, err)
 	return paths
 }
@@ -83,7 +83,7 @@ func TestFileCountedTooLowStaysWithItsNames(t *testing.T) {
 		require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, name, 1)))
 	}
 	setLinkCount(t, store, id, 1)
-	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1, pathsRecorded(t, wrapper, id)))
+	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1))
 	// gone behind the count's back: its path is no name
 	require.NoError(t, store.DeleteEntry(ctx, "/d/w"))
 
@@ -109,7 +109,7 @@ func TestPathInAnotherStoreCountsInsideATransaction(t *testing.T) {
 	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
 	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/s/y", 1)))
 	setLinkCount(t, store.stubFilerStore, id, 1)
-	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1, pathsRecorded(t, wrapper, id)))
+	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1))
 
 	txCtx, err := f.BeginTransaction(ctx)
 	require.NoError(t, err)
@@ -128,9 +128,39 @@ func TestRefusedRenameKeepsThePath(t *testing.T) {
 	store.insertErr = storeRefusal
 	require.ErrorIs(t, wrapper.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/z", 2)), storeRefusal)
 	store.insertErr = nil
-	require.Contains(t, pathsRecorded(t, wrapper, id), "/d/x")
+	require.ElementsMatch(t, []string{"/d/x", "/d/y"}, pathsRecorded(t, wrapper, id))
 	checkNames(t, wrapper, 2, "/d/x", "/d/y")
 	require.EqualValues(t, 2, namesCounted(t, store, id))
+
+	// a source that is not recorded
+	require.NoError(t, wrapper.writeLinkPaths(ctx, id, []string{"/d/y"}))
+	store.insertErr = storeRefusal
+	require.ErrorIs(t, wrapper.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/z", 2)), storeRefusal)
+	require.Equal(t, []string{"/d/y"}, pathsRecorded(t, wrapper, id))
+}
+
+// A filer from before the paths reads the count, and leaves the paths as they are.
+func TestFilerFromBeforeThePathsCountsAName(t *testing.T) {
+	store := newStubFilerStore()
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/y", 1)))
+	value, err := store.KvGet(ctx, LinkNamesKey(id))
+	require.NoError(t, err)
+	require.Len(t, value, 4)
+
+	require.NoError(t, store.DeleteEntry(ctx, "/d/x"))
+	setLinkCount(t, store, id, 1)
+	util.Uint32toBytes(value, 1)
+	require.NoError(t, store.KvPut(ctx, LinkNamesKey(id), value))
+
+	require.NoError(t, wrapper.DeleteEntry(ctx, "/d/y"))
+	for _, key := range LinkKeys(id) {
+		_, err = store.KvGet(ctx, key)
+		require.ErrorIs(t, err, ErrKvNotFound, "%q", key)
+	}
 }
 
 // slowLookupStore runs onFind before it looks an entry up.
@@ -155,7 +185,7 @@ func TestLockLostWhileTheNamesAreLookedUp(t *testing.T) {
 	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/y", 1)))
 	require.NoError(t, store.stubFilerStore.DeleteEntry(ctx, "/d/y"))
 	setLinkCount(t, store.stubFilerStore, id, 1)
-	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1, pathsRecorded(t, wrapper, id)))
+	require.NoError(t, wrapper.writeLinkNames(ctx, id, 1))
 
 	held := true
 	wrapper.linkLock = func(context.Context, HardLinkId) (func(), func() bool, error) {
