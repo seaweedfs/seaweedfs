@@ -24,6 +24,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/topology/balancer"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -593,8 +595,8 @@ func (c *commandVolumeFixReplication) fixUnderReplicatedVolumes(commandEnv *Comm
 type volumeCopyScheduler struct {
 	mu           sync.Mutex
 	cond         *sync.Cond
-	inflight     map[string]int // destination dataNode.Id -> copies in flight
-	failures     map[string]int // destination dataNode.Id -> copies it did not take
+	inflight     map[string]int             // destination dataNode.Id -> copies in flight
+	refusals     map[uint32]map[string]bool // volume id -> destinations that did not take its copy
 	maxPerServer int
 }
 
@@ -604,7 +606,7 @@ func newVolumeCopyScheduler(maxPerServer int) *volumeCopyScheduler {
 	}
 	s := &volumeCopyScheduler{
 		inflight:     make(map[string]int),
-		failures:     make(map[string]int),
+		refusals:     make(map[uint32]map[string]bool),
 		maxPerServer: maxPerServer,
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -612,9 +614,9 @@ func newVolumeCopyScheduler(maxPerServer int) *volumeCopyScheduler {
 }
 
 // reserveTarget picks the emptiest data node satisfying the replica placement
-// and reserves a volume slot on it. A node that failed to take a copy comes
-// after those that failed less often: free slots do not say that a disk has the
-// space, or works. When every destination eligible by that is at the per-server
+// and reserves a volume slot on it. Free slots do not say that a disk has the
+// space, or works, so a node that refused the volume is only picked again when
+// all the others did, too. When every eligible destination is at the per-server
 // copy cap it waits for a copy to finish instead of failing.
 // Returns nil only when no data node can accept the replica at all. With
 // countInflight=false (simulation) the slot is reserved but no copy is
@@ -623,36 +625,48 @@ func (s *volumeCopyScheduler) reserveTarget(replicaPlacement *super_block.Replic
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn := capacityByFreeVolumeCount(types.ToDiskType(diskType))
+	refusals := s.refusals[replicas[0].info.Id]
 	for {
 		keepDataNodesSorted(allLocations, types.ToDiskType(diskType))
-		var target *location
-		targetIsBusy := false
+		eligibleButBusy, eligibleButRefused := false, false
 		for _, dst := range allLocations {
 			// check whether data nodes satisfy the constraints
 			if fn(dst.dataNode) <= 0 || !satisfyReplicaPlacement(replicaPlacement, replicas, dst) {
 				continue
 			}
-			isBusy := countInflight && s.inflight[dst.dataNode.Id] >= s.maxPerServer
-			if target != nil {
-				failures, least := s.failures[dst.dataNode.Id], s.failures[target.dataNode.Id]
-				if failures > least || failures == least && (isBusy || !targetIsBusy) {
-					continue
-				}
+			if refusals[dst.dataNode.Id] {
+				eligibleButRefused = true
+				continue
 			}
-			target, targetIsBusy = &dst, isBusy
+			if countInflight && s.inflight[dst.dataNode.Id] >= s.maxPerServer {
+				eligibleButBusy = true
+				continue
+			}
+			addVolumeCount(dst.dataNode.DiskInfos[diskType], 1)
+			if countInflight {
+				s.inflight[dst.dataNode.Id]++
+			}
+			return &dst
 		}
-		if target == nil {
+		switch {
+		case eligibleButBusy:
+			s.cond.Wait()
+		case eligibleButRefused:
+			clear(refusals)
+		default:
 			return nil
 		}
-		if !targetIsBusy {
-			addVolumeCount(target.dataNode.DiskInfos[diskType], 1)
-			if countInflight {
-				s.inflight[target.dataNode.Id]++
-			}
-			return target
-		}
-		s.cond.Wait()
 	}
+}
+
+// noteRefusal makes reserveTarget prefer other destinations for the volume.
+func (s *volumeCopyScheduler) noteRefusal(vid uint32, dst *location) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refusals[vid] == nil {
+		s.refusals[vid] = make(map[string]bool)
+	}
+	s.refusals[vid][dst.dataNode.Id] = true
 }
 
 // releaseTarget ends a copy counted by reserveTarget. A failed copy also
@@ -667,7 +681,6 @@ func (s *volumeCopyScheduler) releaseTarget(dst *location, diskType string, copi
 	}
 	if !copied {
 		addVolumeCount(dst.dataNode.DiskInfos[diskType], -1)
-		s.failures[dst.dataNode.Id]++
 	}
 	s.cond.Broadcast()
 }
@@ -694,6 +707,11 @@ func (c *commandVolumeFixReplication) fixOneUnderReplicatedVolume(commandEnv *Co
 		pb.NewServerAddressFromDataNode(replica.location.dataNode),
 		pb.NewServerAddressFromDataNode(dst.dataNode),
 		replica.info.DiskType, 0)
+	if status.Code(err) == codes.Unknown {
+		// The server answered with an error, and has no copy. After a lost
+		// connection it can have one, and is asked again.
+		scheduler.noteRefusal(vid, dst)
+	}
 	scheduler.releaseTarget(dst, replica.info.DiskType, err == nil)
 	if err != nil {
 		return false, err

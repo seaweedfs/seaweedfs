@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -15,19 +16,23 @@ import (
 type copyTestVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	full   bool
+	lost   atomic.Int32 // copies that end with a lost connection first
 	copies atomic.Int32
 }
 
 func (s *copyTestVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.copies.Add(1)
 	if s.full {
-		return status.Error(codes.Unknown, "no space left for disk type hdd")
+		return errors.New("no space left for disk type hdd")
+	}
+	if s.lost.Add(-1) >= 0 {
+		return status.Error(codes.Unavailable, "connection reset")
 	}
 	return nil
 }
 
-// The server with the most free slots does not take the copies. They go to the
-// next one instead of failing there again and again.
+// The server with the most free slots does not take the copies. Each goes to the
+// next server then, instead of failing there again and again.
 func TestFixUnderReplicatedVolumesTriesAnotherServerAfterAFailure(t *testing.T) {
 	commandEnv, _ := configureReplicationTestEnv()
 	node := func(server *copyTestVolumeServer, freeSlots int64) location {
@@ -54,8 +59,34 @@ func TestFixUnderReplicatedVolumesTriesAnotherServerAfterAFailure(t *testing.T) 
 	if len(fixed) != len(volumeIds) || roomy.copies.Load() != int32(len(volumeIds)) {
 		t.Errorf("%d volumes fixed, %d copies on the server with room, want %d", len(fixed), roomy.copies.Load(), len(volumeIds))
 	}
-	if n := full.copies.Load(); n != 1 {
-		t.Errorf("the full server was asked %d times, want once", n)
+	if n := full.copies.Load(); n != int32(len(volumeIds)) {
+		t.Errorf("the full server was asked %d times, want once per volume", n)
+	}
+}
+
+// After a lost connection the server can have the copy. Another server would
+// make it one too many.
+func TestFixUnderReplicatedVolumesStaysOnTheServerAfterALostConnection(t *testing.T) {
+	commandEnv, _ := configureReplicationTestEnv()
+	first, second := &copyTestVolumeServer{}, &copyTestVolumeServer{}
+	first.lost.Store(2)
+	src := testFixLocation("dc1", "r1", "dn0", 0)
+	allLocations := []location{src}
+	for server, freeSlots := range map[*copyTestVolumeServer]int64{first: 100, second: 10} {
+		dataNode := startConfigureReplicationTestVolumeServer(t, server)
+		dataNode.DiskInfos = map[string]*master_pb.DiskInfo{"": {MaxVolumeCount: freeSlots, FreeVolumeCount: freeSlots}}
+		allLocations = append(allLocations, location{dc: "dc1", rack: "r1", dataNode: dataNode})
+	}
+
+	rp, _ := super_block.NewReplicaPlacementFromString("001")
+	volumeReplicas := map[uint32][]*VolumeReplica{1: {{location: &src, info: &master_pb.VolumeInformationMessage{Id: 1, ReplicaPlacement: uint32(rp.Byte())}}}}
+	c := &commandVolumeFixReplication{}
+	fixed, err := c.fixUnderReplicatedVolumes(commandEnv, io.Discard, true, []uint32{1}, volumeReplicas, allLocations, 5, 0, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fixed) != 1 || first.copies.Load() != 3 || second.copies.Load() != 0 {
+		t.Errorf("%d volumes fixed after %d copies to the first server and %d to the other, want 1 after 3 and 0", len(fixed), first.copies.Load(), second.copies.Load())
 	}
 }
 
