@@ -192,7 +192,21 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 			return lastReadPosition, isDone, err
 		}
 
-		// Always try reading from live logs first (recent data)
+		// as above, the offsets below every log file are only in parquet: those rows come first
+		var compactedEnd, compactedTsNs int64
+		if end := earliestLogOffset(logFiles); end > 0 && end < math.MaxInt64 {
+			compactedEnd = end
+			from := log_buffer.MessagePosition{Time: startPosition.Time, IsOffsetBased: true}
+			_, isDone, err = readParquet(from, end, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+				compactedTsNs = max(compactedTsNs, entry.TsNs)
+				return eachLogEntryFn(entry)
+			})
+			if err != nil || isDone {
+				return log_buffer.NewMessagePosition(compactedTsNs, -2), isDone, err
+			}
+		}
+
+		// then the live logs
 		lastReadPosition, isDone, err = logs.read(logFiles, startPosition, stopTsNs, eachLogEntryFn)
 		if err != nil || isDone {
 			return
@@ -203,11 +217,21 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 			startPosition = lastReadPosition
 		}
 
-		// Then try reading from Parquet files (historical data)
-		lastReadPosition, isDone, err = readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
-		if err == nil && !isDone && lastReadPosition.Time.Before(startPosition.Time) {
+		// then parquet from there on, for files without offsets, without the rows already read
+		lastReadPosition, isDone, err = readParquet(startPosition, math.MaxInt64, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+			if entry.Offset >= 0 && entry.Offset < compactedEnd {
+				return false, nil
+			}
+			return eachLogEntryFn(entry)
+		})
+		if err == nil && !isDone {
 			// nothing after it: a position moved back would have the caller read everything again
-			lastReadPosition = startPosition
+			if lastReadPosition.Time.Before(startPosition.Time) {
+				lastReadPosition = startPosition
+			}
+			if compactedTsNs > lastReadPosition.Time.UnixNano() {
+				lastReadPosition = log_buffer.NewMessagePosition(compactedTsNs, -2)
+			}
 		}
 		return
 	}

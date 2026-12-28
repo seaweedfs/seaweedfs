@@ -220,6 +220,7 @@ func (c *dlmTestCluster) startFiler(idx int, configDir string) error {
 		"-filerGroup="+filerGroup,
 		"-defaultStoreDir="+filerDir,
 	)
+	c.filerCmds[idx].Dir = filerDir
 	return c.startCmd(c.filerCmds[idx], fmt.Sprintf("filer%d", idx))
 }
 

@@ -137,6 +137,7 @@ type BucketLifecycleRule struct {
 	Prefix                          string            `json:"prefix,omitempty"`
 	Tags                            map[string]string `json:"tags,omitempty"`
 	SizeGreaterThan                 int64             `json:"size_greater_than,omitempty"`
+	SizeGreaterThanZero             bool              `json:"size_greater_than_zero,omitempty"` // a bound of 0, which skips empty objects
 	SizeLessThan                    int64             `json:"size_less_than,omitempty"`
 	ExpirationDays                  int               `json:"expiration_days,omitempty"`
 	ExpirationDate                  string            `json:"expiration_date,omitempty"`

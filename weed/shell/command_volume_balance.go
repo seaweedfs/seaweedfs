@@ -159,6 +159,10 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 	commandEnv.verbose = *f.verbose
 	c.commandEnv = commandEnv
 
+	if err = printCollectionsWithoutVolumes(commandEnv, writer, *f.collection); err != nil {
+		return err
+	}
+
 	// collect topology information
 	var topologyInfo *master_pb.TopologyInfo
 	topologyInfo, c.volumeSizeLimitMb, err = collectTopologyInfo(commandEnv, 5*time.Second)
@@ -166,9 +170,14 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 		return err
 	}
 
+	reportMaintenanceServers(writer, topologyInfo)
 	volumeServers := collectVolumeServersByDcRackNode(topologyInfo, *f.dc, *f.racks, *f.nodes)
 	volumeReplicas, _ := collectVolumeReplicaLocations(topologyInfo)
 	diskTypes := collectVolumeDiskTypes(topologyInfo)
+
+	if err = checkLocationNames(topologyInfo, *f.dc, *f.racks, *f.nodes); err != nil {
+		return err
+	}
 
 	if *f.collection == string(wildcard.CollectionFilterEach) {
 		collections, err := ListCollectionNames(commandEnv, true, false)
@@ -309,6 +318,16 @@ func (c *commandVolumeBalance) balanceVolumeServersByDiskType(diskType types.Dis
 	return nil
 }
 
+// reportMaintenanceServers names the volume servers no volume is moved or
+// copied to.
+func reportMaintenanceServers(writer io.Writer, topologyInfo *master_pb.TopologyInfo) {
+	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		if dn.Maintenance {
+			fmt.Fprintf(writer, "volume server %s is in maintenance mode, no volume goes to it\n", dn.Id)
+		}
+	})
+}
+
 // splitCSVSet parses a comma-separated list into a set for exact-match filtering.
 // Whitespace around items is trimmed and empty items are skipped, so callers
 // can use len(set) > 0 to test whether any filter was specified.
@@ -346,6 +365,36 @@ func collectVolumeServersByDcRackNode(t *master_pb.TopologyInfo, selectedDataCen
 		}
 	}
 	return
+}
+
+// checkLocationNames fails for a -dataCenter, -racks or -nodes name that is not in
+// the topology within the filters before it. A rack or data center stays there
+// while all of its servers are down.
+func checkLocationNames(t *master_pb.TopologyInfo, dataCenter, racks, nodes string) error {
+	dataCenterFound, rackFound := dataCenter == "", make(map[string]bool)
+	for _, dc := range t.DataCenterInfos {
+		if dataCenter != "" && dc.Id != dataCenter {
+			continue
+		}
+		dataCenterFound = true
+		for _, rack := range dc.RackInfos {
+			rackFound[rack.Id] = true
+		}
+	}
+	if !dataCenterFound {
+		return fmt.Errorf("data center %q not found", dataCenter)
+	}
+	for rack := range splitCSVSet(racks) {
+		if !rackFound[rack] {
+			return fmt.Errorf("rack %q not found", rack)
+		}
+	}
+	for node := range splitCSVSet(nodes) {
+		if len(collectVolumeServersByDcRackNode(t, dataCenter, racks, node)) == 0 {
+			return fmt.Errorf("node %q not found", node)
+		}
+	}
+	return nil
 }
 
 func collectVolumeDiskTypes(t *master_pb.TopologyInfo) (diskTypes []types.DiskType) {
@@ -475,10 +524,12 @@ func capacityByMaxVolumeCount(diskType types.DiskType) CapacityFunc {
 	}
 }
 
+// capacityByFreeVolumeCount is how many volumes a server can take: none while
+// it is in maintenance mode.
 func capacityByFreeVolumeCount(diskType types.DiskType) CapacityFunc {
 	return func(info *master_pb.DataNodeInfo) float64 {
 		diskInfo, found := info.DiskInfos[string(diskType)]
-		if !found {
+		if !found || info.Maintenance {
 			return 0
 		}
 		var ecShardCount int
@@ -596,10 +647,7 @@ func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Nod
 	if volumeCapacities == 0 {
 		return nil, nil, nil, 0, volumeSizeLimitMb, false
 	}
-	idealVolumeRatio = float64(selectedVolumeCount) / volumeCapacities
-	if c.byDiskUsage {
-		idealVolumeRatio = idealRatioOfReceivingServers(diskType, nodesWithCapacity, capacityFunc, selectedVolumeCount, volumeCapacities)
-	}
+	idealVolumeRatio = c.idealRatioOfReceivingServers(diskType, nodesWithCapacity, capacityFunc, selectedVolumeCount, volumeCapacities)
 
 	if c.commandEnv != nil && c.commandEnv.verbose {
 		fmt.Fprintf(os.Stdout, "selected nodes %d, volumes:%d, cap:%d, idealVolumeRatio %f\n", len(nodesWithCapacity), selectedVolumeCount, int64(volumeCapacities), idealVolumeRatio*100)
@@ -607,20 +655,24 @@ func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Nod
 	return nodesWithCapacity, capacityFunc, loadFunc, idealVolumeRatio, volumeSizeLimitMb, true
 }
 
-// idealRatioOfReceivingServers is the ideal ratio of a -byDiskUsage run.
-// planBalanceMove never picks a server without a free volume slot as a target,
-// so such a server below the ideal stays there, and counting its share of the
-// capacity holds the ideal under the level the other servers can reach: the
-// targets' next ratio then exceeds it and no move is planned. These servers are
-// left out until none is below the ideal of the rest; one above it still counts,
-// as a source.
-func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capacityFunc DensityFunc, usedVolumes uint64, capacity float64) float64 {
+// canReceive reports whether a volume may be moved onto n.
+func (c *commandVolumeBalance) canReceive(n *Node, diskType types.DiskType) bool {
+	return !n.info.Maintenance && (!c.byDiskUsage || n.hasFreeVolumeSlot(diskType))
+}
+
+// idealRatioOfReceivingServers is the ideal ratio of a run. planBalanceMove
+// never picks a server that cannot receive as a target, so such a server below
+// the ideal stays there, and counting its share of the capacity holds the ideal
+// under the level the other servers can reach: the targets' next ratio then
+// exceeds it and no move is planned. These servers are left out until none is
+// below the ideal of the rest; one above it still counts, as a source.
+func (c *commandVolumeBalance) idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capacityFunc DensityFunc, usedVolumes uint64, capacity float64) float64 {
 	ideal := float64(usedVolumes) / capacity
 	leftOut := make(map[*Node]bool)
 	for {
 		changed := false
 		for _, n := range nodes {
-			if leftOut[n] || n.hasFreeVolumeSlot(diskType) {
+			if leftOut[n] || c.canReceive(n, diskType) {
 				continue
 			}
 			// the ratio the ideal is made of: DensityRatio puts a floor under a
@@ -684,7 +736,7 @@ func (c *commandVolumeBalance) planBalanceMoveFrom(fullNodeIndex int, diskType t
 		if _, failed := failedTargets[emptyNode.info.Id]; failed {
 			continue
 		}
-		if c.byDiskUsage && !emptyNode.hasFreeVolumeSlot(diskType) {
+		if !c.canReceive(emptyNode, diskType) {
 			continue
 		}
 		if c.targetDiskTooFull(emptyNode, diskType, volumeSizeLimitMb) {

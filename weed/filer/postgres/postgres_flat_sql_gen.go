@@ -75,6 +75,16 @@ func (gen *SqlGenPostgresFlat) GetSqlDeleteFolderChildren(tableName string, dir 
 		[]interface{}{base + "/", base + "0", dir}
 }
 
+// GetSqlDeleteInodePointers is for a kvTable of SqlGenPostgres's layout.
+func (gen *SqlGenPostgresFlat) GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{}) {
+	path := "path"
+	if gen.ForceBinaryCollation {
+		path = `path COLLATE "C"`
+	}
+	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash BETWEEN $1 AND $2 AND meta=$3 AND (directory,name) IN (SELECT directory,name FROM "%s" WHERE %s>=$4 AND %s<$5)`, tableIdent(kvTable), tableIdent(bucketTable), path, path),
+		[]interface{}{abstract_sql.InodeRowMinHash, abstract_sql.InodeRowMaxHash, pointer, abstract_sql.InodeRowMinDir, abstract_sql.InodeRowEndDir}
+}
+
 // GetSqlScanPage pages by path; the dirhash column is a placeholder.
 func (gen *SqlGenPostgresFlat) GetSqlScanPage(tableName string, after abstract_sql.RowKey, limit int) (string, []interface{}) {
 	return fmt.Sprintf(`SELECT 0::bigint, name, directory, meta FROM "%s" WHERE path > $1 ORDER BY path ASC LIMIT $2`, tableIdent(tableName)),

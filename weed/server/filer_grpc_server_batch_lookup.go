@@ -35,7 +35,7 @@ func (fs *FilerServer) LookupDirectoryEntries(ctx context.Context, req *filer_pb
 	lookupVolumes := selectFilerBatchVolumeLookup(req,
 		fs.filer.MasterClient.LookupVolumeIdsWithFallback,
 		fs.filer.MasterClient.LookupVolumeIdsAuthoritative)
-	response, err := lookupDirectoryEntries(ctx, req, fs.filer.Signature, fs.fencedFindEntry, lookupVolumes)
+	response, err := lookupDirectoryEntries(ctx, req, fs.filer.Signature, fs.fencedFindEntryAtOwner, lookupVolumes)
 	if err != nil {
 		return nil, err
 	}

@@ -179,8 +179,8 @@ func TestManifestRetryKeepsFsyncUpgrade(t *testing.T) {
 	f, master := newManifestDeletionFiler(t, []*filer_pb.FileChunk{{FileId: "4,02637037d6", Size: 8}})
 	manifest := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 8, IsChunkManifest: true}
 
-	f.doDeleteChunks(context.Background(), []*filer_pb.FileChunk{manifest}, false)
-	f.doDeleteChunks(context.Background(), []*filer_pb.FileChunk{manifest}, true)
+	f.doDeleteChunks(context.Background(), "", []*filer_pb.FileChunk{manifest}, false)
+	f.doDeleteChunks(context.Background(), "", []*filer_pb.FileChunk{manifest}, true)
 
 	master.available.Store(true)
 	makeManifestRetryDue(f, 1)
@@ -194,7 +194,7 @@ func TestManifestRetryKeepsFsyncUpgradeInFlight(t *testing.T) {
 	f, master := newManifestDeletionFiler(t, []*filer_pb.FileChunk{{FileId: "4,02637037d6", Size: 8}})
 	manifest := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 8, IsChunkManifest: true}
 
-	f.doDeleteChunks(context.Background(), []*filer_pb.FileChunk{manifest}, false)
+	f.doDeleteChunks(context.Background(), "", []*filer_pb.FileChunk{manifest}, false)
 	makeManifestRetryDue(f, 1)
 	q := f.manifestRetries()
 	ready, _ := q.GetReadyItems(DeletionRetryBatchSize)
@@ -208,7 +208,7 @@ func TestManifestRetryKeepsFsyncUpgradeInFlight(t *testing.T) {
 	var reads atomic.Int32
 	upgrade := func(w http.ResponseWriter) {
 		if reads.Add(1) == 1 {
-			q.addOrUpdate(manifest.FileId, "durable delete", 0, manifest, true)
+			q.addOrUpdate("", manifest.FileId, "durable delete", 0, manifest, true)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -227,7 +227,7 @@ func TestManifestRetryStalledReadIsBounded(t *testing.T) {
 	f, master := newManifestDeletionFiler(t, []*filer_pb.FileChunk{{FileId: "4,02637037d6", Size: 8}})
 	manifest := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 8, IsChunkManifest: true}
 
-	f.doDeleteChunks(context.Background(), []*filer_pb.FileChunk{manifest}, false)
+	f.doDeleteChunks(context.Background(), "", []*filer_pb.FileChunk{manifest}, false)
 	master.available.Store(true)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -263,7 +263,7 @@ func TestManifestRetryStalledReadIsBounded(t *testing.T) {
 func TestManifestRetryPassLeavesRestQueued(t *testing.T) {
 	f, master := newManifestDeletionFiler(t, []*filer_pb.FileChunk{{FileId: "4,02637037d6", Size: 8}})
 	for _, fid := range []string{"3,01637037d6", "3,05637037d6", "3,06637037d6"} {
-		f.doDeleteChunks(context.Background(), []*filer_pb.FileChunk{{FileId: fid, Size: 8, IsChunkManifest: true}}, false)
+		f.doDeleteChunks(context.Background(), "", []*filer_pb.FileChunk{{FileId: fid, Size: 8, IsChunkManifest: true}}, false)
 	}
 	master.available.Store(true)
 	release := make(chan struct{})

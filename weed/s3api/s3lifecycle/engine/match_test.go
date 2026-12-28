@@ -172,6 +172,20 @@ func TestMatchPath_PrefixMismatchExcludes(t *testing.T) {
 	}
 }
 
+func TestMatchPath_SizeGreaterThanZero(t *testing.T) {
+	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 30, FilterSizeGreaterThanZero: true}
+	e := New()
+	snap := e.Compile([]CompileInput{{Bucket: "bk", Rules: []*s3lifecycle.Rule{rule}}}, CompileOptions{PriorStates: activeAll("bk", []*s3lifecycle.Rule{rule})})
+	for _, c := range []struct {
+		ev   Event
+		want int
+	}{{Event{Bucket: "bk"}, 0}, {Event{Bucket: "bk", Size: 1}, 1}, {Event{Bucket: "bk", IsMPUInit: true}, 1}} {
+		if got := snap.MatchPath("bk", "obj", &c.ev); len(got) != c.want {
+			t.Fatalf("size=%d mpu=%v: want %d actions, got %v", c.ev.Size, c.ev.IsMPUInit, c.want, got)
+		}
+	}
+}
+
 func TestMatchPath_FilterRejectsByTag(t *testing.T) {
 	rule := &s3lifecycle.Rule{
 		ID:             "tag",

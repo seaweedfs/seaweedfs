@@ -61,6 +61,12 @@ jobs:
           WEED_BINARY: ${{ github.workspace }}/weed/weed
         run: go test -v -count=1 -timeout=20m ./test/fuse_dlm/...
 
+      - name: Open files by their handles, as root
+        timeout-minutes: 5
+        env:
+          WEED_BINARY: ${{ github.workspace }}/weed/weed
+        run: go test -v -count=1 -timeout=4m -exec 'sudo -E' -run TestFileHandles ./test/fuse_dlm/
+
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7

@@ -460,7 +460,10 @@ impl FilerClient {
     /// stored value is indistinguishable from absent — callers store non-empty
     /// values only).
     pub async fn kv_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let req = KvGetRequest { key: key.to_vec() };
+        let req = KvGetRequest {
+            key: key.to_vec(),
+            ..Default::default()
+        };
         let resp = self
             .inner
             .kv_get(req)
@@ -479,6 +482,7 @@ impl FilerClient {
         let req = KvPutRequest {
             key: key.to_vec(),
             value: value.to_vec(),
+            ..Default::default()
         };
         let resp = self
             .inner
