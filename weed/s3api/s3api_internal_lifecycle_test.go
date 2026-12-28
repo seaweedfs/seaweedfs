@@ -1386,8 +1386,9 @@ func TestLifecycleDelete_UploadsKeyIsResolvedNotDeleted(t *testing.T) {
 // A suspended delete's null marker is a .versions file, not the bare object
 // the null version id names otherwise.
 func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
-	for _, routed := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unrouted", true: "routed"}[routed], func(t *testing.T) {
+	for _, tc := range []struct{ routed, replaced bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		routed := tc.routed
+		t.Run(fmt.Sprintf("routed=%v,replaced=%v", tc.routed, tc.replaced), func(t *testing.T) {
 			marker := &filer_pb.Entry{
 				Name:       "v_null",
 				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000},
@@ -1410,6 +1411,16 @@ func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
 			}}
 			var txns int
 			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { txns++ }
+			newer := proto.Clone(marker).(*filer_pb.Entry)
+			newer.Attributes.Mtime += 100
+			if tc.replaced {
+				// A suspended delete rewrites v_null after the marker was validated.
+				fake.beforeLookup = func(key string) {
+					if key == "/buckets/b/obj.versions" {
+						fake.entries["/buckets/b/obj.versions/v_null"] = proto.Clone(newer).(*filer_pb.Entry)
+					}
+				}
+			}
 			addr := startFakeFiler(t, fake)
 			s3a := newPutTestServer(t, addr)
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
@@ -1427,9 +1438,14 @@ func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
 				ExpectedIdentity: computeEntryIdentity(marker),
 			})
 			require.NoError(t, err)
-			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
+			if tc.replaced {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+				require.True(t, proto.Equal(newer, fake.entries["/buckets/b/obj.versions/v_null"]), "the newer marker stays")
+				return
+			}
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
 			require.NotContains(t, fake.entries, "/buckets/b/obj.versions/v_null")
 			require.Equal(t, routed, txns > 0, "routed delete commits on the owner")
 		})

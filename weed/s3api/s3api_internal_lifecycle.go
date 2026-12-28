@@ -199,11 +199,19 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 			if lockErr == nil {
 				if nullMarker {
-					if tsNs, code, settled := s3a.routedDeleteNullMarker(owner, req.Bucket, req.ObjectPath, false, nil); settled {
-						if code != s3err.ErrNone {
+					guard := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+						ExpectedEntry: entry,
+					}}}
+					if tsNs, code, settled := s3a.routedDeleteNullMarker(owner, req.Bucket, req.ObjectPath, false, guard); settled {
+						switch code {
+						case s3err.ErrNone:
+							versionDeleted, logTsNs = true, tsNs
+						case s3err.ErrPreconditionFailed:
+							return noopResolved("STALE_IDENTITY"), nil
+						default:
 							return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
 						}
-						versionDeleted, logTsNs = true, tsNs
 					}
 				} else if req.VersionId == "null" {
 					// The "null" version is the object entry, not a .versions file.
@@ -232,7 +240,24 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		if !versionDeleted {
 			var err error
 			if nullMarker {
-				err = s3a.deleteVersionFile(ctx, req.Bucket, s3_constants.NormalizeObjectKey(req.ObjectPath), req.VersionId, metadataOnly)
+				// A suspended delete rewrites the null marker in place, so only
+				// the marker validated here is deleted, under the writers' lock.
+				normalized := s3_constants.NormalizeObjectKey(req.ObjectPath)
+				stale := false
+				if code := s3a.withObjectWriteLock(req.Bucket, normalized, nil, func() s3err.ErrorCode {
+					current, lookupErr := s3a.nullDeleteMarkerEntry(req.Bucket, req.ObjectPath)
+					if lookupErr != nil {
+						err = lookupErr
+					} else if stale = current == nil || !identityMatches(computeEntryIdentity(current), computeEntryIdentity(entry)); !stale {
+						err = s3a.deleteVersionFile(ctx, req.Bucket, normalized, req.VersionId, metadataOnly)
+					}
+					return s3err.ErrNone
+				}); code != s3err.ErrNone {
+					return retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code), nil
+				}
+				if stale && err == nil {
+					return noopResolved("STALE_IDENTITY"), nil
+				}
 			} else {
 				err = s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, req.VersionId, metadataOnly)
 			}
