@@ -38,6 +38,7 @@ type stubFilerStore struct {
 	findErr         error
 	findErrByPath   map[string]error
 	kvPutErr        error
+	kvPutFails      int // KvPut calls refused with kvPutErr
 	kvGetErr        error
 	kvDeleteErr     error
 	kvGetHook       func(key []byte)
@@ -76,6 +77,12 @@ func (s *stubFilerStore) setKvPutErr(err error) {
 	s.kvPutErr = err
 }
 
+func (s *stubFilerStore) kvPutFailCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kvPutFails
+}
+
 func (s *stubFilerStore) GetName() string                             { return "stub" }
 func (s *stubFilerStore) Initialize(util.Configuration, string) error { return nil }
 func (s *stubFilerStore) Shutdown()                                   {}
@@ -88,6 +95,7 @@ func (s *stubFilerStore) KvPut(_ context.Context, key []byte, value []byte) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.kvPutErr != nil {
+		s.kvPutFails++
 		return s.kvPutErr
 	}
 	s.kv[string(key)] = append([]byte(nil), value...)

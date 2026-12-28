@@ -1,6 +1,9 @@
 package command
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestMiniWebDavBindIP(t *testing.T) {
 	allow := *miniWebDavAllowInsecureBind
@@ -42,6 +45,23 @@ func TestMiniAllowsInsecureBindByDefault(t *testing.T) {
 		}
 		if f.DefValue != "true" {
 			t.Fatalf("%s: -%s defaults to %s, want true", name, flag, f.DefValue)
+		}
+	}
+}
+
+func TestMiniPortCheckTakesAnIPv6Address(t *testing.T) {
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ip := range []string{"::1", "[::1]"} {
+		if !isPortOpenOnIP(ip, port) {
+			t.Errorf("isPortOpenOnIP(%q, %d) = false, want true for a free port", ip, port)
 		}
 	}
 }

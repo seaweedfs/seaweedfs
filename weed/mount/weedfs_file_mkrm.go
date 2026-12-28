@@ -113,6 +113,12 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		return code
 	}
 
+	if !deferCreate && wfs.option.WritebackCache {
+		opened := make(chan struct{})
+		defer close(opened)
+		wfs.asyncCreateEntry(dirFullPath, newEntry, opened)
+	}
+
 	var placeholder *filer_pb.Entry
 	if wfs.option.SSES3CSIWrite {
 		placeholder = proto.Clone(newEntry).(*filer_pb.Entry)
@@ -466,6 +472,10 @@ func (wfs *WFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out
 	entryFullPath := dirFullPath.Child(name)
 	wfs.releaseDeletedName(entryFullPath)
 	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, false, false, inode, true)
+	if wfs.option.WritebackCache {
+		// not before the name has the inode, which a refused create takes away
+		wfs.asyncCreateEntry(dirFullPath, newEntry, nil)
+	}
 
 	wfs.outputPbEntry(out, inode, newEntry)
 
@@ -711,8 +721,8 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		} else {
 			wfs.touchDirMtimeCtimeBest(dirFullPath)
 			// Async create: Mknod with writeback caching. The node is
-			// visible locally; fire the filer RPC in the background.
-			wfs.asyncCreateEntry(dirFullPath, newEntry)
+			// visible locally; the caller fires the filer RPC in the
+			// background (asyncCreateEntry).
 			glog.V(3).Infof("createFile %s: async create", entryFullPath)
 		}
 		return inode, newEntry, fuse.OK
@@ -1164,7 +1174,8 @@ func (wfs *WFS) clearHandleDeleted(inode uint64, epoch uint64) {
 //
 // If the filer RPC fails after retries, the local cache entry is removed so the
 // phantom file does not persist across cache invalidation or mount restart.
-func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entry) {
+// A refusal takes the name off the inode, once named is closed if not nil.
+func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entry, named <-chan struct{}) {
 	// Clone so the goroutine has its own copy for uid/gid mapping.
 	requestEntry := proto.Clone(entry).(*filer_pb.Entry)
 	dirInode, _ := wfs.inodeToPath.GetInode(dirFullPath)
@@ -1200,9 +1211,11 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			SkipCheckParentDirectory: true,
 			OExcl:                    true,
 		}
+		var refused bool
 		err := retryMetadataFlushIf(context.Background(), func() error {
 			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
-			if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) {
+			refused = errors.Is(createErr, filer_pb.ErrEntryAlreadyExists)
+			if refused {
 				stored, tsNs := wfs.lookupRefusedEntry(context.Background(), dir, requestEntry.Name)
 				if stored == nil { // removed again, or no answer
 					return fmt.Errorf("create %s: what refused it is not there", entryPath)
@@ -1235,8 +1248,14 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 				wfs.metaCache.DeleteEntry(context.Background(), entryPath)
 			}
 			// The file the filer has at the name is another's.
-			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && wfs.inodeToPath.RemovePathOf(inode, entryPath) {
-				wfs.invalidateKernelEntrySoon(entryPath)
+			if refused {
+				wfs.asyncCreating.Delete(number)
+				if named != nil {
+					<-named
+				}
+				if wfs.inodeToPath.RemovePathOf(inode, entryPath) {
+					wfs.invalidateKernelEntrySoon(entryPath)
+				}
 			}
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 		}
