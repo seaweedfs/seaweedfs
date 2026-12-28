@@ -6,8 +6,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
-	"mime"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,21 +17,17 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3iface"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
-	"github.com/pquerna/cachecontrol/cacheobject"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"golang.org/x/net/http/httpguts"
 )
-
-// maxMetadataSize is the S3 limit on user metadata, counted over keys and values.
-const maxMetadataSize = 2 * 1024
 
 const uploadPartSize = 8 * 1024 * 1024
 
@@ -240,30 +234,20 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
-	// S3 takes 2 KB of these headers, with the content type and Expires
-	budget := maxMetadataSize
-	if entry.Attributes.Mime != "" {
-		budget -= len("Content-Type" + entry.Attributes.Mime)
-	}
-	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
-	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
-	// an Expires without its stored Cache-Control, such as no-store, would let caches keep the copy
-	_, hasCacheControl := storedValue(entry.Extended, "Cache-Control")
-	storedExpires, _ := storedValue(entry.Extended, "Expires")
-	if expires, parseErr := http.ParseTime(string(storedExpires)); parseErr == nil && (uploadInput.CacheControl != nil || !hasCacheControl) && len("Expires"+http.TimeFormat) <= budget {
-		budget -= len("Expires" + http.TimeFormat)
-		uploadInput.Expires = aws.Time(expires)
-	}
-	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
-	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition", &budget)
-	metadata := toMetadata(entry.Extended)
+	headers := remote_storage.StoredObjectHeaders(entry)
+	uploadInput.ContentEncoding = headers.ContentEncoding
+	uploadInput.CacheControl = headers.CacheControl
+	uploadInput.Expires = headers.Expires
+	uploadInput.ContentLanguage = headers.ContentLanguage
+	uploadInput.ContentDisposition = headers.ContentDisposition
+	metadata := remote_storage.ToMetadata(entry.Extended)
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
 	}
-	if size := metadataSize(metadata); size <= maxMetadataSize {
+	if size := remote_storage.MetadataSize(metadata); size <= remote_storage.MaxMetadataSize {
 		uploadInput.Metadata = metadata
 	} else {
-		glog.Warningf("[%s] %s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", s3sink.bucket, key, size, maxMetadataSize)
+		glog.Warningf("[%s] %s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", s3sink.bucket, key, size, remote_storage.MaxMetadataSize)
 	}
 	if entry.Attributes.Mime != "" {
 		uploadInput.ContentType = aws.String(entry.Attributes.Mime)
@@ -357,111 +341,4 @@ func buildTaggingString(extended map[string][]byte) string {
 		}
 	}
 	return tagValues.Encode()
-}
-
-// storedHeader is the header the S3 gateway keeps in extended under name, nil
-// when there is none or it cannot be sent. S3 refuses an object with more than
-// 2 KB of such headers, of which budget is what is left. A value that is not
-// printable ASCII can fail the request signature, so it is left out too.
-func storedHeader(extended map[string][]byte, name string, budget *int) *string {
-	value, found := storedValue(extended, name)
-	if name == "Content-Encoding" {
-		value = storedContentEncoding(value)
-		found = len(value) > 0
-	}
-	if !found {
-		return nil
-	}
-	// CopyObject stores a Cache-Control that a SeaweedFS PutObject refuses
-	if name == "Cache-Control" {
-		if _, err := cacheobject.ParseRequestCacheControl(string(value)); err != nil {
-			glog.Warningf("skip Cache-Control %q: %v", value, err)
-			return nil
-		}
-	}
-	size := len(name) + len(value)
-	if !isPrintableASCII(value) || size > *budget {
-		glog.Warningf("skip %s of %d bytes: not printable ASCII, or over the S3 limit of %d", name, len(value), maxMetadataSize)
-		return nil
-	}
-	*budget -= size
-	return aws.String(string(value))
-}
-
-// storedValue is extended[name], or else the value of the lowest key that
-// differs from name only in case, which older entries can carry.
-func storedValue(extended map[string][]byte, name string) ([]byte, bool) {
-	if value, found := extended[name]; found {
-		return value, true
-	}
-	key := ""
-	for k := range extended {
-		if strings.EqualFold(k, name) && (key == "" || k < key) {
-			key = k
-		}
-	}
-	value, found := extended[key]
-	return value, found && key != ""
-}
-
-// storedContentEncoding drops aws-chunked, which objects uploaded before the
-// S3 gateway stopped storing it can still carry, though their data is decoded.
-func storedContentEncoding(value []byte) []byte {
-	var kept []string
-	chunked := false
-	for _, encoding := range strings.Split(string(value), ",") {
-		switch encoding = strings.TrimSpace(encoding); {
-		case strings.EqualFold(encoding, "aws-chunked"):
-			chunked = true
-		case encoding != "":
-			kept = append(kept, encoding)
-		}
-	}
-	if !chunked {
-		return value
-	}
-	return []byte(strings.Join(kept, ", "))
-}
-
-func isPrintableASCII(value []byte) bool {
-	for _, b := range value {
-		if b < ' ' || b > '~' {
-			return false
-		}
-	}
-	return true
-}
-
-// toMetadata maps the X-Amz-Meta- attributes, matched case-insensitively for
-// entries written before the S3 gateway canonicalized them, to S3 user metadata.
-// Of keys that differ only in case the lowest wins, so X-Amz-Meta-Foo beats the
-// legacy x-amz-meta-foo. Values that are not printable ASCII are RFC 2047
-// encoded, which S3 decodes.
-func toMetadata(extended map[string][]byte) map[string]*string {
-	prefix := s3_constants.AmzUserMetaPrefix
-	metadata := make(map[string]*string)
-	sourceKeys := make(map[string]string)
-	for k, v := range extended {
-		if len(k) <= len(prefix) || !strings.EqualFold(k[:len(prefix)], prefix) {
-			continue
-		}
-		if !httpguts.ValidHeaderFieldName(k) {
-			glog.Warningf("skip metadata %q: not a valid header name", k)
-			continue
-		}
-		name := strings.ToLower(k[len(prefix):])
-		if seen, found := sourceKeys[name]; found && seen < k {
-			continue
-		}
-		sourceKeys[name] = k
-		metadata[name] = aws.String(mime.QEncoding.Encode("utf-8", string(v)))
-	}
-	return metadata
-}
-
-func metadataSize(metadata map[string]*string) (size int) {
-	for k, v := range metadata {
-		size += len(k) + len(*v)
-	}
-	return size
 }
