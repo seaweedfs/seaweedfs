@@ -843,15 +843,16 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 // is left alone.
 func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	for _, tc := range []struct {
-		name, mime       string
-		history, rewrite bool
-		outcome          s3_lifecycle_pb.LifecycleDeleteOutcome
-		object           bool // "dir/" is still an object afterwards
+		name, mime                   string
+		history, rewrite, lookupFail bool
+		outcome                      s3_lifecycle_pb.LifecycleDeleteOutcome
+		object                       bool // "dir/" is still an object afterwards
 	}{
-		{"folder object", s3_constants.FolderMimeType, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object under a delete marker", s3_constants.FolderMimeType, true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object written again before the lock", s3_constants.FolderMimeType, false, true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
-		{"plain directory", "", false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
+		{"folder object", s3_constants.FolderMimeType, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object under a delete marker", s3_constants.FolderMimeType, true, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object written again before the lock", s3_constants.FolderMimeType, false, true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
+		{"folder object written again, then unreadable under the lock", s3_constants.FolderMimeType, false, true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, true},
+		{"plain directory", "", false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
@@ -872,6 +873,19 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
 				if tc.rewrite {
 					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+				if tc.lookupFail {
+					// only the first read under the lock fails
+					fake.lookupErr, fake.lookupFailKey = status.Error(codes.Unavailable, "filer unavailable"), "/buckets/b/dir"
+					failed := false
+					fake.beforeLookup = func(key string) {
+						if key == fake.lookupFailKey {
+							if failed {
+								fake.lookupErr = nil
+							}
+							failed = true
+						}
+					}
 				}
 				return nil, nil
 			}
