@@ -2,11 +2,11 @@ package dash
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -14,7 +14,7 @@ import (
 
 var (
 	// ErrServiceAccountNotFound is returned when a service account is not found
-	ErrServiceAccountNotFound = errors.New("service account not found")
+	ErrServiceAccountNotFound = credential.ErrServiceAccountNotFound
 )
 
 const (
