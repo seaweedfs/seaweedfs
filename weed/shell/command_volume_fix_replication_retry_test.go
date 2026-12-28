@@ -15,16 +15,20 @@ import (
 
 type copyTestVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	full   bool
-	lost   atomic.Int32 // copies that end with a lost connection first
-	copies atomic.Int32
-	fills  bool // full after them
+	full     bool
+	lost     atomic.Int32 // copies that end with a lost connection first
+	copies   atomic.Int32
+	fills    bool // full after them
+	internal bool // refuses as a Rust volume server does
 }
 
 func (s *copyTestVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.copies.Add(1)
 	if s.lost.Add(-1) >= 0 {
 		return status.Error(codes.Unavailable, "connection reset")
+	}
+	if s.full && s.internal {
+		return status.Error(codes.Internal, "no space left hdd")
 	}
 	if s.full || s.fills && s.copies.Load() < 4 {
 		return errors.New("no space left for disk type hdd")
@@ -35,13 +39,21 @@ func (s *copyTestVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, v
 // The server with the most free slots does not take the copies. Each goes to the
 // next server then, instead of failing there again and again.
 func TestFixUnderReplicatedVolumesTriesAnotherServerAfterAFailure(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		t.Run(map[bool]string{false: "go", true: "rust"}[internal], func(t *testing.T) {
+			testTriesAnotherServerAfterAFailure(t, internal)
+		})
+	}
+}
+
+func testTriesAnotherServerAfterAFailure(t *testing.T, internal bool) {
 	commandEnv, _ := configureReplicationTestEnv()
 	node := func(server *copyTestVolumeServer, freeSlots int64) location {
 		dataNode := startConfigureReplicationTestVolumeServer(t, server)
 		dataNode.DiskInfos = map[string]*master_pb.DiskInfo{"": {MaxVolumeCount: freeSlots, FreeVolumeCount: freeSlots}}
 		return location{dc: "dc1", rack: "r1", dataNode: dataNode}
 	}
-	full, roomy := &copyTestVolumeServer{full: true}, &copyTestVolumeServer{}
+	full, roomy := &copyTestVolumeServer{full: true, internal: internal}, &copyTestVolumeServer{}
 	src := node(&copyTestVolumeServer{}, 0)
 	allLocations := []location{src, node(full, 100), node(roomy, 10)}
 

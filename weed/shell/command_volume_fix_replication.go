@@ -662,13 +662,15 @@ func (s *volumeCopyScheduler) reserveTarget(replicaPlacement *super_block.Replic
 }
 
 // noteFailure makes reserveTarget prefer other destinations for the volume when
-// dst answered with an error: it has no copy then. After a lost connection it can
-// have one, and another server would make it one too many, so the volume stays
-// with dst.
+// dst answered with an error (Unknown from a Go volume server, Internal from a
+// Rust one): it has no copy then. After a lost connection it can have one, and
+// another server would make it one too many, so the volume stays with dst.
 func (s *volumeCopyScheduler) noteFailure(vid uint32, dst *location, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if status.Code(err) != codes.Unknown {
+	switch status.Code(err) {
+	case codes.Unknown, codes.Internal:
+	default:
 		s.uncertain[vid] = true
 	}
 	if s.uncertain[vid] {
