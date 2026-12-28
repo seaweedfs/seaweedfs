@@ -311,12 +311,13 @@ func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.Volu
 		filteredLocations[vid] = filteredLocs
 	}
 
-	// mark volumes as readonly
+	// mark volumes as readonly. The mark is persisted: a volume server that is started again before
+	// the originals are deleted would take writes for them, and the shards do not have those.
 	ewg := util.NewErrorWaitGroup(maxParallelization)
 	for _, vid := range volumeIds {
 		for _, l := range locations[vid] {
 			ewg.Add(func() error {
-				if err := markVolumeReplicaWritable(context.Background(), env.GrpcDialOption, vid, l, false, false); err != nil {
+				if err := markVolumeReplicaWritable(context.Background(), env.GrpcDialOption, vid, l, false, true); err != nil {
 					return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, l.Url, err)
 				}
 				return nil
