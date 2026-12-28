@@ -799,16 +799,19 @@ func TestCreateEntryLatestTakesLaterWormStamp(t *testing.T) {
 
 // filer.backup -s3.flattenVersions writes another version over the key. That
 // version comes with its own lock and WORM stamp: a legal hold or a mode of
-// the version it replaces must not stay on the new content. Over the same
-// version, the stronger lock and the later stamp stay.
+// the version it replaces must not stay on the new content. New content of an
+// unversioned key, or of the null version, is another object too. Over the
+// same version, the stronger lock and the later stamp stay.
 func TestCreateEntryLatestLockOfAnotherVersion(t *testing.T) {
 	now := time.Now().Unix()
 	version := func(content, versionId, mode string, days int64, hold string, worm, mtime int64) *filer_pb.Entry {
 		e := inlineVersion(content, mtime)
 		e.Extended = map[string][]byte{
-			s3_constants.ExtVersionIdKey:          []byte(versionId),
 			s3_constants.ExtObjectLockModeKey:     []byte(mode),
 			s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(now+days*day, 10)),
+		}
+		if versionId != "" {
+			e.Extended[s3_constants.ExtVersionIdKey] = []byte(versionId)
 		}
 		if hold != "" {
 			e.Extended[s3_constants.ExtLegalHoldKey] = []byte(hold)
@@ -817,16 +820,18 @@ func TestCreateEntryLatestLockOfAnotherVersion(t *testing.T) {
 		return e
 	}
 	for _, tt := range []struct {
-		name               string
-		incomingVersion    string
-		wantMode, wantHold string
-		wantDays, wantWorm int64
+		name                             string
+		existingVersion, incomingVersion string
+		wantMode, wantHold               string
+		wantDays, wantWorm               int64
 	}{
-		{"another version", "2", s3_constants.RetentionModeGovernance, "", 7, 40},
-		{"the same version", "1", s3_constants.RetentionModeCompliance, s3_constants.LegalHoldOn, 30, 50},
+		{"another version", "1", "2", s3_constants.RetentionModeGovernance, "", 7, 40},
+		{"the same version", "1", "1", s3_constants.RetentionModeCompliance, s3_constants.LegalHoldOn, 30, 50},
+		{"an unversioned key", "", "", s3_constants.RetentionModeGovernance, "", 7, 40},
+		{"the null version", "null", "null", s3_constants.RetentionModeGovernance, "", 7, 40},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			existing := version("old", "1", s3_constants.RetentionModeCompliance, 30, s3_constants.LegalHoldOn, 50, 1000)
+			existing := version("old", tt.existingVersion, s3_constants.RetentionModeCompliance, 30, s3_constants.LegalHoldOn, 50, 1000)
 			incoming := version("new", tt.incomingVersion, s3_constants.RetentionModeGovernance, 7, "", 40, 900)
 			fs, dst, _ := metadataSink(t, existing, incoming)
 			if err := fs.CreateEntryLatest("/buckets/b/o", incoming, nil); err != nil {
@@ -906,13 +911,14 @@ func TestCreateEntryCopiesOtherInlineContent(t *testing.T) {
 	}
 }
 
-// A write of other bytes over an existing entry never weakens its lock either:
-// a shorter retention, GOVERNANCE for COMPLIANCE, a lifted legal hold and an
-// earlier WORM stamp on the source leave the copy's lock as it was.
+// A write of other bytes over the same object version never weakens its lock
+// either: a shorter retention, GOVERNANCE for COMPLIANCE, a lifted legal hold
+// and an earlier WORM stamp on the source leave the copy's lock as it was.
 func TestCreateEntryCopyKeepsStrongerLock(t *testing.T) {
 	now := time.Now().Unix()
 	existing := inlineVersion("old", 1000)
 	existing.Extended = map[string][]byte{
+		s3_constants.ExtVersionIdKey:          []byte("1"),
 		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeCompliance),
 		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(now+8*day, 10)),
 		s3_constants.ExtLegalHoldKey:          []byte(s3_constants.LegalHoldOn),
@@ -920,6 +926,7 @@ func TestCreateEntryCopyKeepsStrongerLock(t *testing.T) {
 	existing.WormEnforcedAtTsNs = 50
 	incoming := inlineVersion("new", 1001)
 	incoming.Extended = map[string][]byte{
+		s3_constants.ExtVersionIdKey:          []byte("1"),
 		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
 		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(now+7*day, 10)),
 		s3_constants.ExtLegalHoldKey:          []byte(s3_constants.LegalHoldOff),
@@ -946,7 +953,7 @@ func TestCreateEntryCopyKeepsStrongerLock(t *testing.T) {
 }
 
 // A written entry carries the later WORM stamp: the source's for a new entry,
-// and never an earlier one than the entry it replaces.
+// and never an earlier one than the entry of the same version it replaces.
 func TestCreateEntryCopyWormStamp(t *testing.T) {
 	for _, tt := range []struct {
 		name                       string
@@ -959,11 +966,14 @@ func TestCreateEntryCopyWormStamp(t *testing.T) {
 		{"the source's stamp is later", inlineVersion("old", 1000), 50, 40, 50},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			version := map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")}
 			if tt.existing != nil {
 				tt.existing.WormEnforcedAtTsNs = tt.existingWorm
+				tt.existing.Extended = version
 			}
 			incoming := inlineVersion("new", 1001)
 			incoming.WormEnforcedAtTsNs = tt.incomingWorm
+			incoming.Extended = version
 			fs, dst, _ := metadataSink(t, tt.existing, incoming)
 			if err := fs.CreateEntry("/buckets/b/o.versions/v_1", incoming, nil); err != nil {
 				t.Fatalf("CreateEntry: %v", err)

@@ -554,8 +554,8 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 
 	// A write over the same object version never weakens its lock or
 	// moves its WORM stamp back. Another version written over the key, as
-	// filer.backup -s3.flattenVersions does, comes with its own lock: the
-	// old version's must not stay on the new content.
+	// filer.backup -s3.flattenVersions does, or new content of an
+	// unversioned key, comes with its own lock: the old one must not stay.
 	extended, wormTsNs := entry.Extended, entry.GetWormEnforcedAtTsNs()
 	if existing != nil && sameObjectVersion(existing, entry) {
 		extended = keepStrongerObjectLock(entry.GetExtended(), existing.GetExtended(), time.Now())
@@ -1474,11 +1474,11 @@ func keepStrongerLockOnly(existing, incoming *filer_pb.Entry, now time.Time) *fi
 }
 
 // sameObjectVersion reports whether two entries hold the same S3 object
-// version: the same Seaweed-X-Amz-Version-Id, or none on either.
+// version: the same Seaweed-X-Amz-Version-Id. Every write of an unversioned
+// key, or of the null version, replaces the object, so those match nothing.
 func sameObjectVersion(a, b *filer_pb.Entry) bool {
-	versionA, foundA := a.GetExtended()[s3_constants.ExtVersionIdKey]
-	versionB, foundB := b.GetExtended()[s3_constants.ExtVersionIdKey]
-	return foundA == foundB && bytes.Equal(versionA, versionB)
+	versionA := a.GetExtended()[s3_constants.ExtVersionIdKey]
+	return len(versionA) > 0 && string(versionA) != "null" && bytes.Equal(versionA, b.GetExtended()[s3_constants.ExtVersionIdKey])
 }
 
 // lockModeRank orders the retention modes by the protection they give; a
