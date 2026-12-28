@@ -35,16 +35,38 @@ type bucketShardTable struct {
 	version  uint64
 	shards   map[string]*master_pb.BucketShard
 	leaseEnd time.Time
-	refused  bool // the master has shards that this filer may not read
+	changed  chan struct{} // closed at the next change
+	refused  bool          // the master has shards that this filer may not read
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
+
+	usesMu sync.Mutex
+	uses   map[string]*bucketUse
 }
 
 func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, leased bool, version uint64) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.shards[bucket], time.Now().Before(t.leaseEnd), t.version
+}
+
+func (t *bucketShardTable) changedChan() <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.changed == nil {
+		t.changed = make(chan struct{})
+	}
+	return t.changed
+}
+
+func (t *bucketShardTable) notifyChanged() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.changed != nil {
+		close(t.changed)
+		t.changed = nil
+	}
 }
 
 func (t *bucketShardTable) owners() (owners []pb.ServerAddress) {
@@ -115,7 +137,10 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 		t.renewedAt = asked
 		if resp.TableVersion != version {
 			fs.logBuckets(resp.Shards, true)
-			defer fs.logBuckets(resp.Shards, false)
+			defer func() {
+				fs.logBuckets(resp.Shards, false)
+				t.notifyChanged()
+			}()
 		}
 		t.update(resp, asked)
 		t.refuse(false)
@@ -179,6 +204,13 @@ func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entr
 	})
 }
 
+// servedBucketKey has the bucket of the HTTP request that a call is part of.
+type servedBucketKey struct{}
+
+// errHandedOver is of a request that changed nothing and can run at the new
+// owner of its bucket.
+var errHandedOver = errors.New("the bucket was handed over")
+
 // atBucketOwner calls here if this filer serves path, or else send with the
 // owner of its bucket. While the owner changes, no filer serves the bucket for
 // a moment: a refusal changed nothing, so it is asked again.
@@ -194,13 +226,20 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		owner := pb.ServerAddress(shard.GetOwner())
 		isOwner := shard != nil && owner.Equals(fs.option.Host)
 		if isOwner && leased && version >= forwarded {
-			return here()
+			if ctx.Value(servedBucketKey{}) == bucket {
+				return here()
+			}
+			if served, err := fs.serve(bucket, here); served && !errors.Is(err, errHandedOver) {
+				return err
+			}
 		}
 		err := notWriteOwnerError(bucket, owner)
-		if !isOwner && isForwarded && version >= forwarded {
+		// each filer on the way knows of a later owner than the one before
+		isLater := shard.GetVersion() > forwarded
+		if !isOwner && isForwarded && version >= forwarded && !isLater {
 			return err
 		}
-		if shard != nil && !isOwner && !isForwarded {
+		if shard != nil && !isOwner && (!isForwarded || isLater) {
 			sendCtx := ctx
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
 				sendCtx = withCallerAuthContext(ctx)

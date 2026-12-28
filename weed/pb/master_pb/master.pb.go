@@ -4990,6 +4990,7 @@ type BucketShard struct {
 	Owner         string                 `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
 	Copies        []string               `protobuf:"bytes,5,rep,name=copies,proto3" json:"copies,omitempty"`
 	UpToDate      []string               `protobuf:"bytes,6,rep,name=up_to_date,json=upToDate,proto3" json:"up_to_date,omitempty"` // the copies that may take over
+	Home          string                 `protobuf:"bytes,7,opt,name=home,proto3" json:"home,omitempty"`                           // the copy that gets the bucket back once it is up to date
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5064,6 +5065,13 @@ func (x *BucketShard) GetUpToDate() []string {
 		return x.UpToDate
 	}
 	return nil
+}
+
+func (x *BucketShard) GetHome() string {
+	if x != nil {
+		return x.Home
+	}
+	return ""
 }
 
 type LookupBucketShardRequest struct {
@@ -6274,7 +6282,7 @@ const file_master_proto_rawDesc = "" +
 	"new_leader\x18\x02 \x01(\tR\tnewLeader\"V\n" +
 	"\x12VolumeGrowResponse\x12\x19\n" +
 	"\bavg_fill\x18\x01 \x01(\x02R\aavgFill\x12%\n" +
-	"\x0ewritable_count\x18\x02 \x01(\rR\rwritableCount\"\x9f\x01\n" +
+	"\x0ewritable_count\x18\x02 \x01(\rR\rwritableCount\"\xb3\x01\n" +
 	"\vBucketShard\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x04R\aversion\x12\x12\n" +
@@ -6282,7 +6290,8 @@ const file_master_proto_rawDesc = "" +
 	"\x05owner\x18\x04 \x01(\tR\x05owner\x12\x16\n" +
 	"\x06copies\x18\x05 \x03(\tR\x06copies\x12\x1c\n" +
 	"\n" +
-	"up_to_date\x18\x06 \x03(\tR\bupToDate\"U\n" +
+	"up_to_date\x18\x06 \x03(\tR\bupToDate\x12\x12\n" +
+	"\x04home\x18\a \x01(\tR\x04home\"U\n" +
 	"\x18LookupBucketShardRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +

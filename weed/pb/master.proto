@@ -696,6 +696,7 @@ message BucketShard {
   string owner = 4;
   repeated string copies = 5;
   repeated string up_to_date = 6; // the copies that may take over
+  string home = 7; // the copy that gets the bucket back once it is up to date
 }
 
 message LookupBucketShardRequest {

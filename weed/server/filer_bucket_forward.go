@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -15,6 +17,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -40,7 +43,10 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		if md := fs.nameBucketOwner(ctx, target); md != nil {
 			grpc.SetHeader(ctx, md)
 		}
-		resp, err = handler(ctx, req)
+		resp, err = handler(fs.withServedBucket(ctx, target), req)
+		if errors.Is(err, filer.ErrFollowsLog) {
+			return fmt.Errorf("%w: %w", errHandedOver, err)
+		}
 		return err
 	}, func(sendCtx context.Context, owner pb.ServerAddress) error {
 		answer, err := newResponse(info.FullMethod)
@@ -74,6 +80,10 @@ func callAtBucketOwner[Req, Resp any](fs *FilerServer, ctx context.Context, meth
 	})
 	typed, _ := resp.(Resp)
 	return typed, err
+}
+
+func (fs *FilerServer) withServedBucket(ctx context.Context, path util.FullPath) context.Context {
+	return context.WithValue(ctx, servedBucketKey{}, fs.filer.DetectBucket(path))
 }
 
 func newResponse(fullMethod string) (proto.Message, error) {
@@ -112,7 +122,12 @@ func (fs *FilerServer) bucketStream(srv any, stream grpc.ServerStream, info *grp
 		if md := fs.nameBucketOwner(stream.Context(), fs.requestPath(req)); md != nil {
 			stream.SetHeader(md)
 		}
-		return handler(srv, &readStream{ServerStream: stream, req: req})
+		read := &readStream{ServerStream: stream, req: req, ctx: fs.withServedBucket(stream.Context(), fs.requestPath(req))}
+		err := handler(srv, read)
+		if errors.Is(err, filer.ErrFollowsLog) && !read.hasAnswered {
+			return fmt.Errorf("%w: %w", errHandedOver, err)
+		}
+		return err
 	})
 }
 
@@ -168,6 +183,18 @@ func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.Server
 type readStream struct {
 	grpc.ServerStream
 	req proto.Message
+	ctx context.Context
+
+	hasAnswered bool
+}
+
+func (s *readStream) Context() context.Context { return s.ctx }
+
+func (s *readStream) SendMsg(m any) error {
+	rename, isRename := m.(*filer_pb.StreamRenameEntryResponse)
+	isKeepAlive := isRename && rename.EventNotification.GetOldEntry() == nil && rename.EventNotification.GetNewEntry() == nil
+	s.hasAnswered = s.hasAnswered || !isKeepAlive
+	return s.ServerStream.SendMsg(m)
 }
 
 func (s *readStream) RecvMsg(m any) error {
@@ -179,20 +206,20 @@ func (s *readStream) RecvMsg(m any) error {
 	return nil
 }
 
-// proxyToBucketOwner answers a request for a bucket that another filer owns,
-// and reports whether it did.
-func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request) bool {
+// proxyToBucketOwner sends a request for a bucket that another filer owns to
+// it, and has serve answer all others.
+func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
 	target := util.FullPath(r.URL.Path)
 	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" && !fs.bucketShards.isRefused() {
-		return false
+		serve(w, r)
+		return
 	}
 	ctx := r.Context()
 	if version := r.Header.Get(bucketShardVersionKey); version != "" {
 		ctx = withIncomingShardVersion(ctx, version)
 	}
-	isHere := false
 	err := fs.atBucketOwner(ctx, target, func() error {
-		isHere = true
+		serve(w, r.WithContext(fs.withServedBucket(r.Context(), target)))
 		return nil
 	}, func(_ context.Context, owner pb.ServerAddress) error {
 		shard, _, _ := fs.bucketShards.get(fs.filer.DetectBucket(target))
@@ -205,7 +232,6 @@ func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request
 		}
 		writeJsonError(w, r, http.StatusServiceUnavailable, err)
 	}
-	return !isHere
 }
 
 func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owner pb.ServerAddress, version uint64) (err error) {

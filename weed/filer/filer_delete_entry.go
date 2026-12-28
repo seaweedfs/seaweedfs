@@ -214,7 +214,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			if errors.Is(err, ErrNonEmptyFolder) {
 				return err
 			}
-			return fmt.Errorf("delete directory %s: %v", p, err)
+			return fmt.Errorf("delete directory %s: %w", p, err)
 		}
 	}
 

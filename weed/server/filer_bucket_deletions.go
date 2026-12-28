@@ -36,6 +36,7 @@ type heldBucket struct {
 	isLoaded bool // the rows of an earlier run or owner
 	isGone   bool // this filer does not log the bucket any more
 	isFree   bool // and no other filer owns it
+	storing  bool
 	queued   []heldFileIds
 	held     []heldFileIds
 	done     []uint64 // rows to remove
@@ -87,6 +88,14 @@ func (d *bucketDeletions) progress(bucket string) {
 	if d.waiting[bucket] {
 		d.setDirty(bucket)
 	}
+}
+
+// isStored reports whether the bucket's db has all file ids that came.
+func (d *bucketDeletions) isStored(bucket string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	b := d.buckets[bucket]
+	return b == nil || len(b.queued) == 0 && !b.storing
 }
 
 // next returns a bucket to look at, empty for none.
@@ -235,8 +244,13 @@ func (fs *FilerServer) keepDeletions(ctx context.Context, store bucketLogStore, 
 
 	d.mu.Lock()
 	queued, done := splitHeld(b.queued), b.done
-	b.queued, b.done = nil, nil
+	b.queued, b.done, b.storing = nil, nil, true
 	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		b.storing = false
+	}()
 	for i := range queued {
 		if b.lastId++; b.lastId < uint64(time.Now().UnixNano()) {
 			b.lastId = uint64(time.Now().UnixNano())
@@ -247,7 +261,14 @@ func (fs *FilerServer) keepDeletions(ctx context.Context, store bucketLogStore, 
 		}
 	}
 	if errors.Is(err, filer.ErrFollowsLog) {
-		return err // the owner may not know that the chunks are gone
+		// dropped once the bucket is another filer's, which may not know that
+		// the chunks are gone
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if !b.isGone {
+			b.queued, b.done = append(queued, b.queued...), append(done, b.done...)
+		}
+		return err
 	}
 	if err == nil && len(done) > 0 {
 		keys := make([][]byte, 0, len(done))

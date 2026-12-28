@@ -423,7 +423,7 @@ func (fs *FilerServer) updateUpToDate(ctx context.Context, bucket string) error 
 		if isStored {
 			return nil
 		}
-		next := &master_pb.BucketShard{Bucket: bucket, Version: shard.Version, Owner: shard.Owner, Copies: shard.Copies, UpToDate: upToDate}
+		next := &master_pb.BucketShard{Bucket: bucket, Version: shard.Version, Owner: shard.Owner, Copies: shard.Copies, UpToDate: upToDate, Home: shard.Home}
 		if err := fs.filer.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 			_, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{FilerGroup: fs.option.FilerGroup, Shard: next, Filer: string(fs.option.Host)})
 			return err
