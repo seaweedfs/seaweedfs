@@ -134,7 +134,8 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			if nullEntry == nil {
 				return done(), nil
 			}
-			if _, resp := s3a.lifecycleDeleteNullVersion(req, nullEntry, metadataOnly); resp != nil && resp.Outcome == s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER {
+			// The marker already hides the null version: finish past the deadline.
+			if _, resp := s3a.lifecycleDeleteNullVersion(context.WithoutCancel(ctx), req, nullEntry, metadataOnly); resp != nil && resp.Outcome == s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER {
 				return resp, nil
 			}
 			return done(), nil
@@ -218,7 +219,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		} else if req.VersionId == "null" && !nullMarker {
 			// The "null" version is the object entry, which a suspended PUT can
 			// replace after the checks above.
-			tsNs, resp := s3a.lifecycleDeleteNullVersion(req, entry, metadataOnly)
+			tsNs, resp := s3a.lifecycleDeleteNullVersion(ctx, req, entry, metadataOnly)
 			if resp != nil {
 				return resp, nil
 			}
@@ -353,11 +354,11 @@ func (s3a *S3ApiServer) lifecycleNullVersion(req *s3_lifecycle_pb.LifecycleDelet
 	return nullEntry, nil
 }
 
-// lifecycleDeleteNullVersion deletes the null object, even past the attempt
-// deadline, and returns a nil response once it is gone. Only nullEntry is
-// deleted: a null object written since is newer, stays, and resolves as
-// STALE_IDENTITY. Lifecycle never bypasses retention.
-func (s3a *S3ApiServer) lifecycleDeleteNullVersion(req *s3_lifecycle_pb.LifecycleDeleteRequest, nullEntry *filer_pb.Entry, metadataOnly bool) (int64, *s3_lifecycle_pb.LifecycleDeleteResponse) {
+// lifecycleDeleteNullVersion deletes the null object and returns a nil
+// response once it is gone. Only nullEntry is deleted: a null object written
+// since is newer, stays, and resolves as STALE_IDENTITY. Lifecycle never
+// bypasses retention.
+func (s3a *S3ApiServer) lifecycleDeleteNullVersion(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, nullEntry *filer_pb.Entry, metadataOnly bool) (int64, *s3_lifecycle_pb.LifecycleDeleteResponse) {
 	if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
 		worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 		if lockErr != nil {
@@ -394,7 +395,7 @@ func (s3a *S3ApiServer) lifecycleDeleteNullVersion(req *s3_lifecycle_pb.Lifecycl
 		}
 		return s3err.ErrNone
 	}, func() s3err.ErrorCode {
-		if opErr = s3a.deleteSpecificObjectVersion(context.Background(), req.Bucket, req.ObjectPath, "null", metadataOnly); opErr != nil {
+		if opErr = s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, "null", metadataOnly); opErr != nil {
 			return s3err.ErrInternalError
 		}
 		return s3err.ErrNone

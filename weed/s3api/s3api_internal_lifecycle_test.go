@@ -760,67 +760,79 @@ func TestLifecycleDelete_SuspendedNullRewrittenBeforeDeleteSurvives(t *testing.T
 }
 
 // A noncurrent expiry of the null version deletes only the null object it
-// validated: one a suspended PUT wrote since is current and stays.
+// validated: one a suspended PUT wrote since is current and stays. An attempt
+// canceled before the delete deletes nothing.
 func TestLifecycleDelete_NoncurrentNullRewrittenBeforeDeleteSurvives(t *testing.T) {
-	for _, routed := range []bool{true, false} {
-		for _, rewritten := range []bool{false, true} {
-			t.Run(fmt.Sprintf("routed=%v/rewritten=%v", routed, rewritten), func(t *testing.T) {
-				null := &filer_pb.Entry{
-					Name:       "obj",
-					Attributes: &filer_pb.FuseAttributes{Mtime: 1_600_000_000, FileSize: 3},
-					Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
-					Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+	for _, tc := range []struct{ routed, rewritten, canceled bool }{
+		{routed: true}, {routed: true, rewritten: true}, {}, {rewritten: true}, {canceled: true},
+	} {
+		routed, rewritten := tc.routed, tc.rewritten
+		t.Run(fmt.Sprintf("routed=%v/rewritten=%v/canceled=%v", routed, rewritten, tc.canceled), func(t *testing.T) {
+			null := &filer_pb.Entry{
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_600_000_000, FileSize: 3},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+			}
+			newerId := generateVersionId(true)
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/obj": proto.Clone(null).(*filer_pb.Entry),
+				"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte(newerId),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + newerId),
+				}},
+				"/buckets/b/obj.versions/v_" + newerId: {Name: "v_" + newerId, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 4},
+					Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 4}}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(newerId)}},
+			}}
+			addr := startFakeFiler(t, fake)
+			s3a := newPutTestServer(t, addr)
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			fresh := proto.Clone(null).(*filer_pb.Entry)
+			fresh.Attributes.Mtime = 1_800_000_000
+			fresh.Chunks = []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 3}}
+			rewrite := func() {
+				if rewritten {
+					fake.entries["/buckets/b/obj"] = proto.Clone(fresh).(*filer_pb.Entry)
 				}
-				newerId := generateVersionId(true)
-				fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
-					"/buckets/b/obj": proto.Clone(null).(*filer_pb.Entry),
-					"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
-						s3_constants.ExtLatestVersionIdKey:       []byte(newerId),
-						s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + newerId),
-					}},
-					"/buckets/b/obj.versions/v_" + newerId: {Name: "v_" + newerId, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 4},
-						Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 4}}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(newerId)}},
-				}}
-				addr := startFakeFiler(t, fake)
-				s3a := newPutTestServer(t, addr)
-				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
-				if routed {
-					s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
-					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { rewrite() }
+			ctx, cancel := context.WithCancel(s3LocalPeerCtx())
+			defer cancel()
+			s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
+				rewrite()
+				if tc.canceled {
+					cancel()
 				}
-				fresh := proto.Clone(null).(*filer_pb.Entry)
-				fresh.Attributes.Mtime = 1_800_000_000
-				fresh.Chunks = []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 3}}
-				rewrite := func() {
-					if rewritten {
-						fake.entries["/buckets/b/obj"] = proto.Clone(fresh).(*filer_pb.Entry)
-					}
-				}
-				fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { rewrite() }
-				s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
-					rewrite()
-					return noopObjectWriteLock{}, nil
-				}
+				return noopObjectWriteLock{}, nil
+			}
 
-				resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
-					Bucket:           "b",
-					ObjectPath:       "obj",
-					VersionId:        "null",
-					ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
-					ExpectedIdentity: computeEntryIdentity(null),
-				})
-				require.NoError(t, err)
-				if !rewritten {
-					require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
-					require.NotContains(t, fake.entries, "/buckets/b/obj")
-					return
-				}
-				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
-				require.Contains(t, fake.entries, "/buckets/b/obj")
-				require.Equal(t, "3,03637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
+			resp, err := s3a.LifecycleDelete(ctx, &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				VersionId:        "null",
+				ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+				ExpectedIdentity: computeEntryIdentity(null),
 			})
-		}
+			require.NoError(t, err)
+			if tc.canceled {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+				require.Equal(t, "3,01637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
+				return
+			}
+			if !rewritten {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+				require.NotContains(t, fake.entries, "/buckets/b/obj")
+				return
+			}
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+			require.Contains(t, fake.entries, "/buckets/b/obj")
+			require.Equal(t, "3,03637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
+		})
 	}
 }
 
