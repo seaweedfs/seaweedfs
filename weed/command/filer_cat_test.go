@@ -96,7 +96,7 @@ func TestRunFilerCat(t *testing.T) {
 		{name: "remote file replaced by inline content", entry: remoteOnly, cached: sameSize, want: "abcdef"},
 		{name: "address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true},
 		{name: "https url", entry: inline(3), want: "abc", scheme: "HTTPS"},
-		{name: "user info before an address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true, userinfo: "user@"},
+		{name: "user info before an address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true, userinfo: "user:pw@"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var listener net.Listener
@@ -131,7 +131,7 @@ func TestRunFilerCat(t *testing.T) {
 }
 
 func TestRunFilerCatRefusesMalformedAddress(t *testing.T) {
-	for _, address := range []string{"127.0.0.1:abc", "127.0.0.1:8888.abc", "127.0.0.1:abc.18888", "127.0.0.1:.18888", "127.0.0.1:8888.0"} {
+	for _, address := range []string{"127.0.0.1:abc", "127.0.0.1:8888.abc", "127.0.0.1:abc.18888", "127.0.0.1:.18888", "127.0.0.1:8888.0", "127.0.0.1:99999.18888"} {
 		t.Run(address, func(t *testing.T) {
 			output := filepath.Join(t.TempDir(), "out")
 			require.NoError(t, os.WriteFile(output, []byte("kept"), 0644))
@@ -144,5 +144,23 @@ func TestRunFilerCatRefusesMalformedAddress(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "kept", string(got))
 		})
+	}
+}
+
+func TestCutGrpcPort(t *testing.T) {
+	for _, tc := range []struct {
+		url, want string
+		grpcPort  int
+	}{
+		{"http://filer:8888.18888/d/f", "http://filer:8888/d/f", 18888},
+		{"http://user:pw@filer:8888.18888/d/f?x=1", "http://user:pw@filer:8888/d/f?x=1", 18888},
+		{"http://[::1]:8888.18888/d/f", "http://[::1]:8888/d/f", 18888},
+		{"http://user:pw@filer.00123/d/f", "http://user:pw@filer.00123/d/f", 0},
+		{"http://10.0.0.5/d/f", "http://10.0.0.5/d/f", 0},
+		{"http://10.0.0.5:8888/d.18888/f", "http://10.0.0.5:8888/d.18888/f", 0},
+	} {
+		got, grpcPort := cutGrpcPort(tc.url)
+		require.Equal(t, tc.want, got, tc.url)
+		require.Equal(t, tc.grpcPort, grpcPort, tc.url)
 	}
 }
