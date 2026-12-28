@@ -117,6 +117,45 @@ func TestSameFileRejectsAReplacement(t *testing.T) {
 	}
 }
 
+// A lookup that found the file through the index does not take back a retained
+// path that a rename moved meanwhile.
+func TestRememberForgottenKeepsANewerPath(t *testing.T) {
+	table := NewInodeToPath("/", 0)
+	table.RetainForgotten(nfsExportForgottenInodes)
+	inode := table.Lookup("/old", 1, false, false, 0, true)
+	table.Forget(inode, 1, nil, nil)
+	if !table.MoveForgotten("/old", "/renamed", inode) {
+		t.Fatal("test setup: rename did not move the retained path")
+	}
+
+	table.RememberForgotten(inode, "/indexed", "/old")
+	if path, _ := table.GetForgottenPath(inode); path != "/renamed" {
+		t.Fatalf("retained path %q, want /renamed", path)
+	}
+	table.RememberForgotten(inode, "/indexed", "/renamed")
+	if path, _ := table.GetForgottenPath(inode); path != "/indexed" {
+		t.Fatalf("retained path %q, want /indexed", path)
+	}
+	if !table.LookupHandle("/indexed", inode, false) {
+		t.Fatal("LookupHandle refused the path the index gave")
+	}
+}
+
+// The retained path stays when the table maps the indexed name to another
+// inode, so the refused handle keeps the name a later lookup can try.
+func TestRememberForgottenLeavesALiveName(t *testing.T) {
+	table := NewInodeToPath("/", 0)
+	table.RetainForgotten(nfsExportForgottenInodes)
+	inode := table.Lookup("/old", 1, false, false, 0, true)
+	table.Forget(inode, 1, nil, nil)
+	table.Lookup("/indexed", 2, false, false, inode+100, true)
+
+	table.RememberForgotten(inode, "/indexed", "/old")
+	if path, _ := table.GetForgottenPath(inode); path != "/old" {
+		t.Fatalf("retained path %q, want /old", path)
+	}
+}
+
 func TestLookupHandleLeavesAnotherInodesPath(t *testing.T) {
 	table := NewInodeToPath("/", 0)
 	table.RetainForgotten(nfsExportForgottenInodes)

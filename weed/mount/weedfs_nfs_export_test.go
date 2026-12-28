@@ -284,7 +284,7 @@ func TestResolveDotNameFromRecordOfEarlierMount(t *testing.T) {
 	if status != fuse.OK || path != file || gotInode != inode {
 		t.Fatalf("resolveDotName(.) = %q, %d, %v; want %q, %d, OK", path, gotInode, status, file, inode)
 	}
-	wfs.inodeToPath.RememberForgotten(inode, file)
+	wfs.inodeToPath.RememberForgotten(inode, file, "")
 	if !wfs.inodeToPath.LookupHandle(file, inode, false) {
 		t.Fatalf("LookupHandle refused the recorded path")
 	}
