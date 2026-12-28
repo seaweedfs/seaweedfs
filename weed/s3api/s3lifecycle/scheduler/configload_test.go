@@ -209,6 +209,11 @@ func TestLoadCompileInputs_ObjectLockNoncurrentRulesAreWalked(t *testing.T) {
 			BucketLifecycleConfigurationXMLKey:   []byte(xml),
 			s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled),
 		}),
+		bucketEntry("legacy", map[string][]byte{
+			BucketLifecycleConfigurationXMLKey:   []byte(xml),
+			s3_constants.ExtVersioningKey:        []byte("Enabled"),
+			s3_constants.ExtObjectLockEnabledKey: []byte("true"),
+		}),
 		bucketEntry("plain", map[string][]byte{
 			BucketLifecycleConfigurationXMLKey: []byte(xml),
 			s3_constants.ExtVersioningKey:      []byte("Enabled"),
@@ -219,11 +224,17 @@ func TestLoadCompileInputs_ObjectLockNoncurrentRulesAreWalked(t *testing.T) {
 	snap := engine.New().Compile(inputs, engine.CompileOptions{PriorStates: AllActivePriorStates(inputs)})
 
 	replay, walk := snap.RulesForShard(0, 30*s3lifecycle.DaysToDuration(1))
-	require.Len(t, replay.AllActions(), 4)
+	require.Len(t, replay.AllActions(), 6)
 	require.NotNil(t, walk)
-	require.Len(t, walk.AllActions(), 1)
-	assert.Equal(t, "locked", walk.AllActions()[0].Bucket)
-	assert.Equal(t, s3lifecycle.ActionKindNoncurrentDays, walk.AllActions()[0].Key.ActionKind)
+	require.Len(t, walk.AllActions(), 2)
+	walked := map[string]s3lifecycle.ActionKind{}
+	for _, a := range walk.AllActions() {
+		walked[a.Bucket] = a.Key.ActionKind
+	}
+	assert.Equal(t, map[string]s3lifecycle.ActionKind{
+		"locked": s3lifecycle.ActionKindNoncurrentDays,
+		"legacy": s3lifecycle.ActionKindNoncurrentDays,
+	}, walked)
 }
 
 func TestLoadCompileInputs_MalformedXMLBecomesParseError(t *testing.T) {

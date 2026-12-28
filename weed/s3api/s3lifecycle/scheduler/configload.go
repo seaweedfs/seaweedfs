@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 )
@@ -67,7 +68,7 @@ func LoadCompileInputs(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 				Bucket:     entry.Name,
 				Rules:      rules,
 				Versioned:  IsBucketVersioned(entry),
-				ObjectLock: string(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == s3_constants.ObjectLockEnabled,
+				ObjectLock: s3_objectlock.IsObjectLockEnabled(entry),
 			})
 			return nil
 		}, startFrom, false, pageSize)
