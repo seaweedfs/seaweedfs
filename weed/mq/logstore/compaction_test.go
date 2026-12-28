@@ -553,7 +553,7 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 	record := &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: item}}
 	fields := []*schema_pb.Field{
 		{Name: "name", Type: schema.TypeString}, {Name: "age", Type: schema.TypeInt32},
-		{Name: "tags", Type: list(schema.TypeString)}, {Name: "addr", Type: record},
+		{Name: "tags", Type: list(schema.TypeString)}, {Name: "addr", Type: record}, {Name: "at", Type: schema.TypeTimestamp},
 	}
 
 	str := func(v string) *schema_pb.Value {
@@ -573,6 +573,8 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 	unknown(extraValue)
 	onlyUnknown := &schema_pb.Value{}
 	unknown(onlyUnknown)
+	stamp := &schema_pb.TimestampValue{TimestampMicros: 1, IsUtc: true}
+	unknown(stamp)
 	nested := rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c"))})
 	unknown(nested.GetRecordValue())
 	keyRecord, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"id": id}})
@@ -597,6 +599,8 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 		{"a null in a list", nil, map[string]*schema_pb.Value{"tags": values(&schema_pb.Value{}, str("x"))}, false},
 		{"unknown bytes in a value", nil, map[string]*schema_pb.Value{"name": extraValue}, false},
 		{"a value of unknown bytes alone", nil, map[string]*schema_pb.Value{"age": onlyUnknown}, false},
+		{"a timestamp", nil, map[string]*schema_pb.Value{"at": {Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 1, IsUtc: true}}}}, true},
+		{"unknown bytes in a timestamp", nil, map[string]*schema_pb.Value{"at": {Kind: &schema_pb.Value_TimestampValue{TimestampValue: stamp}}}, false},
 		{"unknown bytes in a nested record", nil, map[string]*schema_pb.Value{"addr": nested}, false},
 		{"the key's fields", keyRecord, map[string]*schema_pb.Value{"key_id": id}, true},
 		{"a key_ field beside a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"key_id": id}, false},

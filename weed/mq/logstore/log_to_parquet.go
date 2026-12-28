@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const (
@@ -247,7 +248,13 @@ func hasColumns(fieldType *schema_pb.Type, value *schema_pb.Value) bool {
 		}
 		return len(list.GetValues()) > 0 && len(list.ProtoReflect().GetUnknown()) == 0
 	}
-	return true
+	// a timestamp, date, time or decimal is written without its own unknown bytes
+	kept := true
+	value.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		kept = field.Message() == nil || len(v.Message().GetUnknown()) == 0
+		return kept
+	})
+	return kept
 }
 
 // groupFilesBySize also keeps files that record no offsets apart from those that do,
