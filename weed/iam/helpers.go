@@ -40,6 +40,14 @@ func NewAccessKeyNeverUsed() iam.AccessKeyLastUsed {
 	return iam.AccessKeyLastUsed{ServiceName: &notApplicable, Region: &notApplicable}
 }
 
+// NewGroup builds an iam.Group for IAM API responses. terraform keeps the Arn
+// and Path it reads, and plans a change while they are missing.
+func NewGroup(groupName string) iam.Group {
+	arn := fmt.Sprintf("arn:aws:iam::%s:group/%s", DefaultAccountID, groupName)
+	path := "/"
+	return iam.Group{GroupName: &groupName, Arn: &arn, Path: &path}
+}
+
 // GenerateRandomString generates a cryptographically secure random string.
 // Uses crypto/rand for security-sensitive credential generation.
 func GenerateRandomString(length int, charset string) (string, error) {

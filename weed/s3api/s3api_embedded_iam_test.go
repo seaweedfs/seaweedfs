@@ -851,6 +851,30 @@ func TestEmbeddedIamListUserPolicies(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rr3.Code)
 }
 
+// terraform reads a group's Arn and Path and keeps them.
+func TestEmbeddedIamGroupsHaveAnArnAndPath(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "u"}}}
+	created, iamErr := api.CreateGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	require.Nil(t, iamErr)
+	s3cfg.Groups[0].Members = []string{"u"}
+	got, iamErr := api.GetGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	require.Nil(t, iamErr)
+	forUser, iamErr := api.ListGroupsForUser(s3cfg, url.Values{"UserName": {"u"}})
+	require.Nil(t, iamErr)
+
+	for name, group := range map[string]*iam.Group{
+		"CreateGroup":       &created.CreateGroupResult.Group,
+		"GetGroup":          &got.GetGroupResult.Group,
+		"ListGroups":        api.ListGroups(s3cfg, url.Values{}).ListGroupsResult.Groups[0],
+		"ListGroupsForUser": forUser.ListGroupsForUserResult.Groups[0],
+	} {
+		assert.Equal(t, "g", aws.StringValue(group.GroupName), name)
+		assert.Equal(t, "arn:aws:iam::000000000000:group/g", aws.StringValue(group.Arn), name)
+		assert.Equal(t, "/", aws.StringValue(group.Path), name)
+	}
+}
+
 // TestEmbeddedIamGroupInlinePolicies_CRUD exercises the Put/Get/List/Delete
 // round-trip for group inline policies and verifies that an unknown policy
 // surfaces as NoSuchEntity (not the legacy NotImplemented).
