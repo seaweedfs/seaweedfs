@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -280,4 +281,22 @@ func TestDeleteMarkerLeavesTheObjectWithoutTheSlash(t *testing.T) {
 			require.Zero(t, owner.deletes)
 		})
 	}
+}
+
+// A bucket that never had versioning holds no history: keys under
+// "dir/.versions/" are objects, which deleting "dir/" leaves in place.
+func TestDeleteMarkerKeepsKeysUnderVersionsOfUnversionedBucket(t *testing.T) {
+	fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/dir":                 {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
+		"/buckets/b/dir/.versions":       {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		"/buckets/b/dir/.versions/photo": {Name: "photo", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}},
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, fake))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/dir/", nil)
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "dir/", nil))
+	require.Contains(t, fake.entries, "/buckets/b/dir/.versions/photo")
+	require.False(t, fake.entries["/buckets/b/dir"].IsDirectoryKeyObject(), "dir/ is demoted")
 }
