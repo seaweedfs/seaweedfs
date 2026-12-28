@@ -348,6 +348,18 @@ func AssignProofClaims(token EncodedJwt) (*SeaweedAssignClaims, bool) {
 	return claims, true
 }
 
+func readSecurityFile(configFile string) (*viper.Viper, error) {
+	v := viper.New()
+	v.SetConfigFile(configFile)
+	v.AutomaticEnv()
+	v.SetEnvPrefix("weed")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	if err := v.ReadInConfig(); err != nil {
+		return nil, fmt.Errorf("failed to read security config %s: %v", configFile, err)
+	}
+	return v, nil
+}
+
 // FilerJwtProvider signs the credential a filer's HTTP API expects. A nil
 // provider means the process-wide jwt.filer_signing configuration applies.
 type FilerJwtProvider func(isWrite bool) EncodedJwt
@@ -359,13 +371,9 @@ type FilerJwtProvider func(isWrite bool) EncodedJwt
 // only one access level falls back to the process-wide key for the other.
 // A key too short for GODEBUG=fips140=only is an error.
 func LoadFilerJwtFromFile(configFile string) (FilerJwtProvider, error) {
-	v := viper.New()
-	v.SetConfigFile(configFile)
-	v.AutomaticEnv()
-	v.SetEnvPrefix("weed")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	if err := v.ReadInConfig(); err != nil {
-		return nil, fmt.Errorf("failed to read security config %s: %v", configFile, err)
+	v, err := readSecurityFile(configFile)
+	if err != nil {
+		return nil, err
 	}
 
 	signingKey := SigningKey(v.GetString("jwt.filer_signing.key"))
