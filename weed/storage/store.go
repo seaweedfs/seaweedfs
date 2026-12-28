@@ -691,11 +691,11 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			curMaxFileKey, volumeMessage := v.ToVolumeInformationMessage(scratchMessage)
-			if volumeMessage == nil {
-				continue
-			}
 			if maxFileKey < curMaxFileKey {
 				maxFileKey = curMaxFileKey
+			}
+			if volumeMessage == nil {
+				continue
 			}
 
 			ioErr, ioCount, quarantined := v.getIoErrorState()

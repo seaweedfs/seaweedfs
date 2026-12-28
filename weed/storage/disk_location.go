@@ -783,8 +783,8 @@ func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSiz
 			continue
 		}
 		if volumeSizeLimit > 0 {
-			// not FileStat, which waits for a write in progress
-			if status, _ := v.collectStatus(); uint64(status.datFileSize) >= volumeSizeLimit {
+			// without waiting for a write in progress; a volume not read yet counts
+			if status, ok := v.peekStatus(); ok && uint64(status.datFileSize) >= volumeSizeLimit {
 				continue
 			}
 		}

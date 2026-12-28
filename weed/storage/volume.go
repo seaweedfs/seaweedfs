@@ -62,6 +62,7 @@ type Volume struct {
 	commitFootprint uint64
 	known           *statusSnapshot
 	knownAt         time.Time
+	maxFileKeyRead  types.NeedleId // of the last status read, also when that was dropped
 	refreshing      atomic.Bool
 	refreshAsked    atomic.Uint64
 
@@ -552,6 +553,21 @@ func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
 	return snap.status, ok
 }
 
+// peekStatus is collectStatus without any wait: ok is false for a volume that a
+// write holds and whose status was not read yet.
+func (v *Volume) peekStatus() (status volumeStatus, ok bool) {
+	if v.dataFileAccessLock.TryRLock() {
+		snap, ok := v.readSnapshot()
+		return snap.status, ok
+	}
+	v.statusLock.Lock()
+	defer v.statusLock.Unlock()
+	if v.known == nil {
+		return status, false
+	}
+	return v.known.status, true
+}
+
 // statusSnapshot is the status and disk footprint of a volume, read together
 // from the live volume at readAt.
 type statusSnapshot struct {
@@ -663,6 +679,7 @@ func (v *Volume) readSnapshot() (snap statusSnapshot, ok bool) {
 	if ok {
 		known := snap
 		v.known = &known
+		v.maxFileKeyRead = known.status.maxFileKey
 	}
 	return snap, ok
 }
@@ -763,14 +780,18 @@ func (v *Volume) dataFileMissing() (missing, settled bool) {
 
 // ToVolumeInformationMessage fills into with what the master is told about this
 // volume, allocating a message when into is nil. A heartbeat that keeps only
-// the volumes it reports fills the same message for all the rest.
+// the volumes it reports fills the same message for all the rest. Without a
+// message it still returns the largest needle id known, since the master goes on
+// from there with new ones.
 func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMessage) (types.NeedleId, *master_pb.VolumeInformationMessage) {
 
 	status, ok := v.collectStatus()
 
 	if !ok {
 		glog.Warningf("Volume %d: closed, or held by a write for over %v - not reporting to master", v.Id, firstStatusWait)
-		return 0, nil
+		v.statusLock.Lock()
+		defer v.statusLock.Unlock()
+		return v.maxFileKeyRead, nil
 	}
 
 	// Detect phantom volumes: the .dat was unlinked from disk but is still held

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -25,6 +26,7 @@ func TestVidStampDoesNotWaitForADiskThatHangs(t *testing.T) {
 		NeedleMapInMemory, []types.DiskType{types.HardDriveType, types.HardDriveType}, nil, 3,
 		stats.DefaultDiskIOProbeConfig())
 	defer store.Close()
+	store.UpdateLastSeenTopologyId("cluster-a")
 
 	// opening a pipe for writing waits for a reader
 	pipe := filepath.Join(hanging, vidStampFileName+".tmp")
@@ -34,9 +36,13 @@ func TestVidStampDoesNotWaitForADiskThatHangs(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		store.UpdateLastSeenTopologyId("cluster-b")
+		store.UpdateLastSeenTopologyId("cluster-a")
+		if !store.vidStampDirty.Load() {
+			t.Error("the stamp that hangs may still replace the one written before it")
+		}
 		store.UpdateMaxVolumeIdSeen(42)
 		store.UpdateMaxVolumeIdSeen(43)
-		store.UpdateLastSeenTopologyId("cluster-a")
 	}()
 	select {
 	case <-done:
@@ -82,43 +88,43 @@ func TestFirstReportLeavesOutAVolumeWhoseWriteHangs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reported := func(within time.Duration) []uint32 {
-		report := make(chan []uint32, 1)
-		go func() {
-			var vids []uint32
-			for _, v := range store.CollectHeartbeat().Volumes {
+	reported := func() (vids []uint32, maxFileKey uint64) {
+		report := make(chan *master_pb.Heartbeat, 1)
+		go func() { report <- store.CollectHeartbeat() }()
+		select {
+		case heartbeat := <-report:
+			for _, v := range heartbeat.Volumes {
 				vids = append(vids, v.Id)
 			}
 			slices.Sort(vids)
-			report <- vids
-		}()
-		select {
-		case vids := <-report:
-			return vids
-		case <-time.After(within):
+			return vids, heartbeat.MaxFileKey
+		case <-time.After(10 * time.Second):
 			t.Error("the report waits for the write that hangs")
-			return nil
+			return nil, 0
 		}
 	}
-	if vids := reported(10 * time.Second); !slices.Equal(vids, []uint32{1, 2, 3}) {
+	hanging, written := store.GetVolume(2), store.GetVolume(3)
+	if _, _, _, err := hanging.writeNeedle2(newRandomNeedle(77), true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if vids, _ := reported(); !slices.Equal(vids, []uint32{1, 2, 3}) {
 		t.Fatalf("reported %v, want all three", vids)
 	}
 
-	hanging, written := store.GetVolume(2), store.GetVolume(3)
 	hanging.dataFileAccessLock.Lock()
 	store.ResetVolumeReporting()
 	for written.refreshing.Load() {
 		time.Sleep(time.Millisecond)
 	}
 	written.dataFileAccessLock.Lock()
-	if vids := reported(10 * time.Second); !slices.Equal(vids, []uint32{1, 3}) {
-		t.Errorf("first report: %v, want 1 and 3", vids)
+	if vids, maxFileKey := reported(); !slices.Equal(vids, []uint32{1, 3}) || maxFileKey != 77 {
+		t.Errorf("first report: %v and needle ids up to %d, want 1 and 3, up to 77", vids, maxFileKey)
 	}
 	written.dataFileAccessLock.Unlock()
 	hanging.dataFileAccessLock.Unlock()
 	for i := 0; ; i++ {
 		store.RequestFullVolumeList()
-		vids := reported(10 * time.Second)
+		vids, _ := reported()
 		if slices.Equal(vids, []uint32{1, 2, 3}) {
 			return
 		}
@@ -146,17 +152,21 @@ func TestAddVolumeDoesNotWaitForAWriteInProgress(t *testing.T) {
 
 	v := store.GetVolume(1)
 	v.dataFileAccessLock.Lock()
-	added := make(chan error, 1)
-	go func() { added <- add(2) }()
-	select {
-	case err := <-added:
-		if err != nil {
-			t.Error(err)
+	defer v.dataFileAccessLock.Unlock()
+	for i, status := range []string{"known", "not known"} {
+		if status == "not known" {
+			v.forgetStatus()
 		}
-		v.dataFileAccessLock.Unlock()
-	case <-time.After(10 * time.Second):
-		t.Error("volume 2 waits for a write to volume 1")
-		v.dataFileAccessLock.Unlock()
-		<-added
+		vid := needle.VolumeId(2 + i)
+		added := make(chan error, 1)
+		go func() { added <- add(vid) }()
+		select {
+		case err := <-added:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("volume %d waits for a write to volume 1, whose status is %s", vid, status)
+		}
 	}
 }

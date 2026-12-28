@@ -112,16 +112,18 @@ func (s *Store) saveVidStamps() {
 	missing, writing := false, 0
 	written := make(chan bool, len(s.Locations))
 	for _, location := range s.Locations {
+		if location.vidStampWriting.Load() {
+			// The last one is not done, and will take the place of what is there.
+			missing = true
+			continue
+		}
 		// The stamp lives on the data directory, which stays writable when
 		// only IdxDirectory is read-only.
 		if location.vidStamp.Load() == string(stamp) || util.IsReadOnlyMount(location.Directory) {
 			continue
 		}
-		if !location.vidStampWriting.CompareAndSwap(false, true) {
-			missing = true // it has not finished the last one
-			continue
-		}
 		writing++
+		location.vidStampWriting.Store(true)
 		go func() {
 			err := writeVidStamp(location.Directory, stamp)
 			if err != nil {
