@@ -54,6 +54,11 @@ func ParseConfluentEnvelope(data []byte) (*ConfluentEnvelope, bool) {
 	// Extract schema ID (big-endian uint32)
 	schemaID := binary.BigEndian.Uint32(data[1:5])
 
+	// Registries assign IDs from 1, so a zero ID is no frame: a Kafka LongSerializer value, say
+	if schemaID == 0 {
+		return nil, false
+	}
+
 	envelope := &ConfluentEnvelope{
 		Format:        FormatAvro, // Default assumption; will be refined by schema registry lookup
 		SchemaID:      schemaID,

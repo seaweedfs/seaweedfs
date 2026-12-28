@@ -3522,7 +3522,6 @@ fn encode_image(img: &image::DynamicImage, ext: &str) -> Option<Vec<u8>> {
 struct UploadResult {
     #[serde(skip_serializing_if = "String::is_empty")]
     name: String,
-    #[serde(skip_serializing_if = "is_zero_u32")]
     size: u32,
     #[serde(rename = "eTag", skip_serializing_if = "String::is_empty")]
     etag: String,
@@ -3530,10 +3529,6 @@ struct UploadResult {
     mime: String,
     #[serde(rename = "contentMd5", skip_serializing_if = "Option::is_none")]
     content_md5: Option<String>,
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
 }
 
 /// Bounds how long a client write waits for upload budget, whatever
@@ -6408,6 +6403,21 @@ async fn read_remote_chunk_needle(
             }
         };
         let mut req = state.http_client.get(&url);
+        // Signed per chunk for a peer that has jwt.signing.read set, as Go's
+        // tryHandleChunkedFile does; the caller's request was authorized for
+        // the manifest.
+        let token = {
+            let guard = state.guard.read().unwrap();
+            crate::security::gen_jwt(
+                &guard.read_signing_key,
+                guard.read_expires_after_sec,
+                &extract_file_id(&format!("/{fid}")),
+            )
+            .ok()
+        };
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
         let (origin, cap) = match how {
             RemoteRead::Whole { cap } => (0usize, cap as usize),
             RemoteRead::Range { lo, hi } => {
@@ -6913,6 +6923,21 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn upload_result_includes_zero_size() {
+        let result = UploadResult {
+            name: String::new(),
+            size: 0,
+            etag: "00000000".into(),
+            mime: String::new(),
+            content_md5: None,
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"size": 0, "eTag": "00000000"})
+        );
+    }
 
     #[test]
     fn test_resize_image_by_one_side_keeps_the_ratio() {
@@ -13190,6 +13215,7 @@ pub(crate) mod tests {
 
     struct PeerHit {
         range: Option<String>,
+        authorization: Option<String>,
     }
 
     async fn spawn_chunk_peer(
@@ -13207,8 +13233,13 @@ pub(crate) mod tests {
                         .get(header::RANGE)
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
+                    let authorization = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
                     hits.lock().unwrap().push(PeerHit {
                         range: range.clone(),
+                        authorization,
                     });
                     let mode = mode.lock().unwrap().clone();
                     match mode {
@@ -13302,6 +13333,49 @@ pub(crate) mod tests {
         s.master_url = master_url.clone();
         s.current_master_url = tokio::sync::RwLock::new(master_url);
         state
+    }
+
+    /// With a read signing key, a chunk held by a peer is asked for with a
+    /// token for that chunk.
+    #[tokio::test]
+    async fn test_chunk_manifest_remote_chunk_is_read_with_a_token() {
+        use crate::security::{SigningKey, gen_jwt};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mode = std::sync::Arc::new(std::sync::Mutex::new(PeerMode::Honor {
+            chunk: b"ABCDEFGH".to_vec(),
+        }));
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer, peer_handle) = spawn_chunk_peer(mode, hits.clone()).await;
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let key = SigningKey::from_string("read-key-of-the-cluster");
+        state.guard.write().unwrap().read_signing_key = key.clone();
+        let remote_fid = "9,0000000a12345678";
+        let path = put_manifest(
+            &state,
+            0x6e7a_0d04,
+            &format!(r#"{{"chunks":[{{"fid":"{remote_fid}","offset":0,"size":8}}]}}"#),
+        );
+
+        let token = gen_jwt(&key, 60, &path[1..]).unwrap();
+        let (status, _, body) =
+            send_read(&state, Method::GET, &format!("{path}?jwt={token}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ABCDEFGH");
+        let seen = hits.lock().unwrap().drain(..).collect::<Vec<_>>();
+        assert_eq!(seen.len(), 1);
+        let sent = seen[0]
+            .authorization
+            .as_deref()
+            .and_then(|v| v.strip_prefix("Bearer "));
+        state
+            .guard
+            .read()
+            .unwrap()
+            .check_jwt_for_file(sent, remote_fid, false)
+            .expect("the peer would accept the token");
+
+        peer_handle.abort();
     }
 
     /// Remote overlap is one bounded Range, indexed from `lo`. Local short

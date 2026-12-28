@@ -547,6 +547,11 @@ const (
 	RenameWhiteout  = 1 << 2
 )
 
+func (wfs *WFS) inDifferentBuckets(oldDir, newDir util.FullPath) bool {
+	root := wfs.option.FilerBucketsPath
+	return root != "" && filer.DetectBucket(root, oldDir) != filer.DetectBucket(root, newDir)
+}
+
 func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string, newName string) (code fuse.Status) {
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
@@ -670,6 +675,13 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldPath, oldEntry); wormEnforced {
 		return fuse.EPERM
+	}
+
+	// The filer refuses these. EXDEV has mv copy the file instead, which it
+	// should not do with a whole bucket.
+	isBucket := string(oldDir) == wfs.option.FilerBucketsPath && oldEntry.IsDirectory && !strings.HasPrefix(oldName, ".")
+	if !isBucket && wfs.inDifferentBuckets(oldDir, newDir) {
+		return fuse.Status(syscall.EXDEV)
 	}
 
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)

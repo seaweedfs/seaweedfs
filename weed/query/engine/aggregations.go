@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -314,14 +315,10 @@ func (comp *AggregationComputer) computeGlobalMin(spec AggregationSpec, dataSour
 			}
 
 			if liveLogMin != nil {
-				if globalMin == nil {
+				liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMin)
+				if globalMinValue == nil || comp.engine.compareValues(liveLogSchemaValue, globalMinValue) < 0 {
 					globalMin = liveLogMin
-				} else {
-					liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMin)
-					if liveLogSchemaValue != nil && comp.engine.compareValues(liveLogSchemaValue, globalMinValue) < 0 {
-						globalMin = liveLogMin
-						globalMinValue = liveLogSchemaValue
-					}
+					globalMinValue = liveLogSchemaValue
 				}
 			}
 		}
@@ -390,14 +387,10 @@ func (comp *AggregationComputer) computeGlobalMax(spec AggregationSpec, dataSour
 			}
 
 			if liveLogMax != nil {
-				if globalMax == nil {
+				liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMax)
+				if globalMaxValue == nil || comp.engine.compareValues(liveLogSchemaValue, globalMaxValue) > 0 {
 					globalMax = liveLogMax
-				} else {
-					liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMax)
-					if liveLogSchemaValue != nil && comp.engine.compareValues(liveLogSchemaValue, globalMaxValue) > 0 {
-						globalMax = liveLogMax
-						globalMaxValue = liveLogSchemaValue
-					}
+					globalMaxValue = liveLogSchemaValue
 				}
 			}
 		}
@@ -455,25 +448,17 @@ func (e *SQLEngine) executeAggregationQueryWithPlan(ctx context.Context, hybridS
 		}
 	}
 
-	// Extract time filters and validate that WHERE clause contains only time-based predicates
+	// Extract time filters to narrow the scan
 	startTimeNs, stopTimeNs := int64(0), int64(0)
-	onlyTimePredicates := true
 	if stmt.Where != nil {
-		startTimeNs, stopTimeNs, onlyTimePredicates = e.extractTimeFiltersWithValidation(stmt.Where.Expr)
+		startTimeNs, stopTimeNs = e.extractTimeFilters(stmt.Where.Expr)
 	}
 
-	// FAST PATH WITH TIME-BASED OPTIMIZATION:
-	// Allow fast path only for queries without WHERE clause or with time-only WHERE clauses
-	// This prevents incorrect results when non-time predicates are present
-	canAttemptFastPath := stmt.Where == nil || onlyTimePredicates
-
-	if canAttemptFastPath {
+	// The fast path answers from parquet statistics and log row counts, which cover whole files,
+	// so it cannot apply a WHERE clause, not even one on time only
+	if stmt.Where == nil {
 		if isDebugMode(ctx) {
-			if stmt.Where == nil {
-				fmt.Printf("\nFast path optimization attempt (no WHERE clause)...\n")
-			} else {
-				fmt.Printf("\nFast path optimization attempt (time-only WHERE clause)...\n")
-			}
+			fmt.Printf("\nFast path optimization attempt (no WHERE clause)...\n")
 		}
 		fastResult, canOptimize := e.tryFastParquetAggregationWithPlan(ctx, hybridScanner, aggregations, plan, startTimeNs, stopTimeNs, stmt)
 		if canOptimize {
@@ -488,7 +473,7 @@ func (e *SQLEngine) executeAggregationQueryWithPlan(ctx context.Context, hybridS
 		}
 	} else {
 		if isDebugMode(ctx) {
-			fmt.Printf("Fast path not applicable due to complex WHERE clause\n")
+			fmt.Printf("Fast path not applicable with a WHERE clause\n")
 		}
 	}
 
@@ -692,6 +677,13 @@ func (e *SQLEngine) tryFastParquetAggregationWithPlan(ctx context.Context, hybri
 	// Step 2: Collect data sources with time filtering for parquet file optimization
 	dataSources, err := optimizer.CollectDataSourcesWithTimeFilter(ctx, hybridScanner, startTimeNs, stopTimeNs)
 	if err != nil {
+		return nil, false
+	}
+
+	// MIN and MAX are read from files only, which miss the rows a broker has not flushed
+	if dataSources.BrokerUnflushedCount > 0 && slices.ContainsFunc(aggregations, func(spec AggregationSpec) bool {
+		return spec.Function == FuncMIN || spec.Function == FuncMAX
+	}) {
 		return nil, false
 	}
 
