@@ -448,6 +448,21 @@ func TestTierMoveFailsWhenEveryTargetIsInMaintenance(t *testing.T) {
 	require.ErrorContains(t, err, "is in maintenance mode")
 }
 
+// doVolumeTierMove takes the first destination in this order with a free slot.
+func TestTierMoveDestinationIsNotAServerInMaintenance(t *testing.T) {
+	maintenance, other := coldNode("a", 90), coldNode("b", 5)
+	maintenance.Maintenance = true
+	cold := types.ToDiskType("cold")
+	locations := []location{newLocation("dc1", "r1", maintenance), newLocation("dc1", "r1", other)}
+
+	keepDataNodesSorted(locations, cold)
+	fn := capacityByFreeVolumeCount(cold)
+	i := slices.IndexFunc(locations, func(l location) bool { return fn(l.dataNode) > 0 })
+	require.NotEqual(t, -1, i)
+	assert.Equal(t, "b", locations[i].dataNode.Id)
+	assert.Zero(t, fn(maintenance))
+}
+
 func TestTierMoveExtraReplicaLeavesRoomForTheLastCopy(t *testing.T) {
 	rp, err := super_block.NewReplicaPlacementFromString("111")
 	require.NoError(t, err)
