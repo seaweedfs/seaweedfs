@@ -90,6 +90,9 @@ type Topology struct {
 	lastLeaderChangeTime     time.Time
 	hadVolumesAtLeaderChange bool
 	lastLeaderChangeTimeLock sync.RWMutex
+	// lastServerLeft is when a volume server was last unregistered, in Unix
+	// nanoseconds.
+	lastServerLeft atomic.Int64
 
 	// warmupLock guards what the warm-up has heard since the last leader
 	// change: each volume server's reports, and the servers it waits for, nil
@@ -634,6 +637,18 @@ func (t *Topology) InWarmupWindow() bool {
 		return false
 	}
 	return time.Since(lastChange) < t.WarmupDuration()
+}
+
+// serverRestartGrace is how long a volume server that is gone counts as
+// restarting. One with many volumes takes minutes to load them.
+const serverRestartGrace = 5 * time.Minute
+
+// MayMissServers reports whether a volume server may be about to register: one
+// left within serverRestartGrace, or this master became the leader within it
+// and does not know of a server that was away then.
+func (t *Topology) MayMissServers() bool {
+	return time.Since(time.Unix(0, t.lastServerLeft.Load())) < serverRestartGrace ||
+		time.Since(t.GetLastLeaderChangeTime()) < serverRestartGrace
 }
 
 // RemainingWarmupWindow returns how much of the warm-up window is left, or 0

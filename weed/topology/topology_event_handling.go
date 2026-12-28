@@ -117,6 +117,7 @@ func (t *Topology) UnRegisterDataNode(dn *DataNode) {
 	// server's report while they are being removed nor on a report through
 	// this node from a quick reconnect, whose volumes they take along.
 	t.retireFromWarmup(dn)
+	t.lastServerLeft.Store(time.Now().UnixNano())
 	dn.IsTerminating = true
 	volumes := dn.GetVolumes()
 	for _, v := range volumes {

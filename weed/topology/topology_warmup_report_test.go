@@ -162,3 +162,20 @@ func TestWarmupEndedEarlyStaysInItsWindow(t *testing.T) {
 	require.True(t, topo.InWarmupWindow())
 	require.Positive(t, topo.RemainingWarmupWindow())
 }
+
+// A volume server that left may be restarting, and so may one that a new leader
+// never heard of, but only for as long as a restart takes.
+func TestMayMissServersForAsLongAsARestartTakes(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 1<<20, 5, false)
+	require.False(t, topo.MayMissServers())
+
+	topo.UnRegisterDataNode(reporter(t, topo, "10.0.0.1:8080"))
+	require.True(t, topo.MayMissServers())
+	topo.lastServerLeft.Store(time.Now().Add(-serverRestartGrace).UnixNano())
+	require.False(t, topo.MayMissServers())
+
+	topo.SetLastLeaderChangeTime(time.Now())
+	require.True(t, topo.MayMissServers())
+	topo.SetLastLeaderChangeTime(time.Now().Add(-serverRestartGrace))
+	require.False(t, topo.MayMissServers())
+}

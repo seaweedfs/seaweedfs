@@ -119,6 +119,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 		repickedAfterGrow    bool
 		recheckedBlocker     bool
 		unservedLayoutLogged bool
+		full                 error // see fullDespiteFreeSlots
 	)
 
 	for time.Now().Sub(startTime) < maxTimeout {
@@ -217,7 +218,12 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					// client off a volume that just landed.
 					if initiatedGrow && !repickedAfterGrow {
 						repickedAfterGrow = true
+						full = ms.fullDespiteFreeSlots(vl, option)
 						continue
+					}
+					if full != nil {
+						glog.V(0).Infof("assign %v %v: %v", req, option.String(), full)
+						return nil, full
 					}
 					return nil, status.Errorf(codes.ResourceExhausted, "no writable volumes for %s, volume growth in progress", option.String())
 				}
@@ -288,6 +294,20 @@ func (ms *MasterServer) warmingUpOr(err error) error {
 		return warmingUpError(remaining)
 	}
 	return err
+}
+
+// fullDespiteFreeSlots returns why no volume can grow although slots are free:
+// none is where the copies of a volume may go, as with all of them on one rack
+// for "010". For an assign whose growth has just failed that is a full cluster,
+// and a client told to retry would do so until its deadline. The assign picks
+// once more before it says so, for a volume that another growth made meanwhile.
+// Nil if a retry may succeed: a volume waits for a missing copy, or a volume
+// server may be restarting.
+func (ms *MasterServer) fullDespiteFreeSlots(vl *topology.VolumeLayout, option *topology.VolumeGrowOption) error {
+	if ms.Topo.MayMissServers() || vl.CountVolumesMissingCopies(option) > 0 {
+		return nil
+	}
+	return ms.Topo.GrowthBlocker(option)
 }
 
 // waitingForCopyMessage refuses an assign that found no writable volume and

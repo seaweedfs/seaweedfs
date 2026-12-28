@@ -15,7 +15,9 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
@@ -529,6 +531,111 @@ func TestAssignFailsFastWhenFullVolumesMissACopy(t *testing.T) {
 			assert.Equal(t, http.StatusNotAcceptable, w.Code, w.Body.String())
 		})
 	}
+}
+
+func (c *fullSlotCluster) option(t *testing.T) *topology.VolumeGrowOption {
+	rp, err := super_block.NewReplicaPlacementFromString("010")
+	require.NoError(t, err)
+	return &topology.VolumeGrowOption{Collection: "c", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+}
+
+// failGrowth ends every growth that is requested without a volume, as one does
+// that finds no place.
+func (c *fullSlotCluster) failGrowth(t *testing.T) *topology.VolumeLayout {
+	vl := c.ms.Topo.GetVolumeLayout("c", c.option(t).ReplicaPlacement, needle.EMPTY_TTL, types.ToDiskType(""))
+	go func() {
+		for range c.ms.volumeGrowthRequestChan {
+			vl.DoneGrowRequest()
+		}
+	}()
+	t.Cleanup(func() { close(c.ms.volumeGrowthRequestChan) })
+	return vl
+}
+
+func (c *fullSlotCluster) httpAssign(params string) (int, string) {
+	w := httptest.NewRecorder()
+	c.ms.dirAssignHandler(w, httptest.NewRequest(http.MethodGet, "/dir/assign?collection=c&replication=010"+params, nil))
+	return w.Code, w.Body.String()
+}
+
+// assertRetryable expects gRPC and HTTP to ask for a retry, with message.
+func (c *fullSlotCluster) assertRetryable(t *testing.T, message string) {
+	t.Helper()
+	_, elapsed, err := c.assign("", "")
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), err)
+	assert.ErrorContains(t, err, message)
+	assert.Less(t, elapsed, 2*time.Second)
+	code, body := c.httpAssign("")
+	assert.Equal(t, http.StatusServiceUnavailable, code, body)
+	assert.Contains(t, body, message)
+}
+
+// Free slots are no room where the copies of a volume may not go: with all of
+// them on one rack a "010" volume, whose copies go to two, finds no place. That
+// is a full cluster, and Assign says so. Asked to retry for a growth that
+// cannot succeed, a client held its write until its own deadline.
+func TestAssignFailsFastWhenFreeSlotsCannotHoldTheCopies(t *testing.T) {
+	c := newFullSlotCluster(t,
+		&master_pb.VolumeInformationMessage{Id: 1, Size: assignTestVolumeSizeLimit},
+		&master_pb.VolumeInformationMessage{Id: 2, Size: 1 << 20, ReadOnly: true},
+	)
+	vl := c.failGrowth(t)
+	c.nodes[0].AdjustMaxVolumeCounts(map[string]uint32{"": 10})
+	require.Positive(t, c.ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{}))
+
+	resp, elapsed, err := c.assign("", "")
+	require.Error(t, err)
+	require.Nil(t, resp)
+	assert.NotEqual(t, codes.ResourceExhausted, status.Code(err), err.Error())
+	assert.True(t, operation.IsStorageFullError(err), err.Error())
+	assert.Contains(t, err.Error(), "1 racks with room, needs 2")
+	assert.Less(t, elapsed, 2*time.Second)
+	httpCode, body := c.httpAssign("")
+	assert.Equal(t, http.StatusNotAcceptable, httpCode, body)
+
+	// The growth of another client may be about to deliver a volume.
+	require.True(t, vl.AddGrowRequestIfAbsent())
+	c.assertRetryable(t, "volume growth in progress")
+	vl.DoneGrowRequest()
+
+	// With room on a second rack the next growth may succeed.
+	c.nodes[1].AdjustMaxVolumeCounts(map[string]uint32{"": 10})
+	c.assertRetryable(t, "volume growth in progress")
+}
+
+// Free slots where the copies may not go, while a volume with room only lacks a
+// copy: with it the volume takes writes again, so clients retry.
+func TestAssignShedsRetryablyWhileAVolumeLacksACopyAndGrowthHasNoPlace(t *testing.T) {
+	c := newFullSlotCluster(t,
+		&master_pb.VolumeInformationMessage{Id: 1, Size: 1 << 20},
+		&master_pb.VolumeInformationMessage{Id: 2, Size: assignTestVolumeSizeLimit},
+	)
+	c.failGrowth(t)
+	c.nodes[0].AdjustMaxVolumeCounts(map[string]uint32{"": 10})
+	other := proto.Clone(c.volumes[1]).(*master_pb.VolumeInformationMessage)
+	other.Id = 3
+	c.ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{c.volumes[1], other}, c.nodes[1])
+	require.Error(t, c.ms.Topo.GrowthBlocker(c.option(t)))
+
+	c.assertRetryable(t, "volume growth in progress")
+
+	c.ms.Topo.SyncDataNodeRegistration(c.volumes, c.nodes[1])
+	resp, _, err := c.assign("", "")
+	require.NoError(t, err)
+	assert.NotEmpty(t, resp.Fid)
+}
+
+// Free slots where the copies may not go, shortly after a volume server left
+// that had free slots elsewhere: it may be restarting, so clients retry.
+func TestAssignShedsRetryablyWhileAServerMayBeRestarting(t *testing.T) {
+	c := newFullSlotCluster(t, &master_pb.VolumeInformationMessage{Id: 1, Size: assignTestVolumeSizeLimit})
+	c.failGrowth(t)
+	c.nodes[0].AdjustMaxVolumeCounts(map[string]uint32{"": 10})
+	c.ms.Topo.UnRegisterDataNode(c.ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8082, 18082, "127.0.0.1", "dn2", map[string]uint32{"": 10}))
+	require.Error(t, c.ms.Topo.GrowthBlocker(c.option(t)))
+
+	c.assertRetryable(t, "volume growth in progress")
 }
 
 // A filer's default data center comes with a fallback request without it,
