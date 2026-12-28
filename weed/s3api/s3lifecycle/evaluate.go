@@ -46,12 +46,16 @@ func EvaluateAction(rule *Rule, kind ActionKind, info *ObjectInfo, now time.Time
 		return EvalResult{Action: ActionExpireDeleteMarker, RuleID: rule.ID}
 
 	case ActionKindExpirationDays:
-		if !info.IsLatest || info.IsDeleteMarker || rule.ExpirationDays <= 0 {
+		if !info.IsLatest || rule.ExpirationDays <= 0 || info.IsDeleteMarker && info.NumVersions != 1 {
 			return none
 		}
 		due := info.ModTime.Add(DaysToDuration(rule.ExpirationDays))
 		if now.Before(due) {
 			return none
+		}
+		// S3 removes an expired object delete marker under Expiration Days too.
+		if info.IsDeleteMarker {
+			return EvalResult{Action: ActionExpireDeleteMarker, RuleID: rule.ID}
 		}
 		return EvalResult{Action: ActionDeleteObject, RuleID: rule.ID}
 
@@ -103,6 +107,10 @@ func filterMatches(rule *Rule, info *ObjectInfo) bool {
 		return false
 	}
 	if rule.FilterSizeGreaterThan > 0 && info.Size <= rule.FilterSizeGreaterThan {
+		return false
+	}
+	// an upload in progress has no size yet
+	if rule.FilterSizeGreaterThanZero && info.Size == 0 && !info.IsMPUInit {
 		return false
 	}
 	if rule.FilterSizeLessThan > 0 && info.Size >= rule.FilterSizeLessThan {

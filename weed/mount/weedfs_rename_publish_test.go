@@ -37,6 +37,7 @@ type renameRaceFiler struct {
 	holdCreateName               string // of the next create or update held
 	createArrived, createRelease chan struct{}
 	failCreate                   error
+	failLookup                   error
 
 	// failRenames refuses every rename, as a store that cannot write does.
 	failRenames bool
@@ -109,6 +110,12 @@ func (s *renameRaceFiler) stored(p util.FullPath) *filer_pb.Entry {
 }
 
 func (s *renameRaceFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	s.mu.Lock()
+	failLookup := s.failLookup
+	s.mu.Unlock()
+	if failLookup != nil {
+		return nil, failLookup
+	}
 	if stored := s.stored(util.NewFullPath(r.Directory, r.Name)); stored != nil {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: stored}, nil
 	}

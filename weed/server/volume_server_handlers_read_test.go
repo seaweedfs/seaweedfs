@@ -291,6 +291,43 @@ func TestProxyReqToTargetServerPreservesMethodAndResponse(t *testing.T) {
 	}
 }
 
+func TestProxyReqToTargetServerSkipsInvalidLocation(t *testing.T) {
+	const volumeID = "849300103"
+	peer := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	remoteAddress := strings.TrimPrefix(peer.URL, "http://")
+
+	t.Run("falls back past invalid entries", func(t *testing.T) {
+		vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{
+			{Url: ""},
+			{Url: "http://[::1"},
+			{Url: remoteAddress},
+		}, nil)
+		// proxyReqToTargetServer shuffles multiple locations; repeat so invalid
+		// entries are exercised ahead of remoteAddress.
+		for i := range 30 {
+			r := httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil)
+			w := httptest.NewRecorder()
+			vs.proxyReqToTargetServer(w, r)
+			if w.Code != http.StatusOK || w.Body.String() != "ok" {
+				t.Fatalf("attempt %d: proxy status=%d body=%q, want 200 %q", i, w.Code, w.Body.String(), "ok")
+			}
+		}
+	})
+
+	t.Run("returns 404 when only location has empty host", func(t *testing.T) {
+		vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: ""}}, nil)
+		r := httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil)
+		w := httptest.NewRecorder()
+		vs.proxyReqToTargetServer(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("proxy status=%d, want 404", w.Code)
+		}
+	})
+}
+
 func TestProxyReqToTargetServerCancelsUpstreamWithInboundRequest(t *testing.T) {
 	const volumeID = "849300102"
 	peerStarted := make(chan struct{})

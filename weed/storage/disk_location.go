@@ -124,7 +124,8 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			glog.Fatalf("cannot create idx dir %s: %v", idxDir, err)
 		}
 	}
-	readOnlyMount := util.IsReadOnlyMount(dir) || util.IsReadOnlyMount(idxDir)
+	dirReadOnly := util.IsReadOnlyMount(dir)
+	readOnlyMount := dirReadOnly || util.IsReadOnlyMount(idxDir)
 	if readOnlyMount {
 		glog.V(0).Infof("%s is on a read-only filesystem: its volumes load read-only, no new volumes", dir)
 	}
@@ -180,7 +181,30 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			}
 		}
 	}()
+	if config.Enabled && config.Interval > 0 && !dirReadOnly {
+		go location.probeDiskIO(config)
+	}
 	return location
+}
+
+// probeDiskIO writes to the disk at the configured interval. CheckDiskSpace
+// applies what comes out of it.
+func (l *DiskLocation) probeDiskIO(config stats.DiskIOProbeConfig) {
+	dir, err := filepath.Abs(l.Directory)
+	if err != nil {
+		return
+	}
+	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
+	ticker := time.NewTicker(config.Interval)
+	defer ticker.Stop()
+	for {
+		stats.ProbeDiskIO(dir, config)
+		select {
+		case <-l.closeCh:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func volumeIdFromFileName(filename string) (needle.VolumeId, string, error) {

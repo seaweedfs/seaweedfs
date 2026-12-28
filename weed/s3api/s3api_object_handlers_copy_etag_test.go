@@ -386,6 +386,46 @@ func TestCopyChunksForRangePreservesSourcePrecedence(t *testing.T) {
 	}
 }
 
+// A copy of the whole object does too, whether its chunks are copied as they
+// are, encrypted several at a time, or encrypted one after the other.
+func TestCopyObjectPreservesSourcePrecedence(t *testing.T) {
+	setSSES3SuperKeyForTest(t, testSuperKey(7))
+	for name, setHeaders := range map[string]func(r *http.Request){
+		"as stored": func(*http.Request) {},
+		"to SSE-C":  func(r *http.Request) { SetupTestSSECHeaders(r, GenerateTestSSECKey(1)) },
+		"to SSE-S3": func(r *http.Request) { r.Header.Set(s3_constants.AmzServerSideEncryption, "AES256") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Each chunk overlaps the one before it, and is older.
+			f := newChunkCopyFixture(t)
+			for i, chunk := range f.entry.Chunks {
+				chunk.Offset, chunk.ModifiedTsNs = int64(i), int64(100-i)
+				f.volume.stored[chunk.FileId] = []byte("data")
+			}
+			r := httptest.NewRequest(http.MethodPut, "/b/dst", nil)
+			setHeaders(r)
+
+			started := time.Now().UnixNano()
+			dstChunks, _, err := f.s3a.executeUnifiedCopyStrategy(f.entry, r, "b", "b", "src", "dst")
+			if err != nil {
+				t.Fatalf("copy: %v", err)
+			}
+			if len(dstChunks) != len(f.entry.Chunks) {
+				t.Fatalf("copied %d chunks, want %d", len(dstChunks), len(f.entry.Chunks))
+			}
+			for i, chunk := range dstChunks {
+				if i > 0 && chunk.ModifiedTsNs >= dstChunks[i-1].ModifiedTsNs {
+					t.Errorf("the copy of chunk %d hides that of chunk %d, which is newer", i, i-1)
+				}
+				// volume.fsck tells by the time that a chunk is being written.
+				if chunk.ModifiedTsNs < started {
+					t.Errorf("the copy of chunk %d is older than the copy itself", i)
+				}
+			}
+		})
+	}
+}
+
 // An inline-Content source has no chunks for the raw-byte copy; the plaintext
 // stream path must write the range's real bytes and tag the part with their
 // MD5, not a zero-fill digest.

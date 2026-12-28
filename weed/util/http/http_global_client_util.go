@@ -130,8 +130,8 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	defer CloseResponse(response)
 	progress.answer()
 
-	if response.StatusCode >= 400 {
-		retryable := response.StatusCode >= 500
+	if response.StatusCode >= http.StatusMultipleChoices {
+		retryable := response.StatusCode >= 500 || response.StatusCode < 400
 		if response.StatusCode == http.StatusNotFound {
 			// same text as before; errors.Is(err, ErrNotFound) now holds, as
 			// it does on the unencrypted read paths
@@ -315,8 +315,8 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		}
 	}
 
-	// the body of an error status is not the file
-	if response.StatusCode >= http.StatusBadRequest {
+	// the body of an error status, or of a redirect the client did not follow, is not the file
+	if response.StatusCode >= http.StatusMultipleChoices {
 		CloseResponse(response)
 		if response.StatusCode == http.StatusNotFound {
 			return "", nil, nil, fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)
@@ -828,15 +828,11 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 	// when it is minted, and a retry backoff can outlast it. Select the token
 	// per attempt so each volume request carries a current credential instead
 	// of an expired one, which the volume server rejects as non-retryable. The
-	// proxy credential is a filer token taken once.
+	// same goes for the filer token a proxied read carries.
 	proxy := len(urlStrings) > 0 && IsProxyChunkUrl(urlStrings[0])
-	var proxyJwt security.EncodedJwt
-	if proxy {
-		proxyJwt = security.EncodedJwt(JwtForFilerServer(false))
-	}
 	selectJwt := func() security.EncodedJwt {
 		if proxy {
-			return proxyJwt
+			return security.EncodedJwt(JwtForFilerServer(false))
 		}
 		if token, ok := security.VolumeReadToken(ctx, fileId); ok {
 			return security.EncodedJwt(token)

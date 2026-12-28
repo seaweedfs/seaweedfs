@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
 )
 
 func openLevelDB3(t *testing.T, dir string) *LevelDB3Store {
@@ -61,13 +62,19 @@ func TestLinkRecordsLiveInTheBucket(t *testing.T) {
 	record, err := f.Store.KvGet(ctx, id)
 	require.NoError(t, err, "a mount asks by the id alone")
 	require.NotEmpty(t, record)
-	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId())
+	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId(), false)
 	require.NoError(t, err)
 	require.True(t, unknown, "a restored name brings its record along")
 	for path, want := range map[util.FullPath]bool{"/buckets/x/c": true, "/buckets/y/c": false, "/c": false} {
-		ok, err := f.CanAddLink(ctx, path, id)
+		ok, err := f.CanAddLink(ctx, path, id, false)
 		require.NoError(t, err)
 		require.Equal(t, want, ok, path)
+	}
+	f.FindBucketOwner = func(util.FullPath) (pb.ServerAddress, bool) { return "owner:8888", true }
+	for _, isFirst := range []bool{true, false} {
+		ok, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId(), isFirst)
+		require.NoError(t, err)
+		require.Equal(t, isFirst, ok, "a linked file not found here may be with another owner")
 	}
 
 	store.Shutdown()
@@ -155,7 +162,7 @@ func TestOldLinkRecordsStayInTheDefaultDB(t *testing.T) {
 		require.NoError(t, store.InsertEntry(ctx, linkedName(name, id, 2)))
 	}
 
-	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id)
+	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/z/c", id, 3)))
@@ -193,7 +200,7 @@ func TestLinkRecordsWithAnotherBucketsFolder(t *testing.T) {
 	require.NoError(t, f.Store.InsertEntry(context.Background(), linkedName("/buckets/x/a", id, 1)))
 	_, err := store.dbs[DEFAULT].Get(id, nil)
 	require.NoError(t, err)
-	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id)
+	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 }
@@ -287,9 +294,8 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	require.Equal(t, int32(1), entry.HardLinkCounter)
 }
 
-// Writes that go to a bucket, elsewhere and to the bucket again are stored in
-// that order: an old name removed after its new one is kept when the new one
-// could not be stored.
+// Writes that go to a bucket, elsewhere and to the bucket again are not stored
+// at all when a db they go to was closed before the commit.
 func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	store := openLevelDB3(t, t.TempDir())
 	ctx := context.Background()
@@ -301,10 +307,10 @@ func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/moved", 1)))
 	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
 	require.NoError(t, store.dbs[DEFAULT].Close())
-	require.Error(t, store.CommitTransaction(txCtx))
+	require.ErrorIs(t, store.CommitTransaction(txCtx), filer.ErrTransactionConflict)
 
 	_, err = store.dbs["x"].Get(genKey("/", "a"), nil)
 	require.NoError(t, err)
 	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
 }

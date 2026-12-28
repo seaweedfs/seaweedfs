@@ -625,6 +625,44 @@ func TestLimitBucketBytesRejectsDeclaredOversizedPut(t *testing.T) {
 	}
 }
 
+// A write the breaker refuses gives back its count and its upload slot before
+// the error response drains the body, so other writes are not held up by it.
+func TestLimitRefusalReleasesBeforeDrain(t *testing.T) {
+	cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{ConcurrentUploadLimit: 1 << 30, MaxMB: 4, InflightUploadDataTimeout: time.Minute})
+	cb.Enabled = true
+	countKey := s3_constants.Concat("b", s3_constants.ACTION_WRITE, s3_constants.LimitTypeCount)
+	cb.limitations[countKey] = 10
+	cb.limitations[s3_constants.Concat("b", s3_constants.ACTION_WRITE, s3_constants.LimitTypeBytes)] = 16 << 20
+	body := &heldWhileDraining{cb: cb, countKey: countKey}
+	req := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/b/object", body), map[string]string{"bucket": "b"})
+	req.ContentLength = 64 << 20
+	h, _ := cb.Limit(func(w http.ResponseWriter, r *http.Request) { t.Fatal("refused write ran") }, s3_constants.ACTION_WRITE)
+	h(httptest.NewRecorder(), req)
+	if !body.read {
+		t.Fatal("refused body was not drained")
+	}
+	if body.count != 0 || body.uploads != 0 || body.budget != 0 {
+		t.Fatalf("held while draining: bucket count %d, uploads %d, upload budget %d", body.count, body.uploads, body.budget)
+	}
+}
+
+type heldWhileDraining struct {
+	cb                     *CircuitBreaker
+	countKey               string
+	read                   bool
+	count, uploads, budget int64
+}
+
+func (b *heldWhileDraining) Read(p []byte) (int, error) {
+	if !b.read {
+		b.read = true
+		b.count = atomic.LoadInt64(b.cb.counters[b.countKey])
+		b.uploads = b.cb.s3a.inFlightUploads.Load()
+		b.budget = b.cb.s3a.inFlightDataSize.Load()
+	}
+	return 0, io.EOF
+}
+
 func TestDeletingTheCircuitBreakerConfigResetsIt(t *testing.T) {
 	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
 	entry := &filer_pb.Entry{

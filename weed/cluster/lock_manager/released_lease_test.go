@@ -87,7 +87,7 @@ func TestDLM_FreshPrimaryAfterReleasedLease(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, moved)
 			require.EqualValues(t, 1, gen)
-			require.NotEqual(t, leaseID(acquire.token), leaseID(token))
+			require.NotEqual(t, LeaseID(acquire.token), LeaseID(token))
 			receiveB().deliver(a)
 			lock, found := a.GetLock(key)
 			require.True(t, found, "new primary's valid lease must be replicated")
@@ -135,7 +135,7 @@ func TestDLM_ReleaseCoversAllRenewalExpiries(t *testing.T) {
 	require.NoError(t, err)
 	renewal := receive()
 	require.NotEqual(t, token1, token2)
-	require.Equal(t, leaseID(token1), leaseID(token2))
+	require.Equal(t, LeaseID(token1), LeaseID(token2))
 	require.Equal(t, expires, renewal.expires, "renewal cannot shorten the validity bound")
 	// Retry a lost response with a shorter requested TTL as well.
 	_, replayed, _, _, err := a.LockWithTimeout("key", time.Now().Add(time.Second).UnixNano(), token1, "owner")

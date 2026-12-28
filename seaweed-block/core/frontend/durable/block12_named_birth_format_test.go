@@ -3,6 +3,8 @@ package durable
 import (
 	"bytes"
 	"context"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +48,10 @@ func TestBlock12ANamedVolumeBornByTheCreateRunsTheV11FormatWithNoMaster(t *testi
 			t.Fatalf("%s: the record's version is %d (%v), want 1", when, h.Version, err)
 		}
 	}
+	var out syncBuffer
+	prior := log.Writer()
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(prior) })
 	root := t.TempDir()
 	data := bytes.Repeat([]byte{0x5a}, 4096)
 	p := openAtProvider(t, root, cat, ref, "srv-a", noMaster) // no master: no line, no level handed over
@@ -77,4 +83,9 @@ func TestBlock12ANamedVolumeBornByTheCreateRunsTheV11FormatWithNoMaster(t *testi
 		t.Fatalf("the restart reads the written block: %v", err)
 	}
 	check(q, "after the restart")
+	// Level 0 is this volume's normal state: no line warns of it, at the first
+	// open or at the restart.
+	if strings.Contains(out.String(), "format_level_behind_volume") {
+		t.Fatalf("a named volume's start warns of its format level:\n%s", out.String())
+	}
 }

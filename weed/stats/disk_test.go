@@ -194,6 +194,35 @@ func TestStuckStatfsFailsTheDisk(t *testing.T) {
 	}
 }
 
+func TestFullDiskIsNotAFailingDisk(t *testing.T) {
+	config := DefaultDiskIOProbeConfig()
+	config.Enabled = true
+	for _, tc := range []struct {
+		name, target string // what the probe writes to
+		failing      bool
+	}{
+		{"every write fails", "/", true},
+		{"no space left", "/dev/full", false},
+	} {
+		if _, err := os.Stat(tc.target); err != nil {
+			t.Logf("%s: %v", tc.name, err)
+			continue
+		}
+		dir := t.TempDir()
+		if err := os.Symlink(tc.target, filepath.Join(dir, ".disk-health-check")); err != nil {
+			t.Skip(err)
+		}
+		for i := 0; i < config.MinSamples; i++ {
+			ProbeDiskIO(dir, config)
+		}
+		disk := &volume_server_pb.DiskStatus{Dir: dir}
+		diskProbe(disk, config)
+		if failing := strings.Contains(disk.Error, "io: "); failing != tc.failing {
+			t.Errorf("%s: failing = %v, want %v (%q)", tc.name, failing, tc.failing, disk.Error)
+		}
+	}
+}
+
 func TestSlowLatencyForFallsBackToDefault(t *testing.T) {
 	config := DiskIOProbeConfig{
 		SlowLatency: 500 * time.Millisecond,
