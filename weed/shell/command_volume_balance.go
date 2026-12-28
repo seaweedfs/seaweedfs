@@ -159,6 +159,10 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 	commandEnv.verbose = *f.verbose
 	c.commandEnv = commandEnv
 
+	if err = printCollectionsWithoutVolumes(commandEnv, writer, *f.collection); err != nil {
+		return err
+	}
+
 	// collect topology information
 	var topologyInfo *master_pb.TopologyInfo
 	topologyInfo, c.volumeSizeLimitMb, err = collectTopologyInfo(commandEnv, 5*time.Second)
@@ -170,6 +174,10 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 	volumeServers := collectVolumeServersByDcRackNode(topologyInfo, *f.dc, *f.racks, *f.nodes)
 	volumeReplicas, _ := collectVolumeReplicaLocations(topologyInfo)
 	diskTypes := collectVolumeDiskTypes(topologyInfo)
+
+	if err = checkLocationNames(topologyInfo, *f.dc, *f.racks, *f.nodes); err != nil {
+		return err
+	}
 
 	if *f.collection == string(wildcard.CollectionFilterEach) {
 		collections, err := ListCollectionNames(commandEnv, true, false)
@@ -357,6 +365,36 @@ func collectVolumeServersByDcRackNode(t *master_pb.TopologyInfo, selectedDataCen
 		}
 	}
 	return
+}
+
+// checkLocationNames fails for a -dataCenter, -racks or -nodes name that is not in
+// the topology within the filters before it. A rack or data center stays there
+// while all of its servers are down.
+func checkLocationNames(t *master_pb.TopologyInfo, dataCenter, racks, nodes string) error {
+	dataCenterFound, rackFound := dataCenter == "", make(map[string]bool)
+	for _, dc := range t.DataCenterInfos {
+		if dataCenter != "" && dc.Id != dataCenter {
+			continue
+		}
+		dataCenterFound = true
+		for _, rack := range dc.RackInfos {
+			rackFound[rack.Id] = true
+		}
+	}
+	if !dataCenterFound {
+		return fmt.Errorf("data center %q not found", dataCenter)
+	}
+	for rack := range splitCSVSet(racks) {
+		if !rackFound[rack] {
+			return fmt.Errorf("rack %q not found", rack)
+		}
+	}
+	for node := range splitCSVSet(nodes) {
+		if len(collectVolumeServersByDcRackNode(t, dataCenter, racks, node)) == 0 {
+			return fmt.Errorf("node %q not found", node)
+		}
+	}
+	return nil
 }
 
 func collectVolumeDiskTypes(t *master_pb.TopologyInfo) (diskTypes []types.DiskType) {

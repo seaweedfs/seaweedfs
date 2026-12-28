@@ -10,9 +10,10 @@ public class ReadChunks {
 
     public static List<SeaweedRead.VisibleInterval> readResolvedChunks(List<FilerProto.FileChunk> chunkList) throws IOException {
         List<Point> points = new ArrayList<>(chunkList.size() * 2);
-        for (FilerProto.FileChunk chunk : chunkList) {
-            points.add(new Point(chunk.getOffset(), chunk, true));
-            points.add(new Point(chunk.getOffset() + chunk.getSize(), chunk, false));
+        for (int i = 0; i < chunkList.size(); i++) {
+            FilerProto.FileChunk chunk = chunkList.get(i);
+            points.add(new Point(chunk.getOffset(), chunk, i, true));
+            points.add(new Point(chunk.getOffset() + chunk.getSize(), chunk, i, false));
         }
 
         Collections.sort(points, new Comparator<Point>() {
@@ -29,8 +30,8 @@ public class ReadChunks {
                     return tsComparison;
                 }
 
-                // If both x and ts are equal, prioritize start points
-                return Boolean.compare(b.isStart, a.isStart); // b.isStart first to prioritize starts
+                // The sort is stable, so an empty chunk keeps its start before its end
+                return Integer.compare(a.order, b.order);
             }
         });
 
@@ -42,14 +43,14 @@ public class ReadChunks {
                 if (queue.size() > 0) {
                     int lastIndex = queue.size() - 1;
                     Point lastPoint = queue.get(lastIndex);
-                    if (point.x != prevX && lastPoint.ts < point.ts) {
+                    if (point.x != prevX && point.isNewerThan(lastPoint)) {
                         addToVisibles(visibles, prevX, lastPoint, point);
                         prevX = point.x;
                     }
                 }
                 // insert into queue
                 for (int i = queue.size(); i >= 0; i--) {
-                    if (i == 0 || queue.get(i - 1).ts <= point.ts) {
+                    if (i == 0 || point.isNewerThan(queue.get(i - 1))) {
                         if (i == queue.size()) {
                             prevX = point.x;
                         }
@@ -63,7 +64,7 @@ public class ReadChunks {
                 Point startPoint = null;
                 for (; index >= 0; index--) {
                     startPoint = queue.get(index);
-                    if (startPoint.ts == point.ts) {
+                    if (startPoint.order == point.order) {
                         queue.remove(index);
                         break;
                     }
@@ -98,14 +99,21 @@ public class ReadChunks {
     static class Point {
         long x;
         long ts;
+        int order;
         FilerProto.FileChunk chunk;
         boolean isStart;
 
-        public Point(long x, FilerProto.FileChunk chunk, boolean isStart) {
+        public Point(long x, FilerProto.FileChunk chunk, int order, boolean isStart) {
             this.x = x;
             this.ts = chunk.getModifiedTsNs();
+            this.order = order;
             this.chunk = chunk;
             this.isStart = isStart;
+        }
+
+        // Of two chunks with the same time the later one in the list counts, as in the filer.
+        boolean isNewerThan(Point other) {
+            return ts != other.ts ? ts > other.ts : order > other.order;
         }
     }
 
