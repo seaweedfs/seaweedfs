@@ -64,7 +64,8 @@ func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) boo
 // began, 0 if none.
 // A RENAME_NOREPLACE answered without fail_if_target_exists_checked still has
 // its responses applied (the rename ran, and this mount's own changes do not
-// come back through the subscription), then fails with errRenameNotChecked.
+// come back through the subscription), then fails with errRenameNotChecked,
+// also when the answer was lost after that and a lookup found the move.
 //
 // Those of a directory are applied once the rename has ended. Older filers send
 // them before they commit the move: with the directory under its new name here
@@ -96,7 +97,7 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 	for n := 1; ; n++ {
 		unchecked = false
 		room := limit // for the responses still to be held
-		err = wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
+		err = wfs.sendRename(ctx, request, oldPath, newPath, source, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
 			if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
 				unchecked = true
 			}
@@ -125,7 +126,7 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 		err = applyErr
 	}
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
-		return 0, nil
+		movedTsNs, err = 0, nil
 	}
 	if err == nil && unchecked {
 		return movedTsNs, errRenameNotChecked
@@ -139,11 +140,15 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 // A retry refused after an attempt that sent the rename and failed without a
 // refusal keeps that failure in its error: the earlier attempt may have moved
 // the entry the retry finds gone.
-func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, answerLost *atomic.Bool, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
+//
+// So it may have when another client has put something at the old name since,
+// and a retry would move that over what this rename moved: see
+// checkRenameSource.
+func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, answerLost *atomic.Bool, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
 	defer wfs.lookupAnswers.change(oldPath)()
 	defer wfs.lookupAnswers.change(newPath)()
 	var streamErr error
-	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
+	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() && !answerLost.Load() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return err // success or application error
@@ -175,6 +180,12 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		})
 		defer silence.Stop()
 
+		if answerLost.Load() && source != nil {
+			if err := checkRenameSource(streamCtx, client, request, source); err != nil {
+				return fmt.Errorf("rename %s again after a lost answer: %w", oldPath, err)
+			}
+			silence.Reset(wfs.filerRPCWait())
+		}
 		stream, streamErr := client.StreamRenameEntry(streamCtx, request)
 		if streamErr != nil {
 			if renameAnswerLost(streamErr) {
@@ -223,6 +234,29 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 	return err
 }
 
+// checkRenameSource returns why a rename whose answer was lost must not be sent
+// to the filer again: the old name holds something else than source, or the new
+// name has source already. A filer that has it at neither gets the rename all the
+// same. If it keeps a store of its own, that may be behind, and it passes the
+// rename, though not a lookup, on to the filer that has the source.
+func checkRenameSource(ctx context.Context, client filer_pb.SeaweedFilerClient, request *filer_pb.StreamRenameEntryRequest, source *filer_pb.Entry) error {
+	found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
+	if err == nil && !canBeSameEntry(source, found.Entry) {
+		return errors.New("another entry has the name")
+	}
+	if !errors.Is(err, filer_pb.ErrNotFound) {
+		return err
+	}
+	moved, movedErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
+	if movedErr == nil && canBeSameEntry(source, moved.Entry) && !storedBefore(moved.Entry, source) {
+		return err
+	}
+	if errors.Is(movedErr, filer_pb.ErrNotFound) {
+		return nil
+	}
+	return movedErr
+}
+
 // renameAnswerLost reports whether a rename attempt failed without the filer's
 // answer about the rename: the connection broke, was cancelled or reset, or
 // the filer was out of resources. A failure the filer chose to send, such as
@@ -246,9 +280,10 @@ func renameAnswerLost(err error) bool {
 // A filer commits a file rename before it answers. An answer lost to a stalled
 // filer or a dropped connection can therefore leave the move done, and the
 // next attempt, on another filer, finds no source and fails a rename that
-// happened. It did happen when the source name is gone and the destination
-// holds the file source was: a rename carries an entry over whole, so the
-// destination has its stored inode and creation time (see sameRenamedFile).
+// happened. It did happen when the source is gone from its name and the
+// destination holds the file source was: a rename carries an entry over whole,
+// so the destination has its stored inode and creation time (see
+// sameRenamedFile).
 //
 // Anything else keeps the failure: a directory, whose children's events one
 // lookup cannot rebuild; a filer that does not answer the lookups; or a
@@ -257,8 +292,8 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	if source == nil || source.IsDirectory {
 		return false
 	}
-	moved := wfs.renameOutcome(ctx, request)
-	if !sameRenamedFile(source, moved) {
+	moved := wfs.renameOutcome(ctx, request, source)
+	if !sameRenamedFile(source, moved) || storedBefore(moved, source) {
 		return false
 	}
 	// The destination half of the filer's rename events, at the commit stamp
@@ -365,17 +400,19 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, 
 
 // renameOutcome reads both names of a rename from one filer, as askAfresh
 // asks, and returns the entry at the destination when the filer answered that
-// the source is gone; nil when the source is still there, nothing is at the
-// destination, or no filer answered.
-func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenameEntryRequest) *filer_pb.Entry {
+// the source is gone, or another entry at its name; nil when the source is
+// still there, nothing is at the destination, or no filer answered. A hard
+// link's other names share its identity, so one at the destination tells of
+// the move only with the old name free.
+func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, source *filer_pb.Entry) *filer_pb.Entry {
 	var moved *filer_pb.Entry
 	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		moved = nil
-		_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
-		if !errors.Is(err, filer_pb.ErrNotFound) {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
+		if err == nil && (canBeSameEntry(source, resp.Entry) || len(source.GetHardLinkId()) > 0) || err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return err // nil: the source is still there
 		}
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
+		resp, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return nil
 		}
@@ -383,6 +420,22 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 		return err
 	})
 	return moved
+}
+
+// canBeSameEntry reports whether found, read at the name source had, can be
+// source: a write to it since changes neither its stored inode nor its creation
+// time. An entry stored without an inode has the creation time only.
+func canBeSameEntry(source, found *filer_pb.Entry) bool {
+	a, b := source.GetAttributes(), found.GetAttributes()
+	return source.GetIsDirectory() == found.GetIsDirectory() && a.GetCrtime() == b.GetCrtime() &&
+		(a.GetInode() == b.GetInode() || a.GetInode() == 0 || b.GetInode() == 0)
+}
+
+// storedBefore reports whether found, read at a rename's new name, is a version
+// older than source: a rename stamps what it moves anew. A filer that shows it
+// there is behind the move that put source at the old name.
+func storedBefore(found, source *filer_pb.Entry) bool {
+	return found.GetCommitTsNs() != 0 && found.GetCommitTsNs() < source.GetCommitTsNs()
 }
 
 // sameRenamedFile reports whether moved, found at a rename's destination, is
