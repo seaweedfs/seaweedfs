@@ -131,7 +131,7 @@ func TestRunFilerCat(t *testing.T) {
 }
 
 func TestRunFilerCatRefusesMalformedAddress(t *testing.T) {
-	for _, address := range []string{"127.0.0.1:abc", "127.0.0.1:8888.abc", "127.0.0.1:abc.18888"} {
+	for _, address := range []string{"127.0.0.1:abc", "127.0.0.1:8888.abc", "127.0.0.1:abc.18888", "127.0.0.1:.18888", "127.0.0.1:8888.0"} {
 		t.Run(address, func(t *testing.T) {
 			output := filepath.Join(t.TempDir(), "out")
 			require.NoError(t, os.WriteFile(output, []byte("kept"), 0644))

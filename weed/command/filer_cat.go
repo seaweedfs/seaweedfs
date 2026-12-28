@@ -69,11 +69,11 @@ func cutGrpcPort(rawUrl string) (string, int) {
 	}
 	authority := rest[:strings.IndexAny(rest+"/", "/?#")]
 	colon, dot := strings.LastIndex(authority, ":"), strings.LastIndex(authority, ".")
-	if colon < 0 || dot < colon {
+	if colon < 0 || dot <= colon+1 {
 		return rawUrl, 0
 	}
 	grpcPort, err := strconv.ParseUint(authority[dot+1:], 10, 16)
-	if err != nil {
+	if err != nil || grpcPort == 0 {
 		return rawUrl, 0
 	}
 	start := len(rawUrl) - len(rest)
