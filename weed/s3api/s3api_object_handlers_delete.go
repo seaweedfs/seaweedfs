@@ -214,7 +214,6 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		// delete, so a null version that only reached the owner would survive a
 		// reported success, and a marker there would not hide the versions yet.
 		// An unsettled routed attempt falls back to the lock path.
-		nullDeleted := false
 		if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(bucket)
 			if lockErr == nil {
@@ -226,23 +225,11 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 					result.versionId, result.logTsNs, result.deleteMarker = "null", logTsNs, true
 					return result, s3err.ErrNone
 				}
-				logTsNs, code, settled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, nil)
-				if settled {
-					if code != s3err.ErrNone {
-						return result, code
-					}
-					nullDeleted = true
-					// The marker written next goes to the default filer, whose clock
-					// is not the owner's; one key's sequencers come from its owner.
-					result.logTsNs = logTsNs
-				}
 			}
 		}
-		if !nullDeleted {
-			if err := s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, "null", false); err != nil {
-				glog.Errorf("deleteVersionedObject: failed to delete null version for %s/%s: %v", bucket, object, err)
-				return result, s3err.ErrInternalError
-			}
+		if err := s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, "null", false); err != nil {
+			glog.Errorf("deleteVersionedObject: failed to delete null version for %s/%s: %v", bucket, object, err)
+			return result, s3err.ErrInternalError
 		}
 		// Suspended versioning overwrites the null version with a single null delete
 		// marker (S3 spec), so the marker replaces any prior one instead of piling up.
