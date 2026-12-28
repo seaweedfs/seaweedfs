@@ -33,13 +33,15 @@ type releasedLease struct{ path, id string }
 
 // Tokens are opaque to clients. Keep a stable acquisition ID while rotating the
 // secret on renewal; local generation counters can overlap across primaries.
-func leaseID(token string) string {
+//
+// LeaseID returns that ID.
+func LeaseID(token string) string {
 	id, _, _ := strings.Cut(token, "/")
 	return id
 }
 
 func newLockToken(previous string) string {
-	id := leaseID(previous)
+	id := LeaseID(previous)
 	if id == "" {
 		id = uuid.New().String()
 	}
@@ -107,12 +109,12 @@ func (lm *LockManager) rememberRemoval(path, token string, expiredAtNs int64) {
 	if lm.removed == nil {
 		lm.removed = make(map[releasedLease]int64)
 	}
-	key := releasedLease{path, leaseID(token)}
+	key := releasedLease{path, LeaseID(token)}
 	lm.removed[key] = max(lm.removed[key], expiredAtNs)
 }
 
 func (lm *LockManager) wasRemoved(path, token string) bool {
-	return lm.removed[releasedLease{path, leaseID(token)}] > time.Now().UnixNano()
+	return lm.removed[releasedLease{path, LeaseID(token)}] > time.Now().UnixNano()
 }
 
 // Lock also returns the effective expiry for replication. Renewals cannot
@@ -310,7 +312,7 @@ func (lm *LockManager) insertCopyLocked(path string, expiredAtNs int64, token, p
 			glog.V(4).Infof("lock %s: rejecting stale copy gen=%d seq=%d (current gen=%d seq=%d)", path, generation, seq, existing.Generation, existing.Seq)
 			return nil
 		}
-		sameLease := leaseID(existing.Token) == leaseID(token)
+		sameLease := LeaseID(existing.Token) == LeaseID(token)
 		if sameLease {
 			lock.ExpiredAtNs = max(expiredAtNs, existing.ExpiredAtNs)
 		}
@@ -330,7 +332,7 @@ func (lm *LockManager) markReplicated(path, token string) bool {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
 	lock, found := lm.locks[path]
-	if !found || leaseID(lock.Token) != leaseID(token) {
+	if !found || LeaseID(lock.Token) != LeaseID(token) {
 		return false
 	}
 	lock.replicated = true
@@ -357,7 +359,7 @@ func (lm *LockManager) beginTransfer(path string) (*Lock, bool) {
 func (lm *LockManager) finishTransfer(path, token string, keepBackup bool) {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
-	if lock, found := lm.locks[path]; found && leaseID(lock.Token) == leaseID(token) {
+	if lock, found := lm.locks[path]; found && LeaseID(lock.Token) == LeaseID(token) {
 		if keepBackup {
 			lock.IsBackup = true
 			lock.handoff = false
@@ -392,7 +394,7 @@ func (lm *LockManager) RemoveBackupLockIfSeq(path string, generation, seq int64,
 		if token == "" && !strings.Contains(existing.Token, "/") {
 			token = existing.Token
 		}
-		if existing.Generation != generation || leaseID(existing.Token) != leaseID(token) {
+		if existing.Generation != generation || LeaseID(existing.Token) != LeaseID(token) {
 			lm.rememberRemoval(path, token, expiredAtNs)
 			return false
 		}
@@ -418,7 +420,7 @@ func (lm *LockManager) checkHeld(path, token string) error {
 	if lock.handoff {
 		return LockHandoffPending
 	}
-	if token == "" || leaseID(lock.Token) != leaseID(token) {
+	if token == "" || LeaseID(lock.Token) != LeaseID(token) {
 		return LockErrorTokenMismatch
 	}
 	return nil

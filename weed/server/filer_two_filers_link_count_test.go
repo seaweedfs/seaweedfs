@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -630,9 +631,23 @@ func TestLostLinkLockKeepsALinkedTarget(t *testing.T) {
 	}
 }
 
+// The filer that has the lock next may number it as the first one did.
 func TestLinkLockTakenAgainIsNotTheOneHeld(t *testing.T) {
 	h := newLinkingFilers(t, newMapStore(t))
-	id := filer.NewHardLinkId()
+	const gone = pb.ServerAddress("127.0.0.1:1.1") // the backup, or B would go on from A's number
+	first, next := []pb.ServerAddress{h.addrA, h.addrB, gone}, []pb.ServerAddress{h.addrB}
+	setRing(h.fsA, 0, first)
+	setRing(h.fsB, 0, first)
+	var id filer.HardLinkId
+	var key string
+	for {
+		id = filer.NewHardLinkId()
+		key = fmt.Sprintf("hard-link.%x", []byte(id))
+		primary, backup := h.fsA.filer.Dlm.LockRing.Ring.GetPrimaryAndBackup(key)
+		if primary == h.addrA && backup == gone {
+			break
+		}
+	}
 	release, held, err := h.fsA.lockLinkOnRing(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
@@ -641,20 +656,21 @@ func TestLinkLockTakenAgainIsNotTheOneHeld(t *testing.T) {
 	if !held() {
 		t.Fatal("not held")
 	}
-	key := fmt.Sprintf("hard-link.%x", []byte(id))
-	ring := h.fsA.filer.Dlm
-	if !ring.IsLocal(key) {
-		ring = h.fsB.filer.Dlm
-	}
-	lost, found := ring.GetLock(key)
+	lost, found := h.fsA.filer.Dlm.GetLock(key)
 	if !found {
 		t.Fatal("the ring has no such lock")
 	}
-	if _, err := ring.Unlock(key, lost.Token); err != nil {
+	if _, err := h.fsA.filer.Dlm.Unlock(key, lost.Token); err != nil {
 		t.Fatal(err)
 	}
+	for _, fs := range []*FilerServer{h.fsA, h.fsB} {
+		fs.filer.Dlm.LockRing.SetSnapshot(slices.Clone(next), 2)
+	}
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if again, found := ring.GetLock(key); found && again.Generation != lost.Generation {
+		if again, found := h.fsB.filer.Dlm.GetLock(key); found {
+			if again.Generation != lost.Generation {
+				t.Fatalf("generation %d, want %d again", again.Generation, lost.Generation)
+			}
 			break
 		}
 		if time.Now().After(deadline) {

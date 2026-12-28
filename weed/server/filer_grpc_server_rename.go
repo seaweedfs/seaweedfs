@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -102,8 +103,8 @@ func (fs *FilerServer) lockLinkOnRing(ctx context.Context, hardLinkId filer.Hard
 	if err != nil {
 		return nil, nil, err
 	}
-	generation := lock.Generation() // another once the lock was lost and taken again
-	return func() { _ = lock.Stop() }, func() bool { return lock.IsLocked() && lock.Generation() == generation }, nil
+	lease := lock_manager.LeaseID(lock.Token()) // another once the lock was lost and taken again
+	return func() { _ = lock.Stop() }, func() bool { return lock.IsLocked() && lock_manager.LeaseID(lock.Token()) == lease }, nil
 }
 
 // lockLinksAt is lockLinkWrite for a file a write brings, if any, and those that
