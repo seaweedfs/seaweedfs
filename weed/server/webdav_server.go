@@ -1932,6 +1932,10 @@ func (f *WebDavFile) Stat() (os.FileInfo, error) {
 	fi, err := f.fs.stat(f.requestContext(), f.name)
 	if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
 		outcome.sourceIsDir = fi.IsDir()
+		// the X-OC-Mtime of a COPY is for the file it was sent with
+		if outcome.copying && fi.IsDir() {
+			outcome.mtime = 0
+		}
 	}
 	return fi, err
 }
