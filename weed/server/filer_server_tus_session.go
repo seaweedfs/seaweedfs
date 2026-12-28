@@ -33,10 +33,6 @@ const (
 	TusConcatFinalPrefix    = "final;"
 )
 
-// tusChunkInfoKey is the attribute of a chunk record that says how the chunk is
-// read back. Its prefix keeps it out of the filer's HTTP responses.
-const tusChunkInfoKey = s3_constants.SeaweedFSInternalPrefix + "tus-chunk"
-
 // ErrWormEnforced marks a TUS completion rejected because the target entry is
 // WORM-protected. It shares the message the normal write path uses so it maps to
 // the same client-facing status.
@@ -197,7 +193,7 @@ func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 		return nil, fmt.Errorf("invalid fileId encoding in chunk file %q: %w", name, err)
 	}
 	chunk := &TusChunkInfo{}
-	if info := entry.Extended[tusChunkInfoKey]; len(info) > 0 {
+	if info := entry.Extended[s3_constants.TusChunkInfoKey]; len(info) > 0 {
 		if err := json.Unmarshal(info, chunk); err != nil {
 			glog.Warningf("ignoring unreadable attributes of chunk file %q: %v", name, err)
 			chunk = &TusChunkInfo{}
@@ -430,7 +426,7 @@ func (fs *FilerServer) saveTusChunk(ctx context.Context, uploadID string, chunk 
 			Uid:    OS_UID,
 			Gid:    OS_GID,
 		},
-		Extended: map[string][]byte{tusChunkInfoKey: info},
+		Extended: map[string][]byte{s3_constants.TusChunkInfoKey: info},
 	}, nil, false, false, nil, false, fs.filer.MaxFilenameLength); err != nil {
 		return fmt.Errorf("save chunk info: %w", err)
 	}

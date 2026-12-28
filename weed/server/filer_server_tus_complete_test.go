@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -308,7 +309,7 @@ func TestParseTusChunkPath_UnreadableAttributeKeepsRange(t *testing.T) {
 	entry := &filer.Entry{
 		FullPath: util.FullPath(fs.tusChunkPath("upload", 4096, 1024, "3,01637037d6")),
 		Attr:     filer.Attr{Crtime: time.Unix(0, 7)},
-		Extended: map[string][]byte{tusChunkInfoKey: []byte(`{"cipher_key":`)},
+		Extended: map[string][]byte{s3_constants.TusChunkInfoKey: []byte(`{"cipher_key":`)},
 	}
 	chunk, err := parseTusChunkPath(entry)
 	if err != nil {
