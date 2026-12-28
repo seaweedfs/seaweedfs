@@ -160,6 +160,20 @@ func (m *Manager) Execute(ctx context.Context, filerClient FilerClient, operatio
 	return decodeS3TablesHTTPResponse(recorder, resp)
 }
 
+// NamespaceExists reports whether the bucket holds the namespace. It checks no
+// permission: ask only for a caller that a listing there has just let in.
+func (m *Manager) NamespaceExists(ctx context.Context, filerClient FilerClient, bucketName string, namespace []string) (bool, error) {
+	name, err := validateNamespace(namespace)
+	if err != nil {
+		return false, err
+	}
+	_, _, err = m.handler.loadNamespaceMetadata(ctx, filerClient, bucketName, name)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // AuthorizeCreateTable checks that identity may create the table the request
 // describes, without creating anything. A deferred create (Iceberg
 // stage-create) writes into the table bucket long before it registers the
