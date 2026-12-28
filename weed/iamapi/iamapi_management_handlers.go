@@ -492,7 +492,7 @@ func (iama *IamApiServer) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 				if err != nil {
 					return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-				resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+				resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 				return resp, nil
 			} else {
 				// User's inline policies exist but this specific policy does not
@@ -559,7 +559,7 @@ func (iama *IamApiServer) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 		if err != nil {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+		resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 		return resp, nil
 	}
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
@@ -858,7 +858,7 @@ func (iama *IamApiServer) GetPolicyVersion(s3cfg *iam_pb.S3ApiConfiguration, val
 	}
 
 	isDefault := true
-	document := string(policyDocumentJSON)
+	document := iamlib.PolicyDocumentText(policyDocumentJSON)
 	resp.GetPolicyVersionResult.PolicyVersion = iam.PolicyVersion{
 		VersionId:        &versionId,
 		IsDefaultVersion: &isDefault,

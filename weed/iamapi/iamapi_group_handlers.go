@@ -438,7 +438,7 @@ func (iama *IamApiServer) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 			}
 			resp.GetGroupPolicyResult.GroupName = groupName
 			resp.GetGroupPolicyResult.PolicyName = policyName
-			resp.GetGroupPolicyResult.PolicyDocument = string(policyDocumentJSON)
+			resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 			return resp, nil
 		}
 	}

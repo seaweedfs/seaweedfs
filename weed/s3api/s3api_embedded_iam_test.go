@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	. "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -3193,5 +3194,46 @@ func TestEmbeddedIamUpdateGroupWithARefusedNameChangesNothing(t *testing.T) {
 		require.NotNil(t, iamErr, newName)
 		assert.Equal(t, "devs", s3cfg.Groups[0].Name, newName)
 		assert.False(t, s3cfg.Groups[0].Disabled, newName)
+	}
+}
+
+// Clients of IAM URL decode the policy documents it answers, others read them
+// as the plain JSON they are. Both have to find what was stored: decoding would
+// turn a "+" into a space and "%25" into "%".
+func TestEmbeddedIamPolicyDocumentsSurviveURLDecoding(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "u"}}}
+	groups := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "g"}}}
+	const resource = "arn:aws:s3:::b/c++ 50%25/*"
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"` + resource + `"}]}`
+	call := func(params ...string) iamlib.RequestIDSetter {
+		values := url.Values{}
+		for i := 0; i < len(params); i += 2 {
+			values.Set(params[i], params[i+1])
+		}
+		resp, iamErr := api.ExecuteAction(context.Background(), values, true, "decode-test")
+		require.Nil(t, iamErr, params[1])
+		return resp
+	}
+	call("Action", "PutUserPolicy", "UserName", "u", "PolicyName", "p", "PolicyDocument", doc)
+	call("Action", "CreatePolicy", "PolicyName", "p", "PolicyDocument", doc)
+	group := url.Values{"GroupName": {"g"}, "PolicyName": {"p"}, "PolicyDocument": {doc}}
+	_, iamErr := api.PutGroupPolicy(groups, group)
+	require.Nil(t, iamErr)
+	groupPolicy, iamErr := api.GetGroupPolicy(groups, group)
+	require.Nil(t, iamErr)
+
+	for name, document := range map[string]string{
+		"GetUserPolicy":    call("Action", "GetUserPolicy", "UserName", "u", "PolicyName", "p").(*iamGetUserPolicyResponse).GetUserPolicyResult.PolicyDocument,
+		"GetGroupPolicy":   groupPolicy.GetGroupPolicyResult.PolicyDocument,
+		"GetPolicyVersion": *call("Action", "GetPolicyVersion", "PolicyArn", "arn:aws:iam:::policy/p", "VersionId", "v1").(*iamGetPolicyVersionResponse).GetPolicyVersionResult.PolicyVersion.Document,
+	} {
+		decoded, err := url.QueryUnescape(document)
+		require.NoError(t, err, name)
+		for _, text := range []string{document, decoded} {
+			var got policy_engine.PolicyDocument
+			require.NoError(t, json.Unmarshal([]byte(text), &got), name)
+			assert.Equal(t, []string{resource}, got.Statement[0].Resource.Strings(), name)
+		}
 	}
 }

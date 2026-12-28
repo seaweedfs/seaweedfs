@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -31,6 +32,17 @@ func NewUser(userName string) iam.User {
 	arn := UserArn(userName)
 	path := "/"
 	return iam.User{UserName: &userName, Arn: &arn, Path: &path}
+}
+
+// AWS answers a policy document URL encoded, and this API answers plain JSON.
+// Clients that decode it all the same, as the AWS SDKs and terraform do, would
+// read "+" as a space and "%25" as "%" if these were not JSON escapes.
+var policyDocumentEscaper = strings.NewReplacer("+", `\u002b`, "%", `\u0025`)
+
+// PolicyDocumentText returns marshaled policy JSON for an IAM API response. It
+// reads the same with and without URL decoding.
+func PolicyDocumentText(policyJSON []byte) string {
+	return policyDocumentEscaper.Replace(string(policyJSON))
 }
 
 // NewAccessKeyNeverUsed builds the last-use record AWS returns for a key with no recorded use.

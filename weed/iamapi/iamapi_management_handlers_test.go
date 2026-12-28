@@ -912,3 +912,34 @@ func TestCreateAccessKeyRejectsPartialSupply(t *testing.T) {
 	assert.NotNil(t, iamErr)
 	assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
 }
+
+// The documents read the same with and without the URL decoding that clients of
+// IAM do.
+func TestPolicyDocumentsSurviveURLDecoding(t *testing.T) {
+	const resource = "arn:aws:s3:::b/c++ 50%25/*"
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}, Groups: []*iam_pb.Group{{Name: "g"}}}
+	iama := &IamApiServer{s3ApiConfig: &mockIamS3ApiConfig{}}
+	values := url.Values{"UserName": {"alice"}, "GroupName": {"g"}, "PolicyName": {"p"},
+		"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["` + resource + `"]}]}`}}
+	_, iamErr := iama.PutUserPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+	user, iamErr := iama.GetUserPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+	_, iamErr = iama.PutGroupPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+	group, iamErr := iama.GetGroupPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+
+	for name, document := range map[string]string{
+		"GetUserPolicy":  user.GetUserPolicyResult.PolicyDocument,
+		"GetGroupPolicy": group.GetGroupPolicyResult.PolicyDocument,
+	} {
+		decoded, err := url.QueryUnescape(document)
+		assert.NoError(t, err, name)
+		for _, text := range []string{document, decoded} {
+			var got policy_engine.PolicyDocument
+			assert.NoError(t, json.Unmarshal([]byte(text), &got), name)
+			assert.Equal(t, []string{resource}, got.Statement[0].Resource.Strings(), name)
+		}
+	}
+}
