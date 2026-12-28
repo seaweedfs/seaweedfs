@@ -638,6 +638,21 @@ func TestAssignShedsRetryablyWhileAServerMayBeRestarting(t *testing.T) {
 	c.assertRetryable(t, "volume growth in progress")
 }
 
+// Two racks never hold three copies on three of them, but a volume grows there
+// with two: a growth that failed may succeed the next time.
+func TestAssignIsNotFullWhileAVolumeCanGrowWithFewerCopies(t *testing.T) {
+	c := newFullSlotCluster(t, &master_pb.VolumeInformationMessage{Id: 1, Size: assignTestVolumeSizeLimit})
+	option := c.option(t)
+	option.ReplicaPlacement = &super_block.ReplicaPlacement{DiffRackCount: 2}
+	vl := c.ms.Topo.GetVolumeLayout("c", option.ReplicaPlacement, needle.EMPTY_TTL, types.ToDiskType(""))
+	require.Error(t, c.ms.fullDespiteFreeSlots(vl, option))
+	for _, node := range c.nodes {
+		node.AdjustMaxVolumeCounts(map[string]uint32{"": 10})
+	}
+	require.Error(t, c.ms.Topo.GrowthBlocker(option))
+	require.NoError(t, c.ms.fullDespiteFreeSlots(vl, option))
+}
+
 // A filer's default data center comes with a fallback request without it,
 // and both share one retry budget. While another data center can take the
 // write, the volumes waiting for a copy in the preferred one must not turn

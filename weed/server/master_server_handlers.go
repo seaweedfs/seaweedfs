@@ -182,7 +182,6 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 		startTime         = time.Now()
 		initiatedGrow     bool
 		repickedAfterGrow bool
-		full              error // see fullDespiteFreeSlots
 	)
 
 	if err := ms.checkPlacementExists(option); err != nil {
@@ -233,12 +232,13 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 					// shedding — the failed pick may predate the conclusion.
 					if initiatedGrow && !repickedAfterGrow {
 						repickedAfterGrow = true
-						full = ms.fullDespiteFreeSlots(vl, option)
 						continue
 					}
-					if full != nil {
-						writeJsonQuiet(w, r, http.StatusNotAcceptable, operation.AssignResult{Error: full.Error()})
-						return
+					if initiatedGrow {
+						if full := ms.fullDespiteFreeSlots(vl, option); full != nil {
+							lastErr = full
+							break // picks once more before it surfaces this
+						}
 					}
 					w.Header().Set("Retry-After", "1")
 					writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{
