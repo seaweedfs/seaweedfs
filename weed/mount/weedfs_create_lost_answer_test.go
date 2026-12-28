@@ -40,6 +40,8 @@ type lostCreateFiler struct {
 	// after a pause.
 	stallFirstLookup atomic.Bool
 	afterLost        func(s *lostCreateFiler)
+	// afterLookup runs after a lookup is answered.
+	afterLookup func(s *lostCreateFiler)
 	// afterAnswered runs before a stored create is answered.
 	afterAnswered func(s *lostCreateFiler)
 	creates       atomic.Int32
@@ -77,7 +79,11 @@ func (s *lostCreateFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return s.contentFlushConditionFiler.LookupDirectoryEntry(ctx, r)
+	resp, err := s.contentFlushConditionFiler.LookupDirectoryEntry(ctx, r)
+	if err == nil && s.afterLookup != nil {
+		s.afterLookup(s)
+	}
+	return resp, err
 }
 
 // newLostCreateFiler serves store, which other fake filers may share as the

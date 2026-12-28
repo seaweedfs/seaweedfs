@@ -154,8 +154,10 @@ and `Cause`; the holder logs one `cuts failing` WARN each time the code changes.
 writable volume and no free volume slot; add capacity (see [size a host](operator-guide.md#size-a-host)), and cuts
 resume on their next retry. A full store behind a follower master, or a master with volume growth disabled, still
 answers `remote_unavailable`: check SeaweedFS's free volume count too. A retryable `remote_unavailable` clears when
-SeaweedFS answers again. `remote_unavailable` also follows a request that ran out of its own 5-minute bound while SeaweedFS was
-still answering (a long first cut); rerun it: the work already done is kept. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
+SeaweedFS answers again. If it, or `cut_stalled`, keeps naming one volume server that is down while the rest of
+SeaweedFS answers, see
+[uploads can keep going to a volume server that is down](operations-manual.md#12-known-limitations).
+`remote_unavailable` also follows a request that ran out of its own 5-minute bound while SeaweedFS was still answering (a long first cut); rerun it: the work already done is kept. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
 
 ## volume.cleaning
 

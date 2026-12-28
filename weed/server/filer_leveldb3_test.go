@@ -67,6 +67,12 @@ func TestHardLinksStayInTheirBucket(t *testing.T) {
 	err = there.create(ctx, h.a, &filer_pb.CreateEntryRequest{Entry: x, OExcl: true, RequireNoTtl: true})
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
 
+	require.NoError(t, there.create(ctx, h.a, &filer_pb.CreateEntryRequest{
+		Entry: &filer_pb.Entry{Name: "z", Attributes: raceFileAttributes()},
+	}))
+	_, err = h.a.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: there.dir, Entry: x, IsFromOtherCluster: true})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+
 	y, err := here.lookup(h.a, "y")
 	require.NoError(t, err)
 	require.Equal(t, x.HardLinkId, y.HardLinkId)

@@ -224,6 +224,7 @@ func TestMergeRefusesTruncateExpansionOverPeerTruncate(t *testing.T) {
 // An interrupt while the truncate reads a manifest answers EINTR, which the
 // caller retries, not EIO.
 func TestTruncateInterruptedReadingAManifestAnswersEINTR(t *testing.T) {
+	endInterrupted(t, 0)
 	w := newInvalidateTestWFS(t)
 	entry := &filer_pb.Entry{
 		Name:       "file",

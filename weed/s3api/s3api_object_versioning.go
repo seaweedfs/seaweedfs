@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	s3_constants "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -613,6 +614,46 @@ type versionCollector struct {
 	delimiter        string
 	commonPrefixes   map[string]bool
 	maxKey           string
+	// prefetch reads the folders of a page ahead of the walk, which enters them
+	// one at a time. nil: each folder is listed when the walk gets there.
+	prefetch      *listPrefetcher
+	prefetchFiler pb.ServerAddress
+}
+
+// readAhead returns the prefetcher while its filer is the one the walk's own
+// listings use. They fail over and leave a filer: the prefetcher stops then, and
+// nothing waits for it for the rest of the walk, also if they come back.
+func (vc *versionCollector) readAhead() *listPrefetcher {
+	if vc.prefetch != nil && vc.s3a.getFilerAddress() != vc.prefetchFiler {
+		vc.prefetch.close()
+		vc.prefetch = nil
+	}
+	return vc.prefetch
+}
+
+// descends reports whether the walk lists a folder: any that holds versions, and
+// the others unless a delimiter rolls them up, which it mostly does.
+func (vc *versionCollector) descends(entry *filer_pb.Entry) bool {
+	return entry.IsDirectory && (vc.delimiter == "" || strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)) &&
+		!strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder)
+}
+
+// versionsFolderKey is the key a walked folder holds the versions of, or the
+// folder with a trailing slash.
+func versionsFolderKey(folder string) string {
+	if key, ok := strings.CutSuffix(folder, s3_constants.VersionsFolder); ok {
+		return key
+	}
+	return folder + "/"
+}
+
+// listFolder lists a folder from its start or after startFrom.
+func (vc *versionCollector) listFolder(dir, prefix, startFrom string, inclusive bool, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
+	request := &filer_pb.ListEntriesRequest{Directory: dir, Prefix: prefix, StartFromFileName: startFrom, Limit: limit}
+	if entries, limit, ok := vc.readAhead().take(request); ok {
+		return entries, uint32(len(entries)) < limit, nil
+	}
+	return vc.list(dir, prefix, startFrom, inclusive, limit)
 }
 
 // isFull returns true if we've collected enough versions
@@ -1075,7 +1116,23 @@ func (s3a *S3ApiServer) findVersionsRecursively(currentPath, relativePath string
 		commonPrefixes:   commonPrefixes,
 	}
 
-	return vc.collectVersions(currentPath, relativePath)
+	walked := false
+	var walkErr error
+	vc.prefetchFiler = s3a.getFilerAddress()
+	// The walk's own listings fail over by themselves. The read-ahead stays with one
+	// filer, and must neither run the walk again on another nor count for the filer
+	// when the walk had to leave it.
+	clientErr := s3a.withFiler(vc.prefetchFiler, false, func(client filer_pb.SeaweedFilerClient) error {
+		vc.prefetch = newListPrefetcher(context.Background(), client, uint16(maxCollect-1), vc.descends)
+		defer vc.prefetch.close()
+		walked = true
+		walkErr = vc.collectVersions(currentPath, relativePath)
+		return nil
+	})
+	if clientErr != nil && !walked {
+		return vc.collectVersions(currentPath, relativePath)
+	}
+	return walkErr
 }
 
 // collectVersions recursively collects versions from the given path
@@ -1095,13 +1152,24 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 		}
 
 		fromStart := startFrom == ""
-		entries, isLast, err := vc.list(currentPath, listPrefix, startFrom, inclusive, filer.PaginationSize)
+		entries, isLast, err := vc.listFolder(currentPath, listPrefix, startFrom, inclusive, filer.PaginationSize)
 		// After the first batch, use exclusive mode for standard pagination
 		inclusive = false
 		if err != nil {
 			return err
 		}
 		page := newListedPage(entries, fromStart, isLast)
+		for _, entry := range entries {
+			// The walk lists only a part of the folders that lead to the prefix or
+			// to the marker, and passes over those before the marker. A .versions
+			// folder stands for its key.
+			if !vc.descends(entry) {
+				continue
+			}
+			if key := versionsFolderKey(path.Join(relativePath, entry.Name)); strings.HasPrefix(key, vc.prefix) && key >= vc.keyMarker {
+				vc.readAhead().add(currentPath + "/" + entry.Name)
+			}
+		}
 
 		for _, entry := range entries {
 			if !vc.mayCollect(relativePath, entry.Name) {
@@ -1276,7 +1344,7 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 	totalEntries := 0
 
 	for {
-		entries, isLast, err := vc.list(versionsDir, "", startFrom, false, pageSize)
+		entries, isLast, err := vc.listFolder(versionsDir, "", startFrom, false, pageSize)
 		if err != nil {
 			glog.Warningf("getObjectVersionList: failed to list version files in %s: %v", versionsDir, err)
 			return nil, err
@@ -1340,7 +1408,7 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 		}
 
 		// Stop if we've reached the last page
-		if isLast || len(entries) < pageSize {
+		if isLast || len(entries) == 0 {
 			break
 		}
 	}
