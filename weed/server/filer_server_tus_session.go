@@ -199,7 +199,8 @@ func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 	chunk := &TusChunkInfo{}
 	if info := entry.Extended[tusChunkInfoKey]; len(info) > 0 {
 		if err := json.Unmarshal(info, chunk); err != nil {
-			return nil, fmt.Errorf("invalid attributes of chunk file %q: %w", name, err)
+			glog.Warningf("ignoring unreadable attributes of chunk file %q: %v", name, err)
+			chunk = &TusChunkInfo{}
 		}
 	}
 	chunk.Offset, chunk.Size, chunk.FileId, chunk.UploadAt = offset, size, string(fileIdBytes), entry.Crtime.UnixNano()

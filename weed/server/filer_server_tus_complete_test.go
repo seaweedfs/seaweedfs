@@ -291,3 +291,21 @@ func TestFilerServer_tusUpload_KeepsChunkMetadata(t *testing.T) {
 		})
 	}
 }
+
+// A record whose attribute cannot be read still counts for the offset and for
+// the cleanup of its chunk, as a record without the attribute does.
+func TestParseTusChunkPath_UnreadableAttributeKeepsRange(t *testing.T) {
+	fs := &FilerServer{}
+	entry := &filer.Entry{
+		FullPath: util.FullPath(fs.tusChunkPath("upload", 4096, 1024, "3,01637037d6")),
+		Attr:     filer.Attr{Crtime: time.Unix(0, 7)},
+		Extended: map[string][]byte{tusChunkInfoKey: []byte(`{"cipher_key":`)},
+	}
+	chunk, err := parseTusChunkPath(entry)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if chunk.Offset != 4096 || chunk.Size != 1024 || chunk.FileId != "3,01637037d6" || chunk.UploadAt != 7 || chunk.CipherKey != nil {
+		t.Errorf("chunk = %+v", chunk)
+	}
+}
