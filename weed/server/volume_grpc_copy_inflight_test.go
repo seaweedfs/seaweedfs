@@ -61,6 +61,14 @@ func TestVolumeDeleteRefusesAVolumeBeingCopied(t *testing.T) {
 	assert.Equal(t, codes.Unavailable, status.Code(err), err)
 }
 
+func TestVolumeDeleteRefusesAVolumeBeingDecoded(t *testing.T) {
+	vs := &VolumeServer{store: newTraversalTestStore(t.TempDir())}
+	vs.ecDecodesInFlight.Store(uint32(17), struct{}{})
+
+	_, err := vs.VolumeDelete(context.Background(), &volume_server_pb.VolumeDeleteRequest{VolumeId: 17})
+	assert.Equal(t, codes.Unavailable, status.Code(err), err)
+}
+
 func TestMarksAreUnavailableWhileAVolumeIsReplaced(t *testing.T) {
 	err := volumeStatusError(fmt.Errorf("volume 17 is %w", storage.ErrVolumeBeingReplaced))
 	assert.Equal(t, codes.Unavailable, status.Code(err), err)
