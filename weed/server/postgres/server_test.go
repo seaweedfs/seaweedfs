@@ -208,3 +208,23 @@ func TestStartupAcceptsValidPassword(t *testing.T) {
 		}
 	}
 }
+
+func TestStartListensOnAnIPv6Address(t *testing.T) {
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	server, err := NewPostgreSQLServer(&PostgreSQLServerConfig{Host: "::1", Port: port}, "127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	server.Stop()
+}
