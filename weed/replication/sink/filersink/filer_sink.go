@@ -409,71 +409,77 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 				satisfied = destinationHoldsContent // live is current whatever its mtime
 			}
 		}
-		if nameReused && !fs.sameLink(existing, entry) {
-			if skip, err := fs.needsNoWrite(client, key, entry, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) }); skip || err != nil {
-				return err
-			}
+		if nameReused && !fs.sameLink(existing, entry) && len(fs.targetLinkId(entry.HardLinkId)) > 0 {
+			return fs.writeLinkedFile(client, key, entry, signatures, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) })
 		}
-
-		linkId := fs.targetLinkId(entry.HardLinkId)
-		if existing != nil && fs.sameLink(existing, entry) {
-			linkId = existing.HardLinkId
-		} else if len(linkId) > 0 {
-			linked, err := fs.linkName(client, key, existing, linkId, signatures)
-			if isLinkRefused(err) {
-				glog.Warningf("replicate %s as a file of its own: %v", key, err)
-				linkId = nil
-			} else if err != nil {
-				return err
-			} else if linked != nil && satisfied(linked, entry) {
-				return nil
-			}
-			existing = linked
-		} else {
-			existing = nil // a name of another file, which lives on
-		}
-		linkCount := existing.GetHardLinkCounter()
-		if len(linkId) > 0 && linkCount == 0 {
-			linkCount = 1
-		}
-
-		replicatedChunks, err := fs.replicateChunks(context.Background(), entry.GetChunks(), key, entry, "")
-
-		if err != nil {
-			// don't swallow: committing mismatched bytes would propagate corruption
-			if errors.Is(err, errChunkSizeMismatch) {
-				return fs.onCorruptChunk(key, entry, err)
-			}
-			return fs.onReplicateChunkError(key, entry, err)
-		}
-
-		// glog.V(4).Infof("replicated %s %+v ===> %+v", key, entry.GetChunks(), replicatedChunks)
-
-		request := &filer_pb.CreateEntryRequest{
-			Directory: dir,
-			Entry: &filer_pb.Entry{
-				Name:            name,
-				IsDirectory:     entry.IsDirectory,
-				Attributes:      fs.targetAttributes(key, existing, entry),
-				Extended:        entry.Extended,
-				Chunks:          replicatedChunks,
-				Content:         entry.Content,
-				RemoteEntry:     entry.RemoteEntry,
-				HardLinkId:      linkId,
-				HardLinkCounter: linkCount,
-			},
-			IsFromOtherCluster: true,
-			Signatures:         signatures,
-		}
-
-		glog.V(3).Infof("create: %s", key)
-		if err := filer_pb.CreateEntry(context.Background(), client, request); err != nil {
-			glog.V(0).Infof("create entry %s: %v", key, err)
-			return fmt.Errorf("create entry %s: %w", key, err)
-		}
-
-		return nil
+		return fs.writeEntry(client, key, existing, entry, signatures, satisfied)
 	})
+}
+
+// writeEntry stores entry at key, which holds existing now. satisfied tells that
+// the target's hard-linked file needs no write once key is a name of it.
+func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, existing, entry *filer_pb.Entry, signatures []int32, satisfied func(existing, entry *filer_pb.Entry) bool) error {
+	dir, name := util.FullPath(key).DirAndName()
+	linkId := fs.targetLinkId(entry.HardLinkId)
+	if existing != nil && fs.sameLink(existing, entry) {
+		linkId = existing.HardLinkId
+	} else if len(linkId) > 0 {
+		linked, err := fs.linkName(client, key, existing, linkId, signatures)
+		if isLinkRefused(err) {
+			glog.Warningf("replicate %s as a file of its own: %v", key, err)
+			linkId = nil
+		} else if err != nil {
+			return err
+		} else if linked != nil && satisfied(linked, entry) {
+			return nil
+		}
+		existing = linked
+	} else {
+		existing = nil // a name of another file, which lives on
+	}
+	linkCount := existing.GetHardLinkCounter()
+	if len(linkId) > 0 && linkCount == 0 {
+		linkCount = 1
+	}
+
+	replicatedChunks, err := fs.replicateChunks(context.Background(), entry.GetChunks(), key, entry, "")
+
+	if err != nil {
+		// don't swallow: committing mismatched bytes would propagate corruption
+		if errors.Is(err, errChunkSizeMismatch) {
+			return fs.onCorruptChunk(key, entry, err)
+		}
+		return fs.onReplicateChunkError(key, entry, err)
+	}
+
+	// glog.V(4).Infof("replicated %s %+v ===> %+v", key, entry.GetChunks(), replicatedChunks)
+
+	request := &filer_pb.CreateEntryRequest{
+		Directory: dir,
+		Entry: &filer_pb.Entry{
+			Name:            name,
+			IsDirectory:     entry.IsDirectory,
+			Attributes:      fs.targetAttributes(key, existing, entry),
+			Extended:        entry.Extended,
+			Chunks:          replicatedChunks,
+			Content:         entry.Content,
+			RemoteEntry:     entry.RemoteEntry,
+			HardLinkId:      linkId,
+			HardLinkCounter: linkCount,
+		},
+		// the first name of a file: another writer may have made one since
+		OExcl:              existing == nil && len(linkId) > 0,
+		IsFromOtherCluster: true,
+		Signatures:         signatures,
+	}
+
+	glog.V(3).Infof("create: %s", key)
+	if err := filer_pb.CreateEntry(context.Background(), client, request); err != nil {
+		glog.V(0).Infof("create entry %s: %v", key, err)
+		return fmt.Errorf("create entry %s: %w", key, err)
+	}
+
+	return nil
 }
 
 func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
@@ -518,6 +524,12 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	targetKey := updatedEntryKey(key, newParentPath, newEntry)
 
 	action, isLive := chooseUpdateAction(existingEntry, oldEntry, newEntry), false
+	isNewer := action == updateSkip
+	// The name became another file, whatever the mtime of the one it leaves.
+	unlinked := len(newEntry.HardLinkId) == 0 && len(oldEntry.GetHardLinkId()) > 0 && fs.sameLink(existingEntry, oldEntry)
+	if unlinked {
+		action = updateRepair
+	}
 	nameReused := false
 	if action != updateSkip {
 		var live *filer_pb.Entry
@@ -558,24 +570,25 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	}
 	if relink {
 		stale := func(existing *filer_pb.Entry) bool {
-			return !isLive && chooseUpdateAction(existing, oldEntry, newEntry) == updateSkip
+			return !isLive && !unlinked && chooseUpdateAction(existing, oldEntry, newEntry) == updateSkip
 		}
 		var linked *filer_pb.Entry
 		if linkId = fs.targetLinkId(newEntry.HardLinkId); len(linkId) > 0 {
-			skip := false
+			// a write of the linked file, but the target has put a newer one here
+			if isNewer && !isLive && bytes.Equal(oldEntry.GetHardLinkId(), newEntry.HardLinkId) {
+				nameReused = true
+			}
 			err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
 				if nameReused {
-					if skip, err = fs.needsNoWrite(client, targetKey, newEntry, func(linked *filer_pb.Entry) bool {
+					return fs.writeLinkedFile(client, targetKey, newEntry, signatures, func(linked *filer_pb.Entry) bool {
 						return stale(linked) || destinationHoldsContent(linked, newEntry)
-					}); skip || err != nil {
-						return err
-					}
+					})
 				}
 				linked, err = fs.linkName(client, targetKey, existingEntry, linkId, signatures)
 				return err
 			})
-			if skip {
-				return true, nil
+			if nameReused {
+				return true, err
 			}
 			if isLinkRefused(err) {
 				glog.Warningf("replicate %s as a file of its own: %v", targetKey, err)
@@ -830,8 +843,12 @@ func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (li
 		return nil, false, nameReused
 	}
 	live, nameReused, lookupErr := fs.sourceFile(sourcePath, entry)
+	if nameReused {
+		// a newer version comes with its own event, if under a name that is synced
+		defer func() { live = nil }()
+	}
 	if lookupErr == nil && live != nil && committedBefore(live, entry) {
-		return nil, false, nameReused
+		return nil, false, false
 	}
 	if sourceSupersedes(sourcePath, live, lookupErr, getEntryMtimeNs(entry)) {
 		return live, true, nameReused

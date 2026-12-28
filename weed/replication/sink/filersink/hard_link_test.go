@@ -100,7 +100,11 @@ func TestSourceVersionOfLinkedFile(t *testing.T) {
 		}
 		return value
 	}
-	replayed, other := version(5, "3,0a01"), srcEntry(9, "3,0b02")
+	stamped := func(entry *filer_pb.Entry, commitTsNs int64) *filer_pb.Entry {
+		entry.CommitTsNs = commitTsNs
+		return entry
+	}
+	replayed, other := stamped(version(5, "3,0a01"), 2), stamped(srcEntry(9, "3,0b02"), 3)
 	for _, tc := range []struct {
 		name                    string
 		entry                   *filer_pb.Entry
@@ -110,8 +114,10 @@ func TestSourceVersionOfLinkedFile(t *testing.T) {
 		{"the name holds the file", replayed, nil, false, false, false},
 		{"name gone, file unchanged", nil, record(replayed), false, false, true},
 		{"name reused, file unchanged", other, record(replayed), false, false, true},
-		{"name gone, file written again", nil, record(version(7, "3,0c03")), true, true, true},
+		{"name gone, file written again", nil, record(stamped(version(7, "3,0c03"), 3)), true, false, true},
 		{"file gone", other, nil, true, false, true},
+		{"the source has yet to update the name", stamped(srcEntry(1, "3,0b02"), 1), record(replayed), false, false, false},
+		{"the source has yet to update the file", nil, record(stamped(version(3, "3,0d04"), 1)), false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs := &FilerSink{filerSource: startSourceFilerServer(t, &linkSourceServer{entry: tc.entry, record: tc.record}), dir: "/dst"}

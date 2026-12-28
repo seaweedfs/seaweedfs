@@ -128,11 +128,12 @@ func isLinkRefused(err error) bool {
 
 // sourceFile looks up what replayed, an entry that was at sourcePath, is now. A
 // write of a hard-linked file is sent under one name: when that name is gone or
-// another file, nameReused, the file is looked up by its link instead.
+// another file, nameReused, the file is looked up by its link instead. A name
+// the source has yet to update says nothing.
 func (fs *FilerSink) sourceFile(sourcePath util.FullPath, replayed *filer_pb.Entry) (live *filer_pb.Entry, nameReused bool, err error) {
 	live, err = fs.sourceEntry(sourcePath)
 	linkId := replayed.GetHardLinkId()
-	if len(linkId) == 0 || err != nil && !isEntryNotFound(err) || err == nil && bytes.Equal(live.GetHardLinkId(), linkId) {
+	if len(linkId) == 0 || err != nil && !isEntryNotFound(err) || err == nil && (bytes.Equal(live.GetHardLinkId(), linkId) || committedBefore(live, replayed)) {
 		return live, false, err
 	}
 	err = fs.filerSource.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
@@ -145,17 +146,26 @@ func (fs *FilerSink) sourceFile(sourcePath util.FullPath, replayed *filer_pb.Ent
 	return live, true, err
 }
 
-// needsNoWrite reports whether an event whose name is another file by now can
-// be left out: the target has the linked file with what satisfied accepts, or
-// under no name, and the names it still has come with events of their own.
-// Writing it would take the name from the file the target has there.
-func (fs *FilerSink) needsNoWrite(client filer_pb.SeaweedFilerClient, key string, entry *filer_pb.Entry, satisfied func(existing *filer_pb.Entry) bool) (bool, error) {
+// writeLinkedFile applies the write of a hard-linked file that came under key, a
+// name that is another file by now. The name is left alone: in a two-way sync it
+// may be the target that changed it, and no event would bring it back. The file
+// is written under a name made for this and deleted after. satisfied tells that
+// the target's file needs no write.
+func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key string, entry *filer_pb.Entry, signatures []int32, satisfied func(linked *filer_pb.Entry) bool) error {
 	linkId := fs.targetLinkId(entry.HardLinkId)
-	if len(linkId) == 0 {
-		return false, nil
-	}
 	linked, err := linkedFile(client, util.FullPath(key), linkId)
-	return err == nil && (linked == nil || satisfied(linked)), err
+	// without a name on the target there is nothing to write: names it gets later come with events of their own
+	if err != nil || linked == nil {
+		return err
+	}
+	dir, _ := util.FullPath(key).DirAndName()
+	ownKey := string(util.NewFullPath(dir, fmt.Sprintf(".sync-%x", linkId)))
+	// one may be left from an interrupted run
+	if err := fs.deleteEntry(ownKey, true, false, signatures); err != nil || satisfied(linked) {
+		return err
+	}
+	err = fs.writeEntry(client, ownKey, nil, entry, signatures, func(existing, _ *filer_pb.Entry) bool { return satisfied(existing) })
+	return errors.Join(err, fs.deleteEntry(ownKey, true, false, signatures))
 }
 
 // keepsLink reports whether existing, a hard-linked name on the target, stays
