@@ -936,7 +936,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 
 	switch dstVersioningState {
 	case s3_constants.VersioningEnabled:
-		useInvertedFormat, err := s3a.getVersionIdFormat(dstBucket, normalizedObject)
+		useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(dstBucket, normalizedObject)
 		if err != nil {
 			return "", "", 0, fmt.Errorf("%w: %w", errCopyVersionLookup, err)
 		}
@@ -950,26 +950,44 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		versionObjectPath := normalizedObject + s3_constants.VersionsFolder + "/" + versionFileName
 
 		if owner != "" {
-			// One transaction writes the version file and makes it the latest.
+			// One transaction writes the version file and makes it the latest. A
+			// version committed since versionsEntry was read may order after this
+			// one: the commit is refused then, and repeated with a new id.
 			versionsDir := string(dstPath) + s3_constants.VersionsFolder
-			versionEntry := &filer_pb.Entry{Name: versionFileName}
-			copyEntryToTarget(versionEntry, dstEntry)
-			resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionFileName, versionEntry, cond, "", versionsDir, true, nil, "", []*filer_pb.ObjectMutation{
-				s3a.latestPointerRecompute(dstBucket, normalizedObject, useInvertedFormat, "", true),
-			})
-			if err != nil {
-				return "", "", 0, err
-			}
-			if err = routedPutError(resp); err != nil {
-				if resp.FailedMutation != nil {
-					// The version may be stored, and even be the latest one already.
-					if _, code := s3a.routedDeleteSpecificVersion(owner, dstBucket, normalizedObject, versionId, false, false, false, nil); code != s3err.ErrNone {
-						glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed commit error: code %d", versionId, dstBucket, normalizedObject, code)
-					}
+			for attempt := 1; ; attempt++ {
+				versionEntry := &filer_pb.Entry{Name: s3a.getVersionFileName(versionId)}
+				copyEntryToTarget(versionEntry, dstEntry)
+				var guard *filer_pb.WriteCondition
+				if attempt <= maxLatestGuardAttempts {
+					guard = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+						Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry,
+					}}}
 				}
-				return "", "", 0, fmt.Errorf("commit version %s of %s/%s: %w", versionId, dstBucket, normalizedObject, err)
+				resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, cond, "", versionsDir, true, guard, versionsDir, []*filer_pb.ObjectMutation{
+					s3a.latestPointerRecompute(dstBucket, normalizedObject, useInvertedFormat, "", true),
+				})
+				if err != nil {
+					return "", "", 0, err
+				}
+				if guard != nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation != nil && *resp.FailedMutation == 0 {
+					if useInvertedFormat, versionsEntry, err = s3a.lookupVersionIdFormat(dstBucket, normalizedObject); err != nil {
+						return "", "", 0, fmt.Errorf("%w: %w", errCopyVersionLookup, err)
+					}
+					versionId = generateVersionId(useInvertedFormat)
+					dstEntry.Extended[s3_constants.ExtVersionIdKey] = []byte(versionId)
+					continue
+				}
+				if err = routedPutError(resp); err != nil {
+					if resp.FailedMutation != nil {
+						// The version may be stored, and even be the latest one already.
+						if _, code := s3a.routedDeleteSpecificVersion(owner, dstBucket, normalizedObject, versionId, false, false, false, nil); code != s3err.ErrNone {
+							glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed commit error: code %d", versionId, dstBucket, normalizedObject, code)
+						}
+					}
+					return "", "", 0, fmt.Errorf("commit version %s of %s/%s: %w", versionId, dstBucket, normalizedObject, err)
+				}
+				return versionId, etag, resp.LogTsNs, nil
 			}
-			return versionId, etag, resp.LogTsNs, nil
 		}
 
 		if err = s3a.mkFile(s3a.bucketDir(dstBucket), versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {

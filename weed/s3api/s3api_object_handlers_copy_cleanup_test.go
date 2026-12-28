@@ -404,6 +404,48 @@ func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
 	}
 }
 
+// Another version is committed between the making of the copy's version id and
+// its commit, and has a later id. The copy commits last, so it gets a new id and
+// is the current version.
+func TestCopyObjectOrdersItsVersionAtTheCommit(t *testing.T) {
+	const versions = "/buckets/" + keepAliveDst + "/" + keepAliveObject + ".versions"
+	f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}}
+	s3a, _, _ := copyLeakServer(t, f)
+	s3a.bucketConfigCache.Set(keepAliveDst, &BucketConfig{Name: keepAliveDst, Ownership: s3_constants.OwnershipObjectWriter, Versioning: s3_constants.VersioningEnabled})
+	owner := startFakeFiler(t, f)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+	var other string
+	f.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+		if other != "" {
+			return
+		}
+		other = generateVersionId(true)
+		f.entries[versions] = &filer_pb.Entry{Name: keepAliveObject + ".versions", IsDirectory: true, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(other),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + other),
+		}}
+		f.entries[versions+"/v_"+other] = &filer_pb.Entry{Name: "v_" + other, Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(other)}}
+	}
+
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
+
+	id := rr.Header().Get("x-amz-version-id")
+	if rr.Code != http.StatusOK || id == "" || f.txnCount != 2 {
+		t.Fatalf("status = %d, version %q, %d transactions, want 200 at the second one", rr.Code, id, f.txnCount)
+	}
+	if latest := string(f.entries[versions].Extended[s3_constants.ExtLatestVersionFileNameKey]); latest != "v_"+id {
+		t.Errorf("the current version is %s, want the copy v_%s and not v_%s", latest, id, other)
+	}
+	for name := range f.entries {
+		if strings.HasPrefix(name, versions+"/") && name != versions+"/v_"+id && name != versions+"/v_"+other {
+			t.Errorf("the refused commit left %s", name)
+		}
+	}
+}
+
 // lateFailureFiler applies its first transaction, and answers that the second
 // mutation of it failed.
 type lateFailureFiler struct {
