@@ -358,14 +358,15 @@ func runeLen(s string) int {
 // substr in str that starts and ends on character boundaries, or 0. A valid
 // UTF-8 needle only matches between characters, so its first byte match is
 // the answer. An invalid one can match inside characters many times, so its
-// candidates come from a KMP scan, which keeps the search linear.
+// candidates after the first come from a KMP scan, which keeps the search
+// linear.
 func textPosition(str, substr string) int {
+	first := strings.Index(str, substr)
+	if first < 0 {
+		return 0
+	}
 	if utf8.ValidString(substr) {
-		idx := strings.Index(str, substr)
-		if idx < 0 {
-			return 0
-		}
-		return utf8.RuneCountInString(str[:idx]) + 1
+		return utf8.RuneCountInString(str[:first]) + 1
 	}
 	fail := make([]int, len(substr))
 	for i, k := 1, 0; i < len(substr); i++ {
@@ -378,7 +379,7 @@ func textPosition(str, substr string) int {
 		fail[i] = k
 	}
 	start, end, chars := 0, 0, 1
-	for i, k := 0, 0; i < len(str); i++ {
+	for i, k := first, 0; i < len(str); i++ {
 		for k > 0 && str[i] != substr[k] {
 			k = fail[k-1]
 		}
