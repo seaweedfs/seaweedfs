@@ -2244,7 +2244,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	lockClient := fs.newLockClient()
 	lock := lockClient.NewBlockingLongLivedLock(string(fullpath), string(fs.option.Host), 0)
 	if lock == nil {
-		return nil, fmt.Errorf("failed to acquire lock for %s", fullpath)
+		// As when the host of the filer that grants it is gone, and the masters
+		// have not noticed yet. Nothing is stored: the caller may send it again.
+		return nil, filer_pb.LockUnsettledError("failed to acquire lock for %s; retry the request", fullpath)
 	}
 	defer lock.Stop()
 	generation := lock.Generation()
@@ -2364,7 +2366,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// is not conditional, so a lapse after this check still goes unnoticed.
 	if !lock.IsLocked() || lock.Generation() != generation {
 		fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(entry.GetChunks(), appended))
-		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("lost distributed lock for %s; retry the request", fullpath)
+		return &filer_pb.AppendToEntryResponse{}, filer_pb.LockUnsettledError("lost distributed lock for %s; retry the request", fullpath)
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
