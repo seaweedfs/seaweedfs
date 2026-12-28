@@ -1290,9 +1290,13 @@ func bucketFromVirtualHost(host, domainConfig string) (string, bool) {
 	if hh, _, err := net.SplitHostPort(host); err == nil {
 		hostWithoutPort = hh
 	}
-	// The router matches a domain that names a port against the full host:port.
+	// The router matches a domain that names a port against the full host:port;
+	// a signed host leaves out a default port.
 	hostFor := func(domain string) string {
-		if strings.Contains(domain, ":") {
+		if _, port, err := net.SplitHostPort(domain); err == nil {
+			if host == hostWithoutPort && (port == "80" || port == "443") {
+				return net.JoinHostPort(host, port)
+			}
 			return host
 		}
 		return hostWithoutPort

@@ -2021,6 +2021,10 @@ func TestBucketFromVirtualHost(t *testing.T) {
 		{"alpha-bkt.s3.test:8333", "s3.test:8333", "alpha-bkt", true},
 		{"alpha-bkt.s3.test", "s3.test:8333", "", false},
 		{"alpha-bkt.s3.test:9000", "s3.test:8333", "", false},
+		{"alpha-bkt.s3.test", "s3.test:443", "alpha-bkt", true},
+		{"alpha-bkt.s3.test", "s3.test:80", "alpha-bkt", true},
+		{"alpha-bkt.s3.test:8333", "s3.test:443", "", false},
+		{"s3.test", "s3.test:443", "", false},
 		{"s3.test:8333", "s3.test:8333", "", false},
 		{"develop.s3.test:8333", "s3.test:8333,develop.s3.test:8333", "", false},
 	}
@@ -2153,6 +2157,8 @@ func TestSignedHostRetargetThroughRouter(t *testing.T) {
 		{"virtual host forwarded onto another bucket", "s3.test", "", "alpha-bkt.s3.test", "/report.txt", "beta-bkt.s3.test", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
 		{"port domain as signed", "s3.test:8333", "", "alpha-bkt.s3.test:8333", "/report.txt", "alpha-bkt.s3.test:8333", "", s3err.ErrNone},
 		{"port domain signed without port", "s3.test:8333", "", "alpha-bkt.s3.test", "/report.txt", "beta-bkt.s3.test:8333", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
+		{"default port domain as signed", "s3.test:80", "", "alpha-bkt.s3.test:80", "/report.txt", "alpha-bkt.s3.test:80", "", s3err.ErrNone},
+		{"default port domain forwarded onto another bucket", "s3.test:80", "", "alpha-bkt.s3.test:80", "/report.txt", "beta-bkt.s3.test:80", "alpha-bkt.s3.test", s3err.ErrAccessDenied},
 	}
 	for _, tt := range tests {
 		for _, presigned := range []bool{true, false} {
