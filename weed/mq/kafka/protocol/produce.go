@@ -95,6 +95,10 @@ func (h *Handler) parseRecordSet(recordSetData []byte) (recordCount int32, total
 func (h *Handler) produceToSeaweedMQ(ctx context.Context, topic string, partition int32, records []struct{ Key, Value []byte }) (int64, error) {
 	messages := make([]*mq_pb.DataMessage, 0, len(records))
 	for _, kv := range records {
+		// a record can ask the schema registry
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		key, value, err := h.schemaBasedRecord(topic, kv.Key, kv.Value)
 		if err != nil {
 			return 0, err
