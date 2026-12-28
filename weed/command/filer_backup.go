@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -250,6 +251,14 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 			return inner(resp)
 		}
 	}
+	copyEvent := generated
+	generated = func(resp *filer_pb.SubscribeMetadataResponse) error {
+		err := copyEvent(resp)
+		if skipSSEC(filer_pb.MetadataEventTargetFullPath(resp), err) {
+			return nil
+		}
+		return err
+	}
 
 	var processEventFn func(*filer_pb.SubscribeMetadataResponse) error
 	if *backupOption.ignore404Error {
@@ -428,6 +437,16 @@ func getSourceKey(resp *filer_pb.SubscribeMetadataResponse) string {
 	return ""
 }
 
+// skipSSEC reports, and logs, an SSE-C object that could not be copied: only
+// the client holds its key, so retrying it would stop the backup for good.
+func skipSSEC(path string, err error) bool {
+	if !errors.Is(err, s3_sse.ErrSSECNotDecryptable) {
+		return false
+	}
+	glog.Warningf("skip %s: %v", path, err)
+	return true
+}
+
 // isIgnorable404 returns true only for a genuine source-side 404, where skipping
 // the event is lossless: errors wrapping http.ErrNotFound, or carrying the S3
 // "404 Not Found: not found" status string (the AWS SDK breaks the unwrap chain).
@@ -590,6 +609,9 @@ func runInitialSnapshot(
 				// Seed only the version the pointer names; every other version
 				// file is skipped by the check above.
 				err := flattener.applyLatest(parentPath.Child(entry.Name), entry, true, nil)
+				if skipSSEC(source, err) {
+					return nil
+				}
 				if err != nil && ignore404Error {
 					if isIgnorable404(err) {
 						glog.V(0).Infof("initialSnapshot: versions dir %s moved on, ignore it: %s", sourceKey, err.Error())
@@ -610,6 +632,9 @@ func runInitialSnapshot(
 
 		targetKey := initialSnapshotTargetKey(dataSink, targetPath, sourcePath, sourceKey, entry)
 		if err := dataSink.CreateEntry(targetKey, entry, nil); err != nil {
+			if skipSSEC(source, err) {
+				return nil
+			}
 			// A file can be listed by TraverseBfs and then deleted before
 			// CreateEntry reads its chunks. The follow phase ignores 404s when
 			// -ignore404Error is set; apply the same policy here so the walk
