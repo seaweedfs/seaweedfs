@@ -231,7 +231,9 @@ func (fs *FilerServer) streamRenameEntryUnderLock(req *filer_pb.StreamRenameEntr
 	err := fs.underNamedLock(ctx, "StreamRenameEntry", req.LockName, req.LockToken, req.IsMoved, []util.FullPath{oldPath, newPath}, func(ctx context.Context) error {
 		return fs.streamRenameEntry(ctx, req, stream, false)
 	}, func(primary pb.ServerAddress) error {
-		return fs.relayStreamRenameEntry(ctx, req, stream, primary)
+		return pb.WithFilerClient(true, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.relayStreamRenameEntry(ctx, req, stream, primary, client)
+		})
 	})
 	return lockRefusalStatus(err)
 }

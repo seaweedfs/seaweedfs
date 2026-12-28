@@ -426,26 +426,24 @@ func getOrCreateConnection(address string, waitForReady bool, opts ...grpc.DialO
 	return vgc, nil
 }
 
-// AwaitGrpcConnection holds back a call to address while the connection it would
-// use is still being made, which takes gRPC 20 seconds to give up on when the
-// host is gone. It returns false as soon as wanted does: nothing was sent, so
-// the caller may as well call someone else. How an attempt to connect ended is
-// left for the call to report.
-func AwaitGrpcConnection(ctx context.Context, address string, wanted func() bool, opts ...grpc.DialOption) bool {
+// AwaitGrpcConnection holds back a call over conn while the connection is still
+// being made, which takes gRPC 20 seconds to give up on when the host is gone.
+// It returns false as soon as wanted does, and when conn is closed meanwhile:
+// nothing was sent, so the caller may as well call someone else. How an attempt
+// to connect ended is left for the call to report.
+func AwaitGrpcConnection(ctx context.Context, conn *grpc.ClientConn, wanted func() bool) bool {
 	for {
-		vgc, err := getOrCreateConnection(address, false, opts...)
-		if err != nil {
-			return true
-		}
-		state := vgc.GetState()
+		state := conn.GetState()
 		switch state {
 		case connectivity.Ready, connectivity.TransientFailure:
 			return true
+		case connectivity.Shutdown:
+			return false
 		case connectivity.Idle:
-			vgc.Connect()
+			conn.Connect()
 		}
 		poll, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-		vgc.WaitForStateChange(poll, state)
+		conn.WaitForStateChange(poll, state)
 		cancel()
 		if ctx.Err() != nil {
 			return true
