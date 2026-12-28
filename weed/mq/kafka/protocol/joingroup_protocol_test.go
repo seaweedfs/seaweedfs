@@ -237,3 +237,43 @@ func TestJoinGroupChoosesACommonProtocol(t *testing.T) {
 		t.Errorf("a protocol that one of two members lacks answered %d", c.errorCode)
 	}
 }
+
+// The gateway does not wait for the other members before it answers the leader, so the leader can
+// complete a generation they have not joined; their next heartbeat asks them to join it
+func TestHeartbeatOfAGenerationTheLeaderCompletedAlone(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+	group := func() *consumer.ConsumerGroup { return h.groupCoordinator.GetGroup("r") }
+	stable := func() {
+		group().Mu.Lock()
+		defer group().Mu.Unlock()
+		group().State = consumer.GroupStateStable
+	}
+	heartbeat := func(generation int32, memberID string) int16 {
+		str := func(s string) []byte { return append(binary.BigEndian.AppendUint16(nil, uint16(len(s))), s...) }
+		request := bytes.Join([][]byte{str("r"), binary.BigEndian.AppendUint32(nil, uint32(generation)), str(memberID)}, nil)
+		response, err := h.handleHeartbeat(1, 0, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int16(binary.BigEndian.Uint16(response))
+	}
+
+	leader := joinGroup(t, h, "r", "a", "", "consumer", "range")
+	follower := joinGroup(t, h, "r", "b", "", "consumer", "range")
+	stable()
+	again := joinGroup(t, h, "r", "a", leader.memberID, "consumer", "range")
+	stable()
+	if again.generation != follower.generation+1 {
+		t.Fatalf("the leader joining again: generation %d, want %d", again.generation, follower.generation+1)
+	}
+	if code := heartbeat(follower.generation, follower.memberID); code != ErrorCodeRebalanceInProgress {
+		t.Errorf("heartbeat of the generation before: error %d, want %d", code, ErrorCodeRebalanceInProgress)
+	}
+	if rejoined := joinGroup(t, h, "r", "b", follower.memberID, "consumer", "range"); rejoined.generation != again.generation {
+		t.Errorf("the follower joining again: generation %d, want %d", rejoined.generation, again.generation)
+	}
+	if code := heartbeat(again.generation+1, follower.memberID); code != ErrorCodeIllegalGeneration {
+		t.Errorf("heartbeat of a generation to come: error %d, want %d", code, ErrorCodeIllegalGeneration)
+	}
+}
