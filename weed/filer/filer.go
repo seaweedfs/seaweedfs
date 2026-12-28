@@ -633,7 +633,8 @@ func (f *Filer) CountLinkName(ctx context.Context, entry *Entry) error {
 
 // CanAddLink reports whether a name at path would share the record of the file
 // hardLinkId names, and not start another one for a file in another bucket.
-func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId) (bool, error) {
+// isFirst tells that no other name is known to the caller.
+func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId, isFirst bool) (bool, error) {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
 	if !ok {
 		return true, nil
@@ -646,7 +647,7 @@ func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId H
 		return err == nil, err
 	}
 	if owner, _ := f.BucketOwner(path); owner != "" { // the file may be with another filer
-		return false, nil
+		return isFirst, nil
 	}
 	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
 		return true, nil

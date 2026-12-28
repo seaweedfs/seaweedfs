@@ -9,7 +9,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
@@ -50,6 +52,14 @@ func TestOperationsOnBucketOwners(t *testing.T) {
 		c.own("one", c.filers[1])
 		c.own("two", c.filers[2])
 	})
+
+	synced, err := c.lookup("/buckets/one/moved")
+	require.NoError(t, err)
+	synced = &filer_pb.Entry{Attributes: synced.Attributes, HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 1}
+	synced.Attributes.FileMode = 0o644
+	require.NoError(t, c.addName(synced, "/buckets/one/synced"), "filer.sync creates the first name of a linked file")
+	synced.HardLinkCounter++
+	require.NoError(t, c.addName(synced, "/buckets/one/synced2"))
 
 	c.own("one", c.filers[2])
 	require.NoError(t, c.tryPut("/buckets/one/after", []byte("move")))
