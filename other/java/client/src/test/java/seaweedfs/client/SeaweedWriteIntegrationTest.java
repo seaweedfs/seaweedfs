@@ -109,6 +109,24 @@ public class SeaweedWriteIntegrationTest {
         }
     }
 
+    // The ttl of a file is set when it is created; what is appended later expires with it, not by a newer rule.
+    @Test(timeout = 30000)
+    public void testAppendKeepsTheTtlOfTheFile() throws Exception {
+        try (UploadServer server = new UploadServer(false, 0, 0, null, false)) {
+            FilerProto.Entry.Builder entry = FilerProto.Entry.newBuilder().setName("f")
+                    .setAttributes(FilerProto.FuseAttributes.newBuilder().setTtlSec(604800));
+            try (SeaweedOutputStream out = new SeaweedOutputStream(server.client, "/dir/f", entry, 0, 1024, "")) {
+                out.write(PAYLOAD);
+            }
+            assertEquals(604800, server.assigned.get(0).getTtlSec());
+
+            FilerProto.FileChunk chunk = FilerProto.FileChunk.newBuilder().setFileId("7,100000000").build();
+            SeaweedWrite.writeMeta(server.client, "/dir", entry.clearChunks().addAllChunks(Collections.nCopies(1001, chunk)));
+            assertEquals(604800, server.assigned.get(1).getTtlSec());
+            assertEquals(0, server.assigned.get(1).getReplication().length());
+        }
+    }
+
     private static final class UploadServer implements AutoCloseable {
         private final AtomicInteger assignments = new AtomicInteger();
         private final List<FilerProto.AssignVolumeRequest> assigned = Collections.synchronizedList(new ArrayList<>());
