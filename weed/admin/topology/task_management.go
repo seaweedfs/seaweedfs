@@ -15,6 +15,9 @@ func (at *ActiveTopology) useNodeIdsUnsafe(task *taskState) {
 	for nodeId, node := range at.nodes {
 		nodeIds[pb.NewServerAddressFromDataNode(node.nodeInfo).ToHttpAddress()] = nodeId
 	}
+	for nodeId := range at.nodes {
+		nodeIds[nodeId] = nodeId
+	}
 	for i := range task.Sources {
 		if nodeId, found := nodeIds[task.Sources[i].SourceServer]; found {
 			task.Sources[i].SourceServer = nodeId
