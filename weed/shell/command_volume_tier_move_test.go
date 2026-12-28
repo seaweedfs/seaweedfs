@@ -133,6 +133,28 @@ func TestTierMoveCompletionReconcilesOnlyIntoTheCopiesItKeeps(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A server in maintenance mode refuses to make its replica writable again, and
+// completing the move would delete the old replicas.
+func TestTierMoveCompletionKeepsNoReplicaOnAServerInMaintenance(t *testing.T) {
+	m, a, c := nodeWithId("ssd-m", "10.0.0.1:8080"), nodeWithId("ssd-a", "10.0.0.2:8080"), nodeWithId("hdd-c", "10.0.0.3:8080")
+	m.Maintenance = true
+	replicas := []*VolumeReplica{withReplication(t, replicaOn(m, "r1", "ssd"), "010"), withReplication(t, replicaOn(a, "r2", "ssd"), "010"), withReplication(t, replicaOn(c, "r3", "hdd"), "010")}
+
+	onTarget, _ := replicasOnTargetTier(replicas, types.SsdType, "")
+	require.Len(t, onTarget, 2)
+	assert.Equal(t, "ssd-a", onTarget[0].location.dataNode.Id, "the replica not in maintenance anchors first")
+
+	kept, err := keptOnCompletion(onTarget[0], onTarget, replicas, "000")
+	require.NoError(t, err)
+	assert.Equal(t, onTarget[:1], kept)
+
+	_, err = keptOnCompletion(onTarget[0], onTarget, replicas, "")
+	require.ErrorContains(t, err, "ssd-m is on a server in maintenance mode")
+
+	_, err = keptOnCompletion(onTarget[1], onTarget[1:], replicas, "000")
+	require.ErrorContains(t, err, "ssd-m is on a server in maintenance mode")
+}
+
 func TestLocationUrlsAreSortedForComparison(t *testing.T) {
 	a, b := nodeWithId("hot-a", "10.0.0.1:8080"), nodeWithId("hot-b", "10.0.0.4:8080")
 	assert.Equal(t, locationUrls([]wdclient.Location{listedAt(a), listedAt(b)}), locationUrls([]wdclient.Location{listedAt(b), listedAt(a)}))
