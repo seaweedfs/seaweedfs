@@ -93,8 +93,14 @@ func TestOffsetCommitOffersOnlyTheLayoutItReads(t *testing.T) {
 			t.Errorf("OffsetCommit v%d: %v", v, err)
 		}
 	}
-	if !slices.Contains(SupportedApiKeys, ApiKeyInfo{APIKeyOffsetCommit, 2, 2}) {
-		t.Error("OffsetCommit is not advertised as v2")
+	var advertised []ApiKeyInfo
+	for _, api := range SupportedApiKeys {
+		if api.ApiKey == APIKeyOffsetCommit {
+			advertised = append(advertised, api)
+		}
+	}
+	if !slices.Equal(advertised, []ApiKeyInfo{{APIKeyOffsetCommit, 2, 2}}) {
+		t.Errorf("OffsetCommit advertised as %v, want only v2", advertised)
 	}
 }
 
