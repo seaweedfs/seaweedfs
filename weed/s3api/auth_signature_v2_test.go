@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -754,4 +757,49 @@ func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Temporary credentials sign V2 too. boto3 presigns S3 URLs with V2 in
+// us-east-1 and puts the session token in the query.
+func TestSignatureV2WithSessionCredentials(t *testing.T) {
+	stsService, config := setupTestSTSService(t)
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
+	iam.SetIAMIntegration(&S3IAMIntegration{stsService: stsService, enabled: true})
+	session, token := issueTestSession(t, stsService, config)
+	cred := &Credential{AccessKey: session.Credentials.AccessKeyId, SecretKey: session.Credentials.SecretAccessKey}
+	const path = "/reports/data.csv"
+
+	presigned := func(secret, tokenParam string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		expires := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+		query := url.Values{"AWSAccessKeyId": {cred.AccessKey}, "Expires": {expires}, tokenParam: {token}}
+		signed := http.Header{}
+		signed.Set("X-Amz-Security-Token", token)
+		query.Set("Signature", preSignatureV2(&Credential{AccessKey: cred.AccessKey, SecretKey: secret}, req.Method, path, query.Encode(), signed, expires))
+		req.URL.RawQuery = query.Encode()
+		return req
+	}
+	for _, param := range []string{"x-amz-security-token", "X-Amz-Security-Token"} {
+		req := presigned(cred.SecretKey, param)
+		identity, errCode := iam.isReqAuthenticatedV2(req)
+		require.Equal(t, s3err.ErrNone, errCode, param)
+		assert.Equal(t, session.Principal, identity.PrincipalArn)
+		// where authorization reads it, to hold the session to its policies
+		assert.Equal(t, token, extractSessionToken(req), param)
+	}
+	_, errCode := iam.isReqAuthenticatedV2(presigned("not the secret", "x-amz-security-token"))
+	assert.Equal(t, s3err.ErrSignatureDoesNotMatch, errCode)
+
+	signed := httptest.NewRequest(http.MethodGet, path, nil)
+	signed.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	signed.Header.Set("X-Amz-Security-Token", token)
+	signed.Header.Set("Authorization", signatureV2(cred, signed.Method, path, "", signed.Header))
+	_, errCode = iam.isReqAuthenticatedV2(signed)
+	assert.Equal(t, s3err.ErrNone, errCode, "signed in the header")
+
+	// without its token the key is unknown
+	signed.Header.Del("X-Amz-Security-Token")
+	signed.Header.Set("Authorization", signatureV2(cred, signed.Method, path, "", signed.Header))
+	_, errCode = iam.isReqAuthenticatedV2(signed)
+	assert.Equal(t, s3err.ErrInvalidAccessKeyID, errCode)
 }
