@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
@@ -170,7 +171,7 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 		"stored headers": {stored: sent, want: sent},
 		"none stored":    {},
 		"one too long": {
-			stored: map[string]string{"Content-Encoding": "gzip", "Content-Disposition": strings.Repeat("x", maxMetadataSize-30)},
+			stored: map[string]string{"Content-Encoding": "gzip", "Content-Disposition": strings.Repeat("x", remote_storage.MaxMetadataSize-30)},
 			want:   map[string]string{"Content-Encoding": "gzip"},
 		},
 		"unusable": {stored: map[string]string{"Content-Disposition": "a\r\nb", "Expires": "tomorrow"}},
@@ -202,8 +203,8 @@ func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
 			stored: map[string]string{"cache-control": "no-store, max-age=soon", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
 		},
 		"Expires over the limit": {
-			stored: map[string]string{"Content-Encoding": strings.Repeat("x", maxMetadataSize-len("Content-Encoding")-20), "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
-			want:   map[string]string{"Content-Encoding": strings.Repeat("x", maxMetadataSize-len("Content-Encoding")-20)},
+			stored: map[string]string{"Content-Encoding": strings.Repeat("x", remote_storage.MaxMetadataSize-len("Content-Encoding")-20), "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+			want:   map[string]string{"Content-Encoding": strings.Repeat("x", remote_storage.MaxMetadataSize-len("Content-Encoding")-20)},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -308,7 +309,7 @@ func TestS3SinkCreateEntrySkipsOversizedMetadata(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000},
 		Content:    []byte("data"),
 		Extended: map[string][]byte{
-			"X-Amz-Meta-Big": []byte(strings.Repeat("x", maxMetadataSize)),
+			"X-Amz-Meta-Big": []byte(strings.Repeat("x", remote_storage.MaxMetadataSize)),
 			s3_constants.AmzObjectTaggingPrefix + "env": []byte("prod"),
 		},
 	}
@@ -317,32 +318,10 @@ func TestS3SinkCreateEntrySkipsOversizedMetadata(t *testing.T) {
 	require.Equal(t, "", rt.uploadReq.Header.Get("X-Amz-Meta-Mtime"))
 	require.Equal(t, "env=prod", rt.uploadReq.Header.Get("X-Amz-Tagging"))
 
-	entry.Extended["X-Amz-Meta-Big"] = []byte(strings.Repeat("x", maxMetadataSize-len("big")-len("mtime")-len("1700000000")))
+	entry.Extended["X-Amz-Meta-Big"] = []byte(strings.Repeat("x", remote_storage.MaxMetadataSize-len("big")-len("mtime")-len("1700000000")))
 	require.NoError(t, sink.CreateEntry("/dir/fits.bin", entry, nil))
 	require.Equal(t, string(entry.Extended["X-Amz-Meta-Big"]), rt.uploadReq.Header.Get("X-Amz-Meta-Big"))
 	require.Equal(t, "1700000000", rt.uploadReq.Header.Get("X-Amz-Meta-Mtime"))
-}
-
-func TestToMetadataSkipsInvalidHeaderNames(t *testing.T) {
-	metadata := toMetadata(map[string][]byte{
-		"X-Amz-Meta-Good":     []byte("yes"),
-		"X-Amz-Meta-bad key":  []byte("space"),
-		"X-Amz-Meta-bad\nkey": []byte("newline"),
-	})
-	require.Len(t, metadata, 1)
-	require.Equal(t, "yes", *metadata["good"])
-}
-
-func TestToMetadataPrefersCanonicalKeyOnCaseCollision(t *testing.T) {
-	for i := 0; i < 20; i++ {
-		metadata := toMetadata(map[string][]byte{
-			"x-amz-meta-project": []byte("legacy"),
-			"X-Amz-Meta-Project": []byte("canonical"),
-			"X-Amz-Meta-project": []byte("mixed"),
-		})
-		require.Len(t, metadata, 1)
-		require.Equal(t, "canonical", *metadata["project"])
-	}
 }
 
 func TestS3SinkCreateEntryForwardsOnlyMd5DigestsAsContentMd5(t *testing.T) {

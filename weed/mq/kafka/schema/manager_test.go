@@ -7,6 +7,10 @@ import (
 	"testing"
 
 	"github.com/linkedin/goavro/v2"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 func TestManager_DecodeMessage(t *testing.T) {
@@ -300,6 +304,90 @@ func TestManager_EncodeMessage(t *testing.T) {
 
 	if decodedMsg.RecordValue.Fields["name"].GetStringValue() != "Jane Smith" {
 		t.Error("Round-trip failed for name field")
+	}
+}
+
+// Fetch re-encodes a Protobuf value from its RecordValue, which keeps repeated fields as lists,
+// unsigned integers as their digits and map keys as text.
+func TestManager_EncodeProtobufFieldTypes(t *testing.T) {
+	const schemaText = `syntax = "proto3";
+message M {
+  message Item { string name = 1; uint32 qty = 2; }
+  repeated string tags = 1;
+  repeated Item items = 2;
+  repeated uint64 ids = 3;
+  uint32 u32 = 4;
+  uint64 u64 = 5;
+  fixed32 f32 = 6;
+  fixed64 f64 = 7;
+  map<int32, string> by_int32 = 8;
+  map<sint64, int64> by_sint64 = 9;
+  map<uint32, Item> by_uint32 = 10;
+  map<fixed64, uint32> by_fixed64 = 11;
+  map<bool, uint64> by_bool = 12;
+  oneof pick { string name = 13; uint32 count = 14; }
+}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]interface{}{"schema": schemaText, "schemaType": "PROTOBUF"})
+	}))
+	defer server.Close()
+	manager, err := NewManager(ManagerConfig{RegistryURL: server.URL})
+	if err != nil {
+		t.Fatalf("Failed to create manager: %v", err)
+	}
+	decoder, err := NewProtobufDecoderFromString(schemaText)
+	if err != nil {
+		t.Fatalf("Failed to parse the schema: %v", err)
+	}
+
+	produced := dynamicpb.NewMessage(decoder.descriptor)
+	if err := protojson.Unmarshal([]byte(`{
+		"tags": ["a", "b"], "items": [{"name": "x", "qty": 4294967295}, {}], "ids": ["18446744073709551615", "0"],
+		"u32": 4294967295, "u64": "18446744073709551615", "f32": 7, "f64": "8",
+		"byInt32": {"-1": "a", "2": "b"}, "bySint64": {"-9": "-10"}, "byUint32": {"4294967295": {"name": "y"}},
+		"byFixed64": {"18446744073709551615": 0}, "byBool": {"true": "1", "false": "0"}
+	}`), produced); err != nil {
+		t.Fatalf("Failed to build the message: %v", err)
+	}
+	payload, err := proto.Marshal(produced)
+	if err != nil {
+		t.Fatalf("Failed to marshal the message: %v", err)
+	}
+
+	decoded, err := manager.DecodeMessage(CreateConfluentEnvelope(FormatProtobuf, 1, nil, payload))
+	if err != nil {
+		t.Fatalf("Failed to decode: %v", err)
+	}
+	encoded, err := manager.EncodeMessage(decoded.RecordValue, 1, FormatProtobuf)
+	if err != nil {
+		t.Fatalf("Failed to encode: %v", err)
+	}
+	fetched := dynamicpb.NewMessage(decoder.descriptor)
+	if err := proto.Unmarshal(encoded[5:], fetched); err != nil {
+		t.Fatalf("Failed to unmarshal the fetched value: %v", err)
+	}
+	if !proto.Equal(produced, fetched) {
+		t.Errorf("fetched %v, produced %v", fetched, produced)
+	}
+
+	// what does not fit a field is an error, not a panic
+	text := &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: "1"}}
+	nulls := &schema_pb.Value{Kind: &schema_pb.Value_ListValue{ListValue: &schema_pb.ListValue{Values: []*schema_pb.Value{{}}}}}
+	sameKey := &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{
+		Fields: map[string]*schema_pb.Value{"1": text, "01": text}}}}
+	for _, c := range []struct {
+		field string
+		value *schema_pb.Value
+		fails bool
+	}{{"ids", text, true}, {"ids", nulls, true}, {"by_int32", text, true}, {"by_int32", sameKey, true}, {"u32", text, false}} {
+		record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{c.field: c.value}}
+		if _, err := manager.EncodeMessage(record, 1, FormatProtobuf); (err != nil) != c.fails {
+			t.Errorf("%s from %v: error %v", c.field, c.value, err)
+		}
+	}
+	bothOneofMembers := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"name": text, "count": text}}
+	if _, err := manager.EncodeMessage(bothOneofMembers, 1, FormatProtobuf); err == nil {
+		t.Error("two members of one oneof: no error")
 	}
 }
 
