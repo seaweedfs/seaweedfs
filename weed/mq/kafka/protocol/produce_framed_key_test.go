@@ -68,7 +68,7 @@ func TestProduceKeepsFramedKeys(t *testing.T) {
 		}
 		restarted := gateway(stored)
 		restarted.isSchematizedTopic("events") // as Fetch does first
-		if got := restarted.decodeRecordValueToKafkaMessage("events", stored.key, true); !bytes.Equal(got, tc.key) {
+		if got := restarted.decodeRecordValueToKafkaMessage("events", stored.key, true, func() bool { return restarted.hasKeySchema("events") }); !bytes.Equal(got, tc.key) {
 			t.Errorf("%s: fetched key %q, produced %q", tc.name, got, tc.key)
 		}
 		if (stored.value == nil) != (tc.value == nil) {
