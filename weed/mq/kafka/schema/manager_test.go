@@ -325,6 +325,7 @@ message M {
   map<uint32, Item> by_uint32 = 10;
   map<fixed64, uint32> by_fixed64 = 11;
   map<bool, uint64> by_bool = 12;
+  oneof pick { string name = 13; uint32 count = 14; }
 }`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{"schema": schemaText, "schemaType": "PROTOBUF"})
@@ -383,6 +384,10 @@ message M {
 		if _, err := manager.EncodeMessage(record, 1, FormatProtobuf); (err != nil) != c.fails {
 			t.Errorf("%s from %v: error %v", c.field, c.value, err)
 		}
+	}
+	bothOneofMembers := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"name": text, "count": text}}
+	if _, err := manager.EncodeMessage(bothOneofMembers, 1, FormatProtobuf); err == nil {
+		t.Error("two members of one oneof: no error")
 	}
 }
 

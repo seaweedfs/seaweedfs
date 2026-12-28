@@ -586,6 +586,11 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 		if err != nil {
 			return fmt.Errorf("failed to convert field %s: %w", key, err)
 		}
+		if oneof := fieldDesc.ContainingOneof(); oneof != nil {
+			if set := msg.WhichOneof(oneof); set != nil && set != fieldDesc {
+				return fmt.Errorf("fields %s and %s of oneof %s are both set", set.Name(), key, oneof.Name())
+			}
+		}
 
 		msg.Set(fieldDesc, protoValue)
 	}
