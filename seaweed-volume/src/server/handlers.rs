@@ -1552,6 +1552,14 @@ fn read_internal_error(body: impl IntoResponse) -> Response {
 /// volume, like Go's respVolumeNotLocal: the 404 says nothing about the file.
 const VOLUME_NOT_LOCAL: &str = "x-volume-not-local";
 
+/// The 404 of a server that does not have the volume.
+fn read_volume_not_local() -> Response {
+    let mut resp = read_invalid_needle();
+    resp.headers_mut()
+        .insert(VOLUME_NOT_LOCAL, header::HeaderValue::from_static("true"));
+    resp
+}
+
 /// Why no other server answered a forwarded read.
 enum NotForwarded {
     NoServer,
@@ -2214,10 +2222,7 @@ async fn proxy_missing_volume(
         || state.read_mode == ReadMode::Local
         || state.current_master().await.is_empty()
     {
-        let mut resp = read_invalid_needle();
-        resp.headers_mut()
-            .insert(VOLUME_NOT_LOCAL, header::HeaderValue::from_static("true"));
-        return resp;
+        return read_volume_not_local();
     }
 
     let info = match build_proxy_request_info(path, request_headers, &query_string, method) {
@@ -2476,6 +2481,9 @@ async fn read_ec_shard_needle(
         Ok(Err(crate::server::store_ec::EcMiss::Deleted)) => {
             return ControlFlow::Break(read_not_found());
         }
+        Ok(Err(crate::server::store_ec::EcMiss::VolumeNotFound)) => {
+            return ControlFlow::Break(read_volume_not_local());
+        }
         Ok(Err(_)) => return ControlFlow::Break(read_invalid_needle()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return ControlFlow::Break(read_invalid_needle());
@@ -2531,7 +2539,13 @@ async fn read_volume_needle(
         // Cookie mismatch
         Ok(Ok(None)) => return ControlFlow::Break(read_not_found()),
         Ok(Err(crate::storage::volume::VolumeError::NotFound)) => {
-            return ControlFlow::Break(read_invalid_needle());
+            // the volume can have left after the read was let in
+            let is_here = state.store.read().unwrap().has_volume(vid);
+            return ControlFlow::Break(if is_here {
+                read_invalid_needle()
+            } else {
+                read_volume_not_local()
+            });
         }
         Ok(Err(crate::storage::volume::VolumeError::Deleted)) => {
             return ControlFlow::Break(read_not_found());
@@ -8879,6 +8893,32 @@ pub(crate) mod tests {
                     "{servers:?}"
                 );
             }
+        }
+    }
+
+    /// A volume can leave after a read of it was let in. The 404 is then not one
+    /// for the file.
+    #[tokio::test]
+    async fn test_read_tells_a_volume_that_left_from_a_missing_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let (needle_id, cookie) = (NeedleId(0x77), Cookie(TEST_COOKIE));
+        let request_kind =
+            parse_read_request("/1,77", false, &ReadQueryParams::default(), &Method::GET).1;
+        let (here, gone) = (VolumeId(1), VolumeId(9));
+        let answers = [
+            read_volume_needle(&state, here, needle_id, cookie, false, request_kind, &mut None)
+                .await,
+            read_volume_needle(&state, gone, needle_id, cookie, false, request_kind, &mut None)
+                .await,
+            read_ec_shard_needle(&state, gone, needle_id, cookie).await,
+        ];
+        for (answer, marked) in answers.into_iter().zip([false, true, true]) {
+            let ControlFlow::Break(resp) = answer else {
+                panic!("read a file that is not there");
+            };
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert_eq!(resp.headers().contains_key(VOLUME_NOT_LOCAL), marked);
         }
     }
 

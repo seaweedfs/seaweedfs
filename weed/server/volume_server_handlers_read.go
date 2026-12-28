@@ -106,7 +106,8 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 // or redirect. The locations are cached for minutes, so when they turn out to be
 // old, a server being down or without the volume, the master is asked again. A
 // redirect does not show that, so it takes no cached ones. It returns whether the
-// read is answered, or its client gone. If not, err is what failed, or nil when
+// read is answered, or its client gone. If not, err is what failed last: the file
+// can be on a server that is down, although the master lists none. It is nil when
 // no other server has the volume.
 func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volumeId needle.VolumeId) (answered bool, err error) {
 	asked := make(map[string]bool)
