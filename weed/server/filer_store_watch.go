@@ -37,12 +37,15 @@ func (fs *FilerServer) watchStore(ctx context.Context) {
 				fs.filer.MasterClient.StayOutOfLockRing(false)
 				out = false
 			}
-		} else if silence := time.Since(answeredAt); !out && silence > storeSilenceLimit &&
-			// A store that was away for all of them is back for this one, too.
-			fs.othersMayTakeOver(ctx) && !fs.storeAnswers(ctx) {
-			glog.Warningf("LockRing: %s leaves until its store answers, silent for %v", fs.option.Host, silence.Round(time.Second))
-			fs.filer.MasterClient.StayOutOfLockRing(true)
-			out = true
+		} else if silence := time.Since(answeredAt); !out && silence > storeSilenceLimit && fs.othersMayTakeOver(ctx) {
+			if fs.storeAnswers(ctx) {
+				// A store that was away for all of them is back for this one, too.
+				answeredAt = time.Now()
+			} else {
+				glog.Warningf("LockRing: %s leaves until its store answers, silent for %v", fs.option.Host, silence.Round(time.Second))
+				fs.filer.MasterClient.StayOutOfLockRing(true)
+				out = true
+			}
 		}
 		select {
 		case <-ticker.C:
