@@ -843,16 +843,17 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 // is left alone.
 func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	for _, tc := range []struct {
-		name, mime                   string
-		history, rewrite, lookupFail bool
-		outcome                      s3_lifecycle_pb.LifecycleDeleteOutcome
-		object                       bool // "dir/" is still an object afterwards
+		name, mime                                string
+		history, dataVersion, rewrite, lookupFail bool
+		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
+		object                                    bool // "dir/" is still an object afterwards
 	}{
-		{"folder object", s3_constants.FolderMimeType, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object under a delete marker", s3_constants.FolderMimeType, true, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
-		{"folder object written again before the lock", s3_constants.FolderMimeType, false, true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
-		{"folder object written again, then unreadable under the lock", s3_constants.FolderMimeType, false, true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, true},
-		{"plain directory", "", false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
+		{"folder object", s3_constants.FolderMimeType, false, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object under a delete marker", s3_constants.FolderMimeType, true, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, false},
+		{"folder object over a version with data", s3_constants.FolderMimeType, true, true, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
+		{"folder object written again before the lock", s3_constants.FolderMimeType, false, false, true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, true},
+		{"folder object written again, then unreadable under the lock", s3_constants.FolderMimeType, false, false, true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, true},
+		{"plain directory", "", false, false, false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
@@ -866,6 +867,9 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 					s3_constants.ExtVersionIdKey:    []byte("m1"),
 					s3_constants.ExtDeleteMarkerKey: []byte("true"),
 				}}
+				if tc.dataVersion {
+					delete(fake.entries["/buckets/b/dir/.versions/v_m1"].Extended, s3_constants.ExtDeleteMarkerKey)
+				}
 			}
 			s3a := newPutTestServer(t, startFakeFiler(t, fake))
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
@@ -902,6 +906,9 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			require.Equal(t, tc.object, left != nil && left.IsDirectoryKeyObject())
 			if tc.mime == "" {
 				require.Len(t, fake.entries, 1, "no delete marker is written")
+			}
+			if tc.dataVersion {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/v_m1", "a version with data is kept")
 			}
 		})
 	}
