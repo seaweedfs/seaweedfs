@@ -848,12 +848,15 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 		history, dataVersion, rewrite, lookupFail bool
 		versionsObject                            bool // "dir/.versions" is an object of an unversioned bucket
 		writtenUnder                              bool // a key is written under the history while it is dropped
+		writtenMeanwhile                          bool // "dir/" is written again while the history is dropped, the lock lapsed
 		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
+		reason                                    string
 		object                                    bool // "dir/" is still an object afterwards
 	}{
 		{name: "folder object", mime: folder, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
 		{name: "folder object under a delete marker", mime: folder, history: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
-		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
+		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "HOLDS_VERSIONS", object: true},
+		{name: "folder object written again while its history is dropped", mime: folder, history: true, writtenMeanwhile: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY", object: true},
 		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
 		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
 		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
@@ -874,6 +877,11 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 				}}
 				if tc.dataVersion {
 					delete(fake.entries["/buckets/b/dir/.versions/v_m1"].Extended, s3_constants.ExtDeleteMarkerKey)
+				}
+			}
+			if tc.writtenMeanwhile {
+				fake.beforeDelete = func() {
+					fake.entries["/buckets/b/dir"].Attributes.Mtime++
 				}
 			}
 			if tc.writtenUnder {
@@ -917,6 +925,9 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			if tc.reason != "" {
+				require.Equal(t, tc.reason, resp.Reason)
+			}
 			left := fake.entries["/buckets/b/dir"]
 			require.Equal(t, tc.object, left != nil && left.IsDirectoryKeyObject())
 			if tc.mime == "" {

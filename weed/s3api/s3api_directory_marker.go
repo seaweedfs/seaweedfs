@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -45,9 +46,12 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // but completing a multipart upload of the object "dir" on its write owner does not
 // take it, and stores the object on the same directory entry: the removal commits on
 // the filer only while that entry is still the marker it decided about (see
-// removeDirectoryMarker). markersOnly refuses, with ErrPreconditionFailed, a
-// stale history that holds anything but delete markers.
-func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, markersOnly bool) s3err.ErrorCode {
+// removeDirectoryMarker). expiration is the lifecycle request a delete carries
+// out, nil for a client's: it removes only the entry of the identity that request
+// validated, answering ErrNoSuchKey for another, as the object write lock can
+// lapse meanwhile, and refuses with ErrPreconditionFailed a stale history that
+// holds anything but delete markers.
+func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
@@ -122,7 +126,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 			}
 			for _, entry := range entries {
 				startFrom = entry.Name
-				if markersOnly && string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+				if expiration != nil && string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
 					return s3err.ErrPreconditionFailed
 				}
 				checked = append(checked, entry.Name)
@@ -184,6 +188,10 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 					return nil
 				case lookupErr != nil:
 					return lookupErr
+				}
+				if expiration != nil && !identityMatches(computeEntryIdentity(resp.Entry), expiration.ExpectedIdentity) {
+					refused = s3err.ErrNoSuchKey
+					return nil
 				}
 				if remove, code := s3a.checkDirectoryMarker(resp.Entry, bucket, object, governanceBypassAllowed); !remove {
 					refused = code
