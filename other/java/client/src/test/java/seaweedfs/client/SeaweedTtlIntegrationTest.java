@@ -38,6 +38,7 @@ public class SeaweedTtlIntegrationTest {
             assertEquals(7200, existing.getAttributes().getTtlSec());
 
             SeaweedOutputStream fresh = new SeaweedOutputStream(client, "/dir/fresh");
+            assertThrows(IllegalArgumentException.class, () -> fresh.setTtlSec(-1));
             fresh.write("data".getBytes());
             assertThrows(IllegalStateException.class, () -> fresh.setTtlSec(3600));
         } finally {
