@@ -47,6 +47,9 @@ type FileHandle struct {
 	kernelSize atomic.Int64
 	// kernelSizeSince is when kernelSize last changed, a time.Time.
 	kernelSizeSince atomic.Value
+	// formerEnd is the page the kernel is to drop before it is told that
+	// another client made the file longer.
+	formerEnd formerEnd
 
 	// cache file has been written to
 	pendingAppend       bool
@@ -311,8 +314,7 @@ func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64
 	if !provablyOtherClock && versionTsNs <= fh.entryVersionTsNs.Load() {
 		return
 	}
-	fh.keepFormer(entry)
-	fh.SetEntry(entry)
+	fh.takePeerEntry(entry)
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 	fh.advanceEntryVersion(versionTsNs, signature)
 }

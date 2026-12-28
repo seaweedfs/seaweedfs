@@ -584,7 +584,7 @@ func TestPeerEventInvalidatesKernelAttr(t *testing.T) {
 			t.Fatalf("Open: %v", status)
 		}
 		defer k.wfs.ReleaseHandle(FileHandleId(out.Fh))
-		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.apply(kernelAttrTestEvent(100, 1001, time.Now().UnixNano(), peer))
 		k.wantAttrNotify("peer event for a file with an open handle")
 	})
 }

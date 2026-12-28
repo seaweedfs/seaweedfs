@@ -102,6 +102,8 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 				return status
 			}
 		}
+		// Else the kernel would drop the reply when it asks for the size next.
+		fileHandle.formerEnd.await()
 		out.Fh = uint64(openFh)
 		openFlags |= wfs.appendDirectIOFlag(in.Flags)
 		out.OpenFlags = openFlags
@@ -335,6 +337,11 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 		return
 	}
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+		// Held until the reply is recorded: once the page is gone, the kernel
+		// is told to ask again if the record is of the former size.
+		fh.formerEnd.mu.Lock()
+		defer fh.formerEnd.mu.Unlock()
+		out.Size = fh.formerEnd.told(out.Size)
 		if told := int64(out.Size) + 1; fh.kernelSize.Load() != told {
 			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
 			fh.kernelSize.Store(told)
