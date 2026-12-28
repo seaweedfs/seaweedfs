@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -45,8 +46,13 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // but completing a multipart upload of the object "dir" on its write owner does not
 // take it, and stores the object on the same directory entry: the removal commits on
 // the filer only while that entry is still the marker it decided about (see
-// removeDirectoryMarker).
-func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string) s3err.ErrorCode {
+// removeDirectoryMarker). expiration is the lifecycle request a delete carries
+// out, nil for a client's: it removes only the entry of the identity that request
+// validated, answering ErrNoSuchKey for another, as the object write lock can
+// lapse meanwhile, and ErrNotImplemented on a filer that cannot check it. It
+// also refuses with ErrPreconditionFailed a stale history that holds anything
+// but delete markers.
+func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
@@ -104,11 +110,21 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	// Drop a history an older build recorded for this key. Nothing writes one now, and
 	// leaving it behind keeps reporting the key in ListObjectVersions, so a history we
 	// cannot read or remove fails the delete rather than half finishing it.
-	switch _, historyErr := s3a.getObjectScopedEntryRoutedByKey(bucket, trimmedObject, markerDir, s3_constants.VersionsFolder); {
+	versioned, err := s3a.isVersioningConfigured(bucket)
+	if err != nil {
+		glog.Errorf("deleteDirectoryMarker: cannot read the versioning of %s: %v", bucket, err)
+		return s3err.ErrInternalError
+	}
+	switch history, historyErr := s3a.getObjectScopedEntryRoutedByKey(bucket, trimmedObject, markerDir, s3_constants.VersionsFolder); {
+	case historyErr == nil && (!versioned || !history.IsDirectory || history.IsDirectoryKeyObject()):
+		// Not a history: the object "dir/.versions", or keys under it in a bucket
+		// that never had versioning. It stays, and keeps the directory as any
+		// other child does.
 	case historyErr == nil:
 		// The removal below takes every entry under the key, so each has to be clear
 		// of a lock of its own.
 		versionsDir := markerDir + "/" + s3_constants.VersionsFolder
+		var checked []string
 		for startFrom := ""; ; {
 			entries, isLast, listErr := s3a.listObjectScopedEntriesRoutedByKey(bucket, trimmedObject, versionsDir, "", startFrom, false, 1000)
 			if listErr != nil {
@@ -117,6 +133,10 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 			}
 			for _, entry := range entries {
 				startFrom = entry.Name
+				if expiration != nil && string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+					return s3err.ErrPreconditionFailed
+				}
+				checked = append(checked, entry.Name)
 				versionId, named := entry.Extended[s3_constants.ExtVersionIdKey]
 				if !named {
 					// An entry an older build left without a version id is what this
@@ -137,7 +157,22 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 				break
 			}
 		}
-		if rmErr := s3a.rm(r.Context(), markerDir, s3_constants.VersionsFolder, true, true); rmErr != nil {
+		// Only the entries checked go: a key written under the history meanwhile
+		// takes another lock than this one, and keeps the filer from removing it.
+		for _, name := range checked {
+			if rmErr := s3a.rm(r.Context(), versionsDir, name, true, false); rmErr != nil {
+				glog.Errorf("deleteDirectoryMarker: failed to remove %s from the stale history of %s/%s: %v", name, bucket, object, rmErr)
+				return s3err.ErrInternalError
+			}
+		}
+		rmErr := s3a.removeStaleHistory(r.Context(), bucket, trimmedObject, markerDir)
+		if errors.Is(rmErr, errNoObjectTransaction) {
+			if expiration != nil {
+				return s3err.ErrNotImplemented
+			}
+			rmErr = s3a.rm(r.Context(), markerDir, s3_constants.VersionsFolder, true, false)
+		}
+		if rmErr != nil {
 			glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s: %v", bucket, object, rmErr)
 			return s3err.ErrInternalError
 		}
@@ -168,12 +203,21 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 				case lookupErr != nil:
 					return lookupErr
 				}
+				if expiration != nil && !identityMatches(computeEntryIdentity(resp.Entry), expiration.ExpectedIdentity) {
+					refused = s3err.ErrNoSuchKey
+					return nil
+				}
 				if remove, code := s3a.checkDirectoryMarker(resp.Entry, bucket, object, governanceBypassAllowed); !remove {
 					refused = code
 					return nil
 				}
 				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard)
 				switch {
+				case errors.Is(err, errNoObjectTransaction) && expiration != nil:
+					// The plain delete relies on the object write lock, which an
+					// expiration may have outlasted.
+					refused = s3err.ErrNotImplemented
+					return nil
 				case errors.Is(err, errNoObjectTransaction):
 					// A filer that predates transactions commits no write off the object
 					// write lock either: those writes are transactions too.
@@ -276,6 +320,50 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 		return errors.New(resp.Error)
 	}
 	return nil
+}
+
+// removeStaleHistory removes the emptied history "<markerDir>/.versions" only
+// while it is still a plain directory. A PutObject of the key "dir/.versions/"
+// commits on the same write owner under the same path lock, so the folder
+// object it writes there stays.
+func (s3a *S3ApiServer) removeStaleHistory(ctx context.Context, bucket, object, markerDir string) error {
+	versionsKey := object + "/" + s3_constants.VersionsFolder
+	owner := s3a.routableWriteOwner(bucket, versionsKey)
+	routeKey := ""
+	if owner != "" {
+		routeKey = s3a.objectRouteKey(bucket, versionsKey)
+	}
+	return s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
+		for attempt := 1; ; attempt++ {
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: markerDir, Name: s3_constants.VersionsFolder})
+			switch {
+			case errors.Is(err, filer_pb.ErrNotFound):
+				return nil
+			case err != nil:
+				return err
+			case !resp.Entry.IsDirectory || resp.Entry.IsDirectoryKeyObject():
+				return nil
+			}
+			txn, err := sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
+				RequestId: uuid.NewString(),
+				LockKey:   markerDir + "/" + s3_constants.VersionsFolder,
+				RouteKey:  routeKey,
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: markerDir, Name: s3_constants.VersionsFolder, IsDeleteData: true,
+					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}}}}},
+			})
+			switch {
+			case err != nil:
+				return err
+			case txn.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && attempt < directoryMarkerRemoveAttempts:
+				continue
+			case txn.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+				return errDirectoryMarkerChanged
+			case txn.Error != "":
+				return errors.New(txn.Error)
+			}
+			return nil
+		}
+	})
 }
 
 // isDirectoryMarkerOnly reports whether entry stores the key "<dir>/" and nothing

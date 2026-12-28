@@ -136,6 +136,11 @@ func Route(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, now tim
 	if info == nil {
 		return nil
 	}
+	// an upload is addressed by its .uploads directory, not by its key
+	objectKey := info.Key
+	if info.IsMPUInit {
+		objectKey = ev.Key
+	}
 	eventTime := time.Unix(0, ev.TsNs)
 
 	var matches []Match
@@ -181,7 +186,7 @@ func Route(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, now tim
 			EventTs:   eventTime,
 			DueTime:   dueTime,
 			Bucket:    ev.Bucket,
-			ObjectKey: ev.Key,
+			ObjectKey: objectKey,
 			Identity:  buildIdentity(ev),
 		})
 	}
@@ -805,11 +810,15 @@ func buildObjectInfo(ev *reader.Event, versioned bool) *s3lifecycle.ObjectInfo {
 			IsMPUInit: true,
 		}
 	}
+	key := ev.Key
 	if entry.IsDirectory {
-		return nil
+		if !IsFolderObject(key, entry) {
+			return nil
+		}
+		key += "/"
 	}
 	info := &s3lifecycle.ObjectInfo{
-		Key:         ev.Key,
+		Key:         key,
 		ModTime:     time.Unix(entry.Attributes.Mtime, int64(entry.Attributes.MtimeNs)),
 		Size:        int64(entry.Attributes.FileSize),
 		IsLatest:    true,
@@ -828,6 +837,16 @@ func buildObjectInfo(ev *reader.Event, versioned bool) *s3lifecycle.ObjectInfo {
 		info.IsDeleteMarker = true
 	}
 	return info
+}
+
+// IsFolderObject reports whether the directory entry at the bucket-relative key
+// is the object "<key>/" that PutObject stores in the directory itself. Plain
+// directories, and a directory holding the object "<key>", are not.
+func IsFolderObject(key string, entry *filer_pb.Entry) bool {
+	if key == s3_constants.MultipartUploadsFolder || strings.HasPrefix(key, s3_constants.MultipartUploadsFolder+"/") {
+		return false
+	}
+	return entry.IsDirectoryKeyObject() && !entry.IsPrefixObject() && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
 }
 
 // isVersionsContainerKey reports whether the bucket-relative key IS a
