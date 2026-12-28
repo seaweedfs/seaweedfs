@@ -76,15 +76,8 @@ public class SeaweedFileSystemStore {
                 permission,
                 umask);
 
-        // the filer would turn a file above the path into a folder
-        for (Path parent = path.getParent(); parent != null && !parent.isRoot(); parent = parent.getParent()) {
-            FilerProto.Entry entry = lookupEntry(parent);
-            if (entry != null) {
-                if (!entry.getIsDirectory()) {
-                    throw new ParentNotDirectoryException(parent + " is not a directory");
-                }
-                break;
-            }
+        if (isBelowFile(path)) {
+            throw new ParentNotDirectoryException(path + " is below a file");
         }
 
         return filerClient.mkdirs(
