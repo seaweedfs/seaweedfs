@@ -699,9 +699,10 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 			TtlSec:   wfs.option.TtlSec,
 			Rdev:     rdev,
 			Inode:    inode,
-			Indexed:  wfs.indexesInodes(context.Background()),
 		},
 	}
+
+	wfs.markIndexed(newEntry.Attributes)
 
 	if deferFilerCreate || wfs.option.WritebackCache {
 		// Insert a local placeholder into the metadata cache so that

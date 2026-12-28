@@ -1353,30 +1353,31 @@ func (x *FileId) GetCookie() uint32 {
 }
 
 type FuseAttributes struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FileSize      uint64                 `protobuf:"varint,1,opt,name=file_size,json=fileSize,proto3" json:"file_size,omitempty"`
-	Mtime         int64                  `protobuf:"varint,2,opt,name=mtime,proto3" json:"mtime,omitempty"` // unix time in seconds
-	FileMode      uint32                 `protobuf:"varint,3,opt,name=file_mode,json=fileMode,proto3" json:"file_mode,omitempty"`
-	Uid           uint32                 `protobuf:"varint,4,opt,name=uid,proto3" json:"uid,omitempty"`
-	Gid           uint32                 `protobuf:"varint,5,opt,name=gid,proto3" json:"gid,omitempty"`
-	Crtime        int64                  `protobuf:"varint,6,opt,name=crtime,proto3" json:"crtime,omitempty"` // unix time in seconds
-	Mime          string                 `protobuf:"bytes,7,opt,name=mime,proto3" json:"mime,omitempty"`
-	TtlSec        int32                  `protobuf:"varint,10,opt,name=ttl_sec,json=ttlSec,proto3" json:"ttl_sec,omitempty"`
-	UserName      string                 `protobuf:"bytes,11,opt,name=user_name,json=userName,proto3" json:"user_name,omitempty"`    // for hdfs
-	GroupName     []string               `protobuf:"bytes,12,rep,name=group_name,json=groupName,proto3" json:"group_name,omitempty"` // for hdfs
-	SymlinkTarget string                 `protobuf:"bytes,13,opt,name=symlink_target,json=symlinkTarget,proto3" json:"symlink_target,omitempty"`
-	Md5           []byte                 `protobuf:"bytes,14,opt,name=md5,proto3" json:"md5,omitempty"`
-	Rdev          uint32                 `protobuf:"varint,16,opt,name=rdev,proto3" json:"rdev,omitempty"`
-	Inode         uint64                 `protobuf:"varint,17,opt,name=inode,proto3" json:"inode,omitempty"`
-	Ctime         int64                  `protobuf:"varint,18,opt,name=ctime,proto3" json:"ctime,omitempty"`                       // unix time in seconds, inode change time
-	MtimeNs       int32                  `protobuf:"varint,19,opt,name=mtime_ns,json=mtimeNs,proto3" json:"mtime_ns,omitempty"`    // nanosecond component of mtime (0-999999999)
-	CtimeNs       int32                  `protobuf:"varint,20,opt,name=ctime_ns,json=ctimeNs,proto3" json:"ctime_ns,omitempty"`    // nanosecond component of ctime (0-999999999)
-	CrtimeNs      int32                  `protobuf:"varint,21,opt,name=crtime_ns,json=crtimeNs,proto3" json:"crtime_ns,omitempty"` // nanosecond component of crtime (0-999999999)
-	Atime         int64                  `protobuf:"varint,22,opt,name=atime,proto3" json:"atime,omitempty"`                       // unix time in seconds, last access time
-	AtimeNs       int32                  `protobuf:"varint,23,opt,name=atime_ns,json=atimeNs,proto3" json:"atime_ns,omitempty"`    // nanosecond component of atime (0-999999999)
-	Indexed       bool                   `protobuf:"varint,24,opt,name=indexed,proto3" json:"indexed,omitempty"`                   // the filer keeps an InodeRow for inode
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	FileSize        uint64                 `protobuf:"varint,1,opt,name=file_size,json=fileSize,proto3" json:"file_size,omitempty"`
+	Mtime           int64                  `protobuf:"varint,2,opt,name=mtime,proto3" json:"mtime,omitempty"` // unix time in seconds
+	FileMode        uint32                 `protobuf:"varint,3,opt,name=file_mode,json=fileMode,proto3" json:"file_mode,omitempty"`
+	Uid             uint32                 `protobuf:"varint,4,opt,name=uid,proto3" json:"uid,omitempty"`
+	Gid             uint32                 `protobuf:"varint,5,opt,name=gid,proto3" json:"gid,omitempty"`
+	Crtime          int64                  `protobuf:"varint,6,opt,name=crtime,proto3" json:"crtime,omitempty"` // unix time in seconds
+	Mime            string                 `protobuf:"bytes,7,opt,name=mime,proto3" json:"mime,omitempty"`
+	TtlSec          int32                  `protobuf:"varint,10,opt,name=ttl_sec,json=ttlSec,proto3" json:"ttl_sec,omitempty"`
+	UserName        string                 `protobuf:"bytes,11,opt,name=user_name,json=userName,proto3" json:"user_name,omitempty"`    // for hdfs
+	GroupName       []string               `protobuf:"bytes,12,rep,name=group_name,json=groupName,proto3" json:"group_name,omitempty"` // for hdfs
+	SymlinkTarget   string                 `protobuf:"bytes,13,opt,name=symlink_target,json=symlinkTarget,proto3" json:"symlink_target,omitempty"`
+	Md5             []byte                 `protobuf:"bytes,14,opt,name=md5,proto3" json:"md5,omitempty"`
+	Rdev            uint32                 `protobuf:"varint,16,opt,name=rdev,proto3" json:"rdev,omitempty"`
+	Inode           uint64                 `protobuf:"varint,17,opt,name=inode,proto3" json:"inode,omitempty"`
+	Ctime           int64                  `protobuf:"varint,18,opt,name=ctime,proto3" json:"ctime,omitempty"`                                              // unix time in seconds, inode change time
+	MtimeNs         int32                  `protobuf:"varint,19,opt,name=mtime_ns,json=mtimeNs,proto3" json:"mtime_ns,omitempty"`                           // nanosecond component of mtime (0-999999999)
+	CtimeNs         int32                  `protobuf:"varint,20,opt,name=ctime_ns,json=ctimeNs,proto3" json:"ctime_ns,omitempty"`                           // nanosecond component of ctime (0-999999999)
+	CrtimeNs        int32                  `protobuf:"varint,21,opt,name=crtime_ns,json=crtimeNs,proto3" json:"crtime_ns,omitempty"`                        // nanosecond component of crtime (0-999999999)
+	Atime           int64                  `protobuf:"varint,22,opt,name=atime,proto3" json:"atime,omitempty"`                                              // unix time in seconds, last access time
+	AtimeNs         int32                  `protobuf:"varint,23,opt,name=atime_ns,json=atimeNs,proto3" json:"atime_ns,omitempty"`                           // nanosecond component of atime (0-999999999)
+	Indexed         bool                   `protobuf:"varint,24,opt,name=indexed,proto3" json:"indexed,omitempty"`                                          // the filer keeps an InodeRow for inode
+	IndexedFromRoot bool                   `protobuf:"varint,25,opt,name=indexed_from_root,json=indexedFromRoot,proto3" json:"indexed_from_root,omitempty"` // and finds it without knowing the bucket
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *FuseAttributes) Reset() {
@@ -1556,12 +1557,22 @@ func (x *FuseAttributes) GetIndexed() bool {
 	return false
 }
 
+func (x *FuseAttributes) GetIndexedFromRoot() bool {
+	if x != nil {
+		return x.IndexedFromRoot
+	}
+	return false
+}
+
 // InodeRow leads from an inode number to its file. The filer stores it as a
 // key-value record, for entries that are indexed.
 type InodeRow struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          []byte                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`                                 // from the bucket, where the store keeps the row with it
-	HardLinkId    []byte                 `protobuf:"bytes,2,opt,name=hard_link_id,json=hardLinkId,proto3" json:"hard_link_id,omitempty"` // instead of the path of a hard-linked file
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Path       []byte                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`                                 // from the bucket, where the store keeps the row with it
+	HardLinkId []byte                 `protobuf:"bytes,2,opt,name=hard_link_id,json=hardLinkId,proto3" json:"hard_link_id,omitempty"` // instead of the path of a hard-linked file
+	// The inode of the bucket's directory, for an entry with indexed_from_root.
+	// A row outside the buckets has nothing else, and leads to the bucket's row.
+	BucketInode   uint64 `protobuf:"fixed64,3,opt,name=bucket_inode,json=bucketInode,proto3" json:"bucket_inode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1608,6 +1619,13 @@ func (x *InodeRow) GetHardLinkId() []byte {
 		return x.HardLinkId
 	}
 	return nil
+}
+
+func (x *InodeRow) GetBucketInode() uint64 {
+	if x != nil {
+		return x.BucketInode
+	}
+	return 0
 }
 
 type CreateEntryRequest struct {
@@ -3096,6 +3114,7 @@ type IndexInodesRequest struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Items         []*IndexInodesRequest_Item `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
 	Signatures    []int32                    `protobuf:"varint,2,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
+	FromRoot      bool                       `protobuf:"varint,3,opt,name=from_root,json=fromRoot,proto3" json:"from_root,omitempty"` // sent by a mount wider than one bucket
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3142,6 +3161,13 @@ func (x *IndexInodesRequest) GetSignatures() []int32 {
 		return x.Signatures
 	}
 	return nil
+}
+
+func (x *IndexInodesRequest) GetFromRoot() bool {
+	if x != nil {
+		return x.FromRoot
+	}
+	return false
 }
 
 type IndexInodesResponse struct {
@@ -8914,7 +8940,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x06FileId\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\x12\x19\n" +
 	"\bfile_key\x18\x02 \x01(\x04R\afileKey\x12\x16\n" +
-	"\x06cookie\x18\x03 \x01(\aR\x06cookie\"\x9c\x04\n" +
+	"\x06cookie\x18\x03 \x01(\aR\x06cookie\"\xc8\x04\n" +
 	"\x0eFuseAttributes\x12\x1b\n" +
 	"\tfile_size\x18\x01 \x01(\x04R\bfileSize\x12\x14\n" +
 	"\x05mtime\x18\x02 \x01(\x03R\x05mtime\x12\x1b\n" +
@@ -8938,11 +8964,13 @@ const file_filer_proto_rawDesc = "" +
 	"\tcrtime_ns\x18\x15 \x01(\x05R\bcrtimeNs\x12\x14\n" +
 	"\x05atime\x18\x16 \x01(\x03R\x05atime\x12\x19\n" +
 	"\batime_ns\x18\x17 \x01(\x05R\aatimeNs\x12\x18\n" +
-	"\aindexed\x18\x18 \x01(\bR\aindexed\"@\n" +
+	"\aindexed\x18\x18 \x01(\bR\aindexed\x12*\n" +
+	"\x11indexed_from_root\x18\x19 \x01(\bR\x0findexedFromRoot\"c\n" +
 	"\bInodeRow\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\fR\x04path\x12 \n" +
 	"\fhard_link_id\x18\x02 \x01(\fR\n" +
-	"hardLinkId\"\xb0\x05\n" +
+	"hardLinkId\x12!\n" +
+	"\fbucket_inode\x18\x03 \x01(\x06R\vbucketInode\"\xb0\x05\n" +
 	"\x12CreateEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x15\n" +
@@ -9137,12 +9165,13 @@ const file_filer_proto_rawDesc = "" +
 	"\bis_moved\x18\a \x01(\bR\aisMoved\"\x83\x01\n" +
 	"\x11LinkEntryResponse\x125\n" +
 	"\x06source\x18\x01 \x01(\v2\x1d.filer_pb.UpdateEntryResponseR\x06source\x127\n" +
-	"\acreated\x18\x02 \x01(\v2\x1d.filer_pb.CreateEntryResponseR\acreated\"\xbd\x01\n" +
+	"\acreated\x18\x02 \x01(\v2\x1d.filer_pb.CreateEntryResponseR\acreated\"\xda\x01\n" +
 	"\x12IndexInodesRequest\x127\n" +
 	"\x05items\x18\x01 \x03(\v2!.filer_pb.IndexInodesRequest.ItemR\x05items\x12\x1e\n" +
 	"\n" +
 	"signatures\x18\x02 \x03(\x05R\n" +
-	"signatures\x1aN\n" +
+	"signatures\x12\x1b\n" +
+	"\tfrom_root\x18\x03 \x01(\bR\bfromRoot\x1aN\n" +
 	"\x04Item\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +

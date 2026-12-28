@@ -997,6 +997,18 @@ func (m *FuseAttributes) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.IndexedFromRoot {
+		i--
+		if m.IndexedFromRoot {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0xc8
+	}
 	if m.Indexed {
 		i--
 		if m.Indexed {
@@ -1169,6 +1181,12 @@ func (m *InodeRow) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.BucketInode != 0 {
+		i -= 8
+		binary.LittleEndian.PutUint64(dAtA[i:], uint64(m.BucketInode))
+		i--
+		dAtA[i] = 0x19
 	}
 	if len(m.HardLinkId) > 0 {
 		i -= len(m.HardLinkId)
@@ -2858,6 +2876,16 @@ func (m *IndexInodesRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.FromRoot {
+		i--
+		if m.FromRoot {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x18
 	}
 	if len(m.Signatures) > 0 {
 		var pksize2 int
@@ -8487,6 +8515,9 @@ func (m *FuseAttributes) SizeVT() (n int) {
 	if m.Indexed {
 		n += 3
 	}
+	if m.IndexedFromRoot {
+		n += 3
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -8504,6 +8535,9 @@ func (m *InodeRow) SizeVT() (n int) {
 	l = len(m.HardLinkId)
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if m.BucketInode != 0 {
+		n += 9
 	}
 	n += len(m.unknownFields)
 	return n
@@ -9177,6 +9211,9 @@ func (m *IndexInodesRequest) SizeVT() (n int) {
 			l += protohelpers.SizeOfVarint(uint64(e))
 		}
 		n += 1 + protohelpers.SizeOfVarint(uint64(l)) + l
+	}
+	if m.FromRoot {
+		n += 2
 	}
 	n += len(m.unknownFields)
 	return n
@@ -14334,6 +14371,26 @@ func (m *FuseAttributes) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.Indexed = bool(v != 0)
+		case 25:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field IndexedFromRoot", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.IndexedFromRoot = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -14453,6 +14510,16 @@ func (m *InodeRow) UnmarshalVT(dAtA []byte) error {
 				m.HardLinkId = []byte{}
 			}
 			iNdEx = postIndex
+		case 3:
+			if wireType != 1 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BucketInode", wireType)
+			}
+			m.BucketInode = 0
+			if (iNdEx + 8) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.BucketInode = uint64(binary.LittleEndian.Uint64(dAtA[iNdEx:]))
+			iNdEx += 8
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -19400,6 +19467,26 @@ func (m *IndexInodesRequest) UnmarshalVT(dAtA []byte) error {
 			} else {
 				return fmt.Errorf("proto: wrong wireType = %d for field Signatures", wireType)
 			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FromRoot", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FromRoot = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

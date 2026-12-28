@@ -389,6 +389,9 @@ func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.
 	actualStore := fsw.getActualStore(fp + "/")
 	defer deleteFolderChildrenRequests.begin(actualStore).end()
 
+	if actualStore == fsw.defaultStore {
+		fsw.dropInodePointers(ctx, fp)
+	}
 	return actualStore.DeleteFolderChildren(ctx, fp)
 }
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,14 +49,30 @@ func TestFileHandlesOutliveTheMount(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("only root opens files by their handles")
 	}
-	c := startTestCluster(t, "-nfsExport", "-filer.path=/shared")
-	at := func(m int, name string) string { return filepath.Join(c.mountPoints[m], name) }
+	t.Run("one directory", func(t *testing.T) { testFileHandles(t, "/shared", "/shared", "filerldb2") })
+	t.Run("all buckets", func(t *testing.T) {
+		// a store that keeps each bucket apart
+		t.Setenv("WEED_LEVELDB2_ENABLED", "false")
+		t.Setenv("WEED_LEVELDB3_ENABLED", "true")
+		t.Setenv("WEED_LEVELDB3_DIR", "./filerldb3")
+		testFileHandles(t, "/", "/buckets/photos", "filerldb3")
+	})
+}
+
+// testFileHandles works on files in dir, through mounts of root.
+func testFileHandles(t *testing.T, root, dir, store string) {
+	c := startTestCluster(t, "-nfsExport", "-filer.path="+root)
+	require.DirExists(t, filepath.Join(c.baseDir, "filer0", store))
+	at := func(m int, name string) string {
+		return filepath.Join(c.mountPoints[m], strings.TrimPrefix(dir, root), name)
+	}
+	require.NoError(t, os.MkdirAll(at(0, ""), 0o755))
 	require.NoError(t, os.Mkdir(at(0, "dir"), 0o755))
 	for _, name := range []string{"dir/kept", "dir/renamed", "dir/linked", "dir/deleted"} {
 		require.NoError(t, os.WriteFile(at(0, name), []byte(name), 0o644))
 	}
 	require.NoError(t, os.Link(at(0, "dir/linked"), at(0, "second")))
-	c.send(t, "PUT", "/shared/dir/uploaded", []byte("dir/uploaded"))
+	c.send(t, "PUT", dir+"/dir/uploaded", []byte("dir/uploaded"))
 	require.Eventually(t, func() bool { return inodeOf(at(0, "dir/uploaded")) != 0 }, 15*time.Second, 50*time.Millisecond)
 
 	handles := map[string]unix.FileHandle{}
@@ -63,8 +80,8 @@ func TestFileHandlesOutliveTheMount(t *testing.T) {
 		handle, _, err := unix.NameToHandleAt(unix.AT_FDCWD, at(0, name), 0)
 		require.NoError(t, err, name)
 		handles[name] = handle
-		dir, base := filepath.Split("/shared/" + name)
-		require.Eventually(t, func() bool { return c.isIndexed(t, filepath.Clean(dir), base) }, 15*time.Second, 50*time.Millisecond, name)
+		parent, base := filepath.Split(dir + "/" + name)
+		require.Eventually(t, func() bool { return c.isIndexed(t, filepath.Clean(parent), base) }, 15*time.Second, 50*time.Millisecond, name)
 	}
 	require.NoError(t, os.Rename(at(0, "dir/renamed"), at(0, "moved")))
 	require.NoError(t, os.Remove(at(0, "dir/linked")))

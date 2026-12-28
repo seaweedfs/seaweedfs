@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -23,19 +25,25 @@ import (
 type inodeIndexFiler struct {
 	*hardLinkFiler
 	old        bool // does not have the calls
+	needBucket bool // does not have indexed_from_root
 	failLookup error
 	indexed    chan *filer_pb.IndexInodesRequest_Item
+	fromRoot   atomic.Bool // of the last IndexInodes
 }
 
 func (s *inodeIndexFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
 	resp := &filer_pb.GetFilerConfigurationResponse{}
 	if !s.old {
 		resp.Capabilities = []string{filer_pb.OfEveryFiler(filer_pb.CapabilityInodeIndex)}
+		if !s.needBucket {
+			resp.Capabilities = append(resp.Capabilities, filer_pb.OfEveryFiler(filer_pb.CapabilityInodeIndexFromRoot))
+		}
 	}
 	return resp, nil
 }
 
 func (s *inodeIndexFiler) IndexInodes(_ context.Context, r *filer_pb.IndexInodesRequest) (*filer_pb.IndexInodesResponse, error) {
+	s.fromRoot.Store(r.FromRoot)
 	for _, item := range r.Items {
 		s.indexed <- item
 	}
@@ -75,8 +83,14 @@ func newInodeIndexMount(t *testing.T, export, old bool) (*WFS, *inodeIndexFiler)
 }
 
 func TestExportedMountIndexesWhatItCreates(t *testing.T) {
-	for _, c := range []struct{ export, old, want bool }{{true, false, true}, {false, false, false}, {true, true, false}} {
+	for _, c := range []struct{ export, old, needBucket, want, fromRoot bool }{
+		{export: true, want: true, fromRoot: true},
+		{export: true, needBucket: true, want: true},
+		{export: true, old: true},
+		{},
+	} {
 		wfs, fake := newInodeIndexMount(t, c.export, c.old)
+		fake.needBucket = c.needBucket
 		root := fuse.InHeader{NodeId: 1}
 		if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: root, Mode: 0o755}, "dir", &fuse.EntryOut{}); code != fuse.OK {
 			t.Fatalf("mkdir: %v", code)
@@ -88,28 +102,41 @@ func TestExportedMountIndexesWhatItCreates(t *testing.T) {
 			t.Fatalf("symlink: %v", code)
 		}
 		for _, name := range []string{"dir", "file", "link"} {
-			if got := fake.stored(name).Attributes.Indexed; got != c.want {
-				t.Errorf("export %v, old filer %v: %s indexed %v, want %v", c.export, c.old, name, got, c.want)
+			if got := fake.stored(name).Attributes; got.Indexed != c.want || got.IndexedFromRoot != c.fromRoot {
+				t.Errorf("%+v: %s indexed %v, from root %v", c, name, got.Indexed, got.IndexedFromRoot)
 			}
 		}
 	}
 }
 
 func TestExportedMountIndexesWhatItLooksUp(t *testing.T) {
-	wfs, fake := newInodeIndexMount(t, true, false)
-	for i, name := range []string{"new", "old"} {
-		fake.store(&filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: uint64(42 + i), FileMode: 0o600, Crtime: 1, Mtime: 1, Indexed: name == "new"}})
-		if code := wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, name, &fuse.EntryOut{}); code != fuse.OK {
-			t.Fatalf("lookup %s: %v", name, code)
+	names := []string{"from-root", "indexed", "old"}
+	for _, c := range []struct {
+		root       string
+		needBucket bool
+		want       []string
+	}{{"/", false, names[1:]}, {"/", true, names[2:]}, {"/buckets/b", false, names[2:]}} {
+		wfs, fake := newInodeIndexMount(t, true, false)
+		wfs.option.FilerMountRootPath, fake.needBucket = c.root, c.needBucket
+		for i, name := range names {
+			fake.store(&filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: uint64(42 + i), FileMode: 0o600, Crtime: 1, Mtime: 1, Indexed: i < 2, IndexedFromRoot: i < 1}})
+			if code := wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, name, &fuse.EntryOut{}); code != fuse.OK {
+				t.Fatalf("lookup %s: %v", name, code)
+			}
 		}
-	}
-	select {
-	case item := <-fake.indexed:
-		if item.Directory != "/" || item.Name != "old" || item.Inode != 43 {
-			t.Fatalf("the filer was asked to index %v", item)
+		for _, want := range c.want {
+			select {
+			case item := <-fake.indexed:
+				if item.Directory != "/" || item.Name != want || item.Inode != uint64(42+slices.Index(names, want)) {
+					t.Fatalf("mount of %s: the filer was asked to index %v, want %s", c.root, item, want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("mount of %s: the filer was not asked to index %s", c.root, want)
+			}
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the filer was not asked to index the file")
+		if got, want := fake.fromRoot.Load(), c.root == "/" && !c.needBucket; got != want {
+			t.Errorf("mount of %s: indexed from root %v, want %v", c.root, got, want)
+		}
 	}
 }
 
@@ -198,12 +225,15 @@ func TestHandleOfAFileWithAnotherName(t *testing.T) {
 
 func TestExportedHandlesNotRecordedWhenIndexed(t *testing.T) {
 	for _, c := range []struct {
-		root string
-		old  bool
-		want bool
-	}{{"/buckets/b", false, false}, {"/data", false, false}, {"/buckets", false, true}, {"/", false, true}, {"/buckets/b", true, true}} {
-		wfs, _ := newInodeIndexMount(t, true, c.old)
-		wfs.option.FilerMountRootPath = c.root
+		root                  string
+		old, needBucket, want bool
+	}{
+		{root: "/buckets/b"}, {root: "/buckets/b", needBucket: true}, {root: "/buckets/b", old: true, want: true},
+		{root: "/data"}, {root: "/buckets"}, {root: "/"},
+		{root: "/buckets", needBucket: true, want: true}, {root: "/", needBucket: true, want: true},
+	} {
+		wfs, fake := newInodeIndexMount(t, true, c.old)
+		wfs.option.FilerMountRootPath, fake.needBucket = c.root, c.needBucket
 		h := newExportedHandlesForTest(&fakeKv{values: map[string][]byte{}}, 1, time.Minute)
 		h.unneeded = wfs.indexesEveryInode
 		h.AcquireHandle(7, util.FullPath(c.root).Child("f"))
@@ -211,7 +241,7 @@ func TestExportedHandlesNotRecordedWhenIndexed(t *testing.T) {
 		recorded := h.opens[7] > 0
 		h.mu.Unlock()
 		if recorded != c.want {
-			t.Errorf("mount of %s, old filer %v: recorded %v, want %v", c.root, c.old, recorded, c.want)
+			t.Errorf("%+v: recorded %v", c, recorded)
 		}
 		h.ReleaseHandle(7)
 	}

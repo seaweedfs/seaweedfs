@@ -26,6 +26,11 @@ func OfEveryFiler(capability string) string {
 // entries, and has IndexInodes and LookupInode.
 const CapabilityInodeIndex = "inode-index"
 
+// CapabilityInodeIndexFromRoot is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it also finds an entry with
+// indexed_from_root without being told its bucket.
+const CapabilityInodeIndexFromRoot = "inode-index-from-root"
+
 // CapabilityLinkEntry is the capability a filer reports in
 // GetFilerConfigurationResponse.capabilities when it has LinkEntry and checks
 // link_must_exist of a CreateEntry.

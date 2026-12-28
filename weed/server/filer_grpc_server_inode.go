@@ -26,7 +26,7 @@ func (fs *FilerServer) IndexInodes(ctx context.Context, req *filer_pb.IndexInode
 	glog.V(4).InfofCtx(ctx, "IndexInodes %d items", len(req.Items))
 	var failed error
 	for _, item := range req.Items {
-		if err := fs.indexInode(ctx, item, req.Signatures); err != nil && failed == nil {
+		if err := fs.indexInode(ctx, item, req.FromRoot, req.Signatures); err != nil && failed == nil {
 			failed = err
 		}
 	}
@@ -36,7 +36,7 @@ func (fs *FilerServer) IndexInodes(ctx context.Context, req *filer_pb.IndexInode
 	return &filer_pb.IndexInodesResponse{}, nil
 }
 
-func (fs *FilerServer) indexInode(ctx context.Context, item *filer_pb.IndexInodesRequest_Item, signatures []int32) error {
+func (fs *FilerServer) indexInode(ctx context.Context, item *filer_pb.IndexInodesRequest_Item, fromRoot bool, signatures []int32) error {
 	fullpath := util.NewFullPath(item.Directory, item.Name)
 	for attempt := range indexInodeAttempts {
 		if attempt > 0 {
@@ -53,12 +53,13 @@ func (fs *FilerServer) indexInode(ctx context.Context, item *filer_pb.IndexInode
 		if err != nil {
 			return fmt.Errorf("IndexInodes find %s: %w", fullpath, err)
 		}
-		if entry.Indexed || entry.ShownInode() != item.Inode {
+		if entry.Indexed && (entry.IndexedFromRoot || !fromRoot) || entry.ShownInode() != item.Inode {
 			return nil
 		}
 		stored := proto.Clone(entry.ToProtoEntry()).(*filer_pb.Entry)
 		indexed := proto.Clone(stored).(*filer_pb.Entry)
 		indexed.Attributes.Inode, indexed.Attributes.Indexed = item.Inode, true
+		indexed.Attributes.IndexedFromRoot = fromRoot || entry.IndexedFromRoot
 		_, err = fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
 			Directory:  item.Directory,
 			Entry:      indexed,
