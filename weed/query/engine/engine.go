@@ -4491,12 +4491,10 @@ func (e *SQLEngine) getActualRowsScannedForFastPath(ctx context.Context, namespa
 	return totalScannedRows, nil
 }
 
-// findColumnValue performs case-insensitive lookup of column values
-// Now includes support for system columns stored in HybridScanResult
+// findColumnValue is a column's value in a row: a system column in any case, else the field so spelled
 func (e *SQLEngine) findColumnValue(result HybridScanResult, columnName string) *schema_pb.Value {
 	// Check system columns first (stored separately in HybridScanResult)
-	lowerColumnName := strings.ToLower(columnName)
-	switch lowerColumnName {
+	switch strings.ToLower(columnName) {
 	case SW_COLUMN_NAME_TIMESTAMP, SW_DISPLAY_NAME_TIMESTAMP:
 		// For timestamp column, format as proper timestamp instead of raw nanoseconds
 		timestamp := time.Unix(result.Timestamp/1e9, result.Timestamp%1e9)
@@ -4508,20 +4506,8 @@ func (e *SQLEngine) findColumnValue(result HybridScanResult, columnName string) 
 		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: result.Source}}
 	}
 
-	// Then check regular columns in Values map
-	// First try exact match
-	if value, exists := result.Values[columnName]; exists {
-		return value
-	}
-
-	// Then try case-insensitive match
-	for key, value := range result.Values {
-		if strings.ToLower(key) == lowerColumnName {
-			return value
-		}
-	}
-
-	return nil
+	// resolveColumnNames already spelled the column as its field is; a row without that field holds NULL
+	return result.Values[columnName]
 }
 
 // discoverAndRegisterTopic attempts to discover an existing topic and register it in the SQL catalog

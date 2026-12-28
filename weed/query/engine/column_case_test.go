@@ -53,17 +53,23 @@ func (f *capitalsFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerCli
 func (f *capitalsFiler) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
 func (f *capitalsFiler) GetDataCenter() string                          { return "" }
 
-// capitalsBroker holds the topic's rows, not yet flushed to the filer
+// capitalsBroker holds the topic's rows, not yet flushed to the filer, and its fields, userId and Name
+// unless given
 type capitalsBroker struct {
 	*MockBrokerClient
-	rows []*filer_pb.LogEntry
+	rows   []*filer_pb.LogEntry
+	fields []*schema_pb.Field
+}
+
+func scalarField(name string, scalar schema_pb.ScalarType) *schema_pb.Field {
+	return &schema_pb.Field{Name: name, Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: scalar}}}
 }
 
 func (b *capitalsBroker) GetTopicSchema(context.Context, string, string) (*schema_pb.RecordType, []string, string, error) {
-	field := func(name string, scalar schema_pb.ScalarType) *schema_pb.Field {
-		return &schema_pb.Field{Name: name, Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: scalar}}}
+	if b.fields != nil {
+		return &schema_pb.RecordType{Fields: b.fields}, nil, "", nil
 	}
-	return &schema_pb.RecordType{Fields: []*schema_pb.Field{field("userId", schema_pb.ScalarType_INT64), field("Name", schema_pb.ScalarType_STRING)}}, nil, "", nil
+	return &schema_pb.RecordType{Fields: []*schema_pb.Field{scalarField("userId", schema_pb.ScalarType_INT64), scalarField("Name", schema_pb.ScalarType_STRING)}}, nil, "", nil
 }
 func (b *capitalsBroker) GetFilerClient() (filer_pb.FilerClient, error) { return &capitalsFiler{}, nil }
 func (b *capitalsBroker) GetUnflushedMessages(context.Context, string, string, topic.Partition, int64) ([]*filer_pb.LogEntry, error) {
@@ -152,7 +158,8 @@ func TestColumnsWithCapitals(t *testing.T) {
 	}
 }
 
-// A name that fits two fields only by ignoring case is refused rather than answered from either.
+// A name that fits two fields only by ignoring case is refused rather than answered from either, and a
+// field a row lacks is NULL even when the row has one that differs from it in case.
 func TestColumnNamesThatDifferOnlyInCase(t *testing.T) {
 	fields := []*schema_pb.Field{{Name: "userId"}, {Name: "UserID"}, {Name: "id"}, {Name: "ID"}}
 	for name, want := range map[string]string{"userId": "userId", `"UserID"`: "UserID", "id": "id", `"ID"`: "ID", "other": "other", "userid": "", `"Id"`: ""} {
@@ -164,5 +171,23 @@ func TestColumnNamesThatDifferOnlyInCase(t *testing.T) {
 		} else if err != nil || got != want {
 			t.Errorf("%s = %q (%v), want %q", name, got, err, want)
 		}
+	}
+
+	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"userId": {Kind: &schema_pb.Value_Int64Value{Int64Value: 7}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker := &capitalsBroker{MockBrokerClient: NewMockBrokerClient(),
+		rows:   []*filer_pb.LogEntry{{TsNs: 1735689600000000000, Data: data}},
+		fields: []*schema_pb.Field{scalarField("userId", schema_pb.ScalarType_INT64), scalarField("UserID", schema_pb.ScalarType_INT64)}}
+	engine := &SQLEngine{catalog: &SchemaCatalog{databases: map[string]*DatabaseInfo{}, currentDatabase: "kafka", brokerClient: broker}}
+	result, err := engine.ExecuteSQL(context.Background(), `SELECT "UserID", "userId" FROM t WHERE "UserID" IS NULL`)
+	if err != nil || result.Error != nil || len(result.Rows) != 1 {
+		t.Fatalf("%v %v", err, result)
+	}
+	if got := result.Rows[0][0].ToString() + "," + result.Rows[0][1].ToString(); !result.Rows[0][0].IsNull() || got != ",7" {
+		t.Errorf("UserID, userId = %q, want NULL,7", got)
 	}
 }
