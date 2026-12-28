@@ -233,6 +233,13 @@ func TestCopyObjectOntoItselfRestoresANamedVersion(t *testing.T) {
 			if got := string(filer.entries["/buckets/"+bucket+"/"+object].GetContent()); got != wantContent {
 				t.Fatalf("null version = %q, want %q", got, wantContent)
 			}
+			// the fixture's pointer named the newer version
+			pointer := filer.entries["/buckets/"+bucket+"/"+object+s3_constants.VersionsFolder].Extended
+			for _, key := range []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey} {
+				if value, set := pointer[key]; set {
+					t.Fatalf("%s still names %q, so the null version is not current", key, value)
+				}
+			}
 		})
 	}
 }
