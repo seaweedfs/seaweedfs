@@ -6,6 +6,7 @@ import org.apache.hadoop.fs.FileAlreadyExistsException;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.PathIsNotEmptyDirectoryException;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
@@ -125,24 +126,27 @@ public class SeaweedFileSystemStore {
         return fileStatus;
     }
 
-    public boolean deleteEntries(final Path path, boolean isDirectory, boolean recursive) {
-        LOG.debug("deleteEntries path: {} isDirectory {} recursive: {}",
-                path,
-                String.valueOf(isDirectory),
-                String.valueOf(recursive));
+    /** Deletes an existing path other than the root, or throws. */
+    public void deleteEntry(final Path path, boolean recursive) throws IOException {
+        LOG.debug("deleteEntry path: {} recursive: {}", path, recursive);
 
-        if (path.isRoot()) {
-            return true;
+        String error;
+        try {
+            error = filerClient.getBlockingStub().deleteEntry(FilerProto.DeleteEntryRequest.newBuilder()
+                    .setDirectory(getParentDirectory(path))
+                    .setName(path.getName())
+                    .setIsDeleteData(true)
+                    .setIsRecursive(recursive)
+                    .build()).getError();
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to delete " + path + ": " + e.getMessage(), e);
         }
-
-        if (recursive && isDirectory) {
-            List<FilerProto.Entry> entries = filerClient.listEntries(path.toUri().getPath());
-            for (FilerProto.Entry entry : entries) {
-                deleteEntries(new Path(path, entry.getName()), entry.getIsDirectory(), true);
-            }
+        if (error.startsWith("fail to delete non-empty folder")) {
+            throw new PathIsNotEmptyDirectoryException(path.toString());
         }
-
-        return filerClient.deleteEntry(getParentDirectory(path), path.getName(), true, recursive, true);
+        if (!error.isEmpty()) {
+            throw new IOException("Failed to delete " + path + ": " + error);
+        }
     }
 
     private FileStatus doGetFileStatus(Path path, FilerProto.Entry entry) {
