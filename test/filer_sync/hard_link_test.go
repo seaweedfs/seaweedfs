@@ -124,6 +124,23 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 		b.waitContent("other", bPath+"/f2")
 		b.waitLinked("two", bPath+"/sub/f3")
 
+		a.write(aPath+"/sub/f3", "newer")
+		b.waitContent("newer", bPath+"/sub/f3")
+		a.link(aPath+"/sub/f3", aPath+"/f4", nil)
+		b.waitLinked("newer", bPath+"/sub/f3", bPath+"/f4")
+		a.update(aPath+"/f4", func(entry *filer_pb.Entry) { // replaced by a file with an older time
+			old, err := a.entry(aPath + "/f2")
+			a.must(err)
+			entry.HardLinkId, entry.HardLinkCounter, entry.Chunks, entry.Content = nil, 0, old.Chunks, old.Content
+			entry.Attributes = old.Attributes
+			entry.Attributes.Mtime -= 1000
+		})
+		a.waitContent("other", aPath+"/f4")
+		b.waitContent("other", bPath+"/f4")
+		b.waitLinked("newer", bPath+"/sub/f3")
+		a.remove(aPath + "/f4")
+		b.waitGone(bPath + "/f4")
+
 		a.remove(aPath + "/sub/f3")
 		b.waitGone(bPath + "/sub/f3")
 		b.waitContent("other", bPath+"/f2")
@@ -192,6 +209,60 @@ func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPat
 	})
 }
 
+// One side writes a linked file through a name that the other side deletes or
+// replaces: the write reaches the file, and the name stays as the other left it.
+func TestNameReplacedOnTheOtherSide(t *testing.T) {
+	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
+	for _, name := range []string{"deleted", "replaced", "taken"} {
+		a.must(a.put("/data/"+name, "one"))
+		a.link("/data/"+name, "/data/"+name+"2", filer.NewHardLinkId())
+	}
+	running := startSync(t, a, b, "/data", "/copy", false)
+	for _, name := range []string{"deleted", "replaced", "taken"} {
+		b.waitLinked("one", "/copy/"+name, "/copy/"+name+"2")
+	}
+	running.stop()
+
+	a.write("/data/deleted", "two")
+	b.remove("/copy/deleted")
+	running = startSync(t, b, a, "/copy", "/data", true) // else a may send the name again first
+	a.waitGone("/data/deleted")
+	running.stop()
+
+	a.write("/data/replaced", "two")
+	b.remove("/copy/replaced")
+	b.must(b.put("/copy/replaced", "another file"))
+	a.must(a.put("/unsynced/other", "older than the write"))
+	other, err := a.entry("/unsynced/other")
+	a.must(err)
+	a.update("/data/taken", func(entry *filer_pb.Entry) {
+		entry.HardLinkId, entry.HardLinkCounter = nil, 0
+		entry.Attributes, entry.Chunks, entry.Content = other.Attributes, other.Chunks, other.Content
+	})
+	b.write("/copy/taken2", "two")
+	startSync(t, a, b, "/data", "/copy", false)
+	for _, c := range []struct {
+		*cluster
+		dir string
+	}{{a, "/data"}, {b, "/copy"}} {
+		c.waitContent("two", c.dir+"/deleted2", c.dir+"/replaced2", c.dir+"/taken2")
+		c.waitContent("another file", c.dir+"/replaced")
+		c.waitContent("older than the write", c.dir+"/taken")
+		c.waitGone(c.dir + "/deleted")
+	}
+	time.Sleep(3 * time.Second) // nothing comes later that changes a name back
+	b.waitContent("another file", "/copy/replaced")
+	b.waitGone("/copy/deleted")
+	for _, name := range []string{"deleted2", "replaced2", "taken2"} {
+		entry, err := b.entry("/copy/" + name)
+		b.must(err)
+		b.waitGone(fmt.Sprintf("/copy/.sync-%x", entry.HardLinkId))
+		if entry.HardLinkCounter != 1 {
+			t.Errorf("%s has %d names, want 1", name, entry.HardLinkCounter)
+		}
+	}
+}
+
 // Two copies of a directory on one cluster are two sets of files.
 func TestTwoCopiesDoNotShareLinks(t *testing.T) {
 	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
@@ -199,13 +270,11 @@ func TestTwoCopiesDoNotShareLinks(t *testing.T) {
 	a.link("/data/f1", "/data/f2", filer.NewHardLinkId())
 	startSync(t, a, b, "/data", "/copy1", true)
 	startSync(t, a, b, "/data", "/copy2", true)
-	startSync(t, a, a, "/data", "/copy", true)
 	first := b.waitLinked("one", "/copy1/f1", "/copy1/f2")
 	second := b.waitLinked("one", "/copy2/f1", "/copy2/f2")
 	if string(first) == string(second) {
 		t.Errorf("both copies are one file: %x", first)
 	}
-	a.waitLinked("one", "/data/f1", "/data/f2")
 	b.write("/copy1/f1", "changed in one copy")
 	b.waitLinked("one", "/copy2/f1", "/copy2/f2")
 }

@@ -211,7 +211,11 @@ func (c *cluster) put(path, content string) error {
 }
 
 func (c *cluster) read(path string) (string, error) {
-	resp, err := httpClient.Get("http://" + c.filer + path)
+	req, err := http.NewRequestWithContext(requestContext(c.t), http.MethodGet, "http://"+c.filer+path, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
