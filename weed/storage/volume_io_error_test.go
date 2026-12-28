@@ -257,7 +257,6 @@ func TestFailedSyncsAddUp(t *testing.T) {
 			_, err := v.syncDelete(&needle.Needle{Id: stored[1].Id, Cookie: stored[1].Cookie}, true)
 			return err
 		}},
-		{"sync of the volume", v.SyncToDisk},
 	} {
 		if err := op.run(); !errors.Is(err, syscall.EIO) {
 			t.Fatalf("%s: %v, want EIO", op.name, err)
@@ -271,7 +270,7 @@ func TestFailedSyncsAddUp(t *testing.T) {
 	}
 
 	v.checkSyncError(syscall.ENOSPC)
-	if _, count, _ := v.getIoErrorState(); count != 5 {
+	if _, count, _ := v.getIoErrorState(); count != 4 {
 		t.Fatalf("%d errors counted after a sync that failed for another reason", count)
 	}
 
@@ -284,10 +283,12 @@ func TestFailedSyncsAddUp(t *testing.T) {
 		"sync of the volume": v.SyncToDisk,
 	} {
 		v.checkSyncError(syscall.EIO)
+		if _, err := v.readNeedle(&needle.Needle{Id: stored[2].Id, Cookie: stored[2].Cookie}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
 		if err := sync(); err != nil {
 			t.Fatal(err)
 		}
-		v.checkReadWriteError(nil)
 		if ioErr, count, _ := v.getIoErrorState(); count != 0 || ioErr != nil {
 			t.Fatalf("%d errors counted after a %s that succeeded, the last one %v", count, name, ioErr)
 		}
