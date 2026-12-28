@@ -137,6 +137,7 @@ func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volu
 			asked[target.Host] = true
 			response, proxyErr := vs.proxyRead(r, target)
 			if r.Context().Err() != nil {
+				util_http.CloseResponse(response)
 				return true, nil
 			}
 			if proxyErr != nil {
