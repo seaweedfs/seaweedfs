@@ -1899,6 +1899,14 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeHardLinkWrite(ctx, entry, req.Entry); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	// filer.sync makes a file another name of a linked one, a mount only gives a file its first link
+	if link := req.Entry.HardLinkId; len(link) > 0 && req.IsFromOtherCluster && req.Entry.HardLinkCounter > 1 && !bytes.Equal(link, entry.HardLinkId) {
+		if ok, linkErr := fs.filer.CanAddLink(ctx, lockPath, link); linkErr != nil {
+			return &filer_pb.UpdateEntryResponse{}, fmt.Errorf("UpdateEntry %s: %w", fullpath, linkErr)
+		} else if !ok {
+			return &filer_pb.UpdateEntryResponse{}, status.Errorf(codes.PermissionDenied, "%s: the linked file is not in this bucket", fullpath)
+		}
+	}
 	manifests := fs.newScopeManifestReader()
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err

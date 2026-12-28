@@ -403,6 +403,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	}
 	filerSink.SetFilerTokenSource(sinkTokenSource)
 	filerSink.SetSourceFiler(filerSource)
+	filerSink.SetTwoWay(!*syncOptions.isActivePassive)
 
 	persistEventFn := genProcessFunction(sourcePath, targetPath, sourceExcludePaths, nil, nil, nil, filerSink, doDeleteFiles, debug)
 
