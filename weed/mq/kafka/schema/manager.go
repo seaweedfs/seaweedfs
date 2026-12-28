@@ -521,9 +521,28 @@ func (m *Manager) encodeJSONSchemaMessage(recordValue *schema_pb.RecordValue, sc
 	return envelope, nil
 }
 
+// isUnset reports whether value is what a field that a message left out reads back as from parquet: a
+// null, or an object with nothing but those
+func isUnset(value interface{}) bool {
+	object, ok := value.(map[string]interface{})
+	if !ok || len(object) == 0 {
+		return value == nil
+	}
+	for _, v := range object {
+		if !isUnset(v) {
+			return false
+		}
+	}
+	return true
+}
+
 // populateProtobufMessage populates a Protobuf message from a Go map
 func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[string]interface{}, desc protoreflect.MessageDescriptor) error {
 	for key, value := range data {
+		if isUnset(value) {
+			continue // Protobuf has no null
+		}
+
 		// Find the field descriptor
 		fieldDesc := desc.Fields().ByName(protoreflect.Name(key))
 		if fieldDesc == nil {
@@ -635,7 +654,13 @@ func recordValueToMapWithAvroContext(recordValue *schema_pb.RecordValue, preserv
 	result := make(map[string]interface{})
 
 	for key, value := range recordValue.Fields {
-		result[key] = schemaValueToGoValueWithAvroContext(value, preserveAvroUnions)
+		goValue := schemaValueToGoValueWithAvroContext(value, preserveAvroUnions)
+		// unions stored before time logical types were dropped name the branch after them
+		if _, timestamp := value.GetKind().(*schema_pb.Value_TimestampValue); timestamp && preserveAvroUnions &&
+			len(recordValue.Fields) == 1 && strings.HasPrefix(key, "long.timestamp-") {
+			key = "long"
+		}
+		result[key] = goValue
 	}
 
 	return result
@@ -645,6 +670,8 @@ func recordValueToMapWithAvroContext(recordValue *schema_pb.RecordValue, preserv
 // with optional Avro union format preservation
 func schemaValueToGoValueWithAvroContext(value *schema_pb.Value, preserveAvroUnions bool) interface{} {
 	switch v := value.Kind.(type) {
+	case nil:
+		return nil
 	case *schema_pb.Value_BoolValue:
 		return v.BoolValue
 	case *schema_pb.Value_Int32Value:

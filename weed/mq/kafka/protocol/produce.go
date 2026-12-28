@@ -696,9 +696,9 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		return key, value, nil
 	}
 
-	// A value that is not framed is stored as it came, and so is its key: a RecordValue holds the
-	// fields of a framed value, or of a tombstone's key, and would drop a plain value
-	if value != nil && !h.schemaManager.IsSchematized(value) {
+	// A value that is not framed, a tombstone included, is stored as it came, and so is its key: a
+	// RecordValue holds the fields of a framed value, and would drop a plain value
+	if !h.schemaManager.IsSchematized(value) {
 		return key, value, nil
 	}
 
@@ -711,7 +711,8 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		if isSchematized {
 			var err error
 			keyDecodedMsg, err = h.schemaManager.DecodeMessage(key)
-			if err != nil {
+			// a key of a schema such as "string" has no fields to add to the record
+			if err != nil && !errors.Is(err, schema.ErrNotRecord) {
 				// Add delay before returning schema decoding error to prevent overloading
 				time.Sleep(100 * time.Millisecond)
 				return nil, nil, fmt.Errorf("failed to decode schematized key: %w", err)
@@ -792,21 +793,11 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		recordValueBytes = value
 	}
 
-	// Prepare final key for storage
-	finalKey := key
-	if keyDecodedMsg != nil {
-		// If key was schematized, convert back to raw bytes for storage
-		keyBytes, err := proto.Marshal(keyDecodedMsg.RecordValue)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal key RecordValue: %w", err)
-		}
-		finalKey = keyBytes
-	}
-
-	// Store the DECODED RecordValue (not the original Confluent Wire Format)
+	// The key as it was produced: the fields of a framed key are in the record, and Fetch hands out
+	// the stored bytes. The value is the DECODED RecordValue (not the original Confluent Wire Format).
 	// This enables SQL queries to work properly. Kafka consumers will receive the RecordValue
 	// which can be re-encoded to Confluent Wire Format during fetch if needed
-	return finalKey, recordValueBytes, nil
+	return key, recordValueBytes, nil
 }
 
 // hasTopicSchemaConfig checks if schema config already exists (read-only, fast path)
@@ -824,7 +815,7 @@ func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaForm
 	}
 
 	// Check if the schema matches (avoid re-registration of same schema)
-	return config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
+	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
 }
 
 // storeTopicSchemaConfig stores original Kafka schema metadata (ID + format) for fetch path
@@ -847,6 +838,7 @@ func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFo
 
 	config.ValueSchemaID = schemaID
 	config.ValueSchemaFormat = schemaFormat
+	config.valueFromRegistry = false
 
 	return nil
 }
@@ -869,6 +861,7 @@ func (h *Handler) storeTopicKeySchemaConfig(topic string, schemaID uint32, schem
 	config.KeySchemaID = schemaID
 	config.KeySchemaFormat = schemaFormat
 	config.HasKeySchema = true
+	config.keyFromRegistry = false
 
 	return nil
 }
@@ -884,7 +877,7 @@ func (h *Handler) hasTopicKeySchemaConfig(topic string, schemaID uint32, schemaF
 	}
 
 	// Check if the key schema matches
-	return config.HasKeySchema && config.KeySchemaID == schemaID && config.KeySchemaFormat == schemaFormat
+	return config.HasKeySchema && !config.keyFromRegistry && config.KeySchemaID == schemaID && config.KeySchemaFormat == schemaFormat
 }
 
 // scheduleSchemaRegistration registers value schema once per topic-schema combination

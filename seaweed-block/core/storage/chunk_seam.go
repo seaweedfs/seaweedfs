@@ -333,6 +333,9 @@ type chunkLayerConfig struct {
 	// opened as v1.1 at either level, never downgraded. Absent (0) fails
 	// closed: an older master, or none yet, never starts an upgrade.
 	FormatLevel uint8
+	// NamedVolume says no master assigns this volume a format level: level 0
+	// under a v1.1 HEAD is its normal state and is not warned of.
+	NamedVolume bool
 	// CleanStop is the clean stop of this root's lineage that the start's
 	// claim was built on (nil: none). The v1.0.x upgrade seeds every whole
 	// local chunk with HEAD's hash only when it holds at the store's synced
@@ -581,7 +584,8 @@ type chunkLayerStats struct {
 	CutSeq            uint64              // successful cuts of this layer so far (in-process); the latest cut's identity
 	UpgradePass       UpgradePassStatus   // the upgrade compare pass after a v1.0 store's upgrade (v1.1): none, seeded, running, done or failed
 	// FormatLevelBehindVolume: attached at format level 0 to a store and HEAD
-	// already on v1.1 (format_level_behind_volume): served as v1.1.
+	// already on v1.1 (format_level_behind_volume): served as v1.1. Always true
+	// for a named volume, whose level nobody assigns.
 	FormatLevelBehindVolume bool
 	// FormatV11: the layer runs the v1.1 store format (decided at attach
 	// from its format level and the store): what a gate asserts it measured.

@@ -23,6 +23,7 @@ func TestCopyEntryRefreshesDestinationTimestamps(t *testing.T) {
 		Attr: filer.Attr{
 			Mtime:  oldTime,
 			Crtime: oldTime,
+			Inode:  12345,
 		},
 		Content: []byte("hello"),
 	}
@@ -39,6 +40,9 @@ func TestCopyEntryRefreshesDestinationTimestamps(t *testing.T) {
 	}
 	if copied.Mtime.Before(before) || copied.Mtime.After(after) {
 		t.Fatalf("copied Mtime = %v, want between %v and %v", copied.Mtime, before, after)
+	}
+	if copied.Inode == srcEntry.Inode {
+		t.Fatalf("the copy has the number of its source, %d", copied.Inode)
 	}
 	if copied.Crtime.Equal(oldTime) || copied.Mtime.Equal(oldTime) {
 		t.Fatalf("destination timestamps should differ from source timestamps: src=%v copied=(%v,%v)", oldTime, copied.Crtime, copied.Mtime)

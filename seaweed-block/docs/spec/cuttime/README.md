@@ -37,7 +37,10 @@ A manual handle survives from admission until its terminal answer has aged
 its own Wc. Sending the answer never removes it; a later cut never overwrites
 it. Four manual handles per volume bound the implementation. Capacity refusal
 is immediate `cut_busy` with reason `handles_full`, with no eviction. Scheduled
-cuts have no polling handles. The capacity number is a projection bound;
+cuts have no polling handles. Plain detaches are counted apart: one runs at a
+time, and at most 64 handles are kept, each until its own Wc, with the same
+`handles_full` refusal and no eviction. An ended detach does not hold the
+running slot: the next one asks the provider again. The capacity number is a projection bound;
 retention and lost-answer behavior are modeled by Retire and ReplyLost.
 
 The supplied r6 results were 30/30 exhaustive, no bound verdict (superseded by r8c).
