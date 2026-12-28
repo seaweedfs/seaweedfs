@@ -63,8 +63,8 @@ type VolumeLayout struct {
 	// owner is the collection that made the layout.
 	owner         *Collection
 	growRequest   atomic.Bool
-	lastGrowCount atomic.Uint32
 	assigned      atomic.Bool // since the last periodic growth scan
+	lastGrowCount atomic.Uint32
 	rp            *super_block.ReplicaPlacement
 	ttl           *needle.TTL
 	diskType      types.DiskType
