@@ -418,9 +418,17 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 							return sourceErr
 						}
 					case current != entry:
+						// the event's lock still counts, as had the sink run before the source moved on
+						base := resp.Entry
+						if locked := keepStrongerLockOnly(resp.Entry, entry, time.Now()); locked != nil {
+							base = locked
+						}
 						// other live content is decided on the replayed event, as
 						// before; the live version's own event brings it
-						if u, h := catchUpMetadata(resp.Entry, current, time.Now()); h && fs.sameLink(resp.Entry, current) {
+						if u, h := catchUpMetadata(base, current, time.Now()); h && fs.sameLink(resp.Entry, current) {
+							if u == nil && base != resp.Entry {
+								u = base
+							}
 							entry, updated = current, u
 						} else {
 							holdsContent = false
@@ -1442,8 +1450,9 @@ func keepStrongerObjectLock(source, destination map[string][]byte, now time.Time
 // keepStrongerLockOnly returns the destination entry with the stronger object
 // lock of the two (keepStrongerObjectLock) and the later WORM stamp, and with
 // nothing else of incoming; nil when the destination holds that already. It
-// serves an event whose entry the source has deleted since: the event's lock
-// still counts, but its other metadata may be older than the destination's.
+// serves an event whose entry the source has deleted or changed since: the
+// event's lock still counts, but its other metadata may be older than the
+// destination's.
 func keepStrongerLockOnly(existing, incoming *filer_pb.Entry, now time.Time) *filer_pb.Entry {
 	updated := proto.Clone(existing).(*filer_pb.Entry)
 	lock := keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)

@@ -495,6 +495,49 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	}
 }
 
+// A replayed event's legal hold that the source released since still reaches
+// the copy, as it would have had the sink run in time: the live version brings
+// the rest of the metadata, and a copy with a pending remote rename only the lock.
+func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
+	now := time.Now().Unix()
+	tagged := func(fileId, sourceFileId, tag, hold string, commitTsNs int64) *filer_pb.Entry {
+		e := lockedVersion(fileId, sourceFileId, s3_constants.RetentionModeGovernance, now+7*day)
+		e.Extended[s3_constants.AmzObjectTaggingPrefix+"t"] = []byte(tag)
+		if hold != "" {
+			e.Extended[s3_constants.ExtLegalHoldKey] = []byte(hold)
+		}
+		e.CommitTsNs = commitTsNs
+		return e
+	}
+	for _, pending := range []bool{false, true} {
+		existing := tagged(copiedChunk, sourceChunk, "1", "", 0)
+		wantTag := "3"
+		if pending {
+			existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
+			wantTag = "1"
+		}
+		replayed := tagged(sourceChunk, "", "2", s3_constants.LegalHoldOn, 100)
+		live := tagged(sourceChunk, "", "3", s3_constants.LegalHoldOff, 200)
+		fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{entry: live})
+		if err := fs.CreateEntry("/buckets/b/o.versions/v_1", replayed, nil); err != nil {
+			t.Fatalf("pending %v: CreateEntry: %v", pending, err)
+		}
+		updated := dst.lastUpdate.Load()
+		if dst.creates.Load() != 0 || dst.updates.Load() != 1 || updated == nil {
+			t.Fatalf("pending %v: want one metadata update: creates %d updates %d", pending, dst.creates.Load(), dst.updates.Load())
+		}
+		if hold := string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]); hold != s3_constants.LegalHoldOn {
+			t.Fatalf("pending %v: legal hold %q, want the event's", pending, hold)
+		}
+		if tag := string(updated.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"t"]); tag != wantTag {
+			t.Fatalf("pending %v: tag %q, want %q", pending, tag, wantTag)
+		}
+		if marker := string(updated.GetExtended()[filer.ExtRemoteRenameSourceKey]); (marker != "") != pending {
+			t.Fatalf("pending %v: remote rename marker %q", pending, marker)
+		}
+	}
+}
+
 // A refused metadata update is retried: a filer whose ring view differs from
 // the forwarder's refuses with PermissionDenied for a while, and a concurrent
 // write fails the condition. Neither copies the content.
