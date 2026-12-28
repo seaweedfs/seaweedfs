@@ -91,6 +91,10 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if fs.proxyToBucketOwner(w, r) {
+		return
+	}
+
 	w.Header().Set("Server", "SeaweedFS "+version.VERSION)
 
 	switch r.Method {
@@ -269,6 +273,11 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 
 	if !fs.maybeCheckJwtAuthorization(r, false) {
 		fs.writeUnauthorized(w, r)
+		return
+	}
+
+	isRead := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if isRead && fs.proxyToBucketOwner(w, r) {
 		return
 	}
 

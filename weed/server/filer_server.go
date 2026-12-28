@@ -131,6 +131,8 @@ type FilerServer struct {
 	lockRingUnhealthySince atomic.Int64
 	lockRingResets         atomic.Int64
 
+	bucketShards bucketShardTable
+
 	dlmHandoffMu      sync.Mutex
 	dlmHandoffRetries map[string]bool
 	dlmHandoffCtx     context.Context
@@ -462,6 +464,11 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if d, err := time.ParseDuration(v.GetString("filer.options.s3.empty_folder_cleanup_delay")); err == nil {
 		fs.filer.EmptyFolderCleanupDelay = d
 	}
+	fs.filer.FindBucketOwner = func(path util.FullPath) (pb.ServerAddress, bool) {
+		shard, leased, _ := fs.bucketShards.get(fs.filer.DetectBucket(path))
+		return pb.ServerAddress(shard.GetOwner()), leased
+	}
+	fs.startBucketLease(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this

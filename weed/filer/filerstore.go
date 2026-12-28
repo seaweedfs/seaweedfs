@@ -204,6 +204,9 @@ func ConflictsRefused(ctx context.Context) bool {
 // KvGet of the link id without a path finds the record in any bucket.
 type BucketLinkStore interface {
 	KeepsLinksInBucket() bool
+	// LinkBucket returns the bucket that has the record of a hard link, empty
+	// for a record that is in none or not there.
+	LinkBucket(ctx context.Context, hardLinkId HardLinkId) (bucket string, err error)
 }
 
 type kvPathKey struct{}

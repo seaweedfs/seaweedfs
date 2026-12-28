@@ -44,12 +44,12 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 		return defaultDB, DEFAULT, nil
 	}
 	if path == "" && filer.IsHardLinkId(record) {
-		bucket, err := store.Get(ctx, defaultDB, linkBucketKey(record))
-		if err != nil && err != leveldb.ErrNotFound {
+		bucket, err := store.LinkBucket(ctx, record)
+		if err != nil {
 			return nil, "", err
 		}
-		if err == nil && weed_util.FolderExists(filepath.Join(store.dir, string(bucket))) {
-			path = weed_util.FullPath("/buckets/" + string(bucket) + "/")
+		if bucket != "" {
+			path = weed_util.FullPath("/buckets/" + bucket + "/")
 		}
 	}
 	db, bucket, _, err := store.findDB(path, false)
@@ -66,6 +66,18 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 		err = nil
 	}
 	return db, bucket, err
+}
+
+func (store *LevelDB3Store) LinkBucket(ctx context.Context, hardLinkId filer.HardLinkId) (string, error) {
+	defaultDB, _, _, err := store.findDB("", false)
+	if err != nil {
+		return "", err
+	}
+	bucket, err := store.Get(ctx, defaultDB, linkBucketKey(hardLinkId))
+	if err == leveldb.ErrNotFound || err == nil && !weed_util.FolderExists(filepath.Join(store.dir, string(bucket))) {
+		return "", nil
+	}
+	return string(bucket), err
 }
 
 // linkBucketKey is the default db's row naming the bucket that has the record

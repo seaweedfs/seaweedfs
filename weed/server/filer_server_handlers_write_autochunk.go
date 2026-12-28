@@ -254,7 +254,7 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 		return false, nil
 	}
 
-	entry, err := fs.filer.FindEntry(ctx, util.FullPath(fullPath))
+	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(fullPath))
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return false, nil

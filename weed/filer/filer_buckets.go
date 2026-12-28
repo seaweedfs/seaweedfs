@@ -2,6 +2,9 @@ package filer
 
 import (
 	"strings"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func (f *Filer) IsBucket(entry *Entry) bool {
@@ -18,4 +21,11 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 
 	return true
 
+}
+
+func (f *Filer) BucketOwner(path util.FullPath) (owner pb.ServerAddress, leased bool) {
+	if f.FindBucketOwner == nil {
+		return "", false
+	}
+	return f.FindBucketOwner(path)
 }

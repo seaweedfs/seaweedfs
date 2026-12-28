@@ -1,0 +1,224 @@
+package weed_server
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"path"
+	"strconv"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+)
+
+// GrpcBucketServerOptions returns the server options that send the requests
+// for a bucket to the filer that owns it.
+func (fs *FilerServer) GrpcBucketServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(fs.bucketUnary),
+		grpc.ChainStreamInterceptor(fs.bucketStream),
+	}
+}
+
+func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	target := fs.requestPath(req)
+	if target == "" {
+		return handler(ctx, req)
+	}
+	err = fs.atBucketOwner(ctx, target, func() (err error) {
+		resp, err = handler(ctx, req)
+		return err
+	}, func(ctx context.Context, owner pb.ServerAddress) error {
+		answer, err := newResponse(info.FullMethod)
+		if err != nil {
+			return err
+		}
+		resp = answer
+		err = pb.WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
+			return conn.Invoke(ctx, info.FullMethod, req, answer)
+		}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
+		// this filer lists the buckets itself
+		if changed, ok := answer.(interface {
+			GetMetadataEvent() *filer_pb.SubscribeMetadataResponse
+		}); err == nil && ok && util.FullPath(fs.filer.DirBucketsPath).Child(fs.filer.DetectBucket(target)) == target {
+			fs.awaitOwnerEvents(ctx, owner, changed.GetMetadataEvent().GetTsNs())
+		}
+		return err
+	})
+	return resp, err
+}
+
+// callAtBucketOwner makes a call that came inside another one, as the
+// interceptor does for one that came by itself.
+func callAtBucketOwner[Req, Resp any](fs *FilerServer, ctx context.Context, method string, req Req, handler func(context.Context, Req) (Resp, error)) (Resp, error) {
+	resp, err := fs.bucketUnary(ctx, req, &grpc.UnaryServerInfo{FullMethod: "/filer_pb.SeaweedFiler/" + method}, func(ctx context.Context, req any) (any, error) {
+		return handler(ctx, req.(Req))
+	})
+	typed, _ := resp.(Resp)
+	return typed, err
+}
+
+func newResponse(fullMethod string) (proto.Message, error) {
+	service, method := path.Split(fullMethod)
+	descriptor, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(path.Base(service) + "." + method))
+	if err != nil {
+		return nil, err
+	}
+	message, err := protoregistry.GlobalTypes.FindMessageByName(descriptor.(protoreflect.MethodDescriptor).Output().FullName())
+	if err != nil {
+		return nil, err
+	}
+	return message.New().Interface(), nil
+}
+
+// bucketStream sends a call that streams its answer to the owner.
+// StreamMutateEntry has requests for any path, and asks for each.
+func (fs *FilerServer) bucketStream(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	var req proto.Message
+	switch info.FullMethod {
+	case filer_pb.SeaweedFiler_ListEntries_FullMethodName:
+		req = &filer_pb.ListEntriesRequest{}
+	case filer_pb.SeaweedFiler_ListEntriesRecursive_FullMethodName:
+		req = &filer_pb.ListEntriesRecursiveRequest{}
+	case filer_pb.SeaweedFiler_TraverseBfsMetadata_FullMethodName:
+		req = &filer_pb.TraverseBfsMetadataRequest{}
+	case filer_pb.SeaweedFiler_StreamRenameEntry_FullMethodName:
+		req = &filer_pb.StreamRenameEntryRequest{}
+	default:
+		return handler(srv, stream)
+	}
+	if err := stream.RecvMsg(req); err != nil {
+		return err
+	}
+	return fs.streamAtBucketOwner(req, stream, info.FullMethod, func() error {
+		return handler(srv, &readStream{ServerStream: stream, req: req})
+	})
+}
+
+func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.ServerStream, fullMethod string, here func() error) error {
+	return fs.atBucketOwner(stream.Context(), fs.requestPath(req), here, func(ctx context.Context, owner pb.ServerAddress) error {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if mode := metadata.ValueFromIncomingContext(stream.Context(), filer_pb.TraverseModeHeaderKey); len(mode) > 0 {
+			ctx = metadata.AppendToOutgoingContext(ctx, filer_pb.TraverseModeHeaderKey, mode[0])
+		}
+		return pb.WithGrpcClient(ctx, true, 0, func(conn *grpc.ClientConn) error {
+			forwarded, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, fullMethod)
+			if err != nil {
+				return err
+			}
+			if err := forwarded.SendMsg(req); err != nil && err != io.EOF {
+				return err
+			}
+			if err := forwarded.CloseSend(); err != nil {
+				return err
+			}
+			for first := true; ; first = false {
+				resp, err := newResponse(fullMethod)
+				if err != nil {
+					return err
+				}
+				err = forwarded.RecvMsg(resp)
+				if filer_pb.IsNotWriteOwner(err) {
+					return err
+				}
+				if first {
+					if header, headerErr := forwarded.Header(); headerErr == nil {
+						stream.SetHeader(header)
+					}
+				}
+				if err != nil {
+					stream.SetTrailer(forwarded.Trailer())
+				}
+				if err == io.EOF {
+					return nil
+				} else if err != nil {
+					return err
+				}
+				if err := stream.SendMsg(resp); err != nil {
+					return err
+				}
+			}
+		}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
+	})
+}
+
+// readStream hands a handler the request that was read to route it.
+type readStream struct {
+	grpc.ServerStream
+	req proto.Message
+}
+
+func (s *readStream) RecvMsg(m any) error {
+	if s.req == nil {
+		return s.ServerStream.RecvMsg(m)
+	}
+	proto.Merge(m.(proto.Message), s.req)
+	s.req = nil
+	return nil
+}
+
+// proxyToBucketOwner answers a request for a bucket that another filer owns,
+// and reports whether it did.
+func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request) bool {
+	target := util.FullPath(r.URL.Path)
+	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" && !fs.bucketShards.isRefused() {
+		return false
+	}
+	ctx := r.Context()
+	if version := r.Header.Get(bucketShardVersionKey); version != "" {
+		ctx = withIncomingShardVersion(ctx, version)
+	}
+	isHere := false
+	err := fs.atBucketOwner(ctx, target, func() error {
+		isHere = true
+		return nil
+	}, func(_ context.Context, owner pb.ServerAddress) error {
+		shard, _, _ := fs.bucketShards.get(fs.filer.DetectBucket(target))
+		return fs.proxyToFiler(w, r, owner, shard.GetVersion())
+	})
+	if err != nil {
+		glog.V(1).InfofCtx(ctx, "%s %s: %v", r.Method, target, err)
+		if filer_pb.IsNotWriteOwner(err) {
+			w.Header().Set(bucketShardVersionKey, "refused")
+		}
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+	}
+	return !isHere
+}
+
+func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owner pb.ServerAddress, version uint64) (err error) {
+	client := util_http.GetGlobalHttpClient()
+	proxy := httputil.ReverseProxy{
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.SetURL(&url.URL{Scheme: client.GetHttpScheme(), Host: owner.ToHttpAddress()})
+			p.Out.Host = r.Host
+			p.SetXForwarded()
+			p.Out.Header.Set(bucketShardVersionKey, strconv.FormatUint(version, 10))
+		},
+		Transport: client.GetClientTransport(),
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.Header.Get(bucketShardVersionKey) != "" && r.ContentLength == 0 {
+				return notWriteOwnerError(r.URL.Path, owner)
+			}
+			for name := range resp.Header {
+				w.Header().Del(name)
+			}
+			return nil
+		},
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, proxyErr error) { err = proxyErr },
+	}
+	proxy.ServeHTTP(w, r)
+	return err
+}
