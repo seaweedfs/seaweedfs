@@ -125,6 +125,33 @@ func TestOffsetDoesNotGoBackAndForth(t *testing.T) {
 	}
 }
 
+// setHostClockWrong makes the clock of f's host be off by ahead, as the others see it.
+func setHostClockWrong(f *Filer, ahead time.Duration) {
+	f.metaLogInflight.clock.ask = func() ([]time.Duration, int) { return nil, 3 }
+	f.metaLogInflight.clock.offset = -ahead
+}
+
+// The readers of the log skip a chunk whose time is long before what they look for.
+func TestLogChunkIsNotOlderThanItsStamps(t *testing.T) {
+	for _, ahead := range []time.Duration{-140 * time.Second, 140 * time.Second} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			f, _, _ := newMetaLogUploadFiler(t)
+			setHostClockWrong(f, ahead)
+			stamp := f.metaLogInflight.stamp()
+			chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("an event"))
+			if err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			if later := time.Duration(chunk.ModifiedTsNs - stamp); later < 0 || later > 10*time.Second {
+				t.Fatalf("the chunk is %v later than a stamp in it", later)
+			}
+			if err := f.commitAppendedChunk(context.Background(), appendTestLog, chunk, 60); err != nil {
+				t.Fatalf("commit it to a log that is kept for a minute: %v", err)
+			}
+		})
+	}
+}
+
 func TestClockLead(t *testing.T) {
 	const ms = int64(time.Millisecond)
 	start := time.Now()

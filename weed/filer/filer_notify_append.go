@@ -77,7 +77,7 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 		if f.Dlm != nil && f.Dlm.Host != "" {
 			entry.Extended = map[string][]byte{ExtLogWriterKey: []byte(f.Dlm.Host), ExtLogWriterHostKey: []byte(f.logWriterHost())}
 		}
-		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(time.Now()) {
+		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(f.Now()) {
 			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
 			return fmt.Errorf("%s expired before its commit", fullpath)
 		}
@@ -229,7 +229,8 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 	if assignResult.Error != "" {
 		return nil, 0, fmt.Errorf("AssignVolume error: %v", assignResult.Error)
 	}
-	assignedTsNs := time.Now().UnixNano()
+	// Readers skip a chunk by its time, so that is on the clock of the stamps in it.
+	assignedTsNs := f.Now().UnixNano()
 
 	// upload data
 	targetUrl := "http://" + assignResult.Url + "/" + assignResult.Fid
