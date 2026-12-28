@@ -568,7 +568,7 @@ type statusSnapshot struct {
 // timeout, and the master dropped the server with all its volumes. While a
 // write holds the volume, the last status read from it is reported, and a read
 // in the background replaces it once the write is done. Only a volume not read
-// yet, or one being closed, is waited for.
+// yet, for firstStatusWait at most, or one being closed, is waited for.
 func (v *Volume) snapshot() (statusSnapshot, bool) {
 	v.statusLock.Lock()
 	if pinned := v.commitStatus; pinned != nil {
@@ -580,15 +580,45 @@ func (v *Volume) snapshot() (statusSnapshot, bool) {
 		// A volume being closed holds the lock while it syncs its files, with
 		// closed already set: wait for the close rather than report the
 		// volume as it was before.
-		if known := v.known; known != nil && !v.closed.Load() {
+		if !v.closed.Load() {
+			if v.knownAt.IsZero() {
+				v.knownAt = time.Now()
+			}
+			known, deadline := v.known, v.knownAt.Add(firstStatusWait)
 			v.statusLock.Unlock()
 			v.refreshSnapshot()
-			return *known, true
+			if known != nil {
+				return *known, true
+			}
+			return v.awaitSnapshot(deadline)
 		}
 		v.dataFileAccessLock.RLock()
 	}
 	v.statusLock.Unlock()
 	return v.readSnapshot()
+}
+
+// firstStatusWait is how long after the status of a volume was dropped a status
+// read still waits for a write in progress. On a disk that hangs the write may
+// never be done, and the first report to a master, with the server's other
+// disks, would never go out.
+var firstStatusWait = 10 * time.Second
+
+// awaitSnapshot waits for the read that refreshSnapshot started.
+func (v *Volume) awaitSnapshot(deadline time.Time) (statusSnapshot, bool) {
+	for {
+		reading := v.refreshing.Load()
+		v.statusLock.Lock()
+		known := v.known
+		v.statusLock.Unlock()
+		if known != nil {
+			return *known, true
+		}
+		if !reading || !time.Now().Before(deadline) {
+			return statusSnapshot{}, false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // refreshSnapshot reads the volume once the write holding it is done, so the
@@ -739,7 +769,7 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	status, ok := v.collectStatus()
 
 	if !ok {
-		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
+		glog.Warningf("Volume %d: closed, or held by a write for over %v - not reporting to master", v.Id, firstStatusWait)
 		return 0, nil
 	}
 

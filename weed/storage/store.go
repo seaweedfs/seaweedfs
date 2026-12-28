@@ -925,6 +925,8 @@ func (s *Store) ResetVolumeReporting() {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			v.forgetStatus()
+			// so that a volume that hangs is the only one waited for
+			v.refreshSnapshot()
 		}
 		location.volumesLock.RUnlock()
 	}

@@ -50,6 +50,9 @@ type DiskLocation struct {
 	volumes        map[needle.VolumeId]*Volume
 	volumesLock    sync.RWMutex
 
+	vidStamp        atomic.Value // string: the stamp Directory has
+	vidStampWriting atomic.Bool
+
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume
 	ecVolumesLock sync.RWMutex
@@ -780,7 +783,8 @@ func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSiz
 			continue
 		}
 		if volumeSizeLimit > 0 {
-			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+			// not FileStat, which waits for a write in progress
+			if status, _ := v.collectStatus(); uint64(status.datFileSize) >= volumeSizeLimit {
 				continue
 			}
 		}
