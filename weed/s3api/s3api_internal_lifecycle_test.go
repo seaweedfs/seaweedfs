@@ -827,7 +827,10 @@ func TestLifecycleDelete_NoncurrentNullRewrittenBeforeDeleteSurvives(t *testing.
 			if !rewritten {
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
 				require.NotContains(t, fake.entries, "/buckets/b/obj")
-				require.Equal(t, "null", publishedRecords(t, publisher)["expired"].VersionID)
+				expired := publishedRecords(t, publisher)["expired"]
+				require.Equal(t, "LifecycleExpiration:Delete", expired.Name)
+				require.Equal(t, "obj", expired.Key)
+				require.Equal(t, "null", expired.VersionID)
 				return
 			}
 			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
