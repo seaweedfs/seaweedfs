@@ -167,7 +167,18 @@ func (w proxyTestResponseWriter) WriteHeader(status int) {
 func newProxyTestVolumeServer(t *testing.T, volumeID string, locations []*master_pb.Location, lookupErr error) *VolumeServer {
 	t.Helper()
 	operation.InvalidateVolumeIdLocationCache(volumeID)
+	t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(volumeID) })
+	vs := &VolumeServer{
+		store:          &storage.Store{Ip: "192.0.2.10", Port: 8080},
+		ReadMode:       "proxy",
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	vs.setCurrentMaster(newProxyTestMaster(t, locations, lookupErr))
+	return vs
+}
 
+func newProxyTestMaster(t *testing.T, locations []*master_pb.Location, lookupErr error) pb.ServerAddress {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -190,19 +201,11 @@ func newProxyTestVolumeServer(t *testing.T, volumeID string, locations []*master
 	go func() {
 		_ = masterServer.Serve(listener)
 	}()
-
-	vs := &VolumeServer{
-		store:          &storage.Store{Ip: "192.0.2.10", Port: 8080},
-		ReadMode:       "proxy",
-		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-	}
-	vs.setCurrentMaster(masterAddress)
 	t.Cleanup(func() {
-		operation.InvalidateVolumeIdLocationCache(volumeID)
 		pb.InvalidateGrpcConnection(masterAddress.ToGrpcAddress())
 		masterServer.Stop()
 	})
-	return vs
+	return masterAddress
 }
 
 func TestProxyReqToTargetServerPreservesMethodAndResponse(t *testing.T) {
@@ -435,6 +438,80 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 	}
 }
 
+// Locations are cached for minutes. A read forwarded to a server that is down, or
+// from which the volume has moved, is answered by another replica or by the
+// server that the master lists then. A 404 for the file itself is the answer.
+func TestProxiedReadFollowsTheVolume(t *testing.T) {
+	const volumeID = "849300109"
+	down := newProxyTestHTTPServer(t, http.NotFoundHandler())
+	down.Close()
+	asked := make(map[string]int)
+	peer := func(name string, code int, notLocal bool) string {
+		server := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			asked[name]++
+			if notLocal {
+				w.Header().Set("X-Volume-Not-Local", "true")
+			}
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, name)
+		}))
+		return server.URL
+	}
+	holder, moved, empty := peer("holder", http.StatusOK, false), peer("moved", http.StatusNotFound, true), peer("empty", http.StatusNotFound, false)
+
+	for _, tc := range []struct {
+		name           string
+		cached, listed []string
+		status         int
+		body           string
+	}{
+		{name: "a replica is down", cached: []string{down.URL, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "a replica has moved", cached: []string{moved, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "the volume has moved", cached: []string{moved}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "the server is down, the volume is elsewhere", cached: []string{down.URL}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "the file does not exist", cached: []string{empty}, listed: []string{holder}, status: http.StatusNotFound, body: "empty"},
+		{name: "no server has the volume", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound},
+		{name: "every server is down", cached: []string{down.URL}, listed: []string{down.URL}, status: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			locations := func(urls []string) (list []*master_pb.Location) {
+				for _, u := range urls {
+					list = append(list, &master_pb.Location{Url: strings.TrimPrefix(u, "http://")})
+				}
+				return list
+			}
+			// the order of the replicas is random
+			for range 8 {
+				clear(asked)
+				vs := newProxyTestVolumeServer(t, volumeID, locations(tc.cached), nil)
+				if _, err := operation.LookupVolumeId(vs.GetMaster, vs.grpcDialOption, volumeID); err != nil {
+					t.Fatal(err)
+				}
+				vs.setCurrentMaster(newProxyTestMaster(t, locations(tc.listed), nil))
+
+				vs.ReadMode = "redirect"
+				w := httptest.NewRecorder()
+				vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil))
+				if want := tc.listed[0] + "/" + volumeID + ",abcdef?proxied=true"; w.Header().Get("Location") != want {
+					t.Errorf("redirect to %q, want %q", w.Header().Get("Location"), want)
+				}
+
+				vs.ReadMode = "proxy"
+				w = httptest.NewRecorder()
+				vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil))
+				if w.Code != tc.status || w.Body.String() != tc.body {
+					t.Fatalf("answer %d %q, want %d %q (asked %v)", w.Code, w.Body.String(), tc.status, tc.body, asked)
+				}
+				for name, times := range asked {
+					if times > 1 {
+						t.Errorf("%s was asked %d times", name, times)
+					}
+				}
+			}
+		})
+	}
+}
+
 // A redirect asks the holder for what the client asked, proxied=true stopping a
 // second hop.
 func TestRedirectKeepsPathAndQuery(t *testing.T) {
@@ -469,8 +546,8 @@ func TestGetOrHeadHandlerDoesNotReproxyAProxiedRequest(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	vs.GetOrHeadHandler(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",01637037d6?proxied=true", nil))
-	if w.Code != http.StatusNotFound {
-		t.Errorf("status %d, want %d", w.Code, http.StatusNotFound)
+	if w.Code != http.StatusNotFound || w.Header().Get("X-Volume-Not-Local") == "" {
+		t.Errorf("status %d, headers %v, want %d and X-Volume-Not-Local", w.Code, w.Header(), http.StatusNotFound)
 	}
 }
 

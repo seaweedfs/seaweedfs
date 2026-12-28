@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -35,6 +34,10 @@ import (
 )
 
 const reqIsProxied = "proxied"
+
+// respVolumeNotLocal tells a server that forwarded a read here that this one does
+// not have the volume: the 404 says nothing about the file.
+const respVolumeNotLocal = "X-Volume-Not-Local"
 
 func NotFound(w http.ResponseWriter) {
 	stats.VolumeServerFileReadFailures.Inc()
@@ -79,6 +82,7 @@ func hopByHopHeaders(h http.Header, extra ...string) map[string]bool {
 	return drop
 }
 
+// proxyReqToTargetServer answers a read of a volume that is not here.
 func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Request) {
 	vid, _, _, _, _ := parseURLPath(r.URL.Path)
 	volumeId, err := needle.NewVolumeId(vid)
@@ -87,108 +91,158 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	lookupResult, err := operation.LookupVolumeIdWithContext(r.Context(), vs.GetMaster, vs.grpcDialOption, volumeId.String())
-	if err != nil && vs.ReadMode == "proxy" {
-		if r.Context().Err() != nil {
-			return
-		}
-		glog.V(0).InfofCtx(r.Context(), "lookup error: %v %s", err, r.URL.Path)
+	answered, err := vs.forwardRead(w, r, volumeId)
+	switch {
+	case answered:
+	case err != nil && vs.ReadMode == "proxy":
 		InternalError(w, r, nil)
-		return
-	}
-	if err != nil || lookupResult == nil || len(lookupResult.Locations) <= 0 {
-		glog.V(0).Infoln("lookup error:", err, r.URL.Path)
+	default:
 		stats.VolumeServerFileReadInvalidNeedles.Inc()
 		NotFound(w)
-		return
 	}
-	if len(lookupResult.Locations) >= 2 {
-		// cached locations are shared between lookups, so shuffle a copy
-		locations := slices.Clone(lookupResult.Locations)
-		rand.Shuffle(len(locations), func(i, j int) {
-			locations[i], locations[j] = locations[j], locations[i]
-		})
-		lookupResult.Locations = locations
+}
+
+// forwardRead lets another server that has the volume answer the read, by proxy
+// or redirect. The locations are cached for minutes, so when they turn out to be
+// old, a server being down or without the volume, the master is asked again. A
+// redirect does not show that, so it takes no cached ones. It returns whether the
+// read is answered, or its client gone. If not, err is what failed, or nil when
+// no other server has the volume.
+func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volumeId needle.VolumeId) (answered bool, err error) {
+	asked := make(map[string]bool)
+	for stale, round := true, 0; stale && round < 2; round++ {
+		targets, listed, lookupErr := vs.lookupReadTargets(r.Context(), volumeId)
+		if r.Context().Err() != nil {
+			return true, nil
+		}
+		if lookupErr != nil {
+			glog.V(0).InfofCtx(r.Context(), "lookup error: %v %s", lookupErr, r.URL.Path)
+			return false, lookupErr
+		}
+		stale = listed && !vs.hasVolume(volumeId)
+		for _, target := range targets {
+			if vs.ReadMode != "proxy" {
+				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadRedirectReq).Inc()
+				http.Redirect(w, r, forwardedURL(r, target).String(), http.StatusMovedPermanently)
+				return true, nil
+			}
+			if asked[target.Host] {
+				stale = true // it failed, whatever the master says
+				continue
+			}
+			if len(asked) == 0 {
+				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadProxyReq).Inc()
+			}
+			asked[target.Host] = true
+			response, proxyErr := vs.proxyRead(r, target)
+			if r.Context().Err() != nil {
+				return true, nil
+			}
+			if proxyErr != nil {
+				stale, err = true, proxyErr
+				continue
+			}
+			if response.Header.Get(respVolumeNotLocal) != "" {
+				stale = true
+				util_http.CloseResponse(response)
+				continue
+			}
+			relayResponse(w, response)
+			return true, nil
+		}
+		if stale {
+			operation.InvalidateVolumeIdLocationCache(volumeId.String())
+		}
 	}
-	var targetUrl *url.URL
+	return false, err
+}
+
+func (vs *VolumeServer) hasVolume(volumeId needle.VolumeId) bool {
+	_, hasEcVolume := vs.store.FindEcVolume(volumeId)
+	return hasEcVolume || vs.store.HasVolume(volumeId)
+}
+
+// lookupReadTargets returns the other servers that have the volume, in random
+// order, and whether this one is listed too.
+func (vs *VolumeServer) lookupReadTargets(ctx context.Context, volumeId needle.VolumeId) (targets []*url.URL, listed bool, err error) {
+	lookupResults, err := operation.LookupVolumeIdsWithContext(ctx, vs.GetMaster, vs.grpcDialOption, []string{volumeId.String()}, vs.ReadMode == "proxy")
+	lookupResult := lookupResults[volumeId.String()]
+	if err != nil || lookupResult == nil {
+		return nil, false, err
+	}
 	location := fmt.Sprintf("%s:%d", vs.store.Ip, vs.store.Port)
 	for _, loc := range lookupResult.Locations {
-		if !strings.Contains(loc.Url, location) {
-			rawURL, _ := util_http.NormalizeUrl(loc.Url)
-			targetUrl, _ = url.Parse(rawURL)
-			break
+		if strings.Contains(loc.Url, location) {
+			listed = true
+			continue
+		}
+		rawURL, _ := util_http.NormalizeUrl(loc.Url)
+		if target, parseErr := url.Parse(rawURL); parseErr == nil {
+			targets = append(targets, target)
 		}
 	}
-	if targetUrl == nil {
-		stats.VolumeServerFileReadInvalidNeedles.Inc()
+	if listed && len(targets) == 0 {
 		stats.VolumeServerHandlerCounter.WithLabelValues(stats.EmptyReadProxyLoc).Inc()
-		glog.Errorf("failed lookup target host is empty locations: %+v, %s", lookupResult.Locations, location)
-		NotFound(w)
-		return
+		glog.V(0).Infof("no other server has volume %d: %+v, %s", volumeId, lookupResult.Locations, location)
 	}
-	if vs.ReadMode == "proxy" {
-		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadProxyReq).Inc()
-		// proxy client request to target server
-		r.URL.Host = targetUrl.Host
-		r.URL.Scheme = targetUrl.Scheme
-		query := r.URL.Query()
-		query.Set(reqIsProxied, "true")
-		r.URL.RawQuery = query.Encode()
-		request, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
-		if err != nil {
-			glog.V(0).Infof("failed to instance http request of url %s: %v", redactedURL(r), err)
-			InternalError(w, r, nil)
-			return
-		}
-		// the proxied request carries no body, so it must not forward this
-		// hop's framing either
-		hopByHop := hopByHopHeaders(r.Header, "Host", "Content-Length", "Transfer-Encoding")
-		for k, vv := range r.Header {
-			if hopByHop[http.CanonicalHeaderKey(k)] {
-				continue
-			}
-			for _, v := range vv {
-				request.Header.Add(k, v)
-			}
-		}
+	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+	return targets, listed, nil
+}
 
-		response, err := util_http.GetGlobalHttpClient().Do(request)
-		if err != nil {
-			if r.Context().Err() != nil {
-				return
-			}
-			stats.VolumeServerHandlerCounter.WithLabelValues(stats.FailedReadProxyReq).Inc()
-			glog.V(0).Infof("request remote url %s: %v", redactedURL(r), err)
-			InternalError(w, r, nil)
-			return
-		}
-		defer util_http.CloseResponse(response)
-		// proxy target response to client
-		respHopByHop := hopByHopHeaders(response.Header)
-		for k, vv := range response.Header {
-			if k == "Server" || respHopByHop[http.CanonicalHeaderKey(k)] {
-				continue
-			}
-			for _, v := range vv {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(response.StatusCode)
-		buf := mem.Allocate(128 * 1024)
-		defer mem.Free(buf)
-		io.CopyBuffer(w, response.Body, buf)
-		return
-	} else {
-		// redirect
-		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadRedirectReq).Inc()
-		// the client keeps its path and query, jwt and resizing included
-		targetUrl.Path += r.URL.Path
-		query := r.URL.Query()
-		query.Set(reqIsProxied, "true")
-		targetUrl.RawQuery = query.Encode()
-		http.Redirect(w, r, targetUrl.String(), http.StatusMovedPermanently)
-		return
+// forwardedURL is the address of what r asks for on target: the path and query
+// are kept, jwt and resizing included.
+func forwardedURL(r *http.Request, target *url.URL) *url.URL {
+	forwarded := *r.URL
+	forwarded.Scheme, forwarded.Host = target.Scheme, target.Host
+	query := r.URL.Query()
+	query.Set(reqIsProxied, "true")
+	forwarded.RawQuery = query.Encode()
+	return &forwarded
+}
+
+// proxyRead sends the read to target.
+func (vs *VolumeServer) proxyRead(r *http.Request, target *url.URL) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(r.Context(), r.Method, forwardedURL(r, target).String(), nil)
+	if err != nil {
+		glog.V(0).Infof("failed to instance http request of url %s: %v", redactedURL(r), err)
+		return nil, err
 	}
+	// the proxied request carries no body, so it must not forward this
+	// hop's framing either
+	hopByHop := hopByHopHeaders(r.Header, "Host", "Content-Length", "Transfer-Encoding")
+	for k, vv := range r.Header {
+		if hopByHop[http.CanonicalHeaderKey(k)] {
+			continue
+		}
+		for _, v := range vv {
+			request.Header.Add(k, v)
+		}
+	}
+
+	response, err := util_http.GetGlobalHttpClient().Do(request)
+	if err != nil && r.Context().Err() == nil {
+		stats.VolumeServerHandlerCounter.WithLabelValues(stats.FailedReadProxyReq).Inc()
+		glog.V(0).Infof("request remote url %s: %v", redactedURL(request), err)
+	}
+	return response, err
+}
+
+// relayResponse sends the target's answer to the client.
+func relayResponse(w http.ResponseWriter, response *http.Response) {
+	defer util_http.CloseResponse(response)
+	respHopByHop := hopByHopHeaders(response.Header)
+	for k, vv := range response.Header {
+		if k == "Server" || respHopByHop[http.CanonicalHeaderKey(k)] {
+			continue
+		}
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(response.StatusCode)
+	buf := mem.Allocate(128 * 1024)
+	defer mem.Free(buf)
+	io.CopyBuffer(w, response.Body, buf)
 }
 
 // notModified checks If-Modified-Since only when there is no If-None-Match
@@ -234,6 +288,7 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		if vs.ReadMode == "local" || r.URL.Query().Get(reqIsProxied) == "true" {
 			stats.VolumeServerFileReadInvalidNeedles.Inc()
 			glog.V(0).Infoln("volume is not local:", err, r.URL.Path)
+			w.Header().Set(respVolumeNotLocal, "true")
 			NotFound(w)
 			return
 		}

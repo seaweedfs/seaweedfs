@@ -1548,12 +1548,36 @@ fn read_internal_error(body: impl IntoResponse) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
 }
 
+/// Tells a server that forwarded a read here that this one does not have the
+/// volume, like Go's respVolumeNotLocal: the 404 says nothing about the file.
+const VOLUME_NOT_LOCAL: &str = "x-volume-not-local";
+
+/// Why no other server answered a forwarded read.
+enum NotForwarded {
+    NoServer,
+    Failed,
+}
+
 /// Handle proxy or redirect for a non-local volume read.
 async fn proxy_or_redirect_to_target(
     state: &VolumeServerState,
     info: ProxyRequestInfo,
     vid: VolumeId,
 ) -> Response {
+    match forward_read(state, &info, vid).await {
+        Ok(resp) => resp,
+        // Go: master lookup failure is 500 in proxy mode, 404 for redirect
+        Err(NotForwarded::Failed) if state.read_mode == ReadMode::Proxy => read_internal_error(()),
+        Err(_) => read_invalid_needle(),
+    }
+}
+
+/// Lets another server that has the volume answer the read, by proxy or redirect.
+async fn forward_read(
+    state: &VolumeServerState,
+    info: &ProxyRequestInfo,
+    vid: VolumeId,
+) -> Result<Response, NotForwarded> {
     // Look up volume locations from master
     let locations = match lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
@@ -1565,17 +1589,9 @@ async fn proxy_or_redirect_to_target(
         Ok((locs, _)) => locs,
         Err(e) => {
             tracing::warn!("volume lookup failed for {}: {}", vid.0, e);
-            // Go: master lookup failure is 500 in proxy mode, 404 for redirect
-            return match state.read_mode {
-                ReadMode::Proxy => read_internal_error(()),
-                _ => read_invalid_needle(),
-            };
+            return Err(NotForwarded::Failed);
         }
     };
-
-    if locations.is_empty() {
-        return read_invalid_needle();
-    }
 
     // Filter out self, then shuffle remaining
     let mut candidates: Vec<&VolumeLocation> = locations
@@ -1585,8 +1601,10 @@ async fn proxy_or_redirect_to_target(
 
     let count = |kind| metrics::HANDLER_COUNTER.with_label_values(&[kind]).inc();
     if candidates.is_empty() {
-        count(metrics::EMPTY_READ_PROXY_LOC);
-        return read_invalid_needle();
+        if !locations.is_empty() {
+            count(metrics::EMPTY_READ_PROXY_LOC);
+        }
+        return Err(NotForwarded::NoServer);
     }
 
     // Shuffle for load balancing
@@ -1596,19 +1614,26 @@ async fn proxy_or_redirect_to_target(
         candidates.shuffle(&mut rng);
     }
 
-    let target = candidates[0];
-
-    match state.read_mode {
-        ReadMode::Proxy => {
-            count(metrics::READ_PROXY_REQ);
-            proxy_request(state, &info, target).await
-        }
-        ReadMode::Redirect => {
-            count(metrics::READ_REDIRECT_REQ);
-            redirect_request(&info, target, &state.outgoing_http_scheme)
-        }
-        ReadMode::Local => read_invalid_needle(),
+    if state.read_mode == ReadMode::Redirect {
+        count(metrics::READ_REDIRECT_REQ);
+        return Ok(redirect_request(
+            info,
+            candidates[0],
+            &state.outgoing_http_scheme,
+        ));
     }
+
+    count(metrics::READ_PROXY_REQ);
+    // Ask the next server when one is down or does not have the volume.
+    let mut why = NotForwarded::NoServer;
+    for target in candidates {
+        match proxy_request(state, info, target).await {
+            Some(resp) if !resp.headers().contains_key(VOLUME_NOT_LOCAL) => return Ok(resp),
+            Some(_) => {}
+            None => why = NotForwarded::Failed,
+        }
+    }
+    Err(why)
 }
 
 /// Hop-by-hop field names that must not be relayed: the fixed set plus every
@@ -1651,12 +1676,12 @@ fn proxied_query(original_query: &str) -> String {
     query + "proxied=true"
 }
 
-/// Proxy the request to the target volume server.
+/// Proxy the request to the target volume server. `None` when it cannot be sent.
 async fn proxy_request(
     state: &VolumeServerState,
     info: &ProxyRequestInfo,
     target: &VolumeLocation,
-) -> Response {
+) -> Option<Response> {
     let path = info.path.trim_start_matches('/');
     // Defensively strip a `.grpcPort` suffix in case target.url carries it.
     let target_http = to_http_address(&target.url);
@@ -1671,7 +1696,7 @@ async fn proxy_request(
         Ok(url) => url,
         Err(e) => {
             tracing::warn!("proxy target url {} invalid: {}", raw_target, e);
-            return read_internal_error(());
+            return None;
         }
     };
 
@@ -1700,7 +1725,7 @@ async fn proxy_request(
             metrics::HANDLER_COUNTER
                 .with_label_values(&[metrics::FAILED_READ_PROXY_REQ])
                 .inc();
-            return read_internal_error(());
+            return None;
         }
     };
 
@@ -1725,7 +1750,7 @@ async fn proxy_request(
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
-    response
+    Some(response)
 }
 
 /// Return a redirect response to the target volume server.
@@ -2169,7 +2194,10 @@ async fn proxy_missing_volume(
         || state.read_mode == ReadMode::Local
         || state.current_master().await.is_empty()
     {
-        return read_invalid_needle();
+        let mut resp = read_invalid_needle();
+        resp.headers_mut()
+            .insert(VOLUME_NOT_LOCAL, header::HeaderValue::from_static("true"));
+        return resp;
     }
 
     let info = match build_proxy_request_info(path, request_headers, &query_string, method) {
@@ -2242,7 +2270,8 @@ async fn check_download_limit(
 
 /// Go's tryProxyToReplica: a read over the download limit is sent to a
 /// replica when the read mode allows it, the request was not proxied already
-/// and the volume is replicated. `None` when the read stays here.
+/// and the volume is replicated. `None` when the read stays here, also when no
+/// replica answers it.
 async fn proxy_read_to_replica(
     state: &Arc<VolumeServerState>,
     uri: &axum::http::Uri,
@@ -2265,7 +2294,7 @@ async fn proxy_read_to_replica(
         return None;
     }
     let info = build_proxy_request_info(path, request_headers, query_string, method)?;
-    Some(proxy_or_redirect_to_target(state, info, vid).await)
+    forward_read(state, &info, vid).await.ok()
 }
 
 /// Go's downloadSizeToReserve: the needle map size a GET will hold, when it
@@ -8677,7 +8706,9 @@ pub(crate) mod tests {
             read_only_can_delete: false,
         };
 
-        let response = proxy_request(&streaming_test_state(), &info, &target).await;
+        let response = proxy_request(&streaming_test_state(), &info, &target)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let cookies: Vec<_> = response
             .headers()
@@ -8745,13 +8776,71 @@ pub(crate) mod tests {
                 original_query: String::new(),
                 path: "/3,01637037d6".to_string(),
             };
-            let response = proxy_request(&state, &info, &target).await;
+            let response = proxy_request(&state, &info, &target).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
         }
         assert_eq!(head_count.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(get_count.load(AtomicOrdering::SeqCst), 1);
 
         server.abort();
+    }
+
+    /// A forwarded read goes on to the next server when one is down or does not
+    /// have the volume. A 404 for the file itself is the answer.
+    #[tokio::test]
+    async fn test_proxied_read_asks_the_next_server() {
+        async fn serve(app: axum::Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            addr.to_string()
+        }
+        let down = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        // a server without volume 3
+        let moved = serve(super::super::volume_server::build_public_router(
+            streaming_test_state(),
+        ))
+        .await;
+        let holder = serve(axum::Router::new().fallback(|| async { "holder" })).await;
+        let empty = serve(
+            axum::Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "no such file") }),
+        )
+        .await;
+
+        for (servers, status, body) in [
+            (vec![&down, &moved, &holder], StatusCode::OK, "holder"),
+            (vec![&moved, &empty], StatusCode::NOT_FOUND, "no such file"),
+            (vec![&moved], StatusCode::NOT_FOUND, ""),
+            (vec![&moved, &down], StatusCode::INTERNAL_SERVER_ERROR, ""),
+        ] {
+            let locations: Vec<_> = servers
+                .iter()
+                .map(|url| master_pb::Location {
+                    url: url.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            let mut state = streaming_test_state();
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            *state.current_master_url.write().await =
+                spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
+            // the servers are asked in random order
+            for _ in 0..8 {
+                let (got, _, text) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+                assert_eq!(
+                    (got, String::from_utf8_lossy(&text).as_ref()),
+                    (status, body),
+                    "{servers:?}"
+                );
+            }
+        }
     }
 
     /// Go's query.Set replaces any proxied params the client sent, so the
@@ -8798,7 +8887,7 @@ pub(crate) mod tests {
             original_query: "proxied=false&collection=photos&proxied".to_string(),
             path: "/3,01637037d6".to_string(),
         };
-        let response = proxy_request(&state, &info, &target).await;
+        let response = proxy_request(&state, &info, &target).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             seen.lock().unwrap().as_str(),
@@ -8896,7 +8985,9 @@ pub(crate) mod tests {
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
         };
-        let response = proxy_request(&streaming_test_state(), &info, &target).await;
+        let response = proxy_request(&streaming_test_state(), &info, &target)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
         let seen = seen.lock().unwrap();
@@ -10914,6 +11005,30 @@ pub(crate) mod tests {
             ControlFlow::Break(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
             ControlFlow::Continue(_) => panic!("read over the download limit must not proceed"),
         }
+    }
+
+    /// Over the limit a read goes to a replica. When there is none, or it does
+    /// not answer, the read waits here: this server has the file.
+    #[tokio::test]
+    async fn download_limit_waits_when_no_replica_answers() {
+        let down = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        // the master lists this server and `down`
+        let mut state = replicated_test_state(&tmp, down, UploadPace::default()).await;
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.read_mode = ReadMode::Proxy;
+            s.concurrent_download_limit = 1;
+            s.inflight_download_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_download_bytes.store(2, Ordering::Relaxed);
+
+        let path = put_test_needle(&state, 0x6e7b_0108, b"local");
+        let (status, _, _) = send_read(&state, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
@@ -13840,7 +13955,7 @@ pub(crate) mod tests {
         );
         let info = build_proxy_request_info(&path, &headers, "", &Method::GET).unwrap();
 
-        let resp = proxy_request(&proxy_state, &info, &target).await;
+        let resp = proxy_request(&proxy_state, &info, &target).await.unwrap();
         assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
