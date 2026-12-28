@@ -102,3 +102,28 @@ func TestDownloadToFileInterrupted(t *testing.T) {
 	require.NoError(t, err, string(out))
 	requireDownloads(t, dir, nil)
 }
+
+func TestRemoveStagedDownloadKeepsFileItCannotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes files from a read-only directory")
+	}
+	dir := t.TempDir()
+	f, err := createStagedDownload(dir, 0600)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	staged := func() bool {
+		stagedDownloadsLock.Lock()
+		defer stagedDownloadsLock.Unlock()
+		_, found := stagedDownloads[f.Name()]
+		return found
+	}
+
+	require.NoError(t, os.Chmod(dir, 0500))
+	removeStagedDownload(f)
+	require.NoError(t, os.Chmod(dir, 0700))
+	require.True(t, staged(), "the interrupt hook still has to remove it")
+
+	removeStagedDownload(f)
+	require.False(t, staged())
+	requireDownloads(t, dir, nil)
+}

@@ -200,8 +200,9 @@ func createStagedDownload(dir string, mode os.FileMode) (*os.File, error) {
 func removeStagedDownload(f *os.File) {
 	stagedDownloadsLock.Lock()
 	defer stagedDownloadsLock.Unlock()
-	os.Remove(f.Name())
-	delete(stagedDownloads, f.Name())
+	if err := os.Remove(f.Name()); err == nil || os.IsNotExist(err) {
+		delete(stagedDownloads, f.Name())
+	}
 }
 
 func sameDownloadTarget(before, after os.FileInfo) bool {
