@@ -68,6 +68,14 @@ type Filer struct {
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
 	GrpcDialOption      grpc.DialOption
+	// FindBucketOwner returns the filer that owns the bucket of a path, or empty,
+	// and whether this filer has its lease.
+	FindBucketOwner func(util.FullPath) (owner pb.ServerAddress, leased bool)
+
+	// HoldDeletions takes over the deletion of chunks that a bucket had, and
+	// calls DeleteFileIds once no filer can list them any more. False leaves
+	// them to the caller.
+	HoldDeletions func(bucket string, fsync bool, fileIds []string) bool
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
@@ -630,7 +638,8 @@ func (f *Filer) CountLinkName(ctx context.Context, entry *Entry) error {
 
 // CanAddLink reports whether a name at path would share the record of the file
 // hardLinkId names, and not start another one for a file in another bucket.
-func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId) (bool, error) {
+// isFirst tells that no other name is known to the caller.
+func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId, isFirst bool) (bool, error) {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
 	if !ok {
 		return true, nil
@@ -642,10 +651,24 @@ func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId H
 	if !errors.Is(err, ErrKvNotFound) {
 		return err == nil, err
 	}
+	if owner, _ := f.BucketOwner(path); owner != "" { // the file may be with another filer
+		return isFirst, nil
+	}
 	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
 		return true, nil
 	}
 	return false, err
+}
+
+// LinkBucket returns the bucket that has the record of a hard link, empty when
+// the store keeps it in none.
+func (f *Filer) LinkBucket(ctx context.Context, hardLinkId HardLinkId) (string, error) {
+	if fsw, ok := f.Store.(*FilerStoreWrapper); ok {
+		if scoped, ok := fsw.defaultStore.(BucketLinkStore); ok {
+			return scoped.LinkBucket(ctx, hardLinkId)
+		}
+	}
+	return "", nil
 }
 
 // ListsInNameOrder reports whether the store serving dir lists its children

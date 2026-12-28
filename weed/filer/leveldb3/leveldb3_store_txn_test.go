@@ -62,13 +62,19 @@ func TestLinkRecordsLiveInTheBucket(t *testing.T) {
 	record, err := f.Store.KvGet(ctx, id)
 	require.NoError(t, err, "a mount asks by the id alone")
 	require.NotEmpty(t, record)
-	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId())
+	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId(), false)
 	require.NoError(t, err)
 	require.True(t, unknown, "a restored name brings its record along")
 	for path, want := range map[util.FullPath]bool{"/buckets/x/c": true, "/buckets/y/c": false, "/c": false} {
-		ok, err := f.CanAddLink(ctx, path, id)
+		ok, err := f.CanAddLink(ctx, path, id, false)
 		require.NoError(t, err)
 		require.Equal(t, want, ok, path)
+	}
+	f.FindBucketOwner = func(util.FullPath) (pb.ServerAddress, bool) { return "owner:8888", true }
+	for _, isFirst := range []bool{true, false} {
+		ok, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId(), isFirst)
+		require.NoError(t, err)
+		require.Equal(t, isFirst, ok, "a linked file not found here may be with another owner")
 	}
 
 	store.Shutdown()
@@ -156,7 +162,7 @@ func TestOldLinkRecordsStayInTheDefaultDB(t *testing.T) {
 		require.NoError(t, store.InsertEntry(ctx, linkedName(name, id, 2)))
 	}
 
-	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id)
+	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/z/c", id, 3)))
@@ -194,7 +200,7 @@ func TestLinkRecordsWithAnotherBucketsFolder(t *testing.T) {
 	require.NoError(t, f.Store.InsertEntry(context.Background(), linkedName("/buckets/x/a", id, 1)))
 	_, err := store.dbs[DEFAULT].Get(id, nil)
 	require.NoError(t, err)
-	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id)
+	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 }

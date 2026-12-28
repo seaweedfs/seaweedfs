@@ -91,6 +91,12 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
+		fs.serveFilerRequest(w, r, &requestMethod)
+	})
+}
+
+func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request, requestMethod *string) {
 	w.Header().Set("Server", "SeaweedFS "+version.VERSION)
 
 	switch r.Method {
@@ -135,7 +141,7 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			fs.PostHandler(w, r, contentLength)
 		}
 	default:
-		requestMethod = "INVALID"
+		*requestMethod = "INVALID"
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
@@ -272,12 +278,14 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	w.Header().Set("Server", "SeaweedFS "+version.VERSION)
-
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		fs.GetOrHeadHandler(w, r.WithContext(context.WithValue(r.Context(), readOnlyListingKey{}, true)))
+		fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Server", "SeaweedFS "+version.VERSION)
+			fs.GetOrHeadHandler(w, r.WithContext(context.WithValue(r.Context(), readOnlyListingKey{}, true)))
+		})
 	default:
+		w.Header().Set("Server", "SeaweedFS "+version.VERSION)
 		requestMethod = "INVALID"
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}

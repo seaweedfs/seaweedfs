@@ -609,7 +609,7 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 	}
 
 	// Ensure parent directory exists
-	if err := fs.filer.CreateEntry(ctx, entry, nil, false, false, nil, false, so.MaxFileNameLength); err != nil {
+	if err := fs.createEntryAtOwner(ctx, entry, so.MaxFileNameLength); err != nil {
 		return fmt.Errorf("create final file entry: %w", err)
 	}
 
