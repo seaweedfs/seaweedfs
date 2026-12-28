@@ -34,6 +34,14 @@ service SeaweedFiler {
     rpc LinkEntry (LinkEntryRequest) returns (LinkEntryResponse) {
     }
 
+    // IndexInodes has LookupInode find these files.
+    rpc IndexInodes (IndexInodesRequest) returns (IndexInodesResponse) {
+    }
+
+    // LookupInode finds a file by its inode number.
+    rpc LookupInode (LookupInodeRequest) returns (LookupInodeResponse) {
+    }
+
     rpc TouchAccessTime (TouchAccessTimeRequest) returns (TouchAccessTimeResponse) {
     }
 
@@ -291,6 +299,14 @@ message FuseAttributes {
     int32 crtime_ns = 21; // nanosecond component of crtime (0-999999999)
     int64 atime = 22; // unix time in seconds, last access time
     int32 atime_ns = 23; // nanosecond component of atime (0-999999999)
+    bool indexed = 24; // the filer keeps an InodeRow for inode
+}
+
+// InodeRow leads from an inode number to its file. The filer stores it as a
+// key-value record, for entries that are indexed.
+message InodeRow {
+    bytes path = 1; // from the bucket, where the store keeps the row with it
+    bytes hard_link_id = 2; // instead of the path of a hard-linked file
 }
 
 message CreateEntryRequest {
@@ -596,6 +612,28 @@ message LinkEntryRequest {
 message LinkEntryResponse {
     UpdateEntryResponse source = 1;  // of the name the file had
     CreateEntryResponse created = 2; // of the new one, or why it was refused
+}
+
+message IndexInodesRequest {
+    message Item {
+        string directory = 1;
+        string name = 2;
+        uint64 inode = 3; // skipped when another file has the name by now
+    }
+    repeated Item items = 1;
+    repeated int32 signatures = 2;
+}
+message IndexInodesResponse {
+}
+
+message LookupInodeRequest {
+    uint64 inode = 1;
+    string under = 2; // look only below this directory
+}
+// NOT_FOUND when no indexed file there has the number.
+message LookupInodeResponse {
+    string directory = 1;
+    Entry entry = 2;
 }
 
 message TouchAccessTimeRequest {

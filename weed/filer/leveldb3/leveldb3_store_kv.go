@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
@@ -18,8 +19,19 @@ func (store *LevelDB3Store) KeepsLinksInBucket() bool {
 	return !store.linksInDefaultDB
 }
 
-// kvDB returns the db for key: the default one, or for a hard link record the
-// one of its bucket. A record already in the default db stays there, since
+var _ filer.InodeRowStore = (*LevelDB3Store)(nil)
+
+func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
+	bucketAndObject, found := strings.CutPrefix(string(path), "/buckets/")
+	bucket, _, below := strings.Cut(bucketAndObject, "/")
+	if !found || !below || !isBucketFolder(bucket) {
+		return ""
+	}
+	return "/buckets/" + bucket
+}
+
+// kvDB returns the db for key: the default one, or for a hard link record or
+// an inode row the one of its bucket. A record already in the default db stays there, since
 // names in several buckets may share it.
 func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_handle.DB, string, error) {
 	defaultDB, _, _, err := store.findDB("", false)
@@ -27,6 +39,10 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 		return defaultDB, DEFAULT, err
 	}
 	record, path := filer.LinkRecordKey(key), filer.KvPath(ctx)
+	if filer.IsInodeRowKey(key) {
+		db, bucket, _, err := store.findDB(path, false)
+		return db, bucket, err
+	}
 	if store.linksInDefaultDB {
 		// records a filer with the default buckets_folder kept in a bucket
 		if filer.IsHardLinkId(record) {
@@ -162,7 +178,7 @@ func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte)
 		value = []byte{}
 	}
 
-	if store.linksInDefaultDB && bucket != DEFAULT {
+	if store.linksInDefaultDB && bucket != DEFAULT && !filer.IsInodeRowKey(key) {
 		err = store.moveLinkRecord(ctx, db, key, value)
 	} else {
 		if bucket != DEFAULT && filer.IsHardLinkId(key) {
@@ -212,7 +228,7 @@ func (store *LevelDB3Store) KvDelete(ctx context.Context, key []byte) (err error
 		return fmt.Errorf("kv delete: %w", err)
 	}
 
-	if store.linksInDefaultDB && bucket != DEFAULT {
+	if store.linksInDefaultDB && bucket != DEFAULT && !filer.IsInodeRowKey(key) {
 		err = store.moveLinkRecord(ctx, db, key, nil)
 	} else {
 		err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})

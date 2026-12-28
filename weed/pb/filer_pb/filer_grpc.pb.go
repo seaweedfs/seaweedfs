@@ -26,6 +26,8 @@ const (
 	SeaweedFiler_CreateEntry_FullMethodName                     = "/filer_pb.SeaweedFiler/CreateEntry"
 	SeaweedFiler_UpdateEntry_FullMethodName                     = "/filer_pb.SeaweedFiler/UpdateEntry"
 	SeaweedFiler_LinkEntry_FullMethodName                       = "/filer_pb.SeaweedFiler/LinkEntry"
+	SeaweedFiler_IndexInodes_FullMethodName                     = "/filer_pb.SeaweedFiler/IndexInodes"
+	SeaweedFiler_LookupInode_FullMethodName                     = "/filer_pb.SeaweedFiler/LookupInode"
 	SeaweedFiler_TouchAccessTime_FullMethodName                 = "/filer_pb.SeaweedFiler/TouchAccessTime"
 	SeaweedFiler_AppendToEntry_FullMethodName                   = "/filer_pb.SeaweedFiler/AppendToEntry"
 	SeaweedFiler_DeleteEntry_FullMethodName                     = "/filer_pb.SeaweedFiler/DeleteEntry"
@@ -75,6 +77,10 @@ type SeaweedFilerClient interface {
 	UpdateEntry(ctx context.Context, in *UpdateEntryRequest, opts ...grpc.CallOption) (*UpdateEntryResponse, error)
 	// LinkEntry gives a file another name.
 	LinkEntry(ctx context.Context, in *LinkEntryRequest, opts ...grpc.CallOption) (*LinkEntryResponse, error)
+	// IndexInodes has LookupInode find these files.
+	IndexInodes(ctx context.Context, in *IndexInodesRequest, opts ...grpc.CallOption) (*IndexInodesResponse, error)
+	// LookupInode finds a file by its inode number.
+	LookupInode(ctx context.Context, in *LookupInodeRequest, opts ...grpc.CallOption) (*LookupInodeResponse, error)
 	TouchAccessTime(ctx context.Context, in *TouchAccessTimeRequest, opts ...grpc.CallOption) (*TouchAccessTimeResponse, error)
 	AppendToEntry(ctx context.Context, in *AppendToEntryRequest, opts ...grpc.CallOption) (*AppendToEntryResponse, error)
 	DeleteEntry(ctx context.Context, in *DeleteEntryRequest, opts ...grpc.CallOption) (*DeleteEntryResponse, error)
@@ -208,6 +214,26 @@ func (c *seaweedFilerClient) LinkEntry(ctx context.Context, in *LinkEntryRequest
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(LinkEntryResponse)
 	err := c.cc.Invoke(ctx, SeaweedFiler_LinkEntry_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *seaweedFilerClient) IndexInodes(ctx context.Context, in *IndexInodesRequest, opts ...grpc.CallOption) (*IndexInodesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IndexInodesResponse)
+	err := c.cc.Invoke(ctx, SeaweedFiler_IndexInodes_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *seaweedFilerClient) LookupInode(ctx context.Context, in *LookupInodeRequest, opts ...grpc.CallOption) (*LookupInodeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LookupInodeResponse)
+	err := c.cc.Invoke(ctx, SeaweedFiler_LookupInode_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -609,6 +635,10 @@ type SeaweedFilerServer interface {
 	UpdateEntry(context.Context, *UpdateEntryRequest) (*UpdateEntryResponse, error)
 	// LinkEntry gives a file another name.
 	LinkEntry(context.Context, *LinkEntryRequest) (*LinkEntryResponse, error)
+	// IndexInodes has LookupInode find these files.
+	IndexInodes(context.Context, *IndexInodesRequest) (*IndexInodesResponse, error)
+	// LookupInode finds a file by its inode number.
+	LookupInode(context.Context, *LookupInodeRequest) (*LookupInodeResponse, error)
 	TouchAccessTime(context.Context, *TouchAccessTimeRequest) (*TouchAccessTimeResponse, error)
 	AppendToEntry(context.Context, *AppendToEntryRequest) (*AppendToEntryResponse, error)
 	DeleteEntry(context.Context, *DeleteEntryRequest) (*DeleteEntryResponse, error)
@@ -680,6 +710,12 @@ func (UnimplementedSeaweedFilerServer) UpdateEntry(context.Context, *UpdateEntry
 }
 func (UnimplementedSeaweedFilerServer) LinkEntry(context.Context, *LinkEntryRequest) (*LinkEntryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method LinkEntry not implemented")
+}
+func (UnimplementedSeaweedFilerServer) IndexInodes(context.Context, *IndexInodesRequest) (*IndexInodesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method IndexInodes not implemented")
+}
+func (UnimplementedSeaweedFilerServer) LookupInode(context.Context, *LookupInodeRequest) (*LookupInodeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LookupInode not implemented")
 }
 func (UnimplementedSeaweedFilerServer) TouchAccessTime(context.Context, *TouchAccessTimeRequest) (*TouchAccessTimeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method TouchAccessTime not implemented")
@@ -909,6 +945,42 @@ func _SeaweedFiler_LinkEntry_Handler(srv interface{}, ctx context.Context, dec f
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SeaweedFilerServer).LinkEntry(ctx, req.(*LinkEntryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SeaweedFiler_IndexInodes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IndexInodesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedFilerServer).IndexInodes(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedFiler_IndexInodes_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedFilerServer).IndexInodes(ctx, req.(*IndexInodesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SeaweedFiler_LookupInode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LookupInodeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedFilerServer).LookupInode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedFiler_LookupInode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedFilerServer).LookupInode(ctx, req.(*LookupInodeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1476,6 +1548,14 @@ var SeaweedFiler_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LinkEntry",
 			Handler:    _SeaweedFiler_LinkEntry_Handler,
+		},
+		{
+			MethodName: "IndexInodes",
+			Handler:    _SeaweedFiler_IndexInodes_Handler,
+		},
+		{
+			MethodName: "LookupInode",
+			Handler:    _SeaweedFiler_LookupInode_Handler,
 		},
 		{
 			MethodName: "TouchAccessTime",

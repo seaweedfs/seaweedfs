@@ -34,6 +34,7 @@ type VirtualFilerStore interface {
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
 	CanDropWholeBucket() bool
+	DropInodeRows(ctx context.Context, entries []*Entry)
 	SameActualStore(a, b util.FullPath) bool
 }
 
@@ -203,12 +204,7 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.InsertEntry)
-	if err != nil {
-		return err
-	}
-	fsw.dropLink(ctx, entry.FullPath, replacedLink)
-	return nil
+	return fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.InsertEntry)
 }
 
 // InsertEntryKnownAbsent skips the pre-insert FindEntry path when the caller has
@@ -245,6 +241,9 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 			if names, err = fsw.saveHardLink(ctx, entry, true); err != nil {
 				return fmt.Errorf("setHardLink %x: %w", entry.HardLinkId, err)
 			}
+			if err = fsw.putInodeRow(ctx, entry, nil); err != nil {
+				return err
+			}
 			if err = fsw.recordLinkNames(ctx, names); err != nil || store != nil {
 				return err // outside the record's transaction: stored after it
 			}
@@ -252,6 +251,9 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 		}, store)
 	}
 
+	if err := fsw.putInodeRow(ctx, entry, nil); err != nil {
+		return err
+	}
 	return actualStore.InsertEntry(ctx, entry)
 }
 
@@ -285,12 +287,7 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.UpdateEntry)
-	if err != nil {
-		return err
-	}
-	fsw.dropLink(ctx, entry.FullPath, replacedLink)
-	return nil
+	return fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.UpdateEntry)
 }
 
 // giveCtime leaves a mount's copy of an entry as the filer sent it: the mount
@@ -353,6 +350,9 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	if err := actualStore.DeleteEntry(ctx, fp); err != nil {
 		return err
 	}
+	if len(existingEntry.HardLinkId) == 0 {
+		fsw.dropInodeRow(ctx, existingEntry)
+	}
 	if ctx.Value("OP") != "MV" {
 		// a rename takes the name, link and all, elsewhere
 		fsw.dropLink(ctx, fp, existingEntry.HardLinkId)
@@ -370,6 +370,9 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 
 	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
 		return err
+	}
+	if len(existingEntry.HardLinkId) == 0 {
+		fsw.dropInodeRow(ctx, existingEntry)
 	}
 	if ctx.Value("OP") != "MV" {
 		// a rename takes the name, link and all, elsewhere
