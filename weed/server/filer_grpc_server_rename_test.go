@@ -868,3 +868,109 @@ func TestAtomicRenameEntryKeepsWormEnforcement(t *testing.T) {
 		t.Fatalf("WORM enforcement time = %d, want %d", moved.WORMEnforcedAtTsNs, retained.WORMEnforcedAtTsNs)
 	}
 }
+
+// A rename onto a path whose storage rule would refuse a create there is
+// refused and moves nothing; moving out of such a folder is not.
+func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
+	rules := []*filer_pb.FilerConf_PathConf{
+		{LocationPrefix: "/frozen/", ReadOnly: true},
+		{LocationPrefix: "/short/", MaxFileNameLength: 8},
+		{LocationPrefix: "/long/", MaxFileNameLength: 64},
+	}
+	cases := []struct {
+		name, from, to string
+		refused        error
+	}{
+		{"into a read-only folder", "/open/a", "/frozen/a", filer_pb.ErrReadOnly},
+		{"over a file in a read-only folder", "/open/a", "/frozen/kept", filer_pb.ErrReadOnly},
+		{"within a read-only folder", "/frozen/kept", "/frozen/renamed", filer_pb.ErrReadOnly},
+		{"a folder onto a read-only one", "/open/dir", "/frozen", filer_pb.ErrReadOnly},
+		{"out of a read-only folder", "/frozen/kept", "/open/kept", nil},
+		{"a longer name than the rule allows", "/open/a", "/short/a-long-name", filer_pb.ErrEntryNameTooLong},
+		{"a name the rule allows", "/open/a", "/short/a", nil},
+		{"a longer name than the filer allows", "/open/a", "/open/a-name-of-24-characters", filer_pb.ErrEntryNameTooLong},
+		{"a name only the rule allows", "/open/a", "/long/a-name-of-24-characters", nil},
+		{"a folder with a longer name in it", "/open/dir", "/short/dir", nil},
+		{"a folder holding a name only its rule allows", "/long/dir", "/open/moved", nil},
+	}
+	renames := map[string]func(*FilerServer, util.FullPath, util.FullPath) error{
+		"atomic": func(fs *FilerServer, from, to util.FullPath) error {
+			fromDir, fromName := from.DirAndName()
+			toDir, toName := to.DirAndName()
+			_, err := fs.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: fromDir, OldName: fromName, NewDirectory: toDir, NewName: toName})
+			return err
+		},
+		"stream": func(fs *FilerServer, from, to util.FullPath) error {
+			fromDir, fromName := from.DirAndName()
+			toDir, toName := to.DirAndName()
+			return fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{OldDirectory: fromDir, OldName: fromName, NewDirectory: toDir, NewName: toName}, &renameTestStream{})
+		},
+	}
+	for kind, rename := range renames {
+		for _, tc := range cases {
+			t.Run(kind+" "+tc.name, func(t *testing.T) {
+				store := newRenameTestStore()
+				for i, dir := range []string{"/open", "/open/dir", "/frozen", "/short", "/long", "/long/dir"} {
+					store.entries[dir] = newDirectoryEntry(dir, uint64(10+i))
+				}
+				store.entries["/open/a"] = newFileEntry("/open/a", 101)
+				store.entries["/open/dir/a-long-name"] = newFileEntry("/open/dir/a-long-name", 103)
+				store.entries["/frozen/kept"] = newFileEntry("/frozen/kept", 102)
+				store.entries["/long/dir/a-name-of-24-characters"] = newFileEntry("/long/dir/a-name-of-24-characters", 104)
+				swapNotificationQueue(t, &captureQueue{})
+				fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+				fs.filer.MaxFilenameLength = 16
+				for _, rule := range rules {
+					if err := fs.filer.FilerConf.SetLocationConf(rule); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				err := rename(fs, util.FullPath(tc.from), util.FullPath(tc.to))
+
+				_, sourceErr := store.FindEntry(context.Background(), util.FullPath(tc.from))
+				if tc.refused == nil {
+					if err != nil || !errors.Is(sourceErr, filer_pb.ErrNotFound) {
+						t.Fatalf("rename %s => %s: %v, source lookup %v", tc.from, tc.to, err, sourceErr)
+					}
+					return
+				}
+				if err == nil || !strings.HasSuffix(err.Error(), tc.to+": "+tc.refused.Error()) {
+					t.Fatalf("rename %s => %s: %v, want %q refused with %v", tc.from, tc.to, err, tc.to, tc.refused)
+				}
+				if sourceErr != nil {
+					t.Fatalf("source %s is gone: %v", tc.from, sourceErr)
+				}
+			})
+		}
+	}
+}
+
+// A folder rename checks its target again under the path locks, name and
+// contents against one generation of filer.conf, so a reload after the first
+// check cannot let through a name the rules now refuse.
+func TestFolderRenameRechecksItsTargetUnderOneRuleGeneration(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/open"] = newDirectoryEntry("/open", 10)
+	store.entries["/open/dir"] = newDirectoryEntry("/open/dir", 11)
+	store.entries["/long"] = newDirectoryEntry("/long", 12)
+	swapNotificationQueue(t, &captureQueue{})
+	fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	fs.filer.MaxFilenameLength = 16
+	if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/long/", MaxFileNameLength: 64}); err != nil {
+		t.Fatal(err)
+	}
+	reload := func(ctx context.Context, oldEntry *filer.Entry) error {
+		fs.filer.FilerConf.DeleteLocationConf("/long/")
+		return nil
+	}
+
+	_, err := fs.atomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/open", OldName: "dir", NewDirectory: "/long", NewName: "a-name-of-24-characters"}, false, reload)
+
+	if err == nil || !strings.HasSuffix(err.Error(), "/long/a-name-of-24-characters: "+filer_pb.ErrEntryNameTooLong.Error()) {
+		t.Fatalf("rename after the reload: %v, want %v", err, filer_pb.ErrEntryNameTooLong)
+	}
+	if _, err := store.FindEntry(context.Background(), "/open/dir"); err != nil {
+		t.Fatalf("source /open/dir is gone: %v", err)
+	}
+}

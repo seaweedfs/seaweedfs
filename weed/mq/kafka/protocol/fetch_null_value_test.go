@@ -45,7 +45,7 @@ func TestFetchKeepsProtobufThatParsesAsARecord(t *testing.T) {
 	}
 	// {1: {1: "bob"}}
 	message := []byte{0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}
-	if got := h.decodeRecordValueToKafkaMessage("raw", message, func() bool { return h.hasValueSchema("raw") }); !bytes.Equal(got, message) {
+	if got := h.decodeRecordValueToKafkaMessage("raw", message, false, func() bool { return h.hasValueSchema("raw") }); !bytes.Equal(got, message) {
 		t.Errorf("fetched %q, want %x", got, message)
 	}
 }
@@ -123,7 +123,7 @@ func TestFetchEncodesRecordsWithNulls(t *testing.T) {
 	if _, err := h.produceSchemaBasedRecord(context.Background(), "events", 0, nil, message); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.decodeRecordValueToKafkaMessage("events", stored.stored, func() bool { return h.hasValueSchema("events") }); !bytes.Equal(got, message) {
+	if got := h.decodeRecordValueToKafkaMessage("events", stored.stored, false, func() bool { return h.hasValueSchema("events") }); !bytes.Equal(got, message) {
 		t.Fatalf("fetched %q, produced %q", got, message)
 	}
 }

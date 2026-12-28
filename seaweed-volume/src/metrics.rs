@@ -3,8 +3,8 @@
 //! Mirrors the Go SeaweedFS volume server metrics.
 
 use prometheus::{
-    self, Encoder, Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
-    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
+    self, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter,
+    IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 use std::sync::{LazyLock, Once};
 
@@ -55,6 +55,35 @@ pub static HANDLER_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
             "Volume server handler counters",
         ),
         &["type"],
+    )
+    .expect("metric can be created")
+});
+
+// ---- Failed requests (Go: VolumeServerFileReadFailures and the two after it) ----
+
+/// Reads that were answered 404 or 500, or failed over gRPC.
+pub static FILE_READ_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "SeaweedFS_volumeServer_file_read_failures",
+        "Counter of overall failed file read requests from clients.",
+    )
+    .expect("metric can be created")
+});
+
+/// Reads of a needle or a volume that this server does not have.
+pub static FILE_READ_INVALID_NEEDLES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "SeaweedFS_volumeServer_file_read_invalid_needles",
+        "Counter of failed file read requests due to invalid needle IDs from clients.",
+    )
+    .expect("metric can be created")
+});
+
+/// Writes and deletes that failed, over HTTP or gRPC.
+pub static FILE_WRITE_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "SeaweedFS_volumeServer_file_write_failures",
+        "Counter of overall failed file write requests from clients.",
     )
     .expect("metric can be created")
 });
@@ -379,6 +408,57 @@ pub static UPLOAD_ERROR_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
 ).expect("metric can be created")
 });
 
+// ---- Replication (Go: VolumeServerReplicationCounter and the three after it) ----
+
+/// Writes and deletes sent on to the replicas, with labels `operation` and `result`.
+pub static REPLICATION_OPERATIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_replication_operations_total",
+            "Counter of replication operations by type (write, delete) and result (success, failure).",
+        ),
+        &["operation", "result"],
+    )
+    .expect("metric can be created")
+});
+
+/// How long the replicas took to answer, with label `operation`.
+pub static REPLICATION_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "SeaweedFS_volumeServer_replication_seconds",
+            "Bucketed histogram of replication operation duration in seconds.",
+        )
+        .buckets(exponential_buckets(0.0001, 2.0, 24)),
+        &["operation"],
+    )
+    .expect("metric can be created")
+});
+
+/// Replicas per write or delete, 0 where there is nothing to send on.
+pub static REPLICATION_TARGETS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::with_opts(
+        HistogramOpts::new(
+            "SeaweedFS_volumeServer_replication_targets",
+            "Histogram of replica targets count per replication operation.",
+        )
+        .buckets(vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+    )
+    .expect("metric can be created")
+});
+
+/// Failed replications, with labels `operation` and `reason`.
+pub static REPLICATION_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_replication_failures_total",
+            "Counter of replication failures by operation and reason (timeout, connection_refused, context_cancelled, server_error).",
+        ),
+        &["operation", "reason"],
+    )
+    .expect("metric can be created")
+});
+
 // ---- Scrubbing metrics (Go: VolumeServerScrub*) ----
 
 /// Last scrub execution time, as seconds since UNIX epoch, with label `mode`.
@@ -599,6 +679,9 @@ pub fn register_metrics() {
             Box::new(REQUEST_COUNTER.clone()),
             Box::new(REQUEST_DURATION.clone()),
             Box::new(HANDLER_COUNTER.clone()),
+            Box::new(FILE_READ_FAILURES.clone()),
+            Box::new(FILE_READ_INVALID_NEEDLES.clone()),
+            Box::new(FILE_WRITE_FAILURES.clone()),
             Box::new(VACUUMING_COMPACT_COUNTER.clone()),
             Box::new(VACUUMING_COMMIT_COUNTER.clone()),
             Box::new(VACUUMING_HISTOGRAM.clone()),
@@ -628,6 +711,10 @@ pub fn register_metrics() {
             Box::new(UPLOAD_RATE_BYTES.clone()),
             Box::new(UPLOAD_QUEUE_SECONDS.clone()),
             Box::new(UPLOAD_ERROR_COUNTER.clone()),
+            Box::new(REPLICATION_OPERATIONS.clone()),
+            Box::new(REPLICATION_SECONDS.clone()),
+            Box::new(REPLICATION_TARGETS.clone()),
+            Box::new(REPLICATION_FAILURES.clone()),
             Box::new(SCRUB_LAST_TIME_SECONDS.clone()),
             Box::new(SCRUB_VOLUME_FAILURES.clone()),
             Box::new(SCRUB_SHARD_FAILURES.clone()),

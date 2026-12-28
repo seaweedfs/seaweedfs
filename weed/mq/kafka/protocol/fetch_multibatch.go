@@ -247,7 +247,7 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), hasKeySchema)
+		key := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), true, hasKeySchema)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -256,7 +256,7 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), hasValueSchema)
+		value := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), false, hasValueSchema)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
