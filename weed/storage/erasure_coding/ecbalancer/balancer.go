@@ -866,14 +866,17 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 		var dst *Node
 		var best []int
 		for _, n := range all {
-			count, total := volumeShardCount(n, vk), inRack[n.rack]
+			count, total, onMachine := volumeShardCount(n, vk), inRack[n.rack], machineVolumeCount(racks[n.rack], n.host, vk)
 			if n.rack != src.rack {
 				total++
+			}
+			if n.rack != src.rack || n.host != src.host {
+				onMachine++
 			}
 			if n == src || freeSlotsForType(n, diskType) <= 0 || n.receiveSlots() <= 0 || over(count+1, rp.SameRackCount) || over(total, rp.DiffRackCount) {
 				continue
 			}
-			if rank := []int{total, machineVolumeCount(racks[n.rack], n.host, vk), count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
+			if rank := []int{total, onMachine, count, -n.freeSlots}; dst == nil || slices.Compare(rank, best) < 0 {
 				dst, best = n, rank
 			}
 		}
