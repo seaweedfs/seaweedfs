@@ -1386,9 +1386,9 @@ func TestLifecycleDelete_UploadsKeyIsResolvedNotDeleted(t *testing.T) {
 // A suspended delete's null marker is a .versions file, not the bare object
 // the null version id names otherwise.
 func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
-	for _, tc := range []struct{ routed, replaced bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+	for _, tc := range []struct{ routed, replaced, unsettled bool }{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, false}, {true, false, true}} {
 		routed := tc.routed
-		t.Run(fmt.Sprintf("routed=%v,replaced=%v", tc.routed, tc.replaced), func(t *testing.T) {
+		t.Run(fmt.Sprintf("routed=%v,replaced=%v,unsettled=%v", tc.routed, tc.replaced, tc.unsettled), func(t *testing.T) {
 			marker := &filer_pb.Entry{
 				Name:       "v_null",
 				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000},
@@ -1429,6 +1429,9 @@ func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
 				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
 				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
 			}
+			if tc.unsettled {
+				s3a.markOwnerUnreachable(addr)
+			}
 
 			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
 				Bucket:           "b",
@@ -1443,6 +1446,12 @@ func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
 			if tc.replaced {
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
 				require.True(t, proto.Equal(newer, fake.entries["/buckets/b/obj.versions/v_null"]), "the newer marker stays")
+				return
+			}
+			if tc.unsettled {
+				// Off the owner's lock the gateway lock would not exclude a routed suspended delete.
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+				require.Contains(t, fake.entries, "/buckets/b/obj.versions/v_null")
 				return
 			}
 			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)

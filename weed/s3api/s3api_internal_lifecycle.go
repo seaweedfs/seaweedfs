@@ -195,25 +195,28 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		versionDeleted := false
 		var logTsNs int64
 		nullMarker := req.VersionId == "null" && isDeleteMarkerEntry(entry)
-		if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
+		if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" && nullMarker {
+			// Suspended deletes routed to the owner skip the gateway lock, so
+			// the marker is only deleted there, under its identity guard.
+			guard := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+				ExpectedEntry: entry,
+			}}}
+			tsNs, code, settled := s3a.routedDeleteNullMarker(owner, req.Bucket, req.ObjectPath, false, guard)
+			switch {
+			case !settled:
+				return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: owner did not settle"), nil
+			case code == s3err.ErrNone:
+				versionDeleted, logTsNs = true, tsNs
+			case code == s3err.ErrPreconditionFailed:
+				return noopResolved("STALE_IDENTITY"), nil
+			default:
+				return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
+			}
+		} else if owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 			if lockErr == nil {
-				if nullMarker {
-					guard := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
-						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-						ExpectedEntry: entry,
-					}}}
-					if tsNs, code, settled := s3a.routedDeleteNullMarker(owner, req.Bucket, req.ObjectPath, false, guard); settled {
-						switch code {
-						case s3err.ErrNone:
-							versionDeleted, logTsNs = true, tsNs
-						case s3err.ErrPreconditionFailed:
-							return noopResolved("STALE_IDENTITY"), nil
-						default:
-							return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
-						}
-					}
-				} else if req.VersionId == "null" {
+				if req.VersionId == "null" {
 					// The "null" version is the object entry, not a .versions file.
 					tsNs, code, settled := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, nil)
 					if settled {
