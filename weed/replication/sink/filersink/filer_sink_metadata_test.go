@@ -531,6 +531,7 @@ func TestCreateEntryKeepsEventLockOverLiveVersion(t *testing.T) {
 		{"the live version", false, sameVersion, s3_constants.LegalHoldOn, "3", "1"},
 		{"the live version, remote rename pending", true, sameVersion, s3_constants.LegalHoldOn, "1", "1"},
 		{"another version with the same bytes", false, otherVersion, s3_constants.LegalHoldOff, "3", "2"},
+		{"another version with the same bytes, remote rename pending", true, otherVersion, s3_constants.LegalHoldOn, "1", "1"},
 		// the live version's own event brings the other content
 		{"other live content", false, otherContent, s3_constants.LegalHoldOn, "1", "1"},
 		{"other live content, remote rename pending", true, otherContent, s3_constants.LegalHoldOn, "1", "1"},

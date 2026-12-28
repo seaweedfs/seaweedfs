@@ -420,9 +420,11 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 					case current != entry:
 						// the event's lock still counts, as had the sink run before
 						// the source moved on, but not for another object version
+						// unless a pending rename keeps the copy on the event's
 						locked := keepStrongerLockOnly(resp.Entry, entry, time.Now())
 						base := resp.Entry
-						if locked != nil && bytes.Equal(entry.GetExtended()[s3_constants.ExtVersionIdKey], current.GetExtended()[s3_constants.ExtVersionIdKey]) {
+						_, pending := resp.Entry.GetExtended()[filer.ExtRemoteRenameSourceKey]
+						if locked != nil && (pending || bytes.Equal(entry.GetExtended()[s3_constants.ExtVersionIdKey], current.GetExtended()[s3_constants.ExtVersionIdKey])) {
 							base = locked
 						}
 						// other live content is decided on the replayed event, as
