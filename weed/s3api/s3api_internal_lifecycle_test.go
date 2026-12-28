@@ -1338,6 +1338,7 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 	oldVersion := version("1", 1_700_000_000, nil)
 	newVersion := version("2", 1_700_000_100, nil)
 	lockedVersion := version("1", 1_700_000_000, locked)
+	heldVersion := version("1", 1_700_000_000, map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)})
 
 	cases := []struct {
 		name       string
@@ -1362,6 +1363,14 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 			"/buckets/b/obj.versions/v_1": lockedVersion,
 			"/buckets/b/obj.versions/v_2": newVersion,
 		}, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK},
+		{"current expiration of a retained version", true, s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, lockedVersion, map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions":     versionsDir("1"),
+			"/buckets/b/obj.versions/v_1": lockedVersion,
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"current expiration of a held version", true, s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, heldVersion, map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions":     versionsDir("1"),
+			"/buckets/b/obj.versions/v_1": heldVersion,
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1446,4 +1455,82 @@ func TestLifecycleDelete_UploadsKeyIsResolvedNotDeleted(t *testing.T) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Contains(t, fake.entries, partPath)
+}
+
+// A suspended delete's null marker is a .versions file, not the bare object
+// the null version id names otherwise.
+func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
+	for _, tc := range []struct{ routed, replaced, unsettled bool }{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, false}, {true, false, true}} {
+		routed := tc.routed
+		t.Run(fmt.Sprintf("routed=%v,replaced=%v,unsettled=%v", tc.routed, tc.replaced, tc.unsettled), func(t *testing.T) {
+			marker := &filer_pb.Entry{
+				Name:       "v_null",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000},
+				Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("null"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				},
+			}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/obj.versions": {
+					Name:        "obj" + s3_constants.VersionsFolder,
+					IsDirectory: true,
+					Attributes:  &filer_pb.FuseAttributes{},
+					Extended: map[string][]byte{
+						s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+						s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
+					},
+				},
+				"/buckets/b/obj.versions/v_null": proto.Clone(marker).(*filer_pb.Entry),
+			}}
+			var txns int
+			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { txns++ }
+			newer := proto.Clone(marker).(*filer_pb.Entry)
+			newer.Attributes.Mtime += 100
+			if tc.replaced {
+				// A suspended delete rewrites v_null after the marker was validated.
+				fake.beforeLookup = func(key string) {
+					if key == "/buckets/b/obj.versions" {
+						fake.entries["/buckets/b/obj.versions/v_null"] = proto.Clone(newer).(*filer_pb.Entry)
+					}
+				}
+			}
+			addr := startFakeFiler(t, fake)
+			s3a := newPutTestServer(t, addr)
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			if tc.unsettled {
+				s3a.markOwnerUnreachable(addr)
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				VersionId:        "null",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+				ExpectedIdentity: computeEntryIdentity(marker),
+			})
+			require.NoError(t, err)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if tc.replaced {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+				require.True(t, proto.Equal(newer, fake.entries["/buckets/b/obj.versions/v_null"]), "the newer marker stays")
+				return
+			}
+			if tc.unsettled {
+				// Off the owner's lock the gateway lock would not exclude a routed suspended delete.
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+				require.Contains(t, fake.entries, "/buckets/b/obj.versions/v_null")
+				return
+			}
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+			require.NotContains(t, fake.entries, "/buckets/b/obj.versions/v_null")
+			require.Equal(t, routed, txns > 0, "routed delete commits on the owner")
+		})
+	}
 }
