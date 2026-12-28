@@ -64,6 +64,15 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		fullFilePath = dirPath.Child(name)
 		localEntry, version, status = wfs.lookupEntry(ctx, fullFilePath)
 	}
+	if name == "." && (status == fuse.ENOENT || status == fuse.OK && !sameFile(possibleInode, fullFilePath, localEntry)) {
+		// the name the mount remembers can be gone in a rename it did not see
+		if _, retained := wfs.inodeToPath.GetForgottenPath(possibleInode); retained {
+			if fullFilePath, code = wfs.exportedPath(ctx, possibleInode); code != fuse.OK {
+				return code
+			}
+			localEntry, version, status = wfs.lookupEntry(ctx, fullFilePath)
+		}
+	}
 	if status != fuse.OK {
 		if status == fuse.ENOENT && name == "." {
 			return fuse.Status(syscall.ESTALE)
@@ -156,6 +165,9 @@ func (wfs *WFS) resolveDotName(ctx context.Context, nodeId uint64, name string) 
 	path, code := wfs.inodeToPath.GetPath(nodeId)
 	if code != fuse.OK {
 		forgotten, found := wfs.inodeToPath.GetForgottenPath(nodeId)
+		if inode, known := wfs.inodeToPath.GetInode(forgotten); found && known && inode != nodeId {
+			found = false
+		}
 		if !found {
 			if forgotten, code = wfs.exportedPath(ctx, nodeId); code != fuse.OK {
 				return "", 0, code
