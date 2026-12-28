@@ -139,8 +139,6 @@ func TestCheckDiskSpaceProbesWithTheDiskTypeThreshold(t *testing.T) {
 	}
 }
 
-// -dir.idx naming a directory that does not exist yet used to leave every
-// volume unable to open its index.
 // The probe runs at its own interval, not once per disk check, so that it has
 // the samples a verdict needs by the time of the next one.
 func TestDiskIOProbeRunsAtItsInterval(t *testing.T) {
@@ -164,6 +162,8 @@ func TestDiskIOProbeRunsAtItsInterval(t *testing.T) {
 	t.Error("a disk that fails every write is still in use")
 }
 
+// -dir.idx naming a directory that does not exist yet used to leave every
+// volume unable to open its index.
 func TestNewDiskLocation_CreatesIdxDirectory(t *testing.T) {
 	root := t.TempDir()
 	idxDir := filepath.Join(root, "idx", "nested")
