@@ -2037,6 +2037,27 @@ func TestUploadLeavesAVolumeServerThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// A caller with one volume only has the server asked again: it may answer then.
+func TestUploadToOneVolumeAsksAServerThatDidNotAnswerAgain(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if calls.Add(1) == 1 {
+			<-release
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+	defer close(release)
+
+	uploader := newUploader(&http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 300 * time.Millisecond}})
+	if _, err := uploader.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: server.URL + "/1,deadbeef"}); err != nil {
+		t.Errorf("upload: %v after %d requests", err, calls.Load())
+	}
+}
+
 // What the headers of an answer said is kept when ctx ends while its body is
 // read, counted from the answer, and the failure is still ctx's.
 func TestUploadKeepsAnAnswerCutInItsBody(t *testing.T) {
