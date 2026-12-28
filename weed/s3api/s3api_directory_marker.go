@@ -486,6 +486,8 @@ func (s3a *S3ApiServer) checkDirectoryMarkerWrite(r *http.Request, bucket, objec
 		return s3err.ErrInternalError
 	case !isDirectoryMarkerEntry(existing):
 		return s3err.ErrExistingObjectIsFile
+	case isReservedDirectoryName(name):
+		return s3err.ErrExistingObjectIsDirectory
 	}
 	if !objectLockEnabled {
 		return s3err.ErrNone

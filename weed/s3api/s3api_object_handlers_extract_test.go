@@ -325,6 +325,13 @@ func TestExtractZipMembersStayOutOfReservedFolders(t *testing.T) {
 			member:  ".uploads/abc/0001_x.part",
 			wantErr: ".uploads/abc/0001_x.part: InvalidRequest",
 		},
+		{
+			name:    "version folder",
+			path:    "/buckets/b/photo.jpg" + s3_constants.VersionsFolder,
+			member:  "photo.jpg" + s3_constants.VersionsFolder + "/",
+			entry:   &filer_pb.Entry{Name: "photo.jpg" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("v1")}},
+			wantErr: "photo.jpg" + s3_constants.VersionsFolder + ": ExistingObjectIsDirectory",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s3a, filerImpl := newExtractTestServer(t)
