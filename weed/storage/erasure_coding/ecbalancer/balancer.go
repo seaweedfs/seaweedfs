@@ -1224,6 +1224,7 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 			if pass == 0 && volumeOnTargetMachine {
 				continue // pass 0: only volumes absent from the target machine
 			}
+			spreadFeasible := false
 			if pass == 1 {
 				if !volumeOnTargetMachine {
 					continue
@@ -1242,7 +1243,7 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 					// Where it isn't achievable, capacity rules and any leveling move
 					// is fine. Feasibility uses the rack's shards, not the whole volume.
 					parity := parityShardsByVolume[vk]
-					spreadFeasible := parity > 0 && rackMachineCount >= ceilDivide(spread.rack[vk], parity)
+					spreadFeasible = parity > 0 && rackMachineCount >= ceilDivide(spread.rack[vk], parity)
 					if spreadFeasible && spread.machine[vk][target.host] >= spread.machine[vk][source.host] {
 						continue
 					}
@@ -1259,6 +1260,12 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 				if dataShards <= 0 {
 					dataShards = erasure_coding.DataShardsCount
 				}
+				// The within-rack phase spreads data and parity shards each evenly. It
+				// would move back a shard whose type the target holds as many of.
+				if spreadFeasible && targetInfo != nil &&
+					countSameType(targetInfo.shardBits, shardID, dataShards) >= countSameType(info.shardBits, shardID, dataShards) {
+					continue
+				}
 				return &move{
 					volumeID:   vk.vid,
 					shardID:    shardID,
@@ -1273,6 +1280,15 @@ func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *No
 		}
 	}
 	return nil
+}
+
+// countSameType counts the shards that are data, or parity, as shardID is.
+func countSameType(bits erasure_coding.ShardBits, shardID, dataShards int) int {
+	data := erasure_coding.ShardBits(1)<<dataShards - 1
+	if shardID < dataShards {
+		return (bits & data).Count()
+	}
+	return (bits &^ data).Count()
 }
 
 // shardsByGroup classifies a volume's shards into data (id < dataShards) and
