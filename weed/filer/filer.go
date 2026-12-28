@@ -63,6 +63,7 @@ const defaultMetaLogCollection = "_meta"
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
+	inodes              util.InodeRun
 	Store               VirtualFilerStore
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
@@ -617,6 +618,26 @@ func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	return !ok || fsw.defaultStoreHoldsTree(path)
 }
 
+// CanAddLink reports whether a name at path would share the record of the file
+// hardLinkId names, and not start another one for a file in another bucket.
+func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId) (bool, error) {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return true, nil
+	}
+	if scoped, ok := fsw.defaultStore.(BucketLinkStore); !ok || !scoped.KeepsLinksInBucket() {
+		return true, nil
+	}
+	_, err := fsw.KvGet(WithKvPath(ctx, path), hardLinkId)
+	if !errors.Is(err, ErrKvNotFound) {
+		return err == nil, err
+	}
+	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
 // ListsInNameOrder reports whether the store serving dir lists its children
 // in ascending name order.
 func (f *Filer) ListsInNameOrder(dir util.FullPath) bool {
@@ -1160,12 +1181,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {
 		entry.Attr.Crtime = oldEntry.Attr.Crtime
-		if oldEntry.Attr.Inode != 0 {
-			// Object identity must not change on in-place updates.
-			entry.Attr.Inode = oldEntry.Attr.Inode
-		} else {
-			f.ensureEntryInode(entry)
-		}
+		f.inheritInode(oldEntry, entry)
 		// A type conflict is reported through the sentinel, and callers act on it -
 		// an S3 write of a key other keys are nested under retries as a prefix object -
 		// so it is the caller's outcome that decides whether anything went wrong.
