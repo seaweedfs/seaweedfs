@@ -15,7 +15,7 @@ const nfsExportForgottenInodes = 1 << 16
 
 type InodeToPath struct {
 	sync.RWMutex
-	nextInodeId     uint64
+	inodes          util.InodeRun
 	forgotten       *lru.Cache[uint64, util.FullPath]
 	forgottenInodes map[util.FullPath]uint64
 	cacheMetaTtlSec time.Duration
@@ -401,22 +401,17 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-// AllocateInode picks the inode number of a file about to be created at path.
-// It is stored with the file, and mounts tell files apart by it, so createdNs
-// is the time in nanoseconds: a number that came from the second would be given
-// again to a file created at the path within that second, on another mount or
-// once this one no longer holds the first.
-func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
-	if path == "/" {
-		return 1
+// AllocateInode picks the inode number of a file about to be created. It is
+// stored with the file, and mounts tell files apart by it.
+func (i *InodeToPath) AllocateInode() uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	for {
+		inode := i.inodes.Next()
+		if _, found := i.inode2path[inode]; !found {
+			return inode
+		}
 	}
-	i.Lock()
-	defer i.Unlock()
-	inode := path.AsInode(createdNs)
-	for _, found := i.inode2path[inode]; found; inode++ {
-		_, found = i.inode2path[inode+1]
-	}
-	return inode
 }
 
 func (i *InodeToPath) GetInode(path util.FullPath) (uint64, bool) {

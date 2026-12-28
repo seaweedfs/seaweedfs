@@ -146,9 +146,15 @@ func detectForDiskType(diskType string, diskMetrics []*types.VolumeHealthMetrics
 
 	// Seed adjustments from existing pending/assigned balance tasks so that
 	// effectiveCounts reflects in-flight moves and prevents over-scheduling.
+	// Only moves of the volumes counted here: another disk type or collection
+	// has its own counts.
 	var adjustments map[string]int
 	if clusterInfo.ActiveTopology != nil {
-		adjustments = clusterInfo.ActiveTopology.GetTaskServerAdjustments(topology.TaskTypeBalance)
+		volumeIDs := make(map[uint32]bool, len(diskMetrics))
+		for _, metric := range diskMetrics {
+			volumeIDs[metric.VolumeID] = true
+		}
+		adjustments = clusterInfo.ActiveTopology.GetTaskServerAdjustments(topology.TaskTypeBalance, volumeIDs)
 	}
 	if adjustments == nil {
 		adjustments = make(map[string]int)
@@ -290,33 +296,6 @@ func detectForDiskType(diskType string, diskMetrics []*types.VolumeHealthMetrics
 			} else {
 				glog.Infof("BALANCE [%s]: Created %d task(s), cluster now balanced. Imbalance=%.1f%% (threshold=%.1f%%)",
 					diskType, len(results), imbalanceRatio*100, balanceConfig.ImbalanceThreshold*100)
-			}
-			balanced = true
-			break
-		}
-
-		// When the global max and min effective counts differ by at most 1,
-		// no single move can improve balance — it would just swap which server
-		// is min vs max. Stop here to avoid infinite oscillation when the
-		// threshold is unachievable (e.g., 11 vols across 4 servers: best is
-		// 3/3/3/2, imbalance=36%). We scan ALL servers' effective counts so the
-		// check works regardless of whether utilization or raw counts are used.
-		globalMaxCount, globalMinCount := 0, math.MaxInt
-		for _, c := range effectiveCounts {
-			if c > globalMaxCount {
-				globalMaxCount = c
-			}
-			if c < globalMinCount {
-				globalMinCount = c
-			}
-		}
-		if globalMaxCount-globalMinCount <= 1 {
-			if len(results) == 0 {
-				glog.Infof("BALANCE [%s]: No tasks created - cluster as balanced as possible. Imbalance=%.1f%% (threshold=%.1f%%), but max-min diff is %d",
-					diskType, imbalanceRatio*100, balanceConfig.ImbalanceThreshold*100, globalMaxCount-globalMinCount)
-			} else {
-				glog.Infof("BALANCE [%s]: Created %d task(s), cluster as balanced as possible. Imbalance=%.1f%% (threshold=%.1f%%), max-min diff=%d",
-					diskType, len(results), imbalanceRatio*100, balanceConfig.ImbalanceThreshold*100, globalMaxCount-globalMinCount)
 			}
 			balanced = true
 			break

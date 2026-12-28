@@ -740,10 +740,10 @@ func (f *Filer) DoDeleteCollection(ctx context.Context, collectionName string) (
 
 }
 
-// hardLinkIsOrphaned reports whether the shared inode record for hardLinkId
-// is gone, meaning the removed link was the last owner of its chunks.
-func (f *Filer) hardLinkIsOrphaned(ctx context.Context, hardLinkId HardLinkId) bool {
-	_, err := f.Store.KvGet(ctx, hardLinkId)
+// hardLinkIsOrphaned reports whether the shared inode record of entry, a
+// removed link, is gone, meaning the removed link was the last owner of its chunks.
+func (f *Filer) hardLinkIsOrphaned(ctx context.Context, entry *Entry) bool {
+	_, err := f.Store.KvGet(WithKvPath(ctx, entry.FullPath), entry.HardLinkId)
 	return errors.Is(err, ErrKvNotFound)
 }
 
@@ -795,5 +795,5 @@ func (f *Filer) deleteStoredEntry(ctx context.Context, entry *Entry) error {
 // each delete taking a link off; the count read before still shows the other
 // name. When the two disagree the chunks stay, leaked rather than lost.
 func (f *Filer) lastLinkDropped(ctx context.Context, entry *Entry) bool {
-	return entry.HardLinkCounter <= 1 && f.hardLinkIsOrphaned(ctx, entry.HardLinkId)
+	return entry.HardLinkCounter <= 1 && f.hardLinkIsOrphaned(ctx, entry)
 }

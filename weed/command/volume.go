@@ -119,7 +119,7 @@ func (v *VolumeServerOptions) setDiskIOProbeDefaults() {
 		v.diskIOTimeout = &defaultValue
 	}
 	if v.diskIOInterval == nil {
-		defaultValue := 60 * time.Second
+		defaultValue := 5 * time.Second
 		v.diskIOInterval = &defaultValue
 	}
 	if v.diskHDDIOSlowLatency == nil {
@@ -218,6 +218,17 @@ func (v *VolumeServerOptions) applyDiskIOProbeConfig() {
 	if config.IsSet("volume.disk.io.recovery.coef") {
 		*v.diskRecoveryCoef = config.GetFloat64("volume.disk.io.recovery.coef")
 	}
+	if *v.diskIOProbe && !v.diskIOWindowHoldsItsSamples() {
+		glog.Warningf("volume.disk.io: a window of %v may not hold min.samples = %d probes with an interval of %v and a timeout of %v, and then slow or failing IO does not mark a disk", *v.diskIOWindow, *v.diskIOMinSamples, *v.diskIOInterval, *v.diskIOTimeout)
+	}
+}
+
+// diskIOWindowHoldsItsSamples reports whether a disk gets the samples that a
+// verdict takes however slow it is: a probe can take its whole timeout, and the
+// next one waits for it.
+func (v *VolumeServerOptions) diskIOWindowHoldsItsSamples() bool {
+	apart := max(*v.diskIOInterval, *v.diskIOTimeout)
+	return *v.diskIOInterval > 0 && *v.diskIOWindow > time.Duration(*v.diskIOMinSamples-1)*apart
 }
 
 func init() {
@@ -364,14 +375,11 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// set max
-	maxCountStrings := strings.Split(maxVolumeCounts, ",")
-	for _, maxString := range maxCountStrings {
-		if max, e := strconv.ParseInt(maxString, 10, 64); e == nil {
-			v.folderMaxLimits = append(v.folderMaxLimits, int32(max))
-		} else {
-			glog.Fatalf("The max specified in -max not a valid number %s", maxString)
-		}
+	folderMaxLimits, badMax, err := parseMaxVolumeCounts(maxVolumeCounts)
+	if err != nil {
+		glog.Fatalf("The max specified in -max not a valid number %s", badMax)
 	}
+	v.folderMaxLimits = append(v.folderMaxLimits, folderMaxLimits...)
 	if len(v.folderMaxLimits) == 1 && len(v.folders) > 1 {
 		for i := 0; i < len(v.folders)-1; i++ {
 			v.folderMaxLimits = append(v.folderMaxLimits, v.folderMaxLimits[0])
@@ -780,4 +788,17 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhi
 		}
 	}()
 	return clusterHttpServers, closeCert
+}
+
+func parseMaxVolumeCounts(maxVolumeCounts string) ([]int32, string, error) {
+	maxCountStrings := strings.Split(maxVolumeCounts, ",")
+	limits := make([]int32, 0, len(maxCountStrings))
+	for _, maxString := range maxCountStrings {
+		max, err := strconv.ParseInt(maxString, 10, 32)
+		if err != nil {
+			return nil, maxString, err
+		}
+		limits = append(limits, int32(max))
+	}
+	return limits, "", nil
 }
