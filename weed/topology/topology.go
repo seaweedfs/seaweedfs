@@ -71,6 +71,8 @@ type Topology struct {
 
 	Configuration *Configuration
 
+	BucketShards BucketShards
+
 	RaftServer           raft.Server
 	RaftServerAccessLock sync.RWMutex
 	HashicorpRaft        *hashicorpRaft.Raft
@@ -842,6 +844,59 @@ func waitRaftFuture(future hashicorpRaft.Future, timeout time.Duration) error {
 	}
 }
 
+func (t *Topology) RaftTerm() uint64 {
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	if t.RaftServer != nil {
+		return t.RaftServer.Term()
+	} else if t.HashicorpRaft != nil {
+		return t.HashicorpRaft.CurrentTerm()
+	}
+	return 0
+}
+
+const verifyLeaderTimeout = 5 * time.Second
+
+// LeaderConfirmedAt returns a time at which no later leader was elected yet: a
+// leader cut off from the other masters does not notice for a while.
+func (t *Topology) LeaderConfirmedAt() (time.Time, error) {
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	now := time.Now()
+	if t.RaftServer != nil {
+		others := t.RaftServer.QuorumSize() - 1
+		if others <= 0 {
+			return now, nil
+		}
+		transporter, ok := t.RaftServer.Transporter().(*RaftTransporter)
+		if !ok {
+			return time.Time{}, errors.New("raft transporter does not tell")
+		}
+		var heard []time.Time
+		for name := range t.RaftServer.Peers() {
+			heard = append(heard, transporter.confirmedAt(name))
+		}
+		if len(heard) < others {
+			return time.Time{}, fmt.Errorf("%d other masters, need %d", len(heard), others)
+		}
+		slices.SortFunc(heard, func(a, b time.Time) int { return b.Compare(a) })
+		return heard[others-1], nil
+	} else if t.HashicorpRaft != nil {
+		configuration := t.HashicorpRaft.GetConfiguration()
+		if err := configuration.Error(); err != nil {
+			return now, err
+		}
+		for _, server := range configuration.Configuration().Servers {
+			if server.Suffrage != hashicorpRaft.Voter {
+				// VerifyLeader counts the answers of these, a commit does not
+				return now, waitRaftFuture(t.HashicorpRaft.Barrier(verifyLeaderTimeout), verifyLeaderTimeout)
+			}
+		}
+		return now, waitRaftFuture(t.HashicorpRaft.VerifyLeader(), verifyLeaderTimeout)
+	}
+	return now, errors.New("no raft server")
+}
+
 func (t *Topology) BarrierReset() {
 	t.barrierLock.Lock()
 	defer t.barrierLock.Unlock()
@@ -916,6 +971,10 @@ func (t *Topology) Lookup(collection string, vid needle.VolumeId) (dataNodes []*
 // filesystem and raft runs from a copy that does not survive a restart.
 func (t *Topology) SetMetaReadOnly(readOnly bool) {
 	t.metaReadOnly.Store(readOnly)
+}
+
+func (t *Topology) IsMetaReadOnly() bool {
+	return t.metaReadOnly.Load()
 }
 
 func (t *Topology) NextVolumeId() (needle.VolumeId, error) {

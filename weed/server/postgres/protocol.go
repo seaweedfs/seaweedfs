@@ -268,14 +268,14 @@ func (s *PostgreSQLServer) handleSimpleQuery(session *PostgreSQLSession, query s
 		// Send results for this statement
 		if len(result.Columns) > 0 {
 			// Send row description
-			err = s.sendRowDescription(session, result)
+			columnTypes, err := s.sendRowDescription(session, result)
 			if err != nil {
 				return err
 			}
 
 			// Send data rows
 			for _, row := range result.Rows {
-				err = s.sendDataRow(session, row)
+				err = s.sendDataRow(session, row, columnTypes)
 				if err != nil {
 					return err
 				}
@@ -404,14 +404,14 @@ func (s *PostgreSQLServer) sendSystemQueryResult(session *PostgreSQLSession, res
 		Columns: columns,
 		Rows:    sqlRows,
 	}
-	err := s.sendRowDescription(session, tempResult)
+	columnTypes, err := s.sendRowDescription(session, tempResult)
 	if err != nil {
 		return err
 	}
 
 	// Send data rows
 	for _, row := range sqlRows {
-		err = s.sendDataRow(session, row)
+		err = s.sendDataRow(session, row, columnTypes)
 		if err != nil {
 			return err
 		}
@@ -501,7 +501,8 @@ func (s *PostgreSQLServer) handleDescribe(session *PostgreSQLSession, msgBody []
 		Columns: []string{},
 		Rows:    [][]sqltypes.Value{},
 	}
-	return s.sendRowDescription(session, tempResult)
+	_, err := s.sendRowDescription(session, tempResult)
+	return err
 }
 
 // handleClose processes a Close message
@@ -591,8 +592,9 @@ func (s *PostgreSQLServer) sendReadyForQuery(session *PostgreSQLSession) error {
 	return err
 }
 
-// sendRowDescription sends row description message
-func (s *PostgreSQLServer) sendRowDescription(session *PostgreSQLSession, result *engine.QueryResult) error {
+// sendRowDescription sends row description message and returns the type OIDs it describes
+func (s *PostgreSQLServer) sendRowDescription(session *PostgreSQLSession, result *engine.QueryResult) ([]uint32, error) {
+	columnTypes := make([]uint32, len(result.Columns))
 	msg := make([]byte, 0)
 	msg = append(msg, PG_RESP_ROW_DESC)
 
@@ -629,6 +631,7 @@ func (s *PostgreSQLServer) sendRowDescription(session *PostgreSQLSession, result
 
 		// Type OID (determine from schema if available, fallback to data inference)
 		typeOID := s.getPostgreSQLTypeFromSchema(result, col, i)
+		columnTypes[i] = typeOID
 		typeOIDBytes := make([]byte, 4)
 		binary.BigEndian.PutUint32(typeOIDBytes, typeOID)
 		msg = append(msg, typeOIDBytes...)
@@ -653,21 +656,34 @@ func (s *PostgreSQLServer) sendRowDescription(session *PostgreSQLSession, result
 	if err == nil {
 		err = session.writer.Flush()
 	}
-	return err
+	return columnTypes, err
+}
+
+// textValue is value in PostgreSQL's text format for a column of type typeOID
+func textValue(value sqltypes.Value, typeOID uint32) string {
+	text := value.ToString()
+	// the engine writes booleans as 1 and 0, PostgreSQL as t and f; only a boolean is rewritten
+	if typeOID == PG_TYPE_BOOL && value.Type() == sqltypes.Bit {
+		if text == "1" {
+			return "t"
+		}
+		return "f"
+	}
+	return text
 }
 
 // sendDataRow sends a data row message
-func (s *PostgreSQLServer) sendDataRow(session *PostgreSQLSession, row []sqltypes.Value) error {
+func (s *PostgreSQLServer) sendDataRow(session *PostgreSQLSession, row []sqltypes.Value, columnTypes []uint32) error {
 	msg := make([]byte, 0)
 	msg = append(msg, PG_RESP_DATA_ROW)
 
 	// Calculate message length
 	length := 4 + 2 // length + field count
-	for _, value := range row {
+	for i, value := range row {
 		if value.IsNull() {
 			length += 4 // null value length (-1)
 		} else {
-			valueStr := value.ToString()
+			valueStr := textValue(value, columnTypes[i])
 			length += 4 + len(valueStr) // field length + data
 		}
 	}
@@ -682,14 +698,14 @@ func (s *PostgreSQLServer) sendDataRow(session *PostgreSQLSession, row []sqltype
 	msg = append(msg, fieldCountBytes...)
 
 	// Field values
-	for _, value := range row {
+	for i, value := range row {
 		if value.IsNull() {
 			// Null value
 			nullLength := make([]byte, 4)
 			binary.BigEndian.PutUint32(nullLength, 0xFFFFFFFF) // -1 as uint32
 			msg = append(msg, nullLength...)
 		} else {
-			valueStr := value.ToString()
+			valueStr := textValue(value, columnTypes[i])
 			valueLength := make([]byte, 4)
 			binary.BigEndian.PutUint32(valueLength, uint32(len(valueStr)))
 			msg = append(msg, valueLength...)
@@ -814,7 +830,13 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromSchema(result *engine.QueryResul
 				// Look for the field in the schema
 				for _, field := range tableInfo.Schema.RecordType.Fields {
 					if field.Name == columnName {
-						return s.mapSchemaTypeToPostgreSQL(field.Type)
+						typeOID := s.mapSchemaTypeToPostgreSQL(field.Type)
+						// the name may be an alias of another column, so for bool the values decide;
+						// any other value can be read as text
+						if typeOID == PG_TYPE_BOOL && !holdsBooleans(result.Rows, colIndex) {
+							return PG_TYPE_TEXT
+						}
+						return typeOID
 					}
 				}
 			}
@@ -833,6 +855,16 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromSchema(result *engine.QueryResul
 
 	// Fallback to data-based inference if schema is not available
 	return s.getPostgreSQLTypeFromData(result.Columns, result.Rows, colIndex)
+}
+
+// holdsBooleans reports whether every value of the column that is not NULL is a boolean
+func holdsBooleans(rows [][]sqltypes.Value, colIndex int) bool {
+	for _, row := range rows {
+		if colIndex < len(row) && !row[colIndex].IsNull() && row[colIndex].Type() != sqltypes.Bit {
+			return false
+		}
+	}
+	return true
 }
 
 // mapSchemaTypeToPostgreSQL maps SeaweedFS schema types to PostgreSQL type OIDs
@@ -890,7 +922,10 @@ func (s *PostgreSQLServer) getPostgreSQLTypeFromData(columns []string, rows [][]
 			case sqltypes.Float32, sqltypes.Float64:
 				return PG_TYPE_FLOAT8
 			case sqltypes.Bit:
-				return PG_TYPE_BOOL
+				if holdsBooleans(rows, colIndex) {
+					return PG_TYPE_BOOL
+				}
+				return PG_TYPE_TEXT
 			case sqltypes.Timestamp, sqltypes.Datetime:
 				return PG_TYPE_TIMESTAMP
 			default:

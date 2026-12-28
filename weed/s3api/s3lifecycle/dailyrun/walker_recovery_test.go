@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/reader"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -141,6 +144,57 @@ func TestRunShard_ColdStartWithResumedWalkReplaysNextPass(t *testing.T) {
 	assert.Equal(t, walkedFrom.Add(-engine.MaxEffectiveTTL(snap)).UnixNano(), got.TsNs,
 		"this pass's subscription began at runNow - maxTTL, so the next pass replays from the walk start")
 	assert.Equal(t, engine.ReplayContentHash(snap), got.RuleSetHash)
+}
+
+// compileAsWorker compiles the rules of bucket b1 as the worker and the shell do.
+func compileAsWorker(rules ...*s3lifecycle.Rule) *engine.Snapshot {
+	inputs := []engine.CompileInput{{Bucket: "b1", Rules: rules}}
+	return engine.New().Compile(inputs, engine.CompileOptions{PriorStates: scheduler.AllActivePriorStates(inputs)})
+}
+
+// Objects written while a rule was disabled are behind the cursor, so enabling
+// the rule has to walk the bucket.
+func TestRunShard_EnablingARuleWalksTheBucket(t *testing.T) {
+	walks := 0
+	cfg := Config{
+		Persister: newMemPersister(),
+		Walker: func(context.Context, *engine.Snapshot, []int) (time.Time, error) {
+			walks++
+			return time.Time{}, nil
+		},
+	}
+	events := make(chan *reader.Event)
+	close(events)
+	runNow := time.Unix(1_700_000_000, 0).UTC()
+	rule := func(status string) *s3lifecycle.Rule {
+		return &s3lifecycle.Rule{ID: "r", Status: status, ExpirationDays: 30}
+	}
+
+	require.NoError(t, runShard(context.Background(), cfg, compileAsWorker(rule(s3lifecycle.StatusDisabled)), runNow, 3, events, nil))
+	walks = 0
+	require.NoError(t, runShard(context.Background(), cfg, compileAsWorker(rule(s3lifecycle.StatusEnabled)), runNow.Add(24*time.Hour), 3, events, nil))
+	assert.Equal(t, 1, walks)
+}
+
+// A rule dated in the future is the walker's: the replay must not hold the
+// cursor at the first object it matches until that date.
+func TestDrainShardEvents_FutureDateRuleDoesNotHoldTheCursor(t *testing.T) {
+	now := time.Now().UTC()
+	snap := compileAsWorker(
+		&s3lifecycle.Rule{ID: "days", Status: s3lifecycle.StatusEnabled, Prefix: "tmp/", ExpirationDays: 1},
+		&s3lifecycle.Rule{ID: "date", Status: s3lifecycle.StatusEnabled, ExpirationDate: now.AddDate(1, 0, 0)},
+	)
+	ts := now.Add(-time.Hour)
+	events := make(chan *reader.Event, 1)
+	events <- &reader.Event{TsNs: ts.UnixNano(), Bucket: "b1", Key: "data/a", NewEntry: &filer_pb.Entry{
+		Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: ts.Unix(), FileSize: 1},
+	}}
+	close(events)
+
+	cursor, halted, err := drainShardEvents(context.Background(), Config{}, now, 0, snap.ReplayView(24*time.Hour), now.Add(-2*time.Hour).UnixNano(), events)
+	require.NoError(t, err)
+	assert.False(t, halted)
+	assert.Equal(t, ts.UnixNano(), cursor)
 }
 
 func TestComputeGlobalStartTsNs_SavedCursorBelowTheFloor(t *testing.T) {

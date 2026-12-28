@@ -46,6 +46,7 @@ type RaftServer struct {
 	dataDir          string
 	serverAddr       pb.ServerAddress
 	topo             *topology.Topology
+	forgetsState     bool // on a restart
 	*raft.GrpcServer
 }
 
@@ -68,6 +69,7 @@ func (s StateMachine) Save() ([]byte, error) {
 		state.GrowthFrozenAt = frozenAt
 	}
 	state.FileIdCeiling = s.topo.FileIdCeiling()
+	state.BucketShards = s.topo.BucketShards.Table()
 	glog.V(1).Infof("Save raft state %+v", state)
 	return json.Marshal(state)
 }
@@ -89,6 +91,7 @@ func (s StateMachine) Recovery(data []byte) error {
 	}
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, "")
+	s.topo.BucketShards.Restore(state.BucketShards)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -116,6 +119,7 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 	}
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, state.FileIdCeilingBy)
+	s.topo.BucketShards.Apply(&state)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -134,6 +138,7 @@ func (s *StateMachine) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
 		StartedAt:      s.topo.GetStartedAt(),
 	}
 	state.FileIdCeiling = s.topo.FileIdCeiling()
+	state.BucketShards = s.topo.BucketShards.Table()
 	return state, nil
 }
 
@@ -174,13 +179,14 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	// gRPC backs off for up to two minutes between dials of a peer that is
 	// down, far longer than the election timeout the peer has once it is back
 	// up to hear from the leader. Dial raft peers every few seconds.
-	transporter := raft.NewGrpcTransporter(option.GrpcDialOption, grpc.WithConnectParams(grpc.ConnectParams{
+	transporter := &topology.RaftTransporter{Transporter: raft.NewGrpcTransporter(option.GrpcDialOption, grpc.WithConnectParams(grpc.ConnectParams{
 		Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 3 * time.Second},
 		MinConnectTimeout: 5 * time.Second,
-	}))
+	}))}
 	glog.V(0).Infof("Starting RaftServer with %v", option.ServerAddr)
 
-	if !option.RaftResumeState {
+	s.forgetsState = !option.RaftResumeState
+	if s.forgetsState {
 		// Recover the TopologyId from the snapshot before clearing state.
 		// The TopologyId is a cluster identity used for license validation
 		// and must survive raft state cleanup.
