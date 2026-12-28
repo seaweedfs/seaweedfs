@@ -1596,7 +1596,7 @@ async fn forward_read(
     // Filter out self, then shuffle remaining
     let mut candidates: Vec<&VolumeLocation> = locations
         .iter()
-        .filter(|loc| !loc.url.contains(&state.self_url))
+        .filter(|loc| to_http_address(&loc.url) != to_http_address(&state.self_url))
         .collect();
 
     let count = |kind| metrics::HANDLER_COUNTER.with_label_values(&[kind]).inc();
@@ -1628,8 +1628,10 @@ async fn forward_read(
     let mut why = NotForwarded::NoServer;
     for target in candidates {
         match proxy_request(state, info, target).await {
-            Some(resp) if !resp.headers().contains_key(VOLUME_NOT_LOCAL) => return Ok(resp),
-            Some(_) => {}
+            Some(resp)
+                if resp.status() == StatusCode::NOT_FOUND
+                    && resp.headers().contains_key(VOLUME_NOT_LOCAL) => {}
+            Some(resp) => return Ok(resp),
             None => why = NotForwarded::Failed,
         }
     }
@@ -1676,6 +1678,10 @@ fn proxied_query(original_query: &str) -> String {
     query + "proxied=true"
 }
 
+/// How long a server may take to start its answer to a forwarded read, as in the
+/// Go server: one that is reachable but silent must not hold the read.
+const PROXY_RESPONSE_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Proxy the request to the target volume server. `None` when it cannot be sent.
 async fn proxy_request(
     state: &VolumeServerState,
@@ -1718,7 +1724,11 @@ async fn proxy_request(
         req_builder = req_builder.header(name.clone(), value.clone());
     }
 
-    let resp = match req_builder.send().await {
+    let sent = tokio::time::timeout(PROXY_RESPONSE_HEADER_TIMEOUT, req_builder.send())
+        .await
+        .map_err(|_| format!("no answer within {PROXY_RESPONSE_HEADER_TIMEOUT:?}"))
+        .and_then(|sent| sent.map_err(|e| e.to_string()));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("proxy request to {} failed: {}", target_url, e);
@@ -8810,8 +8820,15 @@ pub(crate) mod tests {
         )
         .await;
 
+        // a file can be stored with any header
+        let marked = serve(
+            axum::Router::new().fallback(|| async { ([(VOLUME_NOT_LOCAL, "true")], "marked") }),
+        )
+        .await;
+
         for (servers, status, body) in [
             (vec![&down, &moved, &holder], StatusCode::OK, "holder"),
+            (vec![&moved, &marked], StatusCode::OK, "marked"),
             (vec![&moved, &empty], StatusCode::NOT_FOUND, "no such file"),
             (vec![&moved], StatusCode::NOT_FOUND, ""),
             (vec![&moved, &down], StatusCode::INTERNAL_SERVER_ERROR, ""),
@@ -8841,6 +8858,33 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_request_gives_up_on_a_silent_server() {
+        // connections are accepted, but nobody answers
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = VolumeLocation {
+            url: listener.local_addr().unwrap().to_string(),
+            public_url: String::new(),
+            grpc_port: 0,
+            read_only: false,
+            read_only_can_delete: false,
+        };
+        let info = ProxyRequestInfo {
+            method: Method::GET,
+            original_headers: HeaderMap::new(),
+            original_query: String::new(),
+            path: "/3,01637037d6".to_string(),
+        };
+        let state = streaming_test_state();
+        let answer = tokio::time::timeout(
+            PROXY_RESPONSE_HEADER_TIMEOUT * 2,
+            proxy_request(&state, &info, &target),
+        )
+        .await
+        .expect("the read still waits");
+        assert!(answer.is_none());
     }
 
     /// Go's query.Set replaces any proxied params the client sent, so the

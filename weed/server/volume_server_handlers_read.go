@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math/rand/v2"
 	"mime"
@@ -24,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/images"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -142,7 +142,7 @@ func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volu
 				stale, err = true, proxyErr
 				continue
 			}
-			if response.Header.Get(respVolumeNotLocal) != "" {
+			if response.StatusCode == http.StatusNotFound && response.Header.Get(respVolumeNotLocal) != "" {
 				stale = true
 				util_http.CloseResponse(response)
 				continue
@@ -170,9 +170,9 @@ func (vs *VolumeServer) lookupReadTargets(ctx context.Context, volumeId needle.V
 	if err != nil || lookupResult == nil {
 		return nil, false, err
 	}
-	location := fmt.Sprintf("%s:%d", vs.store.Ip, vs.store.Port)
+	location := util.JoinHostPort(vs.store.Ip, vs.store.Port)
 	for _, loc := range lookupResult.Locations {
-		if strings.Contains(loc.Url, location) {
+		if pb.ServerAddress(loc.Url).ToHttpAddress() == location {
 			listed = true
 			continue
 		}

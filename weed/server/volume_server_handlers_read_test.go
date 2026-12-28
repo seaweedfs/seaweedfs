@@ -458,6 +458,8 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 		return server.URL
 	}
 	holder, moved, empty := peer("holder", http.StatusOK, false), peer("moved", http.StatusNotFound, true), peer("empty", http.StatusNotFound, false)
+	// a file can be stored with any header
+	marked := peer("marked", http.StatusOK, true)
 
 	for _, tc := range []struct {
 		name           string
@@ -469,6 +471,7 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 		{name: "a replica has moved", cached: []string{moved, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the volume has moved", cached: []string{moved}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the server is down, the volume is elsewhere", cached: []string{down.URL}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "the file has the header", cached: []string{marked}, listed: []string{moved}, status: http.StatusOK, body: "marked"},
 		{name: "the file does not exist", cached: []string{empty}, listed: []string{holder}, status: http.StatusNotFound, body: "empty"},
 		{name: "no server has the volume", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound},
 		{name: "every server is down", cached: []string{down.URL}, listed: []string{down.URL}, status: http.StatusInternalServerError},
@@ -509,6 +512,17 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Only this server itself is left out, not one whose address ends like its own.
+func TestLookupReadTargetsLeavesOutThisServer(t *testing.T) {
+	const volumeID = "849300110"
+	vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: "92.0.2.10:8080"}, {Url: "192.0.2.10:8080"}}, nil)
+	vs.store.Ip, vs.store.Port = "92.0.2.10", 8080
+	targets, listed, err := vs.lookupReadTargets(context.Background(), needle.VolumeId(849300110))
+	if err != nil || !listed || len(targets) != 1 || targets[0].Host != "192.0.2.10:8080" {
+		t.Errorf("targets %v, this server listed %t, %v, want the other server", targets, listed, err)
 	}
 }
 
