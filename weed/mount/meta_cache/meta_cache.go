@@ -1422,6 +1422,33 @@ func (mc *MetaCache) DeleteEntry(ctx context.Context, fp util.FullPath) (err err
 	mc.clearEntryVersionLocked(ctx, fp)
 	return nil
 }
+
+// DropUnstored removes the entry at fp if it is still the one a deferred create
+// put there for the file with this inode number: one no filer acknowledged, and
+// so without a version. It reports whether it was. The filer may have stored the
+// file all the same, its answer lost, so the next lookup asks it before the name
+// counts as free (see FindEntryOrRemoval).
+func (mc *MetaCache) DropUnstored(ctx context.Context, fp util.FullPath, inode uint64) bool {
+	mc.Lock()
+	defer mc.Unlock()
+	entry, err := mc.localStore.FindEntry(ctx, fp)
+	if err != nil || entry == nil || entry.Attr.Inode != inode {
+		return false
+	}
+	if _, _, unversioned := mc.entryVersionRecordLocked(ctx, fp); !unversioned {
+		return false
+	}
+	if err := mc.localStore.DeleteEntry(ctx, fp); err != nil {
+		glog.V(1).Infof("drop unstored %s: %v", fp, err)
+		return false
+	}
+	mc.clearEntryVersionLocked(ctx, fp)
+	if dir, _ := fp.DirAndName(); mc.isCachedFn(util.FullPath(dir)) {
+		mc.setEntryTombstoneLocked(ctx, fp, 0, EntryInvalidation{Inode: inode})
+	}
+	return true
+}
+
 func (mc *MetaCache) DeleteFolderChildren(ctx context.Context, fp util.FullPath) (err error) {
 	mc.Lock()
 	defer mc.Unlock()

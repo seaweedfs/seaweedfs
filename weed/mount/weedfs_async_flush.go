@@ -122,6 +122,8 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		}
 	}
 
+	wfs.dropUnstoredCreate(fh)
+
 	glog.V(3).Infof("completeAsyncFlush done inode %d fh %d", fh.inode, fh.fh)
 
 	// Phase 3: Destroy the upload pipeline and free resources.

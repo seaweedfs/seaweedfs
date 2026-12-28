@@ -230,9 +230,10 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	i.Lock()
 	defer i.Unlock()
 	fh, found := i.inode2fh[inode]
-	if wfs.option.SSES3CSIWrite && observed != nil && observed != fh {
-		// The handle that supplied entry finished retiring during open.
-		// Rebuild the open from the post-rollback name and metadata.
+	if observed != nil && observed != fh {
+		// The handle that supplied entry finished retiring during open, and
+		// entry may be one the filer does not have (dropUnstoredCreate).
+		// Rebuild the open from the name and metadata as they are now.
 		return nil, 0, false, true
 	}
 	if !found {
@@ -328,6 +329,10 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 		// Fence before a reopen can see the inode without this handle.
 		if fhHandle.dirtyContent && !fhHandle.isDeleted {
 			(&contentPublication{failure: fhHandle.writebackContentError}).abandon()
+		}
+		if fhHandle.unpublishedCreate() {
+			// As above, until its entry is off the metadata cache.
+			return fhHandle
 		}
 		delete(i.inode2fh, inode)
 		i.dropRenamedTo(fhHandle)
