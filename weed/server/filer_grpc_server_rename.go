@@ -1,14 +1,17 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -34,18 +37,118 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 
+// checkRenameTarget refuses a rename onto a path where its storage rule would
+// refuse a create and, for a folder, where the rule for what it will hold is
+// read-only, both from one generation of filer.conf. Moving or deleting out of
+// such a place stays possible.
+func (fs *FilerServer) checkRenameTarget(target util.FullPath, isDirectory bool) error {
+	rules := fs.filer.FilerConf.Snapshot()
+	rule := rules.MatchStorageRule(string(target))
+	if rule.ReadOnly || isDirectory && rules.MatchStorageRule(string(target)+"/").ReadOnly {
+		return status.Errorf(codes.FailedPrecondition, "%s: %v", target, filer_pb.ErrReadOnly)
+	}
+	maxFileNameLength := rule.MaxFileNameLength
+	if maxFileNameLength == 0 {
+		maxFileNameLength = fs.filer.MaxFilenameLength
+	}
+	if target.IsLongerFileName(maxFileNameLength) {
+		return status.Errorf(codes.InvalidArgument, "%s: %v", target, filer_pb.ErrEntryNameTooLong)
+	}
+	return nil
+}
+
 // lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
 // name a write goes through. The names have path locks of their own and share
 // one record: writes through two of them would both find the file as they
-// expect it, and the later one would undo the other.
-func (fs *FilerServer) lockLinkWrite(intention string, hardLinkId []byte) (unlock func()) {
-	if len(hardLinkId) == 0 {
-		return func() {}
-	}
+// expect it, and the later one would undo the other. The filers on one store
+// share the lock where the store does not refuse the later one (HoldLink).
+// What is done with the held context does not take the locks again. Several
+// files are taken in the order of their ids.
+func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hardLinkIds ...[]byte) (held context.Context, unlock func(), err error) {
 	fs.linkLockOnce.Do(func() { fs.linkLockTable = util.NewLockTable[string]() })
-	id := string(hardLinkId)
-	lock := fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock)
-	return func() { fs.linkLockTable.ReleaseLock(id, lock) }
+	var unlocks []func()
+	unlock = func() {
+		for _, release := range slices.Backward(unlocks) {
+			release()
+		}
+	}
+	slices.SortFunc(hardLinkIds, bytes.Compare)
+	for _, hardLinkId := range hardLinkIds {
+		if len(hardLinkId) == 0 || filer.HoldsLink(ctx, hardLinkId) {
+			continue
+		}
+		id := string(hardLinkId)
+		lock, lockErr := fs.waitForLinkLock(ctx, intention, id)
+		if lockErr != nil {
+			unlock()
+			return ctx, func() {}, status.FromContextError(lockErr).Err()
+		}
+		unlocks = append(unlocks, func() { fs.linkLockTable.ReleaseLock(id, lock) })
+		var release func()
+		if ctx, release, err = fs.filer.HoldLink(ctx, hardLinkId); err != nil {
+			unlock()
+			return ctx, func() {}, status.Errorf(codes.Unavailable, "%s: lock hard link: %v", intention, err)
+		}
+		unlocks = append(unlocks, release)
+	}
+	return ctx, unlock, nil
+}
+
+// waitForLinkLock queues for this filer's lock of a hard-linked file until ctx
+// ends: its holder may be waiting for another filer, and the caller holds paths.
+func (fs *FilerServer) waitForLinkLock(ctx context.Context, intention, id string) (*util.ActiveLock, error) {
+	if lock, acquired := fs.linkLockTable.TryAcquireLock(intention, id, util.ExclusiveLock); acquired {
+		return lock, nil
+	}
+	acquired := make(chan *util.ActiveLock, 1)
+	go func() { acquired <- fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock) }()
+	select {
+	case lock := <-acquired:
+		return lock, nil
+	case <-ctx.Done():
+		go func() { fs.linkLockTable.ReleaseLock(id, <-acquired) }()
+		return nil, ctx.Err()
+	}
+}
+
+// lockLinkOnRing takes the lock of a hard-linked file that the filers on this
+// store share, from the filer the lock ring gives it to.
+func (fs *FilerServer) lockLinkOnRing(ctx context.Context, hardLinkId filer.HardLinkId) (release func(), held func() bool, err error) {
+	if !fs.ringPeerSharesStore() {
+		return func() {}, func() bool { return true }, nil
+	}
+	lockClient := fs.newLockClient()
+	lockClient.ContendedPause, lockClient.ReleaseWait = 20*time.Millisecond, time.Second
+	lock, err := lockClient.NewBlockingLongLivedLockContext(ctx, fmt.Sprintf("hard-link.%x", []byte(hardLinkId)), string(fs.option.Host), 0, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	lease := lock_manager.LeaseID(lock.Token()) // another once the lock was lost and taken again
+	return func() { _ = lock.Stop() }, func() bool { return lock.IsLocked() && lock_manager.LeaseID(lock.Token()) == lease }, nil
+}
+
+// lockLinksAt is lockLinkWrite for a file a write brings, if any, and those that
+// have the paths it changes. Without a lock that filers share, those are locked
+// as they are changed. The caller holds the path locks.
+func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLinkId []byte, paths ...util.FullPath) (held context.Context, unlock func(), err error) {
+	ids := [][]byte{hardLinkId}
+	if fs.ringPeerSharesStore() && !fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
+		for _, p := range paths {
+			if entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p); findErr == nil {
+				ids = append(ids, entry.HardLinkId)
+			}
+		}
+	}
+	return fs.lockLinkWrite(ctx, intention, ids...)
+}
+
+// lockWrittenLink is lockLinksAt for the write of one name. Only a linked file
+// written over a name of another takes two locks.
+func (fs *FilerServer) lockWrittenLink(ctx context.Context, intention string, hardLinkId []byte, path util.FullPath) (held context.Context, unlock func(), err error) {
+	if len(hardLinkId) == 0 {
+		return ctx, func() {}, nil
+	}
+	return fs.lockLinksAt(ctx, intention, hardLinkId, path)
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -67,6 +170,9 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName), false); err != nil {
+		return nil, err
+	}
 
 	oldPath := oldParent.Child(req.OldName)
 	if routed {
@@ -96,6 +202,12 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 
+	ctx, unlockLinks, err := fs.lockLinksAt(ctx, "AtomicRenameEntry", nil, oldPath, newParent.Child(req.NewName))
+	if err != nil {
+		return nil, err
+	}
+	defer unlockLinks()
+
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
@@ -116,6 +228,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {
+				return false, err
+			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
 				return false, err
 			}
@@ -166,6 +281,9 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routed bool) (err error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName), false); err != nil {
+		return err
+	}
 
 	oldPath := oldParent.Child(req.OldName)
 	if routed {
@@ -220,6 +338,12 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	if lockName := filer.HeldLock(ctx); lockName != "" {
 		afterCommitCtx = filer.WithHeldLock(afterCommitCtx, lockName)
 	}
+	heldCtx, unlockLinks, err := fs.lockLinksAt(ctx, "StreamRenameEntry", nil, oldPath, newParent.Child(req.NewName))
+	if err != nil {
+		return err
+	}
+	defer unlockLinks()
+	afterCommitCtx = filer.WithHeldLinksOf(afterCommitCtx, heldCtx)
 	var held *renameResponseBuffer
 	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held = nil
@@ -246,6 +370,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {
+				return false, err
+			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
 				return false, err
 			}
@@ -708,6 +835,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		return nil
 	}
 
+	// The target of the rename has passed checkRenameTarget, and what a moved
+	// folder holds keeps names the filer took once, so no name limit applies
+	// here: one would stop the move halfway.
+	const maxNameLength = 0
+
 	sourceEntry := entry.ShallowClone()
 	sourceEntry.FullPath = oldPath
 
@@ -733,8 +865,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		// name may have marked since. The store would refuse it after the target
 		// is gone, and no transaction brings that back: check the record now, and
 		// no write here marks it until the move is stored.
-		defer fs.lockLinkWrite("AtomicRenameEntry", entry.HardLinkId)()
+		var unlock func()
 		var err error
+		if ctx, unlock, err = fs.lockLinkWrite(ctx, "AtomicRenameEntry", entry.HardLinkId); err != nil {
+			return err
+		}
+		defer unlock()
 		if checked, err = fs.filer.FindEntry(ctx, oldPath); err != nil {
 			return err
 		}
@@ -806,6 +942,13 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			}
 			existingTarget.Extended[filer.ExtKeepRemoteObjectKey] = []byte("true")
 		}
+		// without the locks the store refuses the new name, and the target's count
+		// is left as it is, after the target is gone
+		for _, id := range []filer.HardLinkId{entry.HardLinkId, existingTarget.HardLinkId} {
+			if err := filer.CheckLinkHeld(ctx, id); err != nil {
+				return err
+			}
+		}
 		if deleteErr := fs.filer.DeleteEntryMetaAndData(
 			targetCtx,
 			newPath,
@@ -832,6 +975,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		Quota:              entry.Quota,
 		WORMEnforcedAtTsNs: entry.WORMEnforcedAtTsNs,
 	}
+	newEntry.Attr.Inode = sourceEntry.ShownInode()
 	defer func() {
 		// On failure no covering event adopts the insert's stamp.
 		if retErr != nil {
@@ -856,7 +1000,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, fs.filer.MaxFilenameLength)
+		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, maxNameLength)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
@@ -867,9 +1011,6 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return replaceErr
 		}
 	} else if skipTargetLookup {
-		if newEntry.FullPath.IsLongerFileName(fs.filer.MaxFilenameLength) {
-			return filer_pb.ErrEntryNameTooLong
-		}
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx)), newEntry); createErr != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
@@ -877,7 +1018,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, fs.filer.MaxFilenameLength)
+		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, maxNameLength)
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {

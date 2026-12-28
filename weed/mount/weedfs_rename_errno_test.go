@@ -33,6 +33,8 @@ func TestRenameRefusalNotFound(t *testing.T) {
 		{"not empty", &streamMutateError{msg: "/d/b is not empty", errno: syscall.ENOTEMPTY}, fuse.Status(syscall.ENOTEMPTY)},
 		{"not directory", &streamMutateError{msg: "/d/b is not directory", errno: syscall.ENOTDIR}, fuse.ENOTDIR},
 		{"no answer", fmt.Errorf("%w: response timed out", ErrStreamTransport), fuse.EIO},
+		{"read-only target", &streamMutateError{msg: status.Error(codes.FailedPrecondition, "/d/b: "+filer_pb.ErrReadOnly.Error()).Error(), errno: syscall.EIO}, readOnlyStatus},
+		{"name too long, unary", fmt.Errorf("dir Rename /d/a => /d/b receive: %v", status.Error(codes.InvalidArgument, "/d/b: "+filer_pb.ErrEntryNameTooLong.Error())), fuse.Status(syscall.ENAMETOOLONG)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
