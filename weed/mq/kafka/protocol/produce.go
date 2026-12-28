@@ -722,9 +722,9 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
 	}
 
-	// A value that is not framed is stored as it came, and so is its key: a RecordValue holds the
-	// fields of a framed value, or of a tombstone's key, and would drop a plain value
-	if value != nil && !h.schemaManager.IsSchematized(value) {
+	// A value that is not framed, a tombstone included, is stored as it came, and so is its key: a
+	// RecordValue holds the fields of a framed value, and would drop a plain value
+	if !h.schemaManager.IsSchematized(value) {
 		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
 	}
 
@@ -737,7 +737,8 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 		if isSchematized {
 			var err error
 			keyDecodedMsg, err = h.schemaManager.DecodeMessage(key)
-			if err != nil {
+			// a key of a schema such as "string" has no fields to add to the record
+			if err != nil && !errors.Is(err, schema.ErrNotRecord) {
 				// Add delay before returning schema decoding error to prevent overloading
 				time.Sleep(100 * time.Millisecond)
 				return 0, fmt.Errorf("failed to decode schematized key: %w", err)
@@ -818,26 +819,16 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 		recordValueBytes = value
 	}
 
-	// Prepare final key for storage
-	finalKey := key
-	if keyDecodedMsg != nil {
-		// If key was schematized, convert back to raw bytes for storage
-		keyBytes, err := proto.Marshal(keyDecodedMsg.RecordValue)
-		if err != nil {
-			return 0, fmt.Errorf("failed to marshal key RecordValue: %w", err)
-		}
-		finalKey = keyBytes
-	}
-
-	// Send to SeaweedMQ
+	// Send to SeaweedMQ, the key as it was produced: the fields of a framed key are in the record,
+	// and Fetch hands out the stored bytes
 	if valueDecodedMsg != nil || keyDecodedMsg != nil {
 		// Store the DECODED RecordValue (not the original Confluent Wire Format)
 		// This enables SQL queries to work properly. Kafka consumers will receive the RecordValue
 		// which can be re-encoded to Confluent Wire Format during fetch if needed
-		return h.seaweedMQHandler.ProduceRecordValue(ctx, topic, partition, finalKey, recordValueBytes)
+		return h.seaweedMQHandler.ProduceRecordValue(ctx, topic, partition, key, recordValueBytes)
 	} else {
 		// Send with raw format for non-schematized data
-		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, finalKey, recordValueBytes)
+		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, recordValueBytes)
 	}
 }
 

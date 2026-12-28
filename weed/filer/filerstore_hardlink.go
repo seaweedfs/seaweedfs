@@ -137,6 +137,9 @@ func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, jo
 			return nil, err
 		}
 	}
+	if err = CheckLinkHeld(ctx, entry.HardLinkId); err != nil {
+		return nil, err
+	}
 	return names, fsw.setHardLink(ctx, entry)
 }
 
@@ -254,6 +257,9 @@ func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId Hard
 }
 
 func (fsw *FilerStoreWrapper) writeLinkNames(ctx context.Context, hardLinkId HardLinkId, count int32) error {
+	if err := CheckLinkHeld(ctx, hardLinkId); err != nil {
+		return err
+	}
 	value := make([]byte, 4)
 	util.Uint32toBytes(value, uint32(count))
 	return fsw.KvPut(ctx, LinkNamesKey(hardLinkId), value)
@@ -334,6 +340,9 @@ func (fsw *FilerStoreWrapper) storeCountedName(ctx context.Context, entry *Entry
 			added -= names.recorded
 		}
 		if count -= added; count <= 0 && names.recorded < 0 {
+			if err := CheckLinkHeld(ctx, names.id); err != nil {
+				return err
+			}
 			return fsw.KvDelete(ctx, LinkNamesKey(names.id)) // none were recorded before
 		}
 		if count < 0 {
@@ -375,9 +384,9 @@ func (fsw *FilerStoreWrapper) nameStoredAnyway(ctx context.Context, entry *Entry
 // store is kept out by a transaction, where the store refuses to commit one
 // over a change made since it began (ConflictRefusingStore); change then runs
 // again, with the entry the client sent. A caller that has a transaction open
-// already leaves the refusal to it. Other stores shared by several filers have
-// no such guard, nor has a change inside a transaction of a store that does
-// not refuse such commits (the SQL stores).
+// already leaves the refusal to it. On other stores the filers share a lock
+// (HoldLink), except inside a transaction of a SQL store that did not take it
+// before: a rename of a directory does not for the names in it.
 func (fsw *FilerStoreWrapper) changeLinkRecord(ctx context.Context, entry *Entry, change, store func(ctx context.Context) error) error {
 	if len(entry.HardLinkId) > 0 {
 		ctx = WithKvPath(ctx, entry.FullPath)
@@ -396,13 +405,17 @@ func (fsw *FilerStoreWrapper) changeLinkRecord(ctx context.Context, entry *Entry
 }
 
 func (fsw *FilerStoreWrapper) lockLinkRecord(ctx context.Context, hardLinkId HardLinkId, change, store func(ctx context.Context) error) error {
-	inTransaction := ctx.Value(storeTransactionKey{}) != nil
 	// A real transaction keeps its connection until it commits, and the
 	// holder of the lock may be waiting for one (as for lockDirectoryCreate):
 	// inside one the lock is not taken, and the change is as safe from the
 	// others as the store's transactions make it.
-	isolating, _ := fsw.defaultStore.(IsolatingTransactionStore)
-	if !inTransaction || isolating == nil || !isolating.IsolatesTransactions() {
+	if !fsw.inIsolatedTransaction(ctx) {
+		var release func()
+		var err error
+		if ctx, release, err = fsw.holdLink(ctx, hardLinkId); err != nil {
+			return fmt.Errorf("lock hard link %x: %w", hardLinkId, err)
+		}
+		defer release()
 		defer fsw.holdLinkRecord(hardLinkId)()
 	}
 	if err := fsw.commitLinkRecord(ctx, hardLinkId, change); err != nil || store == nil {
@@ -696,6 +709,9 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx context.Context, hardLinkId Har
 			// the names counted here outlast a count a client left too low
 			entry.HardLinkCounter = names
 		}
+	}
+	if err = CheckLinkHeld(ctx, hardLinkId); err != nil {
+		return err
 	}
 	if entry.HardLinkCounter <= 0 {
 		glog.V(4).InfofCtx(ctx, "DeleteHardLink KvDelete HardLinkId %x counter reached %d",
