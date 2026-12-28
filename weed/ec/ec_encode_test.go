@@ -665,7 +665,7 @@ func TestVerifyEcShardsBeforeDeletePlacement(t *testing.T) {
 	}
 	err = verifyEcShardsBeforeDelete(envWith(topologyWith(degraded)), []needle.VolumeId{vid}, types.HardDriveType, false, fourPerNode)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "8 left without node n0:8080")
+	assert.Contains(t, err.Error(), "as few as 8 left")
 
 	// The same 12 shards one per node survive the loss of any node.
 	spread := map[string]uint32{}
@@ -673,6 +673,17 @@ func TestVerifyEcShardsBeforeDeletePlacement(t *testing.T) {
 		spread[fmt.Sprintf("n%d:8080", i)] = 1 << i
 	}
 	assert.NoError(t, verifyEcShardsBeforeDelete(envWith(topologyWith(spread)), []needle.VolumeId{vid}, types.HardDriveType, false, fourPerNode))
+
+	// A cap of 2 per node promises the loss of two nodes: 13 shards with 2 on each
+	// of two nodes lose 4 with them, leaving 9.
+	twoPerNode := &super_block.ReplicaPlacement{SameRackCount: 2}
+	pairs := map[string]uint32{"n0:8080": 0x3, "n1:8080": 0xC}
+	for i := 4; i < 13; i++ {
+		pairs[fmt.Sprintf("n%d:8080", i)] = 1 << i
+	}
+	err = verifyEcShardsBeforeDelete(envWith(topologyWith(pairs)), []needle.VolumeId{vid}, types.HardDriveType, false, twoPerNode)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "as few as 9 left")
 }
 
 // The master's default placement holds only where the volume servers that can take

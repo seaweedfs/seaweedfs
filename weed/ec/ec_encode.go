@@ -854,35 +854,34 @@ func ecShardPlacementViolations(vid needle.VolumeId, byNode map[pb.ServerAddress
 	return violations
 }
 
-// ecShardsLeftAfterLosingOne is how many distinct shards remain when the node or
-// rack that rp limits and that holds the most of them is lost, and which one it is.
-func ecShardsLeftAfterLosingOne(byNode map[pb.ServerAddress]erasure_coding.ShardBits, rackOf map[pb.ServerAddress]string, rp *super_block.ReplicaPlacement) (left int, lost string) {
-	without := func(drop func(pb.ServerAddress) bool) int {
-		var rest erasure_coding.ShardBits
-		for addr, bits := range byNode {
-			if !drop(addr) {
-				rest |= bits
-			}
-		}
-		return rest.Count()
+// ecShardsLeftAfterLosses is the fewest distinct shards that can remain when as
+// many nodes, and racks, are lost as rp's limits let a complete set survive.
+func ecShardsLeftAfterLosses(byNode map[pb.ServerAddress]erasure_coding.ShardBits, rackOf map[pb.ServerAddress]string, rp *super_block.ReplicaPlacement, parityShards int) int {
+	var all erasure_coding.ShardBits
+	byRack := make(map[string]erasure_coding.ShardBits)
+	var nodeCounts, rackCounts []int
+	for addr, bits := range byNode {
+		all |= bits
+		byRack[rackOf[addr]] |= bits
+		nodeCounts = append(nodeCounts, bits.Count())
 	}
-	left = without(func(pb.ServerAddress) bool { return false })
+	for _, bits := range byRack {
+		rackCounts = append(rackCounts, bits.Count())
+	}
 	if rp == nil {
-		return left, ""
+		return all.Count()
 	}
-	for addr := range byNode {
-		if rp.SameRackCount > 0 {
-			if n := without(func(a pb.ServerAddress) bool { return a == addr }); n < left {
-				left, lost = n, "node "+string(addr)
-			}
+	mostLost := func(counts []int, limit int) (lost int) {
+		if limit <= 0 {
+			return 0
 		}
-		if rack := rackOf[addr]; rp.DiffRackCount > 0 {
-			if n := without(func(a pb.ServerAddress) bool { return rackOf[a] == rack }); n < left {
-				left, lost = n, "rack "+rack
-			}
+		sort.Sort(sort.Reverse(sort.IntSlice(counts)))
+		for i := 0; i < len(counts) && i < parityShards/limit; i++ {
+			lost += counts[i]
 		}
+		return lost
 	}
-	return left, lost
+	return all.Count() - max(mostLost(nodeCounts, rp.SameRackCount), mostLost(rackCounts, rp.DiffRackCount))
 }
 
 // ecShardSummaryByNode says where a volume's shards are, one entry per node,
@@ -954,7 +953,8 @@ func verifyEcShardsBeforeDelete(env *Env, volumeIds []needle.VolumeId, diskType 
 	// concluding the shard set is incomplete, so a heartbeat-propagation lag is
 	// not mistaken for missing data. After the retries: a volume below the
 	// recoverable threshold (dataShards) aborts the deletion; a recoverable
-	// but degraded set proceeds with a warning, since the missing shards can
+	// but degraded set that can still lose as many nodes and racks as the
+	// placement caps let a complete set lose proceeds with a warning, since the missing shards can
 	// be rebuilt from the survivors while keeping the source next to live
 	// shards is the more dangerous mixed state. When expectSpread is set (the
 	// rebalance ran in apply mode), a volume whose shards all still sit on one
@@ -1024,8 +1024,8 @@ func verifyEcShardsBeforeDelete(env *Env, volumeIds []needle.VolumeId, diskType 
 				continue
 			}
 			if degraded {
-				if left, lost := ecShardsLeftAfterLosingOne(byNode, rackOf, rp); left < dataShards {
-					lastPlacement = append(lastPlacement, fmt.Sprintf("volume %d: %d/%d shards, %d left without %s", vid, union.Count(), totalShards, left, lost))
+				if left := ecShardsLeftAfterLosses(byNode, rackOf, rp, totalShards-dataShards); left < dataShards {
+					lastPlacement = append(lastPlacement, fmt.Sprintf("volume %d: %d/%d shards, as few as %d left after the losses its placement must survive", vid, union.Count(), totalShards, left))
 					continue
 				}
 				lastDegraded = append(lastDegraded, fmt.Sprintf("volume %d: %d/%d shards", vid, union.Count(), totalShards))
