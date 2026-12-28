@@ -475,9 +475,13 @@ func capacityByDiskUsage(diskType types.DiskType, volumeSizeLimitMb uint64, node
 		volumeSizeLimitMb = util.VolumeSizeLimitGB * util.KiByte
 	}
 	volumeSizeLimitBytes := volumeSizeLimitMb * util.MiByte
+	// a server whose disks fail reports no bytes, but no slots and volumes either
+	takesNoPart := func(diskInfo *master_pb.DiskInfo) bool {
+		return diskInfo == nil || diskInfo.MaxVolumeCount == 0 && diskInfo.VolumeCount == 0
+	}
 	allReportDiskBytes := true
 	for _, n := range nodes {
-		if diskInfo, found := n.info.DiskInfos[string(diskType)]; found && diskInfo != nil && diskInfo.DiskTotalBytes == 0 {
+		if diskInfo := n.info.DiskInfos[string(diskType)]; !takesNoPart(diskInfo) && diskInfo.DiskTotalBytes == 0 {
 			allReportDiskBytes = false
 			break
 		}
@@ -496,8 +500,8 @@ func capacityByDiskUsage(diskType types.DiskType, volumeSizeLimitMb uint64, node
 		return float64(totalVolumeSize(diskInfo)), 1
 	}
 	density := func(info *master_pb.DataNodeInfo) (float64, uint64) {
-		diskInfo, found := info.DiskInfos[string(diskType)]
-		if !found || diskInfo == nil {
+		diskInfo := info.DiskInfos[string(diskType)]
+		if takesNoPart(diskInfo) {
 			return 0, 0
 		}
 		used, total := load(info)
