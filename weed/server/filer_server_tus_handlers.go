@@ -482,12 +482,9 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 	// Re-base each partial's chunks onto the final upload's offset space.
 	for _, partial := range partials {
 		for _, chunk := range partial.Chunks {
-			session.Chunks = append(session.Chunks, &TusChunkInfo{
-				Offset:   session.Offset + chunk.Offset,
-				Size:     chunk.Size,
-				FileId:   chunk.FileId,
-				UploadAt: chunk.UploadAt,
-			})
+			rebased := *chunk
+			rebased.Offset += session.Offset
+			session.Chunks = append(session.Chunks, &rebased)
 		}
 		session.Offset += partial.Size
 	}
@@ -710,11 +707,10 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 		}
 
 		// Store the sub-chunk through the regular write path's chunk writer,
-		// which assigns a fresh file id per attempt; a failed attempt's needle
-		// is returned so it can be freed instead of lingering unreferenced.
+		// which assigns a fresh file id per attempt, and frees a failed attempt's
+		// needle instead of leaving it unreferenced.
 		chunks, chunkErr := fs.dataToChunkWithSSE(ctx, r, "", mimeType, chunkBuf[:n], currentOffset, so)
 		if chunkErr != nil {
-			fs.filer.DeleteUncommittedChunks(ctx, chunks)
 			uploadErr = fmt.Errorf("upload data: %w", chunkErr)
 			break
 		}
@@ -725,10 +721,13 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 		stored := chunks[0]
 
 		chunk := &TusChunkInfo{
-			Offset:   stored.Offset,
-			Size:     int64(stored.Size),
-			FileId:   stored.FileId,
-			UploadAt: stored.ModifiedTsNs,
+			Offset:       stored.Offset,
+			Size:         int64(stored.Size),
+			FileId:       stored.FileId,
+			UploadAt:     stored.ModifiedTsNs,
+			CipherKey:    stored.CipherKey,
+			IsCompressed: stored.IsCompressed,
+			ETag:         stored.ETag,
 		}
 
 		if saveErr := fs.saveTusChunk(ctx, session.ID, chunk); saveErr != nil {

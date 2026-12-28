@@ -2,6 +2,7 @@ package needle
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 )
 
@@ -32,19 +33,42 @@ var EMPTY_TTL = &TTL{}
 // 7M: 7 months
 // 8y: 8 years
 func ReadTTL(ttlString string) (*TTL, error) {
-	if ttlString == "" {
-		return EMPTY_TTL, nil
-	}
-	ttlBytes := []byte(ttlString)
-	unitByte := ttlBytes[len(ttlBytes)-1]
-	countBytes := ttlBytes[0 : len(ttlBytes)-1]
-	if '0' <= unitByte && unitByte <= '9' {
-		countBytes = ttlBytes
-		unitByte = 'm'
-	}
-	count, err := strconv.Atoi(string(countBytes))
-	unit := toStoredByte(unitByte)
+	count, unit, err := parseTTL(ttlString)
 	return fitTtlCount(count, unit), err
+}
+
+// ReadTTLSeconds parses a filer TTL that must fit in signed 32-bit seconds.
+func ReadTTLSeconds(ttlString string) (int32, error) {
+	count, unit, err := parseTTL(ttlString)
+	if err != nil {
+		return 0, err
+	}
+	if ttlString != "" && unit == Empty {
+		return 0, fmt.Errorf("unknown ttl unit")
+	}
+	if count < 0 {
+		return 0, fmt.Errorf("negative ttl count")
+	}
+	// Check before multiplication and before fitTtlCount can round down or
+	// turn an unrepresentable duration into an empty TTL.
+	if scale := ToSeconds(1, unit); scale != 0 && uint64(count) > math.MaxInt32/scale {
+		return 0, fmt.Errorf("exceeds maximum of %d seconds", math.MaxInt32)
+	}
+	return int32(fitTtlCount(count, unit).ToSeconds()), nil
+}
+
+func parseTTL(ttlString string) (int, byte, error) {
+	if ttlString == "" {
+		return 0, Empty, nil
+	}
+	unit := ttlString[len(ttlString)-1]
+	if '0' <= unit && unit <= '9' {
+		unit = 'm'
+	} else {
+		ttlString = ttlString[:len(ttlString)-1]
+	}
+	count, err := strconv.Atoi(ttlString)
+	return count, toStoredByte(unit), err
 }
 
 func fitTtlCount(count int, unit byte) *TTL {
@@ -225,42 +249,21 @@ func (t TTL) Minutes() uint32 {
 	return 0
 }
 
+// SecondsToTTL is the shortest TTL that lasts at least so many seconds. The data
+// of a file must not expire before the file does.
 func SecondsToTTL(seconds int32) string {
-	if seconds == 0 {
+	if seconds <= 0 {
 		return ""
 	}
-	if seconds%(3600*24*365) == 0 && seconds/(3600*24*365) < 256 {
-		return fmt.Sprintf("%dy", seconds/(3600*24*365))
+	best, ttl := int64(math.MaxInt64), ""
+	for _, unit := range []struct {
+		name string
+		size int64
+	}{{"y", 3600 * 24 * 365}, {"M", 3600 * 24 * 30}, {"w", 3600 * 24 * 7}, {"d", 3600 * 24}, {"h", 3600}, {"m", 60}} {
+		count := (int64(seconds) + unit.size - 1) / unit.size
+		if lasts := count * unit.size; count < 256 && lasts < best {
+			best, ttl = lasts, fmt.Sprintf("%d%s", count, unit.name)
+		}
 	}
-	if seconds%(3600*24*30) == 0 && seconds/(3600*24*30) < 256 {
-		return fmt.Sprintf("%dM", seconds/(3600*24*30))
-	}
-	if seconds%(3600*24*7) == 0 && seconds/(3600*24*7) < 256 {
-		return fmt.Sprintf("%dw", seconds/(3600*24*7))
-	}
-	if seconds%(3600*24) == 0 && seconds/(3600*24) < 256 {
-		return fmt.Sprintf("%dd", seconds/(3600*24))
-	}
-	if seconds%(3600) == 0 && seconds/(3600) < 256 {
-		return fmt.Sprintf("%dh", seconds/(3600))
-	}
-	if seconds/60 < 256 {
-		return fmt.Sprintf("%dm", seconds/60)
-	}
-	if seconds/(3600) < 256 {
-		return fmt.Sprintf("%dh", seconds/(3600))
-	}
-	if seconds/(3600*24) < 256 {
-		return fmt.Sprintf("%dd", seconds/(3600*24))
-	}
-	if seconds/(3600*24*7) < 256 {
-		return fmt.Sprintf("%dw", seconds/(3600*24*7))
-	}
-	if seconds/(3600*24*30) < 256 {
-		return fmt.Sprintf("%dM", seconds/(3600*24*30))
-	}
-	if seconds/(3600*24*365) < 256 {
-		return fmt.Sprintf("%dy", seconds/(3600*24*365))
-	}
-	return ""
+	return ttl
 }

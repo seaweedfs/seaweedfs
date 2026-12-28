@@ -134,3 +134,105 @@ func TestHeldEventsLetGoAsTheLoopEnds(t *testing.T) {
 		t.Fatal("a rename waits for a loop that has ended")
 	}
 }
+
+// A filer before 4.18 tells of a rename in two events, a create at the new name
+// and then a delete of the old one: that delete is no unlink.
+func TestRenameToldInTwoEvents(t *testing.T) {
+	const keepChunks, deleteChunks = false, true
+	type event struct {
+		*filer_pb.SubscribeMetadataResponse
+		own bool
+	}
+	entry := func(name string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: inode}}
+	}
+	change := func(dir string, old *filer_pb.Entry, newDir string, made *filer_pb.Entry) event {
+		return event{&filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: made, NewParentPath: newDir}}, false}
+	}
+	put := func(dir, name string, inode uint64) event { return change(dir, nil, dir, entry(name, inode)) }
+	remove := func(dir, name string, inode uint64, chunks bool) event {
+		e := change(dir, entry(name, inode), "", nil)
+		e.EventNotification.DeleteChunks = chunks
+		return e
+	}
+	own := func(e event) event { e.own = true; return e }
+	at := func(tsNs int64, e event) event { e.TsNs = tsNs; return e }
+	stamped := func(mutationTsNs int64, e event) event { e.MutationTsNs = mutationTsNs; return e }
+	folder := func(name string, inode uint64) *filer_pb.Entry {
+		e := entry(name, inode)
+		e.IsDirectory = true
+		return e
+	}
+	move := change("/dir", entry("old", 7), "/dir/sub", entry("new", 7))
+	flush := change("/dir", entry("old", 7), "/dir", entry("old", 7))
+	link, unlink := put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)
+	link.EventNotification.NewEntry.HardLinkId, unlink.EventNotification.OldEntry.HardLinkId = []byte("link"), []byte("link")
+	linkMoved := change("/dir", entry("other", 9), "/dir", entry("new", 9))
+	linkMoved.EventNotification.OldEntry.HardLinkId, linkMoved.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
+	linkedOver := own(change("/dir", &filer_pb.Entry{Name: "other"}, "/dir", entry("new", 9)))
+	linkedOver.EventNotification.NewEntry.HardLinkId = []byte("other link")
+	linkedHere, linkedHereAnswered := own(change("/dir", &filer_pb.Entry{Name: "new"}, "/dir", entry("new", 7))), own(change("/dir", entry("new", 7), "/dir", entry("new", 7)))
+	linkedHere.EventNotification.NewEntry.HardLinkId, linkedHereAnswered.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
+	linkedAway := change("/dir", entry("new", 7), "/dir", entry("moved", 7))
+	linkedAway.EventNotification.OldEntry.HardLinkId, linkedAway.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
+	for _, c := range []struct {
+		name   string
+		events []event
+		want   util.FullPath // where the last one says that the file went
+	}{
+		{"a rename", []event{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"into another directory", []event{put("/dir/sub", "old", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/sub/old"},
+		{"over another file", []event{change("/dir", entry("taken", 9), "/dir", entry("taken", 7)), remove("/dir", "old", 7, keepChunks)}, "/dir/taken"},
+		{"to a name another file has taken since", []event{put("/dir", "new", 7), change("/dir", entry("new", 7), "/dir", entry("new", 9)), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name this mount has renamed another file to since", []event{put("/dir", "new", 7), own(change("/dir", &filer_pb.Entry{Name: "other"}, "/dir", entry("new", 9))), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name another client has renamed another file to since", []event{put("/dir", "new", 7), change("/dir", entry("other", 9), "/dir", entry("new", 9)), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name this mount has renamed another file to, told late", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "other"}, "/dir", entry("new", 9)))), at(100, put("/dir", "new", 7)), at(300, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name another client has renamed another file to since, stamped by a slower clock", []event{at(200, put("/dir", "new", 7)), at(150, change("/dir", entry("other", 9), "/dir", entry("new", 9))), at(300, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name this mount has made another file at since, told late", []event{own(at(200, put("/dir", "new", 9))), at(100, put("/dir", "new", 7)), at(101, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name a hard-linked file has been renamed to since", []event{put("/dir", "new", 7), linkMoved, remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name this mount has renamed a hard-linked file to since", []event{put("/dir", "new", 7), linkedOver, remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name a file without a number has taken since", []event{put("/dir", "new", 7), change("/dir", entry("other", 0), "/dir", entry("new", 0)), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name another file has taken since, after this mount's answer to a store there", []event{at(100, put("/dir", "new", 7)), at(300, change("/dir", entry("other", 9), "/dir", entry("new", 9))), own(at(200, change("/dir", &filer_pb.Entry{Name: "new"}, "/dir", entry("new", 7)))), at(301, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name another file has taken since, after the filer's answer to this mount's store there", []event{at(100, put("/dir", "new", 7)), at(300, change("/dir", entry("other", 9), "/dir", entry("new", 9))), own(at(200, change("/dir", entry("new", 7), "/dir", entry("new", 7)))), at(301, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name this mount has linked the file at and it has left since", []event{put("/dir", "new", 7), linkedHere, linkedAway, remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name this mount has linked the file at and it has left since, as the filer answered", []event{put("/dir", "new", 7), linkedHereAnswered, linkedAway, remove("/dir", "old", 7, keepChunks)}, ""},
+		{"after a late event about the file there", []event{at(200, put("/dir", "new", 7)), at(150, change("/dir", entry("new", 7), "/dir", entry("new", 7))), at(300, remove("/dir", "old", 7, keepChunks))}, "/dir/new"},
+		{"over a file a rename put there before", []event{at(100, put("/dir", "new", 9)), at(200, put("/dir", "new", 7)), at(300, remove("/dir", "old", 7, keepChunks))}, "/dir/new"},
+		{"of a directory", []event{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while a writer stores the file", []event{put("/dir", "new", 7), flush, remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while this mount stores the file", []event{put("/dir", "new", 7), own(put("/dir", "old", 7)), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while other files are made", []event{put("/dir", "new", 7), put("/dir", "other", 7+recentEventDedupWindow), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"there and back", []event{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks), put("/dir", "old", 7), remove("/dir", "new", 7, keepChunks)}, "/dir/old"},
+		{"after a rename told in one event", []event{move, put("/dir", "third", 7), remove("/dir/sub", "new", 7, keepChunks)}, "/dir/third"},
+		{"an unlink", []event{put("/dir", "old", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
+		{"an unlink that keeps the chunks", []event{put("/dir", "old", 7), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"such an unlink after a rename told in one event", []event{put("/dir", "old", 7), move, remove("/dir/sub", "new", 7, keepChunks)}, ""},
+		{"such an unlink after a rename by this mount", []event{put("/dir", "old", 7), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7))), remove("/dir/sub", "new", 7, keepChunks)}, ""},
+		{"such an unlink in a directory renamed in one event", []event{put("/dir/old", "file", 8), change("/dir", folder("old", 7), "/dir", folder("new", 7)), remove("/dir/new", "file", 8, keepChunks)}, ""},
+		{"such an unlink in a directory renamed in two events", []event{put("/dir/old", "file", 8), change("/dir", nil, "/dir", folder("new", 7)), change("/dir", folder("old", 7), "", nil), remove("/dir/new", "file", 8, keepChunks)}, ""},
+		{"a rename in a directory renamed in two events, told by a slower clock", []event{at(150, put("/dir/old", "file", 8)), at(200, change("/dir", nil, "/dir", folder("new", 7))), at(201, change("/dir", folder("old", 7), "", nil)), at(140, put("/dir/new", "x", 8)), at(300, remove("/dir/new", "file", 8, keepChunks))}, "/dir/new/x"},
+		{"such an unlink in a directory renamed by this mount", []event{put("/dir/old", "file", 8), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir", folder("new", 7))), remove("/dir/new", "file", 8, keepChunks)}, ""},
+		{"such an unlink in a directory renamed by this mount after a late create", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir", folder("new", 7)))), at(100, put("/dir/old", "file", 8)), at(300, remove("/dir/new", "file", 8, keepChunks))}, ""},
+		{"into a directory made again at the old name", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir", folder("new", 7)))), at(300, put("/dir/old", "file", 8)), at(301, remove("/dir/x", "file", 8, keepChunks))}, "/dir/old/file"},
+		{"such an unlink after a rename by this mount and a late create", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7)))), at(100, put("/dir", "old", 7)), at(300, remove("/dir/sub", "new", 7, keepChunks))}, ""},
+		{"such an unlink after a rename by this mount and a create delivered past it", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7)))), stamped(100, at(300, put("/dir", "old", 7))), at(400, remove("/dir/sub", "new", 7, keepChunks))}, ""},
+		{"such an unlink after a rename by this mount stamped by a slower clock", []event{at(200, put("/dir", "old", 7)), own(at(150, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7)))), at(300, remove("/dir/sub", "new", 7, keepChunks))}, ""},
+		{"into a directory made again at the old name, before its rename is told", []event{at(300, put("/dir/old", "file", 8)), stamped(100, at(301, change("/dir", folder("old", 7), "/dir", folder("new", 7)))), at(302, remove("/dir/x", "file", 8, keepChunks))}, "/dir/old/file"},
+		{"such an unlink after a late rename into a directory that was renamed since", []event{at(100, put("/dir", "file", 8)), at(300, change("/dir", folder("old", 7), "/dir", folder("new", 7))), stamped(200, at(301, change("/dir", entry("file", 8), "/dir/old", entry("file", 8)))), at(302, remove("/dir/new", "file", 8, keepChunks))}, ""},
+		{"a late delete half after a rename by this mount", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7)))), at(100, put("/dir", "old", 7)), at(101, remove("/dir", "first", 7, keepChunks))}, "/dir/sub/new"},
+		{"such an unlink by this mount", []event{put("/dir", "new", 7), own(remove("/dir", "old", 7, keepChunks))}, ""},
+		{"an unlink of another file with the number", []event{put("/dir", "new", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
+		{"removed at the new name already", []event{put("/dir", "new", 7), remove("/dir", "new", 7, deleteChunks), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"another file", []event{put("/dir", "new", 8), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"files without a number", []event{change("/dir", entry("taken", 9), "/dir", entry("taken", 0)), remove("/dir", "old", 0, keepChunks)}, ""},
+		{"names of a hard-linked file", []event{link, unlink}, ""},
+	} {
+		halves, got := newRenameHalves(), util.FullPath("")
+		for _, e := range c.events {
+			got = halves.movedTo(e.SubscribeMetadataResponse, e.own)
+		}
+		if got != c.want {
+			t.Errorf("%s: moved to %q, want %q", c.name, got, c.want)
+		}
+	}
+}

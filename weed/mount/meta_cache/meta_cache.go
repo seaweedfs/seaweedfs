@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -58,6 +59,7 @@ type MetaCache struct {
 	applyClosed          bool
 	buildingDirs         map[util.FullPath]*directoryBuildState
 	dedupRing            dedupRingBuffer
+	renameHalves         renameHalves
 	includeSystemEntries bool
 
 	// oversizedDirs are directories the mount refused to cache for their size.
@@ -136,8 +138,8 @@ type MetadataResponseApplyOptions struct {
 	// another event put at the path since.
 	OldEntryIs func(cached *filer_pb.Entry) bool
 	// renamedTo is where a rename moved its file when the event is the delete
-	// half split off it (see splitRenameDestination): alone, the half reads as
-	// an unlink.
+	// half split off it, here (see splitRenameDestination) or by an older filer
+	// (see renameHalves): alone, the half reads as an unlink.
 	renamedTo util.FullPath
 }
 
@@ -213,6 +215,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		applyDone:            make(chan struct{}),
 		buildingDirs:         make(map[util.FullPath]*directoryBuildState),
 		dedupRing:            newDedupRingBuffer(),
+		renameHalves:         newRenameHalves(),
 		dirVersionFloors:     make(map[util.FullPath]int64),
 		newDirs:              make(map[util.FullPath]bool),
 		madeDirs:             make(map[util.FullPath]madeDirectory),
@@ -1568,6 +1571,11 @@ func (mc *MetaCache) deleteFolderChildrenBatch(ctx context.Context, dirPath util
 	return last, nil
 }
 
+// ErrDirectoryNotCached is what ListDirectoryEntries returns when the cache does
+// not hold all children of the directory. The caller has visited it, but since
+// then it has expired, or was dropped, and may be wiped or half rebuilt.
+var ErrDirectoryNotCached = errors.New("directory is not cached any more")
+
 // ListDirectoryEntries reports the last name the store reached, which is not
 // the last name handed to eachEntryFunc: an expired child is dropped here after
 // the store has already spent it against limit. A caller paginating by count
@@ -1578,8 +1586,7 @@ func (mc *MetaCache) ListDirectoryEntries(ctx context.Context, dirPath util.Full
 	defer mc.RUnlock()
 
 	if !mc.isCachedFn(dirPath) {
-		// if this request comes after renaming, it should be fine
-		glog.Warningf("unsynchronized dir: %v", dirPath)
+		return "", ErrDirectoryNotCached
 	}
 
 	return mc.localStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, func(entry *filer.Entry) (bool, error) {
@@ -1805,6 +1812,10 @@ type EntryInvalidation struct {
 	// RenamedFrom is the source when a rename brought Entry to this path:
 	// whatever file had the name before is not the one that has it now.
 	RenamedFrom util.FullPath
+	// Replaced is the entry that Entry was written over at the path. A create
+	// has none, and neither has a rename: the filer tells of a file that one
+	// replaced by an event of its own, the removal of that file.
+	Replaced *filer_pb.Entry
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
@@ -1866,6 +1877,9 @@ type metadataResponseSideEffects struct {
 func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions) error {
 	if mc.shouldSkipDuplicateEvent(resp) {
 		return nil
+	}
+	if to := mc.renameHalves.movedTo(resp, !options.InvalidateEntries); to != "" {
+		options.renamedTo = to
 	}
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
@@ -2054,7 +2068,9 @@ func (mc *MetaCache) applyMetadataSideEffectsSkippingBuildingDirs(resp *filer_pb
 		sideEffects.dirsToNotify = collectDirectoryNotifications(resp)
 	}
 	if options.InvalidateEntries {
-		sideEffects.invalidations = collectEntryInvalidations(resp)
+		for _, invalidation := range collectEntryInvalidations(resp) {
+			sideEffects.invalidations = append(sideEffects.invalidations, invalidation.movedTo(options.renamedTo))
+		}
 	}
 	for _, dirPath := range sideEffects.dirsToNotify {
 		if _, building := mc.buildingDirs[dirPath]; !building {
@@ -2473,7 +2489,7 @@ func replayOptionsOf(resp, part *filer_pb.SubscribeMetadataResponse, options Met
 	if part.GetEventNotification().GetOldEntry() != nil {
 		replayOptions.OldEntryIs = options.OldEntryIs
 	}
-	replayOptions.renamedTo = splitRenameDestination(resp, part)
+	replayOptions.renamedTo = cmp.Or(splitRenameDestination(resp, part), options.renamedTo)
 	return replayOptions
 }
 
@@ -2643,7 +2659,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
 			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
-			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
+			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, Replaced: message.OldEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
 			if !bytes.Equal(message.OldEntry.HardLinkId, message.NewEntry.HardLinkId) {
 				invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 			}

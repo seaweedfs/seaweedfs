@@ -124,6 +124,28 @@ func TestOpenNamedVolumeRefusalsAreFinalAndCreateNothing(t *testing.T) {
 	}
 }
 
+// A data disk that is not mounted looks like no local copy. The refusal says
+// where to look for the copy, and only then speaks of a restore.
+func TestOpenNamedVolumeNamesTheUnmountedDiskBeforeARestore(t *testing.T) {
+	ctx, cat, res, f := namedOpenFixture(t)
+	s, err := cat.Store(res.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := layout.At{VolumeID: res.Ref.ID, Gen: res.Gen}
+	if _, err := layout.StartAt(ctx, s, f.serverID+"/"+f.replicaID, layout.Endpoint{}, layout.LocalRoot{Geometry: namedOpenTestGeo, ClaimID: "k", Fresh: true}, at); err != nil {
+		t.Fatal(err)
+	}
+	_, err = openNamedVolume(ctx, cat, f)
+	if !errors.Is(err, layout.ErrNotAtVersion) {
+		t.Fatalf("%v; want a refusal that is %v", err, layout.ErrNotAtVersion)
+	}
+	look, restore := strings.Index(err.Error(), layout.WhereACopyMayBe), strings.Index(err.Error(), "A restore gives up")
+	if look < 0 || restore < look || !strings.Contains(err.Error(), f.durableRoot) {
+		t.Fatalf("the refusal must name %s, then where the copy may be, then a restore: %v", f.durableRoot, err)
+	}
+}
+
 // A geometry flag equal to the birth is accepted; a Live record WITH a local
 // copy here goes on to the opening (rule 4 is the opening's to judge).
 func TestOpenNamedVolumeAcceptsAnEqualGeometryFlagAndARestart(t *testing.T) {

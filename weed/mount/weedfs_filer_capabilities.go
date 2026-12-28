@@ -38,20 +38,55 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, erro
 			return false, nil
 		}
 	}
-	var got []string
+	caps, err := wfs.readFilerCapabilities(ctx)
+	if err != nil {
+		return false, err
+	}
+	wfs.filerCaps.Store(caps)
+	return slices.Contains(caps.names, name), nil
+}
+
+// everyFilerChecksNoReplace says whether no filer takes a RENAME_NOREPLACE for a
+// plain rename, which has replaced the target before the reply tells of it. The
+// filers can share an address, and the request can go to another one than the
+// filer that was asked. A list that says so is read again after filerCapsRecheck
+// as well: one of them can be replaced by an older one. It is kept apart from
+// filerCaps, whose names stay.
+func (wfs *WFS) everyFilerChecksNoReplace(ctx context.Context) (bool, error) {
+	caps := wfs.everyFilerCaps.Load()
+	if caps == nil || time.Since(caps.readAt) >= filerCapsRecheck {
+		var err error
+		if caps, err = wfs.readFilerCapabilities(ctx); err != nil {
+			return false, err
+		}
+		wfs.everyFilerCaps.Store(caps)
+	}
+	has := func(name string) bool { return slices.Contains(caps.names, name) }
+	if has(filer_pb.CapabilityCreateChecksDirectory) {
+		// It tells of the others, at first only of this capability, which is
+		// newer than the check.
+		return has(filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)) ||
+			has(filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)), nil
+	}
+	// 4.58 and 4.59 check, and tell of themselves only.
+	return has(filer_pb.CapabilityRenameNoReplace), nil
+}
+
+func (wfs *WFS) readFilerCapabilities(ctx context.Context) (*filerCapabilities, error) {
+	caps := &filerCapabilities{}
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return err
 		}
-		got = resp.GetCapabilities()
+		caps.names = resp.GetCapabilities()
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	wfs.filerCaps.Store(&filerCapabilities{names: got, readAt: time.Now()})
-	return slices.Contains(got, name), nil
+	caps.readAt = time.Now()
+	return caps, nil
 }
 
 // filerNowHas says whether the filer has a capability that its replies do not

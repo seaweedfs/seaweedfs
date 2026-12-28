@@ -2,6 +2,7 @@ package lance
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,6 +90,14 @@ func (recordingVendor) VendTableCredentials(_ context.Context, _, _, prefix stri
 		return &VendedCredentials{AccessKeyID: "read-only", SecretAccessKey: prefix}, nil
 	}
 	return &VendedCredentials{AccessKeyID: "read-write", SecretAccessKey: prefix}, nil
+}
+
+// refusingVendor refuses every vend, as STS does when the trust policy of the
+// catalog's role has conditions the request does not meet.
+type refusingVendor struct{}
+
+func (refusingVendor) VendTableCredentials(context.Context, string, string, string, bool) (*VendedCredentials, error) {
+	return nil, errors.New("trust policy refused the role")
 }
 
 func (h *testHarness) vendedKey(t *testing.T, target, token string) string {

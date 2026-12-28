@@ -1275,15 +1275,37 @@ impl VolumeServer for VolumeGrpcService {
             if !req.skip_cookie_check || is_ec_volume {
                 let original_cookie = n.cookie;
                 if !is_ec_volume {
-                    let mut read_option = crate::server::handlers::delete_read_option();
+                    use crate::server::handlers::delete_read_option;
                     let vol = {
                         let store = self.state.store.read().unwrap();
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
-                    match vol
+                    let mut found = vol
+                        .as_ref()
                         .ok_or(crate::storage::volume::VolumeError::NotFound)
-                        .and_then(|vol| vol.read_needle_with_option(&mut n, &mut read_option))
+                        .and_then(|vol| {
+                            vol.read_needle_with_option(&mut n, &mut delete_read_option())
+                        });
+                    if (found.is_err() || n.cookie != original_cookie)
+                        && let Some(vol) = &vol
                     {
+                        // a refused delete must not cancel a write that can still land
+                        if let Err(e) = vol.check_deletable() {
+                            results.push(volume_server_pb::DeleteResult {
+                                file_id: fid_str.clone(),
+                                status: 500,
+                                error: e.to_string(),
+                                size: 0,
+                                version: 0,
+                            });
+                            continue;
+                        }
+                        // the write this delete undoes can still be queued here
+                        vol.cancel_pending_writes(file_id.key, original_cookie);
+                        n.id = file_id.key; // a failed read can have found another needle
+                        found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+                    }
+                    match found {
                         Ok(_) => {}
                         Err(e) => {
                             results.push(volume_server_pb::DeleteResult {
@@ -3149,13 +3171,13 @@ impl VolumeServer for VolumeGrpcService {
         let offset = req.offset;
         let size = Size(req.size);
         if let Err(msg) = crate::storage::needle::needle::validate_wire_size(size) {
-            return Err(Status::invalid_argument(msg));
+            return Err(failed_read(Status::invalid_argument(msg)));
         }
 
         let store = self.store_read();
-        let (_, vol) = store
-            .find_volume(vid)
-            .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
+        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+            failed_read(Status::not_found(format!("not found volume id {}", vid)))
+        })?;
 
         // Framing: request `size` is body size, but read_needle_blob returns
         // GetActualSize bytes + protobuf tag/len, so body==1<<30 always exceeds
@@ -3168,17 +3190,17 @@ impl VolumeServer for VolumeGrpcService {
         // is rejected before paying for the disk read.
         let actual = crate::storage::needle::needle::get_actual_size(size, vol.version()) as u64;
         if actual + 6 > crate::server::grpc_client::GRPC_MAX_MESSAGE_SIZE as u64 {
-            return Err(Status::invalid_argument(format!(
+            return Err(failed_read(Status::invalid_argument(format!(
                 "needle blob size {} exceeds transport limit",
                 actual
-            )));
+            ))));
         }
 
         let blob = vol.read_needle_blob(offset, size).map_err(|e| {
-            Status::internal(format!(
+            failed_read(Status::internal(format!(
                 "read needle blob offset {} size {}: {}",
                 offset, size.0, e
-            ))
+            )))
         })?;
 
         Ok(Response::new(volume_server_pb::ReadNeedleBlobResponse {
@@ -3196,10 +3218,10 @@ impl VolumeServer for VolumeGrpcService {
 
         let store = self.state.store.read().unwrap();
         let (_, vol) = store.find_volume(vid).ok_or_else(|| {
-            Status::not_found(format!(
+            failed_read(Status::not_found(format!(
                 "not found volume id {} and read needle metadata at ec shards is not supported",
                 vid
-            ))
+            )))
         })?;
 
         let offset = req.offset;
@@ -3211,7 +3233,7 @@ impl VolumeServer for VolumeGrpcService {
             ..Needle::default()
         };
         vol.read_needle_meta_at(&mut n, offset, size)
-            .map_err(|e| Status::internal(format!("read needle meta: {}", e)))?;
+            .map_err(|e| failed_read(Status::internal(format!("read needle meta: {}", e))))?;
 
         let ttl_str = n.ttl.as_ref().map_or(String::new(), |t| t.to_string());
         Ok(Response::new(volume_server_pb::ReadNeedleMetaResponse {
@@ -3233,23 +3255,23 @@ impl VolumeServer for VolumeGrpcService {
         let needle_id = NeedleId(req.needle_id);
         let size = Size(req.size);
         if let Err(msg) = crate::storage::needle::needle::validate_wire_size(size) {
-            return Err(Status::invalid_argument(msg));
+            return Err(failed_write(Status::invalid_argument(msg)));
         }
 
         let vol = {
             let store = self.store_read();
-            let (_, vol) = store
-                .find_volume(vid)
-                .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
+            let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+                failed_write(Status::not_found(format!("not found volume id {}", vid)))
+            })?;
             vol
         };
 
         vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size)
             .map_err(|e| {
-                Status::internal(format!(
+                failed_write(Status::internal(format!(
                     "write blob needle {} size {}: {}",
                     needle_id.0, size.0, e
-                ))
+                )))
             })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
@@ -3271,10 +3293,14 @@ impl VolumeServer for VolumeGrpcService {
                 match read_all_needles_of_volume(&state, VolumeId(raw_vid), &tx) {
                     Ok(()) => {}
                     Err(Some(status)) => {
-                        let _ = tx.blocking_send(Err(status));
+                        let _ = tx.blocking_send(Err(failed_read(status)));
                         return;
                     }
-                    Err(None) => return, // receiver dropped
+                    Err(None) => {
+                        // receiver dropped
+                        crate::metrics::FILE_READ_FAILURES.inc();
+                        return;
+                    }
                 }
             }
         });
@@ -3773,6 +3799,7 @@ impl VolumeServer for VolumeGrpcService {
             }
         };
 
+        let mut record = crate::metrics::EcRebuildRecord::start();
         let rebuild_dir = loc_infos[rebuild_loc_idx].dir.clone();
         let rebuild_idx_dir = loc_infos[rebuild_loc_idx].idx_dir.clone();
 
@@ -4153,6 +4180,7 @@ impl VolumeServer for VolumeGrpcService {
             }
         }
 
+        record.succeeded();
         Ok(Response::new(
             volume_server_pb::VolumeEcShardsRebuildResponse {
                 rebuilt_shard_ids: rebuilt,
@@ -5850,7 +5878,8 @@ impl VolumeServer for VolumeGrpcService {
 
         // Spawn replica writes concurrently
         if !req.replicas.is_empty() {
-            let file_id = format!("{},{:x}{:08x}", vid, req.needle_id, req.cookie);
+            let file_id =
+                needle::FileId::new(vid, NeedleId(req.needle_id), Cookie(req.cookie)).to_string();
             let http_client = if self.state.allow_untrusted_remote_endpoints {
                 self.state.http_client.clone()
             } else {
@@ -5862,12 +5891,14 @@ impl VolumeServer for VolumeGrpcService {
                 let url =
                     crate::server::volume_server::normalize_outgoing_http_url(&scheme, &raw_target)
                         .map_err(Status::internal)?;
+                let auth = req.auth.clone();
                 let data_clone = data.clone();
                 let client_clone = http_client.clone();
                 let needle_id = req.needle_id;
                 let size = req.size;
                 handles.push(tokio::spawn(async move {
-                    fetch_and_write_replica(&client_clone, &url, data_clone, needle_id, size).await
+                    fetch_and_write_replica(&client_clone, &url, &auth, data_clone, needle_id, size)
+                        .await
                 }));
             }
         }
@@ -9282,19 +9313,33 @@ fn says_file_id_taken(err: &str) -> bool {
     err.contains("mismatching cookie") || err.contains("cookie mismatch")
 }
 
+/// Counts a needle read over gRPC that failed.
+fn failed_read(status: Status) -> Status {
+    crate::metrics::FILE_READ_FAILURES.inc();
+    status
+}
+
+/// Counts a needle write over gRPC that failed.
+fn failed_write(status: Status) -> Status {
+    crate::metrics::FILE_WRITE_FAILURES.inc();
+    status
+}
+
 async fn fetch_and_write_replica(
     client: &reqwest::Client,
     url: &str,
+    auth: &str,
     data: Vec<u8>,
     needle_id: u64,
     size: i64,
 ) -> Result<(), String> {
     let timeout = fetch_and_write_replica_timeout(data.len());
     let form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(data));
-    let resp = client
-        .post(url)
-        .multipart(form)
-        .timeout(timeout)
+    let mut req = client.post(url).multipart(form).timeout(timeout);
+    if !auth.is_empty() {
+        req = req.bearer_auth(auth);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("remote write needle {} size {}: {}", needle_id, size, e))?;
@@ -10134,6 +10179,82 @@ mod tests {
             "{}",
             err.message()
         );
+        remote.abort();
+        replica.abort();
+    }
+
+    /// The filer sends the write token of the file id along, for the replicas:
+    /// with jwt.signing set they refuse a write without it, and one to an id
+    /// that is not written as in the token, "0309..." for needle 777.
+    #[tokio::test]
+    async fn fetch_and_write_needle_sends_the_write_token_to_the_replicas() {
+        use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let remote = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(|| async { "remote payload" }),
+            )
+            .await
+            .unwrap();
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replica_url = format!("http://{}", listener.local_addr().unwrap());
+        let replica = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(
+                    |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                        match headers.get(axum::http::header::AUTHORIZATION) {
+                            Some(auth)
+                                if auth == "Bearer write-token"
+                                    && uri.path() == "/1,0309000000aa" =>
+                            {
+                                axum::http::StatusCode::CREATED
+                            }
+                            _ => axum::http::StatusCode::UNAUTHORIZED,
+                        }
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for (auth, ok) in [("write-token", true), ("", false)] {
+            let result = service
+                .fetch_and_write_needle(Request::new(
+                    volume_server_pb::FetchAndWriteNeedleRequest {
+                        volume_id: 1,
+                        needle_id: 777,
+                        cookie: 0xaa,
+                        size: 14,
+                        auth: auth.into(),
+                        replicas: vec![volume_server_pb::fetch_and_write_needle_request::Replica {
+                            url: replica_url.clone(),
+                            ..Default::default()
+                        }],
+                        remote_conf: Some(RemoteConf {
+                            r#type: "s3".into(),
+                            name: "token".into(),
+                            s3_endpoint: endpoint.clone(),
+                            s3_force_path_style: true,
+                            s3_access_key: "fixture".into(),
+                            s3_secret_key: "fixture".into(),
+                            ..Default::default()
+                        }),
+                        remote_location: Some(RemoteStorageLocation {
+                            bucket: "bucket".into(),
+                            path: "object".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ))
+                .await;
+            assert_eq!(result.is_ok(), ok, "token {auth:?}: {result:?}");
+        }
         remote.abort();
         replica.abort();
     }
@@ -18729,6 +18850,51 @@ mod tests {
         assert!(needle_status(&service, ID).await.is_err());
     }
 
+    /// Go's TestBatchDeleteWithCookiesCancelsAWriteInItsFsyncWindow: a batch
+    /// delete that checks the cookie finds nothing while the write it undoes is
+    /// still queued, yet that write must not land live afterwards.
+    #[tokio::test]
+    async fn batch_delete_with_its_cookie_cancels_a_pending_write() {
+        const ID: u64 = 0x6e7a_0b03;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for (cookie, cancelled) in [(0x3344, true), (0x3345, false)] {
+            let pending = {
+                let store = service.state.store.read().unwrap();
+                let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+                vol.track_pending_write(&Needle {
+                    id: NeedleId(ID),
+                    cookie: Cookie(0x3344),
+                    ..Needle::default()
+                })
+            };
+            let (status, error) = batch_delete_1(&service, ID, cookie, false).await;
+            assert_eq!(status, 404, "{error}");
+            assert_eq!(pending.is_cancelled(), cancelled, "cookie {cookie:x}");
+        }
+    }
+
+    /// Go's TestBatchDeleteWithCookiesRefusedLeavesAnUploadComingIn: a volume
+    /// that refuses deletes answers the refusal and leaves the pending write.
+    #[tokio::test]
+    async fn batch_delete_with_its_cookie_refused_leaves_a_pending_write() {
+        const ID: u64 = 0x6e7a_0b04;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let pending = {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.set_no_write_or_delete(true);
+            vol.track_pending_write(&Needle {
+                id: NeedleId(ID),
+                cookie: Cookie(0x3344),
+                ..Needle::default()
+            })
+        };
+        let (status, error) = batch_delete_1(&service, ID, 0x3344, false).await;
+        assert_eq!(status, 500, "{error}");
+        assert_eq!(error, "volume 1 is read only");
+        assert!(!pending.is_cancelled());
+    }
+
     /// Go's TestBatchDelete_WaitsForEveryReplica: a replica the master no
     /// longer lists would miss the delete, so the delete waits for it.
     #[tokio::test]
@@ -21429,7 +21595,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(600),
-            fetch_and_write_replica(&client, &url, b"needle".to_vec(), 1, 6),
+            fetch_and_write_replica(&client, &url, "", b"needle".to_vec(), 1, 6),
         )
         .await
         .expect("a replica that never answers must not hold the request");
@@ -21492,9 +21658,15 @@ mod tests {
                 conn.write_all(reply.as_bytes()).await.unwrap();
                 String::from_utf8_lossy(&request).into_owned()
             });
-            let result =
-                fetch_and_write_replica(&reqwest::Client::new(), &url, b"needle".to_vec(), 1, 6)
-                    .await;
+            let result = fetch_and_write_replica(
+                &reqwest::Client::new(),
+                &url,
+                "",
+                b"needle".to_vec(),
+                1,
+                6,
+            )
+            .await;
             let request = peer.await.unwrap();
             assert!(
                 request.starts_with("POST /3,01637037d6?type=replicate "),

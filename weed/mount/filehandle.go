@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,8 +70,10 @@ type FileHandle struct {
 	asyncFlushPending     atomic.Bool // set in writebackCache mode to defer flush to Release
 	asyncFlushUid         uint32      // saved uid for deferred metadata flush
 	asyncFlushGid         uint32      // saved gid for deferred metadata flush
-	savedDir              string      // last known parent path if inode-to-path state is forgotten
-	savedName             string      // last known file name if inode-to-path state is forgotten
+	// savedPath is the last known path, for when the inode-to-path state is
+	// forgotten. An event can change it while an upload or a flush that waits
+	// for the event reads it without the handle's lock.
+	savedPath atomic.Pointer[util.FullPath]
 
 	isDeleted bool
 	// deleteEpoch counts the times isDeleted was raised, all of them under the
@@ -195,8 +198,13 @@ func (fh *FileHandle) FullPath() util.FullPath {
 	if fp, status := fh.wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK {
 		return fp
 	}
-	if fh.savedName != "" {
-		return util.FullPath(fh.savedDir).Child(fh.savedName)
+	return fh.lastKnownPath()
+}
+
+// lastKnownPath is the path that RememberPath was last given, or "".
+func (fh *FileHandle) lastKnownPath() util.FullPath {
+	if saved := fh.savedPath.Load(); saved != nil {
+		return *saved
 	}
 	return ""
 }
@@ -205,7 +213,9 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 	if fullPath == "" {
 		return
 	}
-	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	dir, name := fullPath.DirAndName()
+	saved := util.FullPath(dir).Child(name)
+	fh.savedPath.Store(&saved)
 	if fh.wfs != nil {
 		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
 	}
@@ -511,6 +521,10 @@ type baseMark struct {
 	// flush's own fold is at hand: past maxFailedFolds the mark keeps none.
 	visible   [][sha256.Size]byte
 	bareSends []bareSend
+	// rewrites keeps, as bareSends does, what such flushes sent with the
+	// handle's chunks rewritten. An entry with those chunks and attributes has
+	// the rewrite, and no peer's change that it could have been made without.
+	rewrites []bareSend
 }
 
 // bareSend is a send without its chunks, and the digest of those a read of
@@ -557,6 +571,12 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], bareSend{entry: withoutChunks(m.sends[1]), visible: m.visible[1]})
 				m.sends = append(m.sends[:1:1], m.sends[2:]...)
 				m.visible = append(m.visible[:1:1], m.visible[2:]...)
+			}
+		}
+		if m.base != nil && m.rewrote && entry != nil {
+			rewrite := bareSend{entry: withoutChunks(entry), visible: visibleChunks(sent)}
+			if !slices.ContainsFunc(m.rewrites, func(r bareSend) bool { return r.visible == rewrite.visible && proto.Equal(r.entry, rewrite.entry) }) {
+				m.rewrites = append(m.rewrites[:len(m.rewrites):len(m.rewrites)], rewrite)
 			}
 		}
 		if m.sent == nil {
@@ -608,9 +628,7 @@ func (s *sentChunks) holdsAll(chunks []*filer_pb.FileChunk) bool {
 // that local no longer holds: they are the handle's own writes, which it has
 // cut or replaced since, not a peer's.
 func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
-	for _, f := range m.folds {
-		stored = f.unfold(stored)
-	}
+	stored = m.unfold(stored)
 	if m.sent == nil || stored == nil {
 		return stored
 	}
@@ -633,6 +651,29 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 	stored = proto.Clone(stored).(*filer_pb.Entry)
 	stored.Chunks = kept
 	return stored
+}
+
+// storedRewrite reports whether the filer has what a send of the handle's
+// rewritten chunks left, and no change since: this flush's, which only it can
+// have stored, or one of an earlier flush that failed over the same base.
+func (m baseMark) storedRewrite(stored, sent *filer_pb.Entry) bool {
+	stored = m.unfold(stored)
+	digest := visibleChunks(stored.GetChunks())
+	if digest == visibleChunks(sent.GetChunks()) && storedAttributesBySend(stored, sent, sent) {
+		return true
+	}
+	return slices.ContainsFunc(m.rewrites, func(r bareSend) bool {
+		return r.visible == digest && storedAttributesBySend(stored, r.entry, r.entry)
+	})
+}
+
+// unfold returns e with the manifests of the handle's failed flushes replaced
+// by the chunks they hold.
+func (m baseMark) unfold(e *filer_pb.Entry) *filer_pb.Entry {
+	for _, f := range m.folds {
+		e = f.unfold(e)
+	}
+	return e
 }
 
 func (fh *FileHandle) markBase(update func(m *baseMark)) {
@@ -675,7 +716,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base, moved.folds, moved.sent = base, nil, nil
+		moved.base, moved.folds, moved.sent, moved.rewrites = base, nil, nil, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }
@@ -743,7 +784,8 @@ func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
 // filer yet. Creation times are whole seconds, and the clocks of a filer and a
 // mount may be a second apart. Where that leaves it open the file counts as made
 // since: the filer refuses it while something else has the name. A hard-linked
-// file can have been stored by another of its names, which tells nothing.
+// file can have been stored by another of its names, which tells nothing. A
+// stored file that nothing orders counts as the later one too, see unordered.
 func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
 	_, crtime, link := fh.fileIdentity()
 	if rename.TsNs == 0 || len(link) > 0 {
@@ -752,8 +794,20 @@ func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
 	if fh.unpublishedCreate() {
 		return rename.TsNs < time.Unix(crtime+2, 0).UnixNano()
 	}
-	return fh.storedAfter(rename) ||
+	return fh.storedAfter(rename) || fh.unordered(rename) ||
 		rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)
+}
+
+// unordered reports whether nothing tells which came first, the change or what
+// the handle holds: the filer that stored that is one that sets no commit stamp,
+// and the change has its place in the log of another one. So the change can be
+// from before the handle's file came to the name. Taken for a later one that
+// replaced the file, it would have the handle marked deleted, and what is
+// written from then on would be dropped without an error. A change that did
+// replace the file names it, or the filer sends its removal as well.
+func (fh *FileHandle) unordered(change meta_cache.EntryInvalidation) bool {
+	base := fh.baseEntry.Load()
+	return base != nil && base.CommitTsNs == 0 && !sameClockDomain(fh.entryVersionSignature.Load(), change.Signatures)
 }
 
 // storedAfter reports whether the filer stored the handle's file, or renamed it

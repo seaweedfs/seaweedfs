@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -125,6 +126,10 @@ type MasterServer struct {
 
 	adminLocks *AdminLocks
 
+	bucketLeases        bucketLeases
+	bucketLoads         bucketLoads
+	forgetsBucketShards bool
+
 	Cluster *cluster.Cluster
 	// orders each stream's cluster list change with its lock ring change
 	clusterNodeLock sync.Mutex
@@ -206,6 +211,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	writableChangesCtx, stopWritableChanges := context.WithCancel(context.Background())
 	ms.stopWritableChanges = stopWritableChanges
 	go ms.broadcastWritableChanges(writableChangesCtx)
+	go ms.assignBuckets(writableChangesCtx)
 	ms.Topo.SetGrowthFreezeConfig(
 		v.GetBool("master.volume_growth.freeze_on_topology_mismatch"),
 		v.GetDuration("master.volume_growth.state_loss_recovery_wait"))
@@ -369,6 +375,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 
 func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 	var raftServerName string
+	ms.forgetsBucketShards = raftServer.forgetsState
 
 	ms.Topo.RaftServerAccessLock.Lock()
 	if raftServer.raftServer != nil {
@@ -503,7 +510,12 @@ func (ms *MasterServer) proxyToLeader(f http.HandlerFunc) http.HandlerFunc {
 		leaderAddr, _ := ms.Topo.MaybeLeader()
 		raftServerLeader := leaderAddr.ToHttpAddress()
 		if raftServerLeader == "" {
-			f(w, r)
+			if r.URL.Path == "/" {
+				f(w, r)
+				return
+			}
+			// this master would answer from a topology of its own, or change volumes beside the next leader
+			writeJsonError(w, r, http.StatusServiceUnavailable, errors.New("no leading master yet"))
 			return
 		}
 

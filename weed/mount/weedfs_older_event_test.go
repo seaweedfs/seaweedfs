@@ -82,9 +82,17 @@ func TestEventsOfAnEarlierFileSpareTheOneOpenedSince(t *testing.T) {
 			since   string
 			written bool
 			cached  bool
-		}{{"created", false, false}, {"created", true, false}, {"created", false, true}, {"opened", false, false}, {"opened", true, false}, {"renamed", false, false}, {"renamed", true, false}} {
-			t.Run(fmt.Sprintf("%s, the new file %s here, written before it %v, directory cached %v", what, c.since, c.written, c.cached), func(t *testing.T) {
+			// The filers set no commit stamps, and the handle's position is of
+			// another one than the event's.
+			unordered bool
+		}{{"created", false, false, false}, {"created", true, false, false}, {"created", false, true, false}, {"opened", false, false, false}, {"opened", true, false, false}, {"renamed", false, false, false}, {"renamed", true, false, false},
+			{"created", false, false, true}, {"created", true, false, true}, {"opened", false, false, true}, {"opened", true, false, true}, {"renamed", false, false, true}, {"renamed", true, false, true}} {
+			if c.unordered && strings.HasPrefix(what, "without a number") {
+				continue // nothing tells it from the open file
+			}
+			t.Run(fmt.Sprintf("%s, the new file %s here, written before it %v, directory cached %v, unordered %v", what, c.since, c.written, c.cached, c.unordered), func(t *testing.T) {
 				wfs, fake := newNameGoneOnTheFiler(t)
+				fake.noStamps = c.unordered
 				change := proto.Clone(change).(*filer_pb.EventNotification)
 				change.Signatures = []int32{77}
 				if change.NewEntry != nil {
@@ -127,7 +135,12 @@ func TestEventsOfAnEarlierFileSpareTheOneOpenedSince(t *testing.T) {
 				}
 
 				// The filers' merged log was past the event's place already.
-				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", MutationTsNs: removed - 1, TsNs: fake.stamp + 1, EventNotification: change})
+				event := &filer_pb.SubscribeMetadataResponse{Directory: "/", MutationTsNs: removed - 1, TsNs: fake.stamp + 1, EventNotification: change}
+				if c.unordered {
+					event.MutationTsNs = 0
+					fh.entryVersionSignature.Store(5)
+				}
+				applyPeerEvent(t, wfs, event)
 
 				if fh.isDeleted || fh.takenName.Load() == util.FullPath("/tmp") {
 					t.Errorf("the new file's handle was marked deleted (%v) or off its name (%v)", fh.isDeleted, fh.takenName.Load())
@@ -164,21 +177,27 @@ func TestEventWithoutACommitStampGoesByItsPosition(t *testing.T) {
 
 // Control: what happened to the name since the file was stored takes it from the
 // handle. So does the removal of the very file when the clock of the filer that
-// removed it is far behind, and of a file without a number, which it may be.
+// removed it is far behind, and of a file without a number, which it may be. Where
+// nothing orders the two, a change that names the file as the one that left does.
 func TestLaterEventsTakeTheNameFromAnOpenFile(t *testing.T) {
 	for _, c := range []struct {
 		name         string
 		held, number uint64 // of the open file, and of the one the event is about
 		put          bool   // the event puts that file there, else it removes it
+		over         uint64 // the file that one was written over, as the event has it
 		behind       bool
+		unordered    bool
 	}{
 		{name: "another file there", held: 8, number: 7, put: true},
 		{name: "removed", held: 8, number: 8},
 		{name: "removed by a filer behind", held: 8, number: 8, behind: true},
 		{name: "removed by a filer behind, without a number here", number: 8, behind: true},
+		{name: "another file written over it, unordered", held: 8, number: 7, put: true, over: 8, unordered: true},
+		{name: "removed, unordered", held: 8, number: 8, unordered: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wfs, fake := newNameGoneOnTheFiler(t)
+			fake.noStamps = c.unordered
 			fh := openStored(t, wfs, fake)
 			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Inode = c.held })
 			at := fake.stamp + 1
@@ -190,12 +209,122 @@ func TestLaterEventsTakeTheNameFromAnOpenFile(t *testing.T) {
 			if c.put {
 				change = &filer_pb.EventNotification{NewEntry: entry, NewParentPath: "/", Signatures: []int32{77}}
 			}
+			if c.over != 0 {
+				change.OldEntry = &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: c.over, FileMode: 0o600, Crtime: 2}}
+			}
 			// The handle's position is of another filer than the event's.
 			fh.entryVersionSignature.Store(5)
-			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", MutationTsNs: at, TsNs: at, EventNotification: change})
+			event := &filer_pb.SubscribeMetadataResponse{Directory: "/", MutationTsNs: at, TsNs: at, EventNotification: change}
+			if c.unordered {
+				event.MutationTsNs = 0
+			}
+			applyPeerEvent(t, wfs, event)
 			if _, found := wfs.inodeToPath.GetInode("/tmp"); found || !fh.isDeleted {
 				t.Errorf("the name still leads to an inode (%v), the handle is marked deleted: %v", found, fh.isDeleted)
 			}
+		})
+	}
+}
+
+// The event of a flush comes after the answer to a later one, which another filer
+// gave. The handle keeps the later version, and what is written next goes after it.
+func TestLateEventOfAnEarlierVersion(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		noStamps bool
+		signedBy int32 // 1 is this mount
+		written  bool  // before the event comes
+		setBack  bool  // the time of the last write, by the later change
+	}{
+		{name: "of this mount", signedBy: 1},
+		{name: "of this mount, written since", signedBy: 1, written: true},
+		{name: "of another mount", signedBy: 99},
+		{name: "of another mount, written since", signedBy: 99, written: true},
+		{name: "of this mount, without commit stamps", signedBy: 1, noStamps: true},
+		{name: "of this mount, without commit stamps, written since", signedBy: 1, noStamps: true, written: true},
+		{name: "of this mount, without commit stamps, mtime set back since", signedBy: 1, noStamps: true, setBack: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wfs, fake, fh, _ := openPeerUnlinkTestFile(t)
+			fake.noStamps = c.noStamps
+			appendAt := func(key uint64) {
+				fh.UpdateEntry(func(e *filer_pb.Entry) {
+					e.Attributes.Mtime, e.Attributes.Ctime = int64(key), int64(key)
+					if c.setBack && key == 3 {
+						e.Attributes.Mtime = 1
+					}
+				})
+				if code := appendAndFlush(t, wfs, fh, key); code != fuse.OK {
+					t.Fatalf("flush of chunk %d: %v", key, code)
+				}
+			}
+			appendAt(2)
+			earlier := fake.stored("tmp")
+			appendAt(3)
+			fh.entryVersionSignature.Store(7)
+			if c.written {
+				fh.UpdateEntry(func(e *filer_pb.Entry) {
+					e.Chunks, e.Attributes.FileSize = append(e.Chunks, linkHandleChunk(4, 300)), 400
+					e.Attributes.Mtime, e.Attributes.Ctime = 4, 4
+				})
+				fh.dirtyMetadata.Store(true)
+			}
+
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", MutationTsNs: earlier.CommitTsNs, TsNs: fake.stamp + 1, EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 42, Crtime: 1}}, NewEntry: earlier, NewParentPath: "/", Signatures: []int32{c.signedBy, 5}}})
+
+			if !c.written {
+				wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 1, 2, 3)
+				appendAt(4)
+			} else if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+				t.Fatalf("flush after the event: %v", code)
+			}
+			wantChunks(t, "the filer", fake.stored("tmp"), 1, 2, 3, 4)
+		})
+	}
+}
+
+// Control: a version that a filer committed later does reach the handle, also from
+// a filer with a clock of its own, and from one without commit stamps. For what
+// this mount changed itself (a truncate by name, say) the time of the change counts
+// where the logs do not order the two.
+func TestEventOfALaterVersionReachesTheHandle(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		noStamps bool
+		signedBy int32 // 1 is this mount
+		ordered  bool  // the event is of the filer that answered the handle's flush
+		mtime    int64 // of the later version; the handle's has 9
+		ctime    int64 // the same
+	}{
+		{name: "of another mount whose clock is behind", signedBy: 99, mtime: 3, ctime: 3},
+		{name: "of another mount, without commit stamps", signedBy: 99, noStamps: true, mtime: 3, ctime: 3},
+		{name: "of this mount, without commit stamps", signedBy: 1, noStamps: true, mtime: 10, ctime: 10},
+		{name: "of this mount, without commit stamps, mtime set back", signedBy: 1, noStamps: true, mtime: 3, ctime: 10},
+		{name: "of this mount, without commit stamps, in the same log", signedBy: 1, noStamps: true, ordered: true, mtime: 3, ctime: 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wfs, fake, fh, _ := openPeerUnlinkTestFile(t)
+			fake.noStamps = c.noStamps
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Mtime, e.Attributes.Ctime = 9, 9 })
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush: %v", code)
+			}
+			at := int64(1)
+			fh.entryVersionSignature.Store(7)
+			if c.ordered {
+				at = fh.entryVersionTsNs.Load() + 1
+				fh.entryVersionSignature.Store(5)
+			}
+			later := fake.stored("tmp")
+			later.Chunks, later.Attributes.FileSize = append(later.Chunks, linkHandleChunk(3, 200)), 300
+			later.Attributes.Mtime, later.Attributes.Ctime = c.mtime, c.ctime
+			fake.mu.Lock()
+			stored := fake.store(later)
+			fake.mu.Unlock()
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", MutationTsNs: stored.CommitTsNs, TsNs: at, EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 42, Crtime: 1}}, NewEntry: stored, NewParentPath: "/", Signatures: []int32{c.signedBy, 5}}})
+			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 1, 2, 3)
 		})
 	}
 }

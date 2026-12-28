@@ -191,7 +191,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 		altRequest.ExpectedDataSize = uint64(chunkSize)
 	}
 
-	var chunks, failedChunks []*filer_pb.FileChunk
+	var chunks []*filer_pb.FileChunk
+	var failedFileIds []string
 	var chunksMu sync.Mutex
 	var fetchAndWriteErr error
 	var wg sync.WaitGroup
@@ -267,7 +268,6 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			// tell filer to tell volume server to download into needles
 			assignedServerAddress := pb.NewServerAddressWithGrpcPort(assignResult.Url, assignResult.GrpcPort)
 			var etag string
-			var fileIdTaken bool
 			err = operation.WithVolumeServerClient(false, assignedServerAddress, fs.volumeGrpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 				resp, fetchErr := volumeServerClient.FetchAndWriteNeedle(context.Background(), &volume_server_pb.FetchAndWriteNeedleRequest{
 					VolumeId:            uint32(fileId.VolumeId),
@@ -282,7 +282,6 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 					RemoteLocation:      remoteLocation,
 				})
 				if fetchErr != nil {
-					fileIdTaken = operation.IsFileIdTaken(fetchErr)
 					return fetchAndWriteError(assignResult.Url, remoteLocation.Path, fetchErr)
 				}
 				etag = resp.ETag
@@ -295,9 +294,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 				if fetchAndWriteErr == nil || errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
 					fetchAndWriteErr = err
 				}
-				if !fileIdTaken { // else another upload's chunk is stored there
-					failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
-				}
+				failedFileIds = append(failedFileIds, assignResult.Fid)
 				chunksMu.Unlock()
 				return
 			}
@@ -334,9 +331,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 		// have stored some of its copies. Without this, partial downloads leave
 		// orphaned needles in volume servers that accumulate across retry cycles
 		// and cannot be reclaimed by vacuum.
-		if attempted := append(failedChunks, chunks...); len(attempted) > 0 {
-			fs.filer.DeleteUncommittedChunks(ctx, attempted)
-		}
+		fs.filer.DeleteFailedUploads(failedFileIds...)
+		fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		// Compact only for chunks known to be stored: the master compacts a
 		// requested volume even when it has no garbage.
 		if fs.option.RemoteCacheEvictThreshold > 0 && isRemoteCacheCapacityError(err) {

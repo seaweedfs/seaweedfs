@@ -39,7 +39,14 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 		}
 
 		n := new(needle.Needle)
-		volumeId, _ := needle.NewVolumeId(vid)
+		volumeId, err := needle.NewVolumeId(vid)
+		if err != nil {
+			resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+				FileId: fid,
+				Status: http.StatusBadRequest,
+				Error:  err.Error()})
+			continue
+		}
 		var fidCookie types.Cookie
 		if req.SkipCookieCheck {
 			n.Id, fidCookie, err = needle.ParseNeedleIdCookie(id_cookie)
@@ -72,9 +79,25 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 		}
 		ecVolume, isEcVolume := vs.store.FindEcVolume(volumeId)
 		if !req.SkipCookieCheck {
-			cookie := n.Cookie
+			id, cookie := n.Id, n.Cookie
 			if !isEcVolume {
-				if _, err := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil); err != nil {
+				_, err := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
+				if v := vs.store.GetVolume(volumeId); v != nil && (err != nil || n.Cookie != cookie) {
+					// a refused delete must not cancel a write that can still land
+					if refused := v.CheckDeletable(); refused != nil {
+						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+							FileId: fid,
+							Status: http.StatusInternalServerError,
+							Error:  refused.Error(),
+						})
+						continue
+					}
+					// the write this delete undoes can still be queued here
+					v.CancelPendingWrites(id, cookie)
+					n.Id = id // a failed read can have found another needle
+					_, err = vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
+				}
+				if err != nil {
 					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 						FileId: fid,
 						Status: http.StatusNotFound,

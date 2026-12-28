@@ -2,6 +2,7 @@ package schema
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -521,40 +522,93 @@ func (m *Manager) encodeJSONSchemaMessage(recordValue *schema_pb.RecordValue, sc
 	return envelope, nil
 }
 
+// isUnset reports whether value is what a field that a message left out reads back as from parquet: a
+// null, or an object with nothing but those
+func isUnset(value interface{}) bool {
+	object, ok := value.(map[string]interface{})
+	if !ok || len(object) == 0 {
+		return value == nil
+	}
+	for _, v := range object {
+		if !isUnset(v) {
+			return false
+		}
+	}
+	return true
+}
+
 // populateProtobufMessage populates a Protobuf message from a Go map
 func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[string]interface{}, desc protoreflect.MessageDescriptor) error {
 	for key, value := range data {
+		if isUnset(value) {
+			continue // Protobuf has no null
+		}
+
 		// Find the field descriptor
 		fieldDesc := desc.Fields().ByName(protoreflect.Name(key))
 		if fieldDesc == nil {
 			// Skip unknown fields in permissive mode
 			continue
 		}
+		if value == nil {
+			// Protobuf has no null: the field is not set
+			continue
+		}
+
+		// Handle repeated fields, which the RecordValue keeps as lists
+		if fieldDesc.IsList() {
+			items, ok := value.([]interface{})
+			if !ok {
+				return fmt.Errorf("repeated field %s holds a %T", key, value)
+			}
+			list := msg.Mutable(fieldDesc).List()
+			for _, item := range items {
+				itemProto, err := m.goValueToProtoValue(item, fieldDesc)
+				if err != nil {
+					return fmt.Errorf("failed to convert an item of %s: %w", key, err)
+				}
+				list.Append(itemProto)
+			}
+			continue
+		}
 
 		// Handle map fields specially
 		if fieldDesc.IsMap() {
-			if mapData, ok := value.(map[string]interface{}); ok {
-				mapValue := msg.Mutable(fieldDesc).Map()
-				for mk, mv := range mapData {
-					// Convert map key (always string for our schema)
-					mapKey := protoreflect.ValueOfString(mk).MapKey()
-
-					// Convert map value based on value type
-					valueDesc := fieldDesc.MapValue()
-					mvProto, err := m.goValueToProtoValue(mv, valueDesc)
-					if err != nil {
-						return fmt.Errorf("failed to convert map value for key %s: %w", mk, err)
-					}
-					mapValue.Set(mapKey, mvProto)
-				}
-				continue
+			mapData, ok := value.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("map field %s holds a %T", key, value)
 			}
+			mapValue := msg.Mutable(fieldDesc).Map()
+			for mk, mv := range mapData {
+				// The RecordValue keeps every map key as text
+				mapKey, err := parseScalar(mk, fieldDesc.MapKey().Kind())
+				if err != nil {
+					return fmt.Errorf("failed to convert map key %q of %s: %w", mk, key, err)
+				}
+				if mapValue.Has(mapKey.MapKey()) {
+					return fmt.Errorf("map field %s has key %q more than once", key, mk)
+				}
+
+				// Convert map value based on value type
+				valueDesc := fieldDesc.MapValue()
+				mvProto, err := m.goValueToProtoValue(mv, valueDesc)
+				if err != nil {
+					return fmt.Errorf("failed to convert map value for key %s: %w", mk, err)
+				}
+				mapValue.Set(mapKey.MapKey(), mvProto)
+			}
+			continue
 		}
 
 		// Convert and set the value
 		protoValue, err := m.goValueToProtoValue(value, fieldDesc)
 		if err != nil {
 			return fmt.Errorf("failed to convert field %s: %w", key, err)
+		}
+		if oneof := fieldDesc.ContainingOneof(); oneof != nil {
+			if set := msg.WhichOneof(oneof); set != nil && set != fieldDesc {
+				return fmt.Errorf("fields %s and %s of oneof %s are both set", set.Name(), key, oneof.Name())
+			}
 		}
 
 		msg.Set(fieldDesc, protoValue)
@@ -566,7 +620,15 @@ func (m *Manager) populateProtobufMessage(msg protoreflect.Message, data map[str
 // goValueToProtoValue converts a Go value to a Protobuf Value
 func (m *Manager) goValueToProtoValue(value interface{}, fieldDesc protoreflect.FieldDescriptor) (protoreflect.Value, error) {
 	if value == nil {
-		return protoreflect.Value{}, nil
+		return protoreflect.Value{}, fmt.Errorf("null for field kind %v", fieldDesc.Kind())
+	}
+
+	// A RecordValue has no unsigned types, so those are kept as their digits
+	if s, ok := value.(string); ok {
+		switch fieldDesc.Kind() {
+		case protoreflect.Uint32Kind, protoreflect.Fixed32Kind, protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+			return parseScalar(s, fieldDesc.Kind())
+		}
 	}
 
 	switch fieldDesc.Kind() {
@@ -624,6 +686,28 @@ func (m *Manager) goValueToProtoValue(value interface{}, fieldDesc protoreflect.
 	return protoreflect.Value{}, fmt.Errorf("unsupported value type %T for field kind %v", value, fieldDesc.Kind())
 }
 
+// parseScalar reads a map key or an unsigned integer from its text
+func parseScalar(s string, kind protoreflect.Kind) (protoreflect.Value, error) {
+	switch kind {
+	case protoreflect.BoolKind:
+		b, err := strconv.ParseBool(s)
+		return protoreflect.ValueOfBool(b), err
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		i, err := strconv.ParseInt(s, 10, 32)
+		return protoreflect.ValueOfInt32(int32(i)), err
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		i, err := strconv.ParseInt(s, 10, 64)
+		return protoreflect.ValueOfInt64(i), err
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		u, err := strconv.ParseUint(s, 10, 32)
+		return protoreflect.ValueOfUint32(uint32(u)), err
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		u, err := strconv.ParseUint(s, 10, 64)
+		return protoreflect.ValueOfUint64(u), err
+	}
+	return protoreflect.ValueOfString(s), nil
+}
+
 // recordValueToMap converts a RecordValue back to a Go map for encoding
 func recordValueToMap(recordValue *schema_pb.RecordValue) map[string]interface{} {
 	return recordValueToMapWithAvroContext(recordValue, false)
@@ -635,7 +719,13 @@ func recordValueToMapWithAvroContext(recordValue *schema_pb.RecordValue, preserv
 	result := make(map[string]interface{})
 
 	for key, value := range recordValue.Fields {
-		result[key] = schemaValueToGoValueWithAvroContext(value, preserveAvroUnions)
+		goValue := schemaValueToGoValueWithAvroContext(value, preserveAvroUnions)
+		// unions stored before time logical types were dropped name the branch after them
+		if _, timestamp := value.GetKind().(*schema_pb.Value_TimestampValue); timestamp && preserveAvroUnions &&
+			len(recordValue.Fields) == 1 && strings.HasPrefix(key, "long.timestamp-") {
+			key = "long"
+		}
+		result[key] = goValue
 	}
 
 	return result
@@ -645,6 +735,8 @@ func recordValueToMapWithAvroContext(recordValue *schema_pb.RecordValue, preserv
 // with optional Avro union format preservation
 func schemaValueToGoValueWithAvroContext(value *schema_pb.Value, preserveAvroUnions bool) interface{} {
 	switch v := value.Kind.(type) {
+	case nil:
+		return nil
 	case *schema_pb.Value_BoolValue:
 		return v.BoolValue
 	case *schema_pb.Value_Int32Value:

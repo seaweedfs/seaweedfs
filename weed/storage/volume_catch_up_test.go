@@ -151,7 +151,7 @@ func TestReplicasToCatchUp(t *testing.T) {
 		t.Helper()
 		disks = store.ReplicasToCatchUp(100)
 		for i, disk := range disks {
-			if got := fmt.Sprint(disk.Newest, disk.LastAppends); got != want[i] {
+			if got := fmt.Sprint(disk.Newest, disk.LastAppends, disk.Torn); got != want[i] {
 				t.Errorf("disk %d: %s, want %s", i, got, want[i])
 			}
 		}
@@ -171,22 +171,23 @@ func TestReplicasToCatchUp(t *testing.T) {
 	add(0, 4, 90).hasRemoteFile.Store(true)
 	add(0, 5, 1000)
 	last := add(1, 6, 10)
-	disks := expect("70 map[1:50 5:1000]", "10 map[6:10]")
+	disks := expect("70 map[1:50 5:1000] map[]", "10 map[6:10] map[]")
 
 	// The server stops before volumes 1 and 6 are done, but after they were written to.
 	delete(disks[0].LastAppends, 5)
+	disks[0].Torn[1], disks[1].Torn[6] = true, true
 	save(disks)
 	first.lastAppendAtNs, last.lastAppendAtNs = 80, 90
-	disks = expect("70 map[1:50 5:1000]", "10 map[6:10]")
+	disks = expect("70 map[1:50 5:1000] map[1:true]", "10 map[6:10] map[6:true]")
 	delete(store.Locations[1].volumes, 6)
-	expect("70 map[1:50 5:1000]", "0 map[]")
+	expect("70 map[1:50 5:1000] map[1:true]", "0 map[] map[]")
 	clear(disks[0].LastAppends)
 	save(disks[:1])
-	expect("80 map[1:80 5:1000]", "0 map[]")
+	expect("80 map[1:80 5:1000] map[]", "0 map[] map[]")
 	if err := os.WriteFile(disks[0].fileName, []byte("{"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	expect("80 map[1:80 5:1000]", "0 map[]")
+	expect("80 map[1:80 5:1000] map[]", "0 map[] map[]")
 }
 
 func TestCatchUp(t *testing.T) {

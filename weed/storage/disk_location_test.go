@@ -139,6 +139,29 @@ func TestCheckDiskSpaceProbesWithTheDiskTypeThreshold(t *testing.T) {
 	}
 }
 
+// The probe runs at its own interval, not once per disk check, so that it has
+// the samples a verdict needs by the time of the next one.
+func TestDiskIOProbeRunsAtItsInterval(t *testing.T) {
+	dir := t.TempDir()
+	// the probe cannot open its file for writing
+	if err := os.Mkdir(filepath.Join(dir, ".disk-health-check"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	config := stats.DefaultDiskIOProbeConfig()
+	config.Enabled = true
+	config.Interval = 5 * time.Millisecond
+	loc := NewDiskLocation(dir, 1, util.MinFreeSpace{}, "", types.HardDriveType, nil, config)
+	defer loc.Close()
+
+	for check := 2; check < config.MinSamples; check++ {
+		time.Sleep(250 * time.Millisecond)
+		if loc.CheckDiskSpace(config); loc.isDiskUnavailable.Load() {
+			return
+		}
+	}
+	t.Error("a disk that fails every write is still in use")
+}
+
 // -dir.idx naming a directory that does not exist yet used to leave every
 // volume unable to open its index.
 func TestNewDiskLocation_CreatesIdxDirectory(t *testing.T) {

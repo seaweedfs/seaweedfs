@@ -517,14 +517,15 @@ func TestRenameFragmentsKeepSignatures(t *testing.T) {
 // that has the name deleted, and that handle's writes are dropped. It keeps
 // which file went as well, from the moved entry when the event names only the
 // one that left, as a rename's own answer does: a handle on a file put at the
-// name since is another's and stays.
+// name since is another's and stays. A filer before 4.18 sends two events.
 func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 	for _, c := range []struct {
-		building util.FullPath
-		nameOnly bool
-	}{{"/dst", false}, {"/src", false}, {"/dst", true}, {"/src", true}} {
+		building  util.FullPath
+		nameOnly  bool
+		twoEvents bool
+	}{{"/dst", false, false}, {"/src", false, false}, {"/dst", true, false}, {"/src", true, false}, {"/dst", false, true}, {"/src", false, true}, {"/other", false, true}} {
 		building, nameOnly := c.building, c.nameOnly
-		t.Run(fmt.Sprintf("%s/nameOnly=%v", building, nameOnly), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/nameOnly=%v/twoEvents=%v", building, nameOnly, c.twoEvents), func(t *testing.T) {
 			mapper, err := NewUidGidMapper("", "")
 			if err != nil {
 				t.Fatalf("uid/gid mapper: %v", err)
@@ -561,7 +562,7 @@ func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 			if nameOnly {
 				left = &filer_pb.Entry{Name: "a"}
 			}
-			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+			events := []*filer_pb.SubscribeMetadataResponse{{
 				Directory: "/src",
 				TsNs:      200,
 				EventNotification: &filer_pb.EventNotification{
@@ -569,8 +570,17 @@ func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 					NewEntry:      file("b"),
 					NewParentPath: "/dst",
 				},
-			}, SubscriberMetadataResponseApplyOptions); err != nil {
-				t.Fatalf("rename: %v", err)
+			}}
+			if c.twoEvents {
+				events = []*filer_pb.SubscribeMetadataResponse{
+					{Directory: "/dst", TsNs: 199, EventNotification: &filer_pb.EventNotification{NewEntry: file("b"), NewParentPath: "/dst"}},
+					{Directory: "/src", TsNs: 200, EventNotification: &filer_pb.EventNotification{OldEntry: left}},
+				}
+			}
+			for _, event := range events {
+				if err := mc.ApplyMetadataResponse(ctx, event, SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatalf("rename: %v", err)
+				}
 			}
 			if err := mc.CompleteDirectoryBuild(ctx, building, 150, nil); err != nil {
 				t.Fatalf("complete build: %v", err)

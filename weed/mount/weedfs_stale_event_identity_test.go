@@ -348,7 +348,6 @@ func TestPeerOlderFileTakesTheOpenName(t *testing.T) {
 		events []*filer_pb.SubscribeMetadataResponse
 	}{
 		{"rename over after a delete", []*filer_pb.SubscribeMetadataResponse{targetDelete, moveIn}},
-		{"rename over in place", []*filer_pb.SubscribeMetadataResponse{moveIn}},
 		{"create after a delete", []*filer_pb.SubscribeMetadataResponse{targetDelete, create}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

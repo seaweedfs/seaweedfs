@@ -85,6 +85,7 @@ func TestRaftMembershipRPCs_NoWhitelistFailsOpen(t *testing.T) {
 func TestMasterAdminRPCs_RejectUnwhitelisted(t *testing.T) {
 	ms := newAdminLockMaster()
 	ms.guard = security.NewGuard([]string{"127.0.0.1"}, "", 0, "", 0, "", "")
+	ms.Topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Owner: "f"}})
 	ctx := ctxFromHost("10.13.37.66")
 
 	calls := map[string]func() error{
@@ -106,6 +107,14 @@ func TestMasterAdminRPCs_RejectUnwhitelisted(t *testing.T) {
 		},
 		"ResumeVolumeGrowth": func() error {
 			_, err := ms.ResumeVolumeGrowth(ctx, &master_pb.ResumeVolumeGrowthRequest{})
+			return err
+		},
+		"UpdateBucketShard": func() error {
+			_, err := ms.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Shard: &master_pb.BucketShard{Bucket: "b", Owner: "f"}})
+			return err
+		},
+		"LeaseBucketShards": func() error {
+			_, err := ms.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: "f"})
 			return err
 		},
 		"LeaseAdminToken": func() error {

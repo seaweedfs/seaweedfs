@@ -15,7 +15,7 @@ const nfsExportForgottenInodes = 1 << 16
 
 type InodeToPath struct {
 	sync.RWMutex
-	nextInodeId     uint64
+	inodes          util.InodeRun
 	forgotten       *lru.Cache[uint64, util.FullPath]
 	forgottenInodes map[util.FullPath]uint64
 	cacheMetaTtlSec time.Duration
@@ -401,22 +401,17 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-// AllocateInode picks the inode number of a file about to be created at path.
-// It is stored with the file, and mounts tell files apart by it, so createdNs
-// is the time in nanoseconds: a number that came from the second would be given
-// again to a file created at the path within that second, on another mount or
-// once this one no longer holds the first.
-func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
-	if path == "/" {
-		return 1
+// AllocateInode picks the inode number of a file about to be created. It is
+// stored with the file, and mounts tell files apart by it.
+func (i *InodeToPath) AllocateInode() uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	for {
+		inode := i.inodes.Next()
+		if _, found := i.inode2path[inode]; !found {
+			return inode
+		}
 	}
-	i.Lock()
-	defer i.Unlock()
-	inode := path.AsInode(createdNs)
-	for _, found := i.inode2path[inode]; found; inode++ {
-		_, found = i.inode2path[inode+1]
-	}
-	return inode
 }
 
 func (i *InodeToPath) GetInode(path util.FullPath) (uint64, bool) {
@@ -1026,6 +1021,19 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode u
 	return i.movePath(sourcePath, targetPath, fileInode)
 }
 
+// MoveSeenPath is MovePath while sourcePath is inode's, or no inode's when inode
+// is 0. Checked and moved under one lock: an inode that got the name since the
+// caller looked has a later file, and stays.
+func (i *InodeToPath) MoveSeenPath(inode uint64, sourcePath, targetPath util.FullPath) (targetInode uint64) {
+	i.Lock()
+	defer i.Unlock()
+	if current, found := i.path2inode[sourcePath]; found && current != inode {
+		return 0
+	}
+	_, targetInode = i.movePath(sourcePath, targetPath, inode)
+	return targetInode
+}
+
 // MovePathOf moves sourcePath of inode to targetPath unless targetPath names
 // another inode, checked under the same lock as the move. It reports whether
 // targetPath is the inode's now.
@@ -1043,19 +1051,22 @@ func (i *InodeToPath) MovePathOf(inode uint64, sourcePath, targetPath util.FullP
 // mount to tell a late event.
 const clockSlack = time.Second
 
-// MoveDirectory is MovePath for a directory another mount renamed at tsNs, one
+// MoveDirectory is MoveSeenPath for a directory another mount renamed at tsNs, one
 // stored with the number fileInode. If another was seen at sourcePath since,
 // that one stays, and moved is false. One seen long before tells nothing: the
 // name can have changed hands without a lookup here. targetInode had the new
 // name before.
-func (i *InodeToPath) MoveDirectory(sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (targetInode uint64, moved bool) {
+func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (targetInode uint64, moved bool) {
 	i.Lock()
 	defer i.Unlock()
+	if current, found := i.path2inode[sourcePath]; found && current != inode {
+		return 0, false
+	}
 	if d := i.dirStateOf(sourcePath); d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode &&
 		tsNs < d.fileInodeNs+int64(clockSlack) {
 		return 0, false
 	}
-	_, targetInode = i.movePath(sourcePath, targetPath, 0)
+	_, targetInode = i.movePath(sourcePath, targetPath, inode)
 	return targetInode, true
 }
 

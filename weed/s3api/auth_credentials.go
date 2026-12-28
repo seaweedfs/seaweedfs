@@ -3036,6 +3036,10 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 		requestContext = make(map[string]interface{})
 	}
 	addIdentityClaims(requestContext, identity.Claims)
+	switch action {
+	case s3_constants.S3_ACTION_LIST_BUCKET, s3_constants.S3_ACTION_LIST_BUCKET_VERSIONS, s3_constants.S3_ACTION_LIST_MULTIPART_UPLOADS:
+		addBucketListingConditions(requestContext, r, "")
+	}
 	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext)
 	if err != nil {
 		glog.Warningf("AssumeRole explicit-deny check failed for %s, denying: %v", identity.Name, err)
@@ -3332,8 +3336,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 		effect = policy_engine.PolicyEffectDeny
 	}
 	if err != nil || allowed || object == "" || object == "/" ||
-		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) ||
-		effect == policy_engine.PolicyEffectAllow && !policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object)) {
+		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) {
 		return r, allowed, evaluated, err
 	}
 	extended, known := servedObjectEntry(r, bucket, object)
@@ -3390,8 +3393,9 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 }
 
 // decideIdentity applies the caller's own policies after the bucket policy:
-// with an Allow there, only an explicit identity, group or session Deny
-// refuses; without one, the identity must allow.
+// with an Allow there, an explicit identity or group Deny refuses, and so does
+// a session policy that does not allow the action; without one, the identity
+// must allow.
 func (iam *IdentityAccessManagement) decideIdentity(r *http.Request, identity *Identity, action Action, bucket, object string, bucketPolicyAllows bool) s3err.ErrorCode {
 	if !bucketPolicyAllows {
 		return iam.VerifyActionPermission(r, identity, action, bucket, object)

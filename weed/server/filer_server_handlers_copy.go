@@ -73,7 +73,7 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
-	srcEntry, err := fs.filer.FindEntry(ctx, srcPath)
+	srcEntry, err := fs.findEntryAtOwner(ctx, srcPath)
 	if err != nil {
 		err = fmt.Errorf("failed to get src entry '%s': %w", src, err)
 		writeJsonError(w, r, http.StatusBadRequest, err)
@@ -273,6 +273,7 @@ func (fs *FilerServer) copyEntry(ctx context.Context, srcEntry *filer.Entry, dst
 			a.Md5 = append([]byte(nil), a.Md5...)
 			a.Crtime = now
 			a.Mtime = now
+			a.Inode = 0
 			return a
 		}(srcEntry.Attr),
 		Quota: srcEntry.Quota,

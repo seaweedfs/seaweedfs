@@ -95,6 +95,11 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldEntryPath, oldEntry); wormEnforced {
 		return fuse.EPERM
 	}
+	// The link would keep its data in the source bucket's collection, which
+	// deleting that bucket drops.
+	if wfs.inDifferentBuckets(util.FullPath(oldParentPath), newParentPath) {
+		return fuse.Status(syscall.EXDEV)
+	}
 
 	// If the source is already a hard link, serialize on its HardLinkId
 	// so concurrent Link/Unlink operations on different siblings cannot
@@ -169,10 +174,23 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	// update old file to hardlink mode
 	newEntryPath := newParentPath.Child(name)
 	prior, err := oldEntry, errLinkSourceReplaced
+	var linkVersionTsNs int64
+	var linkSignature int32
+	var linkedEntry *filer_pb.Entry
+	// Every filer: the one asked may send the new name to another.
+	onFiler := wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityLinkEntry))
 	// A file with several names has a link id: an entry without one is another
 	// file's, which the cache has been told of and the inode's names have not.
 	if !oldEntry.IsDirectory && !(severalNames && len(oldEntry.HardLinkId) == 0 && oldEntry.Attributes.Inode != sourceInode) {
-		oldEntry, prior, err = wfs.linkSource(oldEntryPath, oldEntry)
+		if onFiler {
+			linkedEntry, linkVersionTsNs, linkSignature, err = wfs.linkEntry(oldEntryPath, newEntryPath, oldEntry)
+			onFiler = grpcstatus.Code(err) != codes.Unimplemented
+		}
+		if !onFiler {
+			oldEntry, prior, err = wfs.linkSource(oldEntryPath, oldEntry)
+		} else if err == nil {
+			oldEntry = linkedEntry
+		}
 	}
 	switch {
 	case errors.Is(err, filer_pb.ErrNotFound):
@@ -209,10 +227,11 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		OExcl: true,
 	}
 
-	var linkVersionTsNs int64
-	var linkSignature int32
-	var linkedEntry *filer_pb.Entry
-	if err == nil {
+	if err == nil && onFiler {
+		request.Entry = proto.Clone(linkedEntry).(*filer_pb.Entry)
+		request.Entry.Name = name
+		wfs.touchDirMtimeCtimeBest(newParentPath)
+	} else if err == nil {
 		var createResp *filer_pb.CreateEntryResponse
 		var createEvent *filer_pb.SubscribeMetadataResponse
 		var answerLost atomic.Bool
@@ -317,6 +336,94 @@ func (wfs *WFS) linkSourceStatus(inode uint64, path util.FullPath, status fuse.S
 		}
 	}
 	return status
+}
+
+// linkEntry has the filer link source, the file at path, to newPath. linked is
+// the file as it is stored now, under source's name and in filer ids.
+func (wfs *WFS) linkEntry(path, newPath util.FullPath, source *filer_pb.Entry) (linked *filer_pb.Entry, versionTsNs int64, signature int32, err error) {
+	dir, name := path.DirAndName()
+	newDir, newName := newPath.DirAndName()
+	defer wfs.lookupAnswers.change(path)()
+	defer wfs.lookupAnswers.change(newPath)()
+	request := &filer_pb.LinkEntryRequest{
+		OldDirectory: dir,
+		OldName:      name,
+		Inode:        source.Attributes.Inode,
+		NewDirectory: newDir,
+		NewName:      newName,
+		Signatures:   []int32{wfs.signature},
+	}
+	if request.Inode == 0 {
+		request.Inode = path.AsInode(source.Attributes.Crtime)
+	}
+	var resp *filer_pb.LinkEntryResponse
+	var sendErr, refused error
+	var answerLost bool
+	err = wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		answerLost = answerLost || sendErr != nil && !createRefused(sendErr)
+		if resp, sendErr = client.LinkEntry(ctx, request); sendErr == nil {
+			return filer_pb.CreateEntryResponseError(resp.GetCreated(), newDir, newName)
+		}
+		switch grpcstatus.Code(sendErr) {
+		case codes.NotFound, codes.FailedPrecondition, codes.Aborted, codes.PermissionDenied, codes.Unimplemented:
+			if !filer_pb.IsNotWriteOwner(sendErr) {
+				refused = sendErr // every filer says the same
+				return nil
+			}
+		}
+		return sendErr
+	})
+	switch grpcstatus.Code(refused) {
+	case codes.OK:
+	case codes.NotFound:
+		if wfs.asyncCreates.Load() == 0 {
+			// not a file whose create is still on its way
+			wfs.cacheLostLinkSource(path, source, nil, 0)
+		}
+		return nil, 0, 0, errors.Join(filer_pb.ErrNotFound, refused)
+	case codes.FailedPrecondition:
+		if stored, version, lookupErr := wfs.lookupOwnerEntry(context.Background(), path); lookupErr == nil {
+			wfs.cacheLostLinkSource(path, source, stored, version.tsNs)
+		}
+		return nil, 0, 0, errors.Join(errLinkSourceReplaced, refused)
+	case codes.Aborted:
+		return nil, 0, 0, errors.Join(filer_pb.ErrPreconditionFailed, refused)
+	default:
+		return nil, 0, 0, refused
+	}
+	answerLost = answerLost || err != nil && createUnanswered(err)
+
+	event := resp.GetCreated().GetMetadataEvent()
+	if err == nil {
+		versionTsNs, signature = ackVersionTsNs(resp.GetCreated()), resp.GetCreated().GetLogSignature()
+		if sourceEvent := resp.GetSource().GetMetadataEvent(); sourceEvent != nil {
+			wfs.applyLinkSourceUpdate(dir, sourceEvent.GetEventNotification().GetNewEntry(), resp.GetSource())
+		}
+	}
+	if err == nil && event.GetEventNotification().GetNewEntry() == nil || err != nil && answerLost {
+		// The link may be stored and its answer lost. What the name holds tells.
+		stored, tsNs, storedSignature, lookupErr := filer_pb.GetEntry(context.Background(), wfs, newPath)
+		if lookupErr != nil || stored == nil || len(stored.HardLinkId) == 0 || stored.GetAttributes().GetInode() != request.Inode {
+			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(newDir))
+			if err == nil {
+				err = fmt.Errorf("read the new link %s: %v", newPath, lookupErr)
+			}
+			return nil, 0, 0, err
+		}
+		event, err = metadataCreateEvent(newDir, stored), nil
+		event.TsNs = tsNs
+		versionTsNs, signature = tsNs, storedSignature
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	linked = proto.Clone(event.GetEventNotification().GetNewEntry()).(*filer_pb.Entry)
+	linked.Name = name
+	if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
+		glog.Warningf("link %s: best-effort metadata apply failed: %v", newPath, applyErr)
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(newDir))
+	}
+	return linked, versionTsNs, signature, nil
 }
 
 // maxLinkSourceUpdates bounds how often a link sends its source's update while
@@ -539,8 +646,9 @@ func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer
 // whose answer was lost may have stored the name: its retry is then refused
 // over that very name, or no attempt answers at all. A name that holds the
 // link id is returned, in filer ids, with its log position; known reports
-// whether the filer showed what the name holds. A refusal that leaves the
-// name as it was needs no read.
+// whether the filer showed that the name does not hold it, now or later: a
+// free name may still get it from a send that has not been answered. A refusal
+// that leaves the name as it was needs no read.
 //
 // A name that holds the link id is a name of this file, and this create's
 // own only if one of its sends may have stored it: answerLost says a send
@@ -551,10 +659,9 @@ func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer
 // two cannot be told apart; the link then succeeds on both, and the count
 // errs high, which keeps the data.
 func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error, answerLost bool) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
-	if len(hardLinkId) == 0 || (!errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !isRetryableFilerError(createErr)) {
-		return nil, 0, 0, true
-	}
-	if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !answerLost {
+	answerLost = answerLost || createUnanswered(createErr)
+	refused := errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) || !isRetryableFilerError(createErr)
+	if len(hardLinkId) == 0 || refused && !answerLost {
 		return nil, 0, 0, true
 	}
 	// Not the request's context: an interrupted link still has to learn
@@ -564,7 +671,10 @@ func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr erro
 		glog.V(0).Infof("link %s: read back: %v", path, err)
 		return nil, 0, 0, false
 	}
-	if entry == nil || !bytes.Equal(entry.GetHardLinkId(), hardLinkId) {
+	if entry == nil {
+		return nil, 0, 0, !answerLost
+	}
+	if !bytes.Equal(entry.GetHardLinkId(), hardLinkId) {
 		return nil, 0, 0, true
 	}
 	return entry, tsNs, signature, true

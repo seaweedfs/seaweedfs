@@ -427,8 +427,8 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		// The failed replica may be half-marked: the volume server freezes
 		// it locally before its last master notification.
 		failed := existingLocations[len(marked)]
-		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[:len(marked)+1], readOnly)
-		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, failed.Url, err)
+		restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[:len(marked)+1], readOnly)
+		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, failed.Url, err), restoreErr)
 	}
 
 	// copy the .dat file to remote tier
@@ -437,10 +437,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		// A stream that broke after the attach leaves the source serving the
 		// remote copy; keep the other replicas frozen so a rerun finishes
 		// from it instead of letting them take writes the copy lacks.
+		var restoreErr error
 		if !tierUploadSourceAttached(commandEnv, vid, source) {
-			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
+			restoreErr = restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
 		}
-		return fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err)
+		return errors.Join(fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err), restoreErr)
 	}
 
 	if keepLocalDatFile {
@@ -459,8 +460,8 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 			// The source replica is now backed by the remote object and must
 			// stay read-only. This replica and the ones after it still hold
 			// complete local copies, so reopen them for writes.
-			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[i:], readOnly)
-			return fmt.Errorf("replicate volume %d from %s to %s: %v", vid, existingLocations[0].Url, location.Url, err)
+			restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[i:], readOnly)
+			return errors.Join(fmt.Errorf("replicate volume %d from %s to %s: %v", vid, existingLocations[0].Url, location.Url, err), restoreErr)
 		}
 	}
 
@@ -504,19 +505,21 @@ func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, sour
 
 // restoreTierUploadReplicasWritable reopens the replicas a failed upload
 // froze, skipping those already read-only before it: VolumeMarkWritable would
-// clear their persisted mark. Each attempt is bounded and failures are logged
-// so the upload error reaches the caller.
-func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) {
+// clear their persisted mark. Each attempt is bounded, and it returns the
+// replicas it could not reopen, to go with the upload error.
+func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) error {
+	var leftReadonly []error
 	for _, location := range locations {
 		if readOnly[location.Url] {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		if markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
-			glog.Errorf("mark volume %d as writable on %s: %v", volumeId, location.Url, markErr)
+			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", volumeId, location.Url, markErr))
 		}
 		cancel()
 	}
+	return errors.Join(leftReadonly...)
 }
 
 // volumeSavedReadOnly reports whether the server keeps a read-only mark for the

@@ -160,7 +160,7 @@ func CheckVolumeDataIntegrity(v *Volume, indexFile *os.File) (lastAppendAtNs uin
 		// it cannot explain fails the check, since an unaccounted-for .dat
 		// must not load writable either.
 		if _, _, err = repairUnindexedDatTail(v, indexFile, 0, -1); err != nil {
-			return 0, fmt.Errorf("CheckVolumeDataIntegrity %s: repair unindexed .dat tail: %v", indexFile.Name(), err)
+			return 0, fmt.Errorf("CheckVolumeDataIntegrity %s: %w: %w", indexFile.Name(), errTailRepair, err)
 		}
 		if indexSize, err = verifyIndexFileIntegrity(indexFile); err != nil {
 			return 0, fmt.Errorf("verifyIndexFileIntegrity %s after re-indexing failed: %v", indexFile.Name(), err)
@@ -202,7 +202,7 @@ func CheckVolumeDataIntegrity(v *Volume, indexFile *os.File) (lastAppendAtNs uin
 		reindexed, _, err := repairUnindexedDatTail(v, indexFile, indexSize, tailEntryPos)
 		if err != nil {
 			if !errors.Is(err, errTailNotTorn) {
-				return 0, fmt.Errorf("CheckVolumeDataIntegrity %s: repair unindexed .dat tail: %v", indexFile.Name(), err)
+				return 0, fmt.Errorf("CheckVolumeDataIntegrity %s: %w: %w", indexFile.Name(), errTailRepair, err)
 			}
 			glog.Warningf("volume %d: unindexed .dat tail not repaired: %v", v.Id, err)
 		}
@@ -272,6 +272,10 @@ func needleDiskEnd(offset types.Offset, size types.Size, version needle.Version)
 // errTailNotTorn marks a .dat tail that is not the result of an interrupted
 // append; the volume keeps loading read-only.
 var errTailNotTorn = errors.New("not a torn tail")
+
+// errTailRepair is in every error of repairUnindexedDatTail that fails the
+// check. Without an errTailNotTorn that is an I/O error.
+var errTailRepair = errors.New("repair unindexed .dat tail")
 
 // repairUnindexedDatTail re-indexes the complete needles a crash left past the
 // last indexed needle of a local version 3 volume, cuts an incomplete
@@ -355,6 +359,9 @@ func repairUnindexedDatTail(v *Volume, indexFile *os.File, indexSize int64, tail
 			onDiskSize = 0
 		}
 		anchor, err := readTailNeedle(v.DataBackend, version, offset.ToActualOffset(), onDiskSize)
+		if err != nil && !isSkippableNeedleReadError(err) {
+			return 0, 0, fmt.Errorf("read last indexed needle %v at %d: %w", key, offset.ToActualOffset(), err)
+		}
 		if err != nil {
 			return 0, 0, fmt.Errorf("last indexed needle %v at %d: %v: %w", key, offset.ToActualOffset(), err, errTailNotTorn)
 		}

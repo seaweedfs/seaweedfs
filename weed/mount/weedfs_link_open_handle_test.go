@@ -31,6 +31,9 @@ type hardLinkFiler struct {
 	records map[string]*filer_pb.Entry
 	blobs   map[string]*filer_pb.Entry
 	stamp   int64
+	// noStamps leaves the commit stamp out of what is stored, as a filer does
+	// that has none. The answers still have the position.
+	noStamps bool
 	// failLookups fails that many lookups of failName once a delete ran.
 	failName    string
 	failLookups int
@@ -39,6 +42,9 @@ type hardLinkFiler struct {
 	failDeletes bool
 	// noDeleteEvents answers a delete without its event.
 	noDeleteEvents bool
+	// loseDeleteAnswer has the next delete done without its answer reaching the
+	// mount.
+	loseDeleteAnswer bool
 	// failKvGets refuses to read a hard link's record, denyKvGets does it the
 	// way the filer refuses a scoped token.
 	failKvGets, denyKvGets bool
@@ -63,14 +69,20 @@ type hardLinkFiler struct {
 	// filer does while another one on its store has events to deliver. The
 	// commit of the entry they answer with is always in it.
 	position int64
-	// updates, creates and lookups count the requests that arrived.
-	updates, creates, lookups int
+	// updates, creates, lookups and links count the requests that arrived.
+	updates, creates, lookups, links int
+	// linksEntries has the filer announce LinkEntry, and loseLinkAnswer has the
+	// next one done without its answer reaching the mount.
+	linksEntries, loseLinkAnswer bool
 	// beforeRename runs once as the next rename arrives, the same way, and
 	// afterRename once before the answer to it ends, without the lock.
 	beforeRename, afterRename func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
+	// lookupAnswered, when set, runs once a lookup of the name has its answer,
+	// before the mount gets it, without the store's lock.
+	lookupAnswered func(name string)
 }
 
 func (s *hardLinkFiler) onLookup(entered func(ctx context.Context, name string)) {
@@ -97,6 +109,9 @@ func (s *hardLinkFiler) store(entry *filer_pb.Entry) *filer_pb.Entry {
 	s.stamp++
 	stored := filer.FromPbEntry("/", entry).ToProtoEntry()
 	stored.CommitTsNs = s.stamp
+	if s.noStamps {
+		stored.CommitTsNs = 0
+	}
 	if old := s.records[entry.Name]; old != nil && len(old.HardLinkId) > 0 && string(old.HardLinkId) != string(entry.HardLinkId) {
 		s.unlinkBlob(old.HardLinkId)
 	}
@@ -121,8 +136,11 @@ func (s *hardLinkFiler) unlinkBlob(id []byte) {
 
 func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	s.mu.Lock()
-	entered := s.lookupEntered
+	entered, answered := s.lookupEntered, s.lookupAnswered
 	s.mu.Unlock()
+	if answered != nil {
+		defer answered(r.Name)
+	}
 	if entered != nil {
 		entered(ctx, r.Name)
 		if err := ctx.Err(); err != nil {
@@ -169,11 +187,71 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 			return nil, err
 		}
 	}
-	return &filer_pb.CreateEntryResponse{LogTsNs: stored.CommitTsNs, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+	return &filer_pb.CreateEntryResponse{LogTsNs: s.stamp, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
-		TsNs:              stored.CommitTsNs,
+		TsNs:              s.stamp,
 		EventNotification: &filer_pb.EventNotification{OldEntry: current, NewEntry: stored, NewParentPath: r.Directory},
 	}}, nil
+}
+
+func (s *hardLinkFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	resp := &filer_pb.GetFilerConfigurationResponse{}
+	if s.linksEntries {
+		resp.Capabilities = []string{filer_pb.OfEveryFiler(filer_pb.CapabilityLinkEntry)}
+	}
+	return resp, nil
+}
+
+// LinkEntry links the way the filer does, with its own update and create.
+func (s *hardLinkFiler) LinkEntry(ctx context.Context, r *filer_pb.LinkEntryRequest) (*filer_pb.LinkEntryResponse, error) {
+	s.mu.Lock()
+	s.links++
+	taken := s.resolve(r.NewName) != nil
+	s.mu.Unlock()
+	if taken {
+		return &filer_pb.LinkEntryResponse{Created: &filer_pb.CreateEntryResponse{Error: "EEXIST: " + r.NewName, ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}}, nil
+	}
+	for range maxLinkSourceUpdates {
+		stored := s.stored(r.OldName)
+		if stored == nil {
+			return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+		}
+		inode := stored.Attributes.Inode
+		if inode == 0 {
+			inode = util.NewFullPath(r.OldDirectory, r.OldName).AsInode(stored.Attributes.Crtime)
+		}
+		if stored.IsDirectory || inode != r.Inode {
+			return nil, status.Error(codes.FailedPrecondition, "another file")
+		}
+		linked := proto.Clone(stored).(*filer_pb.Entry)
+		if len(linked.HardLinkId) == 0 {
+			linked.HardLinkId, linked.HardLinkCounter, linked.Attributes.Inode = filer.NewHardLinkId(), 1, inode
+		}
+		now := time.Now()
+		linked.Attributes.Ctime, linked.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+		source, err := s.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.OldDirectory, Entry: linked,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}}}})
+		if status.Code(err) == codes.FailedPrecondition || status.Code(err) == codes.NotFound {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		name := s.resolve(r.OldName)
+		s.mu.Unlock()
+		name.Name, name.HardLinkCounter = r.NewName, name.HardLinkCounter+1
+		created, err := s.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: r.NewDirectory, Entry: name, OExcl: true})
+		if err != nil {
+			return nil, err
+		}
+		if s.loseLinkAnswer {
+			s.loseLinkAnswer = false
+			return nil, status.Error(codes.Unavailable, "connection lost")
+		}
+		return &filer_pb.LinkEntryResponse{Source: source, Created: created}, nil
+	}
+	return nil, status.Error(codes.Aborted, "the file keeps changing")
 }
 
 func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
@@ -244,6 +322,10 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 		s.unlinkBlob(record.HardLinkId)
 	}
 	s.stamp++
+	if s.loseDeleteAnswer {
+		s.loseDeleteAnswer = false
+		return nil, status.Error(codes.Unavailable, "connection lost")
+	}
 	if s.noDeleteEvents {
 		return &filer_pb.DeleteEntryResponse{}, nil
 	}
@@ -313,6 +395,15 @@ func failSurvivorReads(fake *hardLinkFiler, fail bool) {
 
 func linkHandleChunk(key uint64, offset int64) *filer_pb.FileChunk {
 	return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: key, Cookie: 1}, Offset: offset, Size: 100, ModifiedTsNs: int64(key)}
+}
+
+// writeUnstored leaves the handle with one more chunk and not flushed.
+func writeUnstored(fh *FileHandle) {
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata.Store(true)
 }
 
 // openLinkTestFile stores "/tmp" as the filer holds a flushed file and opens
@@ -1162,7 +1253,7 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 				if got := fh.FullPath(); got != util.FullPath("/"+kept) {
 					t.Fatalf("the handle is at %s, want /%s", got, kept)
 				}
-				if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != util.FullPath("/"+kept) {
+				if saved := fh.lastKnownPath(); saved != util.FullPath("/"+kept) {
 					t.Fatalf("without the table the handle would publish to %s, want /%s", saved, kept)
 				}
 				if got := wfs.readAuth.paths[linkHandleChunk(1, 0).GetFileIdString()]; got != util.FullPath("/"+kept) {

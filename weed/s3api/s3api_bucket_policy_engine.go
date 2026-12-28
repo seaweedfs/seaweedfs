@@ -129,6 +129,11 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		return false, false, fmt.Errorf("action cannot be empty")
 	}
 
+	// Most buckets have no policy, and need none of what is gathered below.
+	if !bpe.engine.HasPolicyForBucket(bucket) {
+		return false, false, nil
+	}
+
 	if principal == "*" && bpe.restrictsPublicPolicy(bucket) {
 		return false, true, nil
 	}
@@ -149,7 +154,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		Resource:     resource,
 		Principal:    principal,
 		ObjectEntry:  objectEntry,
-		ObjectUnread: objectEntry == nil && object != "" && object != "/" && policy_engine.IsExistingObjectTagAction(s3Action),
+		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",

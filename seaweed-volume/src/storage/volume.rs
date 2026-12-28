@@ -4788,7 +4788,7 @@ impl Volume {
         Ok(size)
     }
 
-    fn check_deletable(&self) -> Result<(), VolumeError> {
+    pub fn check_deletable(&self) -> Result<(), VolumeError> {
         if self.is_closed() {
             // A detached handle has no index; without this check the tombstone
             // would silently no-op as Ok(0) while the needle lives on the

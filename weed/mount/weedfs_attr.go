@@ -163,6 +163,14 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	// Deferred ahead of the unlock of the node so it runs after it: the save of
+	// the directory's times may wait for a rename that waits for the node.
+	var flushed *FileHandle
+	defer func() {
+		if flushed != nil {
+			flushed.awaitDirSaved()
+		}
+	}()
 	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK || entry == nil {
@@ -264,7 +272,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
-		fh.awaitDirSaved()
+		flushed = fh
 	}
 	// A failure from here on can come after the reply's attributes were
 	// recorded: the kernel never gets them and keeps the ones it has. Those
@@ -289,7 +297,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			defer func() {
 				if _, ok := input.GetSize(); ok && code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
 					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name, &cut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
-					fh.awaitDirSaved()
+					flushed = fh
 				}
 			}()
 		}

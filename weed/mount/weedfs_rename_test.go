@@ -133,6 +133,7 @@ func TestRenameOverTargetLeavesOldInodeStale(t *testing.T) {
 	oldTargetInode := inodeToPath.Lookup(targetPath, 1, false, false, 0, true)
 
 	wfs := &WFS{
+		option:      &Option{},
 		metaCache:   mc,
 		inodeToPath: inodeToPath,
 		fhMap:       NewFileHandleToInode(),

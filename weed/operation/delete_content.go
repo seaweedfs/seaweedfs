@@ -51,6 +51,22 @@ func DeleteFileIds(masterFn GetMasterFn, usePublicUrl bool, grpcDialOption grpc.
 
 // fsync asks each volume server to make the deletes durable before answering.
 func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.DialOption, fileIds []string, fsync bool, lookupFunc func(vid []string) (map[string]*LookupResult, error)) []*volume_server_pb.DeleteResult {
+	return deleteFileIds(ctx, grpcDialOption, fileIds, false, fsync, lookupFunc)
+}
+
+// DeleteFileIdsWithCookies leaves a needle that has one of the file ids with
+// another cookie, and answers IsOtherCookie for it.
+func DeleteFileIdsWithCookies(ctx context.Context, grpcDialOption grpc.DialOption, fileIds []string, lookupFunc func(vid []string) (map[string]*LookupResult, error)) []*volume_server_pb.DeleteResult {
+	return deleteFileIds(ctx, grpcDialOption, fileIds, true, false, lookupFunc)
+}
+
+// IsOtherCookie reports whether a volume server has another needle with the
+// file id, and left it.
+func IsOtherCookie(result *volume_server_pb.DeleteResult) bool {
+	return result.Status == http.StatusBadRequest && strings.Contains(result.Error, "Cookie does not match")
+}
+
+func deleteFileIds(ctx context.Context, grpcDialOption grpc.DialOption, fileIds []string, includeCookie bool, fsync bool, lookupFunc func(vid []string) (map[string]*LookupResult, error)) []*volume_server_pb.DeleteResult {
 
 	var ret []*volume_server_pb.DeleteResult
 
@@ -139,7 +155,7 @@ func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.Di
 		go func(server pb.ServerAddress, fidList []string) {
 			defer wg.Done()
 
-			resultChan <- DeleteFileIdsAtOneVolumeServer(ctx, server, grpcDialOption, fidList, false, fsync)
+			resultChan <- DeleteFileIdsAtOneVolumeServer(ctx, server, grpcDialOption, fidList, includeCookie, fsync)
 
 		}(server, fidList)
 	}

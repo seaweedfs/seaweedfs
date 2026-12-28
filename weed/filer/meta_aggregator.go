@@ -103,8 +103,10 @@ type MetaAggregator struct {
 	// waitingReleaseAt, or is not set when that is 0.
 	waitingReleaseAt    int64
 	waitingReleaseTimer *time.Timer
-	peerWatermarksLock  sync.Mutex
-	peerWg              sync.WaitGroup
+	// superseded is what the filers that DropDeadPeer dropped may still bring.
+	superseded         map[pb.ServerAddress]supersededEvents
+	peerWatermarksLock sync.Mutex
+	peerWg             sync.WaitGroup
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe
 	// start without a live peer.
 	peerSubscribeLoop func(f *Filer, self, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{})
@@ -145,6 +147,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 		peerFlushWatermarks: make(map[pb.ServerAddress]int64),
 		peerRemovedAtNs:     make(map[pb.ServerAddress]int64),
 		peerResumeTsNs:      make(map[pb.ServerAddress]int64),
+		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
@@ -943,6 +946,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	*/
 
 	var maybeReplicateMetadataChange func(*filer_pb.SubscribeMetadataResponse, int64) error
+	var saveIdleOffset func()
 	lastPersistTime := time.Now()
 	lastTsNs := startFrom
 	// replayFloorTsNs is the earliest event this session gave up replaying.
@@ -1017,16 +1021,31 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		if lastTsNs > startFrom {
 			ma.noteNewPeerStart(lastTsNs)
 		}
-		defer func(prevTsNs int64) {
+		savedTsNs := lastTsNs
+		defer func() {
 			saveTsNs := persistableTsNs(lastTsNs)
-			if saveTsNs != prevTsNs && lastTsNs != lastPersistTime.UnixNano() {
+			if saveTsNs != savedTsNs && lastTsNs != lastPersistTime.UnixNano() {
 				if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err == nil {
 					glog.V(0).Infof("last sync time with %s at %v (%d)", peer, time.Unix(0, saveTsNs), saveTsNs)
 				} else {
 					glog.Errorf("failed to save last sync time with %s at %v (%d)", peer, time.Unix(0, saveTsNs), saveTsNs)
 				}
 			}
-		}(lastTsNs)
+		}()
+		var idleSaveFailedAt time.Time
+		saveIdleOffset = func() {
+			saveTsNs := persistableTsNs(lastTsNs)
+			if saveTsNs == savedTsNs || time.Since(idleSaveFailedAt) < time.Second {
+				return
+			}
+			if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err != nil {
+				idleSaveFailedAt = time.Now()
+				glog.V(0).Infof("failed to update offset for %v: %v", peer, err)
+				return
+			}
+			savedTsNs = saveTsNs
+			lastPersistTime = time.Now()
+		}
 
 		glog.V(0).Infof("follow peer: %v, last %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
 		var counter int64
@@ -1048,6 +1067,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			counter++
 			if lastPersistTime.Add(time.Minute).Before(time.Now()) {
 				if err := ma.updateOffset(f, peer, peerSignature, persistableTsNs(peerTsNs)); err == nil {
+					savedTsNs = persistableTsNs(peerTsNs)
 					if peerTsNs < time.Now().Add(-2*time.Minute).UnixNano() {
 						glog.V(0).Infof("sync with %s progressed to: %v %0.2f/sec", peer, time.Unix(0, peerTsNs), float64(counter)/60.0)
 					} else if !synced {
@@ -1079,6 +1099,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			event.MutationTsNs = peerTsNs
 		}
 		f.notePeerWrites(event)
+		if ma.isSuperseded(peer, event) {
+			return nil
+		}
 		tsNs, err := ma.addPeerEvent(event, data)
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
@@ -1110,10 +1133,11 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			return NewChunkStreamReaderFromLookup(ctx, lookupFn, chunks), nil
 		}
 
+		sinceNs := lastTsNs
 		stream, err := client.SubscribeLocalMetadata(ma.filer.peerSubscriptionContext(ctx), &filer_pb.SubscribeMetadataRequest{
 			ClientName:                   "filer:" + string(self),
 			PathPrefix:                   "/",
-			SinceNs:                      lastTsNs,
+			SinceNs:                      sinceNs,
 			ClientId:                     ma.filer.UniqueFilerId,
 			ClientEpoch:                  int64(atomic.LoadInt32(&ma.filer.UniqueFilerEpoch)),
 			ClientSupportsBatching:       true,
@@ -1137,6 +1161,11 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			default:
 			}
 			peerTsNs := event.TsNs
+			// A read from the peer's memory starts with the event at sinceNs,
+			// which was applied before sinceNs was saved.
+			if peerTsNs <= sinceNs {
+				return nil
+			}
 			if err := processEventFn(event); err != nil {
 				glog.V(0).Infof("SubscribeLocalMetadata process %s -> %s ts_ns=%d: %v", filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event), event.TsNs, err)
 				return fmt.Errorf("process %s -> %s ts_ns=%d: %w", filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event), event.TsNs, err)
@@ -1212,10 +1241,13 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// Idle heartbeat: a delivery claim. It advances the watermark and
 			// the re-add resume point (see peerResumeStartFrom) but not
 			// lastTsNs, so this loop's own reconnect still resumes from the
-			// last real event.
+			// last real event, whose position is saved now.
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
 				clock.claim(resp.TsNs, time.Now())
+				if saveIdleOffset != nil {
+					saveIdleOffset()
+				}
 			}
 			if resp.FlushedTsNs > 0 {
 				ma.advancePeerFlushWatermark(peer, resp.FlushedTsNs)
@@ -1318,6 +1350,9 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 // An applied entry keeps the sender's commit time on its stamp so a later
 // peer replay orders against it rather than the entry's mtime.
 func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs int64) error {
+	if dir, _ := entry.DirAndName(); f.bucketLogHas(util.FullPath(dir), peerTsNs) {
+		return nil
+	}
 	unlock := f.lockReplayPaths(entry.FullPath, "")
 	defer unlock()
 	localTsNs, err := f.localCommitTsNs(ctx, entry.FullPath)

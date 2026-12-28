@@ -146,7 +146,7 @@ func TestCatalogPortsServeS3TLS(t *testing.T) {
 				t.Fatal("Lance catalog did not bind")
 			}
 			s3opt.lanceServer = s3opt.newLanceServer(s3ApiServer)
-			lanceS := s3opt.startLanceServer(lanceListener, lanceLocalListener, tlsConfig)
+			lanceS := s3opt.startLanceServer(s3ApiServer, lanceListener, lanceLocalListener, tlsConfig)
 			defer lanceS.Close()
 
 			get := func(scheme string, port int, certs []tls.Certificate) (*http.Response, error) {

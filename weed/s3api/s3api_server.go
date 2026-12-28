@@ -795,8 +795,7 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 	// An Allow on the tags may have let the request in, and the object changed
 	// since: what is left is what the identity itself may do.
 	tagAllowAdmitted := !bucketPolicyAllows && s3a.policyEngine != nil &&
-		s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) &&
-		policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object))
+		s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow)
 	if !tagAllowAdmitted && !policy_engine.ObjectTagUseNoted(r.Context()) {
 		return errCode
 	}

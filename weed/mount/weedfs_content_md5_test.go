@@ -184,7 +184,7 @@ func TestTruncateClearsMd5(t *testing.T) {
 			t.Cleanup(fh.dirtyPages.Destroy)
 
 			if tc.oTrunc {
-				require.Equal(t, fuse.OK, wfs.truncateEntry(context.Background(), path, proto.Clone(current).(*filer_pb.Entry)))
+				require.Equal(t, fuse.OK, wfs.truncateEntry(context.Background(), path, proto.Clone(current).(*filer_pb.Entry), fh))
 			} else {
 				in := &fuse.SetAttrIn{}
 				in.NodeId, in.Valid, in.Size = 42, fuse.FATTR_SIZE, tc.size

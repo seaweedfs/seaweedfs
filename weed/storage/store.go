@@ -1145,6 +1145,8 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
 	}
+	prevReadOnlyByCheck := v.readOnlyByCheck
+	v.readOnlyByCheck = false
 	if canDelete && !persist && v.noWriteOrDelete {
 		// a transient canDelete mark (the master's quarantine) must not
 		// relax a strict freeze, such as an encode's, that it raced
@@ -1169,6 +1171,7 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 			if !errors.As(err, &ndErr) {
 				v.noWriteOrDelete = prevNoWriteOrDelete
 				v.noWriteCanDelete = prevNoWriteCanDelete
+				v.readOnlyByCheck = prevReadOnlyByCheck
 			}
 			v.noWriteLock.Unlock()
 			return fmt.Errorf("volume %d persist read-only: %w", i, err)
@@ -1234,6 +1237,7 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 		// survive a crash.
 		persistErr = fmt.Errorf("volume %d persist writable: %w", i, persistErr)
 	}
+	v.readOnlyByCheck = false
 	v.noWriteLock.Unlock()
 	// Clear the EIO streak and the sticky quarantine flag so the next
 	// CollectHeartbeat can announce the volume again. If the disk is

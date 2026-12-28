@@ -13,8 +13,11 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestBuildTaggingString_ShouldStripTagPrefix(t *testing.T) {
@@ -57,9 +60,11 @@ func TestBuildTaggingString_ShouldURLEncodeValues(t *testing.T) {
 // so the SDK is satisfied without making a real network call.
 type capturePutRoundTripper struct {
 	uploadReq *http.Request
+	requests  []string
 }
 
 func (c *capturePutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.requests = append(c.requests, req.Method+" "+req.URL.Path)
 	if req.Method == http.MethodPut {
 		c.uploadReq = req.Clone(req.Context())
 	}
@@ -151,6 +156,76 @@ func TestS3SinkCreateEntrySendsConfiguredAcl(t *testing.T) {
 	}
 }
 
+func TestS3SinkCreateEntrySendsStoredHeaders(t *testing.T) {
+	sent := map[string]string{
+		"Cache-Control":       "max-age=60",
+		"Content-Disposition": `attachment; filename="a.css"`,
+		"Content-Encoding":    "gzip",
+		"Content-Language":    "de",
+		"Expires":             "Wed, 21 Oct 2026 07:28:00 GMT",
+	}
+	for name, tc := range map[string]struct {
+		stored map[string]string
+		want   map[string]string
+	}{
+		"stored headers": {stored: sent, want: sent},
+		"none stored":    {},
+		"one too long": {
+			stored: map[string]string{"Content-Encoding": "gzip", "Content-Disposition": strings.Repeat("x", remote_storage.MaxMetadataSize-30)},
+			want:   map[string]string{"Content-Encoding": "gzip"},
+		},
+		"unusable": {stored: map[string]string{"Content-Disposition": "a\r\nb", "Expires": "tomorrow"}},
+		"not printable ASCII": {
+			stored: map[string]string{"Content-Disposition": `attachment; filename="résumé.pdf"`, "Content-Language": "de"},
+			want:   map[string]string{"Content-Language": "de"},
+		},
+		"aws-chunked kept by an old upload": {
+			stored: map[string]string{"Content-Encoding": "gzip, aws-chunked"},
+			want:   map[string]string{"Content-Encoding": "gzip"},
+		},
+		"only aws-chunked": {stored: map[string]string{"Content-Encoding": "aws-chunked"}},
+		"Cache-Control a SeaweedFS PutObject refuses": {
+			stored: map[string]string{"Cache-Control": "max-age=soon", "Content-Language": "de"},
+			want:   map[string]string{"Content-Language": "de"},
+		},
+		"Expires without the Cache-Control that was left out": {
+			stored: map[string]string{"Cache-Control": "no-store, max-age=soon", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+		},
+		"legacy-cased keys": {
+			stored: map[string]string{"cache-control": "max-age=60", "content-language": "de", "expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+			want:   map[string]string{"Cache-Control": "max-age=60", "Content-Language": "de", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+		},
+		"canonical key wins over a legacy-cased one": {
+			stored: map[string]string{"Content-Language": "de", "content-language": "fr"},
+			want:   map[string]string{"Content-Language": "de"},
+		},
+		"Expires without the legacy-cased Cache-Control that was left out": {
+			stored: map[string]string{"cache-control": "no-store, max-age=soon", "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+		},
+		"Expires over the limit": {
+			stored: map[string]string{"Content-Encoding": strings.Repeat("x", remote_storage.MaxMetadataSize-len("Content-Encoding")-20), "Expires": "Wed, 21 Oct 2026 07:28:00 GMT"},
+			want:   map[string]string{"Content-Encoding": strings.Repeat("x", remote_storage.MaxMetadataSize-len("Content-Encoding")-20)},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink, rt := newCapturingS3Sink(t)
+			entry := &filer_pb.Entry{
+				Attributes: &filer_pb.FuseAttributes{},
+				Content:    []byte("data"),
+				Extended:   map[string][]byte{},
+			}
+			for k, v := range tc.stored {
+				entry.Extended[k] = []byte(v)
+			}
+			require.NoError(t, sink.CreateEntry("/dir/a.css", entry, nil))
+			require.NotNil(t, rt.uploadReq, "uploader should have issued a PUT")
+			for header := range sent {
+				require.Equal(t, tc.want[header], rt.uploadReq.Header.Get(header), header)
+			}
+		})
+	}
+}
+
 func TestBuildTaggingString_EmptyWhenNoTags(t *testing.T) {
 	extended := map[string][]byte{
 		"Content-Encoding":             []byte("gzip"),
@@ -234,7 +309,7 @@ func TestS3SinkCreateEntrySkipsOversizedMetadata(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000},
 		Content:    []byte("data"),
 		Extended: map[string][]byte{
-			"X-Amz-Meta-Big": []byte(strings.Repeat("x", maxMetadataSize)),
+			"X-Amz-Meta-Big": []byte(strings.Repeat("x", remote_storage.MaxMetadataSize)),
 			s3_constants.AmzObjectTaggingPrefix + "env": []byte("prod"),
 		},
 	}
@@ -243,32 +318,10 @@ func TestS3SinkCreateEntrySkipsOversizedMetadata(t *testing.T) {
 	require.Equal(t, "", rt.uploadReq.Header.Get("X-Amz-Meta-Mtime"))
 	require.Equal(t, "env=prod", rt.uploadReq.Header.Get("X-Amz-Tagging"))
 
-	entry.Extended["X-Amz-Meta-Big"] = []byte(strings.Repeat("x", maxMetadataSize-len("big")-len("mtime")-len("1700000000")))
+	entry.Extended["X-Amz-Meta-Big"] = []byte(strings.Repeat("x", remote_storage.MaxMetadataSize-len("big")-len("mtime")-len("1700000000")))
 	require.NoError(t, sink.CreateEntry("/dir/fits.bin", entry, nil))
 	require.Equal(t, string(entry.Extended["X-Amz-Meta-Big"]), rt.uploadReq.Header.Get("X-Amz-Meta-Big"))
 	require.Equal(t, "1700000000", rt.uploadReq.Header.Get("X-Amz-Meta-Mtime"))
-}
-
-func TestToMetadataSkipsInvalidHeaderNames(t *testing.T) {
-	metadata := toMetadata(map[string][]byte{
-		"X-Amz-Meta-Good":     []byte("yes"),
-		"X-Amz-Meta-bad key":  []byte("space"),
-		"X-Amz-Meta-bad\nkey": []byte("newline"),
-	})
-	require.Len(t, metadata, 1)
-	require.Equal(t, "yes", *metadata["good"])
-}
-
-func TestToMetadataPrefersCanonicalKeyOnCaseCollision(t *testing.T) {
-	for i := 0; i < 20; i++ {
-		metadata := toMetadata(map[string][]byte{
-			"x-amz-meta-project": []byte("legacy"),
-			"X-Amz-Meta-Project": []byte("canonical"),
-			"X-Amz-Meta-project": []byte("mixed"),
-		})
-		require.Len(t, metadata, 1)
-		require.Equal(t, "canonical", *metadata["project"])
-	}
 }
 
 func TestS3SinkCreateEntryForwardsOnlyMd5DigestsAsContentMd5(t *testing.T) {
@@ -288,5 +341,70 @@ func TestS3SinkCreateEntryForwardsOnlyMd5DigestsAsContentMd5(t *testing.T) {
 		} else {
 			require.NotEqual(t, forwarded, rt.uploadReq.Header.Get("Content-Md5"), "a sha256 digest must not go out as Content-MD5")
 		}
+	}
+}
+
+func TestS3SinkObjectsHeldByFolders(t *testing.T) {
+	folder := func(mime, content string, extended ...string) *filer_pb.Entry {
+		entry := &filer_pb.Entry{
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{Mime: mime},
+			Content:     []byte(content),
+			Extended:    map[string][]byte{},
+		}
+		for _, k := range extended {
+			entry.Extended[k] = []byte("true")
+		}
+		return entry
+	}
+	marker := folder(s3_constants.FolderMimeType, "marker")           // the key "dir/a/"
+	under := folder("", "object", s3_constants.SeaweedFSPrefixObject) // "dir/a", with "dir/a/b" beside it
+	plain := folder("", "")
+	touched := func(entry *filer_pb.Entry) *filer_pb.Entry {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.Attributes.Mtime++
+		return entry
+	}
+
+	remoteAt := func(etag string) *filer_pb.Entry {
+		entry := folder("", "object", s3_constants.SeaweedFSPrefixObject)
+		entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: etag, RemoteSize: 6}
+		return entry
+	}
+	create := func(entry *filer_pb.Entry) func(*S3Sink) error {
+		return func(s *S3Sink) error { return s.CreateEntry("/dir/a", entry, nil) }
+	}
+	remove := func(entry *filer_pb.Entry) func(*S3Sink) error {
+		return func(s *S3Sink) error { return sink.DeleteEntryVersion(s, "/dir/a", entry, 0, true, false, nil) }
+	}
+	update := func(old, new *filer_pb.Entry) func(*S3Sink) error {
+		return func(s *S3Sink) error {
+			_, err := s.UpdateEntry("/dir/a", old, "/dir", new, true, nil)
+			return err
+		}
+	}
+	for name, tc := range map[string]struct {
+		do   func(*S3Sink) error
+		want []string
+	}{
+		"folder object":                  {create(marker), []string{"PUT /bucket/dir/a/"}},
+		"object with keys under it":      {create(under), []string{"PUT /bucket/dir/a"}},
+		"plain folder":                   {create(plain), nil},
+		"delete folder object":           {remove(marker), []string{"DELETE /bucket/dir/a/"}},
+		"delete object with keys under":  {remove(under), []string{"DELETE /bucket/dir/a"}},
+		"delete plain folder":            {remove(plain), nil},
+		"folder object removed":          {update(marker, plain), []string{"DELETE /bucket/dir/a/"}},
+		"object removed beside its keys": {update(under, plain), []string{"DELETE /bucket/dir/a"}},
+		"folder object rewritten":        {update(marker, folder(s3_constants.FolderMimeType, "rewritten")), []string{"PUT /bucket/dir/a/"}},
+		"folder object becomes \"a\"":    {update(marker, under), []string{"PUT /bucket/dir/a", "DELETE /bucket/dir/a/"}},
+		"folder object times saved":      {update(marker, touched(marker)), nil},
+		"object beside its keys touched": {update(under, touched(under)), nil},
+		"remote object replaced":         {update(remoteAt("old"), remoteAt("new")), []string{"PUT /bucket/dir/a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, rt := newCapturingS3Sink(t)
+			require.NoError(t, tc.do(s))
+			require.Equal(t, tc.want, rt.requests)
+		})
 	}
 }

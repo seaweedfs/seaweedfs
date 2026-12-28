@@ -1,10 +1,11 @@
 package S3Sink
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
-	"mime"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
@@ -21,15 +22,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"golang.org/x/net/http/httpguts"
 )
-
-// maxMetadataSize is the S3 limit on user metadata, counted over keys and values.
-const maxMetadataSize = 2 * 1024
 
 const uploadPartSize = 8 * 1024 * 1024
 
@@ -164,10 +162,29 @@ func (s3sink *S3Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks b
 
 }
 
-func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
-	key = cleanKey(key)
+// DeleteEntryVersion deletes the object the removed entry held.
+func (s3sink *S3Sink) DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error {
+	if key = objectKey(key, oldEntry); key == "" {
+		return nil
+	}
+	return s3sink.DeleteEntry(key, false, deleteIncludeChunks, signatures)
+}
 
-	if entry.IsDirectory {
+// objectKey is the key of the object an entry holds. A folder holds "dir/" (a
+// folder object), "dir" (an object with other keys under it), or nothing, for
+// which the key is empty.
+func objectKey(key string, entry *filer_pb.Entry) string {
+	switch {
+	case !entry.IsDirectory, entry.IsPrefixObject():
+		return key
+	case entry.GetAttributes().GetMime() != "":
+		return key + "/"
+	}
+	return ""
+}
+
+func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
+	if key = objectKey(cleanKey(key), entry); key == "" {
 		return nil
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
@@ -217,14 +234,20 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
-	metadata := toMetadata(entry.Extended)
+	headers := remote_storage.StoredObjectHeaders(entry)
+	uploadInput.ContentEncoding = headers.ContentEncoding
+	uploadInput.CacheControl = headers.CacheControl
+	uploadInput.Expires = headers.Expires
+	uploadInput.ContentLanguage = headers.ContentLanguage
+	uploadInput.ContentDisposition = headers.ContentDisposition
+	metadata := remote_storage.ToMetadata(entry.Extended)
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
 	}
-	if size := metadataSize(metadata); size <= maxMetadataSize {
+	if size := remote_storage.MetadataSize(metadata); size <= remote_storage.MaxMetadataSize {
 		uploadInput.Metadata = metadata
 	} else {
-		glog.Warningf("[%s] %s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", s3sink.bucket, key, size, maxMetadataSize)
+		glog.Warningf("[%s] %s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", s3sink.bucket, key, size, remote_storage.MaxMetadataSize)
 	}
 	if entry.Attributes.Mime != "" {
 		uploadInput.ContentType = aws.String(entry.Attributes.Mime)
@@ -273,7 +296,29 @@ func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileC
 
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
-	return true, s3sink.CreateEntry(key, newEntry, signatures)
+	// a mount saves a folder's times while files under it change
+	if !newEntry.IsDirectory || !sameObject(oldEntry, newEntry) {
+		if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
+			return true, err
+		}
+	}
+	// a folder can lose its object and stay a folder
+	if old := objectKey(key, oldEntry); old != "" && old != objectKey(key, newEntry) {
+		return true, s3sink.DeleteEntry(old, false, deleteIncludeChunks, signatures)
+	}
+	return true, nil
+}
+
+// sameObject reports whether two entries hold the same object: the same data,
+// remote object, content type, digest and extended attributes, whatever their times.
+func sameObject(a, b *filer_pb.Entry) bool {
+	if (a.RemoteEntry == nil) != (b.RemoteEntry == nil) || a.RemoteEntry != nil && !filer.SameRemoteObject(a.RemoteEntry, b.RemoteEntry) {
+		return false
+	}
+	return filer.IsSameData(a, b) &&
+		a.GetAttributes().GetMime() == b.GetAttributes().GetMime() &&
+		bytes.Equal(a.GetAttributes().GetMd5(), b.GetAttributes().GetMd5()) &&
+		maps.EqualFunc(a.Extended, b.Extended, bytes.Equal)
 }
 
 func cleanKey(key string) string {
@@ -296,38 +341,4 @@ func buildTaggingString(extended map[string][]byte) string {
 		}
 	}
 	return tagValues.Encode()
-}
-
-// toMetadata maps the X-Amz-Meta- attributes, matched case-insensitively for
-// entries written before the S3 gateway canonicalized them, to S3 user metadata.
-// Of keys that differ only in case the lowest wins, so X-Amz-Meta-Foo beats the
-// legacy x-amz-meta-foo. Values that are not printable ASCII are RFC 2047
-// encoded, which S3 decodes.
-func toMetadata(extended map[string][]byte) map[string]*string {
-	prefix := s3_constants.AmzUserMetaPrefix
-	metadata := make(map[string]*string)
-	sourceKeys := make(map[string]string)
-	for k, v := range extended {
-		if len(k) <= len(prefix) || !strings.EqualFold(k[:len(prefix)], prefix) {
-			continue
-		}
-		if !httpguts.ValidHeaderFieldName(k) {
-			glog.Warningf("skip metadata %q: not a valid header name", k)
-			continue
-		}
-		name := strings.ToLower(k[len(prefix):])
-		if seen, found := sourceKeys[name]; found && seen < k {
-			continue
-		}
-		sourceKeys[name] = k
-		metadata[name] = aws.String(mime.QEncoding.Encode("utf-8", string(v)))
-	}
-	return metadata
-}
-
-func metadataSize(metadata map[string]*string) (size int) {
-	for k, v := range metadata {
-		size += len(k) + len(*v)
-	}
-	return size
 }

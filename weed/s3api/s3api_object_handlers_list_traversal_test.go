@@ -201,7 +201,7 @@ func testReadAheadMatchesSerialWalk(t *testing.T, tree map[string][]*filer_pb.En
 		client = &slowFilerClient{testFilerClient: &testFilerClient{entriesByDir: tree}, delay: time.Millisecond}
 		cursor = &ListingCursor{maxKeys: maxKeys}
 		if readAhead {
-			cursor.prefetch = newListPrefetcher(context.Background(), client, maxKeys)
+			cursor.prefetch = newListPrefetcher(context.Background(), client, maxKeys, listWalkDescends)
 			defer cursor.prefetch.close()
 		}
 		nextMarker, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/test", bucket: "test"}, cursor, func(dir string, entry *filer_pb.Entry) {
@@ -259,7 +259,7 @@ func TestRecursiveListingReadsAheadInsideAFolder(t *testing.T) {
 	client := &slowFolderClient{testFilerClient: &testFilerClient{entriesByDir: filerTreeOf("/buckets/test", keys, nil)}, slow: "/buckets/test/d00"}
 	s3a := &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}}
 	cursor := &ListingCursor{maxKeys: 200}
-	cursor.prefetch = newListPrefetcher(context.Background(), client, cursor.maxKeys)
+	cursor.prefetch = newListPrefetcher(context.Background(), client, cursor.maxKeys, listWalkDescends)
 	var seen []string
 	_, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/test", bucket: "test"}, cursor, func(dir string, entry *filer_pb.Entry) {
 		seen = append(seen, strings.TrimPrefix(dir+"/"+entry.Name, "/buckets/test/"))
@@ -358,7 +358,7 @@ func TestRecursiveListingDoesNotWaitForStalledListings(t *testing.T) {
 		done := make(chan []string)
 		go func() {
 			cursor := &ListingCursor{maxKeys: maxKeys}
-			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys)
+			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys, listWalkDescends)
 			got := listedNames(t, client, listDirectoryRequest{dir: "/buckets/test", bucket: "test"}, cursor)
 			cursor.prefetch.close()
 			done <- got
@@ -414,7 +414,7 @@ func TestRecursiveListingStreamErrors(t *testing.T) {
 	walk := func(client *failingFilerClient, readAhead bool) (seen []string, err error) {
 		cursor := &ListingCursor{maxKeys: 1000}
 		if readAhead {
-			cursor.prefetch = newListPrefetcher(context.Background(), client, cursor.maxKeys)
+			cursor.prefetch = newListPrefetcher(context.Background(), client, cursor.maxKeys, listWalkDescends)
 			defer cursor.prefetch.close()
 		}
 		_, err = s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/test", bucket: "test"}, cursor, func(dir string, entry *filer_pb.Entry) {

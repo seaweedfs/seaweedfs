@@ -14,12 +14,20 @@ import (
 )
 
 type mockFilerOps struct {
+	bucketOwner   func(util.FullPath) (pb.ServerAddress, bool)
 	countFn       func(path util.FullPath) (int, error)
 	deleteFn      func(path util.FullPath) error
 	attrsFn       func(path util.FullPath) (map[string][]byte, error)
 	isDirKeyObjFn func(path util.FullPath) (bool, error)
 	ensureDirFn   func(path util.FullPath, attrs DirectoryAttributes) error
 	dirAttrsFn    func(path util.FullPath) (DirectoryAttributes, error)
+}
+
+func (m *mockFilerOps) BucketOwner(path util.FullPath) (pb.ServerAddress, bool) {
+	if m.bucketOwner == nil {
+		return "", false
+	}
+	return m.bucketOwner(path)
 }
 
 func (m *mockFilerOps) EnsureDirectoryEntry(_ context.Context, p util.FullPath, attrs DirectoryAttributes) error {
@@ -1626,4 +1634,18 @@ func TestEmptyFolderCleaner_restoreIfWrittenTo(t *testing.T) {
 			t.Fatal("a folder whose re-check failed must stay under observation")
 		}
 	})
+}
+
+func TestOwnsFolderOnlyWithTheBucketLease(t *testing.T) {
+	leased := true
+	cleaner := &EmptyFolderCleaner{lockRing: lock_manager.NewLockRing(0), host: "f1", filer: &mockFilerOps{
+		bucketOwner: func(util.FullPath) (pb.ServerAddress, bool) { return "f1", leased },
+	}}
+	if !cleaner.ownsFolder("/buckets/b/dir") {
+		t.Error("the owner does not clean its bucket")
+	}
+	leased = false
+	if cleaner.ownsFolder("/buckets/b/dir") {
+		t.Error("cleans a bucket without its lease")
+	}
 }

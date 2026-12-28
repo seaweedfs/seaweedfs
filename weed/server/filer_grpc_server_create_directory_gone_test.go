@@ -148,12 +148,13 @@ func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
 }
 
 // The filer says so, and whether every filer does. A mount that cannot tell
-// which of them takes its create asks for the check while one is older. While
+// which of them takes its create asks for the check while one is older, and
+// sends no RENAME_NOREPLACE, which that one takes for a plain rename. While
 // one does not run a directory's rename again that collided with another write,
 // it saves the directory's times at once: another mount may rename there.
 func TestFilerAdvertisesWhatEveryFilerDoes(t *testing.T) {
 	const self, peer = pb.ServerAddress("self:8888.18888"), pb.ServerAddress("peer:8888.18888")
-	for _, capability := range []string{filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameRunsAgain} {
+	for _, capability := range []string{filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameRunsAgain} {
 		for _, tc := range []struct {
 			name  string
 			peers func(ma *filer.MetaAggregator)
@@ -166,7 +167,7 @@ func TestFilerAdvertisesWhatEveryFilerDoes(t *testing.T) {
 			}, true},
 			{"an older peer", func(ma *filer.MetaAggregator) {
 				ma.TrackPeerForTesting(peer)
-				ma.NotePeerStoreForTesting(peer, true, filer_pb.CapabilityRenameNoReplace)
+				ma.NotePeerStoreForTesting(peer, true, filer_pb.CapabilityAppendConditions)
 			}, false},
 			{"a peer not yet connected", func(ma *filer.MetaAggregator) { ma.TrackPeerForTesting(peer) }, false},
 		} {
