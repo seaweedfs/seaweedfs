@@ -1,0 +1,264 @@
+package filer_sync
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	leveldb "github.com/seaweedfs/seaweedfs/weed/filer/leveldb2"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+const leveldb3Toml = "[leveldb3]\nenabled = true\ndir = \"%s/filerldb3\"\n"
+
+// seedOldFile stores a file as filers did before entries had an inode number.
+func seedOldFile(t *testing.T, clusterDir, path string, created time.Time) {
+	store := &leveldb.LevelDB2Store{}
+	viper := util.GetViper()
+	viper.Set("seed.dir", clusterDir+"/filerldb2")
+	if err := store.Initialize(viper, "seed."); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	entry := &filer.Entry{FullPath: util.FullPath(path), Attr: filer.Attr{Mtime: created, Crtime: created, Mode: 0644, FileSize: 3}, Content: []byte("old")}
+	if err := store.InsertEntry(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shownInode(entry *filer_pb.Entry, path string) uint64 {
+	dir, _ := util.FullPath(path).DirAndName()
+	return filer.FromPbEntry(dir, entry).ShownInode()
+}
+
+func startSync(t *testing.T, a, b *cluster, aPath, bPath string, oneWay bool, more ...string) (stop func()) {
+	return startWeed(t, "sync", append([]string{"filer.sync", "-a=" + a.filer, "-b=" + b.filer, "-a.path=" + aPath, "-b.path=" + bPath, fmt.Sprintf("-isActivePassive=%v", oneWay)}, more...)...)
+}
+
+func TestHardLinksAndInodes(t *testing.T) {
+	for _, store := range []string{"leveldb2", "leveldb3"} {
+		for _, oneWay := range []bool{true, false} {
+			for _, dirs := range [][2]string{{"/buckets/data", "/buckets/data"}, {"/buckets/data", "/buckets/copy"}, {"/data", "/copy"}} {
+				t.Run(fmt.Sprintf("%s/oneWay=%v/%s to %s", store, oneWay, dirs[0], dirs[1]), func(t *testing.T) {
+					t.Parallel()
+					testHardLinksAndInodes(t, store, oneWay, dirs[0], dirs[1])
+				})
+			}
+		}
+	}
+}
+
+func testHardLinksAndInodes(t *testing.T, store string, oneWay bool, aPath, bPath string) {
+	aDir, bDir := t.TempDir(), t.TempDir()
+	created := time.Unix(1600000000, 0)
+	aStore, bStore := "", ""
+	if store == "leveldb3" {
+		aStore, bStore = fmt.Sprintf(leveldb3Toml, aDir), fmt.Sprintf(leveldb3Toml, bDir)
+	} else {
+		seedOldFile(t, aDir, aPath+"/old", created)
+		seedOldFile(t, bDir, bPath+"/old", created)
+	}
+	a, b := startCluster(t, "a", aDir, aStore), startCluster(t, "b", bDir, bStore)
+	startSync(t, a, b, aPath, bPath, oneWay)
+
+	t.Run("numbers", func(t *testing.T) {
+		a, b := a.in(t), b.in(t)
+		a.must(a.put(aPath+"/plain", "one"))
+		b.waitContent("one", bPath+"/plain")
+		from, err := a.entry(aPath + "/plain")
+		a.must(err)
+		to, err := b.entry(bPath + "/plain")
+		b.must(err)
+		if same := from.Attributes.Inode == to.Attributes.Inode; to.Attributes.Inode == 0 || same != (aPath == bPath) {
+			t.Errorf("inode %d arrived as %d", from.Attributes.Inode, to.Attributes.Inode)
+		}
+		a.write(aPath+"/plain", "two")
+		b.waitContent("two", bPath+"/plain")
+		if again, err := b.entry(bPath + "/plain"); err != nil || again.Attributes.Inode != to.Attributes.Inode {
+			t.Errorf("a write changed inode %d to %d, %v", to.Attributes.Inode, again.GetAttributes().GetInode(), err)
+		}
+	})
+
+	if store == "leveldb2" {
+		t.Run("old file", func(t *testing.T) {
+			a, b := a.in(t), b.in(t)
+			before, err := b.entry(bPath + "/old")
+			b.must(err)
+			shown := shownInode(before, bPath+"/old")
+			if before.Attributes.Inode != 0 || shown == 0 {
+				t.Fatalf("seeded with inode %d, shown as %d", before.Attributes.Inode, shown)
+			}
+			a.write(aPath+"/old", "new")
+			b.waitContent("new", bPath+"/old")
+			after, err := b.entry(bPath + "/old")
+			b.must(err)
+			if got := shownInode(after, bPath+"/old"); got != shown {
+				t.Errorf("a write on the other side changed the inode from %d to %d", shown, got)
+			}
+		})
+	}
+
+	t.Run("links", func(t *testing.T) {
+		a, b := a.in(t), b.in(t)
+		a.must(a.put(aPath+"/f1", "one"))
+		b.waitContent("one", bPath+"/f1")
+		a.link(aPath+"/f1", aPath+"/f2", filer.NewHardLinkId())
+		a.link(aPath+"/f2", aPath+"/sub/f3", nil)
+		id := b.waitLinked("one", bPath+"/f1", bPath+"/f2", bPath+"/sub/f3")
+
+		a.write(aPath+"/f1", "two") // sends an event for this name only
+		b.waitLinked("two", bPath+"/f1", bPath+"/f2", bPath+"/sub/f3")
+		a.remove(aPath + "/f1")
+		b.waitGone(bPath + "/f1")
+		b.waitLinked("two", bPath+"/f2", bPath+"/sub/f3")
+
+		a.must(a.put(aPath+"/other", "other"))
+		b.waitContent("other", bPath+"/other")
+		a.rename(aPath+"/other", aPath+"/f2") // ln -f, or a save that replaces the file
+		b.waitGone(bPath + "/other")
+		b.waitContent("other", bPath+"/f2")
+		b.waitLinked("two", bPath+"/sub/f3")
+
+		a.remove(aPath + "/sub/f3")
+		b.waitGone(bPath + "/sub/f3")
+		b.waitContent("other", bPath+"/f2")
+		b.eventually("the record goes with the last name", func() error {
+			resp, err := b.client.KvGet(context.Background(), &filer_pb.KvGetRequest{Key: id})
+			if err == nil && len(resp.Value) > 0 {
+				err = fmt.Errorf("%d bytes left", len(resp.Value))
+			}
+			return err
+		})
+	})
+
+	t.Run("many links at once", func(t *testing.T) {
+		a, b := a.in(t), b.in(t)
+		a.must(a.put(aPath+"/many/0", "many"))
+		id := filer.NewHardLinkId()
+		names := []string{bPath + "/many/0"}
+		for i := 1; i < 30; i++ {
+			a.link(aPath+"/many/0", fmt.Sprintf("%s/many/%d", aPath, i), id)
+			names = append(names, fmt.Sprintf("%s/many/%d", bPath, i))
+		}
+		a.write(aPath+"/many/7", "changed")
+		b.waitLinked("changed", names...)
+	})
+
+	if oneWay {
+		return
+	}
+	t.Run("both sides change a linked file", func(t *testing.T) {
+		a, b := a.in(t), b.in(t)
+		a.must(a.put(aPath+"/g1", "one"))
+		a.link(aPath+"/g1", aPath+"/g2", filer.NewHardLinkId())
+		b.waitLinked("one", bPath+"/g1", bPath+"/g2")
+		before, err := a.entry(aPath + "/g1")
+		a.must(err)
+
+		b.write(bPath+"/g2", "from b")
+		a.waitLinked("from b", aPath+"/g1", aPath+"/g2")
+		b.link(bPath+"/g2", bPath+"/g3", nil)
+		a.waitLinked("from b", aPath+"/g1", aPath+"/g2", aPath+"/g3")
+		a.write(aPath+"/g3", "from a")
+		b.waitLinked("from a", bPath+"/g1", bPath+"/g2", bPath+"/g3")
+		b.remove(bPath + "/g1")
+		a.waitGone(aPath + "/g1")
+		a.waitLinked("from a", aPath+"/g2", aPath+"/g3")
+		b.waitLinked("from a", bPath+"/g2", bPath+"/g3")
+		after, err := a.entry(aPath + "/g2")
+		a.must(err)
+		if before.Attributes.Inode != after.Attributes.Inode || string(before.HardLinkId) != string(after.HardLinkId) {
+			t.Errorf("inode %d link %x became %d and %x", before.Attributes.Inode, before.HardLinkId, after.Attributes.Inode, after.HardLinkId)
+		}
+	})
+}
+
+// Two copies of a directory on one cluster are two sets of files.
+func TestTwoCopiesDoNotShareLinks(t *testing.T) {
+	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
+	a.must(a.put("/data/f1", "one"))
+	a.link("/data/f1", "/data/f2", filer.NewHardLinkId())
+	startSync(t, a, b, "/data", "/copy1", true)
+	startSync(t, a, b, "/data", "/copy2", true)
+	startSync(t, a, a, "/data", "/copy", true)
+	first := b.waitLinked("one", "/copy1/f1", "/copy1/f2")
+	second := b.waitLinked("one", "/copy2/f1", "/copy2/f2")
+	if string(first) == string(second) {
+		t.Errorf("both copies are one file: %x", first)
+	}
+	a.waitLinked("one", "/data/f1", "/data/f2")
+	b.write("/copy1/f1", "changed in one copy")
+	b.waitLinked("one", "/copy2/f1", "/copy2/f2")
+}
+
+// A sync that starts late finds names gone that the events before wrote through.
+func TestLateSyncAndReplay(t *testing.T) {
+	for _, bPath := range []string{"/data", "/copy"} {
+		t.Run(bPath, func(t *testing.T) {
+			t.Parallel()
+			a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
+			a.must(a.put("/data/f1", "one"))
+			a.link("/data/f1", "/data/f2", filer.NewHardLinkId())
+			a.link("/data/f1", "/data/f3", nil)
+			stop := startSync(t, a, b, "/data", bPath, false)
+			b.waitLinked("one", bPath+"/f1", bPath+"/f2", bPath+"/f3")
+			a.must(a.put("/data/h1", "one"))
+			b.waitContent("one", bPath+"/h1")
+			stop()
+
+			a.link("/data/h1", "/data/h2", filer.NewHardLinkId())
+			b.write(bPath+"/h1", "newer")
+			a.write("/data/f1", "two")
+			a.remove("/data/f1")
+			a.must(a.put("/data/g1", "gone"))
+			a.link("/data/g1", "/data/g2", filer.NewHardLinkId())
+			a.write("/data/g1", "kept")
+			a.remove("/data/g1")
+			a.must(a.put("/data/g1", "another file"))
+			stop = startSync(t, a, b, "/data", bPath, false)
+			b.waitContent("another file", bPath+"/g1")
+			id := b.waitLinked("two", bPath+"/f2", bPath+"/f3")
+			b.waitLinked("kept", bPath+"/g2")
+			a.waitLinked("newer", "/data/h1", "/data/h2")
+			b.waitLinked("newer", bPath+"/h1", bPath+"/h2")
+			before, err := b.entry(bPath + "/f2")
+			b.must(err)
+			stop()
+
+			a.must(a.put("/data/last", "last"))
+			startSync(t, a, b, "/data", bPath, false, "-a.fromTsMs=1", "-b.fromTsMs=1")
+			b.waitContent("last", bPath+"/last")
+			time.Sleep(5 * time.Second) // chunks nothing holds are deleted later
+			if again := b.waitLinked("two", bPath+"/f2", bPath+"/f3"); string(again) != string(id) {
+				t.Errorf("a replay changed link %x to %x", id, again)
+			}
+			if after, err := b.entry(bPath + "/f2"); err != nil || after.Attributes.Inode != before.Attributes.Inode {
+				t.Errorf("a replay changed inode %d to %d, %v", before.Attributes.Inode, after.GetAttributes().GetInode(), err)
+			}
+			b.waitLinked("kept", bPath+"/g2")
+			b.waitContent("another file", bPath+"/g1")
+			b.waitGone(bPath + "/f1")
+			a.waitLinked("two", "/data/f2", "/data/f3")
+			a.waitLinked("kept", "/data/g2")
+		})
+	}
+}
+
+// leveldb3 keeps the links of a bucket in the bucket: a name in another one
+// arrives as a file of its own, and does not hold up the sync.
+func TestLinkAcrossBuckets(t *testing.T) {
+	a := startCluster(t, "a", t.TempDir(), "")
+	bDir := t.TempDir()
+	b := startCluster(t, "b", bDir, fmt.Sprintf(leveldb3Toml, bDir))
+	a.must(a.put("/buckets/first/f1", "one"))
+	a.link("/buckets/first/f1", "/buckets/second/f2", filer.NewHardLinkId())
+	startSync(t, a, b, "/buckets", "/buckets", true)
+	b.waitContent("one", "/buckets/first/f1", "/buckets/second/f2")
+	a.write("/buckets/first/f1", "two")
+	a.write("/buckets/second/f2", "three")
+	b.waitContent("two", "/buckets/first/f1")
+	b.waitContent("three", "/buckets/second/f2")
+}
