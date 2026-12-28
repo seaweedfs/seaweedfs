@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -99,7 +100,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
-	effects, err := fs.runRenameTransaction(ctx, oldParent.Child(req.OldName), newParent.Child(req.NewName), func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(ctx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
@@ -221,7 +222,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		afterCommitCtx = filer.WithHeldLock(afterCommitCtx, lockName)
 	}
 	var held *renameResponseBuffer
-	effects, err := fs.runRenameTransaction(afterCommitCtx, oldParent.Child(req.OldName), newParent.Child(req.NewName), func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held = nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
@@ -276,14 +277,15 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		// transaction the writes show as they are made, and so do the
 		// responses.
 		responses := stream
-		if fs.transactionCoversMove(ctx, oldEntry, oldParent.Child(req.OldName), newParent.Child(req.NewName)) {
+		covered := fs.transactionCoversMove(ctx, oldEntry, oldParent.Child(req.OldName), newParent.Child(req.NewName))
+		if covered || fs.dropsOldNameLate(ctx, oldParent.Child(req.OldName)) {
 			held = &renameResponseBuffer{SeaweedFiler_StreamRenameEntryServer: stream}
 			responses = held
 		}
 		if moveErr := fs.moveEntry(ctx, responses, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
 			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
 		}
-		return held != nil && retryableRename(oldEntry, effects), nil
+		return covered && retryableRename(oldEntry, effects), nil
 	})
 	if err != nil {
 		return lockRefusalStatus(err)
@@ -339,21 +341,7 @@ type renameEffects struct {
 // file being renamed, say. While attempt reports that nothing it did has left
 // the transaction, it runs again in a new one, which reads that write and
 // moves it along instead of failing the rename.
-//
-// A move that writes to a path-specific store runs in no transaction: that
-// store drops the old name at once, and the new one would wait for the commit.
-func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath, newPath util.FullPath, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
-	if !fs.filer.DefaultStoreHolds(oldPath) || !fs.filer.DefaultStoreHolds(newPath) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		effects := &renameEffects{}
-		if _, err := attempt(context.WithoutCancel(ctx), effects); err != nil {
-			releaseMetadataEventStamps(fs.filer, effects.metadataEvents)
-			return nil, err
-		}
-		return effects, nil
-	}
+func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
 	for n := 1; ; n++ {
 		txCtx, err := fs.filer.BeginTransaction(ctx)
 		if err != nil {
@@ -368,6 +356,7 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath, newPat
 		}
 		commitErr := fs.filer.CommitTransaction(txCtx)
 		if commitErr == nil {
+			fs.dropMovedNames(context.WithoutCancel(ctx), effects.metadataEvents)
 			return effects, nil
 		}
 		releaseMetadataEventStamps(fs.filer, effects.metadataEvents)
@@ -379,6 +368,40 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath, newPat
 		}
 		glog.V(0).Infof("rename %s: running it again (%d of %d) after a concurrent write: %v", oldPath, n+1, renameAttempts, commitErr)
 		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
+	}
+}
+
+// dropsOldNameLate reports whether the transaction in ctx could still be
+// refused once oldPath is gone: a path-specific store that holds it, or
+// something below it, deletes at once.
+func (fs *FilerServer) dropsOldNameLate(ctx context.Context, oldPath util.FullPath) bool {
+	return fs.filer.TransactionCovers(ctx) && !fs.filer.DefaultStoreHolds(oldPath)
+}
+
+// dropMovedNames deletes the old names a rename left for after its commit
+// (dropsOldNameLate), what is in a directory before the directory. A name that
+// cannot be deleted stays next to the new one.
+func (fs *FilerServer) dropMovedNames(ctx context.Context, events []metadataEvent) {
+	ctx = filer.WithSuppressedMetadataEvents(context.WithValue(ctx, "OP", "MV"))
+	for _, event := range slices.Backward(events) {
+		if !event.dropOldName {
+			continue
+		}
+		deleteCtx := ctx
+		if event.keepOldRemote {
+			deleteCtx = filer.WithKeepRemoteObject(ctx)
+		}
+		for n := 1; ; n++ {
+			err := fs.filer.DeleteEntryMetaAndData(deleteCtx, event.oldEntry.FullPath, false, false, false, false, nil, time.Time{})
+			if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+				break
+			}
+			if n == renameAttempts {
+				glog.ErrorfCtx(ctx, "%s was renamed to %s and is still there: %v", event.oldEntry.FullPath, event.newEntry.FullPath, err)
+				break
+			}
+			time.Sleep(time.Duration(n) * 10 * time.Millisecond)
+		}
 	}
 }
 
@@ -545,6 +568,8 @@ type metadataEvent struct {
 	// The new entry's parents were looked up inside the transaction only
 	// (ensureParentsAfterCommit).
 	checkParents bool
+	// The old name is deleted once the rename has committed (dropMovedNames).
+	dropOldName, keepOldRemote bool
 }
 
 // releaseMetadataEventStamps drops the commit stamps queued events would
@@ -984,14 +1009,17 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	}
 
 	// delete old entry
-	ctx = context.WithValue(ctx, "OP", "MV")
-	deleteCtx := filer.WithSuppressedMetadataEvents(ctx)
-	if keepOldRemote {
-		deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
-	}
-	deleteErr := fs.filer.DeleteEntryMetaAndData(deleteCtx, oldPath, false, false, false, false, signatures, time.Time{})
-	if deleteErr != nil {
-		return deleteErr
+	if fs.dropsOldNameLate(ctx, oldPath) {
+		(*metadataEvents)[selfEvent].dropOldName, (*metadataEvents)[selfEvent].keepOldRemote = true, keepOldRemote
+	} else {
+		ctx = context.WithValue(ctx, "OP", "MV")
+		deleteCtx := filer.WithSuppressedMetadataEvents(ctx)
+		if keepOldRemote {
+			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
+		}
+		if deleteErr := fs.filer.DeleteEntryMetaAndData(deleteCtx, oldPath, false, false, false, false, signatures, time.Time{}); deleteErr != nil {
+			return deleteErr
+		}
 	}
 	if stream != nil {
 		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
