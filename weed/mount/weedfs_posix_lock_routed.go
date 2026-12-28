@@ -134,23 +134,6 @@ func (wfs *WFS) posixRangeFromLkIn(in *fuse.LkIn) posixlock.Range {
 	}
 }
 
-// posixLockContext derives a context from the FUSE cancel channel so an
-// interrupted lock syscall aborts its in-flight RPC. The caller must call the
-// returned func to release the watcher goroutine.
-func posixLockContext(cancel <-chan struct{}) (context.Context, context.CancelFunc) {
-	ctx, cancelFn := context.WithCancel(context.Background())
-	if cancel != nil {
-		go func() {
-			select {
-			case <-cancel:
-				cancelFn()
-			case <-ctx.Done():
-			}
-		}()
-	}
-	return ctx, cancelFn
-}
-
 func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.PosixLockOp, lk posixlock.Range) (*filer_pb.PosixLockResponse, error) {
 	var resp *filer_pb.PosixLockResponse
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -168,17 +151,26 @@ func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.Posix
 	return resp, err
 }
 
+// posixLockCallStatus answers a failed lock call: EINTR once its request was
+// interrupted and given up on, else EIO.
+func posixLockCallStatus(ctx context.Context) fuse.Status {
+	if ctx.Err() != nil {
+		return fuse.EINTR
+	}
+	return fuse.EIO
+}
+
 func (wfs *WFS) routedGetLk(cancel <-chan struct{}, in *fuse.LkIn, out *fuse.LkOut) fuse.Status {
 	key, ok := wfs.posixLockKeyForInode(in.NodeId)
 	if !ok {
 		return fuse.EINVAL
 	}
-	ctx, done := posixLockContext(cancel)
+	ctx, done := ctxFromCancel(cancel)
 	defer done()
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_GET_LK, wfs.posixRangeFromLkIn(in))
 	if err != nil {
 		glog.Warningf("routed GetLk %s: %v", key, err)
-		return fuse.EIO
+		return posixLockCallStatus(ctx)
 	}
 	if resp.GetHasConflict() {
 		c := resp.GetConflict()
@@ -199,12 +191,12 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	if lk.Type == posixlock.Unlock {
 		return wfs.routedUnlock(key, lk)
 	}
-	ctx, done := posixLockContext(cancel)
+	ctx, done := ctxFromCancel(cancel)
 	defer done()
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
 	if err != nil {
 		glog.Warningf("routed SetLk %s: %v", key, err)
-		return fuse.EIO
+		return posixLockCallStatus(ctx)
 	}
 	if !resp.GetGranted() {
 		return fuse.EAGAIN
@@ -222,7 +214,9 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 	if lk.Type == posixlock.Unlock {
 		return wfs.routedUnlock(key, lk)
 	}
-	ctx, done := posixLockContext(cancel)
+	// The wait ends at once when it is interrupted, but not in the middle of a
+	// call: the filer may grant a lock then that nobody holds.
+	ctx, done := ctxFromCancel(cancel)
 	defer done()
 	wfs.routedLockWaiters.Add(1)
 	defer wfs.routedLockWaiters.Add(-1)
@@ -279,7 +273,12 @@ func posixPollAcquire(cancel <-chan struct{}, try func() (bool, error)) fuse.Sta
 		}
 		granted, err := try()
 		if err != nil {
-			return fuse.EIO
+			select {
+			case <-cancel:
+				return fuse.EINTR
+			default:
+				return fuse.EIO
+			}
 		}
 		if granted {
 			return fuse.OK

@@ -302,12 +302,19 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// A "dir/" key names the marker kept on the directory's own entry; a copy
 	// onto itself updates that marker in place.
 	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, srcVersioningState, dstBucket, dstObject) {
-		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, replaceMeta, replaceTagging, requestsEncryption, t)
+		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, replaceMeta, replaceTagging, requestsEncryption, t)
 		return
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 	entry = prefixObjectSource(entry, srcObject)
+	// In a versioned bucket a copy of "dir/" onto itself keeps to the object path.
+	sameDestination := srcBucket == dstBucket && srcObject == dstObject
+	if (srcVersionId == "" || srcVersionId == "null") && !(sameDestination && srcVersioningState != "") {
+		if marker, markerErr := s3a.directoryMarkerSource(srcBucket, srcObject); marker != nil || markerErr != nil {
+			entry, err = marker, markerErr
+		}
+	}
 	if errCode := s3a.copySourceErrorCode(srcBucket, srcObject, srcVersionId, entry, err); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -320,14 +327,14 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	// A "dir/" key is kept as the directory's own entry, which holds a marker's
-	// inline body but not an object's data: a copy onto one came out an empty
-	// directory, and the chunks copied for it were left unreferenced.
-	if strings.HasSuffix(dstObject, "/") {
+	// inline body but not an object's data: only what fits a marker is copied
+	// onto one.
+	if strings.HasSuffix(dstObject, "/") && (sameDestination || inReservedDirectory(strings.Trim(dstObject, "/")) ||
+		entry.IsInRemoteOnly() || filer.FileSize(entry) > maxDirectoryMarkerContentSize) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
 		return
 	}
 
-	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
 	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored.
@@ -614,6 +621,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	if errCode := s3a.applyCopyObjectLockHeaders(r, dstBucket, dstObject, dstMeta); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	if strings.HasSuffix(dstObject, "/") {
+		dstMime := resolveDestinationMime(r.Header, entry.GetAttributes().GetMime(), replaceMeta)
+		setCopySourceVersionId(w, copySourceVersionId)
+		s3a.copyToDirectoryMarker(w, r, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
 		return
 	}
 
@@ -1754,6 +1768,25 @@ func (s3a *S3ApiServer) copyChunks(ctx context.Context, entry *filer_pb.Entry, d
 	})
 }
 
+// keepChunkPrecedence makes dstChunks, the copies of srcChunks in the same
+// order, resolve overlaps the way the source does. Reads resolve them by
+// ModifiedTsNs, and the copies were stamped as they were made, in any order.
+// They keep times of now, by which volume.fsck spares a chunk that no entry
+// holds yet.
+func keepChunkPrecedence(dstChunks, srcChunks []*filer_pb.FileChunk) {
+	order := make([]int, len(dstChunks))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(srcChunks[a].ModifiedTsNs, srcChunks[b].ModifiedTsNs)
+	})
+	now := time.Now().UnixNano()
+	for rank, i := range order {
+		dstChunks[i].ModifiedTsNs = now + int64(rank)
+	}
+}
+
 // copySingleChunk copies a single chunk from source to destination, preserving
 // the source's SSE tagging (the same-key copy fast path reuses the source
 // ciphertext as-is, so the destination chunk must keep the source's SSE_C /
@@ -2004,23 +2037,8 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 		return nil, nil, err
 	}
 
-	// Reads resolve overlapping chunks by ModifiedTsNs, and the concurrent
-	// copies stamped arbitrary finish times: rank the destination chunks by
-	// the source's timestamps so the part resolves overlaps the way the
-	// source did (and the way copiedRangeMd5 hashed it).
-	if len(dstChunks) > 1 {
-		order := make([]int, len(dstChunks))
-		for i := range order {
-			order[i] = i
-		}
-		slices.SortStableFunc(order, func(a, b int) int {
-			return cmp.Compare(originalChunks[a].ModifiedTsNs, originalChunks[b].ModifiedTsNs)
-		})
-		now := time.Now().UnixNano()
-		for rank, i := range order {
-			dstChunks[i].ModifiedTsNs = now + int64(rank)
-		}
-	}
+	// The part resolves overlaps the way copiedRangeMd5 hashed them.
+	keepChunkPrecedence(dstChunks, originalChunks)
 
 	if partMd5Ch != nil {
 		if res := <-partMd5Ch; res.err != nil {

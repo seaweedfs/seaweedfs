@@ -106,6 +106,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	seaweedFileSystem := buildSeaweedFileSystem(option, fileSystemParams{
 		dir:              dir,
 		mountRoot:        mountRoot,
+		bucketRootPath:   bucketRootPath,
 		filerAddresses:   filerAddresses,
 		grpcDialOption:   grpcDialOption,
 		cipher:           cipher,

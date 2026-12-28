@@ -58,6 +58,7 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		if err != nil {
 			return err
 		}
+		reportCompletedCutStep(ctx) // read and hashed: one step of the cut, equal or not
 		work := cutObservation(ctx)
 		if work != nil {
 			work.compared.Add(1)

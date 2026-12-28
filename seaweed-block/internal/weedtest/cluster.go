@@ -37,12 +37,15 @@ const host = "127.0.0.1"
 // cluster's directory ("" for none), and Ready, which reports whether the
 // started cluster serves (nil: its filer's gRPC port listens). Volumes, when
 // set, replaces the one volume server with one per element, each in its
-// data center and rack with its own -max.
+// data center and rack with its own -max. MasterMetrics serves the master's
+// metrics page (Cluster.MasterMetrics).
 type Options struct {
 	SizeMB, Max int
 	Security    string
 	Ready       func(filerGRPC string) error
 	Volumes     []Volume
+
+	MasterMetrics bool
 }
 
 // Volume is one volume server of a cluster with a topology.
@@ -59,8 +62,11 @@ type Cluster struct {
 	// VolumeURLs are the volume servers' host:port, in Options.Volumes
 	// order (one element without a topology).
 	VolumeURLs []string
-	procs      []*proc
-	volumes    []*proc
+	// MasterMetrics is the URL of the master's metrics page ("" unless
+	// Options.MasterMetrics asked for it).
+	MasterMetrics string
+	procs         []*proc
+	volumes       []*proc
 }
 
 type proc struct {
@@ -121,7 +127,13 @@ func startOnce(t testing.TB, weed, dir string, o Options) (*Cluster, error) {
 	used := map[int]bool{}
 	mp := PickPair(t, used, "master")
 	c.Master = fmt.Sprintf("%s:%d", host, mp)
-	m := c.start(t, weed, "master", "master", "-ip="+host, fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), fmt.Sprintf("-volumeSizeLimitMB=%d", o.SizeMB), "-defaultReplication=000")
+	margs := []string{"master", "-ip=" + host, fmt.Sprintf("-port=%d", mp), "-mdir=" + filepath.Join(dir, "m"), fmt.Sprintf("-volumeSizeLimitMB=%d", o.SizeMB), "-defaultReplication=000"}
+	if o.MasterMetrics {
+		p := PickPair(t, used, "metrics")
+		margs = append(margs, "-metricsIp="+host, fmt.Sprintf("-metricsPort=%d", p))
+		c.MasterMetrics = fmt.Sprintf("http://%s:%d/metrics", host, p)
+	}
+	m := c.start(t, weed, "master", margs...)
 	if err := c.listening(m, c.Master, 20*time.Second); err != nil {
 		return c, err
 	}

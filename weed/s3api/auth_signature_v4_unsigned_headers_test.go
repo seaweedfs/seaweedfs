@@ -12,10 +12,20 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
-func TestVectorSearchModeRequiresSignatureCoverage(t *testing.T) {
+func TestSeaweedFSHeadersRequireSignatureCoverage(t *testing.T) {
+	for header, request := range map[string]struct{ method, path, value string }{
+		s3_constants.SeaweedFSVectorSearchMode: {http.MethodPost, "/QueryVectors", "indexed-only"},
+		s3_constants.SeaweedFSExtract:          {http.MethodPut, "/bucket/dir/a.zip", "zip"},
+	} {
+		t.Run(header, func(t *testing.T) {
+			testHeaderRequiresSignatureCoverage(t, header, request.value, request.method, "http://127.0.0.1:9000"+request.path)
+		})
+	}
+}
+
+func testHeaderRequiresSignatureCoverage(t *testing.T, header, value, method, url string) {
 	const accessKey = "AKIAIOSFODNN7EXAMPLE"
 	const secretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	const header = s3_constants.SeaweedFSVectorSearchMode
 	for _, tc := range []struct {
 		name              string
 		presigned, signed bool
@@ -27,13 +37,13 @@ func TestVectorSearchModeRequiresSignatureCoverage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			iam := newTestIAM()
-			req, err := newTestRequest(http.MethodPost, "http://127.0.0.1:9000/QueryVectors", 0, nil)
+			req, err := newTestRequest(method, url, 0, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			signedHeaders := []string{"host"}
 			if tc.signed {
-				req.Header.Set(header, "indexed-only")
+				req.Header.Set(header, value)
 				signedHeaders = append(signedHeaders, header)
 			}
 			if tc.presigned {
@@ -49,9 +59,9 @@ func TestVectorSearchModeRequiresSignatureCoverage(t *testing.T) {
 				t.Fatalf("expected valid signature, got %v", got)
 			}
 			if !tc.signed {
-				req.Header.Set(header, "indexed-only")
+				req.Header.Set(header, value)
 				if _, got := iam.reqSignatureV4Verify(req); got != s3err.ErrSignatureDoesNotMatch {
-					t.Fatalf("expected unsigned search mode to be rejected, got %v", got)
+					t.Fatalf("expected the unsigned header to be rejected, got %v", got)
 				}
 			}
 		})

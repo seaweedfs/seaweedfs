@@ -40,6 +40,10 @@ func toRecordValue(recordType *schema_pb.RecordType, levels *ParquetLevels, valu
 		if err != nil {
 			return nil, 0, err
 		}
+		// a NULL column is a null, not the column type's zero
+		if _, scalar := field.Type.Kind.(*schema_pb.Type_ScalarType); scalar && endValueIndex > valueIndex && values[valueIndex].IsNull() {
+			fieldValue = &schema_pb.Value{}
+		}
 		valueIndex = endValueIndex
 		recordValue.Fields[field.Name] = fieldValue
 	}

@@ -95,6 +95,11 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldEntryPath, oldEntry); wormEnforced {
 		return fuse.EPERM
 	}
+	// The link would keep its data in the source bucket's collection, which
+	// deleting that bucket drops.
+	if wfs.inDifferentBuckets(util.FullPath(oldParentPath), newParentPath) {
+		return fuse.Status(syscall.EXDEV)
+	}
 
 	// If the source is already a hard link, serialize on its HardLinkId
 	// so concurrent Link/Unlink operations on different siblings cannot
@@ -539,8 +544,9 @@ func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer
 // whose answer was lost may have stored the name: its retry is then refused
 // over that very name, or no attempt answers at all. A name that holds the
 // link id is returned, in filer ids, with its log position; known reports
-// whether the filer showed what the name holds. A refusal that leaves the
-// name as it was needs no read.
+// whether the filer showed that the name does not hold it, now or later: a
+// free name may still get it from a send that has not been answered. A refusal
+// that leaves the name as it was needs no read.
 //
 // A name that holds the link id is a name of this file, and this create's
 // own only if one of its sends may have stored it: answerLost says a send
@@ -551,10 +557,9 @@ func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer
 // two cannot be told apart; the link then succeeds on both, and the count
 // errs high, which keeps the data.
 func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error, answerLost bool) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
-	if len(hardLinkId) == 0 || (!errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !isRetryableFilerError(createErr)) {
-		return nil, 0, 0, true
-	}
-	if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !answerLost {
+	answerLost = answerLost || createUnanswered(createErr)
+	refused := errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) || !isRetryableFilerError(createErr)
+	if len(hardLinkId) == 0 || refused && !answerLost {
 		return nil, 0, 0, true
 	}
 	// Not the request's context: an interrupted link still has to learn
@@ -564,7 +569,10 @@ func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr erro
 		glog.V(0).Infof("link %s: read back: %v", path, err)
 		return nil, 0, 0, false
 	}
-	if entry == nil || !bytes.Equal(entry.GetHardLinkId(), hardLinkId) {
+	if entry == nil {
+		return nil, 0, 0, !answerLost
+	}
+	if !bytes.Equal(entry.GetHardLinkId(), hardLinkId) {
 		return nil, 0, 0, true
 	}
 	return entry, tsNs, signature, true
