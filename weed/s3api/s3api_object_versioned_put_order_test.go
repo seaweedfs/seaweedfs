@@ -135,11 +135,33 @@ func TestVersionedRoutedPutAfterConcurrentDeleteBecomesLatest(t *testing.T) {
 	if code != s3err.ErrNone {
 		t.Fatalf("PUT = %v", code)
 	}
-	if filerImpl.txnCount != 1 {
-		t.Fatalf("PUT should route one transaction, got %d", filerImpl.txnCount)
+	if filerImpl.txnCount != 2 {
+		t.Fatalf("the PUT took %d transactions, want 2: the marker refuses the first", filerImpl.txnCount)
 	}
 	if got := latestVersionId(filerImpl); got != versionId {
 		t.Fatalf("latest version = %q, want the returned version %q (delete marker %q)", got, versionId, markerId)
+	}
+}
+
+// Without another write in between, the entry that tells the format of the
+// version id is also the one the commit is checked against.
+func TestVersionedRoutedPutLooksUpTheVersionsOnce(t *testing.T) {
+	for _, object := range []string{"k", "new"} {
+		filerImpl, s3a := newVersionedPutFiler(t)
+		routeToOwner(s3a)
+		lookups := 0
+		filerImpl.beforeLookup = func(key string) {
+			if key == "/buckets/b/"+object+".versions" {
+				lookups++
+			}
+		}
+		r := httptest.NewRequest(http.MethodPut, "/b/"+object, strings.NewReader("new"))
+		if _, _, code, _ := s3a.putVersionedObject(r, "b", object, r.Body, ""); code != s3err.ErrNone {
+			t.Fatalf("PUT %s = %v", object, code)
+		}
+		if lookups != 1 || filerImpl.txnCount != 1 {
+			t.Errorf("PUT %s took %d lookups and %d transactions, want one of each", object, lookups, filerImpl.txnCount)
+		}
 	}
 }
 

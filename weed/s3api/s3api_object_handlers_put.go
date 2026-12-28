@@ -487,13 +487,14 @@ type putFinalize struct {
 	// version orders after every write committed during its upload or lock
 	// wait. It renames entry and returns the new write path.
 	newVersion func(entry *filer_pb.Entry) string
-	// latestGuard reads the .versions entry before the id is minted and
-	// returns the condition the routed version PUT carries on it: a version
-	// committed in between may order after the new id, so the PUT re-mints.
+	// latestGuard returns the condition the routed version PUT carries on
+	// the .versions entry read before the id is minted: a version committed
+	// in between may order after the new id, so the PUT re-mints.
 	latestGuard func() (string, *filer_pb.WriteCondition)
 }
 
-const maxLatestGuardAttempts = 3
+// maxLatestGuardAttempts counts the one with the entry read before the upload.
+const maxLatestGuardAttempts = 4
 
 const (
 	// defaultUploadChunkSizeMB applies when the filer reports no -maxMB.
@@ -2648,7 +2649,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	normalizedObject := removeDuplicateSlashes(object)
 
 	// Check if .versions directory exists to determine format
-	useInvertedFormat, err := s3a.getVersionIdFormat(bucket, normalizedObject)
+	useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(bucket, normalizedObject)
 	if err != nil {
 		glog.Errorf("putVersionedObject: %v", err)
 		return "", "", s3err.ErrInternalError, SSEResponseMetadata{}
@@ -2714,7 +2715,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	// directly — versioned objects sit on regular volumes and the
 	// lifecycle worker handles their expiration.
 	etag, errCode, sseMetadata = s3a.putToFiler(r, versionFilePath, body, bucket, normalizedObject, 1, 0,
-		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat), true, "")
+		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
 	if errCode != s3err.ErrNone {
 		glog.Errorf("putVersionedObject: failed to upload version: %v", errCode)
 		return "", "", errCode, SSEResponseMetadata{}

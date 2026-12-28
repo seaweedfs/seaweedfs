@@ -578,21 +578,29 @@ func ownerRefusedNonEmpty(resp *filer_pb.ObjectTransactionResponse) bool {
 // on the routed path RECOMPUTE_LATEST rides in the version file's PUT transaction,
 // committing atomically under the object's per-path lock; off the ring
 // updateLatestVersionInDirectory does it under the object write lock.
-func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *string, useInvertedFormat bool) *putFinalize {
+// versionsEntry is the .versions entry as read before the upload, nil for none.
+func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *string, useInvertedFormat bool, versionsEntry *filer_pb.Entry) *putFinalize {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	readAgain := false
 	return &putFinalize{
 		lockKey: s3a.toFilerPath(bucket, object),
 		mutations: func() []*filer_pb.ObjectMutation {
 			return []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
 		},
 		latestGuard: func() (string, *filer_pb.WriteCondition) {
-			versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
-			if err != nil && !isObjectEntryMiss(err) {
-				return "", nil
+			// The entry read before the upload mostly still holds. If not, the
+			// commit is refused and asks again.
+			if readAgain {
+				var err error
+				versionsEntry, err = s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
+				if err != nil && !isObjectEntryMiss(err) {
+					return "", nil
+				}
+				if err != nil {
+					versionsEntry = nil
+				}
 			}
-			if err != nil {
-				versionsEntry = nil
-			}
+			readAgain = true
 			return versionsPath, &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
 				ExpectedEntry: versionsEntry,
