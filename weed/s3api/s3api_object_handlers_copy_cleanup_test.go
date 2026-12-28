@@ -331,6 +331,9 @@ func TestCopyObjectCommitsOnTheWriteOwner(t *testing.T) {
 	const dst = "/buckets/" + keepAliveDst + "/" + keepAliveObject
 	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
 		for _, raced := range []bool{false, true} {
+			if raced && versioning == s3_constants.VersioningSuspended {
+				continue // the condition is checked before the commit only
+			}
 			t.Run(fmt.Sprintf("versioning=%q raced=%t", versioning, raced), func(t *testing.T) {
 				f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}}
 				s3a, _, copied := copyLeakServer(t, f)
@@ -434,6 +437,9 @@ func TestCopyObjectRollbackRestoresTheLatestVersion(t *testing.T) {
 	}
 	if latest := string(f.entries[versions].Extended[s3_constants.ExtLatestVersionFileNameKey]); latest != "v_"+earlier {
 		t.Errorf("latest version is %s, want the earlier v_%s", latest, earlier)
+	}
+	if f.entries[versions+"/v_"+earlier] == nil {
+		t.Error("the earlier version is gone")
 	}
 	for name := range f.entries {
 		if strings.HasPrefix(name, versions+"/") && name != versions+"/v_"+earlier {

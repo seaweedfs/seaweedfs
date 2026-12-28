@@ -914,9 +914,10 @@ func copyEntryToTarget(dst, src *filer_pb.Entry) {
 var errCopyVersionLookup = errors.New("look up destination version format before copy commit")
 
 // finalizeCopyDestination commits the copy's destination entry on the key's
-// write owner, where cond must hold on the current object, or without an owner
-// under the caller's object write lock. It returns the filer's stamp of the
-// commit, 0 when the write path does not return one.
+// write owner, or without an owner under the caller's object write lock. Unless
+// versioning is suspended, cond must hold on the current object there. It
+// returns the filer's stamp of the commit, 0 when the write path does not
+// return one.
 func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition) (versionId string, etag string, logTsNs int64, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
@@ -993,9 +994,11 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		if owner != "" {
 			finalize = s3a.suspendedNullFinalize(dstBucket, normalizedObject)
 		}
+		// Without cond: the owner would check it on the null object even where a
+		// version is current. The gateway has checked it on the current version.
 		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, cond, string(dstPath)+s3_constants.VersionsFolder, finalize); err != nil {
+		}, nil, nil, "", finalize); err != nil {
 			return "", "", 0, err
 		}
 
