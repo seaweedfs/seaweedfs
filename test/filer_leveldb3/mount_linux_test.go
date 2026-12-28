@@ -86,6 +86,8 @@ func (m *mount) overNFS(t *testing.T, version string) (dir string) {
 	if exports, _ := os.ReadFile("/var/lib/nfs/etab"); len(exports) > 0 {
 		t.Skip("the NFS server of this host is in use")
 	}
+	kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+	t.Logf("NFS %s on Linux %s", version, bytes.TrimSpace(kernel))
 	m.export(t)
 	t.Cleanup(m.unexport)
 	dir = m.dir + ".nfs" + version
@@ -257,20 +259,18 @@ func testNFSHandlesOutliveTheMount(t *testing.T, root string) {
 	require.NoError(t, os.Rename(filepath.Join(dir, "file"), filepath.Join(dir, "renamed")))
 
 	// the server keeps what its clients have open open in the mount
-	const threads = "/proc/fs/nfsd/threads"
-	running, err := os.ReadFile(threads)
+	running, err := os.ReadFile("/proc/fs/nfsd/threads")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(threads, []byte("0"), 0o600))
-	require.NoError(t, os.WriteFile("/proc/fs/nfsd/nfsv4gracetime", []byte("10"), 0o600))
-	startServer := sync.OnceValue(func() error { return os.WriteFile(threads, running, 0o600) })
-	t.Cleanup(func() { startServer() })
+	run(t, "rpc.nfsd", "0")
+	startServer := sync.OnceFunc(func() { run(t, "rpc.nfsd", "-G", "10", strings.TrimSpace(string(running))) })
+	t.Cleanup(startServer)
 	m.unexport()
 	m.stop(syscall.SIGTERM)
 	c.filers[1].stop(os.Kill)
 	c.takenOver("one", c.filers[1])
 	m.start()
 	m.export(t)
-	require.NoError(t, startServer())
+	startServer()
 
 	info, err := closed.Stat()
 	require.NoError(t, err)
