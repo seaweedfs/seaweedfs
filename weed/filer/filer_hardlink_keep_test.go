@@ -39,7 +39,7 @@ func requireNewerFile(t *testing.T, entry *Entry) {
 }
 
 func TestNameAddedOrMovedKeepsTheFile(t *testing.T) {
-	added, moved := WithAddedLink(context.Background()), WithMovedLink(context.Background())
+	added, moved := WithAddedLink(context.Background()), WithMovedLink(context.Background(), "/old")
 	for _, test := range []struct {
 		name  string
 		ctx   context.Context
@@ -107,7 +107,7 @@ func TestNameMovedOntoARecordWithoutCtime(t *testing.T) {
 
 	name := linkName(id, "/e/z", 2)
 	name.Attr.Mtime, name.Attr.Ctime = newerTime.Add(-time.Minute), time.Time{}
-	require.NoError(t, wrapper.InsertEntry(WithMovedLink(context.Background()), name))
+	require.NoError(t, wrapper.InsertEntry(WithMovedLink(context.Background(), "/old"), name))
 	require.True(t, newerTime.Equal(name.Ctime), "ctime %v", name.Ctime)
 }
 
@@ -148,7 +148,7 @@ func TestEntryStoredAsSent(t *testing.T) {
 	}{
 		{"a write", context.Background(), true, nil, true},
 		{"a copy", WithAddedLink(context.Background()), false, nil, true},
-		{"moved, with a remote object", WithMovedLink(context.Background()), true, remote, true},
+		{"moved, with a remote object", WithMovedLink(context.Background(), "/old"), true, remote, true},
 		{"added, with a remote object", WithAddedLink(context.Background()), true, remote, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
