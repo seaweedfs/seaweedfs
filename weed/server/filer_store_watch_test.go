@@ -1,0 +1,157 @@
+package weed_server
+
+import (
+	"context"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+)
+
+// silentStore does not answer a read while it is silent.
+type silentStore struct {
+	*renameTestStore
+	silent atomic.Bool
+	stuck  chan struct{} // if set, a read it does not answer stays until that is closed
+}
+
+func (s *silentStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	for s.silent.Load() {
+		if s.stuck != nil {
+			<-s.stuck
+			return nil, context.Canceled
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return s.renameTestStore.FindEntry(ctx, p)
+}
+
+type raftServerLeadingAt struct {
+	leaderRaftServer
+	address pb.ServerAddress
+}
+
+func (s *raftServerLeadingAt) Leader() string { return string(s.address) }
+
+// watchedFilers is two filers that watch their stores, a store for each, and the
+// master that keeps their lock ring.
+type watchedFilers struct {
+	*twoFilers
+	storeA, storeB *silentStore
+	master         *MasterServer
+}
+
+// newWatchedFilers returns once both are in the ring.
+func newWatchedFilers(t *testing.T) *watchedFilers {
+	t.Helper()
+	interval, limit := storeCheckInterval, storeSilenceLimit
+	storeCheckInterval, storeSilenceLimit = 100*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { storeCheckInterval, storeSilenceLimit = interval, limit })
+
+	raftServer := &raftServerLeadingAt{}
+	ms := newLeaderMaster()
+	ms.Topo.RaftServer = raftServer
+	ms.Cluster = cluster.NewCluster()
+	ms.LockRingManager = cluster.NewLockRingManager(ms.broadcastToClients)
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+	raftServer.address = startFakeMasterServerForLeaderLookup(t, ms)
+
+	stores := []*silentStore{{renameTestStore: newRenameTestStore()}, {renameTestStore: newRenameTestStore()}}
+	made := 0
+	c := &watchedFilers{storeA: stores[0], storeB: stores[1], master: ms}
+	c.twoFilers = newTwoFilers(t, func(fs *FilerServer) {
+		fs.filer.Store = filer.NewFilerStoreWrapper(stores[made])
+		fs.filer.DirBucketsPath = "/buckets"
+		made++
+	})
+	for _, fs := range []*FilerServer{c.fsA, c.fsB} {
+		fs.filer.MasterClient = wdclient.NewMasterClient(c.dial, "", cluster.FilerType, fs.option.Host, "", "",
+			*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": raftServer.address}))
+		fs.filer.MasterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
+			var servers []pb.ServerAddress
+			for _, server := range update.Servers {
+				servers = append(servers, pb.ServerAddress(server))
+			}
+			fs.filer.Dlm.LockRing.SetSnapshot(servers, update.Version)
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		var running atomic.Int32
+		for _, run := range []func(context.Context){fs.filer.MasterClient.KeepConnectedToMaster, fs.watchStore} {
+			running.Add(1)
+			go func() {
+				defer running.Add(-1)
+				run(ctx)
+			}()
+		}
+		t.Cleanup(func() {
+			cancel()
+			require.Eventually(t, func() bool { return running.Load() == 0 }, 10*time.Second, time.Millisecond, "the filer goes on")
+		})
+	}
+	c.requireRing(t, c.addrA, c.addrB)
+	return c
+}
+
+// requireRing waits until both filers know that these are the ring.
+func (c *twoFilers) requireRing(t *testing.T, want ...pb.ServerAddress) {
+	t.Helper()
+	slices.Sort(want)
+	for _, fs := range []*FilerServer{c.fsA, c.fsB} {
+		require.Eventually(t, func() bool { return slices.Equal(fs.filer.Dlm.LockRing.GetSnapshot(), want) }, 20*time.Second, 10*time.Millisecond,
+			"the ring is not %v", want)
+	}
+}
+
+// A filer whose store does not answer fails the writes the ring sends it, while
+// the others could make them.
+func TestAFilerIsOutOfTheRingWhileItsStoreDoesNotAnswer(t *testing.T) {
+	c := newWatchedFilers(t)
+	c.storeA.silent.Store(true)
+	c.requireRing(t, c.addrB)
+	c.storeA.silent.Store(false)
+	c.requireRing(t, c.addrA, c.addrB)
+}
+
+// A store may never return from a read it does not answer. Later ones tell that
+// it is back.
+func TestAFilerIsBackInTheRingWithReadsStuckInItsStore(t *testing.T) {
+	c := newWatchedFilers(t)
+	c.storeA.stuck = make(chan struct{})
+	defer close(c.storeA.stuck)
+	c.storeA.silent.Store(true)
+	c.requireRing(t, c.addrB)
+	c.storeA.silent.Store(false)
+	c.requireRing(t, c.addrA, c.addrB)
+}
+
+// When no store answers, no other filer could do better, and the ring stays. It
+// also does when they are back: the first answer another filer gets is no reason
+// to leave.
+func TestNoFilerLeavesTheRingWhenNoStoreAnswers(t *testing.T) {
+	c := newWatchedFilers(t)
+	stays := func(when string, wait time.Duration) {
+		t.Helper()
+		require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 2 }, wait, time.Millisecond, "a filer left the ring %s", when)
+	}
+	for range 5 {
+		c.storeA.silent.Store(true)
+		c.storeB.silent.Store(true)
+		stays("while no store answers", storeSilenceLimit+5*storeCheckInterval/2)
+		c.storeA.silent.Store(false)
+		c.storeB.silent.Store(false)
+		stays("once they answer", 3*storeCheckInterval)
+	}
+}
