@@ -443,6 +443,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 					return nil
 				}
 				glog.V(2).Infof("update metadata of %s", key)
+				updated.Attributes = fs.targetAttributes(key, resp.Entry, updated)
 				// a concurrent write since the lookup fails the update, and the retried event decides again
 				if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
 					Directory:          dir,

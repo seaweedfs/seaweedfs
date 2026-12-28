@@ -1025,3 +1025,24 @@ func TestCreateEntryLinksCopyOfLinkedFile(t *testing.T) {
 		t.Fatalf("copy written with link %x, want %x", got, want)
 	}
 }
+
+// A metadata update keeps the inode number the copy shows on the target.
+func TestCreateEntryMetadataUpdateKeepsInode(t *testing.T) {
+	now := time.Now().Unix()
+	for _, stored := range []uint64{0, 8} {
+		existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+7*day)
+		existing.Attributes.Inode, existing.Attributes.Crtime = stored, 1600000000
+		incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+7*day)
+		incoming.Attributes.Inode = 12345
+		incoming.Extended[s3_constants.AmzObjectTaggingPrefix+"a"] = []byte("3")
+		fs, dst, _ := metadataSink(t, existing, incoming)
+
+		if err := fs.CreateEntry("/buckets/b/o.versions/v_1", incoming, nil); err != nil {
+			t.Fatalf("CreateEntry: %v", err)
+		}
+		want := filer.FromPbEntry("/buckets/b/o.versions", existing).ShownInode()
+		if got := dst.lastUpdate.Load().GetAttributes().GetInode(); got != want {
+			t.Errorf("stored inode %d: updated to %d, want %d", stored, got, want)
+		}
+	}
+}
