@@ -853,6 +853,12 @@ func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow
 	return isLow, desc
 }
 
+// IsUnavailable tells whether the last disk check found the disk failing. The
+// master hears of nothing on it, volumes or EC shards, until it works again.
+func (l *DiskLocation) IsUnavailable() bool {
+	return l.isDiskUnavailable.Load()
+}
+
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
 	if dir, e := filepath.Abs(l.Directory); e == nil {

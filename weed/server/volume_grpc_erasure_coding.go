@@ -242,6 +242,9 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	var otherLocationsWithShards []*storage.DiskLocation
 
 	for _, location := range vs.store.Locations {
+		if location.IsUnavailable() {
+			continue
+		}
 		_, _, existingShardCount, err := checkEcVolumeStatus(baseFileName, location)
 		if err != nil {
 			return nil, err
@@ -353,7 +356,13 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	// generatedShardIds, yet its mounted handle is still stale.
 	for _, location := range vs.store.Locations {
 		for _, shardId := range location.MountedEcShardIds(needle.VolumeId(req.VolumeId)) {
-			if _, rerr := location.ReopenEcShard(needle.VolumeId(req.VolumeId), shardId); rerr == nil {
+			if location.IsUnavailable() {
+				// A failing disk is not touched. What was rebuilt on another
+				// one is served from there, the rest stays as it is.
+				if !slices.Contains(rebuiltShardIds, uint32(shardId)) {
+					continue
+				}
+			} else if _, rerr := location.ReopenEcShard(needle.VolumeId(req.VolumeId), shardId); rerr == nil {
 				continue
 			}
 			// The mounted disk lost the file and the rebuild wrote it
