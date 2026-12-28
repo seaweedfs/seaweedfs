@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/router"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
@@ -109,6 +110,36 @@ func TestWalkerDispatcher_MPUInitEmptyDestKeyErrors(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Nil(t, c.lastReq, "no RPC should be sent when DestKey is empty")
+}
+
+// A sole delete marker under an Expiration Days rule goes to the gateway as an
+// expired object delete marker, from the walk and from the replay.
+func TestSoleMarkerUnderDaysRuleIsSentAsExpiredDeleteMarker(t *testing.T) {
+	inputs := []engine.CompileInput{{Bucket: "bkt", Versioned: true, Rules: []*s3lifecycle.Rule{
+		{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1},
+	}}}
+	snap := engine.New().Compile(inputs, engine.CompileOptions{PriorStates: scheduler.AllActivePriorStates(inputs)})
+	old := time.Now().Add(-72 * time.Hour)
+
+	walked := &walkerStubClient{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE}
+	_, err := bootstrap.Walk(context.Background(), engine.RecoveryView(snap), "bkt", bootstrap.EntryCallback([]*bootstrap.Entry{{
+		Path: "k", VersionID: "m1", IsLatest: true, IsDeleteMarker: true, NumVersions: 1, ModTime: old,
+	}}), &WalkerDispatcher{Client: walked}, bootstrap.WalkOptions{})
+	require.NoError(t, err)
+
+	replayed := &walkerStubClient{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE}
+	_, _, err = processMatches(context.Background(), Config{Client: replayed}, time.Now(), nil, []router.Match{{
+		Key:    s3lifecycle.ActionKey{Bucket: "bkt", ActionKind: s3lifecycle.ActionKindExpirationDays},
+		Result: s3lifecycle.EvalResult{Action: s3lifecycle.ActionExpireDeleteMarker},
+		Bucket: "bkt", ObjectKey: "k", VersionID: "m1", DueTime: old,
+	}})
+	require.NoError(t, err)
+
+	for name, c := range map[string]*walkerStubClient{"walk": walked, "replay": replayed} {
+		require.NotNil(t, c.lastReq, name)
+		assert.Equal(t, s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER, c.lastReq.ActionKind, name)
+		assert.Equal(t, "m1", c.lastReq.VersionId, name)
+	}
 }
 
 func TestWalkerDispatcher_AcceptsAllResolvedOutcomes(t *testing.T) {

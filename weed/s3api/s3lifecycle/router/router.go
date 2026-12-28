@@ -118,10 +118,15 @@ func Route(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, now tim
 		if isVersionFileWrite(ev.NewEntry) {
 			matches = routeVersionFileExpiration(snap, ev, keys)
 		}
-		if hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpiredDeleteMarker) {
-			matches = append(matches, routeSoleSurvivorMarker(ctx, snap, ev, keys, lister)...)
+		if logicalKey, ok := logicalKeyFromVersionPath(ev.Key); ok && hasSoleMarkerAction(snap, keys) {
+			matches = append(matches, routeSoleSurvivorMarker(ctx, snap, ev, logicalKey, keys, lister)...)
 		}
 		return matches
+	}
+
+	// Deleting the bare null version can leave a delete marker as the only version.
+	if versioned && ev.NewEntry == nil && ev.OldEntry != nil && (!ev.OldEntry.IsDirectory || ev.OldEntry.IsDirectoryKeyObject()) && hasSoleMarkerAction(snap, keys) {
+		return routeSoleSurvivorMarker(ctx, snap, ev, ev.Key, keys, lister)
 	}
 
 	if ev.NewEntry == nil {
@@ -356,6 +361,9 @@ func routePointerTransitionDisplaced(ctx context.Context, snap *engine.Snapshot,
 //     gates on count: the version at exactly that rank just crossed
 //     from kept to expired.
 //
+// Ranks count from the version this flip made current. That is not the
+// newest one when the pass replays the flip after later writes.
+//
 // Emitting every eligible noncurrent on every PUT would push
 // O(versions) heap entries per flip — Schedule.Add doesn't dedup, so
 // identity-CAS at dispatch only stops the wasted RPC, not the heap
@@ -401,6 +409,11 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 		if mi != mj {
 			return mi > mj
 		}
+		// "null" carries no time: at the flip that made it current, nothing of
+		// the same mtime can be told to be newer.
+		if newID == "null" && (siblings[i].id == "null") != (siblings[j].id == "null") {
+			return siblings[i].id == "null"
+		}
 		return s3lifecycle.CompareVersionIds(siblings[i].id, siblings[j].id) < 0
 	})
 	// Resolve latestPos by finding newID. Default to -1 so a missing
@@ -421,7 +434,6 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 		glog.V(2).Infof("lifecycle router: pointer transition %s/%s: new id %s not found in listing", ev.Bucket, logical, newID)
 		return nil
 	}
-	noncurrentCount := len(siblings) - 1
 
 	// Collect the target noncurrent ranks: 0 (the freshly displaced)
 	// plus N for each active count-gated rule.
@@ -446,14 +458,9 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 
 	var matches []Match
 	for _, rank := range ranks {
-		if rank >= noncurrentCount {
+		i := latestPos + 1 + rank
+		if i >= len(siblings) {
 			continue
-		}
-		// Convert noncurrent rank to position in the sorted slice,
-		// skipping the latest's slot.
-		i := rank
-		if rank >= latestPos {
-			i = rank + 1
 		}
 		s := siblings[i]
 		// Successor mtime: the entry directly newer than this one in
@@ -472,7 +479,8 @@ func routePointerTransitionExpand(ctx context.Context, snap *engine.Snapshot, ev
 		if stamp := s3lifecycle.SuccessorFromEntryStamp(s.entry); !stamp.IsZero() {
 			thisSuccessor = stamp
 		}
-		idx := rank
+		// noncurrent versions newer than this one as of now
+		idx := i - 1
 		info := &s3lifecycle.ObjectInfo{
 			Key:              logical,
 			ModTime:          time.Unix(s.entry.Attributes.Mtime, int64(s.entry.Attributes.MtimeNs)),
@@ -595,13 +603,18 @@ func routeVersionFileExpiration(snap *engine.Snapshot, ev *reader.Event, keys []
 	return matches
 }
 
-// routeSoleSurvivorMarker emits an EXP_DM Match against the LOGICAL key
+func hasSoleMarkerAction(snap *engine.Snapshot, keys []s3lifecycle.ActionKey) bool {
+	return hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpiredDeleteMarker) ||
+		hasActiveEventDrivenAction(snap, keys, s3lifecycle.ActionKindExpirationDays)
+}
+
+// routeSoleSurvivorMarker emits an EXP_DM or Expiration Days Match against the LOGICAL key
 // (so the dispatcher can call deleteSpecificObjectVersion) with the
-// marker's version_id. Handles two events: a marker create (the new
-// entry IS the marker) and a noncurrent hard-delete that leaves the
+// marker's version_id. Handles a marker create (the new entry IS the
+// marker) and a noncurrent or bare null-version delete that leaves the
 // marker behind (the listing's lone entry IS the marker). The server
 // re-checks before deleting.
-func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, keys []s3lifecycle.ActionKey, lister SiblingLister) []Match {
+func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *reader.Event, logicalKey string, keys []s3lifecycle.ActionKey, lister SiblingLister) []Match {
 	if lister == nil {
 		return nil
 	}
@@ -609,10 +622,6 @@ func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *rea
 	// sole-survivor marker: a regular non-marker version create/update
 	// always lands at Count >= 2.
 	if ev.NewEntry != nil && !isDeleteMarkerEntry(ev.NewEntry) {
-		return nil
-	}
-	logicalKey, ok := logicalKeyFromVersionPath(ev.Key)
-	if !ok {
 		return nil
 	}
 	s, err := lister.Survivors(ctx, ev.Bucket, logicalKey)
@@ -651,7 +660,7 @@ func routeSoleSurvivorMarker(ctx context.Context, snap *engine.Snapshot, ev *rea
 	identity := BuildIdentityFromEntry(entry)
 	var matches []Match
 	for _, key := range keys {
-		if key.ActionKind != s3lifecycle.ActionKindExpiredDeleteMarker {
+		if key.ActionKind != s3lifecycle.ActionKindExpiredDeleteMarker && key.ActionKind != s3lifecycle.ActionKindExpirationDays {
 			continue
 		}
 		action := snap.Action(key)

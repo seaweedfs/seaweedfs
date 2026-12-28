@@ -153,6 +153,8 @@ type Config struct {
 	// SpatialOpenPartitionGrace has passed (spatial_open.go).
 	SpatialHoldOpenPartitions bool
 	SpatialOpenPartitionGrace time.Duration
+	// registration is the CreatedAt of the table record the job planned for
+	registration *time.Time
 }
 
 // ParseConfig extracts an iceberg maintenance Config from plugin config values.
@@ -309,18 +311,6 @@ func parseOperations(ops string) ([]string, error) {
 		return nil, fmt.Errorf("no valid maintenance operations specified")
 	}
 	return result, nil
-}
-
-func extractMetadataVersion(metadataFileName string) int {
-	// Parse "v3.metadata.json" or "v3-{nonce}.metadata.json" → 3
-	name := strings.TrimPrefix(metadataFileName, "v")
-	name = strings.TrimSuffix(name, ".metadata.json")
-	// Strip any nonce suffix (e.g. "3-1709766000" → "3")
-	if dashIdx := strings.Index(name, "-"); dashIdx > 0 {
-		name = name[:dashIdx]
-	}
-	version, _ := strconv.Atoi(name)
-	return version
 }
 
 // readStringConfig reads a string value from plugin config, with fallback.

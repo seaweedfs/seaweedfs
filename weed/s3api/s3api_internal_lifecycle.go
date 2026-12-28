@@ -48,6 +48,12 @@ func (s3a *S3ApiServer) LifecycleDelete(ctx context.Context, req *s3_lifecycle_p
 	} else {
 		entry, err = s3a.getObjectEntry(req.Bucket, req.ObjectPath, req.VersionId)
 	}
+	if req.ActionKind == s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER && req.VersionId == "null" && isObjectEntryMiss(err) {
+		// A suspended delete files its null marker apart from the null version.
+		if entry, err = s3a.nullDeleteMarkerEntry(req.Bucket, req.ObjectPath); err == nil && entry == nil {
+			err = ErrObjectNotFound
+		}
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrObjectNotFound) || errors.Is(err, ErrVersionNotFound) || errors.Is(err, ErrLatestVersionNotFound) {
 			return noopResolved("NOT_FOUND"), nil
@@ -58,16 +64,6 @@ func (s3a *S3ApiServer) LifecycleDelete(ctx context.Context, req *s3_lifecycle_p
 
 	if !identityMatches(computeEntryIdentity(entry), req.ExpectedIdentity) {
 		return noopResolved("STALE_IDENTITY"), nil
-	}
-
-	// Lifecycle never bypasses governance/compliance; the http.Request is
-	// only read when bypass is allowed, so nil is safe here.
-	if err := s3a.enforceObjectLockProtections(nil, req.Bucket, req.ObjectPath, req.VersionId, false); err != nil {
-		glog.V(2).Infof("lifecycle: SKIPPED_OBJECT_LOCK %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
-		return &s3_lifecycle_pb.LifecycleDeleteResponse{
-			Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK,
-			Reason:  err.Error(),
-		}, nil
 	}
 
 	return s3a.lifecycleDispatch(ctx, req, entry)
@@ -98,6 +94,12 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 				return noopResolved("BUCKET_NOT_FOUND"), nil
 			}
 			return retryLater("TRANSPORT_ERROR: versioning lookup: " + vErr.Error()), nil
+		}
+		// An enabled bucket only gains a delete marker, which a lock does not stop.
+		if state != s3_constants.VersioningEnabled {
+			if resp := s3a.lifecycleObjectLocked(req); resp != nil {
+				return resp, nil
+			}
 		}
 		// An unaddressed read already resolves the latest when enabled.
 		if state == s3_constants.VersioningSuspended || (state == s3_constants.VersioningEnabled && req.VersionId != "") {
@@ -167,6 +169,9 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		if req.VersionId == "" {
 			return blocked("FATAL_EVENT_ERROR: version_id required for noncurrent / delete-marker delete"), nil
 		}
+		if resp := s3a.lifecycleObjectLocked(req); resp != nil {
+			return resp, nil
+		}
 		// Latest-pointer guard for noncurrent kinds: refuse to delete
 		// the version that the .versions/ directory currently points
 		// to. The router can't always tell current from noncurrent
@@ -200,11 +205,30 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		// still holds the version. Lifecycle never bypasses retention.
 		versionDeleted := false
 		var logTsNs int64
-		if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
+		nullMarker := req.VersionId == "null" && isDeleteMarkerEntry(entry)
+		if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" && nullMarker {
+			// Suspended deletes routed to the owner skip the gateway lock, so
+			// the marker is only deleted there, under its identity guard.
+			guard := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+				ExpectedEntry: entry,
+			}}}
+			tsNs, code, settled := s3a.routedDeleteNullMarker(owner, req.Bucket, req.ObjectPath, false, guard)
+			switch {
+			case !settled:
+				return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: owner did not settle"), nil
+			case code == s3err.ErrNone:
+				versionDeleted, logTsNs = true, tsNs
+			case code == s3err.ErrPreconditionFailed:
+				return noopResolved("STALE_IDENTITY"), nil
+			default:
+				return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
+			}
+		} else if owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 			if lockErr == nil {
-				// The "null" version is the object entry, not a .versions file.
 				if req.VersionId == "null" {
+					// The "null" version is the object entry, not a .versions file.
 					tsNs, code, settled := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, nil)
 					if settled {
 						if code == s3err.ErrAccessDenied {
@@ -228,7 +252,30 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 		}
 		if !versionDeleted {
-			if err := s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, req.VersionId, metadataOnly); err != nil {
+			var err error
+			if nullMarker {
+				// A suspended delete rewrites the null marker in place, so only
+				// the marker validated here is deleted, under the writers' lock.
+				normalized := s3_constants.NormalizeObjectKey(req.ObjectPath)
+				stale := false
+				if code := s3a.withObjectWriteLock(req.Bucket, normalized, nil, func() s3err.ErrorCode {
+					current, lookupErr := s3a.nullDeleteMarkerEntry(req.Bucket, req.ObjectPath)
+					if lookupErr != nil {
+						err = lookupErr
+					} else if stale = current == nil || !identityMatches(computeEntryIdentity(current), computeEntryIdentity(entry)); !stale {
+						err = s3a.deleteVersionFile(ctx, req.Bucket, normalized, req.VersionId, metadataOnly)
+					}
+					return s3err.ErrNone
+				}); code != s3err.ErrNone {
+					return retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code), nil
+				}
+				if stale && err == nil {
+					return noopResolved("STALE_IDENTITY"), nil
+				}
+			} else {
+				err = s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, req.VersionId, metadataOnly)
+			}
+			if err != nil {
 				if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrVersionNotFound) || errors.Is(err, ErrObjectNotFound) {
 					return noopResolved("NOT_FOUND_AT_DELETE"), nil
 				}
@@ -447,6 +494,20 @@ func (s3a *S3ApiServer) lifecycleRequireLatest(req *s3_lifecycle_pb.LifecycleDel
 		return noopResolved("VERSION_NOT_LATEST")
 	}
 	return nil
+}
+
+// lifecycleObjectLocked refuses to remove a version held by retention or legal
+// hold. Lifecycle never bypasses them, so the nil http.Request is never read.
+func (s3a *S3ApiServer) lifecycleObjectLocked(req *s3_lifecycle_pb.LifecycleDeleteRequest) *s3_lifecycle_pb.LifecycleDeleteResponse {
+	err := s3a.enforceObjectLockProtections(nil, req.Bucket, req.ObjectPath, req.VersionId, false)
+	if err == nil {
+		return nil
+	}
+	glog.V(2).Infof("lifecycle: SKIPPED_OBJECT_LOCK %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
+	return &s3_lifecycle_pb.LifecycleDeleteResponse{
+		Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK,
+		Reason:  err.Error(),
+	}
 }
 
 func versionIdOrNull(e *filer_pb.Entry) string {

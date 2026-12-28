@@ -125,6 +125,9 @@ type MasterServer struct {
 
 	adminLocks *AdminLocks
 
+	bucketLeases        bucketLeases
+	forgetsBucketShards bool
+
 	Cluster *cluster.Cluster
 	// orders each stream's cluster list change with its lock ring change
 	clusterNodeLock sync.Mutex
@@ -369,6 +372,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 
 func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 	var raftServerName string
+	ms.forgetsBucketShards = raftServer.forgetsState
 
 	ms.Topo.RaftServerAccessLock.Lock()
 	if raftServer.raftServer != nil {
