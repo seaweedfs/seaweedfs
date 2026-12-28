@@ -124,7 +124,8 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			glog.Fatalf("cannot create idx dir %s: %v", idxDir, err)
 		}
 	}
-	readOnlyMount := util.IsReadOnlyMount(dir) || util.IsReadOnlyMount(idxDir)
+	dirReadOnly := util.IsReadOnlyMount(dir)
+	readOnlyMount := dirReadOnly || util.IsReadOnlyMount(idxDir)
 	if readOnlyMount {
 		glog.V(0).Infof("%s is on a read-only filesystem: its volumes load read-only, no new volumes", dir)
 	}
@@ -180,7 +181,7 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			}
 		}
 	}()
-	if config.Enabled && config.Interval > 0 && !readOnlyMount {
+	if config.Enabled && config.Interval > 0 && !dirReadOnly {
 		go location.probeDiskIO(config)
 	}
 	return location
