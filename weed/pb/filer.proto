@@ -910,6 +910,7 @@ message LocateBrokerResponse {
 /////////////////////////
 message KvGetRequest {
     bytes key = 1;
+    string directory = 2; // that it was put with
 }
 message KvGetResponse {
     bytes value = 1;
@@ -918,6 +919,7 @@ message KvGetResponse {
 message KvPutRequest {
     bytes key = 1;
     bytes value = 2;
+    string directory = 3; // keep it with the bucket this is in
 }
 message KvPutResponse {
     string error = 1;

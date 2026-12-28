@@ -5,6 +5,7 @@ on:
     branches: [ master ]
     paths:
       - 'weed/filer/**'
+      - 'weed/mount/**'
       - 'weed/server/filer_*'
       - 'weed/server/master_*bucket*'
       - 'weed/topology/bucket_shards.go'
@@ -15,6 +16,7 @@ on:
     branches: [ master ]
     paths:
       - 'weed/filer/**'
+      - 'weed/mount/**'
       - 'weed/server/filer_*'
       - 'weed/server/master_*bucket*'
       - 'weed/topology/bucket_shards.go'
@@ -39,9 +41,12 @@ jobs:
       matrix:
         include:
           - name: owners change
-            tests: -run
+            tests: -test.run '^Test(Bucket|Cop|Filers|Master|Owner)'
           - name: operations
-            tests: -skip
+            tests: -test.skip '^Test(Bucket|Cop|Filers|Master|Owner|Mount|NFS)'
+          - name: mounts and NFS
+            tests: -test.run '^Test(Mount|NFS)'
+            as: sudo env "PATH=$PATH"
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -52,7 +57,19 @@ jobs:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
 
+    - name: Start an NFS server
+      if: matrix.as
+      run: |
+        sudo mkdir -p /etc/nfs.conf.d
+        printf '[nfsd]\ngrace-time=10\nlease-time=10\n' | sudo tee /etc/nfs.conf.d/test.conf
+        sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/microsoft-prod.list
+        sudo docker/apt-install nfs-kernel-server fuse3
+        sudo systemctl restart nfs-server
+        sudo cat /proc/fs/nfsd/versions
+
     - name: Run tests
       run: |
         go build -o "$RUNNER_TEMP/weed" ./weed
-        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=20m ${{ matrix.tests }} '^Test(Bucket|Cop|Filers|Master|Owner)' ./test/filer_leveldb3
+        go test -c -o "$RUNNER_TEMP/filer.test" ./test/filer_leveldb3
+        cd test/filer_leveldb3
+        ${{ matrix.as }} WEED_BINARY="$RUNNER_TEMP/weed" "$RUNNER_TEMP/filer.test" -test.v -test.timeout=25m ${{ matrix.tests }}
