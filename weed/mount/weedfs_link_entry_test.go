@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -99,6 +100,32 @@ func TestLinkThroughTheFilerWhoseAnswerWasLost(t *testing.T) {
 			t.Fatal("no answer was lost")
 		}
 		wantFile(t, fake, "final", 1, links+1)
+	}
+}
+
+// The open handle takes the link in local ids, also under a map whose local
+// ids are filer ids as well.
+func TestLinkThroughTheFilerUpdatesTheOpenHandle(t *testing.T) {
+	wfs, fake, source := linkEntrySource(t, 1)
+	mapper, err := meta_cache.NewUidGidMapper("1000:2000,2000:1000", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfs.option.UidGidMapper = mapper
+	stored := fake.stored("tmp")
+	wfs.mapPbIdFromFilerToLocal(stored)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, stored, stored.CommitTsNs, 0)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.RememberPath("/tmp")
+	out, code := linkStatus(wfs, source, "final")
+	if code != fuse.OK || out.Attr.Uid != 1000 {
+		t.Fatalf("link: %v, uid %d", code, out.Attr.Uid)
+	}
+	entry := fh.GetEntry()
+	entry.RLock()
+	defer entry.RUnlock()
+	if id := fake.stored("tmp").HardLinkId; len(id) == 0 || string(entry.Entry.HardLinkId) != string(id) || entry.Entry.Attributes.Uid != 1000 {
+		t.Errorf("the handle has link %x and uid %d, want link %x and uid 1000", entry.Entry.HardLinkId, entry.Entry.Attributes.Uid, id)
 	}
 }
 
