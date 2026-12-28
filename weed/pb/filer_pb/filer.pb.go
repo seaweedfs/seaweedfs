@@ -7757,6 +7757,7 @@ func (x *FollowBucketsResponse) GetTrimmedBefore() uint64 {
 type LookupBucketLogsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Buckets       []string               `protobuf:"bytes,1,rep,name=buckets,proto3" json:"buckets,omitempty"`
+	HeardSinceNs  int64                  `protobuf:"varint,2,opt,name=heard_since_ns,json=heardSinceNs,proto3" json:"heard_since_ns,omitempty"` // only tell what this filer got events of since then
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7798,9 +7799,17 @@ func (x *LookupBucketLogsRequest) GetBuckets() []string {
 	return nil
 }
 
+func (x *LookupBucketLogsRequest) GetHeardSinceNs() int64 {
+	if x != nil {
+		return x.HeardSinceNs
+	}
+	return 0
+}
+
 type LookupBucketLogsResponse struct {
 	state         protoimpl.MessageState      `protogen:"open.v1"`
 	Last          map[string]*BucketLogRecord `protobuf:"bytes,1,rep,name=last,proto3" json:"last,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // without their changes, none for a bucket this filer has no log of
+	Heard         []string                    `protobuf:"bytes,2,rep,name=heard,proto3" json:"heard,omitempty"`                                                                         // the paths of the entries
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7838,6 +7847,13 @@ func (*LookupBucketLogsResponse) Descriptor() ([]byte, []int) {
 func (x *LookupBucketLogsResponse) GetLast() map[string]*BucketLogRecord {
 	if x != nil {
 		return x.Last
+	}
+	return nil
+}
+
+func (x *LookupBucketLogsResponse) GetHeard() []string {
+	if x != nil {
+		return x.Heard
 	}
 	return nil
 }
@@ -9068,11 +9084,13 @@ const file_filer_proto_rawDesc = "" +
 	"\arefused\x18\x03 \x01(\bR\arefused\x12\x1d\n" +
 	"\n" +
 	"copy_first\x18\x04 \x01(\bR\tcopyFirst\x12%\n" +
-	"\x0etrimmed_before\x18\x05 \x01(\x04R\rtrimmedBefore\"3\n" +
+	"\x0etrimmed_before\x18\x05 \x01(\x04R\rtrimmedBefore\"Y\n" +
 	"\x17LookupBucketLogsRequest\x12\x18\n" +
-	"\abuckets\x18\x01 \x03(\tR\abuckets\"\xb0\x01\n" +
+	"\abuckets\x18\x01 \x03(\tR\abuckets\x12$\n" +
+	"\x0eheard_since_ns\x18\x02 \x01(\x03R\fheardSinceNs\"\xc6\x01\n" +
 	"\x18LookupBucketLogsResponse\x12@\n" +
-	"\x04last\x18\x01 \x03(\v2,.filer_pb.LookupBucketLogsResponse.LastEntryR\x04last\x1aR\n" +
+	"\x04last\x18\x01 \x03(\v2,.filer_pb.LookupBucketLogsResponse.LastEntryR\x04last\x12\x14\n" +
+	"\x05heard\x18\x02 \x03(\tR\x05heard\x1aR\n" +
 	"\tLastEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
 	"\x05value\x18\x02 \x01(\v2\x19.filer_pb.BucketLogRecordR\x05value:\x028\x01\"A\n" +

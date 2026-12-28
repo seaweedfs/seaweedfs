@@ -702,6 +702,7 @@ message BucketShard {
   // starting is set until the first owner has every change that was made without
   // one. Requests for the bucket wait.
   bool starting = 8;
+  string taken_from = 9; // the owner before, if the bucket was taken over from it
 }
 
 message LookupBucketShardRequest {

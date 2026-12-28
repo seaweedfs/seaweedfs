@@ -42,6 +42,15 @@ type shardMaster struct {
 	copies, upToDate []string
 	home             string
 	lapsed           []string
+	filers           []string
+}
+
+func (m *shardMaster) ListClusterNodes(context.Context, *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	resp := &master_pb.ListClusterNodesResponse{}
+	for _, address := range m.filers {
+		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: address})
+	}
+	return resp, nil
 }
 
 func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {

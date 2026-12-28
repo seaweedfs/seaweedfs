@@ -7378,6 +7378,11 @@ func (m *LookupBucketLogsRequest) MarshalToSizedBufferVT(dAtA []byte) (int, erro
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.HeardSinceNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.HeardSinceNs))
+		i--
+		dAtA[i] = 0x10
+	}
 	if len(m.Buckets) > 0 {
 		for iNdEx := len(m.Buckets) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.Buckets[iNdEx])
@@ -7419,6 +7424,15 @@ func (m *LookupBucketLogsResponse) MarshalToSizedBufferVT(dAtA []byte) (int, err
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if len(m.Heard) > 0 {
+		for iNdEx := len(m.Heard) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.Heard[iNdEx])
+			copy(dAtA[i:], m.Heard[iNdEx])
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.Heard[iNdEx])))
+			i--
+			dAtA[i] = 0x12
+		}
 	}
 	if len(m.Last) > 0 {
 		for k := range m.Last {
@@ -10516,6 +10530,9 @@ func (m *LookupBucketLogsRequest) SizeVT() (n int) {
 			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 		}
 	}
+	if m.HeardSinceNs != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.HeardSinceNs))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -10537,6 +10554,12 @@ func (m *LookupBucketLogsResponse) SizeVT() (n int) {
 			l += 1 + protohelpers.SizeOfVarint(uint64(l))
 			mapEntrySize := 1 + len(k) + protohelpers.SizeOfVarint(uint64(len(k))) + l
 			n += mapEntrySize + 1 + protohelpers.SizeOfVarint(uint64(mapEntrySize))
+		}
+	}
+	if len(m.Heard) > 0 {
+		for _, s := range m.Heard {
+			l = len(s)
+			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 		}
 	}
 	n += len(m.unknownFields)
@@ -30172,6 +30195,25 @@ func (m *LookupBucketLogsRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.Buckets = append(m.Buckets, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field HeardSinceNs", wireType)
+			}
+			m.HeardSinceNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.HeardSinceNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -30351,6 +30393,38 @@ func (m *LookupBucketLogsResponse) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.Last[mapkey] = mapvalue
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Heard", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Heard = append(m.Heard, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

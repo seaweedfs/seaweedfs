@@ -38,9 +38,10 @@ type bucketShardTable struct {
 	ready    []string                          // of starting
 	compares map[string]bool                   // own buckets that a copy may have more of
 	leaseEnd time.Time
-	lapsed   []string      // owners whose lease has run out
-	refused  bool          // the master has shards that this filer may not read
-	changed  chan struct{} // closed at the next change
+	lapsed   []string                 // owners whose lease has run out
+	taken    map[string]*takenBuckets // by the owner that died
+	refused  bool                     // the master has shards that this filer may not read
+	changed  chan struct{}            // closed at the next change
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
@@ -124,6 +125,7 @@ func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, ask
 	if resp.TableVersion == t.version {
 		return
 	}
+	before := t.shards
 	t.version, t.shards = resp.TableVersion, make(map[string]*master_pb.BucketShard, len(resp.Shards))
 	t.starting = make(map[string]*master_pb.BucketShard)
 	for _, shard := range resp.Shards {
@@ -132,6 +134,9 @@ func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, ask
 			continue
 		}
 		t.shards[shard.Bucket] = shard
+		if known := before[shard.Bucket]; known != nil && known.Term != shard.Term && shard.TakenFrom != "" {
+			t.noteTaken(shard)
+		}
 	}
 }
 
@@ -177,6 +182,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			}()
 		}
 		t.update(resp, asked)
+		fs.dropDeadOwners()
 		t.countRequests(resp.WantsLoads)
 		t.refuse(false)
 		return nil

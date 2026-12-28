@@ -4993,7 +4993,8 @@ type BucketShard struct {
 	Home     string                 `protobuf:"bytes,7,opt,name=home,proto3" json:"home,omitempty"`                           // the copy that gets the bucket back once it is up to date
 	// starting is set until the first owner has every change that was made without
 	// one. Requests for the bucket wait.
-	Starting      bool `protobuf:"varint,8,opt,name=starting,proto3" json:"starting,omitempty"`
+	Starting      bool   `protobuf:"varint,8,opt,name=starting,proto3" json:"starting,omitempty"`
+	TakenFrom     string `protobuf:"bytes,9,opt,name=taken_from,json=takenFrom,proto3" json:"taken_from,omitempty"` // the owner before, if the bucket was taken over from it
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5082,6 +5083,13 @@ func (x *BucketShard) GetStarting() bool {
 		return x.Starting
 	}
 	return false
+}
+
+func (x *BucketShard) GetTakenFrom() string {
+	if x != nil {
+		return x.TakenFrom
+	}
+	return ""
 }
 
 type LookupBucketShardRequest struct {
@@ -6506,7 +6514,7 @@ const file_master_proto_rawDesc = "" +
 	"new_leader\x18\x02 \x01(\tR\tnewLeader\"V\n" +
 	"\x12VolumeGrowResponse\x12\x19\n" +
 	"\bavg_fill\x18\x01 \x01(\x02R\aavgFill\x12%\n" +
-	"\x0ewritable_count\x18\x02 \x01(\rR\rwritableCount\"\xcf\x01\n" +
+	"\x0ewritable_count\x18\x02 \x01(\rR\rwritableCount\"\xee\x01\n" +
 	"\vBucketShard\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x04R\aversion\x12\x12\n" +
@@ -6516,7 +6524,9 @@ const file_master_proto_rawDesc = "" +
 	"\n" +
 	"up_to_date\x18\x06 \x03(\tR\bupToDate\x12\x12\n" +
 	"\x04home\x18\a \x01(\tR\x04home\x12\x1a\n" +
-	"\bstarting\x18\b \x01(\bR\bstarting\"U\n" +
+	"\bstarting\x18\b \x01(\bR\bstarting\x12\x1d\n" +
+	"\n" +
+	"taken_from\x18\t \x01(\tR\ttakenFrom\"U\n" +
 	"\x18LookupBucketShardRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +

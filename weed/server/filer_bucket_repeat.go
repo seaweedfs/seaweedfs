@@ -5,16 +5,14 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 // bucketEventsRepeated is how long before the death of an owner its events may
@@ -52,7 +50,7 @@ func (fs *FilerServer) repeatBucketEvents(ctx context.Context) {
 			changed[bucket], since = paths, min(since, from)
 		}
 		if len(changed) > 0 {
-			fs.addHeardPaths(changed, int64(since))
+			fs.addHeardPaths(ctx, changed, int64(since))
 		}
 		for bucket, paths := range changed {
 			if fs.repeatEvents(ctx, bucket, slices.Sorted(maps.Keys(paths))) {
@@ -88,42 +86,78 @@ func (fs *FilerServer) servesBucket(bucket string) bool {
 	return shard != nil && leased && fs.option.Host.Equals(pb.ServerAddress(shard.Owner)) && !fs.bucketShards.isStarting(bucket)
 }
 
-// addHeardPaths adds the entries of the buckets in changed that this filer got
-// events for.
-func (fs *FilerServer) addHeardPaths(changed map[string]map[util.FullPath]bool, sinceNs int64) {
-	if fs.filer.MetaAggregator == nil {
-		return
+// addHeardPaths adds the entries of the buckets in changed that any filer got
+// events for. A change that died with the owner may be known to one of them only.
+func (fs *FilerServer) addHeardPaths(ctx context.Context, changed map[string]map[util.FullPath]bool, sinceNs int64) {
+	request := &filer_pb.LookupBucketLogsRequest{Buckets: slices.Collect(maps.Keys(changed)), HeardSinceNs: max(sinceNs, 1)}
+	add := func(heard []string) {
+		for _, path := range heard {
+			if paths := changed[fs.filer.DetectBucket(util.FullPath(path))]; paths != nil {
+				paths[util.FullPath(path)] = true
+			}
+		}
 	}
-	heard := fs.filer.MetaAggregator.MetaLogBuffer
-	from := time.Unix(0, sinceNs)
-	if earliest := heard.GetEarliestTime(); earliest.After(from) {
-		from = earliest
+	add(fs.heardPaths(request.Buckets, request.HeardSinceNs))
+	nodes, err := fs.filer.ListExistingPeerUpdates(ctx)
+	if err != nil {
+		glog.Warningf("ask the other filers for the events of a former owner: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(fs.peerContext(ctx), failoverAskLimit)
+	defer cancel()
+	var mu sync.Mutex
+	var asking sync.WaitGroup
+	for _, node := range nodes {
+		peer := pb.ServerAddress(node.Address)
+		if peer.Equals(fs.option.Host) {
+			continue
+		}
+		asking.Add(1)
+		go func() {
+			defer asking.Done()
+			err := pb.WithFilerClient(false, 0, peer, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				resp, err := client.LookupBucketLogs(ctx, request)
+				mu.Lock()
+				defer mu.Unlock()
+				add(resp.GetHeard())
+				return err
+			})
+			if err != nil {
+				glog.V(0).Infof("ask %s for the events of a former owner: %v", peer, err)
+			}
+		}()
+	}
+	asking.Wait()
+}
+
+// heardPaths returns the entries of the buckets that this filer got events for.
+func (fs *FilerServer) heardPaths(buckets []string, sinceNs int64) (heard []string) {
+	if fs.filer.MetaAggregator == nil {
+		return nil
+	}
+	wanted := make(map[string]bool, len(buckets))
+	for _, bucket := range buckets {
+		wanted[bucket] = true
 	}
 	add := func(dir, name string) {
 		path := util.NewFullPath(dir, name)
-		if paths := changed[fs.filer.DetectBucket(path)]; paths != nil && dir != fs.filer.DirBucketsPath {
-			paths[path] = true
+		if dir != fs.filer.DirBucketsPath && wanted[fs.filer.DetectBucket(path)] {
+			heard = append(heard, string(path))
 		}
 	}
-	_, _, err := heard.LoopProcessLogData("repeatBucketEvents", log_buffer.NewMessagePosition(from.UnixNano(), gapResumeCursorOffset), time.Now().UnixNano(),
-		func() bool { return false },
-		func(logEntry *filer_pb.LogEntry) (bool, error) {
-			event := &filer_pb.SubscribeMetadataResponse{}
-			if err := proto.Unmarshal(logEntry.Data, event); err != nil {
-				return false, err
-			}
-			note := event.GetEventNotification()
-			if note.GetOldEntry() != nil {
-				add(event.Directory, note.OldEntry.Name)
-			}
-			if note.GetNewEntry() != nil {
-				add(filer_pb.MetadataEventTargetDirectory(event), note.NewEntry.Name)
-			}
-			return false, nil
-		})
+	err := fs.filer.MetaAggregator.EventsSince(sinceNs, func(event *filer_pb.SubscribeMetadataResponse) {
+		note := event.GetEventNotification()
+		if note.GetOldEntry() != nil {
+			add(event.Directory, note.OldEntry.Name)
+		}
+		if note.GetNewEntry() != nil {
+			add(filer_pb.MetadataEventTargetDirectory(event), note.NewEntry.Name)
+		}
+	})
 	if err != nil {
 		glog.Warningf("read the events of a former owner: %v", err)
 	}
+	slices.Sort(heard)
+	return slices.Compact(heard)
 }
 
 // repeatEvents returns false if this filer does not serve the bucket any more.
