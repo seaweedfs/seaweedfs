@@ -41,6 +41,7 @@ type shardMaster struct {
 	term             uint64
 	copies, upToDate []string
 	home             string
+	lapsed           []string
 }
 
 func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
@@ -52,7 +53,7 @@ func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseB
 	if m.refuse {
 		return nil, status.Error(codes.PermissionDenied, "not on the whitelist")
 	}
-	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: m.leaseMs, TableVersion: m.version}
+	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: m.leaseMs, TableVersion: m.version, LapsedOwners: m.lapsed}
 	if m.owner != "" {
 		resp.Shards = []*master_pb.BucketShard{{Bucket: "b", Version: m.version, Term: m.term, Owner: m.owner, Copies: m.copies, UpToDate: m.upToDate, Home: m.home}}
 	}

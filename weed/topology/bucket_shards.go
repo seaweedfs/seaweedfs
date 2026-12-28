@@ -92,6 +92,19 @@ func (t *BucketShards) IsEmpty(filerGroup string) bool {
 	return true
 }
 
+// Owners returns each owner of a bucket of the group once.
+func (t *BucketShards) Owners(filerGroup string) []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	owners := make(map[string]bool)
+	for _, s := range t.shards {
+		if s.FilerGroup == filerGroup {
+			owners[s.Owner] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(owners))
+}
+
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

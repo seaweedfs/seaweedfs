@@ -32,7 +32,7 @@ const (
 // bucketLogStore is a store that logs the changes of a bucket, as leveldb3.
 type bucketLogStore interface {
 	filer.BucketLogStore
-	SetBucketLogs(logs map[string]uint64, onRecord func(bucket string, position uint64))
+	SetBucketLogs(logs map[string]uint64, onRecord func(bucket string, position uint64), hasLease func() bool)
 	BucketLog(bucket string) (*leveldb_handle.DB, error)
 	CopyBucket(ctx context.Context, bucket string, each func(changes []byte) error) (leveldb_handle.LogRecord, error)
 	ReplaceBucket(ctx context.Context, bucket string, fill func(add func(changes []byte) error) (leveldb_handle.LogRecord, error)) error
@@ -186,7 +186,7 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 	}
 	c.mu.Unlock()
 	c.logs = logs
-	store.SetBucketLogs(logs, c.onRecord)
+	store.SetBucketLogs(logs, c.onRecord, fs.bucketShards.hasLease)
 	fs.holdDeletionsOf(logs, ofOthers)
 }
 

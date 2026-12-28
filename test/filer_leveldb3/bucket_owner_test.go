@@ -113,68 +113,89 @@ func (c *cluster) awaitCopies(bucket string, upToDate ...*filerNode) {
 	}, time.Minute, 100*time.Millisecond, "up-to-date copies of %s", bucket)
 }
 
-// takeOver makes n the owner instead of one that has stopped, once its lease
-// has run out. The master refuses a copy that is not up to date.
-func (c *cluster) takeOver(bucket string, n *filerNode) {
+// takenOver returns the filer that has become the owner after the last one died.
+func (c *cluster) takenOver(bucket string, from *filerNode) (owner *filerNode) {
 	c.t.Helper()
 	require.Eventually(c.t, func() bool {
-		shard := c.shard(bucket)
-		next := &master_pb.BucketShard{Bucket: bucket, Version: shard.Version, Owner: n.address, Copies: []string{shard.Owner}}
-		for _, copied := range shard.Copies {
-			if copied != n.address {
-				next.Copies = append(next.Copies, copied)
+		name := c.shard(bucket).Owner
+		for _, n := range c.filers {
+			if n != from && n.address == name {
+				owner = n
 			}
 		}
-		stored := false
-		c.askMaster(func(client master_pb.SeaweedClient) error {
-			resp, err := client.UpdateBucketShard(context.Background(), &master_pb.UpdateBucketShardRequest{Shard: next, Filer: n.address})
-			stored = err == nil && !resp.Conflict
-			return nil
-		})
-		return stored
-	}, 30*time.Second, 200*time.Millisecond, "%s takes over %s", n.name, bucket)
+		return owner != nil
+	}, 40*time.Second, 100*time.Millisecond, "nobody takes over %s", bucket)
+	return owner
 }
 
-// The bucket goes from filer to filer as each owner is killed, and nothing that
-// was written gets lost.
+func (c *cluster) awaitOwner(bucket string, n *filerNode) {
+	c.t.Helper()
+	require.Eventually(c.t, func() bool { return c.shard(bucket).Owner == n.address }, time.Minute, 100*time.Millisecond, "%s gets %s back", n.name, bucket)
+}
+
+// The owner dies in one way or another, a copy goes on by itself, and nothing
+// that was written gets lost.
 func TestCopiesTakeOver(t *testing.T) {
 	ctx := context.Background()
 	c := startFilers(t, "leveldb3", 3)
 	require.NoError(t, c.tryPut("/buckets/one/before", []byte("owner")))
-	c.own("one", c.filers[0])
+	owner := c.filers[0]
+	c.own("one", owner)
 	c.awaitCopies("one", c.filers[1], c.filers[2])
 
 	_, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("one"), Key: aws.String("object"), Body: strings.NewReader("s3")})
 	require.NoError(t, err)
-	written := 0
-	for round, owner := range c.filers {
+	const perRound = 200
+	rounds := []string{"killed", "killed with a copy", "stopped for a while"}
+	for round, how := range rounds {
 		dir := fmt.Sprintf("/buckets/one/round%d", round)
-		for range 200 {
-			require.NoError(t, c.tryPut(fmt.Sprintf("%s/%d", dir, written), []byte(fmt.Sprint(written))))
-			written++
+		for i := range perRound {
+			require.NoError(t, c.tryPut(fmt.Sprintf("%s/%d", dir, i), []byte(fmt.Sprint(i))))
 		}
 		require.NoError(t, c.tryPut(dir+"/gone", []byte("gone")))
 		require.NoError(t, c.remove(dir+"/gone"))
-		next := c.filers[(round+1)%len(c.filers)]
-		c.awaitCopies("one", next, c.filers[(round+2)%len(c.filers)])
 		time.Sleep(time.Second) // the last changes are on their way
 
-		owner.stop(os.Kill)
-		c.takeOver("one", next)
+		died, dead := time.Now(), []*filerNode{owner}
+		switch how {
+		case "killed with a copy":
+			dead = append(dead, c.filers[1])
+			fallthrough
+		case "killed":
+			for _, n := range dead {
+				n.stop(os.Kill)
+			}
+		case "stopped for a while":
+			require.NoError(t, owner.cmd.Process.Signal(syscall.SIGSTOP))
+		}
+		next := c.takenOver("one", owner)
 		left := c.only(next)
 		require.Eventually(t, func() bool { return left.tryPut(dir+"/after", []byte("new owner")) == nil }, 20*time.Second, 100*time.Millisecond)
-		c.startFiler(owner)
-		c.awaitCopies("one", owner, c.filers[(round+2)%len(c.filers)])
+		t.Logf("%s: %s goes on after %v", how, next.name, time.Since(died))
+		require.Equal(t, owner.address, c.shard("one").Home)
+		if how == "stopped for a while" {
+			require.NoError(t, owner.cmd.Process.Signal(syscall.SIGCONT))
+			require.Equal(t, "new owner", c.only(owner).read(t, dir+"/after"))
+			require.NoError(t, c.only(owner).tryPut(dir+"/after", []byte("new owner")))
+		} else {
+			for _, n := range dead {
+				c.startFiler(n)
+			}
+		}
+		c.awaitOwner("one", owner)
+		c.awaitCopies("one", c.filers[1], c.filers[2])
 	}
 	for _, n := range c.filers {
 		one := c.only(n)
 		require.Equal(t, "owner", one.read(t, "/buckets/one/before"), n.name)
 		require.Equal(t, "s3", one.read(t, "/buckets/one/object"), n.name)
-		for i := range written {
-			require.Equal(t, fmt.Sprint(i), one.read(t, fmt.Sprintf("/buckets/one/round%d/%d", i/200, i)), n.name)
-		}
-		for round := range c.filers {
-			require.Len(t, one.list(t, fmt.Sprintf("/buckets/one/round%d", round)), 201, n.name)
+		for round := range rounds {
+			dir := fmt.Sprintf("/buckets/one/round%d", round)
+			for i := range perRound {
+				require.Equal(t, fmt.Sprint(i), one.read(t, fmt.Sprintf("%s/%d", dir, i)), n.name)
+			}
+			require.Equal(t, "new owner", one.read(t, dir+"/after"), n.name)
+			require.Len(t, one.list(t, dir), perRound+1, n.name)
 		}
 	}
 }
@@ -310,7 +331,7 @@ func (c *cluster) hasChunk(fileId string) bool {
 func TestCopyThatTakesOverHasTheChunks(t *testing.T) {
 	c := startFilers(t, "leveldb3", 3)
 	owner, next, third := c.filers[0], c.filers[1], c.filers[2]
-	first, left := c.only(owner), c.only(next)
+	first := c.only(owner)
 	names := []string{"replaced", "deleted", "known"}
 	for _, name := range names {
 		require.NoError(t, first.tryPut("/buckets/one/"+name, []byte("old "+name)))
@@ -334,7 +355,8 @@ func TestCopyThatTakesOverHasTheChunks(t *testing.T) {
 	for _, n := range []*filerNode{next, third} {
 		c.startFiler(n)
 	}
-	c.takeOver("one", next)
+	next = c.takenOver("one", owner)
+	left := c.only(next)
 	require.Eventually(t, func() bool { return left.tryPut("/buckets/one/after", []byte("new owner")) == nil }, 20*time.Second, 100*time.Millisecond)
 	require.True(t, c.hasChunk(replaced) && c.hasChunk(deleted), "the new owner lists them")
 	require.Equal(t, "old replaced", left.read(t, "/buckets/one/replaced"))
@@ -342,7 +364,8 @@ func TestCopyThatTakesOverHasTheChunks(t *testing.T) {
 	require.Equal(t, "new known", left.read(t, "/buckets/one/known"))
 
 	c.startFiler(owner)
-	c.awaitCopies("one", owner, third)
+	c.awaitOwner("one", owner)
+	c.awaitCopies("one", c.filers[1], c.filers[2])
 	time.Sleep(3 * time.Second)
 	require.True(t, c.hasChunk(replaced) && c.hasChunk(deleted), "the former owner has nothing to delete any more")
 	require.NoError(t, left.tryPut("/buckets/one/replaced", []byte("again")))

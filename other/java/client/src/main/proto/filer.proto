@@ -118,6 +118,9 @@ service SeaweedFiler {
     }
     rpc CopyBucket (CopyBucketRequest) returns (stream CopyBucketResponse) {
     }
+    // LookupBucketLogs tells how far the copies of this filer are.
+    rpc LookupBucketLogs (LookupBucketLogsRequest) returns (LookupBucketLogsResponse) {
+    }
 
     // Peer chunk sharing — tier 1: mount-server registry.
     // See design-weed-mount-peer-chunk-sharing.md for details.
@@ -1149,6 +1152,12 @@ message FollowBucketsResponse {
     uint64 trimmed_before = 5; // no copy needs the records before this position
 }
 
+message LookupBucketLogsRequest {
+    repeated string buckets = 1;
+}
+message LookupBucketLogsResponse {
+    map<string, BucketLogRecord> last = 1; // without their changes, none for a bucket this filer has no log of
+}
 message CopyBucketRequest {
     string filer = 1; // that will have the copy
     string bucket = 2;

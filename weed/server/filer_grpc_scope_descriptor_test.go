@@ -40,6 +40,7 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 		"ReplicateLock":                   true,
 		"MountRegister":                   true,
 		"MountList":                       true,
+		"LookupBucketLogs":                true,
 	}
 	expectedStreams := map[string]bool{
 		"ListEntries":            true,

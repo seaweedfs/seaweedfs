@@ -732,4 +732,5 @@ message LeaseBucketShardsResponse {
   int64 lease_ms = 1; // counted from before the request was sent
   uint64 table_version = 2;
   repeated BucketShard shards = 3; // all of the group, when table_version changed
+  repeated string lapsed_owners = 4; // of the group, whose lease has run out
 }

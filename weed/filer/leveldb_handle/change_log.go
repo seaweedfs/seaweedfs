@@ -55,6 +55,7 @@ type changeLog struct {
 	lastOf *leveldb.DB // that last was read from, nil if unknown
 
 	onRecord func(position uint64)
+	hasLease func() bool // nil for always
 }
 
 func logKey(position uint64) []byte {
@@ -85,6 +86,12 @@ func toLogRecord(key, value []byte) (LogRecord, error) {
 // OnRecord sets what is called after a record is stored, before the db is used.
 func (d *DB) OnRecord(fn func(position uint64)) {
 	d.log.onRecord = fn
+}
+
+// CheckLease sets what a change of the owner asks right before and after it is
+// stored, before the db is used.
+func (d *DB) CheckLease(hasLease func() bool) {
+	d.log.hasLease = hasLease
 }
 
 // StartLog logs every change from here on with the term of the owner.
@@ -161,7 +168,18 @@ func (d *DB) writeLogged(batch *leveldb.Batch, wo *opt.WriteOptions) error {
 			return fmt.Errorf("%s: %w", d.name, filer.ErrFollowsLog)
 		}
 	}
-	return d.logChanges(term, batch.Dump(), wo)
+	if d.log.hasLease != nil && !d.log.hasLease() {
+		return fmt.Errorf("%s: the lease has run out: %w", d.name, filer.ErrFollowsLog)
+	}
+	if err := d.logChanges(term, batch.Dump(), wo); err != nil {
+		return err
+	}
+	// stored after a takeover can begin, so it may be dropped: not ErrFollowsLog,
+	// which would run the change again at the new owner
+	if d.log.hasLease != nil && !d.log.hasLease() {
+		return fmt.Errorf("%s: the lease ran out while the change was stored", d.name)
+	}
+	return nil
 }
 
 func (d *DB) logChanges(term uint64, changes []byte, wo *opt.WriteOptions) error {

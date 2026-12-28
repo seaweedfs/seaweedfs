@@ -5359,7 +5359,8 @@ type LeaseBucketShardsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LeaseMs       int64                  `protobuf:"varint,1,opt,name=lease_ms,json=leaseMs,proto3" json:"lease_ms,omitempty"` // counted from before the request was sent
 	TableVersion  uint64                 `protobuf:"varint,2,opt,name=table_version,json=tableVersion,proto3" json:"table_version,omitempty"`
-	Shards        []*BucketShard         `protobuf:"bytes,3,rep,name=shards,proto3" json:"shards,omitempty"` // all of the group, when table_version changed
+	Shards        []*BucketShard         `protobuf:"bytes,3,rep,name=shards,proto3" json:"shards,omitempty"`                                 // all of the group, when table_version changed
+	LapsedOwners  []string               `protobuf:"bytes,4,rep,name=lapsed_owners,json=lapsedOwners,proto3" json:"lapsed_owners,omitempty"` // of the group, whose lease has run out
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5411,6 +5412,13 @@ func (x *LeaseBucketShardsResponse) GetTableVersion() uint64 {
 func (x *LeaseBucketShardsResponse) GetShards() []*BucketShard {
 	if x != nil {
 		return x.Shards
+	}
+	return nil
+}
+
+func (x *LeaseBucketShardsResponse) GetLapsedOwners() []string {
+	if x != nil {
+		return x.LapsedOwners
 	}
 	return nil
 }
@@ -6311,11 +6319,12 @@ const file_master_proto_rawDesc = "" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x14\n" +
 	"\x05filer\x18\x02 \x01(\tR\x05filer\x12#\n" +
-	"\rtable_version\x18\x03 \x01(\x04R\ftableVersion\"\x8b\x01\n" +
+	"\rtable_version\x18\x03 \x01(\x04R\ftableVersion\"\xb0\x01\n" +
 	"\x19LeaseBucketShardsResponse\x12\x19\n" +
 	"\blease_ms\x18\x01 \x01(\x03R\aleaseMs\x12#\n" +
 	"\rtable_version\x18\x02 \x01(\x04R\ftableVersion\x12.\n" +
-	"\x06shards\x18\x03 \x03(\v2\x16.master_pb.BucketShardR\x06shards2\xfc\x15\n" +
+	"\x06shards\x18\x03 \x03(\v2\x16.master_pb.BucketShardR\x06shards\x12#\n" +
+	"\rlapsed_owners\x18\x04 \x03(\tR\flapsedOwners2\xfc\x15\n" +
 	"\aSeaweed\x12I\n" +
 	"\rSendHeartbeat\x12\x14.master_pb.Heartbeat\x1a\x1c.master_pb.HeartbeatResponse\"\x00(\x010\x01\x12X\n" +
 	"\rKeepConnected\x12\x1f.master_pb.KeepConnectedRequest\x1a .master_pb.KeepConnectedResponse\"\x00(\x010\x01\x12Q\n" +

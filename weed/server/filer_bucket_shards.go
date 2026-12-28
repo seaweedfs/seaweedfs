@@ -35,8 +35,9 @@ type bucketShardTable struct {
 	version  uint64
 	shards   map[string]*master_pb.BucketShard
 	leaseEnd time.Time
-	changed  chan struct{} // closed at the next change
+	lapsed   []string      // owners whose lease has run out
 	refused  bool          // the master has shards that this filer may not read
+	changed  chan struct{} // closed at the next change
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
@@ -49,6 +50,12 @@ func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, lea
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.shards[bucket], time.Now().Before(t.leaseEnd), t.version
+}
+
+func (t *bucketShardTable) hasLease() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return time.Now().Before(t.leaseEnd)
 }
 
 func (t *bucketShardTable) changedChan() <-chan struct{} {
@@ -98,6 +105,7 @@ func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, ask
 	if end := asked.Add(time.Duration(resp.LeaseMs) * time.Millisecond); end.After(t.leaseEnd) {
 		t.leaseEnd = end
 	}
+	t.lapsed = resp.LapsedOwners
 	if resp.TableVersion == t.version {
 		return
 	}

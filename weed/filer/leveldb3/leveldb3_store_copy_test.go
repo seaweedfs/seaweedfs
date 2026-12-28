@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +63,41 @@ func requireSameBucket(t *testing.T, a, b *LevelDB3Store, bucket string) {
 	require.Equal(t, contents(a), contents(b))
 }
 
+func TestOwnerWithoutALeaseStoresNothing(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(store), DirBucketsPath: "/buckets"}
+	var hasLease atomic.Bool
+	hasLease.Store(true)
+	store.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord, hasLease.Load)
+	require.NoError(t, f.Store.InsertEntry(t.Context(), namedFile("/buckets/x/a", 1)))
+
+	inTransaction, err := f.Store.BeginTransaction(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, f.Store.InsertEntry(inTransaction, namedFile("/buckets/x/b", 1)))
+	hasLease.Store(false)
+	require.ErrorIs(t, f.Store.CommitTransaction(inTransaction), filer.ErrFollowsLog)
+	require.ErrorIs(t, f.Store.InsertEntry(t.Context(), namedFile("/buckets/x/c", 1)), filer.ErrFollowsLog)
+	require.ErrorIs(t, f.Store.DeleteEntry(t.Context(), "/buckets/x/a"), filer.ErrFollowsLog)
+	require.NoError(t, f.Store.InsertEntry(t.Context(), namedFile("/buckets/y/a", 1)), "a bucket without copies")
+
+	hasLease.Store(true)
+	for name, found := range map[weed_util.FullPath]bool{"a": true, "b": false, "c": false} {
+		_, err = f.Store.FindEntry(t.Context(), "/buckets/x/"+name)
+		require.Equal(t, found, err == nil, "%s: %v", name, err)
+	}
+	require.NoError(t, f.Store.InsertEntry(t.Context(), namedFile("/buckets/x/c", 1)))
+}
+
+func TestOwnerWhoseLeaseRunsOutAsItStores(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(store), DirBucketsPath: "/buckets"}
+	var checks atomic.Int32
+	store.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord, func() bool { return checks.Add(1) == 1 })
+	err := f.Store.InsertEntry(t.Context(), namedFile("/buckets/x/a", 1))
+	require.Error(t, err, "a takeover may have begun before the change was stored")
+	require.NotErrorIs(t, err, filer.ErrFollowsLog, "the change is stored, so it must not run again at the new owner")
+}
+
 func TestCopyOfABucket(t *testing.T) {
 	ctx, copyDir := context.Background(), t.TempDir()
 	owner, copied := openLevelDB3(t, t.TempDir()), openLevelDB3(t, copyDir)
@@ -75,8 +111,8 @@ func TestCopyOfABucket(t *testing.T) {
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
 
 	var recorded []string
-	owner.SetBucketLogs(map[string]uint64{"x": 1}, func(bucket string, _ uint64) { recorded = append(recorded, bucket) })
-	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	owner.SetBucketLogs(map[string]uint64{"x": 1}, func(bucket string, _ uint64) { recorded = append(recorded, bucket) }, nil)
+	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord, nil)
 	require.False(t, copied.FollowsBucketLog("x"), "events fill a bucket that has not been copied yet")
 	require.NoError(t, other.Store.InsertEntry(ctx, namedFile("/buckets/x/stale2", 1)))
 	last := copyBucket(t, owner, copied, "x")
@@ -97,12 +133,12 @@ func TestCopyOfABucket(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(copyDir, newCopyPrefix+"x"), 0o755))
 	copied = openLevelDB3(t, copyDir)
 	require.NoDirExists(t, filepath.Join(copyDir, newCopyPrefix+"x"))
-	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord, nil)
 	require.True(t, copied.FollowsBucketLog("x"))
 	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
 	last = follow(t, owner, copied, "x", last)
-	owner.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
-	copied.SetBucketLogs(map[string]uint64{"x": 2}, ignoreRecord)
+	owner.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord, nil)
+	copied.SetBucketLogs(map[string]uint64{"x": 2}, ignoreRecord, nil)
 	other = &filer.Filer{Store: filer.NewFilerStoreWrapper(copied), DirBucketsPath: "/buckets"}
 	bucket, err := copied.LinkBucket(ctx, id)
 	require.NoError(t, err)
@@ -134,8 +170,8 @@ func TestCopyTakesOldLinkRecords(t *testing.T) {
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/b", id, 2)))
 	owner.linksInDefaultDB = false
 
-	owner.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord)
-	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	owner.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord, nil)
+	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord, nil)
 	last := copyBucket(t, owner, copied, "x")
 	follow(t, owner, copied, "x", last)
 	requireSameBucket(t, owner, copied, "x")
@@ -156,7 +192,7 @@ func TestCopyTakesOldLinkRecords(t *testing.T) {
 
 func TestBucketLogOfAnOpenBucketTakesNoStoreLock(t *testing.T) {
 	store := openLevelDB3(t, t.TempDir())
-	store.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord)
+	store.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord, nil)
 	_, err := store.BucketLog("x")
 	require.NoError(t, err)
 
