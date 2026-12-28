@@ -340,6 +340,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		eagerFilerCreate: sseWrite,
 		dir:              dir,
 		mountRoot:        mountRoot,
+		bucketRootPath:   bucketRootPath,
 		filerAddresses:   filerAddresses,
 		grpcDialOption:   grpcDialOption,
 		cipher:           cipher,

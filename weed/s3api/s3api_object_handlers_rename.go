@@ -464,6 +464,13 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		if isTransientFilerError(err) {
 			return s3err.ErrServiceUnavailable
 		}
+		// the destination's storage rule refused it, as it would a PUT there
+		switch message := status.Convert(err).Message(); {
+		case strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
+			return s3err.ErrAccessDenied
+		case strings.HasSuffix(message, ": "+filer_pb.ErrEntryNameTooLong.Error()):
+			return s3err.ErrKeyTooLongError
+		}
 		return s3err.ErrInternalError
 	}
 	return s3err.ErrNone
