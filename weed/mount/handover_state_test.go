@@ -789,8 +789,8 @@ func TestHandoverImportSkipsUnknownFields(t *testing.T) {
 }
 
 // The kernel resolves a path by a name another client took away until the
-// process before has told it. So the notes of these names cross, whatever
-// their age, and hold for a second from then. A thread told to look the path
+// process before has told it. So the notes of these names cross, however long
+// the handover takes, and hold for a second from then. A thread told to look the path
 // up again is not told twice: its call would fail.
 func TestHandoverCarriesTheLostNames(t *testing.T) {
 	src, dst := newHandoverWFS(t), newHandoverWFS(t)
@@ -801,9 +801,7 @@ func TestHandoverCarriesTheLostNames(t *testing.T) {
 	if !it.OpenedByLostName(fx.file, 7) || !it.CreatedByLostName(dir, "x", 0) {
 		t.Fatal("the names are not lost before the handover")
 	}
-	for inode, lost := range it.lostNames {
-		it.lostNames[inode] = lostName{lost.at.Add(-2 * lostNameWait), lost.refused}
-	}
+	ageLostNames(it)
 	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -824,11 +822,46 @@ func TestHandoverCarriesTheLostNames(t *testing.T) {
 			t.Errorf("%s: sent back to look up again: %v, want %v", c.what, c.got, c.want)
 		}
 	}
-	for inode, lost := range it.lostNames {
-		it.lostNames[inode] = lostName{lost.at.Add(-2 * lostNameWait), lost.refused}
-	}
+	ageLostNames(it)
 	if it.OpenedByLostName(fx.file, 9) {
 		t.Error("the note does not end")
+	}
+}
+
+// ageLostNames has the notes be from a while ago.
+func ageLostNames(i *InodeToPath) {
+	i.Lock()
+	defer i.Unlock()
+	for inode, lost := range i.lostNames {
+		i.lostNames[inode] = lostName{lost.at.Add(-2 * lostNameWait), lost.refused}
+	}
+	i.lostNamesSwept = time.Time{}
+}
+
+// A note that was over before the handover does not cross. One from after its
+// begin stays, also when more names are lost later on, and counts again from
+// its end.
+func TestLostNamesWaitForAHandover(t *testing.T) {
+	it := newHandoverWFS(t).inodeToPath
+	now := time.Now().Unix()
+	before, during, later := it.Lookup("/x", now, false, false, 0, true), it.Lookup("/y", now, false, false, 0, true), it.Lookup("/z", now, false, false, 0, true)
+	it.LoseName(before)
+	ageLostNames(it)
+	it.KeepLostNames(true)
+	it.LoseName(during)
+	ageLostNames(it)
+	it.LoseName(later)
+	if _, found := it.lostNames[before]; found || len(it.lostNames) != 2 {
+		t.Fatalf("notes %v, want those of %d and %d", it.lostNames, during, later)
+	}
+	it.KeepLostNames(false)
+	if !it.OpenedByLostName(during, 7) {
+		t.Error("an open that waited during the handover is not told")
+	}
+	ageLostNames(it)
+	it.LoseName(later)
+	if _, found := it.lostNames[during]; found {
+		t.Error("the note does not end after the handover")
 	}
 }
 
@@ -853,7 +886,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
-			"lostNames": "crosses", "lostNamesSwept": "dropped",
+			"lostNames": "crosses", "lostNamesSwept": "dropped", "lostNamesKept": "dropped",
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
 		"dirState": {

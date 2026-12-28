@@ -137,17 +137,33 @@ func (wfs *WFS) holdKernelNotifies(ctx context.Context) error {
 func (wfs *WFS) releaseKernelNotifies() <-chan struct{} {
 	g := &wfs.kernelNotifies
 	g.mu.Lock()
-	held := g.held
-	g.closed, g.held = false, nil
+	g.closed = false
 	g.mu.Unlock()
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		for _, notify := range held {
-			wfs.sendKernelNotify(notify)
+		for g.sendHeld() {
 		}
 	}()
 	return sent
+}
+
+// sendHeld sends one of those kept back, and reports false when there is none
+// or the gate is closed again. One that is not sent yet stays in held: the next
+// release has it.
+func (g *kernelNotifyGate) sendHeld() bool {
+	g.sending.Lock()
+	defer g.sending.Unlock()
+	g.mu.Lock()
+	if g.closed || len(g.held) == 0 {
+		g.mu.Unlock()
+		return false
+	}
+	notify := g.held[0]
+	g.held = g.held[1:]
+	g.mu.Unlock()
+	notify()
+	return true
 }
 
 // PauseMetadataFollow ends the metadata subscription, for a handover. It fails

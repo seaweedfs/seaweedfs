@@ -387,6 +387,9 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 		// The server first: every request to the mount waits until it
 		// reads again, and a subscription that did not end in time may be
 		// waiting for one of them.
+		if held {
+			h.wfs.inodeToPath.KeepLostNames(false)
+		}
 		if stopped {
 			if serr := h.srv.Start(); serr != nil {
 				glog.Errorf("handover rollback: resume FUSE server: %v", serr)
@@ -464,6 +467,7 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 	// for a request to be served before it does.
 	ctx, cancel = context.WithTimeout(context.Background(), h.opts.StopTimeout)
 	held = true
+	h.wfs.inodeToPath.KeepLostNames(true)
 	herr := h.wfs.holdKernelNotifies(ctx)
 	cancel()
 	if herr != nil {
@@ -544,15 +548,13 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 	gone = true
 	glog.V(0).Infof("handover: go sent unix_ns=%d pause_so_far_ms=%d", time.Now().UnixNano(), time.Since(stopStart).Milliseconds())
 
-	// 9. The successor serves, so the kernel can take what was kept back.
-	// Then close the server without unmounting; Serve returns and the process
-	// ends. A failure here cannot be rolled back.
+	// 9. The successor serves, so the kernel can take what was kept back. No
+	// one else would send it, and the process cannot end while the kernel takes
+	// one. Then close the server without unmounting; Serve returns and the
+	// process ends. A failure here cannot be rolled back.
+	<-h.wfs.releaseKernelNotifies()
 	ctx, cancel = context.WithTimeout(context.Background(), h.opts.StopTimeout)
 	defer cancel()
-	select {
-	case <-h.wfs.releaseKernelNotifies():
-	case <-ctx.Done():
-	}
 	if serr := h.srv.Shutdown(ctx); serr != nil {
 		glog.Errorf("handover: shut the old FUSE server down: %v", serr)
 	}

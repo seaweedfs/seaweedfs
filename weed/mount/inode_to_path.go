@@ -42,6 +42,7 @@ type InodeToPath struct {
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
 	lostNamesSwept time.Time
+	lostNamesKept  bool // see KeepLostNames
 }
 
 // lostNameWait is how long a request the kernel resolved by a name before it
@@ -840,9 +841,8 @@ func (i *InodeToPath) LoseName(inodes ...uint64) {
 // loseName requires the table lock.
 func (i *InodeToPath) loseName(inodes ...uint64) {
 	now := time.Now()
-	if now.Sub(i.lostNamesSwept) > lostNameWait {
-		maps.DeleteFunc(i.lostNames, func(_ uint64, lost lostName) bool { return now.Sub(lost.at) > lostNameWait })
-		i.lostNamesSwept = now
+	if !i.lostNamesKept && now.Sub(i.lostNamesSwept) > lostNameWait {
+		i.sweepLostNames(now)
 	}
 	for _, inode := range inodes {
 		lost, found := i.lostNames[inode]
@@ -852,6 +852,28 @@ func (i *InodeToPath) loseName(inodes ...uint64) {
 		// a thread already told is not told again
 		i.lostNames[inode] = lostName{now, lost.refused}
 	}
+}
+
+// sweepLostNames requires the table lock.
+func (i *InodeToPath) sweepLostNames(now time.Time) {
+	maps.DeleteFunc(i.lostNames, func(_ uint64, lost lostName) bool { return now.Sub(lost.at) > lostNameWait })
+	i.lostNamesSwept = now
+}
+
+// KeepLostNames has the notes wait while a handover serves no request. What
+// matters no more is dropped before, and lostNameWait begins anew afterwards.
+func (i *InodeToPath) KeepLostNames(keep bool) {
+	i.Lock()
+	defer i.Unlock()
+	now := time.Now()
+	if keep {
+		i.sweepLostNames(now)
+	} else {
+		for inode, lost := range i.lostNames {
+			i.lostNames[inode] = lostName{now, lost.refused}
+		}
+	}
+	i.lostNamesKept = keep
 }
 
 // KeepName takes the note off the inode that has path.

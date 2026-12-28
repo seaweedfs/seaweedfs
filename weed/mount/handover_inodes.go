@@ -26,7 +26,7 @@ import (
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still
 //	                                        resolves paths by the names lost during the handover.
-//	lostNamesSwept                          dropped: the next lost name sweeps.
+//	lostNamesSwept, lostNamesKept           dropped: the next lost name sweeps.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
 //	inodes                                  rebuilt: the new process counts from its own start.

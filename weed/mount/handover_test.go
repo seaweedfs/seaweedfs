@@ -334,10 +334,10 @@ func TestHandoverSucceeds(t *testing.T) {
 // The kernel takes a directory's lock to drop a lookup in it. While the server
 // is stopped, whoever holds that lock can be waiting for the successor.
 func TestHandoverDoesNotWaitForTheKernelToDropALookup(t *testing.T) {
-	r := newHandoverRig(t, HandoverOptions{})
+	r := newHandoverRig(t, HandoverOptions{StopTimeout: 100 * time.Millisecond})
 	kernel := newLockedKernel(t, r.src)
 	r.fake.onStop = r.peerRenames
-	_, tk, err := r.takeover(testMountDir)
+	dst, tk, err := r.takeover(testMountDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,10 +348,14 @@ func TestHandoverDoesNotWaitForTheKernelToDropALookup(t *testing.T) {
 	if err := tk.WaitGo(10 * time.Second); err != nil {
 		t.Fatal(err)
 	}
+	if file, _ := dst.inodeToPath.GetInode("/a/f9"); !dst.inodeToPath.OpenedByLostName(file, 7) {
+		t.Fatal("the successor does not know that the kernel may still resolve f1")
+	}
+	// No one else would tell the kernel, however long it takes.
 	select {
 	case <-r.svc.Done():
 		t.Fatal("the old process ended and left the kernel its lookup")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(300 * time.Millisecond):
 	}
 	if got := r.fake.Calls(); !slices.Equal(got, []string{"Stop", "Dev"}) {
 		t.Fatalf("calls before the successor serves %v", got)
@@ -419,10 +423,14 @@ func TestHandoverRollbackDropsTheLookupsKeptBack(t *testing.T) {
 		if !kernel.has() {
 			t.Error("the kernel was asked while the server was being stopped")
 		}
+		ageLostNames(r.src.inodeToPath) // stopped for longer than that
 	}
 	_, _, err := r.takeover(testMountDir)
 	requireRefused(t, err, "injected stop failure")
 	r.requireRolledBack("Stop", "Start")
+	if file, _ := r.src.inodeToPath.GetInode("/a/f9"); !r.src.inodeToPath.OpenedByLostName(file, 7) {
+		t.Error("a request that waited meanwhile is not told that f1 is gone")
+	}
 	waitUntil(t, "the kernel to drop f1", func() bool { return kernel.has("f1") })
 }
 
@@ -496,6 +504,42 @@ func TestHoldKernelNotifiesKeepsTheWaitingOnes(t *testing.T) {
 		t.Fatal("not sent after the gate was opened")
 	}
 	<-second
+}
+
+// A handover can follow a rollback before what that one kept back is sent. The
+// rest is then kept for the end of the later one.
+func TestReleaseKernelNotifiesHasWhatAnEarlierOneLeft(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	if err := wfs.holdKernelNotifies(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	taking, taken := make(chan struct{}), make(chan struct{})
+	wfs.sendKernelNotify(func() { close(taking); <-taken })
+	var sent atomic.Int32
+	for range 5 {
+		wfs.sendKernelNotify(func() { sent.Add(1) })
+	}
+	first := wfs.releaseKernelNotifies()
+	<-taking
+	held := make(chan error, 1)
+	go func() { held <- wfs.holdKernelNotifies(context.Background()) }()
+	waitUntil(t, "the gate to close", func() bool {
+		wfs.kernelNotifies.mu.Lock()
+		defer wfs.kernelNotifies.mu.Unlock()
+		return wfs.kernelNotifies.closed
+	})
+	close(taken)
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	<-first
+	if n := sent.Load(); n != 0 {
+		t.Fatalf("%d were sent through the closed gate", n)
+	}
+	<-wfs.releaseKernelNotifies()
+	if n := sent.Load(); n != 5 {
+		t.Fatalf("%d of 5 sent when the release says all are", n)
+	}
 }
 
 // Every flush of appended records has the kernel drop the pages of the file.
