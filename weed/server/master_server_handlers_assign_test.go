@@ -236,9 +236,28 @@ func TestPeriodicGrowthLeavesAnIdleCollectionAlone(t *testing.T) {
 	// A volume with data, on one of the two racks.
 	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 1, Collection: "c", Version: 3}}, nodes[0])
 
+	// scan runs the per-layout growth steps of ProcessGrowRequest.
 	scan := func() (created int) {
+		ctx := context.Background()
 		for _, vlc := range topo.ListVolumeLayoutCollections() {
-			ms.growAhead(context.Background(), vlc.VolumeLayout, vlc.ToVolumeGrowRequest(), topo.ListDCAndRacks())
+			vl := vlc.VolumeLayout
+			if !vl.TakeAssigned() {
+				continue
+			}
+			vgr := vlc.ToVolumeGrowRequest()
+			writable, crowded := vl.GetWritableVolumeCount()
+			if count, _ := periodicGrowCount(vl.GetLastGrowCount(), writable, crowded); count > 0 {
+				vgr.WritableVolumeCount = count
+				_, err := ms.VolumeGrow(ctx, vgr)
+				require.NoError(t, err)
+			}
+			for _, plan := range vl.PlanRackAwareGrowth(topo.ListDCAndRacks(), vl.GetLastGrowCount(), volumeGrowStepCount) {
+				vgr.DataCenter = plan.DataCenter
+				vgr.Rack = plan.Rack
+				vgr.WritableVolumeCount = plan.WritableVolumeCount
+				_, err := ms.VolumeGrow(ctx, vgr)
+				require.NoError(t, err)
+			}
 		}
 		for _, stub := range stubs {
 			stub.mu.Lock()

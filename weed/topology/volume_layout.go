@@ -969,7 +969,6 @@ func (vl *VolumeLayout) SetLastGrowCount(count uint32) {
 	if vl.lastGrowCount.Load() != count && count != 0 {
 		vl.lastGrowCount.Store(count)
 	}
-	// Last, so that a scan that takes the mark reads this count.
 	if !vl.assigned.Load() {
 		vl.assigned.Store(true)
 	}
