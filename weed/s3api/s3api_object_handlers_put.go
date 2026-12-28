@@ -1372,6 +1372,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	var createCode s3err.ErrorCode
 	routed := false
 	routedAmbiguous := false
+	answerLost := false
 	condAltKey := ""
 	if finalize != nil {
 		condAltKey = finalize.conditionAltKey
@@ -1421,7 +1422,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			switch {
 			case err != nil:
-				routedAmbiguous = true
+				routedAmbiguous, answerLost = true, true
 				glog.Warningf("putToFiler: routed PUT to %s failed for %s, falling back to lock: %v", owner, filePath, err)
 			case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 				createCode, routed = s3err.ErrPreconditionFailed, true
@@ -1456,12 +1457,13 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			lockCond = withMountSSES3Precondition(lockCond, mountBase)
 		}
 		createAgain := func() s3err.ErrorCode {
-			return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
+			return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, answerLost, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
 		}
 		createFn := func() s3err.ErrorCode {
 			remintVersion()
 			code := createUnderLock(lockCond)
 			if lockCond == nil && object != "" && expectedCollection == "" && filerAnswerLost(createErr) {
+				answerLost = true
 				code = createAgain()
 			}
 			return code
@@ -1561,7 +1563,7 @@ const createLookupTimeout = 10 * time.Second
 // verifiably-live chunks or a directory conflict with them falls through to
 // the normal create — an empty upload has nothing to verify, so neither the
 // absent nor the lookalike-entry outcome is provable for it.
-func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object string, owner pb.ServerAddress, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize, entryCreated *bool, commitLogTsNs *int64, chunksExist func(ctx context.Context, chunks []*filer_pb.FileChunk) bool, createUnderLock func(cond *filer_pb.WriteCondition) s3err.ErrorCode) s3err.ErrorCode {
+func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object string, owner pb.ServerAddress, answerLost bool, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize, entryCreated *bool, commitLogTsNs *int64, chunksExist func(ctx context.Context, chunks []*filer_pb.FileChunk) bool, createUnderLock func(cond *filer_pb.WriteCondition) s3err.ErrorCode) s3err.ErrorCode {
 	dir, name := path.Dir(filePath), path.Base(filePath)
 	lookupCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 	defer cancel()
@@ -1579,7 +1581,10 @@ func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object strin
 				glog.Warningf("putToFiler: ambiguous routed PUT for %s matches an entry but a filer could not be checked; not recovering", filePath)
 				return s3err.ErrServiceUnavailable
 			}
-			if existing.IsDirectory {
+			// An object on a directory is compared like any other when the answer
+			// was lost. A filer that did answer has refused to replace it, and
+			// createUnderLock does.
+			if existing.IsDirectory && !(answerLost && existing.IsPrefixObject()) {
 				// The directory can postdate this PUT's commit: the route may
 				// have stored the file entry, a delete removed it, and a nested
 				// write recreated the directory before recovery took the lock.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -158,15 +159,18 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 		}
 		s3a.filerClient.RecordFilerFailure(filer)
 		// A preferred owner is often outside the static filer list, where the health
-		// tracking above no-ops; flag it so route-by-key reads skip it briefly. The
-		// caller of a request that is not replayed can then try the next filer.
-		if filer == preferred || !replayable {
+		// tracking above no-ops; flag it so route-by-key reads skip it briefly.
+		if filer == preferred {
 			s3a.markOwnerUnreachable(filer)
 		}
 		glog.V(2).Infof("WithFilerClient: filer %s failed: %v", filer, err)
 		// A non-replayable fn that ran may have committed server-side; only a
 		// channel that never became ready proves nothing was sent.
 		if !replayable && fnRan {
+			// What the caller sends next goes to another filer.
+			if next := slices.Index(ordered, filer) + 1; next < len(ordered) {
+				s3a.filerClient.SwitchCurrentFiler(filer, ordered[next])
+			}
 			return err
 		}
 		lastErr = err

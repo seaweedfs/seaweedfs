@@ -330,6 +330,16 @@ func (s3a *S3ApiServer) exists(parentDirectoryPath string, entryName string, isD
 
 }
 
+// objectMayExist reports whether an object is stored there, be it on a directory,
+// or whether that cannot be told.
+func (s3a *S3ApiServer) objectMayExist(parentDirectoryPath, entryName string) bool {
+	entry, err := s3a.getEntry(parentDirectoryPath, entryName)
+	if err != nil {
+		return !errors.Is(err, filer_pb.ErrNotFound)
+	}
+	return !entry.IsDirectory || entry.IsPrefixObject()
+}
+
 func (s3a *S3ApiServer) getEntry(parentDirectoryPath, entryName string) (entry *filer_pb.Entry, err error) {
 	fullPath := util.NewFullPath(parentDirectoryPath, entryName)
 	entry, _, _, err = filer_pb.GetEntry(context.Background(), s3a, fullPath)

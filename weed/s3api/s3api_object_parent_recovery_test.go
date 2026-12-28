@@ -74,7 +74,7 @@ func TestAmbiguousRouteRecoveryCreatesMissingParent(t *testing.T) {
 		addr := s3a.option.Filers[0]
 		f.put("/buckets/b/d", &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 55}}})
 		entryCreated := false
-		code := s3a.createAfterAmbiguousRoute("/buckets/b/d/o", "b", "d/o", addr, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive,
+		code := s3a.createAfterAmbiguousRoute("/buckets/b/d/o", "b", "d/o", addr, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive,
 			func(*filer_pb.WriteCondition) s3err.ErrorCode {
 				t.Fatal("re-committed an entry the route already stored")
 				return s3err.ErrNone
