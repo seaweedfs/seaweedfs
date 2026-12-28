@@ -60,7 +60,7 @@ func TestCircuitBreakerShellLimitWithoutActions(t *testing.T) {
 				t.Fatalf("Do(%s): %v", tt.args, err)
 			}
 			got := &s3_pb.S3CircuitBreakerConfig{}
-			if err := filer.ParseS3ConfigurationFromBytes(out.Bytes(), got); err != nil {
+			if err := filer.ParseS3ConfigurationFromBytes(withoutSimulationNote(out.Bytes()), got); err != nil {
 				t.Fatalf("parse output: %v", err)
 			}
 			if !proto.Equal(got, tt.want) {
