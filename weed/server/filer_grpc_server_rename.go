@@ -34,6 +34,26 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 
+// checkRenameTarget refuses a rename onto a path where its storage rule would
+// refuse a create and, for a folder, where the rule for what it will hold is
+// read-only, both from one generation of filer.conf. Moving or deleting out of
+// such a place stays possible.
+func (fs *FilerServer) checkRenameTarget(target util.FullPath, isDirectory bool) error {
+	rules := fs.filer.FilerConf.Snapshot()
+	rule := rules.MatchStorageRule(string(target))
+	if rule.ReadOnly || isDirectory && rules.MatchStorageRule(string(target)+"/").ReadOnly {
+		return status.Errorf(codes.FailedPrecondition, "%s: %v", target, filer_pb.ErrReadOnly)
+	}
+	maxFileNameLength := rule.MaxFileNameLength
+	if maxFileNameLength == 0 {
+		maxFileNameLength = fs.filer.MaxFilenameLength
+	}
+	if target.IsLongerFileName(maxFileNameLength) {
+		return status.Errorf(codes.InvalidArgument, "%s: %v", target, filer_pb.ErrEntryNameTooLong)
+	}
+	return nil
+}
+
 // lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
 // name a write goes through. The names have path locks of their own and share
 // one record: writes through two of them would both find the file as they
@@ -67,6 +87,9 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName), false); err != nil {
+		return nil, err
+	}
 
 	oldPath := oldParent.Child(req.OldName)
 	if routed {
@@ -116,6 +139,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {
+				return false, err
+			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
 				return false, err
 			}
@@ -166,6 +192,9 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routed bool) (err error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName), false); err != nil {
+		return err
+	}
 
 	oldPath := oldParent.Child(req.OldName)
 	if routed {
@@ -246,6 +275,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		if oldEntry.IsDirectory() {
+			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {
+				return false, err
+			}
 			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
 				return false, err
 			}
@@ -708,6 +740,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		return nil
 	}
 
+	// The target of the rename has passed checkRenameTarget, and what a moved
+	// folder holds keeps names the filer took once, so no name limit applies
+	// here: one would stop the move halfway.
+	const maxNameLength = 0
+
 	sourceEntry := entry.ShallowClone()
 	sourceEntry.FullPath = oldPath
 
@@ -832,6 +869,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		Quota:              entry.Quota,
 		WORMEnforcedAtTsNs: entry.WORMEnforcedAtTsNs,
 	}
+	newEntry.Attr.Inode = sourceEntry.ShownInode()
 	defer func() {
 		// On failure no covering event adopts the insert's stamp.
 		if retErr != nil {
@@ -856,7 +894,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, fs.filer.MaxFilenameLength)
+		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, maxNameLength)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
@@ -867,9 +905,6 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return replaceErr
 		}
 	} else if skipTargetLookup {
-		if newEntry.FullPath.IsLongerFileName(fs.filer.MaxFilenameLength) {
-			return filer_pb.ErrEntryNameTooLong
-		}
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx)), newEntry); createErr != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
@@ -877,7 +912,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, fs.filer.MaxFilenameLength)
+		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, maxNameLength)
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {

@@ -391,22 +391,7 @@ func (hms *HybridMessageScanner) scanUnflushedDataWithStats(ctx context.Context,
 		key := recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue()
 
 		// Apply column projection
-		values := make(map[string]*schema_pb.Value)
-		if len(options.Columns) == 0 {
-			// Select all columns (excluding system columns from user view)
-			for name, value := range recordValue.Fields {
-				if name != SW_COLUMN_NAME_TIMESTAMP && name != SW_COLUMN_NAME_KEY {
-					values[name] = value
-				}
-			}
-		} else {
-			// Select specified columns only
-			for _, columnName := range options.Columns {
-				if value, exists := recordValue.Fields[columnName]; exists {
-					values[columnName] = value
-				}
-			}
-		}
+		values := projectColumns(recordValue.Fields, options.Columns)
 
 		// Create result with proper source tagging
 		result := HybridScanResult{
@@ -1640,22 +1625,7 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 			key := recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue()
 
 			// Apply column projection
-			values := make(map[string]*schema_pb.Value)
-			if len(s.options.Columns) == 0 {
-				// Select all columns (excluding system columns from user view)
-				for name, value := range recordValue.Fields {
-					if name != SW_COLUMN_NAME_TIMESTAMP && name != SW_COLUMN_NAME_KEY {
-						values[name] = value
-					}
-				}
-			} else {
-				// Select specified columns only
-				for _, columnName := range s.options.Columns {
-					if value, exists := recordValue.Fields[columnName]; exists {
-						values[columnName] = value
-					}
-				}
-			}
+			values := projectColumns(recordValue.Fields, s.options.Columns)
 
 			result := &HybridScanResult{
 				Values:    values,
@@ -1774,4 +1744,31 @@ func (hms *HybridMessageScanner) merge(results []HybridScanResult, left, mid, ri
 		j++
 		k++
 	}
+}
+
+// projectColumns picks the named columns of a record, or all but the system columns when none are
+// named. A name matches a field whatever its case, as the query folds names to lower case
+func projectColumns(fields map[string]*schema_pb.Value, columns []string) map[string]*schema_pb.Value {
+	values := make(map[string]*schema_pb.Value)
+	if len(columns) == 0 {
+		for name, value := range fields {
+			if name != SW_COLUMN_NAME_TIMESTAMP && name != SW_COLUMN_NAME_KEY {
+				values[name] = value
+			}
+		}
+		return values
+	}
+	for _, columnName := range columns {
+		if value, exists := fields[columnName]; exists {
+			values[columnName] = value
+			continue
+		}
+		for name, value := range fields {
+			if strings.EqualFold(name, columnName) {
+				values[name] = value
+				break
+			}
+		}
+	}
+	return values
 }

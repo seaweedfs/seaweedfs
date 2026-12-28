@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -48,6 +49,43 @@ func TestLocalSinkSkipsRemoteOnlyFile(t *testing.T) {
 	}
 	if got, err := os.ReadFile(key); err != nil || len(got) != 0 {
 		t.Errorf("backup after truncate: got %q, err=%v", got, err)
+	}
+}
+
+func TestLocalSinkKeepsModificationTime(t *testing.T) {
+	sink := &LocalSink{}
+	sink.initialize(t.TempDir(), false)
+	sink.SetSourceFiler(&source.FilerSource{})
+	key := filepath.Join(sink.Dir, "file")
+
+	// the second version is older than the first, as after cp -p
+	for _, mtime := range []time.Time{time.Unix(1700000000, 123456789), time.Unix(946684800, 0)} {
+		entry := &filer_pb.Entry{
+			Content:    []byte("data"),
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0444, FileSize: 4, Mtime: mtime.Unix(), MtimeNs: int32(mtime.Nanosecond())},
+		}
+		if err := sink.CreateEntry(key, entry, nil); err != nil {
+			t.Fatal(err)
+		}
+		// file systems keep the time with different precision: compare with what this one stores
+		reference := filepath.Join(sink.Dir, "reference")
+		if err := os.WriteFile(reference, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(reference, time.Time{}, mtime); err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.Stat(reference)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.Stat(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.ModTime().Equal(want.ModTime()) {
+			t.Fatalf("mtime = %v, want %v", got.ModTime().UTC(), want.ModTime().UTC())
+		}
 	}
 }
 

@@ -34,8 +34,12 @@ func (f *Filer) CanRename(ctx context.Context, source, target util.FullPath, old
 }
 
 func (f *Filer) DetectBucket(source util.FullPath) (bucket string) {
-	if strings.HasPrefix(string(source), f.DirBucketsPath+"/") {
-		bucketAndObjectKey := string(source)[len(f.DirBucketsPath)+1:]
+	return DetectBucket(f.DirBucketsPath, source)
+}
+
+func DetectBucket(bucketsPath string, source util.FullPath) (bucket string) {
+	if strings.HasPrefix(string(source), bucketsPath+"/") {
+		bucketAndObjectKey := string(source)[len(bucketsPath)+1:]
 		t := strings.Index(bucketAndObjectKey, "/")
 		if t < 0 {
 			bucket = bucketAndObjectKey

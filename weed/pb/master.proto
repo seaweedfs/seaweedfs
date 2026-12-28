@@ -65,6 +65,12 @@ service Seaweed {
   }
   rpc CollectionStatistics (CollectionStatisticsRequest) returns (CollectionStatisticsResponse) {
   }
+  rpc LookupBucketShard (LookupBucketShardRequest) returns (LookupBucketShardResponse) {
+  }
+  rpc UpdateBucketShard (UpdateBucketShardRequest) returns (UpdateBucketShardResponse) {
+  }
+  rpc LeaseBucketShards (LeaseBucketShardsRequest) returns (LeaseBucketShardsResponse) {
+  }
 }
 
 //////////////////////////////////////////////////
@@ -679,4 +685,50 @@ message VolumeGrowResponse {
   float avg_fill = 1;
   // Number of writable volumes at request time.
   uint32 writable_count = 2;
+}
+
+// BucketShard says which filer owns the metadata of a bucket, and which filers
+// hold a copy of it.
+message BucketShard {
+  string bucket = 1;
+  uint64 version = 2; // of the last change
+  uint64 term = 3; // rises with every change of the owner
+  string owner = 4;
+  repeated string copies = 5;
+  repeated string up_to_date = 6; // the copies that may take over
+}
+
+message LookupBucketShardRequest {
+  string filer_group = 1;
+  repeated string buckets = 2;
+}
+message LookupBucketShardResponse {
+  repeated BucketShard shards = 1; // a bucket without an owner is left out
+}
+
+message UpdateBucketShardRequest {
+  string filer_group = 1;
+  // version is the one the change was made from, 0 for a bucket without an
+  // owner. An empty owner removes the shard.
+  BucketShard shard = 2;
+  // filer is the one asking. Only the owner hands a bucket over while it still
+  // has its lease, and it must have stopped serving the bucket before it asks.
+  string filer = 3;
+  bool force = 4; // make a filer the owner that is no up-to-date copy
+}
+message UpdateBucketShardResponse {
+  BucketShard shard = 1; // as stored now
+  bool conflict = 2; // another change came first: this one was not stored
+}
+
+// A filer serves the buckets it owns only while it has a lease.
+message LeaseBucketShardsRequest {
+  string filer_group = 1;
+  string filer = 2;
+  uint64 table_version = 3; // of the shards the filer knows
+}
+message LeaseBucketShardsResponse {
+  int64 lease_ms = 1; // counted from before the request was sent
+  uint64 table_version = 2;
+  repeated BucketShard shards = 3; // all of the group, when table_version changed
 }
