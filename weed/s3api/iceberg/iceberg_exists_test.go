@@ -99,6 +99,10 @@ func TestListingUnderAMissingNamespaceIs404(t *testing.T) {
 		// "sales" was never created, but it has a child to list
 		{"/v1/warehouse/namespaces?parent=sales", http.StatusOK},
 		{"/v1/warehouse/namespaces?parent=sales%1Femea", http.StatusOK},
+		// a page after the last child is empty
+		{"/v1/warehouse/namespaces?parent=nope&pageToken=nope.zzz", http.StatusNotFound},
+		{"/v1/warehouse/namespaces?parent=finance&pageToken=finance.zzz", http.StatusOK},
+		{"/v1/warehouse/namespaces?parent=sales&pageToken=sales.zzz", http.StatusOK},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			w := httptest.NewRecorder()

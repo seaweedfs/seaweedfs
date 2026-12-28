@@ -80,22 +80,34 @@ func (s *Server) handleListNamespaces(w http.ResponseWriter, r *http.Request) {
 		MaxNamespaces:     pageSize,
 	}
 
-	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "ListNamespaces", req, &resp, identityName)
-	})
-
-	if err != nil {
+	list := func(req *s3tables.ListNamespacesRequest, resp *s3tables.ListNamespacesResponse) error {
+		return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			mgrClient := s3tables.NewManagerClient(client)
+			return s.tablesManager.Execute(r.Context(), mgrClient, "ListNamespaces", req, resp, identityName)
+		})
+	}
+	if err = list(req, &resp); err != nil {
 		glog.Infof("Iceberg: ListNamespaces error: %v", err)
 		writeManagerError(w, err)
 		return
 	}
 
 	// A parent without children has to exist itself. Children are listed even
-	// under a parent that was never created.
-	if len(parentParts) > 0 && len(resp.Namespaces) == 0 && resp.ContinuationToken == "" && pageToken == "" &&
-		s.refuseMissingNamespace(w, r, bucketName, parentParts) {
-		return
+	// under a parent that was never created, and a later page can be empty
+	// while earlier ones were not, so it asks for the first child again.
+	if len(parentParts) > 0 && len(resp.Namespaces) == 0 {
+		hasChildren := false
+		if pageToken != "" {
+			var first s3tables.ListNamespacesResponse
+			if err := list(&s3tables.ListNamespacesRequest{TableBucketARN: bucketARN, Prefix: prefix, MaxNamespaces: 1}, &first); err != nil {
+				writeManagerError(w, err)
+				return
+			}
+			hasChildren = len(first.Namespaces) > 0
+		}
+		if !hasChildren && s.refuseMissingNamespace(w, r, bucketName, parentParts) {
+			return
+		}
 	}
 
 	// Convert to Iceberg format
