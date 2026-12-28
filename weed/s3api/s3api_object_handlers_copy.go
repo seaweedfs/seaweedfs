@@ -337,10 +337,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
-	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored.
+	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored;
+	// in a suspended bucket the copy source has to name that version.
 	// A self-copy that asks for encryption is how an object is re-encrypted in place;
 	// the bucket's default encryption doesn't count as asking.
-	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption) && srcVersioningState != s3_constants.VersioningEnabled {
+	restoresVersion := srcVersioningState == s3_constants.VersioningSuspended && srcVersionId != ""
+	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption || restoresVersion) && srcVersioningState != s3_constants.VersioningEnabled {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}

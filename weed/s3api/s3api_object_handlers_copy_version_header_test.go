@@ -171,3 +171,68 @@ func TestCopyObjectOmitsSourceVersionIdWhenUnversioned(t *testing.T) {
 		t.Fatalf("x-amz-copy-source-version-id = %q, want empty", got)
 	}
 }
+
+// Copying a version onto its own key is how S3 restores it, in a suspended
+// bucket too. A copy that names no version and changes nothing stays refused.
+func TestCopyObjectOntoItselfRestoresANamedVersion(t *testing.T) {
+	const bucket, object, old, latest = "b", "object", "3a8f2c1d9e7b4a6f", "2a8f2c1d9e7b4a6f"
+	for _, tc := range []struct {
+		versioning, versionId string
+		want                  int
+	}{
+		{s3_constants.VersioningEnabled, old, http.StatusOK},
+		{s3_constants.VersioningSuspended, old, http.StatusOK},
+		{s3_constants.VersioningSuspended, "null", http.StatusOK},
+		{s3_constants.VersioningSuspended, "", http.StatusBadRequest},
+		{"", "", http.StatusBadRequest},
+		{"", "null", http.StatusBadRequest},
+	} {
+		t.Run(tc.versioning+"/versionId="+tc.versionId, func(t *testing.T) {
+			filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
+			s3a.iam = &IdentityAccessManagement{}
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Versioning: tc.versioning, Ownership: s3_constants.OwnershipObjectWriter})
+			if tc.versioning != "" {
+				versionedCopyFixture(bucket, object, latest, filer)
+				filer.entries["/buckets/"+bucket+"/"+object+s3_constants.VersionsFolder+"/v_"+old] = &filer_pb.Entry{
+					Name: "v_" + old, Content: []byte("old!"),
+					Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4},
+					Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte(old)},
+				}
+			}
+			if tc.versioning != s3_constants.VersioningEnabled {
+				filer.entries["/buckets/"+bucket+"/"+object] = &filer_pb.Entry{
+					Name: object, Content: []byte("null"),
+					Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4},
+					Extended:   map[string][]byte{},
+				}
+			}
+
+			copySource := "/" + bucket + "/" + object
+			if tc.versionId != "" {
+				copySource += "?versionId=" + tc.versionId
+			}
+			req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+object, nil)
+			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": object})
+			req.Header.Set("X-Amz-Copy-Source", copySource)
+			rr := httptest.NewRecorder()
+			s3a.CopyObjectHandler(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("status = %d, want %d; body: %s", rr.Code, tc.want, rr.Body.String())
+			}
+			if tc.versioning != s3_constants.VersioningSuspended || tc.want != http.StatusOK {
+				return
+			}
+			wantContent := "old!"
+			if tc.versionId == "null" {
+				wantContent = "null"
+			}
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if got := string(filer.entries["/buckets/"+bucket+"/"+object].GetContent()); got != wantContent {
+				t.Fatalf("null version = %q, want %q", got, wantContent)
+			}
+		})
+	}
+}
