@@ -462,7 +462,8 @@ func TestFilerCopyLeavesPlacementToTheFiler(t *testing.T) {
 	})
 }
 
-// Under a filer group a bucket's collection carries the group's prefix.
+// Under a filer group a bucket's collection carries the group's prefix; the
+// bare bucket name is still accepted, as it was before.
 func TestFilerCopyChecksTheBucketCollection(t *testing.T) {
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -482,7 +483,8 @@ func TestFilerCopyChecksTheBucketCollection(t *testing.T) {
 		{collection: "b", accepted: true},
 		{collection: "c"},
 		{filerGroup: "g", collection: "g_b", accepted: true},
-		{filerGroup: "g", collection: "b"},
+		{filerGroup: "g", collection: "b", accepted: true},
+		{filerGroup: "g", collection: "c"},
 	} {
 		t.Run(tc.filerGroup+"/"+tc.collection, func(t *testing.T) {
 			fake := &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://"), dirBuckets: "/buckets", filerGroup: tc.filerGroup}

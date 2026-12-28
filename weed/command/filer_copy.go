@@ -114,11 +114,12 @@ func runCopy(cmd *Command, args []string) bool {
 	if strings.HasPrefix(urlPath, dirBuckets+"/") {
 		restPath := urlPath[len(dirBuckets)+1:]
 		if strings.Index(restPath, "/") > 0 {
-			expectedCollection := restPath[:strings.Index(restPath, "/")]
+			expectedBucket := restPath[:strings.Index(restPath, "/")]
+			expectedCollection := expectedBucket
 			if filerGroup != "" {
-				expectedCollection = fmt.Sprintf("%s_%s", filerGroup, expectedCollection)
+				expectedCollection = fmt.Sprintf("%s_%s", filerGroup, expectedBucket)
 			}
-			if *copyOptions.collection != "" && *copyOptions.collection != expectedCollection {
+			if c := *copyOptions.collection; c != "" && c != expectedCollection && c != expectedBucket {
 				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedCollection, *copyOptions.collection)
 				SetCommandExitStatus(1)
 				return true
