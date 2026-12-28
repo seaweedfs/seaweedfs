@@ -422,14 +422,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			memberRequest.Header = tarMemberHeader(r.Header, header.PAXRecords)
 			writeMember(memberRequest, rel, tr, header.Size)
 		}
-		if failed != s3err.ErrNone && !ignoreErrors {
-			s3err.WriteErrorResponseWithMessage(w, r, failed, failedMember+": "+s3err.GetAPIError(failed).Description)
-			return
-		}
 	} else {
 		for _, zf := range zr.File {
 			if ctxErr := r.Context().Err(); ctxErr != nil {
 				result.Errors = append(result.Errors, ctxErr.Error())
+				failed, failedMember = s3err.ErrInternalError, zf.Name
 				break
 			}
 			rel, ok := filer.SanitizeZipMemberName(zf)
@@ -438,6 +435,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			}
 			if !ok {
 				result.Errors = append(result.Errors, zf.Name+": unsafe member name")
+				failed, failedMember = s3err.ErrInvalidRequest, zf.Name
 				continue
 			}
 			if zf.FileInfo().IsDir() {
@@ -449,15 +447,21 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			memberReader, openErr := zf.Open()
 			if openErr != nil {
 				result.Errors = append(result.Errors, rel+": "+openErr.Error())
+				failed, failedMember = s3err.ErrInvalidRequest, rel
 				continue
 			}
 			writeMember(r, rel, memberReader, int64(zf.UncompressedSize64))
 			memberReader.Close()
 		}
 	}
+	// A snowball client reads the status, not a report of the members.
+	if snowball && failed != s3err.ErrNone && !ignoreErrors {
+		s3err.WriteErrorResponseWithMessage(w, r, failed, failedMember+": "+s3err.GetAPIError(failed).Description)
+		return
+	}
 
 	w.Header().Set(s3_constants.SeaweedFSExtractedCount, strconv.Itoa(len(result.Extracted)))
-	if isTar {
+	if snowball {
 		// Answered as the PutObject it is: S3 SDKs take a 200 whose body is
 		// not XML for an error.
 		setEtag(w, hex.EncodeToString(archiveETag.Sum(nil)))
