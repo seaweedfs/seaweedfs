@@ -305,7 +305,7 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 	}
 
 	totalSize := filer.FileSize(entry)
-	chunkViews, err := filer.ViewFromChunks(context.Background(), localsink.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
+	chunkViews, err := repl_util.ViewFromChunks(localsink.filerSource, entry.GetChunks(), int64(totalSize))
 	if err != nil {
 		return fmt.Errorf("resolve chunks of %s: %w", key, err)
 	}

@@ -32,6 +32,17 @@ func CopyInlineContent(entry *filer_pb.Entry, writeFunc func([]byte) error) erro
 	return nil
 }
 
+// ViewFromChunks is filer.ViewFromChunks over the first size bytes of a
+// source file, resolving its manifests with the source filer's credential.
+func ViewFromChunks(filerSource *source.FilerSource, chunks []*filer_pb.FileChunk, size int64) (*filer.IntervalList[*filer.ChunkView], error) {
+	ctx := context.Background()
+	chunks, _, err := filer.ResolveChunkManifestWithFilerJwt(ctx, filerSource.LookupFileId, filerSource.FilerJwt(), chunks, 0, size, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	return filer.ViewFromChunks(ctx, nil, chunks, 0, size)
+}
+
 // CopyFromChunkViews copies chunk data with optional SSE decryption.
 // If entry has SSE-encrypted chunks, data is decrypted before writing.
 func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerSource *source.FilerSource, writeFunc func(data []byte) error, entry *filer_pb.Entry) error {
@@ -48,11 +59,7 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 			return nil
 		}
 	}
-	var filerJwt security.FilerJwtProvider
-	if filerSource != nil {
-		filerJwt = filerSource.FilerJwt()
-	}
-	return copyChunkViews(chunkViews, filerSource.LookupFileId, filerJwt, writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
+	return copyChunkViews(chunkViews, filerSource.LookupFileId, filerSource.FilerJwt(), writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
 }
 
 // SkipRemoteOnly reports, with a warning, a file whose data is only in remote

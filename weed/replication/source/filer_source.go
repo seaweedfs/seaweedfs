@@ -104,6 +104,9 @@ func (fs *FilerSource) ProxyByFiler() bool {
 }
 
 func (fs *FilerSource) FilerJwt() security.FilerJwtProvider {
+	if fs == nil {
+		return nil
+	}
 	return fs.jwtForFiler
 }
 
