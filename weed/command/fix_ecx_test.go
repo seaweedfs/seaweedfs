@@ -443,6 +443,9 @@ func TestFixEcxFromShardsVifWriteFails(t *testing.T) {
 // Shard 0 is one of those parity can rebuild, so the volume is found by the
 // shards that are left.
 func TestFixEcxFromShardsInDirWithoutShardZero(t *testing.T) {
+	oldStatus := commandExitStatus
+	t.Cleanup(func() { commandExitStatus = oldStatus })
+	commandExitStatus = 0
 	dir := t.TempDir()
 	base, canonical, _, _ := buildAndEncodeTestEcVolume(t, dir, "7", 12, 200)
 	for _, ext := range []string{".ecx", ".idx", ".dat", erasure_coding.ToExt(0)} {
@@ -454,9 +457,17 @@ func TestFixEcxFromShardsInDirWithoutShardZero(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "8.ec32"), nil, 0644); err != nil {
 		t.Fatal(err)
 	}
-	// a volume with too few shards here does not stop the ones after it
-	if err := os.WriteFile(filepath.Join(dir, "6.ec01"), []byte("shard"), 0644); err != nil {
-		t.Fatal(err)
+	// volumes without shard 0 that cannot be repaired here do not stop the others
+	for name, data := range map[string]string{
+		"1_x.ec01": "x",     // no volume id
+		"4.ec03":   "",      // no shard with data
+		"5.ec01":   "shard", // sizes differ
+		"5.ec02":   "shards",
+		"6.ec01":   "shard", // too few shards
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
@@ -474,5 +485,8 @@ func TestFixEcxFromShardsInDirWithoutShardZero(t *testing.T) {
 	}
 	if _, err := os.Stat(base + erasure_coding.ToExt(0)); err != nil {
 		t.Fatalf("shard 0 not reconstructed: %v", err)
+	}
+	if got := CommandExitStatus(); got != 1 {
+		t.Fatalf("exit status = %d, want 1", got)
 	}
 }

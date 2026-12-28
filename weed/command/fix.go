@@ -238,7 +238,7 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 		volumeId, parseErr := strconv.ParseInt(volumeIdStr, 10, 64)
 		if parseErr != nil {
 			fmt.Printf("Failed to parse volume id from %s: %v\n", baseFileName, parseErr)
-			if *fixIgnoreError {
+			if *fixIgnoreError || !util.FileExists(path.Join(basePath, baseFileName+erasure_coding.ToExt(0))) {
 				SetCommandExitStatus(1)
 				continue
 			}
@@ -426,13 +426,16 @@ func doFixOneVolume(basepath string, baseFileName string, collection string, vol
 func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int64) {
 	base := path.Join(basePath, baseFileName)
 
+	// Only volumes holding shard 0 were looked at before, so the others must not
+	// stop the repair of the rest.
+	shardZero, shardZeroErr := os.Stat(base + erasure_coding.ToExt(0))
+	stopOnError := !*fixIgnoreError && shardZeroErr == nil && shardZero.Size() > 0
 	fail := func(err error) {
-		if *fixIgnoreError {
-			glog.Error(err)
-			SetCommandExitStatus(1)
-		} else {
+		if stopOnError {
 			glog.Fatal(err)
 		}
+		glog.Error(err)
+		SetCommandExitStatus(1)
 	}
 
 	ecxName := base + ".ecx"
@@ -568,15 +571,7 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 
 	// Need at least dataShards shards (any data+parity mix) to recover anything.
 	if presentCount < dataShards {
-		err := fmt.Errorf("volume %d: only %d shards present, need at least %d (data shards) to recover", volumeId, presentCount, dataShards)
-		if !present[0] {
-			// The rest is on other servers. Volumes without shard 0 were not looked
-			// at once, so such a one must not stop the repair of the others.
-			glog.Error(err)
-			SetCommandExitStatus(1)
-			return
-		}
-		fail(err)
+		fail(fmt.Errorf("volume %d: only %d shards present, need at least %d (data shards) to recover", volumeId, presentCount, dataShards))
 		return
 	}
 
