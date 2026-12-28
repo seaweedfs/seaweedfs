@@ -12,8 +12,39 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 public class SeaweedTtlIntegrationTest {
+
+    // Chunks written before keep their ttl, so the file would outlive them or leave them behind.
+    @Test
+    public void testTtlCannotChangeOnceDataIsWritten() throws Exception {
+        Server filer = ServerBuilder.forPort(0).addService(new SeaweedFilerGrpc.SeaweedFilerImplBase() {
+            @Override
+            public void getFilerConfiguration(FilerProto.GetFilerConfigurationRequest request,
+                    StreamObserver<FilerProto.GetFilerConfigurationResponse> observer) {
+                observer.onNext(FilerProto.GetFilerConfigurationResponse.getDefaultInstance());
+                observer.onCompleted();
+            }
+        }).build().start();
+        FilerClient client = new FilerClient("localhost", filer.getPort());
+        try {
+            FilerProto.Entry.Builder existing = FilerProto.Entry.newBuilder().setName("appended")
+                    .setAttributes(FilerProto.FuseAttributes.newBuilder().setTtlSec(7200).setFileSize(4))
+                    .addChunks(FilerProto.FileChunk.newBuilder().setFileId("7,100000000").setSize(4));
+            SeaweedOutputStream appending = new SeaweedOutputStream(client, "/dir/appended", existing, 4, 1024, "");
+            appending.setTtlSec(7200);
+            assertThrows(IllegalStateException.class, () -> appending.setTtlSec(0));
+            assertEquals(7200, existing.getAttributes().getTtlSec());
+
+            SeaweedOutputStream fresh = new SeaweedOutputStream(client, "/dir/fresh");
+            fresh.write("data".getBytes());
+            assertThrows(IllegalStateException.class, () -> fresh.setTtlSec(3600));
+        } finally {
+            client.shutdown();
+            filer.shutdownNow().awaitTermination();
+        }
+    }
 
     // The filer drops an expired entry without its chunks, which have to expire on their own.
     @Test

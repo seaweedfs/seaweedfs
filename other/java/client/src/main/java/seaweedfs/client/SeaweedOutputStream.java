@@ -92,7 +92,15 @@ public class SeaweedOutputStream extends OutputStream {
      * Lets the file and its data expire this many seconds after the file was created. Set it before the first write.
      */
     public synchronized void setTtlSec(int ttlSec) {
-        entry.getAttributesBuilder().setTtlSec(ttlSec);
+        synchronized (entry) {
+            if (ttlSec == entry.getAttributes().getTtlSec()) {
+                return;
+            }
+            if (position > 0 || (buffer != null && buffer.position() > 0) || entry.getChunksCount() > 0) {
+                throw new IllegalStateException("the ttl of " + path + " can only be set before its first write");
+            }
+            entry.getAttributesBuilder().setTtlSec(ttlSec);
+        }
     }
 
     /**
