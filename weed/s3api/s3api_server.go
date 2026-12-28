@@ -160,6 +160,7 @@ type S3ApiServer struct {
 	// drops it. Bypasses the gateway's filer health tracking, which no-ops for an
 	// owner outside the static -filer list.
 	unreachableOwners sync.Map
+	silentFilers      silentFilers
 	// Shared ReaderCache used by the S3 GET streaming path. It lives for the
 	// lifetime of the server so that concurrent and repeat reads share a
 	// single in-flight download per chunk, and so that no per-request

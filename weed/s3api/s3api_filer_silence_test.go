@@ -1,0 +1,127 @@
+package s3api
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// waitingFiler answers a call only after wait, and a ping at once unless it hangs.
+type waitingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	name  string
+	wait  time.Duration
+	hangs bool
+	calls atomic.Int32
+}
+
+func (f *waitingFiler) answer(ctx context.Context) error {
+	f.calls.Add(1)
+	select {
+	case <-time.After(f.wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *waitingFiler) Ping(ctx context.Context, _ *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	if f.hangs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &filer_pb.PingResponse{}, nil
+}
+
+func (f *waitingFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: f.name}}, f.answer(ctx)
+}
+
+func (f *waitingFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	for range 2 {
+		if err := f.answer(stream.Context()); err != nil {
+			return err
+		}
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: f.name}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *waitingFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{FileId: f.name, Location: &filer_pb.Location{Url: "v"}}, f.answer(ctx)
+}
+
+func (f *waitingFiler) CreateEntry(ctx context.Context, _ *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{}, f.answer(ctx)
+}
+
+// A filer that hangs keeps its connections open, and gRPC takes 80 seconds to give
+// one up. Calls that only read are asked of the next filer long before.
+func TestSilentFilerIsLeftForTheNext(t *testing.T) {
+	times := &silenceTimes{answer: 20 * time.Millisecond, ping: 100 * time.Millisecond, pause: 20 * time.Millisecond}
+	calls := map[string]func(s3a *S3ApiServer) (filer string, err error){
+		"lookup": func(s3a *S3ApiServer) (string, error) {
+			entry, err := s3a.getEntry("/buckets/b", "o")
+			return entry.GetName(), err
+		},
+		"list": func(s3a *S3ApiServer) (string, error) {
+			entries, _, err := s3a.list("/buckets/b", "", "", false, 10)
+			if len(entries) != 2 || entries[0].Name != entries[1].Name {
+				t.Errorf("listed %v", entries)
+				return "", err
+			}
+			return entries[0].Name, err
+		},
+		"assign": func(s3a *S3ApiServer) (string, error) {
+			resp, err := s3a.assignUploadVolume(context.Background(), &filer_pb.AssignVolumeRequest{})
+			return resp.GetFileId(), err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				first *waitingFiler
+				want  string
+			}{
+				{&waitingFiler{name: "first", wait: 2 * time.Second, hangs: true}, "second"},
+				{&waitingFiler{name: "first", wait: 300 * time.Millisecond}, "first"}, // slow, but there
+			} {
+				second := &waitingFiler{name: "second"}
+				s3a := newFailoverTestServer(t, startFakeFiler(t, tc.first), startFakeFiler(t, second))
+				s3a.silentFilers.times = times
+				got, err := call(s3a)
+				if err != nil || got != tc.want {
+					t.Errorf("a first filer that hangs=%v: answer of %q, error %v, want that of %q", tc.first.hangs, got, err, tc.want)
+				}
+				if tc.want == "first" {
+					if n := second.calls.Load(); n != 0 {
+						t.Errorf("the second filer was asked %d times while the first was slow", n)
+					}
+					continue
+				}
+				start := time.Now()
+				if got, err = call(s3a); err != nil || got != "second" || time.Since(start) >= times.ping {
+					t.Errorf("the next call: answer of %q after %v, error %v, want the second filer asked at once", got, time.Since(start), err)
+				}
+			}
+		})
+	}
+}
+
+// A change is left to finish: the filer can still make it once it goes on.
+func TestSilentFilerKeepsAChange(t *testing.T) {
+	first, second := &waitingFiler{wait: 200 * time.Millisecond, hangs: true}, &waitingFiler{}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
+	s3a.silentFilers.times = &silenceTimes{answer: 10 * time.Millisecond, ping: 20 * time.Millisecond}
+	if err := s3a.mkFile("/buckets/b", "o", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if first.calls.Load() != 1 || second.calls.Load() != 0 {
+		t.Errorf("the first filer got the create %d times, the second %d times, want 1 and 0", first.calls.Load(), second.calls.Load())
+	}
+}

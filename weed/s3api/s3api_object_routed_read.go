@@ -34,7 +34,7 @@ func (s3a *S3ApiServer) unreachableOwnerTTL() time.Duration {
 // deadline, so an owner that cannot answer (a dropped SYN waits out gRPC's 20 s
 // connect timeout) costs the read that long before the walk asks the next
 // filer, any of which reads the same entry. The current filer and every later
-// attempt run unbounded, as before. The deadline covers the wait for the
+// attempt have no deadline, only silentFilers. The deadline covers the wait for the
 // owner's first response only: answered lifts it, so a stream that has started
 // answering runs to its end (the walk cannot replay it past that point).
 //
@@ -198,6 +198,9 @@ func (s3a *S3ApiServer) markOwnerUnreachable(owner pb.ServerAddress) {
 }
 
 func (s3a *S3ApiServer) ownerRecentlyUnreachable(owner pb.ServerAddress) bool {
+	if s3a.silentFilers.has(owner) {
+		return true
+	}
 	if v, ok := s3a.unreachableOwners.Load(owner); ok {
 		return time.Now().Before(v.(time.Time))
 	}

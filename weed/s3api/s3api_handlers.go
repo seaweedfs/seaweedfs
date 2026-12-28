@@ -114,7 +114,11 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 	ordered = append(ordered, unhealthy...)
 
 	var lastErr error
-	for _, filer := range ordered {
+	for i, filer := range ordered {
+		isLast := i == len(ordered)-1
+		if i > 0 && !isLast && s3a.silentFilers.has(filer) {
+			continue // the preferred one under another address
+		}
 		var received atomic.Bool
 		fnRan := false
 		// Background, not ctx: WithGrpcClient's context only decides whether an
@@ -126,7 +130,12 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 			}
 			fnRan = true
 			authedConn := security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken)
-			return fn(filer_pb.NewSeaweedFilerClient(receiveTrackingConn{ClientConnInterface: authedConn, received: &received}))
+			conn := receiveTrackingConn{ClientConnInterface: authedConn, received: &received}
+			// The last filer is waited for, as there is no other to ask.
+			if replayable && !streamingMode && !isLast {
+				conn.silence = &silenceWatch{filer: filer, silent: &s3a.silentFilers, ping: s3a.pingFiler}
+			}
+			return fn(filer_pb.NewSeaweedFilerClient(conn))
 		}, filer.ToGrpcAddress(), false, s3a.option.GrpcDialOption)
 
 		if err == nil {
@@ -222,35 +231,48 @@ func filerConnReady(ctx context.Context, conn *grpc.ClientConn) bool {
 type receiveTrackingConn struct {
 	grpc.ClientConnInterface
 	received *atomic.Bool
+	silence  *silenceWatch
 }
 
 func (c receiveTrackingConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	ctx, heard, end := c.silence.watch(ctx, method)
+	defer end()
 	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	heard()
 	if err == nil {
 		c.received.Store(true)
 	}
-	return err
+	return silenceError(ctx, err)
 }
 
 func (c receiveTrackingConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	ctx, heard, end := c.silence.watch(ctx, method)
 	stream, err := c.ClientConnInterface.NewStream(ctx, desc, method, opts...)
 	if err != nil {
-		return nil, err
+		heard()
+		defer end()
+		return nil, silenceError(ctx, err)
 	}
-	return receiveTrackingStream{ClientStream: stream, received: c.received}, nil
+	return receiveTrackingStream{ClientStream: stream, received: c.received, ctx: ctx, heard: heard, end: end}, nil
 }
 
 type receiveTrackingStream struct {
 	grpc.ClientStream
 	received *atomic.Bool
+
+	ctx        context.Context
+	heard, end func()
 }
 
 func (s receiveTrackingStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
+	s.heard()
 	if err == nil {
 		s.received.Store(true)
+		return nil
 	}
-	return err
+	defer s.end()
+	return silenceError(s.ctx, err)
 }
 
 func (s3a *S3ApiServer) AdjustedUrl(location *filer_pb.Location) string {
