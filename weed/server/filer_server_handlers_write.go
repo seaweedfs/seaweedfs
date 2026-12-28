@@ -319,7 +319,7 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 
 	rule := fs.filer.FilerConf.MatchStorageRule(requestURI)
 
-	if rule.ReadOnly {
+	if rule.ReadOnly && ctx.Value(pastQuotaKey{}) == nil {
 		// Name the read-only prefix so the caller knows which path is locked and why.
 		// MatchStorageRule leaves LocationPrefix empty when several rules merge; fall back to the request path.
 		prefix := rule.LocationPrefix

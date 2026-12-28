@@ -3,14 +3,17 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func newAssignTestServer(fc *filer.FilerConf, diskType string) *FilerServer {
@@ -127,6 +130,72 @@ func TestCreateEntryReadOnlyReturnsErrorCode(t *testing.T) {
 	}
 	if want := "read only: /buckets/overquota"; !strings.HasPrefix(resp.Error, want) {
 		t.Fatalf("CreateEntry error = %q, want prefix %q", resp.Error, want)
+	}
+}
+
+// A bucket over quota still takes deletes. In a versioned bucket a delete stores
+// a marker, so the flag quota enforcement sets lets that through and nothing else.
+func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
+	const bucketRule = "/buckets/b/"
+	marker := &filer_pb.Entry{
+		Name:       "v_1",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0770},
+		Extended:   map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")},
+	}
+	markerFolder := &filer_pb.Entry{
+		Name:        "k" + s3_constants.VersionsFolder,
+		IsDirectory: true,
+		Attributes:  &filer_pb.FuseAttributes{FileMode: 0770 | uint32(os.ModeDir)},
+		Extended:    map[string][]byte{s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true")},
+	}
+	emptyObject := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileMode: 0770}}
+
+	for _, tc := range []struct {
+		name  string
+		quota int64
+		rules []string // read-only
+		dir   string
+		entry *filer_pb.Entry
+		taken bool
+	}{
+		{"delete marker", 1, []string{bucketRule}, "/buckets/b/k.versions", marker, true},
+		{"versions folder naming a marker", 1, []string{bucketRule}, "/buckets/b", markerFolder, true},
+		{"empty object", 1, []string{bucketRule}, "/buckets/b", emptyObject, false},
+		{"locked by hand, no quota", 0, []string{bucketRule}, "/buckets/b/k.versions", marker, false},
+		{"locked by hand, quota disabled", -1, []string{bucketRule}, "/buckets/b/k.versions", marker, false},
+		{"locked above the bucket", 1, []string{bucketRule, "/buckets/"}, "/buckets/b/k.versions", marker, false},
+		{"locked inside the bucket", 1, []string{bucketRule, "/buckets/b/k"}, "/buckets/b/k.versions", marker, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _ := newTxnTestServer(t, map[string]*filer.Entry{
+				"/buckets/b": {Attr: filer.Attr{Mode: os.ModeDir | 0755}, Quota: tc.quota},
+			})
+			for _, prefix := range tc.rules {
+				mustSetObjectTxnStorageConf(t, fs, &filer_pb.FilerConf_PathConf{LocationPrefix: prefix, ReadOnly: true})
+			}
+			want := filer_pb.FilerError_READ_ONLY
+			if tc.taken {
+				want = filer_pb.FilerError_OK
+			}
+
+			created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+				Directory: tc.dir,
+				Entry:     proto.Clone(tc.entry).(*filer_pb.Entry),
+			})
+			if err != nil || created.ErrorCode != want {
+				t.Errorf("CreateEntry = %v %q %v, want %v", created.GetErrorCode(), created.GetError(), err, want)
+			}
+
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey: "/buckets/b/k",
+				Mutations: []*filer_pb.ObjectMutation{
+					{Type: filer_pb.ObjectMutation_PUT, Directory: tc.dir, Entry: proto.Clone(tc.entry).(*filer_pb.Entry)},
+				},
+			})
+			if err != nil || resp.ErrorCode != want {
+				t.Errorf("ObjectTransaction = %v %q %v, want %v", resp.GetErrorCode(), resp.GetError(), err, want)
+			}
+		})
 	}
 }
 

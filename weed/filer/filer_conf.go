@@ -393,6 +393,19 @@ func (fc *FilerConf) ApplyBucketQuotaReadOnly(locationPrefix string, usedSize, q
 	return locConf.ReadOnly, true
 }
 
+// ReadOnlyOnlyAt reports whether the rule at locationPrefix is the only one that
+// makes path read-only.
+func (fc *FilerConf) ReadOnlyOnlyAt(path, locationPrefix string) (only bool) {
+	fc.Snapshot().trie.MatchPrefix([]byte(path), func(_ []byte, rule *filer_pb.FilerConf_PathConf) bool {
+		if !rule.ReadOnly {
+			return true
+		}
+		only = rule.LocationPrefix == locationPrefix
+		return only
+	})
+	return only
+}
+
 // ClearReadOnly clears the read-only flag on the rule at exactly locationPrefix,
 // reporting whether the flag was set. This is the explicit unlock for a flag that
 // ApplyBucketQuotaReadOnly can no longer clear once the quota is gone.

@@ -675,6 +675,8 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_LOCK_NOT_HELD
 	case errors.Is(err, filer_pb.ErrStoreNotShared):
 		return filer_pb.FilerError_STORE_NOT_SHARED
+	case errors.Is(err, filer_pb.ErrReadOnly):
+		return filer_pb.FilerError_READ_ONLY
 	}
 	return filer_pb.FilerError_OK
 }
@@ -1405,12 +1407,39 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 	if entry.Remote != nil {
 		entry.TtlSec = 0
 	}
+	if isDeleteRecord(entry) && fs.readOnlyForQuotaOnly(ctx, entry.FullPath) {
+		ctx = context.WithValue(ctx, pastQuotaKey{}, true)
+	}
 	so, err := fs.detectStorageOption(ctx, string(entry.FullPath), "", "", entry.TtlSec, "", "", "", "")
 	if err != nil {
 		return nil, err
 	}
 	entry.ApplyStorageTtl(so.TtlSeconds)
 	return so, nil
+}
+
+// pastQuotaKey marks a write that a bucket over its quota still takes.
+type pastQuotaKey struct{}
+
+// isDeleteRecord reports whether entry is what a delete in a versioned bucket
+// stores: the delete marker, or the .versions folder pointing at it. Neither
+// holds data.
+func isDeleteRecord(entry *filer.Entry) bool {
+	return len(entry.GetChunks()) == 0 && len(entry.Content) == 0 &&
+		(string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true" ||
+			string(entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true")
+}
+
+// readOnlyForQuotaOnly reports whether path is read-only because its bucket is
+// over quota and for no other reason: quota enforcement sets the flag on the
+// bucket's own rule, and only for a bucket that has a quota.
+func (fs *FilerServer) readOnlyForQuotaOnly(ctx context.Context, path util.FullPath) bool {
+	bucket := fs.filer.DetectBucket(path)
+	if bucket == "" || !fs.filer.FilerConf.ReadOnlyOnlyAt(string(path), fs.filer.DirBucketsPath+"/"+bucket+"/") {
+		return false
+	}
+	entry, err := fs.filer.FindEntry(ctx, util.NewFullPath(fs.filer.DirBucketsPath, bucket))
+	return err == nil && entry.Quota > 0
 }
 
 // applyObjectMutation applies a single mutation while the transaction's path

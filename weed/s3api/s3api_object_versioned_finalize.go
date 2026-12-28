@@ -223,6 +223,8 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 			return 0, s3err.ErrPreconditionFailed
 		}
 		return 0, s3err.ErrNoSuchUpload
+	case resp.ErrorCode == filer_pb.FilerError_READ_ONLY:
+		return 0, s3err.ErrAccessDenied
 	case resp.Error != "":
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s: %s", bucket, object, uploadID, resp.Error)
 		return 0, s3err.ErrInternalError
