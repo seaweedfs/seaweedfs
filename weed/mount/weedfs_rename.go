@@ -547,6 +547,11 @@ const (
 	RenameWhiteout  = 1 << 2
 )
 
+func (wfs *WFS) inDifferentBuckets(oldDir, newDir util.FullPath) bool {
+	root := wfs.option.FilerBucketsPath
+	return root != "" && filer.DetectBucket(root, oldDir) != filer.DetectBucket(root, newDir)
+}
+
 func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string, newName string) (code fuse.Status) {
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
@@ -670,6 +675,13 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldPath, oldEntry); wormEnforced {
 		return fuse.EPERM
+	}
+
+	// The filer refuses these. EXDEV has mv copy the file instead, which it
+	// should not do with a whole bucket.
+	isBucket := string(oldDir) == wfs.option.FilerBucketsPath && oldEntry.IsDirectory && !strings.HasPrefix(oldName, ".")
+	if !isBucket && wfs.inDifferentBuckets(oldDir, newDir) {
+		return fuse.Status(syscall.EXDEV)
 	}
 
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
@@ -885,9 +897,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			}
 		}
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
+		left := replacedInode != 0 && wfs.leftBeforeRename(ctx, replacedInode, newPath)
 		var err error
 		movedTsNs, err = wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
-		if err == nil && replacedInode != 0 {
+		if err == nil && replacedInode != 0 && !left {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark, or its new name, and leaves
 			// the new content alone; after a refused rename it publishes.
@@ -972,6 +985,10 @@ func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.S
 	switch {
 	case said(target + ": " + filer_pb.ErrEntryAlreadyExists.Error()):
 		return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
+	case said(target + ": " + filer_pb.ErrReadOnly.Error()):
+		return readOnlyStatus
+	case said(target + ": " + filer_pb.ErrEntryNameTooLong.Error()):
+		return fuse.Status(syscall.ENAMETOOLONG)
 	case errors.Is(err, filer_pb.ErrNotFound), said(filer_pb.ErrNotFound.Error()):
 		return fuse.Status(syscall.ENOENT)
 	case said(target + " is not empty"):

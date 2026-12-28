@@ -1112,7 +1112,7 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemS3,
 			Name:      "bucket_object_count",
-			Help:      "Current number of objects in each S3 bucket (logical count, deduplicated across replicas).",
+			Help:      "Master collection FileCount per S3 bucket, sampled every minute. The count can exceed the number of visible S3 keys because large objects span multiple chunks and old records from overwrites or deletes can persist until vacuum.",
 		}, []string{"bucket"})
 
 	S3BucketQuotaBytesGauge = prometheus.NewGaugeVec(
@@ -1667,7 +1667,9 @@ func bucketMetricTTLControl() {
 // UpdateBucketSizeMetrics updates the bucket size gauges
 // logicalSize is the deduplicated size (accounting for replication)
 // physicalSize is the raw size including all replicas
-// objectCount is the number of objects in the bucket (deduplicated)
+// objectCount is the Master collection's FileCount, sampled every minute.
+// One S3 key can span multiple chunks, and records from overwrites or deletes
+// can still count until vacuum reclaims them.
 func UpdateBucketSizeMetrics(bucket string, logicalSize, physicalSize float64, objectCount float64) {
 	S3BucketSizeBytesGauge.WithLabelValues(bucket).Set(logicalSize)
 	S3BucketPhysicalSizeBytesGauge.WithLabelValues(bucket).Set(physicalSize)

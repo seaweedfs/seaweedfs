@@ -103,3 +103,38 @@ func TestNotResourceAllowWithUnresolvedVariable(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceWildcardMatchesNewlineInKey(t *testing.T) {
+	engine := NewPolicyEngine()
+	policyJSON := `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{
+				"Effect": "Allow",
+				"Principal": "*",
+				"Action": "s3:GetObject",
+				"Resource": "arn:aws:s3:::test-bucket/*"
+			},
+			{
+				"Effect": "Deny",
+				"Principal": "*",
+				"Action": "s3:GetObject",
+				"Resource": "arn:aws:s3:::test-bucket/secret*"
+			}
+		]
+	}`
+	if err := engine.SetBucketPolicy("test-bucket", policyJSON); err != nil {
+		t.Fatalf("Failed to set bucket policy: %v", err)
+	}
+
+	for _, key := range []string{"secretXa.txt", "secret\na.txt", "secret/q\n.txt", "secret\r\na.txt"} {
+		args := &PolicyEvaluationArgs{
+			Action:    "s3:GetObject",
+			Resource:  "arn:aws:s3:::test-bucket/" + key,
+			Principal: "*",
+		}
+		if result := engine.EvaluatePolicy("test-bucket", args); result != PolicyResultDeny {
+			t.Errorf("key %q: got %v, want Deny", key, result)
+		}
+	}
+}

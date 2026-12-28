@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/compression"
@@ -223,6 +224,11 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 	binary.BigEndian.PutUint32(recordCountBytes, uint32(len(smqRecords)))
 	batch = append(batch, recordCountBytes...)
 
+	// whether the topic's keys and values have a schema is asked once for the batch: a registry that
+	// does not answer costs its timeout each time
+	hasKeySchema := sync.OnceValue(func() bool { return f.handler.hasKeySchema(topicName) })
+	hasValueSchema := sync.OnceValue(func() bool { return f.handler.hasValueSchema(topicName) })
+
 	// Add individual records from SMQ records
 	for _, smqRecord := range smqRecords {
 		// Build individual record
@@ -241,7 +247,7 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message
-		key := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey())
+		key := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetKey(), true, hasKeySchema)
 		if key == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null key
 		} else {
@@ -250,7 +256,7 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 		}
 
 		// Value length and value (varint + data) - decode RecordValue to get original Kafka message
-		value := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue())
+		value := f.handler.decodeRecordValueToKafkaMessage(topicName, smqRecord.GetValue(), false, hasValueSchema)
 
 		if value == nil {
 			recordBytes = append(recordBytes, encodeVarint(-1)...) // null value
