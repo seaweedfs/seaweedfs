@@ -190,7 +190,7 @@ key = ""
 # The host name is not checked, so the certificate files can be shared.
 # Set verify_server_host = true under [grpc] or a [grpc.<component>] section to
 # require that a server certificate is valid for the host or IP that component
-# dials, as the Rust volume server always does.
+# dials.
 # Each [grpc.<component>] section also accepts optional client_cert/client_key,
 # presented when that component dials other servers. Set them when your CA
 # issues separate serverAuth-only and clientAuth-only certificates; when unset,

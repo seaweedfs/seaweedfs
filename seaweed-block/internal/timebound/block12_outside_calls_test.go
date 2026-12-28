@@ -207,10 +207,17 @@ func indirectWriterSites(t *testing.T, root string, scope map[string]bool, cause
 					if callee == nil {
 						return true
 					}
-					if (callee.Name() == "UpdateEntry" || callee.Name() == "CreateEntry" || callee.Name() == "DeleteEntry") && callee.Pkg() != nil && strings.Contains(callee.Pkg().Path(), "frontend/chunkstore") && !strings.HasSuffix(rel, ".pb.go") {
+					if (callee.Name() == "UpdateEntry" || callee.Name() == "UpdateEntryIfChunks" || callee.Name() == "CreateEntry" || callee.Name() == "DeleteEntry") && callee.Pkg() != nil && strings.Contains(callee.Pkg().Path(), "frontend/chunkstore") && !strings.HasSuffix(rel, ".pb.go") {
 						last := ""
 						if len(c.Args) > 0 {
 							last = types.ExprString(c.Args[len(c.Args)-1])
+						}
+						// UpdateEntryIfChunks(ctx, dir, e, expected, fids): its condition is the 4th argument, not the last.
+						if callee.Name() == "UpdateEntryIfChunks" {
+							last = ""
+							if len(c.Args) > 3 {
+								last = types.ExprString(c.Args[3])
+							}
 						}
 						entryWrites = append(entryWrites, entryWrite{file: rel, fn: tf.name, method: callee.Name(), line: fset.Position(c.Pos()).Line, lastArg: last})
 					}

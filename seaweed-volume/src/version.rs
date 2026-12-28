@@ -18,6 +18,24 @@ pub fn commit() -> &'static str {
         .unwrap_or("")
 }
 
+/// The operating system, named as Go's `runtime.GOOS`.
+pub fn goos() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    }
+}
+
+/// The CPU architecture, named as Go's `runtime.GOARCH`.
+pub fn goarch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        arch => arch,
+    }
+}
+
 pub fn version_number() -> &'static str {
     static VERSION_NUMBER: OnceLock<String> = OnceLock::new();
     VERSION_NUMBER

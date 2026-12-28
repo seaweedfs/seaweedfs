@@ -315,9 +315,11 @@ type UpdateTableRequest struct {
 }
 
 type UpdateTableResponse struct {
-	TableARN         string `json:"tableARN"`
-	VersionToken     string `json:"versionToken"`
-	MetadataLocation string `json:"metadataLocation,omitempty"`
+	Name             string   `json:"name"`
+	Namespace        []string `json:"namespace"`
+	TableARN         string   `json:"tableARN"`
+	VersionToken     string   `json:"versionToken"`
+	MetadataLocation string   `json:"metadataLocation,omitempty"`
 }
 
 type RenameTableRequest struct {

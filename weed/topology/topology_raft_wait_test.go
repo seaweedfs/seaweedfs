@@ -141,7 +141,7 @@ func TestDoBarrierReusesOnlySameTermBarrier(t *testing.T) {
 	}
 }
 
-func newRaftNode(t *testing.T, id string, fsm hashicorpRaft.FSM) (*hashicorpRaft.Raft, hashicorpRaft.ServerAddress, *hashicorpRaft.InmemTransport) {
+func newRaftNode(t *testing.T, id string, fsm hashicorpRaft.FSM, timeouts ...time.Duration) (*hashicorpRaft.Raft, hashicorpRaft.ServerAddress, *hashicorpRaft.InmemTransport) {
 	t.Helper()
 	conf := hashicorpRaft.DefaultConfig()
 	conf.LocalID = hashicorpRaft.ServerID(id)
@@ -149,6 +149,9 @@ func newRaftNode(t *testing.T, id string, fsm hashicorpRaft.FSM) (*hashicorpRaft
 	conf.ElectionTimeout = 50 * time.Millisecond
 	conf.LeaderLeaseTimeout = 50 * time.Millisecond
 	conf.CommitTimeout = 5 * time.Millisecond
+	for _, timeout := range timeouts {
+		conf.HeartbeatTimeout, conf.ElectionTimeout, conf.LeaderLeaseTimeout = timeout, timeout, timeout
+	}
 	conf.LogOutput = io.Discard
 	store := hashicorpRaft.NewInmemStore()
 	addr, transport := hashicorpRaft.NewInmemTransport("")
@@ -218,5 +221,32 @@ func TestDoBarrierFailsWhenTheTermMovesDuringTheWait(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("DoBarrier did not return")
+	}
+}
+
+func TestLeaderConfirmedByVotersOnly(t *testing.T) {
+	fsm := func() *blockingFSM { f := &blockingFSM{release: make(chan struct{})}; f.unblock(); return f }
+	r1, addr1, trans1 := newRaftNode(t, "m1", fsm(), time.Second)
+	_, addr2, trans2 := newRaftNode(t, "m2", fsm(), time.Second)
+	_, addr3, trans3 := newRaftNode(t, "m3", fsm(), time.Second)
+	trans1.Connect(addr2, trans2)
+	trans1.Connect(addr3, trans3)
+	trans2.Connect(addr1, trans1)
+	trans3.Connect(addr1, trans1)
+	if err := r1.BootstrapCluster(hashicorpRaft.Configuration{Servers: []hashicorpRaft.Server{
+		{ID: "m1", Address: addr1},
+		{ID: "m2", Address: addr2},
+		{ID: "m3", Address: addr3, Suffrage: hashicorpRaft.Nonvoter},
+	}}).Error(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "m1 to lead", func() bool { return r1.State() == hashicorpRaft.Leader })
+	topo := &Topology{HashicorpRaft: r1}
+	if _, err := topo.LeaderConfirmedAt(); err != nil {
+		t.Fatal(err)
+	}
+	trans1.Disconnect(addr2)
+	if _, err := topo.LeaderConfirmedAt(); err == nil {
+		t.Fatal("confirmed without the other voter")
 	}
 }

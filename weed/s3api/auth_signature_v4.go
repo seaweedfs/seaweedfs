@@ -1107,12 +1107,12 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 	return s3err.ErrNone
 }
 
-// verifySignedHeadersCoverage checks x-amz-* headers and the vector search
-// mode header against SignedHeaders. AWS SigV4 requires every x-amz-* header
-// present in the request to be covered by the signature; without this check a
-// presigned-URL holder can add unsigned headers (ACL, tagging, storage class,
-// user metadata, encryption options, object lock) that the server still
-// persists to object metadata.
+// verifySignedHeadersCoverage checks x-amz-* headers, the vector search mode
+// header and the one that has an archive unpacked against SignedHeaders. AWS SigV4
+// requires every x-amz-* header present in the request to be covered by the
+// signature; without this check a presigned-URL holder can add unsigned headers
+// (ACL, tagging, storage class, user metadata, encryption options, object lock)
+// that the server still persists to object metadata.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
@@ -1124,7 +1124,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 	}
 	for name := range r.Header {
 		lower := strings.ToLower(name)
-		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode {
+		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode && !strings.EqualFold(name, s3_constants.SeaweedFSExtract) {
 			continue
 		}
 		if _, ok := signedSet[lower]; ok {

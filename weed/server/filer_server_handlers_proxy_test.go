@@ -589,3 +589,73 @@ func TestProxySemaphore_PerHostIsolation(t *testing.T) {
 		releaseProxySemaphore(hostA)
 	}
 }
+
+// A read whose client has left must give its slot back at once, even though the
+// volume server has not answered: otherwise the abandoned reads of a slow disk
+// hold every slot and the reads of clients still waiting queue behind them.
+func TestProxyAbandonedReadReleasesSlot(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+
+	var arrived atomic.Int32
+	var slow atomic.Bool
+	slow.Store(true)
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wait := slow.Load() // before arrived, which lets the test clear slow
+		arrived.Add(1)
+		if wait {
+			<-release
+		}
+	}))
+	defer volume.Close()
+	defer unblock()
+	defer proxySemaphores.Delete(volume.Listener.Addr().String())
+
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 0, "", 0, "", "")}
+	filer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, volume.URL+"/"+proxyTestFileId)
+	}))
+	defer filer.Close()
+	defer unblock()
+
+	get := func(ctx context.Context) (int, error) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, filer.URL, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+
+	ctx, leave := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for i := 0; i < proxyReadConcurrencyPerVolumeServer; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = get(ctx) }()
+	}
+	for deadline := time.Now().Add(5 * time.Second); arrived.Load() < proxyReadConcurrencyPerVolumeServer; {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d reads reached the volume server", arrived.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	slow.Store(false)
+	leave()
+	wg.Wait()
+
+	next, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	status, err := get(next)
+	if err != nil {
+		t.Fatalf("a read waited behind %d reads whose clients had left: %v", proxyReadConcurrencyPerVolumeServer, err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("read after the abandoned ones: status %d, want %d", status, http.StatusOK)
+	}
+	if got := arrived.Load(); got != proxyReadConcurrencyPerVolumeServer+1 {
+		t.Fatalf("volume server saw %d reads, want %d", got, proxyReadConcurrencyPerVolumeServer+1)
+	}
+}

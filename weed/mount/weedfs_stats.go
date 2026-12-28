@@ -124,9 +124,11 @@ func (wfs *WFS) StatFs(cancel <-chan struct{}, in *fuse.InHeader, out *fuse.Stat
 	// statfs would take the mount for hung. Only the first statfs waits, for
 	// the first refresh.
 	if first := wfs.refreshStats(); first != nil {
+		ctx, cancelFunc := ctxFromCancel(cancel)
+		defer cancelFunc()
 		select {
 		case <-first:
-		case <-cancel:
+		case <-ctx.Done():
 			return fuse.EINTR
 		}
 	}

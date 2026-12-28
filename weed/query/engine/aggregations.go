@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -268,26 +269,9 @@ func (comp *AggregationComputer) computeGlobalMin(spec AggregationSpec, dataSour
 	// Step 1: Get minimum from parquet statistics
 	for _, fileStats := range dataSources.ParquetFiles {
 		for _, fileStat := range fileStats {
-			// Try case-insensitive column lookup
-			var colStats *ParquetColumnStats
-			var found bool
-
-			// First try exact match
-			if stats, exists := fileStat.ColumnStats[spec.Column]; exists {
-				colStats = stats
-				found = true
-			} else {
-				// Try case-insensitive lookup
-				for colName, stats := range fileStat.ColumnStats {
-					if strings.EqualFold(colName, spec.Column) {
-						colStats = stats
-						found = true
-						break
-					}
-				}
-			}
-
-			if found && colStats != nil && colStats.MinValue != nil {
+			// the column is spelled as its field is; a file without that field holds only NULLs
+			colStats := fileStat.ColumnStats[spec.Column]
+			if colStats != nil && colStats.MinValue != nil {
 				if globalMinValue == nil || comp.engine.compareValues(colStats.MinValue, globalMinValue) < 0 {
 					globalMinValue = colStats.MinValue
 					extractedValue := comp.engine.extractRawValue(colStats.MinValue)
@@ -314,14 +298,10 @@ func (comp *AggregationComputer) computeGlobalMin(spec AggregationSpec, dataSour
 			}
 
 			if liveLogMin != nil {
-				if globalMin == nil {
+				liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMin)
+				if globalMinValue == nil || comp.engine.compareValues(liveLogSchemaValue, globalMinValue) < 0 {
 					globalMin = liveLogMin
-				} else {
-					liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMin)
-					if liveLogSchemaValue != nil && comp.engine.compareValues(liveLogSchemaValue, globalMinValue) < 0 {
-						globalMin = liveLogMin
-						globalMinValue = liveLogSchemaValue
-					}
+					globalMinValue = liveLogSchemaValue
 				}
 			}
 		}
@@ -344,26 +324,9 @@ func (comp *AggregationComputer) computeGlobalMax(spec AggregationSpec, dataSour
 	// Step 1: Get maximum from parquet statistics
 	for _, fileStats := range dataSources.ParquetFiles {
 		for _, fileStat := range fileStats {
-			// Try case-insensitive column lookup
-			var colStats *ParquetColumnStats
-			var found bool
-
-			// First try exact match
-			if stats, exists := fileStat.ColumnStats[spec.Column]; exists {
-				colStats = stats
-				found = true
-			} else {
-				// Try case-insensitive lookup
-				for colName, stats := range fileStat.ColumnStats {
-					if strings.EqualFold(colName, spec.Column) {
-						colStats = stats
-						found = true
-						break
-					}
-				}
-			}
-
-			if found && colStats != nil && colStats.MaxValue != nil {
+			// the column is spelled as its field is; a file without that field holds only NULLs
+			colStats := fileStat.ColumnStats[spec.Column]
+			if colStats != nil && colStats.MaxValue != nil {
 				if globalMaxValue == nil || comp.engine.compareValues(colStats.MaxValue, globalMaxValue) > 0 {
 					globalMaxValue = colStats.MaxValue
 					extractedValue := comp.engine.extractRawValue(colStats.MaxValue)
@@ -390,14 +353,10 @@ func (comp *AggregationComputer) computeGlobalMax(spec AggregationSpec, dataSour
 			}
 
 			if liveLogMax != nil {
-				if globalMax == nil {
+				liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMax)
+				if globalMaxValue == nil || comp.engine.compareValues(liveLogSchemaValue, globalMaxValue) > 0 {
 					globalMax = liveLogMax
-				} else {
-					liveLogSchemaValue := comp.engine.convertRawValueToSchemaValue(liveLogMax)
-					if liveLogSchemaValue != nil && comp.engine.compareValues(liveLogSchemaValue, globalMaxValue) > 0 {
-						globalMax = liveLogMax
-						globalMaxValue = liveLogSchemaValue
-					}
+					globalMaxValue = liveLogSchemaValue
 				}
 			}
 		}
@@ -455,25 +414,17 @@ func (e *SQLEngine) executeAggregationQueryWithPlan(ctx context.Context, hybridS
 		}
 	}
 
-	// Extract time filters and validate that WHERE clause contains only time-based predicates
+	// Extract time filters to narrow the scan
 	startTimeNs, stopTimeNs := int64(0), int64(0)
-	onlyTimePredicates := true
 	if stmt.Where != nil {
-		startTimeNs, stopTimeNs, onlyTimePredicates = e.extractTimeFiltersWithValidation(stmt.Where.Expr)
+		startTimeNs, stopTimeNs = e.extractTimeFilters(stmt.Where.Expr)
 	}
 
-	// FAST PATH WITH TIME-BASED OPTIMIZATION:
-	// Allow fast path only for queries without WHERE clause or with time-only WHERE clauses
-	// This prevents incorrect results when non-time predicates are present
-	canAttemptFastPath := stmt.Where == nil || onlyTimePredicates
-
-	if canAttemptFastPath {
+	// The fast path answers from parquet statistics and log row counts, which cover whole files,
+	// so it cannot apply a WHERE clause, not even one on time only
+	if stmt.Where == nil {
 		if isDebugMode(ctx) {
-			if stmt.Where == nil {
-				fmt.Printf("\nFast path optimization attempt (no WHERE clause)...\n")
-			} else {
-				fmt.Printf("\nFast path optimization attempt (time-only WHERE clause)...\n")
-			}
+			fmt.Printf("\nFast path optimization attempt (no WHERE clause)...\n")
 		}
 		fastResult, canOptimize := e.tryFastParquetAggregationWithPlan(ctx, hybridScanner, aggregations, plan, startTimeNs, stopTimeNs, stmt)
 		if canOptimize {
@@ -488,7 +439,7 @@ func (e *SQLEngine) executeAggregationQueryWithPlan(ctx context.Context, hybridS
 		}
 	} else {
 		if isDebugMode(ctx) {
-			fmt.Printf("Fast path not applicable due to complex WHERE clause\n")
+			fmt.Printf("Fast path not applicable with a WHERE clause\n")
 		}
 	}
 
@@ -695,6 +646,13 @@ func (e *SQLEngine) tryFastParquetAggregationWithPlan(ctx context.Context, hybri
 		return nil, false
 	}
 
+	// MIN and MAX are read from files only, which miss the rows a broker has not flushed
+	if dataSources.BrokerUnflushedCount > 0 && slices.ContainsFunc(aggregations, func(spec AggregationSpec) bool {
+		return spec.Function == FuncMIN || spec.Function == FuncMAX
+	}) {
+		return nil, false
+	}
+
 	// Build partition list for aggregation computer
 	// Note: discoverTopicPartitions always returns absolute paths
 	partitions, err := e.discoverTopicPartitions(hybridScanner.topic.Namespace, hybridScanner.topic.Name)
@@ -877,7 +835,7 @@ func (e *SQLEngine) computeAggregations(results []HybridScanResult, aggregations
 			var min interface{}
 			var minValue *schema_pb.Value
 			for _, result := range results {
-				if value := e.findColumnValue(result, spec.Column); value != nil {
+				if value := e.findColumnValue(result, spec.Column); value != nil && !e.isNullValue(value) {
 					if minValue == nil || e.compareValues(value, minValue) < 0 {
 						minValue = value
 						min = e.extractRawValue(value)
@@ -890,7 +848,7 @@ func (e *SQLEngine) computeAggregations(results []HybridScanResult, aggregations
 			var max interface{}
 			var maxValue *schema_pb.Value
 			for _, result := range results {
-				if value := e.findColumnValue(result, spec.Column); value != nil {
+				if value := e.findColumnValue(result, spec.Column); value != nil && !e.isNullValue(value) {
 					if maxValue == nil || e.compareValues(value, maxValue) > 0 {
 						maxValue = value
 						max = e.extractRawValue(value)
@@ -908,9 +866,11 @@ func (e *SQLEngine) computeAggregations(results []HybridScanResult, aggregations
 func (e *SQLEngine) canUseParquetStatsForAggregation(spec AggregationSpec) bool {
 	switch spec.Function {
 	case FuncCOUNT:
-		return spec.Column == "*" || e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column)
+		// statistics count rows, so counting a column, which may hold NULLs, needs a scan
+		return spec.Column == "*" || e.isSystemColumn(spec.Column)
 	case FuncMIN, FuncMAX:
-		return e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column)
+		// statistics and log rows name the timestamp _ts_ns, so _ts is answered by a scan
+		return !strings.EqualFold(spec.Column, SW_DISPLAY_NAME_TIMESTAMP) && (e.isSystemColumn(spec.Column) || e.isRegularColumn(spec.Column))
 	case FuncSUM, FuncAVG:
 		// These require scanning actual values, not just min/max
 		return false

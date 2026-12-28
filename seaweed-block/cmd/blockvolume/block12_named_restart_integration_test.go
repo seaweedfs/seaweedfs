@@ -53,13 +53,18 @@ func newNamedProc(t *testing.T) *namedProc {
 // the front acts on the record of n1 (its updates and its reads).
 func newNamedProcWithFaults(t *testing.T) (*namedProc, *faultFiler) {
 	t.Helper()
+	return newNamedProcWithFaultsOf(t, false)
+}
+
+func newNamedProcWithFaultsOf(t *testing.T, large bool) (*namedProc, *faultFiler) {
+	t.Helper()
 	if testListenHost() != "127.0.0.1" {
 		t.Fatal("the filer front requires loopback")
 	}
 	var f *faultFiler
 	cluster := startWorkspaceWeedWith(t, t.TempDir(), w4WeedOpts{VolumeSizeLimitMB: 256, VolumeMax: 32,
 		FilerBind: "127.0.0.2", FilerFront: func(c *w4WeedCluster) { f = newFaultFiler(t, c) }})
-	p := newNamedProcOn(t, cluster)
+	p := newNamedProcOf(t, cluster, large)
 	entry, err := layout.NamedRecordEntry("n1")
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +74,12 @@ func newNamedProcWithFaults(t *testing.T) (*namedProc, *faultFiler) {
 }
 
 func newNamedProcOn(t *testing.T, cluster *w4WeedCluster) *namedProc {
+	t.Helper()
+	return newNamedProcOf(t, cluster, false)
+}
+
+// newNamedProcOf creates n1 with 256 MiB, or with 257 GiB if large.
+func newNamedProcOf(t *testing.T, cluster *w4WeedCluster, large bool) *namedProc {
 	t.Helper()
 	h := newPlannedHandoffHarness(t)
 	env := &handoffEnv{h: h, cluster: cluster, chunkPath: fmt.Sprintf("/named-%d", time.Now().UnixNano())}
@@ -88,8 +99,14 @@ func newNamedProcOn(t *testing.T, cluster *w4WeedCluster) *namedProc {
 		}
 	}()
 	t.Cleanup(func() { _ = ln.Close() })
-	// The invocation is literal for the CLI's argument guard.
-	out, errOut, code := env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "268435456")
+	// The invocations are literal for the CLI's argument guard.
+	var out, errOut string
+	var code int
+	if large {
+		out, errOut, code = env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "275951648768")
+	} else {
+		out, errOut, code = env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "268435456")
+	}
 	var created map[string]any
 	_ = json.Unmarshal([]byte(out), &created)
 	if code != 0 || created["outcome"] != "CREATED" {

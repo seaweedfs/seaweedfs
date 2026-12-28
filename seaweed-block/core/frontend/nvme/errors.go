@@ -36,14 +36,16 @@ const (
 
 // NVMe Status Codes within SCTCommandSpecific that are
 // load-bearing for Fabric Connect (NVMe-oF spec §3.3.1).
-// 0x80 (Connect Invalid Parameters) is the canonical code
-// when a Connect command names a SubNQN the target does not
-// host — distinct from auth (0x85) and from Invalid Host
-// (0x82) which is reserved for HostNQN policy rejection.
+// Invalid Parameters (0x82) refuses a Connect whose data does
+// not fit: a SubNQN the target does not host, a controller ID
+// that is not there or belongs to another host. Its result
+// names the field (refuseConnect). Invalid Host (0x84) is for
+// a host that is not allowed; nothing sends it. 0x80 is
+// Incompatible Format and must not be sent for either.
 const (
-	SCConnectInvalidParameters uint8 = 0x80
 	SCConnectControllerBusy    uint8 = 0x81
-	SCConnectInvalidHost       uint8 = 0x82
+	SCConnectInvalidParameters uint8 = 0x82
+	SCConnectInvalidHost       uint8 = 0x84
 
 	// AsyncEventRequestLimitExceeded is returned when the host
 	// sends more AERs than the controller advertised via

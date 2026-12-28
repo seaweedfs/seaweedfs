@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/jpeg"
@@ -981,5 +982,48 @@ func TestUrlencodedUploadStoresTheBody(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, body, string(n.Data), method)
 		require.EqualValues(t, 1000000, n.LastModified, method)
+	}
+}
+
+func TestVolumeUploadResponseSize(t *testing.T) {
+	vs := newUploadLimitVolumeServer(0, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	for _, tc := range []struct {
+		path, data string
+		status     int
+	}{
+		{"/1,01637037d6", "", http.StatusCreated},
+		{"/1,02637037d6", "abc", http.StatusCreated},
+		{"/invalid,01637037d6", "", http.StatusBadRequest},
+	} {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		part, err := form.CreateFormFile("file", "file")
+		require.NoError(t, err)
+		_, err = io.WriteString(part, tc.data)
+		require.NoError(t, err)
+		require.NoError(t, form.Close())
+		req := httptest.NewRequest(http.MethodPost, tc.path, &body)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		resp := httptest.NewRecorder()
+		vs.PostHandler(resp, req)
+
+		require.Equal(t, tc.status, resp.Code, resp.Body.String())
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &result))
+		if tc.status == http.StatusBadRequest {
+			require.Len(t, result, 1)
+			require.NotEmpty(t, result["error"])
+			continue
+		}
+		require.Equal(t, float64(len(tc.data)), result["size"])
+		require.Equal(t, "file", result["name"])
+		require.NotEmpty(t, result["eTag"])
+		require.NotContains(t, result, "error")
 	}
 }

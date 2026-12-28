@@ -130,6 +130,8 @@ func (logBuffer *LogBuffer) LoopProcessLogData(readerName string, startPosition 
 			logBuffer.ReleaseMemory(bytesBuf)
 			bytesBuf = nil // keep the deferred release from double-freeing if ReadFromBuffer panics
 		}
+		// before the read, or an entry appended right after it is taken for a known one
+		lastTsNs := logBuffer.LastTsNs.Load()
 		bytesBuf, batchIndex, bytesBufPooled, err = logBuffer.ReadFromBuffer(lastReadPosition)
 		if err == ResumeFromDiskError {
 			// Try to read from disk if readFromDiskFn is available
@@ -230,8 +232,6 @@ func (logBuffer *LogBuffer) LoopProcessLogData(readerName string, startPosition 
 				isDone = true
 				return
 			}
-			lastTsNs := logBuffer.LastTsNs.Load()
-
 			for lastTsNs == logBuffer.LastTsNs.Load() {
 				if !waitForDataFn() {
 					isDone = true
@@ -358,6 +358,8 @@ func (logBuffer *LogBuffer) LoopProcessLogDataWithOffset(readerName string, star
 			logBuffer.ReleaseMemory(bytesBuf)
 			bytesBuf = nil // keep the deferred release from double-freeing if ReadFromBuffer panics
 		}
+		// before the read, or an entry appended right after it is taken for a known one
+		lastTsNs := logBuffer.LastTsNs.Load()
 		bytesBuf, offset, bytesBufPooled, err = logBuffer.ReadFromBuffer(lastReadPosition)
 		glog.V(4).Infof("ReadFromBuffer for %s returned bytesBuf=%v, offset=%d, err=%v", readerName, bytesBuf != nil, offset, err)
 
@@ -476,8 +478,6 @@ func (logBuffer *LogBuffer) LoopProcessLogDataWithOffset(readerName string, star
 				}
 				return lastReadPosition, isDone, ResumeFromDiskError
 			}
-
-			lastTsNs := logBuffer.LastTsNs.Load()
 
 			for lastTsNs == logBuffer.LastTsNs.Load() {
 				if !waitForDataFn() {

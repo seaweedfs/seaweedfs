@@ -6,11 +6,12 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
+	"path/filepath"
 	"strings"
 
 	"google.golang.org/grpc"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -70,25 +71,35 @@ func runDownload(cmd *Command, args []string) bool {
 }
 
 func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId, saveDir string) error {
-	fileUrl, jwt, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
+	fileUrl, _, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
 	if lookupError != nil {
 		return lookupError
 	}
-	filename, _, rc, err := util_http.DownloadFile(fileUrl, jwt)
+	filename, header, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
 	if err != nil {
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	if filename == "" {
+	// Only the legacy filename= marker identifies a chunk list. The decoded
+	// output name may be empty or come from filename* instead.
+	_, legacyName, _ := strings.Cut(header.Get("Content-Disposition"), "filename=")
+	legacyBase := filepath.Base(strings.Trim(legacyName, `"`))
+	isFileList := strings.HasSuffix(legacyBase, "-list")
+	if isFileList {
+		filename = strings.TrimSuffix(filename, "-list")
+	}
+	if !filepath.IsLocal(filename) || filename == "." {
 		filename = fileId
 	}
-	isFileList := false
-	if strings.HasSuffix(filename, "-list") {
-		// old command compatible
-		isFileList = true
-		filename = filename[0 : len(filename)-len("-list")]
+	root, err := os.OpenRoot(filepath.Clean(saveDir))
+	if err != nil {
+		return err
 	}
-	f, err := os.OpenFile(path.Join(saveDir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	defer root.Close()
+	f, err := root.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	if err != nil && filename != fileId {
+		f, err = root.OpenFile(fileId, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	}
 	if err != nil {
 		return err
 	}
@@ -121,13 +132,25 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	return nil
 }
 
+// readJwt is the token for reading fileId where jwt.signing.read is set. A
+// volume server checks it against the id without its extension and "_n" suffix.
+func readJwt(fileId string) string {
+	if dot := strings.LastIndex(fileId, "."); dot > 0 {
+		fileId = fileId[:dot]
+	}
+	if sep := strings.LastIndex(fileId, "_"); sep > 0 {
+		fileId = fileId[:sep]
+	}
+	return filer.JwtForVolumeServer(fileId)
+}
+
 func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, fileId string) (filename string, content []byte, e error) {
-	fileUrl, jwt, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
+	fileUrl, _, lookupError := operation.LookupFileId(masterFn, grpcDialOption, fileId)
 	if lookupError != nil {
 		return "", nil, lookupError
 	}
 	var rc *http.Response
-	if filename, _, rc, e = util_http.DownloadFile(fileUrl, jwt); e != nil {
+	if filename, _, rc, e = util_http.DownloadFile(fileUrl, readJwt(fileId)); e != nil {
 		return "", nil, e
 	}
 	defer util_http.CloseResponse(rc)

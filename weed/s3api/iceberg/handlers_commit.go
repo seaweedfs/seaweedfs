@@ -178,7 +178,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 				hasAssertCreate := hasAssertCreateRequirement(req.Requirements)
 				hasStagedTemplate := baseMetadata != nil
 				if !(stageCreateEnabled && (hasAssertCreate || hasStagedTemplate)) {
-					writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName))
+					writeError(w, http.StatusNotFound, "NoSuchTableException", "Table does not exist: "+fullName(namespace, tableName))
 					return
 				}
 				var stagedAt time.Time
@@ -204,7 +204,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 						validateAgainst = baseMetadata
 					}
 					if requirementErr := requirement.Validate(validateAgainst); requirementErr != nil {
-						writeError(w, http.StatusConflict, "CommitFailedException", "Requirement failed: "+requirementErr.Error())
+						writeError(w, http.StatusConflict, "CommitFailedException", requirementFailedMessage(requirementErr))
 						return
 					}
 				}
@@ -322,7 +322,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 		for _, requirement := range req.Requirements {
 			if err := requirement.Validate(currentMetadata); err != nil {
-				writeError(w, http.StatusConflict, "CommitFailedException", "Requirement failed: "+err.Error())
+				writeError(w, http.StatusConflict, "CommitFailedException", requirementFailedMessage(err))
 				return
 			}
 		}

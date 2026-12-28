@@ -2,7 +2,9 @@ package sqlutil
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplitStatements(t *testing.T) {
@@ -35,6 +37,21 @@ func TestSplitStatements(t *testing.T) {
 			name:     "Escaped quotes in strings",
 			input:    `SELECT 'don''t split; here' FROM users; SELECT * FROM orders;`,
 			expected: []string{`SELECT 'don''t split; here' FROM users`, "SELECT * FROM orders"},
+		},
+		{
+			name:     "Backslash-escaped quote in an escape string",
+			input:    "SELECT E'it\\'s; one' FROM users; SELECT e'a\\\\'; SELECT 'b\\'; SELECT date'2020-01-01'; SELECT cafe\u0301e'c\\';",
+			expected: []string{"SELECT E'it\\'s; one' FROM users", "SELECT e'a\\\\'", "SELECT 'b\\'", "SELECT date'2020-01-01'", "SELECT cafe\u0301e'c\\'"},
+		},
+		{
+			name:     "Escape string continued after a newline",
+			input:    "SELECT E'a' \t\r\n 'b\\'; c'; SELECT E'a' 'b\\'; SELECT 'a'\n'b\\'; SELECT 2",
+			expected: []string{"SELECT E'a' \t\r\n 'b\\'; c'", "SELECT E'a' 'b\\'", "SELECT 'a'\n'b\\'", "SELECT 2"},
+		},
+		{
+			name:     "Dollar-quoted strings",
+			input:    "SELECT $$ E'abc\\'$$; SELECT $t$a;b$$c$t$ FROM users; SELECT $1; SELECT $\u0661$a;b$\u0661$; SELECT 2",
+			expected: []string{"SELECT $$ E'abc\\'$$", "SELECT $t$a;b$$c$t$ FROM users", "SELECT $1", "SELECT $\u0661$a;b$\u0661$", "SELECT 2"},
 		},
 		{
 			name:     "Escaped quotes in identifiers",
@@ -153,5 +170,25 @@ func TestSplitStatements_EdgeCases(t *testing.T) {
 				t.Errorf("SplitStatements() = %v, expected %v", result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestSplitStatementsDollarQuotesLinear(t *testing.T) {
+	inputs := map[string]string{
+		"many short quotes":       "SELECT " + strings.Repeat("$$x$$ ", 50000),
+		"long tag over dollars":   "SELECT $" + strings.Repeat("a", 50000) + "$" + strings.Repeat("$", 250000),
+		"long tag over near tags": "SELECT $" + strings.Repeat("a", 1000) + "$" + strings.Repeat("$"+strings.Repeat("a", 999), 250),
+	}
+	for name, input := range inputs {
+		done := make(chan struct{})
+		go func() {
+			SplitStatements(input)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: splitting %d bytes took over 5s", name, len(input))
+		}
 	}
 }

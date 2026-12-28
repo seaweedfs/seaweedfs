@@ -81,7 +81,7 @@ func TestAllActivePriorStates_EmptyInputs(t *testing.T) {
 }
 
 func TestAllActivePriorStates_SeedsAllActionsAsActive(t *testing.T) {
-	// Every (bucket, ruleHash, actionKind) tuple from the inputs must
+	// Every action of an enabled days rule must
 	// receive a PriorState with BootstrapComplete=true and
 	// Mode=ModeEventDriven so the scheduler dispatches matched events
 	// immediately rather than waiting for a per-action bootstrap walk.

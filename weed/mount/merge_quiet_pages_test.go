@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,21 +158,29 @@ func (p *proxyVolume) committed(t *testing.T) (*filer_pb.Entry, []byte) {
 // startProxyFiler serves chunks with proxy and the filer API with filerServer.
 // Its gRPC port is the HTTP port plus 10000, the default, so the plain
 // host:port address names both: the chunk proxy builds upload URLs from the
-// address string itself.
+// address string itself. The system picks the gRPC port and the HTTP port
+// follows from it: macOS hands out ports up to 65535, most of them too high to
+// add 10000 to.
 func startProxyFiler(t *testing.T, w *WFS, proxy http.Handler, filerServer filer_pb.SeaweedFilerServer) {
 	t.Helper()
 	for attempt := 0; ; attempt++ {
-		srv := httptest.NewServer(proxy)
-		_, portText, _ := net.SplitHostPort(srv.Listener.Addr().String())
-		port, _ := strconv.Atoi(portText)
-		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+10000))
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			srv.Close()
+			t.Fatal(err)
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		httpListener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port-10000))
+		if err != nil {
+			listener.Close()
 			if attempt < 50 {
 				continue
 			}
-			t.Fatalf("no free gRPC port next to an HTTP port: %v", err)
+			t.Fatalf("no free HTTP port next to a gRPC port: %v", err)
 		}
+		srv := httptest.NewUnstartedServer(proxy)
+		srv.Listener.Close()
+		srv.Listener = httpListener
+		srv.Start()
 		t.Cleanup(srv.Close)
 		server := pb.NewGrpcServer()
 		filer_pb.RegisterSeaweedFilerServer(server, filerServer)

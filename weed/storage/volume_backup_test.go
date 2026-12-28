@@ -2,6 +2,7 @@ package storage
 
 import (
 	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -244,5 +245,43 @@ func TestDatSizeCoveredByIndexKeySorted(t *testing.T) {
 	covered, err := v.DatSizeCoveredByIndex(int64(idxSize))
 	if err != nil || covered != int64(datSize) {
 		t.Fatalf("key-sorted covered %d, want %d, err %v", covered, datSize, err)
+	}
+}
+
+// The old .vif and .sdx are gone before the commit marker is written, so a
+// crash after the marker cannot load the new files with the old copy's
+// read-only flag or sorted index.
+func TestReplaceWithDropsOldVolumeInfoBeforeCommit(t *testing.T) {
+	dir, idxDir := t.TempDir(), t.TempDir()
+	v, err := NewVolume(dir, idxDir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.PersistReadOnly(true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v.IndexFileName()+".sdx", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	rebuildDir := filepath.Join(dir, "1.rebuild")
+	if err := os.Mkdir(rebuildDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := NewVolume(rebuildDir, rebuildDir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the commit marker goes stops ReplaceWith at that step.
+	if err := os.Mkdir(v.FileName(".cpc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.ReplaceWith(rebuilt); err == nil {
+		t.Fatal("ReplaceWith wrote its commit marker over a directory")
+	}
+	if _, err := os.Stat(v.FileName(".vif")); !os.IsNotExist(err) {
+		t.Fatalf("the old .vif is still there when the commit marker is written: %v", err)
+	}
+	if _, err := os.Stat(v.IndexFileName() + ".sdx"); !os.IsNotExist(err) {
+		t.Fatalf("the old .sdx is still there when the commit marker is written: %v", err)
 	}
 }

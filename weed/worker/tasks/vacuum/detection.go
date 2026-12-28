@@ -6,6 +6,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/worker/tasks/base"
 	"github.com/seaweedfs/seaweedfs/weed/worker/tasks/util"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
@@ -58,6 +59,12 @@ func Detection(metrics []*types.VolumeHealthMetrics, clusterInfo *types.ClusterI
 			continue
 		}
 
+		// As the master's sweep, leave a volume with a missing copy alone.
+		if underReplicated(clusterInfo, replicas) {
+			glog.V(1).Infof("VACUUM: Skipping volume %d, it has fewer copies than its replication asks for", vid)
+			continue
+		}
+
 		priority := types.TaskPriorityNormal
 		if primary.GarbageRatio > 0.6 {
 			priority = types.TaskPriorityHigh
@@ -106,6 +113,25 @@ func Detection(metrics []*types.VolumeHealthMetrics, clusterInfo *types.ClusterI
 	}
 
 	return results, nil
+}
+
+// underReplicated reports whether fewer servers hold the volume than its
+// replication asks for.
+func underReplicated(clusterInfo *types.ClusterInfo, replicas []*types.VolumeHealthMetrics) bool {
+	if clusterInfo == nil || clusterInfo.ActiveTopology == nil {
+		return false
+	}
+	copies := 1
+	for _, m := range replicas {
+		if rp, err := super_block.NewReplicaPlacementFromByte(byte(m.ExpectedReplicas)); err == nil {
+			copies = max(copies, rp.GetCopyCount())
+		}
+	}
+	servers := make(map[string]bool)
+	for _, location := range clusterInfo.ActiveTopology.GetVolumeLocations(replicas[0].VolumeID, replicas[0].Collection) {
+		servers[location.ServerID] = true
+	}
+	return len(servers) > 0 && len(servers) < copies
 }
 
 // pickPrimaryReplica returns the eligible replica with the highest garbage

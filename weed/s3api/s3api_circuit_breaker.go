@@ -127,12 +127,14 @@ func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Req
 		// together, and only the slot bounds that burst on the filer's store.
 		// DeleteObjects, a POST, keeps one for the body it reads into memory.
 		deleteObject := r.Method == http.MethodDelete && !r.URL.Query().Has("uploadId")
+		releaseUploadSlot := func() {}
 		if action == s3_constants.ACTION_WRITE && !deleteObject && cb.uploadLimited() {
 			charged := cb.uploadCharge(r)
 			if !cb.waitForUploadSlot(w, r, charged) {
 				return
 			}
-			defer cb.releaseUploadSlot(charged)
+			releaseUploadSlot = sync.OnceFunc(func() { cb.releaseUploadSlot(charged) })
+			defer releaseUploadSlot()
 			if cb.s3a.option.ConcurrentUploadLimit > 0 {
 				r = r.WithContext(util.WithUploadCharge(r.Context(), charged))
 			}
@@ -151,17 +153,20 @@ func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Req
 		bucket := vars["bucket"]
 
 		rollback, errCode := cb.limit(r, bucket, action)
-		defer func() {
+		undo := func() {
 			for _, rf := range rollback {
 				rf()
 			}
-		}()
-
-		if errCode == s3err.ErrNone {
-			f(w, r)
+		}
+		if errCode != s3err.ErrNone {
+			// Give back what the refused request holds before its body is drained.
+			undo()
+			releaseUploadSlot()
+			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		s3err.WriteErrorResponse(w, r, errCode)
+		defer undo()
+		f(w, r)
 	}
 
 	// The interceptor is consulted per request rather than captured here, so it

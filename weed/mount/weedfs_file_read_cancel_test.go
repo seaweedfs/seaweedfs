@@ -67,6 +67,7 @@ func startRemoteRead(t *testing.T, fake *remoteReadFiler, cancel chan struct{}) 
 // original request. Interrupts come from any handled signal, Go's preemption
 // SIGURG included, so EIO here would fail healthy reads.
 func TestReadInterruptedReturnsEINTR(t *testing.T) {
+	endInterrupted(t, 0)
 	fake := &remoteReadFiler{stalled: true, started: make(chan struct{})}
 	cancel := make(chan struct{})
 	done := startRemoteRead(t, fake, cancel)

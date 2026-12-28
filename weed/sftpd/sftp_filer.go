@@ -663,6 +663,18 @@ func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags 
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
 		return err
 	}
+	// A new size is new content, which a read-only location refuses, as it
+	// does an upload; so is a cut of inline content past the recorded size.
+	if flags.Size && !entry.IsDirectory && (attrs.Size != filer.FileSize(entry) || uint64(len(entry.Content)) > attrs.Size) {
+		fc, err := fs.readFilerConf()
+		if err != nil {
+			return err
+		}
+		if fc.MatchStorageRule(absPath).ReadOnly {
+			glog.V(0).Infof("permission denied for user %s: %s is read-only", fs.principalName(), absPath)
+			return errPermissionDenied
+		}
+	}
 	// A new size would cut the ciphertext or pad it with plain zeros.
 	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
 		return errEncryptedContent

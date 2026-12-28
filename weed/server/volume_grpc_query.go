@@ -20,7 +20,11 @@ func (vs *VolumeServer) Query(req *volume_server_pb.QueryRequest, stream volume_
 		}
 
 		n := new(needle.Needle)
-		volumeId, _ := needle.NewVolumeId(vid)
+		volumeId, err := needle.NewVolumeId(vid)
+		if err != nil {
+			glog.V(0).Infof("volume query failed to parse fid %s: %v", fid, err)
+			return err
+		}
 		if err := n.ParsePath(id_cookie); err != nil {
 			glog.V(0).Infof("volume query failed to parse fid %s: %v", fid, err)
 			return err

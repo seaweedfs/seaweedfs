@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/ec"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
@@ -137,6 +139,7 @@ func (c *commandVolumeServerEvacuate) volumeServerEvacuate(commandEnv *CommandEn
 	defer func() {
 		c.topologyInfo = nil
 	}()
+	reportMaintenanceServers(writer, c.topologyInfo)
 
 	if err := c.evacuateNormalVolumes(commandEnv, volumeServer, skipNonMoveable, applyChange, writer); err != nil {
 		return err
@@ -375,16 +378,7 @@ func (c *commandVolumeServerEvacuate) planMoveAwayOneEcVolume(ecShardInfo *maste
 		if failed[ecShardOnServer{thisNode.Info.Id, ecShardInfo.Id, int(shardId)}] {
 			continue
 		}
-		// Sort by: 1) fewest shards of this volume, 2) most free EC slots
-		// This ensures we prefer nodes with capacity and balanced shard distribution
-		slices.SortFunc(otherNodes, func(a, b *EcNode) int {
-			aShards := a.LocalShardIdCount(ecShardInfo.Id)
-			bShards := b.LocalShardIdCount(ecShardInfo.Id)
-			if aShards != bShards {
-				return aShards - bShards // Prefer fewer shards
-			}
-			return b.FreeEcSlot - a.FreeEcSlot // Then prefer more free slots
-		})
+		sortByEcShardsOfVolume(otherNodes, ecShardInfo)
 
 		shardPlanned := false
 		skippedNodes := 0
@@ -448,6 +442,40 @@ func (c *commandVolumeServerEvacuate) planMoveAwayOneEcVolume(ecShardInfo *maste
 	return planned, true
 }
 
+// sortByEcShardsOfVolume puts first the node where another shard of the volume
+// is best placed for the volume to survive the loss of a rack, a machine or the
+// node: those with the fewest shards of it, in this order. A machine that has
+// as many as the volume can lose comes after the others. Ties go to the node
+// with the most free EC slots.
+func sortByEcShardsOfVolume(nodes []*EcNode, ecShardInfo *master_pb.VolumeEcShardInformationMessage) {
+	vid, parityShards := ecShardInfo.Id, erasure_coding.EcShardsVolumeParityShards(ecShardInfo)
+	rackOf := func(n *EcNode) string { return string(n.DC) + ":" + string(n.Rack) }
+	machineOf := func(n *EcNode) string {
+		return rackOf(n) + ":" + pb.NewServerAddressFromDataNode(n.Info).ToHost()
+	}
+	// Two disks can hold a copy of the same shard, which counts once.
+	inRack, onMachine, onNode := make(map[string]erasure_coding.ShardBits), make(map[string]erasure_coding.ShardBits), make(map[*EcNode]erasure_coding.ShardBits)
+	for _, n := range nodes {
+		for _, disk := range n.Info.DiskInfos {
+			for _, eci := range disk.GetEcShardInfos() {
+				if eci.Id == vid {
+					bits := erasure_coding.ShardBits(eci.EcIndexBits)
+					onNode[n] |= bits
+					inRack[rackOf(n)] |= bits
+					onMachine[machineOf(n)] |= bits
+				}
+			}
+		}
+	}
+	slices.SortFunc(nodes, func(a, b *EcNode) int {
+		machineA, machineB := onMachine[machineOf(a)].Count(), onMachine[machineOf(b)].Count()
+		return cmp.Or(
+			machineA/parityShards-machineB/parityShards,
+			inRack[rackOf(a)].Count()-inRack[rackOf(b)].Count(), machineA-machineB, onNode[a].Count()-onNode[b].Count(),
+			b.FreeEcSlot-a.FreeEcSlot)
+	})
+}
+
 // unplanEcMove takes a failed move back out of the in-memory model: the shard is
 // on its source again and the target's slot is free.
 func unplanEcMove(p plannedEcMove) {
@@ -504,24 +532,32 @@ func moveAwayOneNormalVolume(commandEnv *CommandEnv, volumeReplicas map[uint32][
 			return v.DiskType == vol.DiskType
 		})
 	}
-	// most empty one is in the front
+	// Most empty one is in the front, by its slots. Its disks can be full all the
+	// same, so one that had no space for a volume comes after the others.
 	slices.SortFunc(otherNodes, func(a, b *Node) int {
-		return cmp.Compare(a.localVolumeRatio(maxVolumeCountFn), b.localVolumeRatio(maxVolumeCountFn))
+		return cmp.Or(a.refused-b.refused, cmp.Compare(a.localVolumeRatio(maxVolumeCountFn), b.localVolumeRatio(maxVolumeCountFn)))
 	})
+	var noSpace error
 	for i := 0; i < len(otherNodes); i++ {
 		emptyNode := otherNodes[i]
 		if freeVolumeCountfn(emptyNode.info) <= 0 {
 			continue
 		}
 		hasMoved, err = maybeMoveOneVolume(commandEnv, volumeReplicas, thisNode, vol, emptyNode, applyChange)
+		if isRefusedForSpace(err) {
+			fmt.Fprintf(os.Stdout, "  %s has no space for volume %d\n", emptyNode.info.Id, vol.Id)
+			emptyNode.refused++
+			noSpace = err
+			continue
+		}
 		if err != nil {
 			return
 		}
 		if hasMoved {
-			break
+			return
 		}
 	}
-	return
+	return false, noSpace
 }
 
 func (c *commandVolumeServerEvacuate) nodesOtherThan(volumeServers []*Node, thisServer string) (thisNodes []*Node, otherNodes []*Node) {

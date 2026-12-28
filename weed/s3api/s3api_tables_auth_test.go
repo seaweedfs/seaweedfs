@@ -187,6 +187,35 @@ func TestLanceAuthTakesAnyKeyOnlyWhileS3AuthIsOff(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, code)
 }
 
+// The Iceberg catalog ignores a Bearer token while the S3 port runs without
+// identities, and refuses a bad one once auth is on. pyiceberg sends
+// "Bearer None" when it has no token.
+func TestIcebergAuthIgnoresBearerOnlyWhileS3AuthIsOff(t *testing.T) {
+	s3a := &S3ApiServer{iam: &IdentityAccessManagement{}}
+	server := iceberg.NewServer(nil, s3a)
+	server.SetCredentialValidator(s3a)
+
+	call := func() (int, string) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/namespaces", nil)
+		req.Header.Set("Authorization", "Bearer None")
+		identity := ""
+		rr := httptest.NewRecorder()
+		server.Auth(func(w http.ResponseWriter, r *http.Request) {
+			identity = s3_constants.GetIdentityNameFromContext(r)
+			w.WriteHeader(http.StatusOK)
+		})(rr, req)
+		return rr.Code, identity
+	}
+
+	code, identity := call()
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, s3_constants.AccountAdminId, identity)
+
+	s3a.iam.isAuthEnabled = true
+	code, _ = call()
+	assert.Equal(t, http.StatusUnauthorized, code)
+}
+
 func TestAuthSignatureOnlyScrubsAccountHeader(t *testing.T) {
 	s3a := setupDefaultAllowAuthServer(t)
 

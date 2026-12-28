@@ -438,7 +438,7 @@ func TestChangesEndLookupAnswers(t *testing.T) {
 	rename := func(from, to util.FullPath) {
 		var answerLost atomic.Bool
 		k.wfs.sendRename(ctx, &filer_pb.StreamRenameEntryRequest{OldDirectory: "/", OldName: from.Name(), NewDirectory: "/", NewName: to.Name()},
-			from, to, &answerLost, func(*filer_pb.StreamRenameEntryResponse) error { return nil })
+			from, to, nil, &answerLost, func(*filer_pb.StreamRenameEntryResponse) error { return nil })
 	}
 	for _, tc := range []struct {
 		name   string
@@ -459,7 +459,7 @@ func TestChangesEndLookupAnswers(t *testing.T) {
 		{"copy", func() { k.wfs.copyEntryViaFiler(nil, wholeFileServerCopyRequest{srcPath: "/other/g", dstPath: "/f"}) }},
 		{"rename out of the directory", func() { rename("/f", "/other/g") }},
 		{"rename into the directory", func() { rename("/other/g", "/f") }},
-		{"delete", func() { k.wfs.streamDeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/", Name: "f"}) }},
+		{"delete", func() { k.wfs.streamDeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/", Name: "f"}, nil) }},
 	} {
 		k.lastChange(-time.Hour)
 		tc.change()

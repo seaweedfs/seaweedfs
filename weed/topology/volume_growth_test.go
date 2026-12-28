@@ -3,6 +3,7 @@ package topology
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -563,5 +564,88 @@ func TestSnowflakeAssignsOneFileIdAtATime(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("snowflake assignment returned count %d, want 1", count)
+	}
+}
+
+// rackA is full in dc1 and has room in dc2.
+var namedPlacementLayout = `
+{
+  "dc1":{
+    "rackA":{ "server11":{"volumes":[{"id":1, "size":12312}], "limit":1} },
+    "rack1":{ "server12":{"volumes":[], "limit":10} }
+  },
+  "dc2":{
+    "rackA":{ "server21":{"volumes":[], "limit":10}, "server22":{"volumes":[], "limit":10} },
+    "rack2":{ "server23":{"volumes":[], "limit":10} }
+  }
+}
+`
+
+// A rack or data node named without its parents is found wherever it is.
+func TestFindEmptySlotsForNamedRackAndDataNode(t *testing.T) {
+	topo := setup(namedPlacementLayout)
+	vg := NewDefaultVolumeGrowth()
+	for _, c := range []struct {
+		name, replication, dataCenter, rack, dataNode string
+		want                                          []string // servers the first copy may land on
+	}{
+		{name: "rack", replication: "000", rack: "rack2", want: []string{"server23"}},
+		{name: "rack with room in one data center", replication: "000", rack: "rackA", want: []string{"server21", "server22"}},
+		{name: "data node", replication: "000", dataNode: "server12", want: []string{"server12"}},
+		{name: "data center and data node", replication: "000", dataCenter: "dc2", dataNode: "server23", want: []string{"server23"}},
+		{name: "data node with replicas", replication: "001", dataNode: "server22", want: []string{"server22"}},
+		{name: "full data node", replication: "000", dataNode: "server11"},
+		{name: "data node outside the rack", replication: "000", rack: "rack2", dataNode: "server21"},
+	} {
+		rp, _ := super_block.NewReplicaPlacementFromString(c.replication)
+		// data centers and racks are picked at random
+		for i := 0; i < 100; i++ {
+			servers, _, err := vg.findEmptySlotsForOneVolume(topo, &VolumeGrowOption{
+				ReplicaPlacement: rp, DataCenter: c.dataCenter, Rack: c.rack, DataNode: c.dataNode,
+			}, false)
+			if len(c.want) == 0 {
+				if err == nil {
+					t.Fatalf("%s: placed on %s, want an error", c.name, servers[0].Id())
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			if len(servers) != rp.GetCopyCount() || !slices.Contains(c.want, string(servers[0].Id())) {
+				t.Fatalf("%s: %d copies, the first on %s", c.name, len(servers), servers[0].Id())
+			}
+		}
+	}
+}
+
+// Slots held by another grow's reservations are not free for a named rack or data node.
+func TestFindEmptySlotsForNamedRackAndDataNodeWithReservations(t *testing.T) {
+	topo := setup(namedPlacementLayout)
+	vg := NewDefaultVolumeGrowth()
+	server21 := topo.GetOrCreateDataCenter("dc2").GetOrCreateRack("rackA").children["server21"].(*DataNode)
+	held, ok := server21.TryReserveCapacity(types.HardDriveType, 10)
+	if !ok {
+		t.Fatal("cannot hold the slots of server21")
+	}
+	defer server21.ReleaseReservedCapacity(held)
+
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	for i := 0; i < 100; i++ {
+		servers, reservation, err := vg.findEmptySlotsForOneVolume(topo, &VolumeGrowOption{
+			ReplicaPlacement: rp, Rack: "rackA",
+		}, true)
+		if err != nil {
+			t.Fatalf("rackA: %v", err)
+		}
+		reservation.releaseAllReservations()
+		if servers[0].Id() != "server22" {
+			t.Fatalf("rackA: placed on %s, want server22", servers[0].Id())
+		}
+		if _, _, err := vg.findEmptySlotsForOneVolume(topo, &VolumeGrowOption{
+			ReplicaPlacement: rp, DataNode: "server21",
+		}, true); err == nil {
+			t.Fatal("server21: placed on a data node whose slots are all held")
+		}
 	}
 }

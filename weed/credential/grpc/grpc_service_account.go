@@ -3,7 +3,10 @@ package grpc
 import (
 	"context"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (store *IamGrpcStore) CreateServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
@@ -26,12 +29,16 @@ func (store *IamGrpcStore) UpdateServiceAccount(ctx context.Context, id string, 
 }
 
 func (store *IamGrpcStore) DeleteServiceAccount(ctx context.Context, id string) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.DeleteServiceAccount(ctx, &iam_pb.DeleteServiceAccountRequest{
 			Id: id,
 		})
 		return err
 	})
+	if status.Code(err) == codes.NotFound {
+		return credential.ErrServiceAccountNotFound
+	}
+	return err
 }
 
 func (store *IamGrpcStore) GetServiceAccount(ctx context.Context, id string) (*iam_pb.ServiceAccount, error) {
@@ -46,6 +53,9 @@ func (store *IamGrpcStore) GetServiceAccount(ctx context.Context, id string) (*i
 		sa = resp.ServiceAccount
 		return nil
 	})
+	if status.Code(err) == codes.NotFound {
+		return nil, credential.ErrServiceAccountNotFound
+	}
 	return sa, err
 }
 

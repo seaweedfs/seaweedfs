@@ -268,6 +268,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	cut := overQuotaCutFrom(ctx)
 	isOverQuota := cut == nil && wfs.IsOverQuotaWithUncommitted()
 	if cut == nil && !isOverQuota {
+		defer fh.growth.owe(publication)()
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
 			return writeErrorToFuseStatus(err)
@@ -567,6 +568,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		return err
 	}
 
+	if err := fh.storeInlineContent(); err != nil {
+		return &pageUploadError{err: err}
+	}
+
 	entry := fh.GetEntry()
 	entry.Name = name // this flush may be just after a rename operation
 
@@ -655,8 +660,16 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	// Lookup can observe filer-side uid/gid on the file handle entry and return it
 	// to the kernel, which caches it and then rejects opens by the local user.
 	// Uploads attach chunks without the handle lock, so clone under the entry lock.
+	//
+	// A write that landed after the pages were flushed goes out with the next
+	// flush. The chunks that were there before it are what this one is for.
+	unstored := fh.unstoredRanges()
 	var requestEntry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { requestEntry = proto.Clone(e).(*filer_pb.Entry) })
+	// A write since then went over bytes that read as they were, also where
+	// the file grew before it.
+	from := max(int64(filer.TotalSize(snapshot)), publication.grown.Load())
+	endEntryAt(requestEntry, fh.storedEnd(unstored, requestEntry.Chunks, from))
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
@@ -817,6 +830,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			sends++
 			var callErr error
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
+			wfs.noteAnswer(resp)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
 			}
@@ -995,8 +1009,8 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // over. unfolded is sent with the handle's own manifests expanded, as stored
 // comes.
 //
-// Another file has the same inode and creation time only if the filer or an
-// earlier mount created it at the same path in the same second (see
+// Another file has the same inode and creation time only if an earlier filer or
+// mount created it at the same path in the same second (see
 // AllocateInode). A create stamps its modification time to the nanosecond
 // (createStampNs), so another create's entry differs from it there; one made
 // without the stamp holds the same attributes and content only if it is empty

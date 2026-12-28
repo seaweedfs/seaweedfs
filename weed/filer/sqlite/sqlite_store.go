@@ -102,8 +102,10 @@ func (store *SqliteStore) Initialize(configuration util.Configuration, prefix st
 }
 
 // sqliteDSN keeps the store's two pools on one database and lets a writer that
-// meets the other pool's reader wait for it instead of failing outright. A bare
-// :memory: is private to each connection, so it has to be named and shared.
+// meets the other pool's reader wait for it instead of failing outright. A
+// transaction locks at its start: SQLite does not wait when one that has read
+// wants to write. A bare :memory: is private to each connection, so it has to be
+// named and shared.
 func sqliteDSN(dbFile string) string {
 	dsn := dbFile
 	if dsn == ":memory:" {
@@ -113,7 +115,7 @@ func sqliteDSN(dbFile string) string {
 	if strings.Contains(dsn, "?") {
 		separator = "&"
 	}
-	return dsn + separator + "_pragma=busy_timeout(10000)"
+	return dsn + separator + "_pragma=busy_timeout(10000)&_txlock=immediate"
 }
 
 func (store *SqliteStore) initialize(dbFile, createTable, upsertQuery string) (err error) {

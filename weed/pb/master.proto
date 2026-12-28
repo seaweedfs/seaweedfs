@@ -65,6 +65,14 @@ service Seaweed {
   }
   rpc CollectionStatistics (CollectionStatisticsRequest) returns (CollectionStatisticsResponse) {
   }
+  rpc LookupBucketShard (LookupBucketShardRequest) returns (LookupBucketShardResponse) {
+  }
+  rpc UpdateBucketShard (UpdateBucketShardRequest) returns (UpdateBucketShardResponse) {
+  }
+  rpc LeaseBucketShards (LeaseBucketShardsRequest) returns (LeaseBucketShardsResponse) {
+  }
+  rpc SetBucketAssignment (SetBucketAssignmentRequest) returns (SetBucketAssignmentResponse) {
+  }
 }
 
 //////////////////////////////////////////////////
@@ -679,4 +687,77 @@ message VolumeGrowResponse {
   float avg_fill = 1;
   // Number of writable volumes at request time.
   uint32 writable_count = 2;
+}
+
+// BucketShard says which filer owns the metadata of a bucket, and which filers
+// hold a copy of it.
+message BucketShard {
+  string bucket = 1;
+  uint64 version = 2; // of the last change
+  uint64 term = 3; // rises with every change of the owner
+  string owner = 4;
+  repeated string copies = 5;
+  repeated string up_to_date = 6; // the copies that may take over
+  string home = 7; // the copy that gets the bucket back once it is up to date
+  // starting is set until the first owner has every change that was made without
+  // one. Requests for the bucket wait.
+  bool starting = 8;
+  string taken_from = 9; // the owner before, if the bucket was taken over from it
+}
+
+message LookupBucketShardRequest {
+  string filer_group = 1;
+  repeated string buckets = 2; // none for all
+}
+message LookupBucketShardResponse {
+  repeated BucketShard shards = 1; // a bucket without an owner is left out
+  map<string, string> assignments = 2; // of the buckets asked for, "" for the group
+}
+
+// SetBucketAssignment lets the master choose the owner of a bucket, or not.
+message SetBucketAssignmentRequest {
+  string filer_group = 1;
+  string bucket = 2; // empty for all buckets that have no assignment of their own
+  string assignment = 3; // "auto" or "never", empty to remove it. Without any it is never.
+}
+message SetBucketAssignmentResponse {
+}
+
+message UpdateBucketShardRequest {
+  string filer_group = 1;
+  // version is the one the change was made from, 0 for a bucket without an
+  // owner. An empty owner removes the shard. The master chooses the copies of a
+  // new one that names none.
+  BucketShard shard = 2;
+  // filer is the one asking. Only the owner hands a bucket over while it still
+  // has its lease, and it must have stopped serving the bucket before it asks.
+  string filer = 3;
+  bool force = 4; // make a filer the owner that is no up-to-date copy
+}
+message UpdateBucketShardResponse {
+  BucketShard shard = 1; // as stored now
+  bool conflict = 2; // another change came first: this one was not stored
+}
+
+// A filer serves the buckets it owns only while it has a lease.
+message LeaseBucketShardsRequest {
+  string filer_group = 1;
+  string filer = 2;
+  uint64 table_version = 3; // of the shards the filer knows
+  repeated string busy_buckets = 4; // that start, while requests from before run
+  bool has_bucket_logs = 5; // the store can have copies of buckets
+  map<string, BucketLoad> loads = 6; // of the buckets this filer served, over loads_ms
+  int64 loads_ms = 7; // 0 for no report
+}
+message BucketLoad {
+  uint64 requests = 1;
+  uint64 bytes = 2; // of the metadata
+}
+message LeaseBucketShardsResponse {
+  int64 lease_ms = 1; // counted from before the request was sent
+  uint64 table_version = 2;
+  repeated BucketShard shards = 3; // all of the group, when table_version changed
+  repeated string lapsed_owners = 4; // of the group, whose lease has run out
+  repeated string ready_buckets = 5; // of this filer, that start, and that no filer serves any more
+  bool wants_loads = 6; // the master chooses owners in this group
 }

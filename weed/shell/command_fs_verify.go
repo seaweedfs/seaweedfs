@@ -57,7 +57,7 @@ func (c *commandFsVerify) Name() string {
 func (c *commandFsVerify) Help() string {
 	return `recursively verify all files under a directory
 
-	fs.verify [-v] [-modifyTimeAgo 1h] [-pruneEntries] [-restoreFrom /dir] [-rehomeShadowed] [-concurrency 4] /buckets/dir
+	fs.verify [-v] [-modifyTimeAgo 1h] [-pruneEntries] [-restoreFrom /dir | -restoreFromFiler <host>:<port> [-restoreFromFilerPath /dir]] [-rehomeShadowed] [-concurrency 4] /buckets/dir
 
 	-pruneEntries deletes filer entries whose needles are missing from every
 	volume location holding the volume (data lost, e.g. after a volume
@@ -84,6 +84,37 @@ func (c *commandFsVerify) Help() string {
 	An entry is never pruned while the restore source holds, or cannot be read
 	for, a missing needle of it.
 
+	-restoreFromFiler restores missing chunks from the copy filer.sync made
+	in another cluster, when no volume file of the lost volume is left.
+	The value is that cluster's filer. The copied entry is at the same path
+	there, or at the same place under -restoreFromFilerPath, the directory
+	that holds the copy of the verified one (filer.sync -a.path/-b.path).
+	The copy of a missing chunk is the chunk whose source file id is the
+	missing one, or whose file id is the missing chunk's source file id.
+	If no chunk is linked that way, for example after the chunk was
+	repointed, the copy is found by path, version, offset, size and ETag:
+	the one chunk with the missing chunk's offset, size and ETag in a
+	copied entry of the same S3 version id. This needs an ETag that names
+	the content, and no SSE. The output names how each copy was found.
+	The copy must have the chunk's ETag, compression, cipher key and SSE
+	fields. Chunk manifests and encrypted chunks are not restored.
+	The copy is read through that filer's chunk proxy, so only the filer's
+	ports must be reachable. It is read when its chunk is restored, and a
+	failed read is tried once more. The bytes must match an MD5 ETag and
+	have the chunk's size, or more only when that ETag names them.
+	The restored chunk names the copy as its source file id, unless it
+	names one already, so a later loss finds the same copy.
+	A filer with this cluster's signature, or without the directory of the
+	copy, is refused before any change.
+	Nothing is pruned: -pruneEntries is refused, since by default
+	filer.sync replicates the delete to the cluster with the copy.
+	A copy that is missing, unreadable or different is reported, and its
+	entry is kept. A later plain -pruneEntries run deletes such an entry,
+	and by default filer.sync deletes the copy too.
+	The other filer must accept this shell's gRPC and HTTPS security. If it
+	signs reads, security.toml needs its jwt.filer_signing.read.key.
+	It cannot be combined with -restoreFrom.
+
 	-rehomeShadowed moves needles off volume ids the cluster holds both as EC
 	shards and as regular copies. Reads go to the regular copies, so a needle
 	written to them after the encode reads fine but is lost with them. Such a
@@ -91,7 +122,8 @@ func (c *commandFsVerify) Help() string {
 	that also has a regular copy answers from it and is not asked), is read
 	from the regular copy without writing to it, stored under a file id on a
 	volume that is not shadowed, and repointed as -restoreFrom does. It cannot
-	be combined with -restoreFrom, -pruneEntries or -metadataFromLog.
+	be combined with -restoreFrom, -restoreFromFiler, -pruneEntries or
+	-metadataFromLog.
 
 `
 }
@@ -110,12 +142,23 @@ func (c *commandFsVerify) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 	c.metadataFromLog = fsVerifyCommand.Bool("metadataFromLog", false, "Using  filer log to get metadata")
 	c.pruneEntries = fsVerifyCommand.Bool("pruneEntries", false, "delete filer entries whose needles are missing from all volume locations (data lost); a changed entry is never deleted")
 	restoreFrom := fsVerifyCommand.String("restoreFrom", "", "directory of leftover <collection>_<vid>.dat/.idx files to restore needles missing from all volume locations")
+	restoreFromFiler := fsVerifyCommand.String("restoreFromFiler", "", "<host>:<port> of the filer of another cluster whose filer.sync copy restores needles missing from all volume locations")
+	restoreFromFilerPath := fsVerifyCommand.String("restoreFromFilerPath", "", "the directory on the -restoreFromFiler filer that holds the copy of the verified directory, if not the same path (filer.sync -b.path for -a.path)")
 	c.rehomeShadowed = fsVerifyCommand.Bool("rehomeShadowed", false, "move needles only the regular copies of an EC-encoded volume id hold onto volumes that are not shadowed")
 	if err = fsVerifyCommand.Parse(args); err != nil {
 		return err
 	}
-	if *c.rehomeShadowed && (*restoreFrom != "" || *c.pruneEntries || *c.metadataFromLog) {
-		return fmt.Errorf("-rehomeShadowed cannot be combined with -restoreFrom, -pruneEntries or -metadataFromLog")
+	if *c.rehomeShadowed && (*restoreFrom != "" || *restoreFromFiler != "" || *c.pruneEntries || *c.metadataFromLog) {
+		return fmt.Errorf("-rehomeShadowed cannot be combined with -restoreFrom, -restoreFromFiler, -pruneEntries or -metadataFromLog")
+	}
+	if *restoreFrom != "" && *restoreFromFiler != "" {
+		return fmt.Errorf("-restoreFrom cannot be combined with -restoreFromFiler")
+	}
+	if *restoreFromFilerPath != "" && *restoreFromFiler == "" {
+		return fmt.Errorf("-restoreFromFilerPath needs -restoreFromFiler")
+	}
+	if *restoreFromFiler != "" && *c.pruneEntries {
+		return fmt.Errorf("-restoreFromFiler cannot be combined with -pruneEntries: by default filer.sync replicates the delete to the cluster holding the copy")
 	}
 
 	if *restoreFrom != "" {
@@ -134,6 +177,17 @@ func (c *commandFsVerify) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 	path, parseErr := commandEnv.parseUrl(findInputDirectory(fsVerifyCommand.Args()))
 	if parseErr != nil {
 		return parseErr
+	}
+	if *restoreFromFiler != "" {
+		source, openErr := openFilerCopySource(commandEnv, pb.ServerAddress(*restoreFromFiler), path, *restoreFromFilerPath)
+		if openErr != nil {
+			return fmt.Errorf("open restore source: %w", openErr)
+		}
+		c.restore = source
+		c.uploadRestored = c.uploadRestoredBytes
+		defer func() {
+			c.restore = nil
+		}()
 	}
 
 	c.modifyTimeAgoAtSec = int64(modifyTimeAgo.Seconds())

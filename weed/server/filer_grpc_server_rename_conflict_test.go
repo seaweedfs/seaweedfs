@@ -688,6 +688,128 @@ func TestRenameWithPathSpecificStore(t *testing.T) {
 	}
 }
 
+// A path-specific store deletes at once. It keeps a renamed file until the
+// default store has committed the new name, and a refused commit brings back
+// what the rename replaced.
+func TestRenameOutOfPathSpecificStore(t *testing.T) {
+	for _, tc := range []struct {
+		oldDir, oldName, newName string
+		moved                    map[util.FullPath]util.FullPath
+	}{
+		{"/ckpt/archive", "old", "target", map[util.FullPath]util.FullPath{"/ckpt/archive/old": "/ckpt/target"}},
+		{"/ckpt", "archive", "step-1", map[util.FullPath]util.FullPath{
+			"/ckpt/archive": "/ckpt/step-1", "/ckpt/archive/old": "/ckpt/step-1/old",
+			"/ckpt/archive/dir": "/ckpt/step-1/dir", "/ckpt/archive/dir/w0": "/ckpt/step-1/dir/w0",
+		}},
+	} {
+		for _, stream := range []bool{true, false} {
+			for _, refused := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/stream=%v/refused=%v", tc.oldName, stream, refused), func(t *testing.T) {
+					store := newTxnRenameStore()
+					store.entries["/ckpt/target"] = fileEntryWithChunk("/ckpt/target", 101, "1,0a01")
+					store.entries["/ckpt/archive"] = newDirectoryEntry("/ckpt/archive", 102)
+					if refused {
+						store.refuse = writeConflict
+					}
+					archive := newRenameTestStore() // its paths start below its root
+					archive.entries["/old"] = fileEntryWithChunk("/old", 103, "2,0b02")
+					archive.entries["/dir"] = newDirectoryEntry("/dir", 104)
+					archive.entries["/dir/w0"] = fileEntryWithChunk("/dir/w0", 105, "3,0c03")
+					swapNotificationQueue(t, &captureQueue{})
+					f := newRenameTestFiler(t, store)
+					f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", archive)
+					server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+					responses := &commitStampedStream{store: store}
+					var err error
+					if stream {
+						err = server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+							OldDirectory: tc.oldDir, OldName: tc.oldName, NewDirectory: "/ckpt", NewName: tc.newName,
+						}, responses)
+					} else {
+						_, err = server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+							OldDirectory: tc.oldDir, OldName: tc.oldName, NewDirectory: "/ckpt", NewName: tc.newName,
+						})
+					}
+					if (err != nil) != refused {
+						t.Fatalf("rename = %v", err)
+					}
+					if refused && len(responses.at) > 0 {
+						t.Errorf("%d responses of a refused rename", len(responses.at))
+					}
+					inode := func(p util.FullPath) uint64 {
+						entry, err := f.FindEntry(context.Background(), p)
+						if err != nil && err != filer_pb.ErrNotFound {
+							t.Fatal(err)
+						}
+						if entry == nil {
+							return 0
+						}
+						return entry.Attr.Inode
+					}
+					for from, to := range tc.moved {
+						if refused && (inode(from) == 0 || to != "/ckpt/target" && inode(to) != 0) {
+							t.Errorf("refused: %s has inode %d, %s has %d", from, inode(from), to, inode(to))
+						} else if !refused && (inode(from) != 0 || inode(to) == 0) {
+							t.Errorf("%s has inode %d, %s has %d", from, inode(from), to, inode(to))
+						}
+					}
+					if replaced := !refused && tc.newName == "target"; (inode("/ckpt/target") != 101) != replaced {
+						t.Errorf("the target has inode %d", inode("/ckpt/target"))
+					}
+				})
+			}
+		}
+	}
+}
+
+// A hard link renamed out of a path-specific store that keeps the old name
+// counts both names: deleting the others leaves the file to the old name.
+func TestRenameOutOfPathSpecificStoreCountsTheNameLeft(t *testing.T) {
+	ctx := context.Background()
+	store := newTxnRenameStore()
+	store.entries["/ckpt/archive"] = newDirectoryEntry("/ckpt/archive", 102)
+	id := filer.HardLinkId("hl-rename-left-01")
+	shared := fileEntryWithChunk("/ckpt/other", 103, "2,0b02")
+	shared.HardLinkId, shared.HardLinkCounter = id, 2
+	blob, err := shared.EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.kv = map[string][]byte{string(id): blob}
+	store.entries["/ckpt/other"] = shared
+	archive := newRenameTestStore()
+	old := fileEntryWithChunk("/old", 103, "2,0b02")
+	old.HardLinkId, old.HardLinkCounter = id, 2
+	archive.entries["/old"] = old
+	archive.deleteErr = errors.New("archive store unavailable")
+	swapNotificationQueue(t, &captureQueue{})
+	f := newRenameTestFiler(t, store)
+	filer.CountLinksForTesting(f)
+	f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", archive)
+	server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+	if _, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/ckpt/archive", OldName: "old", NewDirectory: "/ckpt", NewName: "moved",
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if _, err := archive.FindEntry(ctx, "/old"); err != nil {
+		t.Fatalf("old name: %v", err)
+	}
+	for _, p := range []util.FullPath{"/ckpt/moved", "/ckpt/other"} {
+		if err := f.DeleteEntryMetaAndData(ctx, p, false, false, true, false, nil, time.Time{}); err != nil {
+			t.Fatalf("delete %s: %v", p, err)
+		}
+	}
+	if _, found := store.kv[string(id)]; !found {
+		t.Fatal("hard link record deleted while /ckpt/archive/old still names the file")
+	}
+	if got := queuedDeletions(f); len(got) != 0 {
+		t.Fatalf("queued chunk deletions = %v, want none", got)
+	}
+}
+
 // canceledRenameStream stands for a client that went away before the rename
 // sent anything.
 type canceledRenameStream struct {

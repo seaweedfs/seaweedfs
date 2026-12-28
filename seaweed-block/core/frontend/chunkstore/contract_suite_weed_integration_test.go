@@ -5,9 +5,13 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +21,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 )
 
@@ -75,7 +80,7 @@ var weedRacks = []string{"rackA", "rackB", "rackC"}
 // once its 1 MB is filled no slot is left to grow another.
 func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contractTopology {
 	t.Helper()
-	o := weedtest.Options{SizeMB: 64}
+	o := weedtest.Options{SizeMB: 64, MasterMetrics: kind == topologyRackLoss}
 	maxes := []int{8, 8, 8}
 	if kind == topologySlotFull {
 		o.SizeMB, maxes = 1, []int{1, 1, 1}
@@ -151,13 +156,105 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 				time.Sleep(500 * time.Millisecond)
 			}
 		},
+		// The master may still be growing: it allocates a volume on three
+		// servers, may then register it on a server that was dropped in
+		// between, and was seen to go on assigning such a volume. This test
+		// does not cover that race, so before the stop it waits until the
+		// three volumes of the one expected growth (started by the readiness
+		// probe) are registered.
 		stopRackC: func(t *testing.T) {
 			t.Helper()
+			ctx, cancel := waits.Deadline(t, context.Background(), 30*time.Second)
+			defer cancel()
+			created, err := waitVolumesCreated(ctx, c.MasterMetrics, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("before rackC stops the master counts %s volumes created", created)
 			if err := c.StopVolume(len(weedRacks) - 1); err != nil {
 				t.Fatal(err)
 			}
 		},
 		degradedGrowth: degradedGrowth,
+	}
+}
+
+// waitVolumesCreated waits until the master at the metrics page url counts at
+// least want successful volume creations, and returns the count; the master
+// counts one after it registered the volume on its servers. A page that cannot be read or lacks
+// the counter is never enough: the error at ctx's end carries the last
+// success and failure values read. A refused allocation counts as a failure
+// and is retried, so failures alone are no error.
+func waitVolumesCreated(ctx context.Context, url string, want float64) (string, error) {
+	success, failure := "absent", "absent"
+	err := waits.Poll(ctx, "the master's volume creations", 100*time.Millisecond, func(ctx context.Context) (bool, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return false, err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return false, err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return false, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return false, fmt.Errorf("%s answered %s", url, resp.Status)
+		}
+		success, failure = "absent", "absent"
+		for _, line := range strings.Split(string(body), "\n") {
+			if v, ok := strings.CutPrefix(line, `SeaweedFS_master_volume_creation_total{result="success"} `); ok {
+				success = v
+			}
+			if v, ok := strings.CutPrefix(line, `SeaweedFS_master_volume_creation_total{result="failure"} `); ok {
+				failure = v
+			}
+		}
+		n, err := strconv.ParseFloat(success, 64)
+		return err == nil && n >= want, nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("want at least %v volumes created; last read success=%s failure=%s: %w", want, success, failure, err)
+	}
+	return success, nil
+}
+
+// The wait passes on the success count alone, and never on a page that is
+// unreadable, lacks the counter or stays below the count.
+func TestWaitVolumesCreated(t *testing.T) {
+	const success = `SeaweedFS_master_volume_creation_total{result="success"} `
+	const failure = `SeaweedFS_master_volume_creation_total{result="failure"} `
+	for _, c := range []struct {
+		name, body string
+		status     int
+		pass       bool
+		says       string
+	}{
+		{"three", success + "3\n", 200, true, ""},
+		{"three after a refusal", failure + "1\n" + success + "3\n", 200, true, ""},
+		{"two", failure + "4\n" + success + "2\n", 200, false, "success=2 failure=4"},
+		{"absent", "other 3\n", 200, false, "success=absent failure=absent"},
+		{"error page", success + "3\n", 500, false, "success=absent failure=absent"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			_, err := waitVolumesCreated(ctx, srv.URL, 3)
+			if (err == nil) != c.pass {
+				t.Fatalf("got %v, want pass=%v", err, c.pass)
+			}
+			if err != nil && !strings.Contains(err.Error(), c.says) {
+				t.Fatalf("error %q does not say %q", err, c.says)
+			}
+		})
 	}
 }
 

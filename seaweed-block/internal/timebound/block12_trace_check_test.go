@@ -442,14 +442,15 @@ func isGeneratedGo(text string) bool {
 }
 
 // scopeGaps returns the changed non-test production Go files missing from the scope; excluded lists the ones a
-// stated rule leaves out (Go's generated-code header; internal/testutil), each with its rule.
+// stated rule leaves out (Go's generated-code header; the test helpers, by the paths of is_helper in
+// spec-trace-check.sh, which keeps them out of the product; .github, which holds no product), each with its rule.
 func scopeGaps(changed []string, scope map[string]bool, read func(string) (string, error)) (gaps, excluded []string) {
 	for _, f := range changed {
 		if !strings.HasSuffix(f, ".go") || strings.HasSuffix(f, "_test.go") || scope[f] {
 			continue
 		}
-		if strings.HasPrefix(f, "internal/testutil/") {
-			excluded = append(excluded, f+" (under internal/testutil)")
+		if strings.Contains(f, "/testutil/") || strings.HasPrefix(f, "internal/weedtest/") || strings.HasPrefix(f, ".github/") {
+			excluded = append(excluded, f+" (a test helper or a CI program: no product)")
 			continue
 		}
 		if text, err := read(f); err == nil && isGeneratedGo(text) {

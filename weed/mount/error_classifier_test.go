@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -273,5 +274,40 @@ func TestIsRetryableFilerCall(t *testing.T) {
 				t.Fatalf("isRetryableFilerCall(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// The last send of a create got its answer when the filer put a failure into it,
+// and none when the connection or a deadline ended it. Only a refusal says that
+// the filer has not stored the entry.
+func TestCreateUnanswered(t *testing.T) {
+	notOwner, _ := status.New(codes.Unavailable, "not the write owner of /d/f").WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason})
+	for _, tc := range []struct {
+		name       string
+		err        error
+		unanswered bool
+		refused    bool
+	}{
+		{"stored", nil, false, false},
+		{"name taken", fmt.Errorf("CreateEntry /d/f: %w", filer_pb.ErrEntryAlreadyExists), false, false},
+		{"store failure", errors.New("CreateEntry: insert /d/f: store unavailable"), false, false},
+		{"store failure over the stream", newFilerStreamError("insert /d/f: store unavailable", syscall.EIO), false, false},
+		{"filer failure", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unknown, "commit result undetermined")), false, false},
+		{"refused", fmt.Errorf("CreateEntry: %w", status.Error(codes.PermissionDenied, "no hard link here")), false, true},
+		{"token expired", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unauthenticated, "token expired")), false, true},
+		{"not the write owner", fmt.Errorf("CreateEntry: %w", notOwner.Err()), false, true},
+		{"not the write owner over the stream", newFilerStreamError("rpc error: code = Unavailable desc = not the write owner of /d/f: 127.0.0.1:18889 is", syscall.EIO), false, true},
+		{"owner unreachable over the stream", newFilerStreamError("rpc error: code = Unavailable desc = connection refused", syscall.EIO), false, false},
+		{"connection lost", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), true, false},
+		{"timed out", status.Error(codes.Unavailable, "filer 127.0.0.1:18888: call timed out"), true, false},
+		{"deadline passed", fmt.Errorf("CreateEntry: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")), true, false},
+		{"caller gone", context.Canceled, true, false},
+	} {
+		if got := createUnanswered(tc.err); got != tc.unanswered {
+			t.Errorf("%s: createUnanswered(%v) = %v, want %v", tc.name, tc.err, got, tc.unanswered)
+		}
+		if got := createRefused(tc.err); got != tc.refused {
+			t.Errorf("%s: createRefused(%v) = %v, want %v", tc.name, tc.err, got, tc.refused)
+		}
 	}
 }

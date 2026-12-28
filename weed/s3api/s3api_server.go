@@ -414,14 +414,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		s3ApiServer.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
 			lockKey := s3ApiServer.objectRouteKey(bucket, object)
 			owner := fmt.Sprintf("s3api-%d", s3ApiServer.randomClientId)
-			lock := objectWriteLockClient.NewShortLivedLock(lockKey, owner)
+			lock := objectWriteLockClient.NewShortLivedLock(lockKey, owner, objectWriteLockTTL)
 			if lock == nil {
 				return nil, fmt.Errorf("objectWriteLock: failed to acquire lock for %s", lockKey)
-			}
-			if err := lock.AttemptToLock(objectWriteLockTTL); err != nil {
-				// The initial acquisition already succeeded with the default short TTL.
-				// Renewal to a longer TTL is opportunistic to cover slower metadata paths.
-				glog.Warningf("objectWriteLock: failed to extend lock TTL for %s: %v", lockKey, err)
 			}
 			return lock, nil
 		}

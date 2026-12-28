@@ -4,17 +4,14 @@ package main_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os/exec"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // P12.6 / INV-WS-SEAL-REPLAY-001: a SIGKILL during plain-seal upload
@@ -60,7 +57,7 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	env.writeCutCrashImage(t, 'B')
 	baseline := chunks()
 	cli := env.h.start(t, "plain-detach-interrupted", env.h.cli, "ops", "chunk", "detach", "--plain",
-		"--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", plainDetachTimeout.String())
+		"--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", "120s")
 	uploadDeadline := time.Now().Add(60 * time.Second)
 	for {
 		select {
@@ -125,7 +122,9 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	if l <= before.Position {
 		t.Fatalf("retry did not publish the acknowledged image: remote LSN %d <= baseline %d", l, before.Position)
 	}
-	if again := plainDetachReplay(t, env, "s1", e); again != g {
+	// The same holder still keeps the first seal's answer. One ask, no retry:
+	// the repeat is answered at once and names the same generation.
+	if again := env.seal(t, "s1", e); again != g {
 		t.Fatalf("plain seal replay changed generation %d -> %d", g, again)
 	}
 	env.revoke(t, e, g)
@@ -150,52 +149,4 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 		len(result.Findings) != 0 || result.Chunks == 0 {
 		t.Fatalf("post-move data verify incomplete or corrupt: %s: %v", verified, err)
 	}
-}
-
-// plainDetachTimeout is the --timeout of the detach and of its replay.
-const plainDetachTimeout = 120 * time.Second
-
-// plainDetachReplay asks the plain seal again and returns the generation it
-// names. The holder keeps an ended detach's slot for its --timeout plus 5 s
-// (its observation slack) and answers cut_busy (detach_in_progress) until
-// then: the replay is asked again every 2 s, for that long plus 60 s; any
-// other answer fails at once.
-func plainDetachReplay(t *testing.T, env *handoffEnv, id string, e uint64) uint64 {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), plainDetachTimeout+5*time.Second+60*time.Second)
-	defer cancel()
-	var g uint64
-	try := 0
-	err := waits.Poll(ctx, "the plain seal replay after the detach's slot", 2*time.Second, func(pctx context.Context) (bool, error) {
-		try++
-		stdout, stderr, code, err := env.h.runCtx(pctx, t, "ops", "chunk", "detach", "--plain", "--volume", "v1",
-			"--status-addr", env.hosts[id].status, "--timeout", plainDetachTimeout.String())
-		if err != nil {
-			if pctx.Err() != nil {
-				return false, err // the replay's own cap ended this ask
-			}
-			t.Fatalf("plain seal replay: %v", err)
-		}
-		if code == 0 {
-			var err error
-			if g, err = sealedGen(stdout, stderr, e); err != nil {
-				t.Fatalf("plain seal replay: %v", err)
-			}
-			t.Logf("plain seal replay: generation %d on try %d", g, try)
-			return true, nil
-		}
-		var answer struct {
-			Code      string `json:"code"`
-			Reason    string `json:"reason"`
-			Retryable bool   `json:"retryable"`
-		}
-		if code != 4 || json.Unmarshal([]byte(stdout), &answer) != nil || answer.Code != "cut_busy" || answer.Reason != "detach_in_progress" || !answer.Retryable {
-			t.Fatalf("plain seal replay: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
-		}
-		return false, fmt.Errorf("still busy on try %d: %s", try, stdout)
-	})
-	if err != nil {
-		t.Fatalf("plain seal replay: %v", err)
-	}
-	return g
 }

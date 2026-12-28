@@ -197,7 +197,7 @@ templ ClusterVolumeServers(data dash.ClusterVolumeServersData) {
                                                         data-action="view-details"
                                                         data-id={host.ID}
                                                         data-address={host.Address}
-                                                        data-public-url={host.PublicURL}
+                                                        data-public-url={ templ.SafeURL(host.PublicURL) }
                                                         data-datacenter={host.DataCenter}
                                                         data-rack={host.Rack}
                                                         data-volumes={fmt.Sprintf("%d", host.Volumes)}
@@ -217,7 +217,7 @@ templ ClusterVolumeServers(data dash.ClusterVolumeServersData) {
                                                         data-action="view-details"
                                                         data-id={host.ID}
                                                         data-address={host.Address}
-                                                        data-public-url={host.Address}
+                                                        data-public-url={ templ.SafeURL(host.Address) }
                                                         data-datacenter={host.DataCenter}
                                                         data-rack={host.Rack}
                                                         data-volumes={fmt.Sprintf("%d", host.Volumes)}

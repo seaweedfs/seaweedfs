@@ -29,7 +29,8 @@ func (m *MockClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	return &http.Response{
 		StatusCode: http.StatusNoContent,
-	}, io.EOF
+		Body:       http.NoBody,
+	}, nil
 }
 
 /*

@@ -111,3 +111,10 @@ func TestS3BucketQuotaEnforceKeepsBucketLockedMeanwhile(t *testing.T) {
 	assert.True(t, s.savedConf().MatchStorageRule("/buckets/taken/").ReadOnly)
 	assert.NotContains(t, out.String(), "writable again")
 }
+
+func TestFsConfigureRejectsTtlTheFilerRefuses(t *testing.T) {
+	for _, ttl := range []string{"69y", "100y", "255y"} {
+		err := (&commandFsConfigure{}).Do([]string{"-locationPrefix=/data/", "-ttl=" + ttl}, nil, io.Discard)
+		require.ErrorContains(t, err, "exceeds maximum", ttl)
+	}
+}

@@ -87,6 +87,12 @@ func (b *signedPayloadBody) Close() error {
 	return b.body.Close()
 }
 
+// Unverified returns what is left of the body as it was sent, for draining a
+// refused request.
+func (b *signedPayloadBody) Unverified() io.Reader {
+	return b.body
+}
+
 func (b *signedPayloadBody) wrap(body *io.ReadCloser) {
 	b.body = *body
 	*body = b

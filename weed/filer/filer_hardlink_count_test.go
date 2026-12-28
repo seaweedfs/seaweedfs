@@ -43,12 +43,12 @@ func linkName(id HardLinkId, name util.FullPath, count int32) *Entry {
 // it has counted none.
 func namesCounted(t *testing.T, store *stubFilerStore, id HardLinkId) int32 {
 	t.Helper()
-	value, err := store.KvGet(context.Background(), linkNamesKey(id))
+	value, err := store.KvGet(context.Background(), LinkNamesKey(id))
 	if errors.Is(err, ErrKvNotFound) {
 		return -1
 	}
 	require.NoError(t, err)
-	return int32(util.BytesToUint32(value))
+	return int32(util.BytesToUint32(value[:4]))
 }
 
 func checkNames(t *testing.T, wrapper *FilerStoreWrapper, want int32, names ...util.FullPath) {
@@ -250,7 +250,7 @@ type namesPutFailingStore struct {
 }
 
 func (s *namesPutFailingStore) KvPut(ctx context.Context, key []byte, value []byte) error {
-	if bytes.Equal(key, linkNamesKey(s.id)) {
+	if bytes.Equal(key, LinkNamesKey(s.id)) {
 		if s.puts++; s.refuse != nil && s.refuse(s.puts) {
 			return storeRefusal
 		}
@@ -399,7 +399,7 @@ func TestRenameOfALinkedNameKeepsTheCount(t *testing.T) {
 	wrapper := countingWrapper(store)
 	ctx := context.Background()
 
-	require.NoError(t, wrapper.InsertEntry(WithMovedLink(ctx), linkName(id, "/e/z", 2)))
+	require.NoError(t, wrapper.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/e/z", 2)))
 	require.Equal(t, int32(2), linkCount(t, store, id))
 	require.Equal(t, int32(2), namesCounted(t, store, id))
 	require.NoError(t, wrapper.DeleteEntry(context.WithValue(ctx, "OP", "MV"), "/d/x"))
@@ -407,7 +407,7 @@ func TestRenameOfALinkedNameKeepsTheCount(t *testing.T) {
 	require.Equal(t, int32(2), namesCounted(t, store, id))
 	checkNames(t, wrapper, 2, "/d/y", "/e/z")
 
-	require.NoError(t, wrapper.InsertEntryKnownAbsent(WithMovedLink(ctx), linkName(id, "/e/w", 2)))
+	require.NoError(t, wrapper.InsertEntryKnownAbsent(WithMovedLink(ctx, "/e/z"), linkName(id, "/e/w", 2)))
 	z, err := wrapper.FindEntry(ctx, "/e/z")
 	require.NoError(t, err)
 	require.NoError(t, wrapper.DeleteOneEntry(context.WithValue(ctx, "OP", "MV"), z))
@@ -417,7 +417,7 @@ func TestRenameOfALinkedNameKeepsTheCount(t *testing.T) {
 
 	// a renamed file written over a name of another file takes that name off the other
 	other := linkedFile(t, store, "/d/p", "/d/q")
-	require.NoError(t, wrapper.InsertEntry(WithMovedLink(ctx), linkName(id, "/d/q", 2)))
+	require.NoError(t, wrapper.InsertEntry(WithMovedLink(ctx, "/e/w"), linkName(id, "/d/q", 2)))
 	require.NoError(t, wrapper.DeleteEntry(context.WithValue(ctx, "OP", "MV"), "/e/w"))
 	require.Equal(t, int32(2), linkCount(t, store, id))
 	require.Equal(t, int32(1), linkCount(t, store, other))
@@ -474,7 +474,7 @@ func TestNameWithoutARecordKeepsItsCount(t *testing.T) {
 
 	// and so does one a rename moves
 	delete(store.kv, string(id))
-	require.NoError(t, wrapper.InsertEntry(WithMovedLink(context.Background()), linkName(id, "/e/y", 3)))
+	require.NoError(t, wrapper.InsertEntry(WithMovedLink(context.Background(), "/d/y"), linkName(id, "/e/y", 3)))
 	require.Equal(t, int32(3), linkCount(t, store, id))
 }
 
@@ -757,7 +757,7 @@ func TestNameDeletedByAnotherFilerIsCountedWhenStoredAgain(t *testing.T) {
 	raced := store.once(t, "r/d/y", func() error { return store.DeleteEntry(ctx, "/d/y") })
 	require.NoError(t, one.InsertEntry(ctx, linkName(id, "/d/y", 2)))
 	require.True(t, *raced)
-	require.NoError(t, other.DeleteHardLink(ctx, id))
+	require.NoError(t, other.DeleteHardLink(ctx, "/d/y", id))
 	require.Equal(t, int32(2), linkCount(t, store.stubFilerStore, id))
 	checkNames(t, one, 2, "/d/x", "/d/y")
 }

@@ -301,22 +301,27 @@ func CreateEntryWithResponse(ctx context.Context, client SeaweedFilerClient, req
 		}
 		return nil, fmt.Errorf("CreateEntry: %w", err)
 	}
-	if resp.ErrorCode != FilerError_OK {
+	if err = CreateEntryResponseError(resp, request.Directory, request.Entry.Name); err != nil {
 		glog.V(1).InfofCtx(ctx, "create entry %s/%s %v: %v (code %v)", request.Directory, request.Entry.Name, request.OExcl, resp.Error, resp.ErrorCode)
-		if sentinel := FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
-			return nil, fmt.Errorf("CreateEntry %s/%s: %w", request.Directory, request.Entry.Name, sentinel)
-		}
-		return nil, fmt.Errorf("CreateEntry: %w", errors.New(resp.Error))
-	}
-	if resp.Error != "" {
-		glog.V(1).InfofCtx(ctx, "create entry %s/%s %v: %v", request.Directory, request.Entry.Name, request.OExcl, resp.Error)
-		// Filers before the error codes send only the text, "EEXIST: entry <path> already exists".
-		if strings.HasPrefix(resp.Error, "EEXIST: ") {
-			return nil, fmt.Errorf("CreateEntry %s/%s: %w", request.Directory, request.Entry.Name, ErrEntryAlreadyExists)
-		}
-		return nil, fmt.Errorf("CreateEntry: %w", errors.New(resp.Error))
+		return nil, err
 	}
 	return resp, nil
+}
+
+// CreateEntryResponseError returns the refusal resp reports for a create of
+// directory/name, or nil.
+func CreateEntryResponseError(resp *CreateEntryResponse, directory, name string) error {
+	if sentinel := FilerErrorToSentinel(resp.GetErrorCode()); sentinel != nil {
+		return fmt.Errorf("CreateEntry %s/%s: %w", directory, name, sentinel)
+	}
+	// Filers before the error codes send only the text, "EEXIST: entry <path> already exists".
+	if resp.GetErrorCode() == FilerError_OK && strings.HasPrefix(resp.GetError(), "EEXIST: ") {
+		return fmt.Errorf("CreateEntry %s/%s: %w", directory, name, ErrEntryAlreadyExists)
+	}
+	if resp.GetErrorCode() != FilerError_OK || resp.GetError() != "" {
+		return fmt.Errorf("CreateEntry: %w", errors.New(resp.GetError()))
+	}
+	return nil
 }
 
 // SnapshotExtended clones extended attributes for use as an UpdateEntry
@@ -401,6 +406,10 @@ var (
 // NotWriteOwnerReason marks a routed write refused by a filer whose own ring
 // names another write owner for the key. Nothing was applied.
 const NotWriteOwnerReason = "NOT_WRITE_OWNER"
+
+// NotWriteOwnerMessage starts that refusal's message, which is all a stream
+// reply keeps of it.
+const NotWriteOwnerMessage = "not the write owner of "
 
 // IsNotWriteOwner reports whether err is a filer's NOT_WRITE_OWNER refusal.
 func IsNotWriteOwner(err error) bool {

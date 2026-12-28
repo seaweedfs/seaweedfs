@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"encoding/json"
+	"sync"
 	"time"
 )
 
@@ -13,7 +15,10 @@ func NewTimedValue(t time.Time, val int64) *TimedValue {
 	return &TimedValue{t: t, val: val}
 }
 
+// RoundRobinCounter is written by the stats goroutine (ServerStats.Start) and
+// read by the status pages and the JSON stats handlers, so every access takes mu.
 type RoundRobinCounter struct {
+	mu        sync.RWMutex
 	LastIndex int
 	Values    []int64
 	Counts    []int64
@@ -23,6 +28,8 @@ func NewRoundRobinCounter(slots int) *RoundRobinCounter {
 	return &RoundRobinCounter{LastIndex: -1, Values: make([]int64, slots), Counts: make([]int64, slots)}
 }
 func (rrc *RoundRobinCounter) Add(index int, val int64) {
+	rrc.mu.Lock()
+	defer rrc.mu.Unlock()
 	if index >= len(rrc.Values) {
 		return
 	}
@@ -35,6 +42,8 @@ func (rrc *RoundRobinCounter) Add(index int, val int64) {
 	rrc.Counts[index]++
 }
 func (rrc *RoundRobinCounter) Max() (max int64) {
+	rrc.mu.RLock()
+	defer rrc.mu.RUnlock()
 	for _, val := range rrc.Values {
 		if max < val {
 			max = val
@@ -43,12 +52,16 @@ func (rrc *RoundRobinCounter) Max() (max int64) {
 	return
 }
 func (rrc *RoundRobinCounter) Count() (cnt int64) {
+	rrc.mu.RLock()
+	defer rrc.mu.RUnlock()
 	for _, c := range rrc.Counts {
 		cnt += c
 	}
 	return
 }
 func (rrc *RoundRobinCounter) Sum() (sum int64) {
+	rrc.mu.RLock()
+	defer rrc.mu.RUnlock()
 	for _, val := range rrc.Values {
 		sum += val
 	}
@@ -56,6 +69,8 @@ func (rrc *RoundRobinCounter) Sum() (sum int64) {
 }
 
 func (rrc *RoundRobinCounter) ToList() (ret []int64) {
+	rrc.mu.RLock()
+	defer rrc.mu.RUnlock()
 	index := rrc.LastIndex
 	step := len(rrc.Values)
 	for step > 0 {
@@ -67,6 +82,17 @@ func (rrc *RoundRobinCounter) ToList() (ret []int64) {
 		ret = append(ret, rrc.Values[index])
 	}
 	return
+}
+
+// MarshalJSON keeps the JSON shape of the exported fields and reads them under the lock.
+func (rrc *RoundRobinCounter) MarshalJSON() ([]byte, error) {
+	rrc.mu.RLock()
+	defer rrc.mu.RUnlock()
+	return json.Marshal(struct {
+		LastIndex int
+		Values    []int64
+		Counts    []int64
+	}{rrc.LastIndex, rrc.Values, rrc.Counts})
 }
 
 type DurationCounter struct {

@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"slices"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 )
 
 type noStoreTopicHandler struct {
@@ -14,7 +17,7 @@ type noStoreTopicHandler struct {
 
 func (h *noStoreTopicHandler) TopicExists(string) bool { return true }
 
-func (h *noStoreTopicHandler) ProduceRecord(context.Context, string, int32, []byte, []byte) (int64, error) {
+func (h *noStoreTopicHandler) ProduceRecords(context.Context, string, int32, []*mq_pb.DataMessage) (int64, error) {
 	h.t.Fatal("stored a record from a record set that is not a record batch")
 	return 0, nil
 }
@@ -83,6 +86,26 @@ func TestProduceRefusesLegacyMessageSetVersions(t *testing.T) {
 	}
 }
 
+// OffsetCommit v0 and v1 lay their requests out differently from v2, the layout the gateway reads, so
+// they are neither advertised nor accepted.
+func TestOffsetCommitOffersOnlyTheLayoutItReads(t *testing.T) {
+	h := &Handler{}
+	for v := uint16(0); v <= 3; v++ {
+		if err := h.validateAPIVersion(uint16(APIKeyOffsetCommit), v); (err == nil) != (v == 2) {
+			t.Errorf("OffsetCommit v%d: %v", v, err)
+		}
+	}
+	var advertised []ApiKeyInfo
+	for _, api := range SupportedApiKeys {
+		if api.ApiKey == APIKeyOffsetCommit {
+			advertised = append(advertised, api)
+		}
+	}
+	if !slices.Equal(advertised, []ApiKeyInfo{{APIKeyOffsetCommit, 2, 2}}) {
+		t.Errorf("OffsetCommit advertised as %v, want only v2", advertised)
+	}
+}
+
 func TestProduceRefusesRecordSetShorterThanBatchHeader(t *testing.T) {
 	h := &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}
 	for _, recordSet := range [][]byte{legacyMessageSet(), make([]byte, 60)} {
@@ -114,8 +137,10 @@ type storingTopicHandler struct {
 
 func (h *storingTopicHandler) TopicExists(string) bool { return true }
 
-func (h *storingTopicHandler) ProduceRecord(_ context.Context, _ string, _ int32, _, value []byte) (int64, error) {
-	h.values = append(h.values, string(value))
+func (h *storingTopicHandler) ProduceRecords(_ context.Context, _ string, _ int32, records []*mq_pb.DataMessage) (int64, error) {
+	for _, record := range records {
+		h.values = append(h.values, string(record.Value))
+	}
 	return 0, nil
 }
 

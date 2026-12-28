@@ -2,6 +2,7 @@ package vacuum
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -274,7 +275,7 @@ func TestVacuumFiltersVolumeState(t *testing.T) {
 		{VolumeID: 1, FullnessRatio: 0.5},  // active
 		{VolumeID: 2, FullnessRatio: 1.5},  // full
 		{VolumeID: 3, FullnessRatio: 0.9},  // active
-		{VolumeID: 4, FullnessRatio: 1.01}, // full (at threshold)
+		{VolumeID: 4, FullnessRatio: 1.01}, // full
 	}
 
 	tests := []struct {
@@ -299,6 +300,33 @@ func TestVacuumFiltersVolumeState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVacuumVolumeStateKeepsAllReplicas(t *testing.T) {
+	metrics := []*workertypes.VolumeHealthMetrics{
+		{VolumeID: 1, Server: "a", FullnessRatio: 0.98},
+		{VolumeID: 1, Server: "b", FullnessRatio: 0.995},
+		{VolumeID: 2, Server: "a", FullnessRatio: 0.5},
+		{VolumeID: 3, Server: "b", FullnessRatio: 1.2},
+	}
+
+	for _, tt := range []struct {
+		state       pluginworker.VolumeState
+		wantServers []string
+	}{
+		{pluginworker.VolumeStateActive, []string{"2@a"}},
+		{pluginworker.VolumeStateFull, []string{"1@a", "1@b", "3@b"}},
+		{pluginworker.VolumeStateAll, []string{"1@a", "1@b", "2@a", "3@b"}},
+	} {
+		kept := volumesInState(metrics, tt.state)
+		got := make([]string, 0, len(kept))
+		for _, m := range kept {
+			got = append(got, fmt.Sprintf("%d@%s", m.VolumeID, m.Server))
+		}
+		if strings.Join(got, ",") != strings.Join(tt.wantServers, ",") {
+			t.Errorf("%s: got %v, want %v", tt.state, got, tt.wantServers)
+		}
 	}
 }
 

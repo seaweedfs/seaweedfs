@@ -249,6 +249,20 @@ var postPolicyAuthFields = map[string]bool{
 	"X-Amz-Security-Token": true,
 }
 
+// postPolicyObjectFields are the form fields, besides acl, tagging and X-Amz-*,
+// that the upload applies, so each needs a policy condition.
+var postPolicyObjectFields = map[string]bool{
+	"Key":                     true,
+	"Content-Type":            true,
+	"Cache-Control":           true,
+	"Content-Disposition":     true,
+	"Content-Encoding":        true,
+	"Content-Language":        true,
+	"Expires":                 true,
+	"Success_action_redirect": true,
+	"Success_action_status":   true,
+}
+
 // CheckPostPolicy - apply policy conditions and validate input values.
 // (http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html)
 func CheckPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) error {
@@ -265,11 +279,8 @@ func CheckPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 	policyXAmzKeys := make(map[string]bool)
 	var policyXAmzPrefixes []xAmzPrefixRule
 	for _, policy := range postPolicyForm.Conditions.Policies {
-		if policy.Key != "$acl" && policy.Key != "$tagging" && !strings.HasPrefix(policy.Key, "$x-amz-") {
-			continue
-		}
 		formCanonicalName := http.CanonicalHeaderKey(strings.TrimPrefix(policy.Key, "$"))
-		if policy.Operator == policyCondStartsWith && strings.HasSuffix(policy.Key, "-") {
+		if strings.HasPrefix(policy.Key, "$x-amz-") && policy.Operator == policyCondStartsWith && strings.HasSuffix(policy.Key, "-") {
 			policyXAmzPrefixes = append(policyXAmzPrefixes, xAmzPrefixRule{
 				policyKey:   policy.Key,
 				namePrefix:  formCanonicalName,
@@ -279,8 +290,9 @@ func CheckPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 		}
 		policyXAmzKeys[formCanonicalName] = true
 	}
-	// Reject any acl, tagging or X-Amz-* form field that has no matching policy
-	// condition, except for the reserved auth/signing fields clients must always send.
+	// Reject any form field the upload applies (acl, tagging, X-Amz-*, key,
+	// content and success_action fields) that has no matching policy condition,
+	// except for the reserved auth/signing fields clients must always send.
 	// A field may be covered by an exact-key condition, by any number of
 	// prefix-stem rules, or both. Check every applicable rule: AWS requires
 	// all matching conditions to be satisfied, so exact-match coverage does
@@ -289,7 +301,7 @@ func CheckPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 	// Prefix-stem conditions are then skipped in the main loop below because
 	// no single form field corresponds to the prefix itself.
 	for key := range formValues {
-		if key != "Acl" && key != "Tagging" && !strings.HasPrefix(key, "X-Amz-") {
+		if key != "Acl" && key != "Tagging" && !strings.HasPrefix(key, "X-Amz-") && !postPolicyObjectFields[key] {
 			continue
 		}
 		if postPolicyAuthFields[key] {

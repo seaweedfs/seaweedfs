@@ -415,6 +415,52 @@ func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 	}
 }
 
+// A schematized topic's compacted message reads back as its log held it: the record without the
+// columns compaction added, and no key where it had none
+func TestCompactedRecordsReadAsProduced(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	recordType := schema.RecordTypeBegin().WithField("name", schema.TypeString).RecordTypeEnd()
+	conf, err := protojson.Marshal(&mq_pb.ConfigureTopicResponse{MessageRecordType: recordType})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
+	record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"name": {Kind: &schema_pb.Value_StringValue{StringValue: "ann"}}}}
+	data, err := proto.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogEntries(t, start,
+		&filer_pb.LogEntry{TsNs: start.UnixNano() + 1, Data: data, Offset: 0},
+		&filer_pb.LogEntry{TsNs: start.UnixNano() + 2, Key: []byte("k1"), Data: data, Offset: 1})
+	// as mq.topic.compact calls it
+	compactType := schema.NewRecordTypeBuilder(schema.RecordTypeBegin().WithField("name", schema.TypeString).RecordTypeEnd()).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	if err := compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, compactType, &operation.StoragePreference{}); err != nil {
+		t.Fatal(err)
+	}
+	f.removeLogFiles()
+
+	var keys [][]byte
+	read := GenMergedReadFunc(client, filer.NewFilerChunkLocator(client), compactionTopic, compactionPartition, nil)
+	if _, _, err := read(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got := &schema_pb.RecordValue{}
+		if err := proto.Unmarshal(entry.Data, got); err != nil || !proto.Equal(got, record) {
+			t.Errorf("offset %d: record %v (%v), want %v", entry.Offset, got, err, record)
+		}
+		keys = append(keys, entry.Key)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys[0] != nil || string(keys[1]) != "k1" {
+		t.Errorf("keys %#v, want none and k1", keys)
+	}
+}
+
 // Only a publisher's close marker, an entry with neither key nor value, is
 // left out of parquet: a keyless message, a message without a value, and a
 // value that happens to parse as a control message are data.

@@ -200,11 +200,15 @@ func TestReplicateRemoteOnlyRenameKeepsOldBackup(t *testing.T) {
 		NewEntry:      &filer_pb.Entry{Name: "new", RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4}},
 		NewParentPath: "/source",
 	}
-	if err := r.Replicate(t.Context(), "/source/old", event); err != nil {
-		t.Fatal(err)
-	}
-	if len(s.ordered) != 0 {
-		t.Fatalf("uncached rename called %v, want no writes or deletes", s.ordered)
+	// a folder can hold an uncached object too
+	for _, isDirectory := range []bool{true, false} {
+		event.OldEntry.IsDirectory, event.NewEntry.IsDirectory = isDirectory, isDirectory
+		if err := r.Replicate(t.Context(), "/source/old", event); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.ordered) != 0 {
+			t.Fatalf("uncached rename (directory %v) called %v, want no writes or deletes", isDirectory, s.ordered)
+		}
 	}
 
 	// A native move can relocate the remote metadata without the bytes.

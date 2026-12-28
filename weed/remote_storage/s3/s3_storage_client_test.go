@@ -385,6 +385,52 @@ type recordingRoundTripper struct {
 	requests []*http.Request
 }
 
+func TestS3WriteFileSendsStoredHeadersAndMetadata(t *testing.T) {
+	headers := map[string]string{
+		"Cache-Control":       "max-age=60",
+		"Content-Disposition": "attachment",
+		"Content-Encoding":    "gzip",
+		"Content-Language":    "de",
+		"Expires":             "Wed, 21 Oct 2026 07:28:00 GMT",
+	}
+	for name, tc := range map[string]struct {
+		stored map[string]string
+		want   map[string]string
+	}{
+		"headers and user metadata": {
+			stored: map[string]string{"X-Amz-Meta-City": "Zürich"},
+			want:   map[string]string{"X-Amz-Meta-City": "=?utf-8?q?Z=C3=BCrich?="},
+		},
+		"one header too long": {
+			stored: map[string]string{"Content-Disposition": strings.Repeat("x", remote_storage.MaxMetadataSize)},
+			want:   map[string]string{"Content-Disposition": ""},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, rt := newCapturingS3Client(t)
+			loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/dir/a.css"}
+			entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+			want := map[string]string{}
+			for k, v := range headers {
+				entry.Extended[k], want[k] = []byte(v), v
+			}
+			for k, v := range tc.stored {
+				entry.Extended[k] = []byte(v)
+			}
+			for k, v := range tc.want {
+				want[k] = v
+			}
+
+			_, _ = client.WriteFile(loc, entry, bytes.NewReader([]byte("data")))
+
+			require.NotNil(t, rt.uploadReq, "uploader should have issued a PUT")
+			for header, value := range want {
+				require.Equal(t, value, rt.uploadReq.Header.Get(header), header)
+			}
+		})
+	}
+}
+
 func (c *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.requests = append(c.requests, req.Clone(req.Context()))
 	if req.Body != nil {

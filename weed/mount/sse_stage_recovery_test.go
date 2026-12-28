@@ -164,6 +164,7 @@ func testIncrementalSSES3ReadAfterLateCommit(t *testing.T, interrupt bool) {
 
 	buf := make([]byte, 8)
 	if interrupt {
+		endInterrupted(t, 0)
 		cancel, release := make(chan struct{}), make(chan struct{})
 		defer close(release)
 		f.beforeLookup = func() {

@@ -138,6 +138,39 @@ func TestFileVsFileConflict(t *testing.T) {
 
 // TestFileUnderActiveDirConflict verifies that a file under an active directory operation
 // conflicts, but a file outside does not.
+// Events of one hard-linked file wait for each other whatever name they carry.
+func TestHardLinkConflict(t *testing.T) {
+	event := func(name, link string, isNew bool) *filer_pb.SubscribeMetadataResponse {
+		resp := makeResp("/dir", name, false, 1, isNew)
+		for _, entry := range []*filer_pb.Entry{resp.EventNotification.OldEntry, resp.EventNotification.NewEntry} {
+			if entry != nil {
+				entry.HardLinkId = []byte(link)
+			}
+		}
+		return resp
+	}
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	p := NewMetadataProcessor(func(*filer_pb.SubscribeMetadataResponse) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	}, 100, 0)
+	p.AddSyncJob(event("a", "x", true))
+	<-started
+
+	p.activeJobsLock.Lock()
+	sameLink, otherLink := p.conflictsWith(event("b", "x", false)), p.conflictsWith(event("c", "y", true))
+	p.activeJobsLock.Unlock()
+	if !sameLink || otherLink {
+		t.Errorf("conflicts: same link %v, another link %v", sameLink, otherLink)
+	}
+	close(release)
+	p.Drain()
+	if len(p.activeLinks) != 0 {
+		t.Errorf("links left: %v", p.activeLinks)
+	}
+}
+
 func TestFileUnderActiveDirConflict(t *testing.T) {
 	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
 	p := NewMetadataProcessor(noop, 100, 0)

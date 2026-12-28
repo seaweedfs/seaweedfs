@@ -97,6 +97,9 @@ func IsBucketVersioned(entry *filer_pb.Entry) bool {
 
 // AllActivePriorStates seeds every compiled action as bootstrap-complete +
 // event-driven so the scheduler dispatches whatever fires immediately.
+// Actions of disabled rules and dated actions keep the mode Compile gives
+// them: disabled, so enabling the rule changes the replay hash and walks the
+// bucket, and scan_at_date, so the replay leaves them to the walker.
 // Production bootstrap walks set this incrementally per bucket; the
 // scheduler runs out-of-band of that flow for now.
 func AllActivePriorStates(inputs []engine.CompileInput) map[s3lifecycle.ActionKey]engine.PriorState {
@@ -105,6 +108,9 @@ func AllActivePriorStates(inputs []engine.CompileInput) map[s3lifecycle.ActionKe
 		for _, rule := range in.Rules {
 			hash := s3lifecycle.RuleHash(rule)
 			for _, kind := range s3lifecycle.RuleActionKinds(rule) {
+				if rule.Status != s3lifecycle.StatusEnabled || kind == s3lifecycle.ActionKindExpirationDate {
+					continue
+				}
 				key := s3lifecycle.ActionKey{Bucket: in.Bucket, RuleHash: hash, ActionKind: kind}
 				prior[key] = engine.PriorState{
 					BootstrapComplete: true,

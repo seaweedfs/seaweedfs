@@ -255,6 +255,37 @@ func TestFlushReleasesTheLocksBeforeItWaitsForTheDirectoryTimes(t *testing.T) {
 	}
 }
 
+// A truncate waits for the directory's times after it let go of the file's name:
+// their save can be behind a rename of the directory that waits for the name.
+func TestTruncateReleasesTheNameBeforeItWaitsForTheDirectoryTimes(t *testing.T) {
+	wfs, fake, dir := newCreateDirTimesWFS(t)
+	saving, release := make(chan struct{}), make(chan struct{})
+	first := sync.OnceFunc(func() { close(saving); <-release })
+	fake.beforeUpdate = func(int, *filer_pb.Entry) { first() }
+	wfs.dirTimes.touchNow(dir, util.FullPath("/dir"), time.Now()) // for another file
+	<-saving
+
+	header, fh := createOpenFile(t, wfs, dir) // the save for this one is next
+	truncated := make(chan fuse.Status, 1)
+	go func() {
+		in := &fuse.SetAttrIn{}
+		in.InHeader, in.Valid, in.Fh, in.Size = header, fuse.FATTR_SIZE|fuse.FATTR_FH, fh, 8
+		truncated <- wfs.SetAttr(nil, in, &fuse.AttrOut{})
+	}()
+	waitAttributeReadFrame(t, ".awaitDirSaved(", ".awaitDirSaved(")
+	go func() { wfs.lockDirRename(util.FullPath("/dir"))() }()
+	waitAttributeReadFrame(t, ".lockDirRename(", ".AcquireLock(")
+	close(release)
+	select {
+	case status := <-truncated:
+		if status != fuse.OK {
+			t.Fatalf("truncate = %v", status)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the truncate and the rename wait for each other")
+	}
+}
+
 // A save that fails does not fail the flush: the file is stored.
 func TestFlushSucceedsWhenTheDirectoryTimesOfTheCreateAreNotSaved(t *testing.T) {
 	wfs, fake, dir := newCreateDirTimesWFS(t)

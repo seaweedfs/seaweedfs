@@ -237,9 +237,10 @@ func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, fil
 // routed PUT on the owner filer, for callers that would otherwise mkFile to the
 // default filer (e.g. multipart completion of a non-versioned object). cond is
 // the request's write condition, evaluated on the object under the transaction
-// lock; condAltKey falls back to the .versions directory when the object slot
-// is empty (suspended or versioned buckets). finalize rides in the same
-// transaction after the write. It returns the commit's filer stamp.
+// lock; condAltKey is the .versions directory of a suspended or versioned
+// bucket, whose pointer names the current object, unless that is the null
+// object. finalize rides in the same transaction after the write. It returns
+// the commit's filer stamp.
 func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	now := time.Now().Unix()
 	entry := &filer_pb.Entry{
@@ -265,7 +266,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		mutations = []*filer_pb.ObjectMutation{removal.mutation}
 	}
 	mutations = append(mutations, finalize...)
-	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, mutations)
+	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
 	if err != nil {
 		return 0, err
 	}
@@ -273,24 +274,33 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		// Other keys are nested under this one, so the object goes onto the
 		// directory they live in — the same retry mkFile makes off the ring.
 		entry.MarkPrefixObject()
-		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, mutations)
+		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
 		if err != nil {
 			return 0, err
 		}
 	}
-	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
-		if resp.FailedMutation == nil {
-			return 0, errObjectPrecondition
-		}
-		return 0, errUploadRemoved
-	}
-	if resp.Error != "" {
-		if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
-			return 0, fmt.Errorf("routed mkfile %s/%s: %w", parentDir, name, sentinel)
-		}
-		return 0, fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
+	if err = routedPutError(resp); err != nil {
+		return 0, fmt.Errorf("routed mkfile %s/%s: %w", parentDir, name, err)
 	}
 	return resp.LogTsNs, nil
+}
+
+// routedPutError is the error a routed PUT was answered with, nil when it
+// committed.
+func routedPutError(resp *filer_pb.ObjectTransactionResponse) error {
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		if resp.FailedMutation == nil {
+			return errObjectPrecondition
+		}
+		return errUploadRemoved
+	}
+	if resp.Error == "" {
+		return nil
+	}
+	if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+		return sentinel
+	}
+	return errors.New(resp.Error)
 }
 
 // errUploadRemoved is a routed commit rejected because the upload directory's
@@ -309,8 +319,8 @@ var errObjectPrecondition = errors.New("object precondition failed")
 // routeKey must be the same key the caller used to resolve owner, so owner
 // selection and forwarding stay consistent. cond is the request's write
 // condition, enforced on the owner under the transaction lock; condAltKey is
-// the .versions directory a conditional check falls back to when the bucket
-// tracks versions. It returns the commit's filer stamp, 0 off the owner.
+// the .versions directory of a bucket that tracks versions, whose pointer names
+// the current object. It returns the commit's filer stamp, 0 off the owner.
 func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	if owner != "" {
 		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey, finalize)

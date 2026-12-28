@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
@@ -68,6 +69,67 @@ func TestRetriedFetchChunkDataSelectsTokenPerAttempt(t *testing.T) {
 			}
 			if seenAuth[0] == "" || seenAuth[1] == "" {
 				t.Fatalf("expected a bearer token on each attempt, got %v", seenAuth)
+			}
+		})
+	}
+}
+
+// A read proxied by a filer carries a filer token, which lives for seconds as
+// well. The retry must carry a newer one than the attempt that failed.
+func TestRetriedFetchChunkDataSelectsFilerTokenPerAttempt(t *testing.T) {
+	const readKey = "filer-read-key"
+	loadFilerJwtConfigOnce.Do(func() {})
+	key, expires := filerReadSigningKey, filerReadSigningKeyExpires
+	t.Cleanup(func() { filerReadSigningKey, filerReadSigningKeyExpires = key, expires })
+	filerReadSigningKey, filerReadSigningKeyExpires = security.SigningKey(readKey), 10
+
+	for _, isFullChunk := range []bool{true, false} {
+		name := "streamed"
+		if isFullChunk {
+			name = "direct"
+		}
+		t.Run(name, func(t *testing.T) {
+			InitGlobalHttpClient()
+
+			var mu sync.Mutex
+			var expiry []time.Time
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				claims := &security.SeaweedFilerClaims{}
+				if _, err := security.DecodeJwt(security.SigningKey(readKey), security.GetJwt(r), claims); err != nil || claims.ExpiresAt == nil {
+					t.Errorf("attempt without a usable filer token: %v", err)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				mu.Lock()
+				expiry = append(expiry, claims.ExpiresAt.Time)
+				first := len(expiry) == 1
+				mu.Unlock()
+				if first {
+					// Retryable (>= 499) so the fetch backs off and tries again.
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte("abc"))
+			}))
+			defer server.Close()
+
+			buffer := make([]byte, 3)
+			proxyUrl := ProxyChunkUrl(server.Listener.Addr().String(), "3,abc")
+			n, err := RetriedFetchChunkData(context.Background(), buffer, []string{proxyUrl}, nil, false, isFullChunk, 0, "3,abc", nil)
+			if err != nil {
+				t.Fatalf("fetch: %v", err)
+			}
+			if n != 3 || string(buffer) != "abc" {
+				t.Fatalf("read %d bytes %q, want 3 abc", n, string(buffer))
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(expiry) < 2 {
+				t.Fatalf("expected a retry, got %d attempt(s)", len(expiry))
+			}
+			if !expiry[1].After(expiry[0]) {
+				t.Fatalf("retry reused the filer token: both attempts' tokens expire at %v", expiry[0])
 			}
 		})
 	}

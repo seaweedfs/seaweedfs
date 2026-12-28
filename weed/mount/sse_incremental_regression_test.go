@@ -639,6 +639,7 @@ func TestIncrementalSSES3DelayedPublication(t *testing.T) {
 			if action == "cancel unlink" {
 				block, hit := make(chan struct{}), make(chan struct{}, 1)
 				g.block, g.blockHit = block, hit
+				endInterrupted(t, 0)
 				cancel, done := make(chan struct{}), make(chan fuse.Status, 1)
 				go func() { done <- unlink(cancel) }()
 				select {

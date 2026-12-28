@@ -74,8 +74,10 @@ type FileHandle struct {
 	asyncFlushPending     atomic.Bool // set in writebackCache mode to defer flush to Release
 	asyncFlushUid         uint32      // saved uid for deferred metadata flush
 	asyncFlushGid         uint32      // saved gid for deferred metadata flush
-	savedDir              string      // last known parent path if inode-to-path state is forgotten
-	savedName             string      // last known file name if inode-to-path state is forgotten
+	// savedPath is the last known path, for when the inode-to-path state is
+	// forgotten. An event can change it while an upload or a flush that waits
+	// for the event reads it without the handle's lock.
+	savedPath atomic.Pointer[util.FullPath]
 
 	isDeleted bool
 	// deleteEpoch counts the times isDeleted was raised, all of them under the
@@ -109,6 +111,12 @@ type FileHandle struct {
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
+
+	// leftOutTsNs is the time of the latest chunk that the last periodic flush
+	// left out, see flushFileMetadata. Under the handle lock.
+	leftOutTsNs int64
+	// growth is the size the file was grown to, see fileGrowth.
+	growth fileGrowth
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
@@ -200,8 +208,13 @@ func (fh *FileHandle) FullPath() util.FullPath {
 	if fp, status := fh.wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK {
 		return fp
 	}
-	if fh.savedName != "" {
-		return util.FullPath(fh.savedDir).Child(fh.savedName)
+	return fh.lastKnownPath()
+}
+
+// lastKnownPath is the path that RememberPath was last given, or "".
+func (fh *FileHandle) lastKnownPath() util.FullPath {
+	if saved := fh.savedPath.Load(); saved != nil {
+		return *saved
 	}
 	return ""
 }
@@ -210,7 +223,9 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 	if fullPath == "" {
 		return
 	}
-	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	dir, name := fullPath.DirAndName()
+	saved := util.FullPath(dir).Child(name)
+	fh.savedPath.Store(&saved)
 	if fh.wfs != nil {
 		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
 	}
@@ -257,6 +272,7 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 		fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(entry.Chunks)))
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
+		fh.growth.cut(int64(fileSize))
 		if fh.entryChunkGroup != nil {
 			_ = fh.entryChunkGroup.Close()
 		}
@@ -345,6 +361,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
+		fh.growth.cut(int64(e.GetAttributes().GetFileSize()))
 		// The merge published the stored link id and count, which a peer's
 		// link or unlink moved; kept as they were, the next flush would store
 		// the old ones.
@@ -692,11 +709,14 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 			m.truncatedTo = int64(size)
 		}
 	})
+	fh.growth.cut(int64(size))
 }
 
-// noteGrow records a truncate that grew the file over the current base.
-func (fh *FileHandle) noteGrow() {
+// noteGrow records a truncate or fallocate that grew the file to size over the
+// current base.
+func (fh *FileHandle) noteGrow(size uint64) {
 	fh.markBase(func(m *baseMark) { m.grew = true })
+	fh.growth.grow(int64(size))
 }
 
 // noteRewrite records that the handle's chunks were rewritten from its view

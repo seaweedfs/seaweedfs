@@ -108,7 +108,7 @@ func TestSetAttrOverQuotaStoresShrink(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/writeback=%t", tc.name, writeback), func(t *testing.T) {
 				wfs, fh, fake := overQuotaHandle(t, writeback, attributeAppendEntry(3)) // 768 bytes
 				fh.dirtyMetadata.Store(tc.dirty)
-				fh.dirtyPages.randomWriter.(*ChunkedDirtyPages).hasWrites = tc.written
+				fh.dirtyPages.randomWriter.(*ChunkedDirtyPages).hasWrites.Store(tc.written)
 				in := &fuse.SetAttrIn{}
 				in.NodeId, in.Valid, in.Size, in.Mode = 42, tc.valid, tc.size, 0100600
 				if got := wfs.SetAttr(nil, in, &fuse.AttrOut{}); got != tc.want {

@@ -18,14 +18,15 @@ func TestProgressRacingTheExpiryIsHonoured(t *testing.T) {
 	c.NoProgress = 50 * time.Millisecond
 	l := newTest(t, c)
 	revoked := make(chan struct{}, 1)
+	raced, admitted := make(chan struct{}), make(chan func(), 1)
+	var once sync.Once
+	l.testExpireRace = func() { once.Do(func() { (<-admitted)(); close(raced) }) } // before the timer exists
 	x, err := l.Admit(context.Background(), 1, func(error) { revoked <- struct{}{} })
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Release(x)
-	raced := make(chan struct{})
-	var once sync.Once
-	l.testExpireRace = func() { once.Do(func() { l.Progress(x); close(raced) }) }
+	admitted <- func() { l.Progress(x) }
 	select {
 	case <-raced:
 	case <-time.After(2 * time.Second):

@@ -1190,9 +1190,11 @@ func (s *inlineAppendUncertainUpdateStore) FindEntry(ctx context.Context, path u
 }
 
 type inlineAppendVolumeData struct {
-	mu    sync.Mutex
-	data  map[string][]byte
-	taken string // the file id another needle has
+	mu     sync.Mutex
+	data   map[string][]byte
+	taken  string // the file id another needle has
+	gzip   map[string]bool
+	master *inlineAppendFakeMaster
 }
 
 func (d *inlineAppendVolumeData) take(fileID string) {
@@ -1224,6 +1226,7 @@ type inlineAppendFakeMaster struct {
 	master_pb.UnimplementedSeaweedServer
 	volumeHost string
 	nextFileID atomic.Uint32
+	keyed      atomic.Bool // assign file ids with a needle key, so that they parse
 }
 
 func (m *inlineAppendFakeMaster) KeepConnected(stream grpc.BidiStreamingServer[master_pb.KeepConnectedRequest, master_pb.KeepConnectedResponse]) error {
@@ -1239,8 +1242,12 @@ func (m *inlineAppendFakeMaster) KeepConnected(stream grpc.BidiStreamingServer[m
 
 func (m *inlineAppendFakeMaster) Assign(_ context.Context, _ *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
 	n := m.nextFileID.Add(1)
+	fid := fmt.Sprintf("1,%08x", n)
+	if m.keyed.Load() {
+		fid = fmt.Sprintf("1,01%08x", n)
+	}
 	return &master_pb.AssignResponse{
-		Fid:   fmt.Sprintf("1,%08x", n),
+		Fid:   fid,
 		Count: 1,
 		Location: &master_pb.Location{
 			Url:       m.volumeHost,
@@ -1263,7 +1270,7 @@ func (m *inlineAppendFakeMaster) LookupVolume(_ context.Context, req *master_pb.
 func newInlineAppendUploadServer(t *testing.T, f *filer.Filer, saveToFilerLimit int64, maxMB int) (*FilerServer, *inlineAppendVolumeData) {
 	t.Helper()
 
-	uploaded := &inlineAppendVolumeData{data: make(map[string][]byte)}
+	uploaded := &inlineAppendVolumeData{data: make(map[string][]byte), gzip: make(map[string]bool)}
 	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			data, ok := uploaded.get(strings.TrimPrefix(r.URL.Path, "/"))
@@ -1271,6 +1278,11 @@ func newInlineAppendUploadServer(t *testing.T, f *filer.Filer, saveToFilerLimit 
 				http.NotFound(w, r)
 				return
 			}
+			uploaded.mu.Lock()
+			if uploaded.gzip[strings.TrimPrefix(r.URL.Path, "/")] {
+				w.Header().Set("Content-Encoding", "gzip")
+			}
+			uploaded.mu.Unlock()
 			http.ServeContent(w, r, "chunk", time.Time{}, bytes.NewReader(data))
 			return
 		}
@@ -1294,6 +1306,7 @@ func newInlineAppendUploadServer(t *testing.T, f *filer.Filer, saveToFilerLimit 
 		taken := fileID == uploaded.taken
 		if !taken {
 			uploaded.data[fileID] = append([]byte(nil), data...)
+			uploaded.gzip[fileID] = part.Header.Get("Content-Encoding") == "gzip"
 		}
 		uploaded.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -1302,13 +1315,15 @@ func newInlineAppendUploadServer(t *testing.T, f *filer.Filer, saveToFilerLimit 
 			_, _ = io.WriteString(w, `{"error":"failed to write to local disk: mismatching cookie 1"}`)
 			return
 		}
+		w.Header().Set("Content-MD5", part.Header.Get("Content-MD5")) // echoed, as a volume server does
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprintf(w, `{"name":"chunk","size":%d}`, len(data))
 	}))
 	t.Cleanup(volumeServer.Close)
 
 	volumeHost := strings.TrimPrefix(volumeServer.URL, "http://")
-	masterAddr := startFakeMasterServerForLeaderLookup(t, &inlineAppendFakeMaster{volumeHost: volumeHost})
+	uploaded.master = &inlineAppendFakeMaster{volumeHost: volumeHost}
+	masterAddr := startFakeMasterServerForLeaderLookup(t, uploaded.master)
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 	masterClient := wdclient.NewMasterClient(
 		dialOption,

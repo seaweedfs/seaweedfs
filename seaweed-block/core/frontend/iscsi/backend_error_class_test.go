@@ -83,6 +83,7 @@ func TestBackendErrorClassesAcrossFrontends(t *testing.T) {
 		{name: "integrity-fault", err: errors.Join(frontend.ErrBackendBusy, storage.ErrWALIntegrityFault), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
 		{name: "invalid-map", err: errors.Join(frontend.ErrBackendBusy, storage.ErrMapInvalid), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
 		{name: "no-space", err: errors.Join(frontend.ErrBackendBusy, syscall.ENOSPC), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
+		{name: "quota", err: errors.Join(frontend.ErrBackendBusy, syscall.EDQUOT), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
 		{name: "read-only", err: errors.Join(frontend.ErrBackendBusy, syscall.EROFS), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
 		{name: "hydration-short-remote-body", err: errors.Join(frontend.ErrBackendBusy, storage.ErrChunkHydrationPending, io.ErrUnexpectedEOF), status: 0x08, sct: 0, sc: 0x82},
 		{name: "not-ready", err: frontend.ErrNotReady, status: 0x02, key: 0x02, asc: 0x04, ascq: 0x01, sct: 0, sc: 0x82},

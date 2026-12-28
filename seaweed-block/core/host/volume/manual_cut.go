@@ -60,14 +60,12 @@ func (c *chunkControl) startManualCut(admission context.Context, volume string, 
 		c.opMu.Unlock()
 		return nil, &storage.CutBusyError{Reason: "handles_full"}
 	}
-	// Detach priority (CutTime r8d): while a stop's handle is live, a new
+	// Detach priority (CutTime r8d): while a stop is running, a new
 	// manual cut is refused, retryably, naming the stop; the stop takes the
 	// capture lock next, and no stream of manual cuts can postpone it.
-	for _, d := range c.cuts {
-		if d.kind == handleKindDetach && d.ended.IsZero() {
-			c.opMu.Unlock()
-			return nil, &storage.CutBusyError{CutID: d.id, Reason: "detach_in_progress"}
-		}
+	if d := c.runningDetachLocked(); d != nil {
+		c.opMu.Unlock()
+		return nil, &storage.CutBusyError{CutID: d.id, Reason: "detach_in_progress"}
 	}
 	if c.cuts == nil {
 		c.cuts = make(map[string]*manualCutHandle)

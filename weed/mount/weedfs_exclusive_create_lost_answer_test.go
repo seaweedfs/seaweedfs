@@ -132,6 +132,10 @@ func TestExclusiveCreateWhoseAnswerWasLostIsNotRefusedOverItsOwnFile(t *testing.
 	if got := fh.baseEntry.Load().GetAttributes().GetInode(); got != fake.stored("/index.lock").GetAttributes().GetInode() {
 		t.Fatalf("handle base inode %d, want the stored one", got)
 	}
+	// The event was made up here: it does not tell whether the filer sends any.
+	if wfs.answersTell.Load() {
+		t.Error("an answer that was lost counts as one with an event")
+	}
 }
 
 // mknod goes to the filer as an exclusive create too.

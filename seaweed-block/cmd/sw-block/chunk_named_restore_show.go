@@ -40,8 +40,8 @@ type namedRestoreShowAnswer struct {
 // The show's sentences. The cold-boot sentence is also the volume process's.
 const (
 	namedRestoreColdBoot    = "after a restore the guest must COLD BOOT: no memory image of it is valid"
-	namedRestoreStartByName = "if the holder's host and its local copy are intact, START THE VOLUME BY NAME there: it restarts on its own copy and nothing is given up; a restore is only for a host or a disk that is lost, or a local copy with a known fault"
-	namedRestoreFence       = "state --restore-fenced only AFTER the old holder is fenced: off (its machine is powered off or its process is stopped) or links (its links to the guests and to the store are cut and held until it exits); the product cannot check the statement: if it is false there are two writers and the loss has no bound"
+	namedRestoreStartByName = "if the holder's host and its local copy are intact, START THE VOLUME BY NAME there: it restarts on its own copy and nothing is given up; a copy that seems to be missing may only be out of sight: " + layout.WhereACopyMayBe + "; a restore is only for a host or a disk that is lost, or a local copy with a known fault"
+	namedRestoreFence       = "state --restore-fenced only AFTER the old holder is fenced: off (its machine is powered off and stays off, or its process has exited and is kept from restarting) or links (its links to the guests and to the store are both cut and stay cut until its process has exited and is kept from restarting); the product cannot check the statement: if it is false there are two writers and the loss has no bound"
 )
 
 // chunkNamedRestoreShow: sw-block ops chunk named-restore-show --name n

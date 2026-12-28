@@ -131,7 +131,13 @@ func drainRequestBody(w http.ResponseWriter, r *http.Request) {
 	if err := rc.SetReadDeadline(time.Now().Add(errorResponseBodyDrainTimeout)); err == nil {
 		defer rc.SetReadDeadline(time.Time{})
 	}
-	_, _ = io.Copy(io.Discard, r.Body)
+	body := io.Reader(r.Body)
+	// A signed body is checked before any of it is handed out, and one over the
+	// handlers' limit is not read at all. The client still has to send it.
+	if signed, ok := body.(interface{ Unverified() io.Reader }); ok {
+		body = signed.Unverified()
+	}
+	_, _ = io.Copy(io.Discard, body)
 }
 
 func getRESTErrorResponse(err APIError, resource string, bucket, object, requestID string) RESTErrorResponse {

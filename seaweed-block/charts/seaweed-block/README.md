@@ -17,6 +17,8 @@ Use generated values for the supported alpha install path: run
 `sw-block ops generate-helm-values` from the same release tag as the chart and
 the images, as in
 [the Kubernetes quick start](../../docs/quickstart-kubernetes.md#step-1--generate-helm-values).
+Without `--image` and `--csi-image` both images get the tag `alpha`, which is an
+older line: set both to `v1.2.1`.
 It reads the live Kubernetes nodes and writes the node names/IPs that the
 launcher uses for placement. On a single-node lab it keeps loopback/local-consumer
 mode; on a multi-node lab it switches to non-loopback iSCSI with CHAP. For the

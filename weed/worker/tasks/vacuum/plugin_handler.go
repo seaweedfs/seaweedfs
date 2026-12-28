@@ -93,13 +93,13 @@ func (h *VacuumHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "volume_state",
 							Label:       "Volume State Filter",
-							Description: "Filter volumes by state: ALL (default), ACTIVE (writable volumes below size limit), or FULL (read-only volumes above size limit).",
+							Description: "Filter volumes by state: ALL (default), ACTIVE (volumes below 1/1.01, about 99%, of the size limit), or FULL (volumes at or above that). A volume is FULL once any of its replicas is.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_ENUM,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_SELECT,
 							Options: []*plugin_pb.ConfigOption{
 								{Value: string(pluginworker.VolumeStateAll), Label: "All Volumes"},
-								{Value: string(pluginworker.VolumeStateActive), Label: "Active (writable)"},
-								{Value: string(pluginworker.VolumeStateFull), Label: "Full (read-only)"},
+								{Value: string(pluginworker.VolumeStateActive), Label: "Active (below ~99% of the size limit)"},
+								{Value: string(pluginworker.VolumeStateFull), Label: "Full (at or above ~99% of the size limit)"},
 							},
 						},
 						{
@@ -218,9 +218,6 @@ func (h *VacuumHandler) Detect(ctx context.Context, request *plugin_pb.RunDetect
 		return err
 	}
 
-	volState := pluginworker.VolumeState(strings.ToUpper(strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "volume_state", string(pluginworker.VolumeStateAll)))))
-	metrics = pluginworker.FilterMetricsByVolumeState(metrics, volState)
-
 	dataCenterFilter := strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "data_center_filter", ""))
 	rackFilter := strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "rack_filter", ""))
 	nodeFilter := strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "node_filter", ""))
@@ -228,6 +225,9 @@ func (h *VacuumHandler) Detect(ctx context.Context, request *plugin_pb.RunDetect
 	if dataCenterFilter != "" || rackFilter != "" || nodeFilter != "" {
 		metrics = pluginworker.FilterMetricsByLocation(metrics, dataCenterFilter, rackFilter, nodeFilter)
 	}
+
+	volState := pluginworker.VolumeState(strings.ToUpper(strings.TrimSpace(pluginworker.ReadStringConfig(request.GetAdminConfigValues(), "volume_state", string(pluginworker.VolumeStateAll)))))
+	metrics = volumesInState(metrics, volState)
 
 	clusterInfo := &workertypes.ClusterInfo{ActiveTopology: activeTopology}
 	results, err := Detection(metrics, clusterInfo, workerConfig)
@@ -608,4 +608,23 @@ func decodeVacuumTaskParams(job *plugin_pb.JobSpec) (*worker_pb.TaskParams, erro
 			},
 		},
 	}, nil
+}
+
+// volumesInState keeps every replica of the volumes in state. A volume is
+// FULL once any of its replicas is, as the master stops writing to it then.
+func volumesInState(metrics []*workertypes.VolumeHealthMetrics, state pluginworker.VolumeState) []*workertypes.VolumeHealthMetrics {
+	if state != pluginworker.VolumeStateActive && state != pluginworker.VolumeStateFull {
+		return metrics
+	}
+	full := make(map[uint32]bool)
+	for _, m := range pluginworker.FilterMetricsByVolumeState(metrics, pluginworker.VolumeStateFull) {
+		full[m.VolumeID] = true
+	}
+	result := make([]*workertypes.VolumeHealthMetrics, 0, len(metrics))
+	for _, m := range metrics {
+		if m != nil && full[m.VolumeID] == (state == pluginworker.VolumeStateFull) {
+			result = append(result, m)
+		}
+	}
+	return result
 }
