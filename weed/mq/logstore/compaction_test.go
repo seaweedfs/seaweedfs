@@ -543,18 +543,18 @@ func TestCompactionGoesOnPastAFailedPartition(t *testing.T) {
 	}
 }
 
-// A record with a part parquet has no column for stays a log; the copies of a key's fields, which
-// the key column holds, do not
+// A record with a part parquet has no column for, or that it would give back otherwise, stays a log;
+// the copies of a key's fields, which the key column holds, do not
 func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
-	item := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "sku", Type: schema.TypeString}}}
-	record := &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: item}}
 	list := func(element *schema_pb.Type) *schema_pb.Type {
 		return &schema_pb.Type{Kind: &schema_pb.Type_ListType{ListType: &schema_pb.ListType{ElementType: element}}}
 	}
-	recordType := schema.NewRecordTypeBuilder(&schema_pb.RecordType{Fields: []*schema_pb.Field{
+	item := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "sku", Type: schema.TypeString}, {Name: "codes", Type: list(schema.TypeString)}}}
+	record := &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: item}}
+	fields := []*schema_pb.Field{
 		{Name: "name", Type: schema.TypeString}, {Name: "age", Type: schema.TypeInt32},
-		{Name: "tags", Type: list(schema.TypeString)}, {Name: "items", Type: list(record)}, {Name: "addr", Type: record},
-	}}).WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).RecordTypeEnd()
+		{Name: "tags", Type: list(schema.TypeString)}, {Name: "addr", Type: record},
+	}
 
 	str := func(v string) *schema_pb.Value {
 		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: v}}
@@ -573,40 +573,58 @@ func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
 	unknown(extraValue)
 	onlyUnknown := &schema_pb.Value{}
 	unknown(onlyUnknown)
-	nested := rec(map[string]*schema_pb.Value{"sku": str("s")})
+	nested := rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c"))})
 	unknown(nested.GetRecordValue())
 	keyRecord, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"id": id}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// each case changes a record that sets every field: a nil value leaves the field out
 	for _, c := range []struct {
-		name   string
-		key    []byte
-		fields map[string]*schema_pb.Value
-		kept   bool
+		name    string
+		key     []byte
+		changes map[string]*schema_pb.Value
+		kept    bool
 	}{
-		{"declared fields", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": values(str("x")), "addr": rec(map[string]*schema_pb.Value{"sku": str("s")})}, true},
-		{"a null record", nil, map[string]*schema_pb.Value{"name": str("a"), "addr": {}}, false},
-		{"an empty list", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": values()}, false},
-		{"a null list", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": {}}, false},
-		{"a null in a list", nil, map[string]*schema_pb.Value{"name": str("a"), "tags": values(&schema_pb.Value{}, str("x"))}, false},
+		{"declared fields", nil, nil, true},
+		{"a left out scalar", nil, map[string]*schema_pb.Value{"age": nil}, true},
+		{"a left out record", nil, map[string]*schema_pb.Value{"addr": nil}, false},
+		{"a left out list", nil, map[string]*schema_pb.Value{"tags": nil}, false},
+		{"a left out nested list", nil, map[string]*schema_pb.Value{"addr": rec(map[string]*schema_pb.Value{"sku": str("s")})}, false},
+		{"a null record", nil, map[string]*schema_pb.Value{"addr": {}}, false},
+		{"an empty list", nil, map[string]*schema_pb.Value{"tags": values()}, false},
+		{"a null list", nil, map[string]*schema_pb.Value{"tags": {}}, false},
+		{"a null in a list", nil, map[string]*schema_pb.Value{"tags": values(&schema_pb.Value{}, str("x"))}, false},
 		{"unknown bytes in a value", nil, map[string]*schema_pb.Value{"name": extraValue}, false},
-		{"a value of unknown bytes alone", nil, map[string]*schema_pb.Value{"name": str("a"), "age": onlyUnknown}, false},
-		{"unknown bytes in a nested record", nil, map[string]*schema_pb.Value{"name": str("a"), "addr": nested}, false},
-		{"the key's fields", keyRecord, map[string]*schema_pb.Value{"name": str("a"), "key_id": id}, true},
-		{"the fields of a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"name": str("a"), "key_id": id}, true},
-		{"another field", nil, map[string]*schema_pb.Value{"name": str("a"), "extra": str("e")}, false},
-		{"a key_ field the key does not have", []byte("plain"), map[string]*schema_pb.Value{"name": str("a"), "key_id": id}, false},
-		{"a key_ field with another value than the key's", keyRecord, map[string]*schema_pb.Value{"name": str("a"), "key_id": other}, false},
-		{"text in an int column", nil, map[string]*schema_pb.Value{"name": str("a"), "age": str("abc")}, false},
-		{"another nested field", nil, map[string]*schema_pb.Value{"addr": rec(map[string]*schema_pb.Value{"sku": str("s"), "extra": str("e")})}, false},
+		{"a value of unknown bytes alone", nil, map[string]*schema_pb.Value{"age": onlyUnknown}, false},
+		{"unknown bytes in a nested record", nil, map[string]*schema_pb.Value{"addr": nested}, false},
+		{"the key's fields", keyRecord, map[string]*schema_pb.Value{"key_id": id}, true},
+		{"the fields of a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"key_id": id}, true},
+		{"another field", nil, map[string]*schema_pb.Value{"extra": str("e")}, false},
+		{"a key_ field the key does not have", []byte("plain"), map[string]*schema_pb.Value{"key_id": id}, false},
+		{"a key_ field with another value than the key's", keyRecord, map[string]*schema_pb.Value{"key_id": other}, false},
+		{"text in an int column", nil, map[string]*schema_pb.Value{"age": str("abc")}, false},
+		{"another nested field", nil, map[string]*schema_pb.Value{"addr": rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c")), "extra": str("e")})}, false},
 		{"text for a record", nil, map[string]*schema_pb.Value{"addr": str("x")}, false},
 		{"text for a list", nil, map[string]*schema_pb.Value{"tags": str("x")}, false},
-		{"a list of records", nil, map[string]*schema_pb.Value{"items": values(rec(map[string]*schema_pb.Value{"sku": str("s")}))}, false},
+		{"a list of records", nil, map[string]*schema_pb.Value{"items": values(nested)}, false},
 	} {
+		recordFields := map[string]*schema_pb.Value{"name": str("a"), "age": id, "tags": values(str("x")), "addr": rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c"))})}
+		recordType := &schema_pb.RecordType{Fields: slices.Clone(fields)}
+		for name, value := range c.changes {
+			if value == nil {
+				delete(recordFields, name)
+				continue
+			}
+			recordFields[name] = value
+		}
+		if _, found := c.changes["items"]; found {
+			recordType.Fields = append(recordType.Fields, &schema_pb.Field{Name: "items", Type: list(record)})
+		}
+		recordType = schema.NewRecordTypeBuilder(recordType).WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).RecordTypeEnd()
 		f, client := newCompactionFiler(t)
 		f.putTopicConf(t)
-		data, err := proto.Marshal(&schema_pb.RecordValue{Fields: c.fields})
+		data, err := proto.Marshal(&schema_pb.RecordValue{Fields: recordFields})
 		if err != nil {
 			t.Fatal(err)
 		}

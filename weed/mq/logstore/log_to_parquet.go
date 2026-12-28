@@ -196,7 +196,21 @@ func isRecordOf(record *schema_pb.RecordValue, recordType *schema_pb.RecordType,
 		}
 		declared++
 	}
-	return declared > 0 && len(record.ProtoReflect().GetUnknown()) == 0
+	return declared > 0 && !omitsComposite(recordType, record.Fields) && len(record.ProtoReflect().GetUnknown()) == 0
+}
+
+// omitsComposite reports whether fields leave out a record or list of recordType, which parquet gives
+// back as an empty record or a list of one empty element, as it does a null one.
+func omitsComposite(recordType *schema_pb.RecordType, fields map[string]*schema_pb.Value) bool {
+	for _, field := range recordType.GetFields() {
+		switch field.GetType().GetKind().(type) {
+		case *schema_pb.Type_RecordType, *schema_pb.Type_ListType:
+			if _, found := fields[field.Name]; !found {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func fieldNamed(recordType *schema_pb.RecordType, name string) *schema_pb.Field {
@@ -223,7 +237,7 @@ func hasColumns(fieldType *schema_pb.Type, value *schema_pb.Value) bool {
 				return false
 			}
 		}
-		return record != nil && len(record.ProtoReflect().GetUnknown()) == 0
+		return record != nil && !omitsComposite(t.RecordType, record.Fields) && len(record.ProtoReflect().GetUnknown()) == 0
 	case *schema_pb.Type_ListType:
 		elementType := t.ListType.GetElementType()
 		if _, scalar := elementType.GetKind().(*schema_pb.Type_ScalarType); !scalar {
