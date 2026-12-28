@@ -52,8 +52,12 @@ func TestAPIRefusesCrossOriginWrites(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
-			if refused := rec.Code == http.StatusForbidden; refused != tc.refused {
-				t.Errorf("auth=%v %s: status %d, want refused=%v", authRequired, tc.name, rec.Code, tc.refused)
+			refused := rec.Code == http.StatusForbidden && strings.Contains(rec.Body.String(), `"error":"cross-origin request refused"`)
+			if refused != tc.refused {
+				t.Errorf("auth=%v %s: status %d body %q, want refused=%v", authRequired, tc.name, rec.Code, rec.Body.String(), tc.refused)
+			}
+			if refused && rec.Header().Get("Content-Type") != "application/json" {
+				t.Errorf("auth=%v %s: Content-Type %q", authRequired, tc.name, rec.Header().Get("Content-Type"))
 			}
 		}
 	}
