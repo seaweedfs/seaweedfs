@@ -727,7 +727,7 @@ func (fs *FilerSink) compareChunks(ctx context.Context, lookupFileIdFn wdclient.
 		return urls, err
 	}
 	resolve := func(entry *filer_pb.Entry) (data, manifests []*filer_pb.FileChunk, err error) {
-		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil)
+		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil, false)
 		for _, manifest := range manifests {
 			fs.sourceServed(manifest.GetFileIdString())
 		}
