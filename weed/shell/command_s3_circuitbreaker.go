@@ -39,6 +39,10 @@ func (c *commandS3CircuitBreaker) Help() string {
 	# disable global config; this turns off the bucket limits too
 	s3.circuitBreaker -global -disable -apply
 
+	# set the same global limit for each action that -actions accepts; without
+	# -actions, a limit replaces the existing ones of that type
+	s3.circuitBreaker -global -type Count -values 500 -apply
+
 	# add circuit breaker config for buckets x,y,z
 	s3.circuitBreaker -buckets x,y,z -type Count -actions Read,Write -values 200,100 -apply
 
@@ -306,10 +310,9 @@ func (c *commandS3CircuitBreaker) initActionsAndValues(buckets, actions, limitTy
 	}
 
 	if !parseValues {
-		if len(cmdActions) < 0 {
-			for _, action := range s3_constants.AllowedActions {
-				cmdActions = append(cmdActions, action)
-			}
+		// A limit given without -actions applies to each action -actions accepts.
+		if len(cmdActions) == 0 && len(*limitType) > 0 {
+			cmdActions = append(cmdActions, s3_constants.AllowedActions...)
 		}
 
 		if len(*limitType) > 0 {
