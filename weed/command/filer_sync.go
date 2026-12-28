@@ -24,6 +24,7 @@ import (
 	statsCollect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -183,6 +184,9 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 	// per-cluster HTTPS clients for volume server connections
 	var httpClientA, httpClientB *util_http_client.HTTPClient
 	var jwtForFilerA, jwtForFilerB security.FilerJwtProvider
+	v := util.GetViper()
+	basicAuthA := security.FilerBasicAuth(v.GetString("filer.basic_auth.user"), v.GetString("filer.basic_auth.password"))
+	basicAuthB := basicAuthA
 	tokenSourceA := security.FilerAdminTokenFromFile(*syncOptions.aSecurity)
 	tokenSourceB := security.FilerAdminTokenFromFile(*syncOptions.bSecurity)
 	if *syncOptions.aSecurity != "" {
@@ -193,6 +197,11 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 		if jwtForFilerA, err = security.LoadFilerJwtFromFile(*syncOptions.aSecurity); err != nil {
 			glog.Fatalf("load filer JWT config for filer A: %v", err)
 		}
+		if basicAuth, err := security.LoadFilerBasicAuthFromFile(*syncOptions.aSecurity); err != nil {
+			glog.Fatalf("load filer basic auth config for filer A: %v", err)
+		} else if basicAuth != "" {
+			basicAuthA = basicAuth
+		}
 	}
 	if *syncOptions.bSecurity != "" {
 		var err error
@@ -201,6 +210,11 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 		}
 		if jwtForFilerB, err = security.LoadFilerJwtFromFile(*syncOptions.bSecurity); err != nil {
 			glog.Fatalf("load filer JWT config for filer B: %v", err)
+		}
+		if basicAuth, err := security.LoadFilerBasicAuthFromFile(*syncOptions.bSecurity); err != nil {
+			glog.Fatalf("load filer basic auth config for filer B: %v", err)
+		} else if basicAuth != "" {
+			basicAuthB = basicAuth
 		}
 	}
 
@@ -286,6 +300,8 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 				httpClientB,
 				jwtForFilerA,
 				jwtForFilerB,
+				basicAuthA,
+				basicAuthB,
 				tokenSourceA,
 				tokenSourceB)
 			if err != nil {
@@ -333,6 +349,8 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 					httpClientA,
 					jwtForFilerB,
 					jwtForFilerA,
+					basicAuthB,
+					basicAuthA,
 					tokenSourceB,
 					tokenSourceA)
 				if err != nil {
@@ -366,6 +384,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	replicationStr, collection string, ttlSec int, sinkWriteChunkByFiler bool, diskType string, debug bool, concurrency int, chunkConcurrency int, doDeleteFiles bool, sourceFilerSignature int32, targetFilerSignature int32, statePtr *atomic.Pointer[syncState],
 	sourceHttpClient *util_http_client.HTTPClient, sinkHttpClient *util_http_client.HTTPClient,
 	sourceJwtProvider security.FilerJwtProvider, sinkJwtProvider security.FilerJwtProvider,
+	sourceBasicAuth security.EncodedJwt, sinkBasicAuth security.EncodedJwt,
 	sourceTokenSource security.FilerTokenSource, sinkTokenSource security.FilerTokenSource) error {
 
 	// if first time, start from now
@@ -388,8 +407,8 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	if sourceHttpClient != nil {
 		filerSource.SetHttpClient(sourceHttpClient)
 	}
-	if sourceJwtProvider != nil {
-		filerSource.SetFilerJwtProvider(sourceJwtProvider)
+	if provider := util_http.WithFilerBasicAuth(sourceJwtProvider, sourceBasicAuth); provider != nil {
+		filerSource.SetFilerJwtProvider(provider)
 	}
 	filerSource.SetFilerTokenSource(sourceTokenSource)
 	filerSink := &filersink.FilerSink{}
@@ -398,8 +417,8 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	if sinkHttpClient != nil {
 		filerSink.SetUploader(operation.NewUploaderWithHttpClient(sinkHttpClient))
 	}
-	if sinkJwtProvider != nil {
-		filerSink.SetFilerJwtProvider(sinkJwtProvider)
+	if provider := util_http.WithFilerBasicAuth(sinkJwtProvider, sinkBasicAuth); provider != nil {
+		filerSink.SetFilerJwtProvider(provider)
 	}
 	filerSink.SetFilerTokenSource(sinkTokenSource)
 	filerSink.SetSourceFiler(filerSource)

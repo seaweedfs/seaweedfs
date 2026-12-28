@@ -20,6 +20,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -498,5 +499,36 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
 	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrChunkNotFound) {
 		t.Fatalf("a proxied 404 must remain ambiguous: %v", err)
+	}
+}
+
+func TestReadPartViaFilerProxySendsBasicAuth(t *testing.T) {
+	check := security.NewBasicAuth("admin", "secret")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !check.Allows(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get(util_http.ProxyChunkIdParam) != "3,01637037d6" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		w.Write([]byte("chunk"))
+	}))
+	defer server.Close()
+	address := strings.TrimPrefix(server.URL, "http://")
+
+	filerSource := &FilerSource{}
+	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+		t.Fatalf("DoInitialize: %v", err)
+	}
+	filerSource.SetFilerJwtProvider(util_http.WithFilerBasicAuth(nil, security.FilerBasicAuth("admin", "secret")))
+
+	_, _, resp, err := filerSource.ReadPart("3,01637037d6", 0)
+	if err != nil {
+		t.Fatalf("ReadPart: %v", err)
+	}
+	defer resp.Body.Close()
+	if data, _ := io.ReadAll(resp.Body); string(data) != "chunk" {
+		t.Fatalf("got %q", data)
 	}
 }
