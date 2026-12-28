@@ -891,6 +891,10 @@ func TestIsSuperseded(t *testing.T) {
 		if superseded(t, &stubFilerClient{entry: &filer_pb.Entry{Name: "touch.txt"}}, empty) {
 			t.Error("isSuperseded = true, want false: the file is still empty")
 		}
+		imported := entryWith("touch.txt", &filer_pb.RemoteEntry{StorageName: "b2", RemoteSize: 4096, RemoteMtime: 1786096700})
+		if !superseded(t, &stubFilerClient{entry: imported}, empty) {
+			t.Error("isSuperseded = false, want true: the path now holds an object imported from the remote")
+		}
 	})
 
 	t.Run("mid-write snapshot with a hole, filled in since", func(t *testing.T) {

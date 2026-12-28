@@ -1507,10 +1507,11 @@ func isSuperseded(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.
 	if err != nil {
 		return false, err
 	}
-	if !filer.HasData(entry) && filer.HasData(current) {
+	if !filer.HasData(entry) && (filer.HasData(current) || isRemoteOnly(current) && !isRemoteOnly(entry)) {
 		// The event described an entry without data (remote-only, or empty);
-		// the filer has written to it since. Uploading the snapshot would put
-		// an empty object where the write belongs.
+		// the filer has written to it since, or imported a remote object
+		// over it. Uploading the snapshot would put an empty object where
+		// that content belongs.
 		return true, nil
 	}
 	if len(entry.Content) > 0 || len(current.Content) > 0 {
