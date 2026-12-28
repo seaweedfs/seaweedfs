@@ -237,9 +237,10 @@ func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, fil
 // routed PUT on the owner filer, for callers that would otherwise mkFile to the
 // default filer (e.g. multipart completion of a non-versioned object). cond is
 // the request's write condition, evaluated on the object under the transaction
-// lock; condAltKey falls back to the .versions directory when the object slot
-// is empty (suspended or versioned buckets). finalize rides in the same
-// transaction after the write. It returns the commit's filer stamp.
+// lock; condAltKey is the .versions directory of a suspended or versioned
+// bucket, whose pointer names the current object, unless that is the null
+// object. finalize rides in the same transaction after the write. It returns
+// the commit's filer stamp.
 func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	now := time.Now().Unix()
 	entry := &filer_pb.Entry{
@@ -265,7 +266,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		mutations = []*filer_pb.ObjectMutation{removal.mutation}
 	}
 	mutations = append(mutations, finalize...)
-	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, mutations)
+	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
 	if err != nil {
 		return 0, err
 	}
@@ -273,7 +274,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		// Other keys are nested under this one, so the object goes onto the
 		// directory they live in — the same retry mkFile makes off the ring.
 		entry.MarkPrefixObject()
-		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, mutations)
+		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
 		if err != nil {
 			return 0, err
 		}

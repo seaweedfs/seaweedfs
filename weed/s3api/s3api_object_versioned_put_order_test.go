@@ -294,3 +294,38 @@ func TestVersionedRoutedPutAfterNewerDeleteMarkerBecomesLatest(t *testing.T) {
 		t.Fatalf("refused attempt %s left a version file", firstPut)
 	}
 }
+
+// A null object from before versioning stays at the key's path when versions are
+// written over it. After the suspension it is still not the current version, so
+// a conditional write is checked on the version the pointer names.
+func TestSuspendedConditionalWriteIsCheckedOnTheCurrentVersion(t *testing.T) {
+	for _, write := range []string{"PutObject", "CompleteMultipartUpload"} {
+		for etag, want := range map[string]s3err.ErrorCode{"abc123": s3err.ErrNone, "nulletag": s3err.ErrPreconditionFailed} {
+			f, s3a := newVersionedPutFiler(t) // the current version has the ETag abc123
+			f.entries["/buckets/b"].Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningSuspended)
+			f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("nulletag")}}
+			routeToOwner(s3a)
+			r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
+			r.Header.Set(s3_constants.IfMatch, `"`+etag+`"`)
+			var code s3err.ErrorCode
+			if write == "PutObject" {
+				_, code, _ = s3a.putSuspendedVersioningObject(r, "b", "k", r.Body, "")
+			} else {
+				cond, _ := buildWriteCondition(r)
+				_, err := s3a.writeMultipartObject(s3a.objectWriteOwner("b", "k"), s3a.objectRouteKey("b", "k"), "/buckets/b", "k", nil, nil, nil, cond, "/buckets/b/k.versions", s3a.suspendedNullFinalize("b", "k"))
+				if errors.Is(err, errObjectPrecondition) {
+					code = s3err.ErrPreconditionFailed
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if code != want {
+				t.Errorf("%s with If-Match %s = %v, want %v", write, etag, code, want)
+			}
+			if want == s3err.ErrNone && f.txnCount != 1 {
+				t.Errorf("%s took %d transactions, want 1", write, f.txnCount)
+			}
+		}
+	}
+}
