@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -289,6 +290,18 @@ func (fs *FilerSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_
 	oldDir, oldName := util.FullPath(oldKey).DirAndName()
 	newDir, newName := util.FullPath(newKey).DirAndName()
 
+	// The rename relocates whatever version the destination holds, which can
+	// predate the event's snapshot — e.g. a queued update skipped after the
+	// source already moved to the new name. Reconcile content the same way an
+	// in-place update does, and before the rename: once the old path is gone, a
+	// retry falls back to creating the new one, which keeps an entry already
+	// there if its mtime is newer.
+	if oldEntry != nil {
+		if found, err := fs.updateEntry(oldKey, oldDir, newKey, oldEntry, newEntry, true, signatures); found && err != nil {
+			return err
+		}
+	}
+
 	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		_, err := client.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory: oldDir,
@@ -300,15 +313,7 @@ func (fs *FilerSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_
 		return err
 	})
 	if err == nil {
-		// The rename relocates whatever version the destination held, which can
-		// predate the event's snapshot — e.g. a queued update skipped after the
-		// source already moved to the new name. Reconcile content the same way
-		// an in-place update does.
-		if oldEntry == nil {
-			return nil
-		}
-		_, uerr := fs.UpdateEntry(newKey, oldEntry, newDir, newEntry, true, signatures)
-		return uerr
+		return nil
 	}
 	if missing, lookupErr := fs.entryMissing(oldKey); lookupErr == nil && missing {
 		glog.V(2).Infof("move %s => %s: old path gone, creating %s", oldKey, newKey, newKey)
@@ -599,6 +604,13 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 }
 
 func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
+	return fs.updateEntry(key, newParentPath, "", oldEntry, newEntry, deleteIncludeChunks, signatures)
+}
+
+// updateEntry updates the entry at key, writing it into parentPath. movingTo is
+// the path a rename is about to move it to, where the source holds newEntry
+// already; it is empty for an in-place update.
+func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	defer fs.lockLink(newEntry)()
 
 	dir, name := util.FullPath(key).DirAndName()
@@ -636,11 +648,25 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	glog.V(4).Infof("entry %s: old %q new %q existing %q", key, oldEntry.GetName(), newEntry.GetName(), existingEntry.GetName())
 
 	// the supersession checks below must look up where the incoming entry lives
-	// now, which for a rename is newParentPath/newEntry.Name, not the old key.
-	targetKey := updatedEntryKey(key, newParentPath, newEntry)
+	// now, which for a rename is the new path, not the old key.
+	writtenKey := updatedEntryKey(key, parentPath, newEntry)
+	targetKey := writtenKey
+	if movingTo != "" {
+		writtenKey, targetKey = key, movingTo
+	}
 
-	action, isLive := chooseUpdateAction(existingEntry, oldEntry, newEntry), false
-	isNewer := action == updateSkip
+	choose := func(existing *filer_pb.Entry) (updateAction, error) {
+		action := chooseUpdateAction(existing, oldEntry, newEntry)
+		if action != updateSkip || movingTo == "" {
+			return action, nil
+		}
+		return fs.chooseMoveAction(context.Background(), existing, newEntry)
+	}
+	action, err := choose(existingEntry)
+	if err != nil {
+		return true, fmt.Errorf("inspect %s: %w", key, err)
+	}
+	isLive, isNewer := false, action == updateSkip
 	// The name became another file, whatever the mtime of the one it leaves.
 	unlinked := len(newEntry.HardLinkId) == 0 && len(oldEntry.GetHardLinkId()) > 0 && fs.sameLink(existingEntry, oldEntry)
 	if unlinked {
@@ -703,7 +729,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 						return stale(linked) || destinationHoldsContent(linked, newEntry)
 					})
 				}
-				linked, err = fs.linkName(client, targetKey, existingEntry, linkId, signatures)
+				linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures)
 				return err
 			})
 			if nameReused {
@@ -718,13 +744,17 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		}
 		switch {
 		case linked != nil:
-			if stale(linked) || destinationHoldsContent(linked, newEntry) {
+			linkedAction, err := choose(linked)
+			if err != nil {
+				return true, fmt.Errorf("inspect %s: %w", key, err)
+			}
+			if linkedAction == updateSkip && !isLive && !unlinked || destinationHoldsContent(linked, newEntry) {
 				return true, nil
 			}
 			existingEntry, sameFile, linkCount, action = linked, linked, linked.HardLinkCounter, updateRepair
 		case len(linkId) == 0 && len(existingEntry.HardLinkId) == 0:
 			// refused: it stays the file it is
-		case stale(existingEntry):
+		case isNewer && !isLive && !unlinked:
 			return true, nil
 		default:
 			// the other names of the file at key keep the chunks it has
@@ -734,7 +764,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			}
 		}
 	}
-	attributes := fs.targetAttributes(targetKey, sameFile, newEntry)
+	attributes := fs.targetAttributes(writtenKey, sameFile, newEntry)
 
 	var deletedChunks, newChunks []*filer_pb.FileChunk
 	if action == updateNormal {
@@ -807,7 +837,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	return true, fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
 		request := &filer_pb.UpdateEntryRequest{
-			Directory:          newParentPath,
+			Directory:          parentPath,
 			Entry:              existingEntry,
 			IsFromOtherCluster: true,
 			Signatures:         signatures,
@@ -1135,6 +1165,72 @@ func holdsReplayedPredecessor(existing, oldEntry *filer_pb.Entry) bool {
 		return false
 	}
 	return destinationMatchesReference(existing, oldEntry)
+}
+
+// chooseMoveAction decides about an entry a rename is about to move although its
+// mtime is newer than the renamed file's. A mount publishes a file it is still
+// writing, stamped with the current time, and rsync -a sets the source file's
+// older mtime on the temporary name before it renames it. Updates of a name that
+// is gone from the source are skipped, so the destination can still hold the
+// unfinished file, and no later event brings the rest.
+//
+// Setting mtime back moves ctime forward, so an mtime up to the incoming ctime is
+// from before the source's last change. That change can be a mere chmod, so a
+// write made on the destination itself is kept even then: it left a chunk
+// without SourceFileId, or inline content.
+func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *filer_pb.Entry) (updateAction, error) {
+	attr := existing.GetAttributes()
+	changed := time.Unix(incoming.GetAttributes().GetCtime(), int64(incoming.GetAttributes().GetCtimeNs()))
+	if existing.IsDirectory || time.Unix(attr.GetMtime(), int64(attr.GetMtimeNs())).After(changed) {
+		return updateSkip, nil
+	}
+	if len(existing.GetContent()) > 0 || len(existing.GetChunks()) == 0 && (existing.RemoteEntry != nil || attr.GetSymlinkTarget() != "") {
+		return updateSkip, nil
+	}
+
+	// The destination filer folds long chunk lists into manifests of its own,
+	// which show only inside what they are copies of.
+	var chunks, ownManifests []*filer_pb.FileChunk
+	for _, chunk := range existing.GetChunks() {
+		if chunk.IsChunkManifest && chunk.SourceFileId == "" {
+			ownManifests = append(ownManifests, chunk)
+		} else {
+			chunks = append(chunks, chunk)
+		}
+	}
+	if len(ownManifests) > 0 {
+		lookup := filer.LookupFn(fs)
+		if fs.writeChunkByFiler {
+			lookup = func(ctx context.Context, fileId string) ([]string, error) {
+				return []string{util_http.ProxyChunkUrl(fs.address, fileId)}, nil
+			}
+		}
+		folded, _, err := filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, fs.jwtForFiler, ownManifests, 0, math.MaxInt64, nil, true)
+		if err != nil {
+			return updateSkip, err
+		}
+		chunks = append(chunks, folded...)
+	}
+
+	type sourceRange struct {
+		fileId string
+		offset int64
+		size   uint64
+	}
+	held, want := make(map[sourceRange]bool), make(map[sourceRange]bool)
+	for _, chunk := range chunks {
+		if chunk.SourceFileId == "" {
+			return updateSkip, nil
+		}
+		held[sourceRange{filer.ChunkIdentity(chunk.SourceFileId), chunk.Offset, chunk.Size}] = true
+	}
+	for _, chunk := range incoming.GetChunks() {
+		want[sourceRange{filer.ChunkIdentity(chunk.GetFileIdString()), chunk.Offset, chunk.Size}] = true
+	}
+	if maps.Equal(held, want) {
+		return updateNormal, nil // only the attributes are behind
+	}
+	return updateRepair, nil
 }
 
 // destinationHoldsContent reports whether the destination already holds exactly
