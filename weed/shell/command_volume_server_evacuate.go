@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/ec"
+	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
@@ -504,24 +506,32 @@ func moveAwayOneNormalVolume(commandEnv *CommandEnv, volumeReplicas map[uint32][
 			return v.DiskType == vol.DiskType
 		})
 	}
-	// most empty one is in the front
+	// Most empty one is in the front, by its slots. Its disks can be full all the
+	// same, so one that had no space for a volume comes after the others.
 	slices.SortFunc(otherNodes, func(a, b *Node) int {
-		return cmp.Compare(a.localVolumeRatio(maxVolumeCountFn), b.localVolumeRatio(maxVolumeCountFn))
+		return cmp.Or(a.refused-b.refused, cmp.Compare(a.localVolumeRatio(maxVolumeCountFn), b.localVolumeRatio(maxVolumeCountFn)))
 	})
+	var noSpace error
 	for i := 0; i < len(otherNodes); i++ {
 		emptyNode := otherNodes[i]
 		if freeVolumeCountfn(emptyNode.info) <= 0 {
 			continue
 		}
 		hasMoved, err = maybeMoveOneVolume(commandEnv, volumeReplicas, thisNode, vol, emptyNode, applyChange)
+		if volume_move.IsNoSpaceLeftError(err) && !errors.Is(err, volume_move.ErrSourceKeptReadonly) {
+			fmt.Fprintf(os.Stdout, "  %s has no space for volume %d\n", emptyNode.info.Id, vol.Id)
+			emptyNode.refused++
+			noSpace = err
+			continue
+		}
 		if err != nil {
 			return
 		}
 		if hasMoved {
-			break
+			return
 		}
 	}
-	return
+	return false, noSpace
 }
 
 func (c *commandVolumeServerEvacuate) nodesOtherThan(volumeServers []*Node, thisServer string) (thisNodes []*Node, otherNodes []*Node) {

@@ -372,6 +372,8 @@ type Node struct {
 	selectedVolumes map[uint32]*master_pb.VolumeInformationMessage
 	dc              string
 	rack            string
+	// refused counts the volumes an evacuation could not move here for lack of space
+	refused int
 }
 
 type volumeBalanceMove struct {
