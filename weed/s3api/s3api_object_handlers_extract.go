@@ -18,6 +18,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -298,6 +299,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	defer publish()
 	created := func(event s3notification.Event) {
 		event.Name, event.Bucket = s3notification.EventObjectCreatedPut, bucket
+		// Without a filer stamp the gateway's clock orders a key's events. Read
+		// it now: the batch may go out long after this member was written.
+		event.LogTsNs = cmp.Or(event.LogTsNs, time.Now().UnixNano())
 		if events = append(events, event); len(events) == deleteMultipleObjectsLimit {
 			publish()
 		}
@@ -389,7 +393,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			fail(memberKey, markerCode)
 			return
 		}
-		created(s3notification.Event{Key: memberKey + "/", ETag: fmt.Sprintf("%x", md5.Sum(nil))})
+		created(s3notification.Event{Key: memberKey + "/", ETag: fmt.Sprintf("%x", util.Md5(nil))})
 	}
 
 	// memberName applies the prefix option and the path rules to a member name.
