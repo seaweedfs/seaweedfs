@@ -1,10 +1,13 @@
 package S3Sink
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"mime"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -16,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3iface"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/pquerna/cachecontrol/cacheobject"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -164,10 +168,29 @@ func (s3sink *S3Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks b
 
 }
 
-func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
-	key = cleanKey(key)
+// DeleteEntryVersion deletes the object the removed entry held.
+func (s3sink *S3Sink) DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error {
+	if key = objectKey(key, oldEntry); key == "" {
+		return nil
+	}
+	return s3sink.DeleteEntry(key, false, deleteIncludeChunks, signatures)
+}
 
-	if entry.IsDirectory {
+// objectKey is the key of the object an entry holds. A folder holds "dir/" (a
+// folder object), "dir" (an object with other keys under it), or nothing, for
+// which the key is empty.
+func objectKey(key string, entry *filer_pb.Entry) string {
+	switch {
+	case !entry.IsDirectory, entry.IsPrefixObject():
+		return key
+	case entry.GetAttributes().GetMime() != "":
+		return key + "/"
+	}
+	return ""
+}
+
+func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
+	if key = objectKey(cleanKey(key), entry); key == "" {
 		return nil
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
@@ -217,6 +240,22 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
+	// S3 takes 2 KB of these headers, with the content type and Expires
+	budget := maxMetadataSize
+	if entry.Attributes.Mime != "" {
+		budget -= len("Content-Type" + entry.Attributes.Mime)
+	}
+	uploadInput.ContentEncoding = storedHeader(entry.Extended, "Content-Encoding", &budget)
+	uploadInput.CacheControl = storedHeader(entry.Extended, "Cache-Control", &budget)
+	// an Expires without its stored Cache-Control, such as no-store, would let caches keep the copy
+	_, hasCacheControl := storedValue(entry.Extended, "Cache-Control")
+	storedExpires, _ := storedValue(entry.Extended, "Expires")
+	if expires, parseErr := http.ParseTime(string(storedExpires)); parseErr == nil && (uploadInput.CacheControl != nil || !hasCacheControl) && len("Expires"+http.TimeFormat) <= budget {
+		budget -= len("Expires" + http.TimeFormat)
+		uploadInput.Expires = aws.Time(expires)
+	}
+	uploadInput.ContentLanguage = storedHeader(entry.Extended, "Content-Language", &budget)
+	uploadInput.ContentDisposition = storedHeader(entry.Extended, "Content-Disposition", &budget)
 	metadata := toMetadata(entry.Extended)
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
@@ -273,7 +312,29 @@ func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileC
 
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
-	return true, s3sink.CreateEntry(key, newEntry, signatures)
+	// a mount saves a folder's times while files under it change
+	if !newEntry.IsDirectory || !sameObject(oldEntry, newEntry) {
+		if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
+			return true, err
+		}
+	}
+	// a folder can lose its object and stay a folder
+	if old := objectKey(key, oldEntry); old != "" && old != objectKey(key, newEntry) {
+		return true, s3sink.DeleteEntry(old, false, deleteIncludeChunks, signatures)
+	}
+	return true, nil
+}
+
+// sameObject reports whether two entries hold the same object: the same data,
+// remote object, content type, digest and extended attributes, whatever their times.
+func sameObject(a, b *filer_pb.Entry) bool {
+	if (a.RemoteEntry == nil) != (b.RemoteEntry == nil) || a.RemoteEntry != nil && !filer.SameRemoteObject(a.RemoteEntry, b.RemoteEntry) {
+		return false
+	}
+	return filer.IsSameData(a, b) &&
+		a.GetAttributes().GetMime() == b.GetAttributes().GetMime() &&
+		bytes.Equal(a.GetAttributes().GetMd5(), b.GetAttributes().GetMd5()) &&
+		maps.EqualFunc(a.Extended, b.Extended, bytes.Equal)
 }
 
 func cleanKey(key string) string {
@@ -296,6 +357,79 @@ func buildTaggingString(extended map[string][]byte) string {
 		}
 	}
 	return tagValues.Encode()
+}
+
+// storedHeader is the header the S3 gateway keeps in extended under name, nil
+// when there is none or it cannot be sent. S3 refuses an object with more than
+// 2 KB of such headers, of which budget is what is left. A value that is not
+// printable ASCII can fail the request signature, so it is left out too.
+func storedHeader(extended map[string][]byte, name string, budget *int) *string {
+	value, found := storedValue(extended, name)
+	if name == "Content-Encoding" {
+		value = storedContentEncoding(value)
+		found = len(value) > 0
+	}
+	if !found {
+		return nil
+	}
+	// CopyObject stores a Cache-Control that a SeaweedFS PutObject refuses
+	if name == "Cache-Control" {
+		if _, err := cacheobject.ParseRequestCacheControl(string(value)); err != nil {
+			glog.Warningf("skip Cache-Control %q: %v", value, err)
+			return nil
+		}
+	}
+	size := len(name) + len(value)
+	if !isPrintableASCII(value) || size > *budget {
+		glog.Warningf("skip %s of %d bytes: not printable ASCII, or over the S3 limit of %d", name, len(value), maxMetadataSize)
+		return nil
+	}
+	*budget -= size
+	return aws.String(string(value))
+}
+
+// storedValue is extended[name], or else the value of the lowest key that
+// differs from name only in case, which older entries can carry.
+func storedValue(extended map[string][]byte, name string) ([]byte, bool) {
+	if value, found := extended[name]; found {
+		return value, true
+	}
+	key := ""
+	for k := range extended {
+		if strings.EqualFold(k, name) && (key == "" || k < key) {
+			key = k
+		}
+	}
+	value, found := extended[key]
+	return value, found && key != ""
+}
+
+// storedContentEncoding drops aws-chunked, which objects uploaded before the
+// S3 gateway stopped storing it can still carry, though their data is decoded.
+func storedContentEncoding(value []byte) []byte {
+	var kept []string
+	chunked := false
+	for _, encoding := range strings.Split(string(value), ",") {
+		switch encoding = strings.TrimSpace(encoding); {
+		case strings.EqualFold(encoding, "aws-chunked"):
+			chunked = true
+		case encoding != "":
+			kept = append(kept, encoding)
+		}
+	}
+	if !chunked {
+		return value
+	}
+	return []byte(strings.Join(kept, ", "))
+}
+
+func isPrintableASCII(value []byte) bool {
+	for _, b := range value {
+		if b < ' ' || b > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // toMetadata maps the X-Amz-Meta- attributes, matched case-insensitively for

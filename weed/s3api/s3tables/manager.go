@@ -201,7 +201,7 @@ func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerCli
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	_, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req)
+	_, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req, "UpdateTable")
 	if authErr == nil {
 		return nil
 	}

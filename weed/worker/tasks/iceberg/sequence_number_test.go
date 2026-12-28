@@ -1,7 +1,9 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"reflect"
@@ -154,6 +156,10 @@ var mainIsLast = []refState{
 	{"main and branch both committed", func(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) {
 		commitOnto(t, client, setup, "audit", 101)
 		commitOnto(t, client, setup, table.MainBranch, 102)
+	}},
+	// a table more than a minute ahead of the run's start refuses a snapshot dated by that start
+	{"metadata changed two minutes into the run", func(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) {
+		touchMetadata(t, client, setup, time.Now().Add(2*time.Minute).UnixMilli())
 	}},
 }
 
@@ -453,4 +459,30 @@ func TestRowsCommitWithABranchAheadOfMain(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCommittedNext(t, f.client, f.setup, before)
+}
+
+// touchMetadata commits metadata that differs only in when it was written.
+func touchMetadata(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup, at int64) {
+	t.Helper()
+	ctx := context.Background()
+	state, err := loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(state.Metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, fmt.Appendf(nil, `"last-updated-ms":%d`, state.Metadata.LastUpdatedMillis()), fmt.Appendf(nil, `"last-updated-ms":%d`, at), 1)
+	version := extractMetadataVersion(state.MetadataFileName)
+	name := fmt.Sprintf("v%d-%d.metadata.json", version+1, at)
+	if err := saveFilerFile(ctx, client, path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata"), name, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateTableMetadataXattr(ctx, client, path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath()), version, data, setup.fileRef("metadata", name), ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := currentTableMetadata(t, client, setup).LastUpdatedMillis(); got != at {
+		t.Fatalf("last updated %d, want %d", got, at)
+	}
 }

@@ -22,6 +22,8 @@ type FilerClient interface {
 type S3Authenticator interface {
 	AuthenticateRequest(r *http.Request) (string, interface{}, s3err.ErrorCode)
 	DefaultAllow() bool
+	// AuthEnabled reports whether the S3 server checks credentials at all.
+	AuthEnabled() bool
 }
 
 // CredentialValidator validates S3 access key / secret key pairs
@@ -276,6 +278,12 @@ func (w *responseWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// authEnabled is false when the S3 server has no identities and takes any
+// caller.
+func (s *Server) authEnabled() bool {
+	return s.authenticator == nil || s.authenticator.AuthEnabled()
+}
+
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
@@ -286,8 +294,10 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		// the Authorization header as SigV4, fail with NotImplemented (501),
 		// and clients would retry the dead token forever.
 		// The auth scheme is case-insensitive (RFC 7235), matching
-		// authenticateBearer below.
-		if strings.HasPrefix(strings.ToLower(r.Header.Get("Authorization")), "bearer ") {
+		// authenticateBearer below. With no identities there is no token to
+		// refresh, and pyiceberg sends "Bearer None" when it has none, so the
+		// S3 authenticator takes the request as it does on the S3 port.
+		if s.authEnabled() && strings.HasPrefix(strings.ToLower(r.Header.Get("Authorization")), "bearer ") {
 			if identityName, identity, accessKey, secretKey, ok := s.authenticateBearerKey(r); ok {
 				ctx := r.Context()
 				ctx = s3_constants.SetIdentityNameInContext(ctx, identityName)
