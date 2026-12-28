@@ -244,15 +244,13 @@ public class SeaweedFileSystem extends FileSystem {
 
         path = qualify(path);
 
-        FilerProto.Entry entry = seaweedFileSystemStore.lookupEntry(path);
-
-        if (entry == null) {
-            return true;
+        // false says that nothing was deleted
+        if (path.isRoot() || seaweedFileSystemStore.lookupEntry(path) == null) {
+            return false;
         }
 
-        FileStatus fileStatus = getFileStatus(path);
-
-        return seaweedFileSystemStore.deleteEntries(path, fileStatus.isDirectory(), recursive);
+        seaweedFileSystemStore.deleteEntry(path, recursive);
+        return true;
 
     }
 
