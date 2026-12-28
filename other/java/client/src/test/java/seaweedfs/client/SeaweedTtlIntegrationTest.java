@@ -37,6 +37,17 @@ public class SeaweedTtlIntegrationTest {
             assertThrows(IllegalStateException.class, () -> appending.setTtlSec(0));
             assertEquals(7200, existing.getAttributes().getTtlSec());
 
+            FilerProto.Entry.Builder positioned = FilerProto.Entry.newBuilder().setName("positioned")
+                    .setAttributes(FilerProto.FuseAttributes.newBuilder());
+            SeaweedOutputStream atOffset = new SeaweedOutputStream(client, "/dir/positioned", positioned, 4, 1024, "");
+            assertThrows(IllegalStateException.class, () -> atOffset.setTtlSec(3600));
+
+            FilerProto.Entry.Builder chunked = FilerProto.Entry.newBuilder().setName("chunked")
+                    .setAttributes(FilerProto.FuseAttributes.newBuilder())
+                    .addChunks(FilerProto.FileChunk.newBuilder().setFileId("7,100000000").setSize(4));
+            SeaweedOutputStream withChunk = new SeaweedOutputStream(client, "/dir/chunked", chunked, 0, 1024, "");
+            assertThrows(IllegalStateException.class, () -> withChunk.setTtlSec(3600));
+
             SeaweedOutputStream fresh = new SeaweedOutputStream(client, "/dir/fresh");
             assertThrows(IllegalArgumentException.class, () -> fresh.setTtlSec(-1));
             fresh.write("data".getBytes());
