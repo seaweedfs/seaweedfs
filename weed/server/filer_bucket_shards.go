@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -269,6 +270,8 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 	bucket := fs.filer.DetectBucket(path)
 	forwarded, isForwarded := forwardedShardVersion(ctx)
 	deadline := time.Now().Add(notWriteOwnerRetryLimit)
+	retryCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		shard, leased, version := fs.bucketShards.get(bucket)
 		if bucket == "" || shard == nil && ctx.Value(servedBucketKey{}) == bucket {
@@ -307,15 +310,15 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		if time.Now().Add(wait).After(deadline) {
 			return err
 		}
-		if renewErr := fs.renewBucketLease(ctx); renewErr != nil {
+		if renewErr := fs.renewBucketLease(retryCtx); renewErr != nil {
 			glog.V(1).InfofCtx(ctx, "renew bucket lease: %v", renewErr)
 		}
-		if _, _, now := fs.bucketShards.get(bucket); now != version {
+		if _, _, now := fs.bucketShards.get(bucket); now != version && retryCtx.Err() == nil {
 			continue
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-retryCtx.Done():
+			return cmp.Or(ctx.Err(), err)
 		case <-time.After(wait):
 		}
 	}
