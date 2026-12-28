@@ -2671,19 +2671,16 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 		column.Name = stringValue(name)
 		return err
 	}
-	// an alias, and the first column it was given to, "" when only to expressions
+	// an alias given to a column, and the first column it was given to
 	aliases := make(map[string]string)
 	for _, expr := range stmt.SelectExprs {
 		if aliased, ok := expr.(*AliasedExpr); ok {
 			if err := walkColumns(aliased.Expr, rename); err != nil {
 				return err
 			}
-			if aliased.As != nil && !aliased.As.IsEmpty() {
-				alias := aliased.As.String()
-				if column, ok := aliased.Expr.(*ColName); ok && aliases[alias] == "" {
-					aliases[alias] = column.Name.String()
-				} else if _, taken := aliases[alias]; !taken {
-					aliases[alias] = ""
+			if column, ok := aliased.Expr.(*ColName); ok && aliased.As != nil && !aliased.As.IsEmpty() {
+				if _, taken := aliases[aliased.As.String()]; !taken {
+					aliases[aliased.As.String()] = column.Name.String()
 				}
 			}
 		}
@@ -2696,9 +2693,7 @@ func resolveColumnNames(stmt *SelectStatement, fields []*schema_pb.Field) error 
 		// column. It is replaced here and not again: a field that differs from an alias in case stays
 		// that field
 		if name, ok := aliases[unquoteName(column.Name.String())]; ok {
-			if name != "" {
-				column.Name = stringValue(name)
-			}
+			column.Name = stringValue(name)
 			return nil
 		}
 		return rename(column)
