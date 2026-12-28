@@ -559,7 +559,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 						return
 					}
 				}
-				if size <= 0 || cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
+				if size < 0 || cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
 					http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
 					return
 				}

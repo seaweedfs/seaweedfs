@@ -1383,8 +1383,9 @@ func TestPutContentRange(t *testing.T) {
 		{contentRange: "bytes 0-2/*", chunked: true, status: http.StatusBadRequest},
 		{contentRange: "bytes */3", status: http.StatusBadRequest},
 		{contentRange: "bytes 0--6/-5", chunked: true, status: http.StatusBadRequest},
-		{contentRange: "bytes 0--1/0", chunked: true, status: http.StatusBadRequest},
-		{contentRange: "bytes 0--1/0", emptyBody: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 0--1/0", chunked: true, status: http.StatusMethodNotAllowed},
+		{contentRange: "bytes 0--1/0", emptyBody: true, status: http.StatusNoContent},
+		{contentRange: "bytes 0--1/0", emptyBody: true, chunked: true, status: http.StatusNoContent},
 		{contentRange: "bytes 0-2/abc", chunked: true, status: http.StatusBadRequest},
 	} {
 		filer := newUploadFiler(t)
