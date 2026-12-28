@@ -132,7 +132,6 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			for _, vlc := range layouts {
 				var err error
 				vl := vlc.VolumeLayout
-				lastGrowCount := vl.GetLastGrowCount()
 				if vl.HasGrowRequest() {
 					continue
 				}
@@ -147,6 +146,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				if ms.option.VolumeGrowthDisabled || !vl.TakeAssigned() {
 					continue
 				}
+				lastGrowCount := vl.GetLastGrowCount()
 				growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)
 				switch {
 				case mustGrow:
