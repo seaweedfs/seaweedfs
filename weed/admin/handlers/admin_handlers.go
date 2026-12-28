@@ -89,6 +89,7 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 		h.registerUIRoutes(protected)
 
 		api := r.PathPrefix("/api").Subrouter()
+		api.Use(dash.RequireSameOrigin())
 		api.Use(dash.RequireAuthAPI(h.sessionStore))
 		h.registerAPIRoutes(api, true)
 		return
@@ -97,6 +98,7 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 	// No authentication required - all routes are public
 	h.registerUIRoutes(r)
 	api := r.PathPrefix("/api").Subrouter()
+	api.Use(dash.RequireSameOrigin())
 	h.registerAPIRoutes(api, false)
 }
 
