@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -76,23 +75,31 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	if lookupError != nil {
 		return lookupError
 	}
-	filename, _, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
+	filename, header, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
 	if err != nil {
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	// the name comes from the server: keep the file in saveDir
-	filename = filepath.Base(filename)
-	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
+	// Only the legacy filename= marker identifies a chunk list. The decoded
+	// output name may be empty or come from filename* instead.
+	_, legacyName, _ := strings.Cut(header.Get("Content-Disposition"), "filename=")
+	legacyBase := filepath.Base(strings.Trim(legacyName, `"`))
+	isFileList := strings.HasSuffix(legacyBase, "-list")
+	if isFileList {
+		filename = strings.TrimSuffix(filename, "-list")
+	}
+	if !filepath.IsLocal(filename) || filename == "." {
 		filename = fileId
 	}
-	isFileList := false
-	if strings.HasSuffix(filename, "-list") {
-		// old command compatible
-		isFileList = true
-		filename = filename[0 : len(filename)-len("-list")]
+	root, err := os.OpenRoot(filepath.Clean(saveDir))
+	if err != nil {
+		return err
 	}
-	f, err := os.OpenFile(path.Join(saveDir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	defer root.Close()
+	f, err := root.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	if err != nil && filename != fileId {
+		f, err = root.OpenFile(fileId, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	}
 	if err != nil {
 		return err
 	}

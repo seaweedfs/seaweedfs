@@ -126,3 +126,17 @@ func TestDedupRefusesWhenTheKeepNodeHoldsAnotherCollection(t *testing.T) {
 	t.Fatalf("dedup deleted shard %d.0 after matching another collection's volume (deleted=%v, err=%v)",
 		dedupTestVolumeID, holder.deletedShards(), err)
 }
+
+// Two node ids registered at one address resolve to the same server, so the
+// keep node's copy is the one dedup would delete.
+func TestDedupRefusesWhenTheKeepNodeIsTheSourceServer(t *testing.T) {
+	holder := startFakeEcVolumeServer(t, dedupTestVolumeID, 0)
+
+	err := newDedupTask().Execute(context.Background(), dedupParams(holder.address(), holder.address(), 0))
+
+	if holder.has(dedupTestVolumeID, 0) {
+		return
+	}
+	t.Fatalf("dedup deleted shard %d.0 whose keep node is the same server (deleted=%v, err=%v)",
+		dedupTestVolumeID, holder.deletedShards(), err)
+}

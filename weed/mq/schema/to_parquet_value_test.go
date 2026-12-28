@@ -168,6 +168,85 @@ func TestToParquetValue_TimestampValue(t *testing.T) {
 	}
 }
 
+// A column takes a value of its kind, a float column in its precision, and refuses one it could only
+// write as zero, false, empty or something else
+func TestToParquetValueForTypeRefusesLoss(t *testing.T) {
+	str := func(s string) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: s}}
+	}
+	raw := func(s string) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_BytesValue{BytesValue: []byte(s)}}
+	}
+	i32 := func(i int32) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_Int32Value{Int32Value: i}}
+	}
+	i64 := func(i int64) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: i}}
+	}
+	f32 := func(f float32) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_FloatValue{FloatValue: f}}
+	}
+	f64 := func(f float64) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_DoubleValue{DoubleValue: f}}
+	}
+	timestamp := &schema_pb.Value{Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 5}}}
+	date := &schema_pb.Value{Kind: &schema_pb.Value_DateValue{DateValue: &schema_pb.DateValue{DaysSinceEpoch: 19723}}}
+	clock := &schema_pb.Value{Kind: &schema_pb.Value_TimeValue{TimeValue: &schema_pb.TimeValue{TimeMicros: 7}}}
+	decimal := func(value []byte, precision, scale int32) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_DecimalValue{DecimalValue: &schema_pb.DecimalValue{Value: value, Precision: precision, Scale: scale}}}
+	}
+	lost := parquet.NullValue()
+	for _, c := range []struct {
+		column schema_pb.ScalarType
+		value  *schema_pb.Value
+		want   parquet.Value
+	}{
+		{schema_pb.ScalarType_BOOL, str("true"), parquet.BooleanValue(true)},
+		{schema_pb.ScalarType_BOOL, str("yes"), lost},
+		{schema_pb.ScalarType_BOOL, i32(1), lost},
+		{schema_pb.ScalarType_INT32, str("42"), parquet.Int32Value(42)},
+		{schema_pb.ScalarType_INT32, f64(-7), parquet.Int32Value(-7)},
+		{schema_pb.ScalarType_INT32, str("abc"), lost},
+		{schema_pb.ScalarType_INT32, raw("42"), lost},
+		{schema_pb.ScalarType_INT32, i64(1 << 40), lost},
+		{schema_pb.ScalarType_INT32, f64(2.5), lost},
+		{schema_pb.ScalarType_INT64, raw("1"), lost},
+		{schema_pb.ScalarType_INT64, f64(1 << 63), lost},
+		{schema_pb.ScalarType_FLOAT, i32(3), parquet.FloatValue(3)},
+		{schema_pb.ScalarType_FLOAT, f64(0.1), parquet.FloatValue(0.1)},
+		{schema_pb.ScalarType_FLOAT, f64(1e300), lost},
+		{schema_pb.ScalarType_DOUBLE, f32(1.5), parquet.DoubleValue(1.5)},
+		{schema_pb.ScalarType_DOUBLE, i64(1<<53 + 1), parquet.DoubleValue(1 << 53)},
+		{schema_pb.ScalarType_DOUBLE, str("x"), lost},
+		{schema_pb.ScalarType_STRING, i64(5), parquet.ByteArrayValue([]byte("5"))},
+		{schema_pb.ScalarType_STRING, timestamp, lost},
+		{schema_pb.ScalarType_BYTES, date, lost},
+		{schema_pb.ScalarType_TIMESTAMP, timestamp, parquet.Int64Value(5)},
+		{schema_pb.ScalarType_TIMESTAMP, str("2024-01-01T00:00:00Z"), lost},
+		{schema_pb.ScalarType_DATE, date, parquet.Int32Value(19723)},
+		{schema_pb.ScalarType_DATE, i64(1 << 40), lost},
+		{schema_pb.ScalarType_TIME, clock, parquet.Int64Value(7)},
+		{schema_pb.ScalarType_TIME, i32(7), parquet.Int64Value(7)},
+		{schema_pb.ScalarType_TIME, str("12:00"), lost},
+		{schema_pb.ScalarType_DECIMAL, str("12.5"), lost},
+		{schema_pb.ScalarType_DECIMAL, i64(5), lost},
+		// the column is decimal(38,18) and nothing is rescaled or sign-extended
+		{schema_pb.ScalarType_DECIMAL, decimal([]byte{0x04, 0xe2}, 38, 2), lost},
+		{schema_pb.ScalarType_DECIMAL, decimal(nil, 38, 18), lost},
+		{schema_pb.ScalarType_DECIMAL, decimal([]byte{0xcf, 0xc7}, 38, 18), lost},
+		{schema_pb.ScalarType_DECIMAL, decimal([]byte{0x05}, 38, 18), lost},
+	} {
+		got, err := toParquetValueForType(&schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: c.column}}, c.value)
+		if c.want.IsNull() {
+			if err == nil {
+				t.Errorf("%s from %v: wrote %v, want an error", c.column, c.value, got)
+			}
+		} else if err != nil || !parquetValuesEqual(got, c.want) {
+			t.Errorf("%s from %v: %v, %v, want %v", c.column, c.value, got, err, c.want)
+		}
+	}
+}
+
 func TestToParquetValue_DateValue(t *testing.T) {
 	tests := []struct {
 		name     string

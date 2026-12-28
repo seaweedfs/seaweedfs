@@ -63,6 +63,9 @@ import (
 //	dirSaved                    dropped: the export is refused while a directory's times are still to
 //	                            be saved, so a flush after it has nothing to wait for.
 //	takenOver                   rebuilt: set on import.
+//	leftOutTsNs                 dropped: a handle with data left to upload does not cross.
+//	growth                      dropped: growth not published yet keeps the handle dirty, and a dirty
+//	                            handle does not cross.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.

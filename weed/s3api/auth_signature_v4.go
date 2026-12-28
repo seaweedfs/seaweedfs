@@ -419,7 +419,14 @@ hostCandidates:
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
-		if signedBucket, ok := bucketFromVirtualHost(matchedHost, iam.domain); ok {
+		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
+		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
+		if !signedByVirtualHost && routedByHost {
+			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
+				signedBucket = hostBucket
+			}
+		}
+		if signedByVirtualHost || routedByHost {
 			if routedBucket, _ := s3_constants.GetBucketAndObject(r); routedBucket != "" && routedBucket != signedBucket {
 				glog.V(2).Infof("reject %s %s: signed host %q implies bucket %q but routed to %q",
 					r.Method, r.URL.Path, matchedHost, signedBucket, routedBucket)

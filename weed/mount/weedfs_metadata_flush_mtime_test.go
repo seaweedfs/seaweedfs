@@ -49,6 +49,7 @@ func TestFlushFileMetadataPreservesUserMtime(t *testing.T) {
 		wfs:   wfs,
 		entry: &LockedEntry{Entry: entry},
 	}
+	fh.dirtyPages = newPageWriter(fh, 1024)
 	fh.dirtyMetadata.Store(true)
 
 	if err := wfs.flushFileMetadata(fh); err != nil {
