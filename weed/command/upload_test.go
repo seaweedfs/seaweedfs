@@ -69,3 +69,20 @@ func TestUploadDirectoryInclude(t *testing.T) {
 		t.Error("valid include pattern with no matches failed")
 	}
 }
+
+func TestCheckIncludePattern(t *testing.T) {
+	for pattern, valid := range map[string]bool{
+		"":         true,
+		"*.txt":    true,
+		"[*]":      true,
+		"ab?d.txt": true,
+		"[":        false,
+		"sample*[": false,
+		"a*b[":     false,
+		`a*\`:      false,
+	} {
+		if err := checkIncludePattern(pattern); (err == nil) != valid {
+			t.Errorf("checkIncludePattern(%q) = %v, want valid %v", pattern, err, valid)
+		}
+	}
+}

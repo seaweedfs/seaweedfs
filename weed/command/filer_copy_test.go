@@ -631,3 +631,29 @@ func TestDetectMimeType(t *testing.T) {
 		})
 	}
 }
+
+func TestFilerCopyRejectsInvalidInclude(t *testing.T) {
+	old := copyOptions.include
+	t.Cleanup(func() { copyOptions.include = old })
+	copyOptions.include = new("sample*[")
+
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderr.Close()
+	oldStderr := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = oldStderr }()
+
+	if runCopy(cmdFilerCopy, []string{t.TempDir(), "http://127.0.0.1:1/dir/"}) {
+		t.Fatal("invalid include pattern succeeded")
+	}
+	got, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `filer.copy: invalid -include pattern "sample*[": ` + filepath.ErrBadPattern.Error(); !strings.Contains(string(got), want) {
+		t.Errorf("stderr = %q, want it to contain %q", got, want)
+	}
+}

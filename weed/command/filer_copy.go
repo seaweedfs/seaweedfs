@@ -103,6 +103,10 @@ func runCopy(cmd *Command, args []string) bool {
 
 	copyOptions.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
+	if err := checkIncludePattern(*copyOptions.include); err != nil {
+		fmt.Fprintf(os.Stderr, "filer.copy: %v\n", err)
+		return false
+	}
 	masters, collection, replication, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
 	if err != nil {
 		fmt.Printf("read from filer %s: %v\n", filerAddress, err)
