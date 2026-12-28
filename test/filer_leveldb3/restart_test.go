@@ -41,7 +41,19 @@ func (c *cluster) startClients(phase string, buckets ...string) *clients {
 		dir := "/buckets/" + bucket + "/" + phase
 		l.run("write "+bucket, func(n *filerNode, i int) error {
 			path := fmt.Sprintf("%s/%d", dir, i)
-			err := c.only(n).tryPut(path, []byte(path))
+			req, err := http.NewRequest(http.MethodPut, "http://"+n.address+path, strings.NewReader(path))
+			if err != nil {
+				return err
+			}
+			resp, err := web.Do(req)
+			if err != nil {
+				return err
+			}
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode >= 300 {
+				err = fmt.Errorf("%s: %s", resp.Status, data)
+			}
 			if err == nil {
 				l.mu.Lock()
 				l.written[path] = true
