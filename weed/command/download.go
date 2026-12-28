@@ -76,13 +76,18 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 	if lookupError != nil {
 		return lookupError
 	}
-	filename, _, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
+	filename, header, rc, err := util_http.DownloadFile(fileUrl, readJwt(fileId))
 	if err != nil {
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	// A legacy chunk list needs a usable output name after removing the suffix.
-	filename, isFileList := strings.CutSuffix(filename, "-list")
+	// Only the legacy filename= marker identifies a chunk list. The decoded
+	// output name may be empty or come from filename* instead.
+	_, legacyName, _ := strings.Cut(header.Get("Content-Disposition"), "filename=")
+	isFileList := strings.HasSuffix(strings.Trim(legacyName, `"`), "-list")
+	if isFileList {
+		filename = strings.TrimSuffix(filename, "-list")
+	}
 	if !filepath.IsLocal(filename) || filename == "." {
 		filename = fileId
 	}

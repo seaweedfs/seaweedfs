@@ -138,12 +138,15 @@ func TestDownloadFileInSaveDir(t *testing.T) {
 		fid    string
 		served string
 		saveAs string
+		list   bool
 	}{
 		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "51,01deadbeef"},
 		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "52,01deadbeef"},
 		{name: "dot dot", fid: "53,01deadbeef", served: "..", saveAs: "53,01deadbeef"},
 		{name: "plain name", fid: "54,01deadbeef", served: "photo.jpg", saveAs: "photo.jpg"},
 		{name: "UTF-8", fid: "55,01deadbeef", served: "日报.txt", saveAs: "日报.txt"},
+		{name: "UTF-8 with list suffix", fid: "56,01deadbeef", served: "日报-list", saveAs: "日报-list"},
+		{name: "legacy list with path", fid: "57,01deadbeef", served: "dir/report-list", saveAs: "57,01deadbeef", list: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vid, _, _ := strings.Cut(tc.fid, ",")
@@ -151,6 +154,10 @@ func TestDownloadFileInSaveDir(t *testing.T) {
 			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
 			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": tc.served}))
+				if tc.list && path.Base(r.URL.Path) == tc.fid {
+					w.Write([]byte(vid + ",02deadbeef"))
+					return
+				}
 				w.Write([]byte("content"))
 			}))
 			defer volumeServer.Close()
