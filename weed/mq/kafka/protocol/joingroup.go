@@ -338,6 +338,10 @@ func (h *Handler) handleJoinGroup(connContext *ConnectionContext, correlationID 
 
 	// If this member is the leader, include all member info for assignment
 	if memberID == group.Leader {
+		// the leader assigns with what it is sent here, so a change after it starts the generation again
+		if group.State == consumer.GroupStatePreparingRebalance && len(group.Members) > 1 {
+			group.State = consumer.GroupStateCompletingRebalance
+		}
 		response.Members = make([]JoinGroupMember, 0, len(group.Members))
 		for mid, m := range group.Members {
 			instanceID := ""

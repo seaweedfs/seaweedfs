@@ -300,3 +300,17 @@ func TestJoinGroupNewMetadataWhileTheLeaderAssigns(t *testing.T) {
 		t.Errorf("the leader got the follower's metadata %q, want two", again.metadata[follower.memberID])
 	}
 }
+
+// The same after a stable group's leader joins again: it was sent the others' metadata at once
+func TestJoinGroupNewMetadataAfterTheLeaderRejoined(t *testing.T) {
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	t.Cleanup(h.groupCoordinator.Close)
+
+	leader := joinGroup(t, h, "l", "a", "", "consumer", "range")
+	follower := joinGroup(t, h, "l", "b", "", "consumer", "range=one")
+	h.groupCoordinator.GetGroup("l").State = consumer.GroupStateStable
+	again := joinGroup(t, h, "l", "a", leader.memberID, "consumer", "range")
+	if changed := joinGroup(t, h, "l", "b", follower.memberID, "consumer", "range=two"); changed.generation != again.generation+1 {
+		t.Errorf("a follower with new metadata after the leader joined again: generation %d, want %d", changed.generation, again.generation+1)
+	}
+}
