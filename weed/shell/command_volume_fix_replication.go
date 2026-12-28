@@ -594,6 +594,7 @@ type volumeCopyScheduler struct {
 	mu           sync.Mutex
 	cond         *sync.Cond
 	inflight     map[string]int // destination dataNode.Id -> copies in flight
+	failures     map[string]int // destination dataNode.Id -> copies it did not take
 	maxPerServer int
 }
 
@@ -603,6 +604,7 @@ func newVolumeCopyScheduler(maxPerServer int) *volumeCopyScheduler {
 	}
 	s := &volumeCopyScheduler{
 		inflight:     make(map[string]int),
+		failures:     make(map[string]int),
 		maxPerServer: maxPerServer,
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -610,8 +612,10 @@ func newVolumeCopyScheduler(maxPerServer int) *volumeCopyScheduler {
 }
 
 // reserveTarget picks the emptiest data node satisfying the replica placement
-// and reserves a volume slot on it. When every eligible destination is at the
-// per-server copy cap it waits for a copy to finish instead of failing.
+// and reserves a volume slot on it. A node that failed to take a copy comes
+// after those that failed less often: free slots do not say that a disk has the
+// space, or works. When every destination eligible by that is at the per-server
+// copy cap it waits for a copy to finish instead of failing.
 // Returns nil only when no data node can accept the replica at all. With
 // countInflight=false (simulation) the slot is reserved but no copy is
 // counted in flight.
@@ -621,24 +625,31 @@ func (s *volumeCopyScheduler) reserveTarget(replicaPlacement *super_block.Replic
 	fn := capacityByFreeVolumeCount(types.ToDiskType(diskType))
 	for {
 		keepDataNodesSorted(allLocations, types.ToDiskType(diskType))
-		eligibleButBusy := false
+		var target *location
+		targetIsBusy := false
 		for _, dst := range allLocations {
 			// check whether data nodes satisfy the constraints
 			if fn(dst.dataNode) <= 0 || !satisfyReplicaPlacement(replicaPlacement, replicas, dst) {
 				continue
 			}
-			if countInflight && s.inflight[dst.dataNode.Id] >= s.maxPerServer {
-				eligibleButBusy = true
-				continue
+			isBusy := countInflight && s.inflight[dst.dataNode.Id] >= s.maxPerServer
+			if target != nil {
+				failures, least := s.failures[dst.dataNode.Id], s.failures[target.dataNode.Id]
+				if failures > least || failures == least && (isBusy || !targetIsBusy) {
+					continue
+				}
 			}
-			addVolumeCount(dst.dataNode.DiskInfos[diskType], 1)
-			if countInflight {
-				s.inflight[dst.dataNode.Id]++
-			}
-			return &dst
+			target, targetIsBusy = &dst, isBusy
 		}
-		if !eligibleButBusy {
+		if target == nil {
 			return nil
+		}
+		if !targetIsBusy {
+			addVolumeCount(target.dataNode.DiskInfos[diskType], 1)
+			if countInflight {
+				s.inflight[target.dataNode.Id]++
+			}
+			return target
 		}
 		s.cond.Wait()
 	}
@@ -656,6 +667,7 @@ func (s *volumeCopyScheduler) releaseTarget(dst *location, diskType string, copi
 	}
 	if !copied {
 		addVolumeCount(dst.dataNode.DiskInfos[diskType], -1)
+		s.failures[dst.dataNode.Id]++
 	}
 	s.cond.Broadcast()
 }
