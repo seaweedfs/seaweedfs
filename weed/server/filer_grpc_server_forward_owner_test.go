@@ -220,6 +220,79 @@ func (c *twoFilers) stored(t *testing.T, p util.FullPath) string {
 	return string(e.Extended["v"])
 }
 
+// goneFiler is the address of a filer whose host is gone, as far as gRPC can
+// tell: it connects and never hears a word, so it keeps trying for 20 seconds.
+func goneFiler(t *testing.T) pb.ServerAddress {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	pb.InvalidateGrpcConnection(addr.ToGrpcAddress())
+	t.Cleanup(func() {
+		lis.Close()
+		pb.InvalidateGrpcConnection(addr.ToGrpcAddress())
+	})
+	return addr
+}
+
+// updateWhileOwnerIsGone sends A a conditional update of an entry whose owner is
+// gone, changes A's ring to next while the forward still waits for a connection,
+// and returns what became of the update.
+func (c *twoFilers) updateWhileOwnerIsGone(t *testing.T, next ...pb.ServerAddress) (p util.FullPath, err error) {
+	t.Helper()
+	gone := goneFiler(t)
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, gone})
+	setRing(c.fsB, 0, []pb.ServerAddress{c.addrA, c.addrB})
+	p = c.keyOwnedBy(t, gone, c.addrB)
+	expected := c.seed(t, p)
+
+	answered := make(chan error, 1)
+	go func() { answered <- c.update(c.addrA, p, expected, "via-A") }()
+	select {
+	case err := <-answered:
+		t.Fatalf("answered while the ring names a filer that is gone: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	c.fsA.filer.Dlm.LockRing.SetSnapshot(next, 2)
+	select {
+	case err = <-answered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the forward still waits for a filer that has left the ring")
+	}
+	return p, err
+}
+
+// A forward that has not reached its owner goes to the filer that takes over,
+// as soon as the ring names it.
+func TestForwardFollowsTheRingWhileTheOwnerIsGone(t *testing.T) {
+	c := newTwoFilers(t)
+	p, err := c.updateWhileOwnerIsGone(t, c.addrA, c.addrB)
+	if err != nil {
+		t.Fatalf("update via A once B took over: %v", err)
+	}
+	if got := c.stored(t, p); got != "via-A" {
+		t.Fatalf("stored %q, want via-A", got)
+	}
+	if ub, mb := c.callsB.counts(); ub != 1 || mb != 1 {
+		t.Fatalf("B received %d updates (%d forwarded), want one forwarded", ub, mb)
+	}
+}
+
+// A itself taking over does not apply the update: what was checked before the
+// wait is stale, as after a refusal.
+func TestForwardIsRefusedOnceTheRingNamesItsSender(t *testing.T) {
+	c := newTwoFilers(t)
+	p, err := c.updateWhileOwnerIsGone(t, c.addrA)
+	if !filer_pb.IsNotWriteOwner(err) {
+		t.Fatalf("want the update refused for the client to send again, got %v", err)
+	}
+	if got := c.stored(t, p); got != "seed" {
+		t.Fatalf("a refused update changed the entry to %q", got)
+	}
+}
+
 // A's ring names B as the write owner of the entry, while B, inside the
 // cooling-off window of the change from {A} to {A, B}, names A. B must refuse
 // A's forwarded conditional update rather than check it under its own lock,

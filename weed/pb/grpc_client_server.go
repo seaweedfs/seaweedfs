@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
@@ -423,6 +424,36 @@ func getOrCreateConnection(address string, waitForReady bool, opts ...grpc.DialO
 	glog.V(2).Infof("New gRPC connection established to %s (version %d)", address, vgc.version)
 
 	return vgc, nil
+}
+
+// AwaitGrpcConnection holds back a call to address while the connection it would
+// use is still being made, which takes gRPC 20 seconds to give up on when the
+// host is gone. It returns false as soon as wanted does: nothing was sent, so
+// the caller may as well call someone else. How an attempt to connect ended is
+// left for the call to report.
+func AwaitGrpcConnection(ctx context.Context, address string, wanted func() bool, opts ...grpc.DialOption) bool {
+	for {
+		vgc, err := getOrCreateConnection(address, false, opts...)
+		if err != nil {
+			return true
+		}
+		state := vgc.GetState()
+		switch state {
+		case connectivity.Ready, connectivity.TransientFailure:
+			return true
+		case connectivity.Idle:
+			vgc.Connect()
+		}
+		poll, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		vgc.WaitForStateChange(poll, state)
+		cancel()
+		if ctx.Err() != nil {
+			return true
+		}
+		if !wanted() {
+			return false
+		}
+	}
 }
 
 func requestIDUnaryInterceptor() grpc.UnaryServerInterceptor {
