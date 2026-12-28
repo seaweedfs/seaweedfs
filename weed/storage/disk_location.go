@@ -864,23 +864,6 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
-// updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
-// disk check goroutine writes the flag. A reading without space values (All
-// is 0) is judged by IsLow alone and leaves the remembered verdict alone.
-func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
-	if s.All == 0 {
-		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-	} else {
-		isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
-		l.lowVerdict.Store(isLow)
-	}
-	if indexIsLow, indexDesc := l.indexDiskSpaceLow(); indexIsLow && !isLow {
-		isLow, desc = true, indexDesc
-	}
-	l.isDiskSpaceLow.Store(isLow)
-	return isLow, desc
-}
-
 // indexDiskSpaceLow tells whether the disk of the index directory is low on
 // space, if that is another one. No volume can take a write when its .idx cannot
 // grow.
@@ -897,6 +880,23 @@ func (l *DiskLocation) indexDiskSpaceLow() (isLow bool, desc string) {
 
 // onSameDisk is a variable so that a test can have an index disk.
 var onSameDisk = sameFilesystem
+
+// updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
+// disk check goroutine writes the flag. A reading without space values (All
+// is 0) is judged by IsLow alone and leaves the remembered verdict alone.
+func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
+	if s.All == 0 {
+		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
+	} else {
+		isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.lowVerdict.Store(isLow)
+	}
+	if indexIsLow, indexDesc := l.indexDiskSpaceLow(); indexIsLow && !isLow {
+		isLow, desc = true, indexDesc
+	}
+	l.isDiskSpaceLow.Store(isLow)
+	return isLow, desc
+}
 
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
