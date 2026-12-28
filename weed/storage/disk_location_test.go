@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -219,5 +221,51 @@ func TestUnloadVolumeWaitsForACompactionWithoutTheLock(t *testing.T) {
 				t.Errorf("the volume is still there: %v", err)
 			}
 		})
+	}
+}
+
+// While an unload waits for a compaction step, the volume takes no new one: a
+// copy rejected at its mount must not get a compaction committed into its files.
+func TestUnloadVolumeAdmitsNoNewCompactionStep(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	before := map[string]os.FileInfo{}
+	for _, ext := range []string{".dat", ".idx", ".cpd", ".cpx"} {
+		if before[ext], err = os.Stat(v.FileName(ext)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{1: v}}
+
+	synctest.Test(t, func(t *testing.T) {
+		v.isCompactionInProgress.Store(true)
+		unloaded := make(chan error, 1)
+		go func() { unloaded <- loc.UnloadVolume(1) }()
+		synctest.Wait()
+		v.isCompactionInProgress.Store(false)
+
+		if err := v.CommitCompact(); !errors.Is(err, ErrVolumeNotFound) {
+			t.Errorf("commit during the unload returned %v", err)
+		}
+		if err := v.CompactByIndex(nil); !errors.Is(err, ErrVolumeNotFound) {
+			t.Errorf("compaction during the unload returned %v", err)
+		}
+		if err := <-unloaded; err != nil {
+			t.Errorf("unload: %v", err)
+		}
+	})
+	for ext, was := range before {
+		if is, err := os.Stat(v.FileName(ext)); err != nil || !os.SameFile(was, is) {
+			t.Errorf("the %s was replaced or removed (%v)", ext, err)
+		}
 	}
 }

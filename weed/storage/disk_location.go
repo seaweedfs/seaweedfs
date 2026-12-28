@@ -659,6 +659,7 @@ func (l *DiskLocation) UnloadVolume(vid needle.VolumeId) error {
 	if !ok {
 		return ErrVolumeNotFound
 	}
+	v.unloading.Store(true)
 	for {
 		unloaded, err := l.unloadUnlessCompacting(vid, v)
 		if unloaded || err != nil {

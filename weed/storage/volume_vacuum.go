@@ -182,6 +182,9 @@ func (v *Volume) CompactByVolumeData(opts *CompactOptions) error {
 		return v.compactingError()
 	}
 	defer v.isCompactionInProgress.Store(false)
+	if err := v.checkStillMounted("copy"); err != nil {
+		return err
+	}
 
 	v.lastCompactIndexOffset = v.IndexFileSize()
 	v.lastCompactRevision = v.SuperBlock.CompactionRevision
@@ -226,6 +229,9 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 		return v.compactingError()
 	}
 	defer v.isCompactionInProgress.Store(false)
+	if err := v.checkStillMounted("copy"); err != nil {
+		return err
+	}
 
 	v.lastCompactIndexOffset = v.IndexFileSize()
 	v.lastCompactRevision = v.SuperBlock.CompactionRevision
@@ -253,12 +259,12 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 	return v.copyDataBasedOnIndexFile(opts)
 }
 
-// checkStillMounted refuses a step of a compaction on a volume that was unloaded
-// after the caller looked it up: another mount of it may use the files by then.
-// Callers hold the locks doClose needs.
+// checkStillMounted refuses a step of a compaction on a volume that is being
+// unloaded, or was unloaded after the caller looked it up: another mount of it
+// may use the files by then. Callers hold the compaction flag.
 func (v *Volume) checkStillMounted(step string) error {
-	if v.closed.Load() {
-		return fmt.Errorf("volume %d was closed before the %s of its compaction: %w", v.Id, step, ErrVolumeNotFound)
+	if v.closed.Load() || v.unloading.Load() {
+		return fmt.Errorf("volume %d is unmounted before the %s of its compaction: %w", v.Id, step, ErrVolumeNotFound)
 	}
 	return nil
 }
