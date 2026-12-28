@@ -5,16 +5,21 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 	ldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -111,12 +116,12 @@ func TestGenerateLevelDbFileReplacesPreviousGeneration(t *testing.T) {
 			if err := generateLevelDbFile(dbPath, indexFile); err != nil {
 				t.Fatal(err)
 			}
-			db, err = leveldb.OpenFile(dbPath, nil)
+			rebuilt, err := leveldb_handle.OpenFileUnrepaired(dbPath, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
-			m := &LevelDbNeedleMap{db: db}
+			defer rebuilt.Close()
+			m := &LevelDbNeedleMap{db: rebuilt}
 			if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(1024) {
 				t.Fatalf("first key retained its old offset: %v, found=%t", got, ok)
 			}
@@ -154,11 +159,12 @@ func TestGenerateLevelDbFileReplaysFromWatermark(t *testing.T) {
 	if err := generateLevelDbFile(dbPath, indexFile); err != nil {
 		t.Fatal(err)
 	}
-	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+	rebuilt, err := leveldb_handle.OpenFileUnrepaired(dbPath, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	m := &LevelDbNeedleMap{db: db}
+	defer rebuilt.Close()
+	m := &LevelDbNeedleMap{db: rebuilt}
 	if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(8192) {
 		t.Fatalf("row below the watermark was replayed: %v, found=%t", got, ok)
 	}
@@ -269,7 +275,7 @@ func TestLevelDbOffsetLoadingClearsPreviousCompaction(t *testing.T) {
 	if err := second.DoOffsetLoading(v, indexFile, 0); err != nil {
 		t.Fatal(err)
 	}
-	db, err := leveldb.OpenFile(v.FileName(".cpldb"), nil)
+	db, err := leveldb_handle.OpenFileUnrepaired(v.FileName(".cpldb"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,11 +710,12 @@ func TestGenerateLevelDbFileRebuildsUnreadableDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+	rebuilt, err := leveldb_handle.OpenFileUnrepaired(dbPath, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	nv, ok := (&LevelDbNeedleMap{db: db}).getFromDb(key)
+	defer rebuilt.Close()
+	nv, ok := (&LevelDbNeedleMap{db: rebuilt}).getFromDb(key)
 	if !ok || nv.Offset != offset || nv.Size != -100 {
 		t.Fatalf("deleted row after the rebuild: %v, found=%t", nv, ok)
 	}
@@ -756,7 +763,17 @@ func TestLevelDbNeedleMapDeleteReportsReadError(t *testing.T) {
 	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.db.CompactRange(ldb_util.Range{}); err != nil {
+	// the row goes into a table, the counters a close saves stay in the journal
+	m.db.Close()
+	db, err := leveldb.OpenFile(m.dbFileName, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if m.db, err = leveldb_handle.OpenFileUnrepaired(m.dbFileName, nil); err != nil {
 		t.Fatal(err)
 	}
 	m.Close()
@@ -786,7 +803,7 @@ func TestLevelDbNeedleMapReplaysRowItFailedToStore(t *testing.T) {
 						t.Fatal(err)
 					}
 					var err error
-					if m.db, err = leveldb.OpenFile(m.dbFileName, opts); err != nil {
+					if m.db, err = leveldb_handle.OpenFileUnrepaired(m.dbFileName, opts); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -944,5 +961,125 @@ func TestLevelDbNeedleMapSavedCountersMtimeChanged(t *testing.T) {
 	defer m.Close()
 	if m.mapMetric != want {
 		t.Fatalf("counters after mtime change = %+v, recount = %+v", m.mapMetric, want)
+	}
+}
+
+// spaceStorage has no space for a while, as a full disk.
+type spaceStorage struct {
+	storage.Storage
+	full atomic.Bool
+}
+
+func (s *spaceStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
+	w, err := s.Storage.Create(fd)
+	return &spaceWriter{Writer: w, disk: s}, err
+}
+
+type spaceWriter struct {
+	storage.Writer
+	disk *spaceStorage
+}
+
+func (w *spaceWriter) Write(p []byte) (int, error) {
+	if w.disk.full.Load() {
+		return 0, syscall.ENOSPC
+	}
+	return w.Writer.Write(p)
+}
+
+// goleveldb returns the first error of its journal for every later write, until
+// the database is opened again.
+func TestLevelDbNeedleMapWritesAgainAfterAFullDisk(t *testing.T) {
+	indexFile, err := os.CreateTemp(t.TempDir(), "*.idx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := &spaceStorage{Storage: storage.NewMemStorage()}
+	db, err := leveldb_handle.Open(disk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &LevelDbNeedleMap{db: db}
+	m.indexFile = indexFile
+	defer m.Close()
+
+	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+		t.Fatal(err)
+	}
+	disk.full.Store(true)
+	if err := m.Put(2, types.ToOffset(2048), 100); err == nil {
+		t.Fatal("put on a full disk succeeded")
+	}
+	disk.full.Store(false)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if err = m.Put(3, types.ToOffset(3072), 100); err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("put with space again: %v", err)
+	}
+	for _, id := range []types.NeedleId{1, 3} {
+		if _, found := m.Get(id); !found {
+			t.Errorf("needle %d is gone", id)
+		}
+	}
+}
+
+// Without space for the database, which only repeats the .idx, a volume is
+// indexed in memory instead of being left out.
+func TestVolumeLoadsWithoutSpaceForItsLevelDb(t *testing.T) {
+	dir := t.TempDir()
+	open := func() (*Volume, error) {
+		return NewVolume(dir, dir, "", 1, NeedleMapLevelDb, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	}
+	v, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	saved := newLevelDbNeedleMap
+	defer func() { newLevelDbNeedleMap = saved }()
+	for _, tc := range []struct {
+		err   error
+		loads bool
+	}{{syscall.ENOSPC, true}, {syscall.EAGAIN, false}} { // EAGAIN: another process has it open
+		newLevelDbNeedleMap = func(string, *os.File, *opt.Options, int64, needle.Version) (*LevelDbNeedleMap, error) {
+			return nil, fmt.Errorf("rebuild: %w", &os.PathError{Op: "write", Err: tc.err})
+		}
+		v, err := open()
+		if (err == nil) != tc.loads {
+			t.Fatalf("%v: loading the volume returned %v", tc.err, err)
+		}
+		if err != nil {
+			continue
+		}
+		if _, found := v.nm.Get(types.Uint64ToNeedleId(1)); !found {
+			t.Errorf("%v: needle 1 is not in the index", tc.err)
+		}
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(2), true, false, false); err != nil {
+			t.Errorf("%v: write: %v", tc.err, err)
+		}
+		v.Close()
+	}
+
+	newLevelDbNeedleMap = saved
+	if v, err = open(); err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if _, isLevelDb := v.nm.(*LevelDbNeedleMap); !isLevelDb {
+		t.Errorf("index is a %T with space again", v.nm)
+	}
+	for _, id := range []uint64{1, 2} {
+		if _, found := v.nm.Get(types.Uint64ToNeedleId(id)); !found {
+			t.Errorf("needle %d is gone", id)
+		}
 	}
 }

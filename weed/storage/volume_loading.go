@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -397,11 +399,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 					err = v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
 				} else {
 					glog.V(0).Infoln("loading leveldb index", v.FileName(".ldb"))
-					if v.nm, err = NewLevelDbNeedleMap(v.FileName(".ldb"), indexFile, opts, v.ldbTimeout, v.Version()); err != nil {
-						glog.V(0).Infof("loading leveldb %s error: %v", v.FileName(".ldb"), err)
-						v.nm = nil
-						indexFile.Close()
-					}
+					err = v.loadLevelDbIndex(indexFile, opts)
 				}
 			case NeedleMapLevelDbMedium:
 				opts := &opt.Options{
@@ -415,11 +413,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 					err = v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
 				} else {
 					glog.V(0).Infoln("loading leveldb medium index", v.FileName(".ldb"))
-					if v.nm, err = NewLevelDbNeedleMap(v.FileName(".ldb"), indexFile, opts, v.ldbTimeout, v.Version()); err != nil {
-						glog.V(0).Infof("loading leveldb %s error: %v", v.FileName(".ldb"), err)
-						v.nm = nil
-						indexFile.Close()
-					}
+					err = v.loadLevelDbIndex(indexFile, opts)
 				}
 			case NeedleMapLevelDbLarge:
 				opts := &opt.Options{
@@ -433,11 +427,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 					err = v.tmpNm.UpdateNeedleMap(v, indexFile, opts, v.ldbTimeout)
 				} else {
 					glog.V(0).Infoln("loading leveldb large index", v.FileName(".ldb"))
-					if v.nm, err = NewLevelDbNeedleMap(v.FileName(".ldb"), indexFile, opts, v.ldbTimeout, v.Version()); err != nil {
-						glog.V(0).Infof("loading leveldb %s error: %v", v.FileName(".ldb"), err)
-						v.nm = nil
-						indexFile.Close()
-					}
+					err = v.loadLevelDbIndex(indexFile, opts)
 				}
 			}
 		}
@@ -478,6 +468,33 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 
 	return err
 }
+
+// loadLevelDbIndex sets v.nm. The database only repeats the rows of the .idx, so
+// when its disk has no space for it, they are indexed in memory until the next
+// load.
+func (v *Volume) loadLevelDbIndex(indexFile *os.File, opts *opt.Options) error {
+	levelDbMap, err := newLevelDbNeedleMap(v.FileName(".ldb"), indexFile, opts, v.ldbTimeout, v.Version())
+	if err == nil {
+		v.nm = levelDbMap
+		return nil
+	}
+	glog.V(0).Infof("loading leveldb %s error: %v", v.FileName(".ldb"), err)
+	if errors.Is(err, syscall.ENOSPC) {
+		glog.Warningf("volume %d: no space for %s, indexing in memory instead", v.Id, v.FileName(".ldb"))
+		var memoryMap *NeedleMap
+		if memoryMap, err = LoadCompactNeedleMap(indexFile, v.Version()); err == nil {
+			v.nm = memoryMap
+			return nil
+		}
+		glog.V(0).Infof("loading index %s to memory error: %v", v.FileName(".idx"), err)
+	}
+	v.nm = nil
+	indexFile.Close()
+	return err
+}
+
+// newLevelDbNeedleMap is a variable so that a test can have a full disk.
+var newLevelDbNeedleMap = NewLevelDbNeedleMap
 
 func datFileLoadError(fileName string, err error) error {
 	if os.IsPermission(err) {

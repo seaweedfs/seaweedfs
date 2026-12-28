@@ -54,6 +54,7 @@ type DB struct {
 	name        string
 	stor        storage.Storage
 	ownsStorage bool
+	unrepaired  bool // see OpenFileUnrepaired
 	opts        *opt.Options
 	closed      atomic.Bool
 	nextReopen  atomic.Int64
@@ -74,11 +75,23 @@ type DB struct {
 }
 
 func OpenFile(path string, o *opt.Options) (*DB, error) {
+	return openFile(path, o, false)
+}
+
+// OpenFileUnrepaired is OpenFile for a database that only repeats rows kept in
+// another file. Damage stays an error, as goleveldb reports it: a repair drops
+// the rows of a damaged block, and the caller can build the database again with
+// all of them.
+func OpenFileUnrepaired(path string, o *opt.Options) (*DB, error) {
+	return openFile(path, o, true)
+}
+
+func openFile(path string, o *opt.Options, unrepaired bool) (*DB, error) {
 	stor, err := storage.OpenFile(path, o.GetReadOnly())
 	if err != nil {
 		return nil, err
 	}
-	d, err := Open(stor, o)
+	d, err := openStorage(stor, o, unrepaired)
 	if err != nil {
 		stor.Close()
 		return nil, err
@@ -89,12 +102,15 @@ func OpenFile(path string, o *opt.Options) (*DB, error) {
 }
 
 func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
-	o = withoutBatchTransactions(o)
-	db, err := open(stor, o, nil)
-	if err != nil {
+	return openStorage(stor, o, false)
+}
+
+func openStorage(stor storage.Storage, o *opt.Options, unrepaired bool) (d *DB, err error) {
+	d = &DB{stor: stor, opts: withoutBatchTransactions(o), unrepaired: unrepaired, reopening: make(chan struct{}, 1)}
+	if d.db, err = d.openOrRepair(nil); err != nil {
 		return nil, err
 	}
-	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1)}, nil
+	return d, nil
 }
 
 // withoutBatchTransactions returns a copy of o that writes large batches
@@ -229,6 +245,9 @@ func (d *DB) openUnused() error {
 
 // openOrRepair has mu held.
 func (d *DB) openOrRepair(cause error) (*leveldb.DB, error) {
+	if d.unrepaired {
+		return leveldb.Open(&journalGuard{Storage: d.stor}, d.opts)
+	}
 	if damage := d.damage.Load(); damage != nil {
 		cause = *damage
 	}
@@ -245,7 +264,7 @@ func (d *DB) write(fn func(*leveldb.DB) error) error {
 		return err
 	}
 	err = d.call(db, fn)
-	if !isStorageError(err) || !d.reopen(db, err) {
+	if !isStorageError(err) || d.unrepaired && leveldb_errors.IsCorrupted(err) || !d.reopen(db, err) {
 		return err
 	}
 	if db, err = d.acquire(); err != nil {
@@ -259,7 +278,7 @@ func (d *DB) write(fn func(*leveldb.DB) error) error {
 func (d *DB) call(db *leveldb.DB, fn func(*leveldb.DB) error) error {
 	defer d.mu.RUnlock()
 	err := fn(db)
-	if leveldb_errors.IsCorrupted(err) {
+	if leveldb_errors.IsCorrupted(err) && !d.unrepaired {
 		d.damage.Store(&err)
 	}
 	return err

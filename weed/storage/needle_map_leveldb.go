@@ -16,6 +16,7 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -31,10 +32,18 @@ var metricSnapshotKey = []byte("idx_metric_snapshot")
 
 const metricSnapshotSize = 8 * 8
 
+// levelDbRows is a bare database, or the one of an open map.
+type levelDbRows interface {
+	Get(key []byte, ro *opt.ReadOptions) ([]byte, error)
+	Put(key, value []byte, wo *opt.WriteOptions) error
+	Delete(key []byte, wo *opt.WriteOptions) error
+}
+
 type LevelDbNeedleMap struct {
 	baseNeedleMapper
-	dbFileName    string
-	db            *leveldb.DB
+	dbFileName string
+	// opened again after a write failed for lack of space
+	db            *leveldb_handle.DB
 	ldbOpts       *opt.Options
 	ldbAccessLock sync.RWMutex
 	exitChan      chan bool
@@ -57,7 +66,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	// database holds every row.
 	var mm *mapMetric
 	var ok bool
-	if m.db, err = leveldb.OpenFile(dbFileName, opts); err == nil {
+	if m.db, err = leveldb_handle.OpenFileUnrepaired(dbFileName, opts); err == nil {
 		if mm, ok, err = takeMetricSnapshot(m.db, idxStat); !ok {
 			m.db.Close()
 		}
@@ -74,7 +83,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 		if mm, err = newNeedleMapMetricFromIndexFile(indexFile, version); err != nil {
 			return nil, err
 		}
-		if m.db, err = leveldb.OpenFile(dbFileName, opts); err != nil {
+		if m.db, err = leveldb_handle.OpenFileUnrepaired(dbFileName, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -84,8 +93,8 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	watermark := (m.recordCount / watermarkBatchSize) * watermarkBatchSize
 	err = setWatermark(m.db, watermark)
 	if err != nil {
-		glog.Fatalf("set watermark for %s error: %s\n", dbFileName, err)
-		return
+		m.db.Close()
+		return nil, fmt.Errorf("set watermark for %s: %w", dbFileName, err)
 	}
 	m.mapMetric = *mm
 	m.ldbTimeout = ldbTimeout
@@ -256,7 +265,7 @@ func (m *LevelDbNeedleMap) saveMetricSnapshot() {
 }
 
 // consumed on open so a crash later in the session leaves nothing to trust
-func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool, error) {
+func takeMetricSnapshot(db levelDbRows, idxStat os.FileInfo) (*mapMetric, bool, error) {
 	data, err := db.Get(metricSnapshotKey, nil)
 	if err == leveldb.ErrNotFound {
 		return nil, false, nil
@@ -283,7 +292,7 @@ func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool, 
 	}, true, nil
 }
 
-func getWatermark(db *leveldb.DB) uint64 {
+func getWatermark(db levelDbRows) uint64 {
 	data, err := db.Get(watermarkKey, nil)
 	if err != nil || len(data) != 8 {
 		glog.V(1).Infof("read previous watermark from db: %v, %d", err, len(data))
@@ -292,7 +301,7 @@ func getWatermark(db *leveldb.DB) uint64 {
 	return util.BytesToUint64(data)
 }
 
-func setWatermark(db *leveldb.DB, watermark uint64) error {
+func setWatermark(db levelDbRows, watermark uint64) error {
 	glog.V(3).Infof("set watermark %d", watermark)
 	var wmBytes = make([]byte, 8)
 	util.Uint64toBytes(wmBytes, watermark)
@@ -303,7 +312,7 @@ func setWatermark(db *leveldb.DB, watermark uint64) error {
 }
 
 // levelDbGet returns nil when the key has no row.
-func levelDbGet(db *leveldb.DB, key NeedleId) (*needle_map.NeedleValue, error) {
+func levelDbGet(db levelDbRows, key NeedleId) (*needle_map.NeedleValue, error) {
 	bytes := make([]byte, NeedleIdSize)
 	NeedleIdToBytes(bytes, key)
 	data, err := db.Get(bytes, nil)
@@ -320,7 +329,7 @@ func levelDbGet(db *leveldb.DB, key NeedleId) (*needle_map.NeedleValue, error) {
 	}, nil
 }
 
-func levelDbWrite(db *leveldb.DB, key NeedleId, offset Offset, size Size, updateWatermark bool, watermark uint64) error {
+func levelDbWrite(db levelDbRows, key NeedleId, offset Offset, size Size, updateWatermark bool, watermark uint64) error {
 
 	bytes := needle_map.ToBytes(key, offset, size)
 
@@ -334,7 +343,7 @@ func levelDbWrite(db *leveldb.DB, key NeedleId, offset Offset, size Size, update
 	return nil
 }
 
-func levelDbDelete(db *leveldb.DB, key NeedleId) error {
+func levelDbDelete(db levelDbRows, key NeedleId) error {
 	bytes := make([]byte, NeedleIdSize)
 	NeedleIdToBytes(bytes, key)
 	return db.Delete(bytes, nil)
@@ -425,14 +434,9 @@ func (m *LevelDbNeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *
 		return fmt.Errorf("rename %s: %v", levelDbFile, err)
 	}
 
-	db, err := leveldb.OpenFile(levelDbFile, opts)
+	db, err := openOrRecoverLevelDb(levelDbFile, opts)
 	if err != nil {
-		if errors.IsCorrupted(err) {
-			db, err = leveldb.RecoverFile(levelDbFile, opts)
-		}
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	m.db = db
 
@@ -575,16 +579,26 @@ func reloadLdb(m *LevelDbNeedleMap) (err error) {
 	}
 	glog.V(1).Infof("reloading leveldb %s", m.dbFileName)
 	m.accessFlag = 1
-	if m.db, err = leveldb.OpenFile(m.dbFileName, m.ldbOpts); err != nil {
-		if errors.IsCorrupted(err) {
-			m.db, err = leveldb.RecoverFile(m.dbFileName, m.ldbOpts)
-		}
-		if err != nil {
-			glog.Fatalf("RecoverFile %s failed:%v", m.dbFileName, err)
-			return err
-		}
+	if m.db, err = openOrRecoverLevelDb(m.dbFileName, m.ldbOpts); err != nil {
+		glog.Fatalf("RecoverFile %s failed:%v", m.dbFileName, err)
+		return err
 	}
 	return nil
+}
+
+func openOrRecoverLevelDb(dbFileName string, opts *opt.Options) (*leveldb_handle.DB, error) {
+	db, err := leveldb_handle.OpenFileUnrepaired(dbFileName, opts)
+	if !errors.IsCorrupted(err) {
+		return db, err
+	}
+	recovered, err := leveldb.RecoverFile(dbFileName, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err = recovered.Close(); err != nil {
+		return nil, err
+	}
+	return leveldb_handle.OpenFileUnrepaired(dbFileName, opts)
 }
 
 func unloadLdb(m *LevelDbNeedleMap) (err error) {
