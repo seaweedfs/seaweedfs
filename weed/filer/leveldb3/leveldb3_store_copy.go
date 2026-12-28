@@ -71,6 +71,21 @@ func (store *LevelDB3Store) BucketLog(bucket string) (*leveldb_handle.DB, error)
 	return store.createDB(bucket)
 }
 
+// BucketSize is about what the bucket takes on disk, 0 if its db is not open.
+// A folder that has no db of its own is no bucket.
+func (store *LevelDB3Store) BucketSize(bucket string) (size int64, isBucket bool) {
+	if !isBucketFolder(bucket) {
+		return 0, false
+	}
+	store.dbsLock.RLock()
+	db, found := store.dbs[bucket]
+	store.dbsLock.RUnlock()
+	if !found {
+		return 0, true
+	}
+	return db.Size(), true
+}
+
 func (store *LevelDB3Store) FollowsBucketLog(bucket string) bool {
 	store.dbsLock.RLock()
 	term, isLogged := store.bucketLogs[bucket]

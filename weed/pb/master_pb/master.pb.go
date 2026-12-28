@@ -5138,7 +5138,8 @@ func (x *LookupBucketShardRequest) GetBuckets() []string {
 
 type LookupBucketShardResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Shards        []*BucketShard         `protobuf:"bytes,1,rep,name=shards,proto3" json:"shards,omitempty"` // a bucket without an owner is left out
+	Shards        []*BucketShard         `protobuf:"bytes,1,rep,name=shards,proto3" json:"shards,omitempty"`                                                                                     // a bucket without an owner is left out
+	Assignments   map[string]string      `protobuf:"bytes,2,rep,name=assignments,proto3" json:"assignments,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // of the buckets asked for, "" for the group
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5180,6 +5181,110 @@ func (x *LookupBucketShardResponse) GetShards() []*BucketShard {
 	return nil
 }
 
+func (x *LookupBucketShardResponse) GetAssignments() map[string]string {
+	if x != nil {
+		return x.Assignments
+	}
+	return nil
+}
+
+// SetBucketAssignment lets the master choose the owner of a bucket, or not.
+type SetBucketAssignmentRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FilerGroup    string                 `protobuf:"bytes,1,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
+	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`         // empty for all buckets that have no assignment of their own
+	Assignment    string                 `protobuf:"bytes,3,opt,name=assignment,proto3" json:"assignment,omitempty"` // "auto" or "never", empty to remove it. Without any it is never.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetBucketAssignmentRequest) Reset() {
+	*x = SetBucketAssignmentRequest{}
+	mi := &file_master_proto_msgTypes[74]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetBucketAssignmentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetBucketAssignmentRequest) ProtoMessage() {}
+
+func (x *SetBucketAssignmentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_master_proto_msgTypes[74]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetBucketAssignmentRequest.ProtoReflect.Descriptor instead.
+func (*SetBucketAssignmentRequest) Descriptor() ([]byte, []int) {
+	return file_master_proto_rawDescGZIP(), []int{74}
+}
+
+func (x *SetBucketAssignmentRequest) GetFilerGroup() string {
+	if x != nil {
+		return x.FilerGroup
+	}
+	return ""
+}
+
+func (x *SetBucketAssignmentRequest) GetBucket() string {
+	if x != nil {
+		return x.Bucket
+	}
+	return ""
+}
+
+func (x *SetBucketAssignmentRequest) GetAssignment() string {
+	if x != nil {
+		return x.Assignment
+	}
+	return ""
+}
+
+type SetBucketAssignmentResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetBucketAssignmentResponse) Reset() {
+	*x = SetBucketAssignmentResponse{}
+	mi := &file_master_proto_msgTypes[75]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetBucketAssignmentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetBucketAssignmentResponse) ProtoMessage() {}
+
+func (x *SetBucketAssignmentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_master_proto_msgTypes[75]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetBucketAssignmentResponse.ProtoReflect.Descriptor instead.
+func (*SetBucketAssignmentResponse) Descriptor() ([]byte, []int) {
+	return file_master_proto_rawDescGZIP(), []int{75}
+}
+
 type UpdateBucketShardRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	FilerGroup string                 `protobuf:"bytes,1,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
@@ -5197,7 +5302,7 @@ type UpdateBucketShardRequest struct {
 
 func (x *UpdateBucketShardRequest) Reset() {
 	*x = UpdateBucketShardRequest{}
-	mi := &file_master_proto_msgTypes[74]
+	mi := &file_master_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5209,7 +5314,7 @@ func (x *UpdateBucketShardRequest) String() string {
 func (*UpdateBucketShardRequest) ProtoMessage() {}
 
 func (x *UpdateBucketShardRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[74]
+	mi := &file_master_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5222,7 +5327,7 @@ func (x *UpdateBucketShardRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateBucketShardRequest.ProtoReflect.Descriptor instead.
 func (*UpdateBucketShardRequest) Descriptor() ([]byte, []int) {
-	return file_master_proto_rawDescGZIP(), []int{74}
+	return file_master_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *UpdateBucketShardRequest) GetFilerGroup() string {
@@ -5263,7 +5368,7 @@ type UpdateBucketShardResponse struct {
 
 func (x *UpdateBucketShardResponse) Reset() {
 	*x = UpdateBucketShardResponse{}
-	mi := &file_master_proto_msgTypes[75]
+	mi := &file_master_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5275,7 +5380,7 @@ func (x *UpdateBucketShardResponse) String() string {
 func (*UpdateBucketShardResponse) ProtoMessage() {}
 
 func (x *UpdateBucketShardResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[75]
+	mi := &file_master_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5288,7 +5393,7 @@ func (x *UpdateBucketShardResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateBucketShardResponse.ProtoReflect.Descriptor instead.
 func (*UpdateBucketShardResponse) Descriptor() ([]byte, []int) {
-	return file_master_proto_rawDescGZIP(), []int{75}
+	return file_master_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *UpdateBucketShardResponse) GetShard() *BucketShard {
@@ -5310,16 +5415,18 @@ type LeaseBucketShardsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FilerGroup    string                 `protobuf:"bytes,1,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
 	Filer         string                 `protobuf:"bytes,2,opt,name=filer,proto3" json:"filer,omitempty"`
-	TableVersion  uint64                 `protobuf:"varint,3,opt,name=table_version,json=tableVersion,proto3" json:"table_version,omitempty"`      // of the shards the filer knows
-	BusyBuckets   []string               `protobuf:"bytes,4,rep,name=busy_buckets,json=busyBuckets,proto3" json:"busy_buckets,omitempty"`          // that start, while requests from before run
-	HasBucketLogs bool                   `protobuf:"varint,5,opt,name=has_bucket_logs,json=hasBucketLogs,proto3" json:"has_bucket_logs,omitempty"` // the store can have copies of buckets
+	TableVersion  uint64                 `protobuf:"varint,3,opt,name=table_version,json=tableVersion,proto3" json:"table_version,omitempty"`                                        // of the shards the filer knows
+	BusyBuckets   []string               `protobuf:"bytes,4,rep,name=busy_buckets,json=busyBuckets,proto3" json:"busy_buckets,omitempty"`                                            // that start, while requests from before run
+	HasBucketLogs bool                   `protobuf:"varint,5,opt,name=has_bucket_logs,json=hasBucketLogs,proto3" json:"has_bucket_logs,omitempty"`                                   // the store can have copies of buckets
+	Loads         map[string]*BucketLoad `protobuf:"bytes,6,rep,name=loads,proto3" json:"loads,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // of the buckets this filer served, over loads_ms
+	LoadsMs       int64                  `protobuf:"varint,7,opt,name=loads_ms,json=loadsMs,proto3" json:"loads_ms,omitempty"`                                                       // 0 for no report
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LeaseBucketShardsRequest) Reset() {
 	*x = LeaseBucketShardsRequest{}
-	mi := &file_master_proto_msgTypes[76]
+	mi := &file_master_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5331,7 +5438,7 @@ func (x *LeaseBucketShardsRequest) String() string {
 func (*LeaseBucketShardsRequest) ProtoMessage() {}
 
 func (x *LeaseBucketShardsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[76]
+	mi := &file_master_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5344,7 +5451,7 @@ func (x *LeaseBucketShardsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeaseBucketShardsRequest.ProtoReflect.Descriptor instead.
 func (*LeaseBucketShardsRequest) Descriptor() ([]byte, []int) {
-	return file_master_proto_rawDescGZIP(), []int{76}
+	return file_master_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *LeaseBucketShardsRequest) GetFilerGroup() string {
@@ -5382,6 +5489,72 @@ func (x *LeaseBucketShardsRequest) GetHasBucketLogs() bool {
 	return false
 }
 
+func (x *LeaseBucketShardsRequest) GetLoads() map[string]*BucketLoad {
+	if x != nil {
+		return x.Loads
+	}
+	return nil
+}
+
+func (x *LeaseBucketShardsRequest) GetLoadsMs() int64 {
+	if x != nil {
+		return x.LoadsMs
+	}
+	return 0
+}
+
+type BucketLoad struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Requests      uint64                 `protobuf:"varint,1,opt,name=requests,proto3" json:"requests,omitempty"`
+	Bytes         uint64                 `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"` // of the metadata
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BucketLoad) Reset() {
+	*x = BucketLoad{}
+	mi := &file_master_proto_msgTypes[79]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BucketLoad) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BucketLoad) ProtoMessage() {}
+
+func (x *BucketLoad) ProtoReflect() protoreflect.Message {
+	mi := &file_master_proto_msgTypes[79]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BucketLoad.ProtoReflect.Descriptor instead.
+func (*BucketLoad) Descriptor() ([]byte, []int) {
+	return file_master_proto_rawDescGZIP(), []int{79}
+}
+
+func (x *BucketLoad) GetRequests() uint64 {
+	if x != nil {
+		return x.Requests
+	}
+	return 0
+}
+
+func (x *BucketLoad) GetBytes() uint64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
 type LeaseBucketShardsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LeaseMs       int64                  `protobuf:"varint,1,opt,name=lease_ms,json=leaseMs,proto3" json:"lease_ms,omitempty"` // counted from before the request was sent
@@ -5389,13 +5562,14 @@ type LeaseBucketShardsResponse struct {
 	Shards        []*BucketShard         `protobuf:"bytes,3,rep,name=shards,proto3" json:"shards,omitempty"`                                 // all of the group, when table_version changed
 	LapsedOwners  []string               `protobuf:"bytes,4,rep,name=lapsed_owners,json=lapsedOwners,proto3" json:"lapsed_owners,omitempty"` // of the group, whose lease has run out
 	ReadyBuckets  []string               `protobuf:"bytes,5,rep,name=ready_buckets,json=readyBuckets,proto3" json:"ready_buckets,omitempty"` // of this filer, that start, and that no filer serves any more
+	WantsLoads    bool                   `protobuf:"varint,6,opt,name=wants_loads,json=wantsLoads,proto3" json:"wants_loads,omitempty"`      // the master chooses owners in this group
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LeaseBucketShardsResponse) Reset() {
 	*x = LeaseBucketShardsResponse{}
-	mi := &file_master_proto_msgTypes[77]
+	mi := &file_master_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5407,7 +5581,7 @@ func (x *LeaseBucketShardsResponse) String() string {
 func (*LeaseBucketShardsResponse) ProtoMessage() {}
 
 func (x *LeaseBucketShardsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[77]
+	mi := &file_master_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5420,7 +5594,7 @@ func (x *LeaseBucketShardsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeaseBucketShardsResponse.ProtoReflect.Descriptor instead.
 func (*LeaseBucketShardsResponse) Descriptor() ([]byte, []int) {
-	return file_master_proto_rawDescGZIP(), []int{77}
+	return file_master_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *LeaseBucketShardsResponse) GetLeaseMs() int64 {
@@ -5458,6 +5632,13 @@ func (x *LeaseBucketShardsResponse) GetReadyBuckets() []string {
 	return nil
 }
 
+func (x *LeaseBucketShardsResponse) GetWantsLoads() bool {
+	if x != nil {
+		return x.WantsLoads
+	}
+	return false
+}
+
 type SuperBlockExtra_ErasureCoding struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Data          uint32                 `protobuf:"varint,1,opt,name=data,proto3" json:"data,omitempty"`
@@ -5469,7 +5650,7 @@ type SuperBlockExtra_ErasureCoding struct {
 
 func (x *SuperBlockExtra_ErasureCoding) Reset() {
 	*x = SuperBlockExtra_ErasureCoding{}
-	mi := &file_master_proto_msgTypes[82]
+	mi := &file_master_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5481,7 +5662,7 @@ func (x *SuperBlockExtra_ErasureCoding) String() string {
 func (*SuperBlockExtra_ErasureCoding) ProtoMessage() {}
 
 func (x *SuperBlockExtra_ErasureCoding) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[82]
+	mi := &file_master_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5533,7 +5714,7 @@ type LookupVolumeResponse_VolumeIdLocation struct {
 
 func (x *LookupVolumeResponse_VolumeIdLocation) Reset() {
 	*x = LookupVolumeResponse_VolumeIdLocation{}
-	mi := &file_master_proto_msgTypes[83]
+	mi := &file_master_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5545,7 +5726,7 @@ func (x *LookupVolumeResponse_VolumeIdLocation) String() string {
 func (*LookupVolumeResponse_VolumeIdLocation) ProtoMessage() {}
 
 func (x *LookupVolumeResponse_VolumeIdLocation) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[83]
+	mi := &file_master_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5606,7 +5787,7 @@ type LookupEcVolumeResponse_EcShardIdLocation struct {
 
 func (x *LookupEcVolumeResponse_EcShardIdLocation) Reset() {
 	*x = LookupEcVolumeResponse_EcShardIdLocation{}
-	mi := &file_master_proto_msgTypes[91]
+	mi := &file_master_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5618,7 +5799,7 @@ func (x *LookupEcVolumeResponse_EcShardIdLocation) String() string {
 func (*LookupEcVolumeResponse_EcShardIdLocation) ProtoMessage() {}
 
 func (x *LookupEcVolumeResponse_EcShardIdLocation) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[91]
+	mi := &file_master_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5664,7 +5845,7 @@ type ListClusterNodesResponse_ClusterNode struct {
 
 func (x *ListClusterNodesResponse_ClusterNode) Reset() {
 	*x = ListClusterNodesResponse_ClusterNode{}
-	mi := &file_master_proto_msgTypes[92]
+	mi := &file_master_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5676,7 +5857,7 @@ func (x *ListClusterNodesResponse_ClusterNode) String() string {
 func (*ListClusterNodesResponse_ClusterNode) ProtoMessage() {}
 
 func (x *ListClusterNodesResponse_ClusterNode) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[92]
+	mi := &file_master_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5760,7 +5941,7 @@ type RaftListClusterServersResponse_ClusterServers struct {
 
 func (x *RaftListClusterServersResponse_ClusterServers) Reset() {
 	*x = RaftListClusterServersResponse_ClusterServers{}
-	mi := &file_master_proto_msgTypes[93]
+	mi := &file_master_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5772,7 +5953,7 @@ func (x *RaftListClusterServersResponse_ClusterServers) String() string {
 func (*RaftListClusterServersResponse_ClusterServers) ProtoMessage() {}
 
 func (x *RaftListClusterServersResponse_ClusterServers) ProtoReflect() protoreflect.Message {
-	mi := &file_master_proto_msgTypes[93]
+	mi := &file_master_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6339,9 +6520,21 @@ const file_master_proto_rawDesc = "" +
 	"\x18LookupBucketShardRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +
-	"\abuckets\x18\x02 \x03(\tR\abuckets\"K\n" +
+	"\abuckets\x18\x02 \x03(\tR\abuckets\"\xe4\x01\n" +
 	"\x19LookupBucketShardResponse\x12.\n" +
-	"\x06shards\x18\x01 \x03(\v2\x16.master_pb.BucketShardR\x06shards\"\x95\x01\n" +
+	"\x06shards\x18\x01 \x03(\v2\x16.master_pb.BucketShardR\x06shards\x12W\n" +
+	"\vassignments\x18\x02 \x03(\v25.master_pb.LookupBucketShardResponse.AssignmentsEntryR\vassignments\x1a>\n" +
+	"\x10AssignmentsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"u\n" +
+	"\x1aSetBucketAssignmentRequest\x12\x1f\n" +
+	"\vfiler_group\x18\x01 \x01(\tR\n" +
+	"filerGroup\x12\x16\n" +
+	"\x06bucket\x18\x02 \x01(\tR\x06bucket\x12\x1e\n" +
+	"\n" +
+	"assignment\x18\x03 \x01(\tR\n" +
+	"assignment\"\x1d\n" +
+	"\x1bSetBucketAssignmentResponse\"\x95\x01\n" +
 	"\x18UpdateBucketShardRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12,\n" +
@@ -6350,20 +6543,32 @@ const file_master_proto_rawDesc = "" +
 	"\x05force\x18\x04 \x01(\bR\x05force\"e\n" +
 	"\x19UpdateBucketShardResponse\x12,\n" +
 	"\x05shard\x18\x01 \x01(\v2\x16.master_pb.BucketShardR\x05shard\x12\x1a\n" +
-	"\bconflict\x18\x02 \x01(\bR\bconflict\"\xc1\x01\n" +
+	"\bconflict\x18\x02 \x01(\bR\bconflict\"\xf3\x02\n" +
 	"\x18LeaseBucketShardsRequest\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x14\n" +
 	"\x05filer\x18\x02 \x01(\tR\x05filer\x12#\n" +
 	"\rtable_version\x18\x03 \x01(\x04R\ftableVersion\x12!\n" +
 	"\fbusy_buckets\x18\x04 \x03(\tR\vbusyBuckets\x12&\n" +
-	"\x0fhas_bucket_logs\x18\x05 \x01(\bR\rhasBucketLogs\"\xd5\x01\n" +
+	"\x0fhas_bucket_logs\x18\x05 \x01(\bR\rhasBucketLogs\x12D\n" +
+	"\x05loads\x18\x06 \x03(\v2..master_pb.LeaseBucketShardsRequest.LoadsEntryR\x05loads\x12\x19\n" +
+	"\bloads_ms\x18\a \x01(\x03R\aloadsMs\x1aO\n" +
+	"\n" +
+	"LoadsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12+\n" +
+	"\x05value\x18\x02 \x01(\v2\x15.master_pb.BucketLoadR\x05value:\x028\x01\">\n" +
+	"\n" +
+	"BucketLoad\x12\x1a\n" +
+	"\brequests\x18\x01 \x01(\x04R\brequests\x12\x14\n" +
+	"\x05bytes\x18\x02 \x01(\x04R\x05bytes\"\xf6\x01\n" +
 	"\x19LeaseBucketShardsResponse\x12\x19\n" +
 	"\blease_ms\x18\x01 \x01(\x03R\aleaseMs\x12#\n" +
 	"\rtable_version\x18\x02 \x01(\x04R\ftableVersion\x12.\n" +
 	"\x06shards\x18\x03 \x03(\v2\x16.master_pb.BucketShardR\x06shards\x12#\n" +
 	"\rlapsed_owners\x18\x04 \x03(\tR\flapsedOwners\x12#\n" +
-	"\rready_buckets\x18\x05 \x03(\tR\freadyBuckets2\xfc\x15\n" +
+	"\rready_buckets\x18\x05 \x03(\tR\freadyBuckets\x12\x1f\n" +
+	"\vwants_loads\x18\x06 \x01(\bR\n" +
+	"wantsLoads2\xe4\x16\n" +
 	"\aSeaweed\x12I\n" +
 	"\rSendHeartbeat\x12\x14.master_pb.Heartbeat\x1a\x1c.master_pb.HeartbeatResponse\"\x00(\x010\x01\x12X\n" +
 	"\rKeepConnected\x12\x1f.master_pb.KeepConnectedRequest\x1a .master_pb.KeepConnectedResponse\"\x00(\x010\x01\x12Q\n" +
@@ -6398,7 +6603,8 @@ const file_master_proto_rawDesc = "" +
 	"\x14CollectionStatistics\x12&.master_pb.CollectionStatisticsRequest\x1a'.master_pb.CollectionStatisticsResponse\"\x00\x12`\n" +
 	"\x11LookupBucketShard\x12#.master_pb.LookupBucketShardRequest\x1a$.master_pb.LookupBucketShardResponse\"\x00\x12`\n" +
 	"\x11UpdateBucketShard\x12#.master_pb.UpdateBucketShardRequest\x1a$.master_pb.UpdateBucketShardResponse\"\x00\x12`\n" +
-	"\x11LeaseBucketShards\x12#.master_pb.LeaseBucketShardsRequest\x1a$.master_pb.LeaseBucketShardsResponse\"\x00B2Z0github.com/seaweedfs/seaweedfs/weed/pb/master_pbb\x06proto3"
+	"\x11LeaseBucketShards\x12#.master_pb.LeaseBucketShardsRequest\x1a$.master_pb.LeaseBucketShardsResponse\"\x00\x12f\n" +
+	"\x13SetBucketAssignment\x12%.master_pb.SetBucketAssignmentRequest\x1a&.master_pb.SetBucketAssignmentResponse\"\x00B2Z0github.com/seaweedfs/seaweedfs/weed/pb/master_pbb\x06proto3"
 
 var (
 	file_master_proto_rawDescOnce sync.Once
@@ -6412,7 +6618,7 @@ func file_master_proto_rawDescGZIP() []byte {
 	return file_master_proto_rawDescData
 }
 
-var file_master_proto_msgTypes = make([]protoimpl.MessageInfo, 94)
+var file_master_proto_msgTypes = make([]protoimpl.MessageInfo, 99)
 var file_master_proto_goTypes = []any{
 	(*DiskTag)(nil),                               // 0: master_pb.DiskTag
 	(*Heartbeat)(nil),                             // 1: master_pb.Heartbeat
@@ -6488,27 +6694,32 @@ var file_master_proto_goTypes = []any{
 	(*BucketShard)(nil),                           // 71: master_pb.BucketShard
 	(*LookupBucketShardRequest)(nil),              // 72: master_pb.LookupBucketShardRequest
 	(*LookupBucketShardResponse)(nil),             // 73: master_pb.LookupBucketShardResponse
-	(*UpdateBucketShardRequest)(nil),              // 74: master_pb.UpdateBucketShardRequest
-	(*UpdateBucketShardResponse)(nil),             // 75: master_pb.UpdateBucketShardResponse
-	(*LeaseBucketShardsRequest)(nil),              // 76: master_pb.LeaseBucketShardsRequest
-	(*LeaseBucketShardsResponse)(nil),             // 77: master_pb.LeaseBucketShardsResponse
-	nil,                                           // 78: master_pb.Heartbeat.MaxVolumeCountsEntry
-	nil,                                           // 79: master_pb.Heartbeat.DiskTotalBytesEntry
-	nil,                                           // 80: master_pb.Heartbeat.DiskFreeBytesEntry
-	nil,                                           // 81: master_pb.StorageBackend.PropertiesEntry
-	(*SuperBlockExtra_ErasureCoding)(nil),         // 82: master_pb.SuperBlockExtra.ErasureCoding
-	(*LookupVolumeResponse_VolumeIdLocation)(nil), // 83: master_pb.LookupVolumeResponse.VolumeIdLocation
-	nil, // 84: master_pb.DiskInfo.MaxVolumeCountByDiskEntry
-	nil, // 85: master_pb.DiskInfo.DiskTotalBytesByDiskEntry
-	nil, // 86: master_pb.DiskInfo.DiskFreeBytesByDiskEntry
-	nil, // 87: master_pb.DataNodeInfo.DiskInfosEntry
-	nil, // 88: master_pb.RackInfo.DiskInfosEntry
-	nil, // 89: master_pb.DataCenterInfo.DiskInfosEntry
-	nil, // 90: master_pb.TopologyInfo.DiskInfosEntry
-	(*LookupEcVolumeResponse_EcShardIdLocation)(nil),      // 91: master_pb.LookupEcVolumeResponse.EcShardIdLocation
-	(*ListClusterNodesResponse_ClusterNode)(nil),          // 92: master_pb.ListClusterNodesResponse.ClusterNode
-	(*RaftListClusterServersResponse_ClusterServers)(nil), // 93: master_pb.RaftListClusterServersResponse.ClusterServers
-	(*volume_server_pb.VolumeServerState)(nil),            // 94: volume_server_pb.VolumeServerState
+	(*SetBucketAssignmentRequest)(nil),            // 74: master_pb.SetBucketAssignmentRequest
+	(*SetBucketAssignmentResponse)(nil),           // 75: master_pb.SetBucketAssignmentResponse
+	(*UpdateBucketShardRequest)(nil),              // 76: master_pb.UpdateBucketShardRequest
+	(*UpdateBucketShardResponse)(nil),             // 77: master_pb.UpdateBucketShardResponse
+	(*LeaseBucketShardsRequest)(nil),              // 78: master_pb.LeaseBucketShardsRequest
+	(*BucketLoad)(nil),                            // 79: master_pb.BucketLoad
+	(*LeaseBucketShardsResponse)(nil),             // 80: master_pb.LeaseBucketShardsResponse
+	nil,                                           // 81: master_pb.Heartbeat.MaxVolumeCountsEntry
+	nil,                                           // 82: master_pb.Heartbeat.DiskTotalBytesEntry
+	nil,                                           // 83: master_pb.Heartbeat.DiskFreeBytesEntry
+	nil,                                           // 84: master_pb.StorageBackend.PropertiesEntry
+	(*SuperBlockExtra_ErasureCoding)(nil),         // 85: master_pb.SuperBlockExtra.ErasureCoding
+	(*LookupVolumeResponse_VolumeIdLocation)(nil), // 86: master_pb.LookupVolumeResponse.VolumeIdLocation
+	nil, // 87: master_pb.DiskInfo.MaxVolumeCountByDiskEntry
+	nil, // 88: master_pb.DiskInfo.DiskTotalBytesByDiskEntry
+	nil, // 89: master_pb.DiskInfo.DiskFreeBytesByDiskEntry
+	nil, // 90: master_pb.DataNodeInfo.DiskInfosEntry
+	nil, // 91: master_pb.RackInfo.DiskInfosEntry
+	nil, // 92: master_pb.DataCenterInfo.DiskInfosEntry
+	nil, // 93: master_pb.TopologyInfo.DiskInfosEntry
+	(*LookupEcVolumeResponse_EcShardIdLocation)(nil),      // 94: master_pb.LookupEcVolumeResponse.EcShardIdLocation
+	(*ListClusterNodesResponse_ClusterNode)(nil),          // 95: master_pb.ListClusterNodesResponse.ClusterNode
+	(*RaftListClusterServersResponse_ClusterServers)(nil), // 96: master_pb.RaftListClusterServersResponse.ClusterServers
+	nil, // 97: master_pb.LookupBucketShardResponse.AssignmentsEntry
+	nil, // 98: master_pb.LeaseBucketShardsRequest.LoadsEntry
+	(*volume_server_pb.VolumeServerState)(nil), // 99: volume_server_pb.VolumeServerState
 }
 var file_master_proto_depIdxs = []int32{
 	3,  // 0: master_pb.Heartbeat.volumes:type_name -> master_pb.VolumeInformationMessage
@@ -6517,120 +6728,125 @@ var file_master_proto_depIdxs = []int32{
 	5,  // 3: master_pb.Heartbeat.ec_shards:type_name -> master_pb.VolumeEcShardInformationMessage
 	5,  // 4: master_pb.Heartbeat.new_ec_shards:type_name -> master_pb.VolumeEcShardInformationMessage
 	5,  // 5: master_pb.Heartbeat.deleted_ec_shards:type_name -> master_pb.VolumeEcShardInformationMessage
-	78, // 6: master_pb.Heartbeat.max_volume_counts:type_name -> master_pb.Heartbeat.MaxVolumeCountsEntry
-	94, // 7: master_pb.Heartbeat.state:type_name -> volume_server_pb.VolumeServerState
+	81, // 6: master_pb.Heartbeat.max_volume_counts:type_name -> master_pb.Heartbeat.MaxVolumeCountsEntry
+	99, // 7: master_pb.Heartbeat.state:type_name -> volume_server_pb.VolumeServerState
 	0,  // 8: master_pb.Heartbeat.disk_tags:type_name -> master_pb.DiskTag
-	79, // 9: master_pb.Heartbeat.disk_total_bytes:type_name -> master_pb.Heartbeat.DiskTotalBytesEntry
-	80, // 10: master_pb.Heartbeat.disk_free_bytes:type_name -> master_pb.Heartbeat.DiskFreeBytesEntry
+	82, // 9: master_pb.Heartbeat.disk_total_bytes:type_name -> master_pb.Heartbeat.DiskTotalBytesEntry
+	83, // 10: master_pb.Heartbeat.disk_free_bytes:type_name -> master_pb.Heartbeat.DiskFreeBytesEntry
 	3,  // 11: master_pb.Heartbeat.changed_volumes:type_name -> master_pb.VolumeInformationMessage
 	6,  // 12: master_pb.HeartbeatResponse.storage_backends:type_name -> master_pb.StorageBackend
-	81, // 13: master_pb.StorageBackend.properties:type_name -> master_pb.StorageBackend.PropertiesEntry
-	82, // 14: master_pb.SuperBlockExtra.erasure_coding:type_name -> master_pb.SuperBlockExtra.ErasureCoding
+	84, // 13: master_pb.StorageBackend.properties:type_name -> master_pb.StorageBackend.PropertiesEntry
+	85, // 14: master_pb.SuperBlockExtra.erasure_coding:type_name -> master_pb.SuperBlockExtra.ErasureCoding
 	10, // 15: master_pb.KeepConnectedResponse.volume_location:type_name -> master_pb.VolumeLocation
 	11, // 16: master_pb.KeepConnectedResponse.cluster_node_update:type_name -> master_pb.ClusterNodeUpdate
 	13, // 17: master_pb.KeepConnectedResponse.lock_ring_update:type_name -> master_pb.LockRingUpdate
-	83, // 18: master_pb.LookupVolumeResponse.volume_id_locations:type_name -> master_pb.LookupVolumeResponse.VolumeIdLocation
+	86, // 18: master_pb.LookupVolumeResponse.volume_id_locations:type_name -> master_pb.LookupVolumeResponse.VolumeIdLocation
 	16, // 19: master_pb.AssignResponse.replicas:type_name -> master_pb.Location
 	16, // 20: master_pb.AssignResponse.location:type_name -> master_pb.Location
 	24, // 21: master_pb.CollectionListResponse.collections:type_name -> master_pb.Collection
 	29, // 22: master_pb.CollectionStatisticsResponse.collections:type_name -> master_pb.CollectionStatistics
 	3,  // 23: master_pb.DiskInfo.volume_infos:type_name -> master_pb.VolumeInformationMessage
 	5,  // 24: master_pb.DiskInfo.ec_shard_infos:type_name -> master_pb.VolumeEcShardInformationMessage
-	84, // 25: master_pb.DiskInfo.max_volume_count_by_disk:type_name -> master_pb.DiskInfo.MaxVolumeCountByDiskEntry
-	85, // 26: master_pb.DiskInfo.disk_total_bytes_by_disk:type_name -> master_pb.DiskInfo.DiskTotalBytesByDiskEntry
-	86, // 27: master_pb.DiskInfo.disk_free_bytes_by_disk:type_name -> master_pb.DiskInfo.DiskFreeBytesByDiskEntry
-	87, // 28: master_pb.DataNodeInfo.diskInfos:type_name -> master_pb.DataNodeInfo.DiskInfosEntry
+	87, // 25: master_pb.DiskInfo.max_volume_count_by_disk:type_name -> master_pb.DiskInfo.MaxVolumeCountByDiskEntry
+	88, // 26: master_pb.DiskInfo.disk_total_bytes_by_disk:type_name -> master_pb.DiskInfo.DiskTotalBytesByDiskEntry
+	89, // 27: master_pb.DiskInfo.disk_free_bytes_by_disk:type_name -> master_pb.DiskInfo.DiskFreeBytesByDiskEntry
+	90, // 28: master_pb.DataNodeInfo.diskInfos:type_name -> master_pb.DataNodeInfo.DiskInfosEntry
 	33, // 29: master_pb.RackInfo.data_node_infos:type_name -> master_pb.DataNodeInfo
-	88, // 30: master_pb.RackInfo.diskInfos:type_name -> master_pb.RackInfo.DiskInfosEntry
+	91, // 30: master_pb.RackInfo.diskInfos:type_name -> master_pb.RackInfo.DiskInfosEntry
 	34, // 31: master_pb.DataCenterInfo.rack_infos:type_name -> master_pb.RackInfo
-	89, // 32: master_pb.DataCenterInfo.diskInfos:type_name -> master_pb.DataCenterInfo.DiskInfosEntry
+	92, // 32: master_pb.DataCenterInfo.diskInfos:type_name -> master_pb.DataCenterInfo.DiskInfosEntry
 	35, // 33: master_pb.TopologyInfo.data_center_infos:type_name -> master_pb.DataCenterInfo
-	90, // 34: master_pb.TopologyInfo.diskInfos:type_name -> master_pb.TopologyInfo.DiskInfosEntry
+	93, // 34: master_pb.TopologyInfo.diskInfos:type_name -> master_pb.TopologyInfo.DiskInfosEntry
 	36, // 35: master_pb.VolumeListResponse.topology_info:type_name -> master_pb.TopologyInfo
 	38, // 36: master_pb.VolumeListStreamResponse.header:type_name -> master_pb.VolumeListResponse
 	3,  // 37: master_pb.VolumeListStreamResponse.volume_infos:type_name -> master_pb.VolumeInformationMessage
 	5,  // 38: master_pb.VolumeListStreamResponse.ec_shard_infos:type_name -> master_pb.VolumeEcShardInformationMessage
-	91, // 39: master_pb.LookupEcVolumeResponse.shard_id_locations:type_name -> master_pb.LookupEcVolumeResponse.EcShardIdLocation
+	94, // 39: master_pb.LookupEcVolumeResponse.shard_id_locations:type_name -> master_pb.LookupEcVolumeResponse.EcShardIdLocation
 	6,  // 40: master_pb.GetMasterConfigurationResponse.storage_backends:type_name -> master_pb.StorageBackend
-	92, // 41: master_pb.ListClusterNodesResponse.cluster_nodes:type_name -> master_pb.ListClusterNodesResponse.ClusterNode
-	93, // 42: master_pb.RaftListClusterServersResponse.cluster_servers:type_name -> master_pb.RaftListClusterServersResponse.ClusterServers
+	95, // 41: master_pb.ListClusterNodesResponse.cluster_nodes:type_name -> master_pb.ListClusterNodesResponse.ClusterNode
+	96, // 42: master_pb.RaftListClusterServersResponse.cluster_servers:type_name -> master_pb.RaftListClusterServersResponse.ClusterServers
 	71, // 43: master_pb.LookupBucketShardResponse.shards:type_name -> master_pb.BucketShard
-	71, // 44: master_pb.UpdateBucketShardRequest.shard:type_name -> master_pb.BucketShard
-	71, // 45: master_pb.UpdateBucketShardResponse.shard:type_name -> master_pb.BucketShard
-	71, // 46: master_pb.LeaseBucketShardsResponse.shards:type_name -> master_pb.BucketShard
-	16, // 47: master_pb.LookupVolumeResponse.VolumeIdLocation.locations:type_name -> master_pb.Location
-	32, // 48: master_pb.DataNodeInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
-	32, // 49: master_pb.RackInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
-	32, // 50: master_pb.DataCenterInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
-	32, // 51: master_pb.TopologyInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
-	16, // 52: master_pb.LookupEcVolumeResponse.EcShardIdLocation.locations:type_name -> master_pb.Location
-	1,  // 53: master_pb.Seaweed.SendHeartbeat:input_type -> master_pb.Heartbeat
-	9,  // 54: master_pb.Seaweed.KeepConnected:input_type -> master_pb.KeepConnectedRequest
-	14, // 55: master_pb.Seaweed.LookupVolume:input_type -> master_pb.LookupVolumeRequest
-	17, // 56: master_pb.Seaweed.Assign:input_type -> master_pb.AssignRequest
-	17, // 57: master_pb.Seaweed.StreamAssign:input_type -> master_pb.AssignRequest
-	22, // 58: master_pb.Seaweed.Statistics:input_type -> master_pb.StatisticsRequest
-	25, // 59: master_pb.Seaweed.CollectionList:input_type -> master_pb.CollectionListRequest
-	30, // 60: master_pb.Seaweed.CollectionDelete:input_type -> master_pb.CollectionDeleteRequest
-	37, // 61: master_pb.Seaweed.VolumeList:input_type -> master_pb.VolumeListRequest
-	37, // 62: master_pb.Seaweed.VolumeListStream:input_type -> master_pb.VolumeListRequest
-	40, // 63: master_pb.Seaweed.LookupEcVolume:input_type -> master_pb.LookupEcVolumeRequest
-	42, // 64: master_pb.Seaweed.VacuumVolume:input_type -> master_pb.VacuumVolumeRequest
-	44, // 65: master_pb.Seaweed.DisableVacuum:input_type -> master_pb.DisableVacuumRequest
-	46, // 66: master_pb.Seaweed.EnableVacuum:input_type -> master_pb.EnableVacuumRequest
-	48, // 67: master_pb.Seaweed.VolumeMarkReadonly:input_type -> master_pb.VolumeMarkReadonlyRequest
-	50, // 68: master_pb.Seaweed.GetMasterConfiguration:input_type -> master_pb.GetMasterConfigurationRequest
-	52, // 69: master_pb.Seaweed.ListClusterNodes:input_type -> master_pb.ListClusterNodesRequest
-	54, // 70: master_pb.Seaweed.LeaseAdminToken:input_type -> master_pb.LeaseAdminTokenRequest
-	56, // 71: master_pb.Seaweed.ReleaseAdminToken:input_type -> master_pb.ReleaseAdminTokenRequest
-	58, // 72: master_pb.Seaweed.GetAdminLockStatus:input_type -> master_pb.GetAdminLockStatusRequest
-	60, // 73: master_pb.Seaweed.Ping:input_type -> master_pb.PingRequest
-	66, // 74: master_pb.Seaweed.RaftListClusterServers:input_type -> master_pb.RaftListClusterServersRequest
-	62, // 75: master_pb.Seaweed.RaftAddServer:input_type -> master_pb.RaftAddServerRequest
-	64, // 76: master_pb.Seaweed.RaftRemoveServer:input_type -> master_pb.RaftRemoveServerRequest
-	68, // 77: master_pb.Seaweed.RaftLeadershipTransfer:input_type -> master_pb.RaftLeadershipTransferRequest
-	19, // 78: master_pb.Seaweed.ResumeVolumeGrowth:input_type -> master_pb.ResumeVolumeGrowthRequest
-	18, // 79: master_pb.Seaweed.VolumeGrow:input_type -> master_pb.VolumeGrowRequest
-	27, // 80: master_pb.Seaweed.CollectionStatistics:input_type -> master_pb.CollectionStatisticsRequest
-	72, // 81: master_pb.Seaweed.LookupBucketShard:input_type -> master_pb.LookupBucketShardRequest
-	74, // 82: master_pb.Seaweed.UpdateBucketShard:input_type -> master_pb.UpdateBucketShardRequest
-	76, // 83: master_pb.Seaweed.LeaseBucketShards:input_type -> master_pb.LeaseBucketShardsRequest
-	2,  // 84: master_pb.Seaweed.SendHeartbeat:output_type -> master_pb.HeartbeatResponse
-	12, // 85: master_pb.Seaweed.KeepConnected:output_type -> master_pb.KeepConnectedResponse
-	15, // 86: master_pb.Seaweed.LookupVolume:output_type -> master_pb.LookupVolumeResponse
-	21, // 87: master_pb.Seaweed.Assign:output_type -> master_pb.AssignResponse
-	21, // 88: master_pb.Seaweed.StreamAssign:output_type -> master_pb.AssignResponse
-	23, // 89: master_pb.Seaweed.Statistics:output_type -> master_pb.StatisticsResponse
-	26, // 90: master_pb.Seaweed.CollectionList:output_type -> master_pb.CollectionListResponse
-	31, // 91: master_pb.Seaweed.CollectionDelete:output_type -> master_pb.CollectionDeleteResponse
-	38, // 92: master_pb.Seaweed.VolumeList:output_type -> master_pb.VolumeListResponse
-	39, // 93: master_pb.Seaweed.VolumeListStream:output_type -> master_pb.VolumeListStreamResponse
-	41, // 94: master_pb.Seaweed.LookupEcVolume:output_type -> master_pb.LookupEcVolumeResponse
-	43, // 95: master_pb.Seaweed.VacuumVolume:output_type -> master_pb.VacuumVolumeResponse
-	45, // 96: master_pb.Seaweed.DisableVacuum:output_type -> master_pb.DisableVacuumResponse
-	47, // 97: master_pb.Seaweed.EnableVacuum:output_type -> master_pb.EnableVacuumResponse
-	49, // 98: master_pb.Seaweed.VolumeMarkReadonly:output_type -> master_pb.VolumeMarkReadonlyResponse
-	51, // 99: master_pb.Seaweed.GetMasterConfiguration:output_type -> master_pb.GetMasterConfigurationResponse
-	53, // 100: master_pb.Seaweed.ListClusterNodes:output_type -> master_pb.ListClusterNodesResponse
-	55, // 101: master_pb.Seaweed.LeaseAdminToken:output_type -> master_pb.LeaseAdminTokenResponse
-	57, // 102: master_pb.Seaweed.ReleaseAdminToken:output_type -> master_pb.ReleaseAdminTokenResponse
-	59, // 103: master_pb.Seaweed.GetAdminLockStatus:output_type -> master_pb.GetAdminLockStatusResponse
-	61, // 104: master_pb.Seaweed.Ping:output_type -> master_pb.PingResponse
-	67, // 105: master_pb.Seaweed.RaftListClusterServers:output_type -> master_pb.RaftListClusterServersResponse
-	63, // 106: master_pb.Seaweed.RaftAddServer:output_type -> master_pb.RaftAddServerResponse
-	65, // 107: master_pb.Seaweed.RaftRemoveServer:output_type -> master_pb.RaftRemoveServerResponse
-	69, // 108: master_pb.Seaweed.RaftLeadershipTransfer:output_type -> master_pb.RaftLeadershipTransferResponse
-	20, // 109: master_pb.Seaweed.ResumeVolumeGrowth:output_type -> master_pb.ResumeVolumeGrowthResponse
-	70, // 110: master_pb.Seaweed.VolumeGrow:output_type -> master_pb.VolumeGrowResponse
-	28, // 111: master_pb.Seaweed.CollectionStatistics:output_type -> master_pb.CollectionStatisticsResponse
-	73, // 112: master_pb.Seaweed.LookupBucketShard:output_type -> master_pb.LookupBucketShardResponse
-	75, // 113: master_pb.Seaweed.UpdateBucketShard:output_type -> master_pb.UpdateBucketShardResponse
-	77, // 114: master_pb.Seaweed.LeaseBucketShards:output_type -> master_pb.LeaseBucketShardsResponse
-	84, // [84:115] is the sub-list for method output_type
-	53, // [53:84] is the sub-list for method input_type
-	53, // [53:53] is the sub-list for extension type_name
-	53, // [53:53] is the sub-list for extension extendee
-	0,  // [0:53] is the sub-list for field type_name
+	97, // 44: master_pb.LookupBucketShardResponse.assignments:type_name -> master_pb.LookupBucketShardResponse.AssignmentsEntry
+	71, // 45: master_pb.UpdateBucketShardRequest.shard:type_name -> master_pb.BucketShard
+	71, // 46: master_pb.UpdateBucketShardResponse.shard:type_name -> master_pb.BucketShard
+	98, // 47: master_pb.LeaseBucketShardsRequest.loads:type_name -> master_pb.LeaseBucketShardsRequest.LoadsEntry
+	71, // 48: master_pb.LeaseBucketShardsResponse.shards:type_name -> master_pb.BucketShard
+	16, // 49: master_pb.LookupVolumeResponse.VolumeIdLocation.locations:type_name -> master_pb.Location
+	32, // 50: master_pb.DataNodeInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
+	32, // 51: master_pb.RackInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
+	32, // 52: master_pb.DataCenterInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
+	32, // 53: master_pb.TopologyInfo.DiskInfosEntry.value:type_name -> master_pb.DiskInfo
+	16, // 54: master_pb.LookupEcVolumeResponse.EcShardIdLocation.locations:type_name -> master_pb.Location
+	79, // 55: master_pb.LeaseBucketShardsRequest.LoadsEntry.value:type_name -> master_pb.BucketLoad
+	1,  // 56: master_pb.Seaweed.SendHeartbeat:input_type -> master_pb.Heartbeat
+	9,  // 57: master_pb.Seaweed.KeepConnected:input_type -> master_pb.KeepConnectedRequest
+	14, // 58: master_pb.Seaweed.LookupVolume:input_type -> master_pb.LookupVolumeRequest
+	17, // 59: master_pb.Seaweed.Assign:input_type -> master_pb.AssignRequest
+	17, // 60: master_pb.Seaweed.StreamAssign:input_type -> master_pb.AssignRequest
+	22, // 61: master_pb.Seaweed.Statistics:input_type -> master_pb.StatisticsRequest
+	25, // 62: master_pb.Seaweed.CollectionList:input_type -> master_pb.CollectionListRequest
+	30, // 63: master_pb.Seaweed.CollectionDelete:input_type -> master_pb.CollectionDeleteRequest
+	37, // 64: master_pb.Seaweed.VolumeList:input_type -> master_pb.VolumeListRequest
+	37, // 65: master_pb.Seaweed.VolumeListStream:input_type -> master_pb.VolumeListRequest
+	40, // 66: master_pb.Seaweed.LookupEcVolume:input_type -> master_pb.LookupEcVolumeRequest
+	42, // 67: master_pb.Seaweed.VacuumVolume:input_type -> master_pb.VacuumVolumeRequest
+	44, // 68: master_pb.Seaweed.DisableVacuum:input_type -> master_pb.DisableVacuumRequest
+	46, // 69: master_pb.Seaweed.EnableVacuum:input_type -> master_pb.EnableVacuumRequest
+	48, // 70: master_pb.Seaweed.VolumeMarkReadonly:input_type -> master_pb.VolumeMarkReadonlyRequest
+	50, // 71: master_pb.Seaweed.GetMasterConfiguration:input_type -> master_pb.GetMasterConfigurationRequest
+	52, // 72: master_pb.Seaweed.ListClusterNodes:input_type -> master_pb.ListClusterNodesRequest
+	54, // 73: master_pb.Seaweed.LeaseAdminToken:input_type -> master_pb.LeaseAdminTokenRequest
+	56, // 74: master_pb.Seaweed.ReleaseAdminToken:input_type -> master_pb.ReleaseAdminTokenRequest
+	58, // 75: master_pb.Seaweed.GetAdminLockStatus:input_type -> master_pb.GetAdminLockStatusRequest
+	60, // 76: master_pb.Seaweed.Ping:input_type -> master_pb.PingRequest
+	66, // 77: master_pb.Seaweed.RaftListClusterServers:input_type -> master_pb.RaftListClusterServersRequest
+	62, // 78: master_pb.Seaweed.RaftAddServer:input_type -> master_pb.RaftAddServerRequest
+	64, // 79: master_pb.Seaweed.RaftRemoveServer:input_type -> master_pb.RaftRemoveServerRequest
+	68, // 80: master_pb.Seaweed.RaftLeadershipTransfer:input_type -> master_pb.RaftLeadershipTransferRequest
+	19, // 81: master_pb.Seaweed.ResumeVolumeGrowth:input_type -> master_pb.ResumeVolumeGrowthRequest
+	18, // 82: master_pb.Seaweed.VolumeGrow:input_type -> master_pb.VolumeGrowRequest
+	27, // 83: master_pb.Seaweed.CollectionStatistics:input_type -> master_pb.CollectionStatisticsRequest
+	72, // 84: master_pb.Seaweed.LookupBucketShard:input_type -> master_pb.LookupBucketShardRequest
+	76, // 85: master_pb.Seaweed.UpdateBucketShard:input_type -> master_pb.UpdateBucketShardRequest
+	78, // 86: master_pb.Seaweed.LeaseBucketShards:input_type -> master_pb.LeaseBucketShardsRequest
+	74, // 87: master_pb.Seaweed.SetBucketAssignment:input_type -> master_pb.SetBucketAssignmentRequest
+	2,  // 88: master_pb.Seaweed.SendHeartbeat:output_type -> master_pb.HeartbeatResponse
+	12, // 89: master_pb.Seaweed.KeepConnected:output_type -> master_pb.KeepConnectedResponse
+	15, // 90: master_pb.Seaweed.LookupVolume:output_type -> master_pb.LookupVolumeResponse
+	21, // 91: master_pb.Seaweed.Assign:output_type -> master_pb.AssignResponse
+	21, // 92: master_pb.Seaweed.StreamAssign:output_type -> master_pb.AssignResponse
+	23, // 93: master_pb.Seaweed.Statistics:output_type -> master_pb.StatisticsResponse
+	26, // 94: master_pb.Seaweed.CollectionList:output_type -> master_pb.CollectionListResponse
+	31, // 95: master_pb.Seaweed.CollectionDelete:output_type -> master_pb.CollectionDeleteResponse
+	38, // 96: master_pb.Seaweed.VolumeList:output_type -> master_pb.VolumeListResponse
+	39, // 97: master_pb.Seaweed.VolumeListStream:output_type -> master_pb.VolumeListStreamResponse
+	41, // 98: master_pb.Seaweed.LookupEcVolume:output_type -> master_pb.LookupEcVolumeResponse
+	43, // 99: master_pb.Seaweed.VacuumVolume:output_type -> master_pb.VacuumVolumeResponse
+	45, // 100: master_pb.Seaweed.DisableVacuum:output_type -> master_pb.DisableVacuumResponse
+	47, // 101: master_pb.Seaweed.EnableVacuum:output_type -> master_pb.EnableVacuumResponse
+	49, // 102: master_pb.Seaweed.VolumeMarkReadonly:output_type -> master_pb.VolumeMarkReadonlyResponse
+	51, // 103: master_pb.Seaweed.GetMasterConfiguration:output_type -> master_pb.GetMasterConfigurationResponse
+	53, // 104: master_pb.Seaweed.ListClusterNodes:output_type -> master_pb.ListClusterNodesResponse
+	55, // 105: master_pb.Seaweed.LeaseAdminToken:output_type -> master_pb.LeaseAdminTokenResponse
+	57, // 106: master_pb.Seaweed.ReleaseAdminToken:output_type -> master_pb.ReleaseAdminTokenResponse
+	59, // 107: master_pb.Seaweed.GetAdminLockStatus:output_type -> master_pb.GetAdminLockStatusResponse
+	61, // 108: master_pb.Seaweed.Ping:output_type -> master_pb.PingResponse
+	67, // 109: master_pb.Seaweed.RaftListClusterServers:output_type -> master_pb.RaftListClusterServersResponse
+	63, // 110: master_pb.Seaweed.RaftAddServer:output_type -> master_pb.RaftAddServerResponse
+	65, // 111: master_pb.Seaweed.RaftRemoveServer:output_type -> master_pb.RaftRemoveServerResponse
+	69, // 112: master_pb.Seaweed.RaftLeadershipTransfer:output_type -> master_pb.RaftLeadershipTransferResponse
+	20, // 113: master_pb.Seaweed.ResumeVolumeGrowth:output_type -> master_pb.ResumeVolumeGrowthResponse
+	70, // 114: master_pb.Seaweed.VolumeGrow:output_type -> master_pb.VolumeGrowResponse
+	28, // 115: master_pb.Seaweed.CollectionStatistics:output_type -> master_pb.CollectionStatisticsResponse
+	73, // 116: master_pb.Seaweed.LookupBucketShard:output_type -> master_pb.LookupBucketShardResponse
+	77, // 117: master_pb.Seaweed.UpdateBucketShard:output_type -> master_pb.UpdateBucketShardResponse
+	80, // 118: master_pb.Seaweed.LeaseBucketShards:output_type -> master_pb.LeaseBucketShardsResponse
+	75, // 119: master_pb.Seaweed.SetBucketAssignment:output_type -> master_pb.SetBucketAssignmentResponse
+	88, // [88:120] is the sub-list for method output_type
+	56, // [56:88] is the sub-list for method input_type
+	56, // [56:56] is the sub-list for extension type_name
+	56, // [56:56] is the sub-list for extension extendee
+	0,  // [0:56] is the sub-list for field type_name
 }
 
 func init() { file_master_proto_init() }
@@ -6646,7 +6862,7 @@ func file_master_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_master_proto_rawDesc), len(file_master_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   94,
+			NumMessages:   99,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

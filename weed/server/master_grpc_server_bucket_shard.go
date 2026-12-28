@@ -125,7 +125,10 @@ func (ms *MasterServer) LookupBucketShard(ctx context.Context, req *master_pb.Lo
 	if _, err := ms.leadBucketShards(); err != nil {
 		return nil, err
 	}
-	resp := &master_pb.LookupBucketShardResponse{}
+	resp := &master_pb.LookupBucketShardResponse{Assignments: ms.Topo.BucketShards.Assignments(req.FilerGroup)}
+	if len(req.Buckets) > 0 {
+		maps.DeleteFunc(resp.Assignments, func(bucket, _ string) bool { return bucket != "" && !slices.Contains(req.Buckets, bucket) })
+	}
 	if len(req.Buckets) == 0 {
 		for _, s := range ms.Topo.BucketShards.Group(req.FilerGroup) {
 			resp.Shards = append(resp.Shards, toBucketShardPb(s))
@@ -143,16 +146,26 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
 		return nil, err
 	}
+	return ms.updateBucketShard(ctx, req)
+}
+
+// changeBucketShards has bucketLeases.change held.
+func (ms *MasterServer) changeBucketShards(ctx context.Context) (term uint64, err error) {
+	term, err = ms.leadBucketShards()
+	if err == nil && ms.Topo.BucketShards.Version() == 0 {
+		if err = ms.checkMastersKeepBucketShards(ctx); err != nil {
+			err = status.Error(codes.FailedPrecondition, err.Error())
+		}
+	}
+	return term, err
+}
+
+func (ms *MasterServer) updateBucketShard(ctx context.Context, req *master_pb.UpdateBucketShardRequest) (*master_pb.UpdateBucketShardResponse, error) {
 	ms.bucketLeases.change.Lock()
 	defer ms.bucketLeases.change.Unlock()
-	term, err := ms.leadBucketShards()
+	term, err := ms.changeBucketShards(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if ms.Topo.BucketShards.Version() == 0 {
-		if err := ms.checkMastersKeepBucketShards(ctx); err != nil {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
 	}
 
 	next := topology.BucketShard{
@@ -335,6 +348,8 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
 	ms.bucketLeases.heard(req)
+	resp.WantsLoads = slices.Contains(ms.Topo.BucketShards.AutoGroups(), req.FilerGroup)
+	ms.bucketLoads.report(req, time.Now())
 	// the version is read first: shards of a later one are sent again
 	version := ms.Topo.BucketShards.Version()
 	shards, owners := ms.Topo.BucketShards.Group(req.FilerGroup), make(map[string]bool)

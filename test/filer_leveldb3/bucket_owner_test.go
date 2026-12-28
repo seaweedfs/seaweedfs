@@ -389,6 +389,81 @@ func TestFilersRestartInTurn(t *testing.T) {
 	}
 }
 
+// The master gives owners to buckets that are used, once it is told to, and
+// takes them back only from a bucket that is deleted.
+func TestMasterAssignsOwners(t *testing.T) {
+	ctx := context.Background()
+	c := startFilers(t, "leveldb3", 3)
+	const buckets = 6
+	name := func(i int) string { return fmt.Sprintf("auto%d", i) }
+	for i := range buckets {
+		_, err := c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(name(i))})
+		require.NoError(t, err)
+	}
+	require.Empty(t, c.shell("s3.bucket.filer"))
+	c.shell("s3.bucket.filer -assign=auto\ns3.bucket.filer -bucket=" + name(0) + " -assign=never")
+	require.Contains(t, c.shell("s3.bucket.filer"), "assign by default: auto\nassign "+name(0)+": never")
+
+	stop, writing := make(chan struct{}), make(chan int)
+	go func() {
+		count := 0
+		defer func() { writing <- count }()
+		for ; ; count++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			path := fmt.Sprintf("/buckets/%s/%d", name(count%buckets), count)
+			// inline, as each bucket would take volumes of its own
+			_, err := filer_pb.NewSeaweedFilerClient(c.filers[count/buckets%3].conn).CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/buckets/" + name(count%buckets),
+				Entry: &filer_pb.Entry{Name: fmt.Sprint(count), Content: []byte(path), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}}})
+			if err != nil {
+				t.Errorf("write %s: %v", path, err)
+				return
+			}
+			if _, err := http.Get("http://" + c.filers[0].address + "/buckets/no-such-bucket/x"); err != nil {
+				t.Errorf("read: %v", err)
+				return
+			}
+		}
+	}()
+	owned := func() map[string]int {
+		owners := make(map[string]int)
+		for _, line := range strings.Split(c.shell("s3.bucket.filer"), "\n") {
+			if bucket, rest, found := strings.Cut(line, " owner:"); found && !strings.Contains(rest, "starting") {
+				require.NotEqual(t, name(0), bucket)
+				require.NotEqual(t, "no-such-bucket", bucket)
+				require.NotEqual(t, ".system", bucket)
+				owners[strings.Fields(rest)[0]]++
+			}
+		}
+		return owners
+	}
+	sum := func(owners map[string]int) (all int) {
+		for _, n := range owners {
+			all += n
+		}
+		return all
+	}
+	require.Eventually(t, func() bool { return sum(owned()) == buckets-1 }, 2*time.Minute, time.Second)
+	require.Len(t, owned(), 3, "every filer has some")
+	time.Sleep(time.Second)
+	close(stop)
+	written := <-writing
+	require.False(t, t.Failed())
+	for _, n := range c.filers {
+		for count := range written {
+			path := fmt.Sprintf("/buckets/%s/%d", name(count%buckets), count)
+			require.Eventually(t, func() bool { _, err := c.only(n).lookup(path); return err == nil }, 5*time.Second, 20*time.Millisecond, "%s at %s", path, n.name)
+		}
+	}
+
+	require.NoError(t, c.remove("/buckets/"+name(1)))
+	require.Eventually(t, func() bool { return !strings.Contains(c.shell("s3.bucket.filer"), name(1)) }, 100*time.Second, time.Second)
+	require.Equal(t, buckets-2, sum(owned()))
+}
+
 // Two groups have a bucket of the same name, and owners of their own.
 func TestBucketOwnersOfFilerGroups(t *testing.T) {
 	c := startFilers(t, "leveldb3", 4, "east", "east", "west", "west")

@@ -71,6 +71,8 @@ service Seaweed {
   }
   rpc LeaseBucketShards (LeaseBucketShardsRequest) returns (LeaseBucketShardsResponse) {
   }
+  rpc SetBucketAssignment (SetBucketAssignmentRequest) returns (SetBucketAssignmentResponse) {
+  }
 }
 
 //////////////////////////////////////////////////
@@ -708,6 +710,16 @@ message LookupBucketShardRequest {
 }
 message LookupBucketShardResponse {
   repeated BucketShard shards = 1; // a bucket without an owner is left out
+  map<string, string> assignments = 2; // of the buckets asked for, "" for the group
+}
+
+// SetBucketAssignment lets the master choose the owner of a bucket, or not.
+message SetBucketAssignmentRequest {
+  string filer_group = 1;
+  string bucket = 2; // empty for all buckets that have no assignment of their own
+  string assignment = 3; // "auto" or "never", empty to remove it. Without any it is never.
+}
+message SetBucketAssignmentResponse {
 }
 
 message UpdateBucketShardRequest {
@@ -733,6 +745,12 @@ message LeaseBucketShardsRequest {
   uint64 table_version = 3; // of the shards the filer knows
   repeated string busy_buckets = 4; // that start, while requests from before run
   bool has_bucket_logs = 5; // the store can have copies of buckets
+  map<string, BucketLoad> loads = 6; // of the buckets this filer served, over loads_ms
+  int64 loads_ms = 7; // 0 for no report
+}
+message BucketLoad {
+  uint64 requests = 1;
+  uint64 bytes = 2; // of the metadata
 }
 message LeaseBucketShardsResponse {
   int64 lease_ms = 1; // counted from before the request was sent
@@ -740,4 +758,5 @@ message LeaseBucketShardsResponse {
   repeated BucketShard shards = 3; // all of the group, when table_version changed
   repeated string lapsed_owners = 4; // of the group, whose lease has run out
   repeated string ready_buckets = 5; // of this filer, that start, and that no filer serves any more
+  bool wants_loads = 6; // the master chooses owners in this group
 }

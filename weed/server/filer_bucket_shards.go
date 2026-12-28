@@ -46,6 +46,12 @@ type bucketShardTable struct {
 
 	usesMu sync.Mutex
 	uses   map[string]*bucketUse
+
+	// guarded by usesMu
+	requests     map[string]uint64 // nil unless the master wants to know
+	countedSince time.Time
+	loads        map[string]*master_pb.BucketLoad // for the next renewal
+	loadsMs      int64
 }
 
 func (t *bucketShardTable) get(bucket string) (shard *master_pb.BucketShard, leased bool, version uint64) {
@@ -143,6 +149,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, bucketLeaseRenewTimeout)
 	defer cancel()
 	return fs.filer.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+		loads, loadsMs := t.takeLoads()
 		asked := time.Now()
 		resp, err := client.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{
 			FilerGroup:   fs.option.FilerGroup,
@@ -151,6 +158,8 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 
 			BusyBuckets:   t.busyStarting(),
 			HasBucketLogs: fs.bucketLogStore() != nil,
+			Loads:         loads,
+			LoadsMs:       loadsMs,
 		})
 		if status.Code(err) == codes.PermissionDenied {
 			t.refuse(true)
@@ -167,6 +176,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			}()
 		}
 		t.update(resp, asked)
+		t.countRequests(resp.WantsLoads)
 		t.refuse(false)
 		return nil
 	})

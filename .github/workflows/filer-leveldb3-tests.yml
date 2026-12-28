@@ -6,6 +6,9 @@ on:
     paths:
       - 'weed/filer/**'
       - 'weed/server/filer_*'
+      - 'weed/server/master_*bucket*'
+      - 'weed/topology/bucket_shards.go'
+      - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
   pull_request:
@@ -13,6 +16,9 @@ on:
     paths:
       - 'weed/filer/**'
       - 'weed/server/filer_*'
+      - 'weed/server/master_*bucket*'
+      - 'weed/topology/bucket_shards.go'
+      - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
 
@@ -25,9 +31,17 @@ permissions:
 
 jobs:
   filer-leveldb3-integration:
-    name: Filer LevelDB3 Integration Tests
+    name: Filer LevelDB3 Integration Tests (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: owners change
+            tests: -run
+          - name: operations
+            tests: -skip
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -41,4 +55,4 @@ jobs:
     - name: Run tests
       run: |
         go build -o "$RUNNER_TEMP/weed" ./weed
-        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=20m ./test/filer_leveldb3
+        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=20m ${{ matrix.tests }} '^Test(Bucket|Cop|Filers|Master)' ./test/filer_leveldb3

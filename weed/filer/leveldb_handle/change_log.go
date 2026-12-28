@@ -327,6 +327,22 @@ func (d *DB) TrimLog(before uint64, maxSize int64) error {
 	}
 }
 
+// Size is 0 if the database is not open: it neither opens it nor counts as a use.
+func (d *DB) Size() int64 {
+	if !d.mu.TryRLock() {
+		return 0
+	}
+	defer d.mu.RUnlock()
+	if d.db == nil || d.closed.Load() {
+		return 0
+	}
+	sizes, err := d.db.SizeOf([]leveldb_util.Range{{Limit: []byte{0xff}}})
+	if err != nil {
+		return 0
+	}
+	return sizes.Sum()
+}
+
 // oversizedLog returns before, or a later position that leaves half of maxSize.
 func (d *DB) oversizedLog(log *leveldb_util.Range, before, last uint64, maxSize int64) (uint64, error) {
 	size := func(from uint64) (int64, error) {
