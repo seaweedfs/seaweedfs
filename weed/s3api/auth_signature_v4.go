@@ -422,7 +422,7 @@ hostCandidates:
 		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
 		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
 		if !signedByVirtualHost && routedByHost {
-			if h, port, err := net.SplitHostPort(r.Host); err == nil && strings.EqualFold(matchedHost, h) && (port == "80" || port == "443") {
+			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
 				signedBucket = hostBucket
 			}
 		}
