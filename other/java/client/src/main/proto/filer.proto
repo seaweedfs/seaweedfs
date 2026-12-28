@@ -307,6 +307,8 @@ message CreateEntryRequest {
     // inside that lock's critical section; LOCK_NOT_HELD otherwise.
     string lock_name = 12;
     string lock_token = 13;
+    // When set, reject a different storage rule before folding chunks into manifests.
+    string expected_collection = 14;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -413,6 +415,7 @@ message ObjectMutation {
     // Recursive upload DELETE following a guarded PUT: keep these selected
     // attempts and reclaim other attempts of the same part numbers.
     repeated string multipart_parts = 17;
+    int64 worm_enforced_at_ts_ns = 18;     // PATCH_EXTENDED: set Entry.worm_enforced_at_ts_ns to it, unless 0
 }
 
 // Recompute re-derives a pointer entry (directory/name on the mutation) from the

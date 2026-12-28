@@ -136,10 +136,11 @@ func entryUnchanged(read *filer_pb.Entry) *filer_pb.WriteCondition {
 	}}}
 }
 
-// patchVersionFile brings the extended attributes of a version file in dir from
-// those of read to those of changed, in a transaction on the owner of the
-// object, while the file is still as read. Otherwise the error is
-// FailedPrecondition. It returns the filer's stamp of the update.
+// patchVersionFile brings the extended attributes of a version file in dir, and
+// the WORM stamp a retention sets, from those of read to those of changed, in a
+// transaction on the owner of the object, while the file is still as read.
+// Otherwise the error is FailedPrecondition. It returns the filer's stamp of the
+// update.
 func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, dir string, read, changed *filer_pb.Entry) (logTsNs int64, err error) {
 	patch := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: dir, Name: read.Name, SetExtended: map[string][]byte{}}
 	for k, v := range changed.Extended {
@@ -152,9 +153,13 @@ func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, dir string, rea
 			patch.DeleteExtended = append(patch.DeleteExtended, k)
 		}
 	}
+	if changed.WormEnforcedAtTsNs != read.WormEnforcedAtTsNs {
+		patch.WormEnforcedAtTsNs = changed.WormEnforcedAtTsNs
+	}
 	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
-		LockKey:   dir + "/" + read.Name,
-		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(dir, s3_constants.VersionsFolder),
+		LockKey: dir + "/" + read.Name,
+		// as objectRouteKey, which the owner comes from: the versions of "dir/" are in "dir/.versions"
+		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(dir, s3_constants.VersionsFolder), "/"),
 		Condition: entryUnchanged(read),
 		Mutations: []*filer_pb.ObjectMutation{patch},
 	})

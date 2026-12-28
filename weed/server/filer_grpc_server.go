@@ -1501,6 +1501,9 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 	if m.TouchMtime {
 		newEntry.Attr.Mtime = time.Now()
 	}
+	if m.WormEnforcedAtTsNs != 0 {
+		newEntry.WORMEnforcedAtTsNs = m.WormEnforcedAtTsNs
+	}
 	return newEntry
 }
 

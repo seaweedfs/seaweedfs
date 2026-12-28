@@ -507,6 +507,9 @@ func (f *ambiguousPutFiler) objectTransaction(_ context.Context, req *filer_pb.O
 					for _, k := range m.DeleteExtended {
 						delete(e.Extended, k)
 					}
+					if m.WormEnforcedAtTsNs != 0 {
+						e.WormEnforcedAtTsNs = m.WormEnforcedAtTsNs
+					}
 				}
 			}
 		}

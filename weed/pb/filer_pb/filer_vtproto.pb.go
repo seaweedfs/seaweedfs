@@ -1493,6 +1493,13 @@ func (m *ObjectMutation) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.WormEnforcedAtTsNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.WormEnforcedAtTsNs))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x90
+	}
 	if len(m.MultipartParts) > 0 {
 		for iNdEx := len(m.MultipartParts) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.MultipartParts[iNdEx])
@@ -7804,6 +7811,9 @@ func (m *ObjectMutation) SizeVT() (n int) {
 			l = len(s)
 			n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
 		}
+	}
+	if m.WormEnforcedAtTsNs != 0 {
+		n += 2 + protohelpers.SizeOfVarint(uint64(m.WormEnforcedAtTsNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -14695,6 +14705,25 @@ func (m *ObjectMutation) UnmarshalVT(dAtA []byte) error {
 			}
 			m.MultipartParts = append(m.MultipartParts, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
+		case 18:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field WormEnforcedAtTsNs", wireType)
+			}
+			m.WormEnforcedAtTsNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.WormEnforcedAtTsNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

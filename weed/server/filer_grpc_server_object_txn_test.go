@@ -61,8 +61,9 @@ func TestObjectTransactionMultiEntry(t *testing.T) {
 				Extended:   map[string][]byte{"isDeleteMarker": []byte("true")},
 			}},
 			{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b/obj", Name: ".versions",
-				SetExtended:    map[string][]byte{"latest": []byte("marker")},
-				DeleteExtended: nil},
+				SetExtended:        map[string][]byte{"latest": []byte("marker")},
+				DeleteExtended:     nil,
+				WormEnforcedAtTsNs: now.UnixNano()},
 		},
 	}
 
@@ -82,6 +83,9 @@ func TestObjectTransactionMultiEntry(t *testing.T) {
 	}
 	if got := string(store.entries["/buckets/b/obj/.versions"].Extended["latest"]); got != "marker" {
 		t.Errorf("latest pointer = %q, want marker", got)
+	}
+	if got := store.entries["/buckets/b/obj/.versions"].WORMEnforcedAtTsNs; got != now.UnixNano() {
+		t.Errorf("WORM stamp = %d, want %d", got, now.UnixNano())
 	}
 }
 

@@ -1790,9 +1790,10 @@ type ObjectMutation struct {
 	ConditionKey      string                 `protobuf:"bytes,16,opt,name=condition_key,json=conditionKey,proto3" json:"condition_key,omitempty"`                                                                       // entry the condition evaluates against; empty = the mutation's target
 	// Recursive upload DELETE following a guarded PUT: keep these selected
 	// attempts and reclaim other attempts of the same part numbers.
-	MultipartParts []string `protobuf:"bytes,17,rep,name=multipart_parts,json=multipartParts,proto3" json:"multipart_parts,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	MultipartParts     []string `protobuf:"bytes,17,rep,name=multipart_parts,json=multipartParts,proto3" json:"multipart_parts,omitempty"`
+	WormEnforcedAtTsNs int64    `protobuf:"varint,18,opt,name=worm_enforced_at_ts_ns,json=wormEnforcedAtTsNs,proto3" json:"worm_enforced_at_ts_ns,omitempty"` // PATCH_EXTENDED: set Entry.worm_enforced_at_ts_ns to it, unless 0
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ObjectMutation) Reset() {
@@ -1942,6 +1943,13 @@ func (x *ObjectMutation) GetMultipartParts() []string {
 		return x.MultipartParts
 	}
 	return nil
+}
+
+func (x *ObjectMutation) GetWormEnforcedAtTsNs() int64 {
+	if x != nil {
+		return x.WormEnforcedAtTsNs
+	}
+	return 0
 }
 
 // Recompute re-derives a pointer entry (directory/name on the mutation) from the
@@ -8071,7 +8079,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fIF_CHUNKS_EQUAL\x10\t\x12\x12\n" +
 	"\x0eIF_ENTRY_EQUAL\x10\n" +
 	"\x12\x14\n" +
-	"\x10IF_OBJECT_EXISTS\x10\v\"\xd6\x06\n" +
+	"\x10IF_OBJECT_EXISTS\x10\v\"\x8a\a\n" +
 	"\x0eObjectMutation\x121\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1d.filer_pb.ObjectMutation.TypeR\x04type\x12\x1c\n" +
 	"\tdirectory\x18\x02 \x01(\tR\tdirectory\x12\x12\n" +
@@ -8092,7 +8100,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x12keep_remote_object\x18\x0e \x01(\bR\x10keepRemoteObject\x126\n" +
 	"\tcondition\x18\x0f \x01(\v2\x18.filer_pb.WriteConditionR\tcondition\x12#\n" +
 	"\rcondition_key\x18\x10 \x01(\tR\fconditionKey\x12'\n" +
-	"\x0fmultipart_parts\x18\x11 \x03(\tR\x0emultipartParts\x1a>\n" +
+	"\x0fmultipart_parts\x18\x11 \x03(\tR\x0emultipartParts\x122\n" +
+	"\x16worm_enforced_at_ts_ns\x18\x12 \x01(\x03R\x12wormEnforcedAtTsNs\x1a>\n" +
 	"\x10SetExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"E\n" +

@@ -415,6 +415,7 @@ message ObjectMutation {
     // Recursive upload DELETE following a guarded PUT: keep these selected
     // attempts and reclaim other attempts of the same part numbers.
     repeated string multipart_parts = 17;
+    int64 worm_enforced_at_ts_ns = 18;     // PATCH_EXTENDED: set Entry.worm_enforced_at_ts_ns to it, unless 0
 }
 
 // Recompute re-derives a pointer entry (directory/name on the mutation) from the

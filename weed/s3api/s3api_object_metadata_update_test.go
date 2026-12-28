@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
@@ -104,6 +105,7 @@ var metadataUpdates = []struct {
 		}, check: func(t *testing.T, entry *filer_pb.Entry) {
 			require.Equal(t, s3_constants.RetentionModeGovernance, string(entry.Extended[s3_constants.ExtObjectLockModeKey]))
 			require.Equal(t, strconv.FormatInt(retainUntil.Unix(), 10), string(entry.Extended[s3_constants.ExtRetentionUntilDateKey]))
+			require.NotZero(t, entry.WormEnforcedAtTsNs, "the filer's own WORM rules count from it")
 		}},
 	{name: "PutObjectLegalHold", action: "s3:PutObjectLegalHold", lock: true, ok: http.StatusOK,
 		send: func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder {
@@ -441,38 +443,45 @@ func TestObjectMetadataUpdateDoesNotRetryANamedRefusal(t *testing.T) {
 // the same time.
 func TestMetadataUpdatesOfAVersionKeepEachOther(t *testing.T) {
 	for _, op := range metadataUpdates {
-		t.Run(op.name, func(t *testing.T) {
-			s3a, filer := newMetadataUpdateServer(t, metadataUpdateBuckets[2].config)
-			owner := startFakeFiler(t, filer)
-			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
-			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
-			const path = "/buckets/b/o.versions/v_v1"
-			version := objectWithData("3,0100000001", "e1", "owner")
-			version.Name = "v_v1"
-			version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
-			const other = "X-Amz-Meta-Written-Meanwhile"
-			filer.mu.Lock()
-			filer.entries["/buckets/b/o.versions"] = &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Extended: map[string][]byte{
-				s3_constants.ExtLatestVersionIdKey: []byte("v1"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
-			}}
-			filer.entries[path] = version
-			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
-				filer.entries[path].Extended[other] = []byte("yes")
-			}
-			filer.mu.Unlock()
+		for _, key := range []string{"o", "dir/"} {
+			t.Run(op.name+" "+key, func(t *testing.T) {
+				s3a, filer := newMetadataUpdateServer(t, metadataUpdateBuckets[2].config)
+				owner := startFakeFiler(t, filer)
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+				versions := "/buckets/b/" + key + ".versions"
+				path := versions + "/v_v1"
+				version := objectWithData("3,0100000001", "e1", "owner")
+				version.Name = "v_v1"
+				version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
+				const other = "X-Amz-Meta-Written-Meanwhile"
+				var routes []string
+				filer.mu.Lock()
+				filer.entries[versions] = &filer_pb.Entry{Name: util.FullPath(versions).Name(), IsDirectory: true, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey: []byte("v1"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+				}}
+				filer.entries[path] = version
+				filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+					filer.entries[path].Extended[other] = []byte("yes")
+					routes = append(routes, req.RouteKey)
+				}
+				filer.mu.Unlock()
 
-			rr := op.send(s3a, nil, "o")
+				rr := op.send(s3a, nil, key)
 
-			require.Equal(t, op.ok, rr.Code, rr.Body.String())
-			filer.mu.Lock()
-			defer filer.mu.Unlock()
-			stored := filer.entries[path]
-			op.check(t, stored)
-			require.Equal(t, "yes", string(stored.Extended[other]), "the update made meanwhile is undone")
-			require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
-			require.Equal(t, 2, filer.txnCount)
-			require.Empty(t, filer.updateConds, "UpdateEntry goes to the filer of the version file's own path")
-		})
+				require.Equal(t, op.ok, rr.Code, rr.Body.String())
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				stored := filer.entries[path]
+				op.check(t, stored)
+				require.Equal(t, "yes", string(stored.Extended[other]), "the update made meanwhile is undone")
+				require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
+				require.Equal(t, 2, filer.txnCount)
+				require.Empty(t, filer.updateConds, "UpdateEntry goes to the filer of the version file's own path")
+				route := s3a.objectRouteKey("b", key)
+				require.Equal(t, []string{route, route}, routes, "the key the owner comes from")
+			})
+		}
 	}
 }
 
