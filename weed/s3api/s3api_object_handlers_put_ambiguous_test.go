@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -307,8 +306,6 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 	if f.apply {
 		entry := proto.Clone(req.Entry).(*filer_pb.Entry)
 		filer_pb.BeforeEntrySerialization(entry.Chunks)
-		// the filer takes a directory from the mode
-		entry.IsDirectory = entry.IsDirectory || os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeDir != 0
 		f.entries[key] = entry
 		f.stores++
 	}
