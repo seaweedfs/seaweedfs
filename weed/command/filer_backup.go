@@ -185,6 +185,10 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 		return resumeTsNs, fmt.Errorf("filersource initialization failed: %v", err)
 	}
 	filerSource.SetFilerTokenSource(security.FilerAdminToken)
+	v := util.GetViper()
+	if provider := http.WithFilerBasicAuth(nil, security.FilerBasicAuth(v.GetString("filer.basic_auth.user"), v.GetString("filer.basic_auth.password"))); provider != nil {
+		filerSource.SetFilerJwtProvider(provider)
+	}
 	dataSink.SetSourceFiler(filerSource)
 	if tokenSink, ok := dataSink.(interface {
 		SetFilerTokenSource(security.FilerTokenSource)
