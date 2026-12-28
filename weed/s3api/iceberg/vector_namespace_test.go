@@ -21,6 +21,8 @@ func (openAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}
 
 func (openAuthenticator) DefaultAllow() bool { return true }
 
+func (openAuthenticator) AuthEnabled() bool { return false }
+
 // An index in a vector bucket is a catalog table the Iceberg catalog can load,
 // but a caller holding every s3tables grant gets neither write credentials to
 // it nor a commit into it.

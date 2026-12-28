@@ -66,6 +66,10 @@ type Filter struct {
 
 	ObjectSizeGreaterThan int64
 	ObjectSizeLessThan    int64
+
+	predicates  int
+	repeated    bool
+	hasLessThan bool
 }
 
 // Prefix holds the prefix xml tag in <Rule> and <Filter>
@@ -100,6 +104,24 @@ func (f Filter) AndSet() bool { return f.andSet }
 
 // TagSet reports whether the Filter contains a single <Tag> branch.
 func (f Filter) TagSet() bool { return f.tagSet }
+
+// Single reports whether the Filter was given once, holds at most one of
+// Prefix, Tag, And and the size bounds, and repeats none inside And.
+func (f Filter) Single() bool { return !f.repeated && f.predicates <= 1 }
+
+// Empty reports whether the Filter selects every object.
+func (f Filter) Empty() bool {
+	return !f.andSet && !f.tagSet && f.Prefix.val == "" && f.ObjectSizeGreaterThan == 0 && !f.hasLessThan
+}
+
+// SizeRange returns the size bounds of the Filter or of its And, and whether
+// ObjectSizeLessThan was given, 0 included.
+func (f Filter) SizeRange() (greaterThan, lessThan int64, hasLessThan bool) {
+	if f.andSet {
+		return f.And.ObjectSizeGreaterThan, f.And.ObjectSizeLessThan, f.hasLessThan
+	}
+	return f.ObjectSizeGreaterThan, f.ObjectSizeLessThan, f.hasLessThan
+}
 
 // Set reports whether the Transition element was present.
 func (t Transition) Set() bool { return t.set }
@@ -173,6 +195,7 @@ func (f Filter) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 
 // UnmarshalXML decodes Filter from XML, handling all child elements.
 func (f *Filter) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	f.repeated = f.set
 	f.set = true
 	for {
 		tok, err := d.Token()
@@ -181,6 +204,7 @@ func (f *Filter) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			f.predicates++
 			switch t.Name.Local {
 			case "Prefix":
 				if err := d.DecodeElement(&f.Prefix, &t); err != nil {
@@ -193,18 +217,37 @@ func (f *Filter) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 				}
 			case "And":
 				f.andSet = true
-				if err := d.DecodeElement(&f.And, &t); err != nil {
+				// every occurrence, to see one given twice; the last one counts
+				and := struct {
+					*And
+					Prefix      []Prefix `xml:"Prefix"`
+					GreaterThan []int64  `xml:"ObjectSizeGreaterThan"`
+					LessThan    []int64  `xml:"ObjectSizeLessThan"`
+				}{And: &f.And}
+				if err := d.DecodeElement(&and, &t); err != nil {
 					return err
+				}
+				f.repeated = f.repeated || len(and.Prefix) > 1 || len(and.GreaterThan) > 1 || len(and.LessThan) > 1
+				for _, v := range and.Prefix {
+					f.And.Prefix = v
+				}
+				for _, v := range and.GreaterThan {
+					f.And.ObjectSizeGreaterThan = v
+				}
+				for _, v := range and.LessThan {
+					f.And.ObjectSizeLessThan, f.hasLessThan = v, true
 				}
 			case "ObjectSizeGreaterThan":
 				if err := d.DecodeElement(&f.ObjectSizeGreaterThan, &t); err != nil {
 					return err
 				}
 			case "ObjectSizeLessThan":
+				f.hasLessThan = true
 				if err := d.DecodeElement(&f.ObjectSizeLessThan, &t); err != nil {
 					return err
 				}
 			default:
+				f.predicates--
 				if err := d.Skip(); err != nil {
 					return err
 				}

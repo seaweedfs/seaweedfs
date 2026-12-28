@@ -722,6 +722,12 @@ func (h *Handler) produceSchemaBasedRecord(ctx context.Context, topic string, pa
 		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
 	}
 
+	// A value that is not framed is stored as it came, and so is its key: a RecordValue holds the
+	// fields of a framed value, or of a tombstone's key, and would drop a plain value
+	if value != nil && !h.schemaManager.IsSchematized(value) {
+		return h.seaweedMQHandler.ProduceRecord(ctx, topic, partition, key, value)
+	}
+
 	var keyDecodedMsg *schema.DecodedMessage
 	var valueDecodedMsg *schema.DecodedMessage
 
@@ -850,7 +856,7 @@ func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaForm
 	}
 
 	// Check if the schema matches (avoid re-registration of same schema)
-	return config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
+	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
 }
 
 // storeTopicSchemaConfig stores original Kafka schema metadata (ID + format) for fetch path
@@ -873,6 +879,7 @@ func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFo
 
 	config.ValueSchemaID = schemaID
 	config.ValueSchemaFormat = schemaFormat
+	config.valueFromRegistry = false
 
 	return nil
 }
@@ -895,6 +902,7 @@ func (h *Handler) storeTopicKeySchemaConfig(topic string, schemaID uint32, schem
 	config.KeySchemaID = schemaID
 	config.KeySchemaFormat = schemaFormat
 	config.HasKeySchema = true
+	config.keyFromRegistry = false
 
 	return nil
 }
@@ -910,7 +918,7 @@ func (h *Handler) hasTopicKeySchemaConfig(topic string, schemaID uint32, schemaF
 	}
 
 	// Check if the key schema matches
-	return config.HasKeySchema && config.KeySchemaID == schemaID && config.KeySchemaFormat == schemaFormat
+	return config.HasKeySchema && !config.keyFromRegistry && config.KeySchemaID == schemaID && config.KeySchemaFormat == schemaFormat
 }
 
 // scheduleSchemaRegistration registers value schema once per topic-schema combination

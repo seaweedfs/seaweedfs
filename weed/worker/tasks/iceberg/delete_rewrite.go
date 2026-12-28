@@ -275,6 +275,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
+	}
 	meta, dataPath := state.Metadata, state.DataPath
 	if mainIsBehind(meta) {
 		return skippedMainBehind, nil, nil
@@ -579,7 +582,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			SnapshotID:       newSnapID,
 			ParentSnapshotID: &snapshotID,
 			SequenceNumber:   seqNum,
-			TimestampMs:      newSnapID,
+			TimestampMs:      commitTimestamp(currentMeta),
 			ManifestList:     manifestListLocation,
 			Summary: summary.build(table.OpReplace, cs, map[string]string{
 				"maintenance":            "rewrite_position_delete_files",

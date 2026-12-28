@@ -63,3 +63,21 @@ func TestCreateEntryWritesSanitizedPath(t *testing.T) {
 		t.Errorf("expected sanitized path %q removed, stat err=%v", want, err)
 	}
 }
+
+func TestReplayedEventBelowAFileWithAColonName(t *testing.T) {
+	file := stampedEntry("a:b", 100, 10, false)
+	file.Content = []byte("x")
+	file.Attributes.FileSize = 1
+	dst := &LocalSink{Dir: t.TempDir()}
+	src := &liveSourceFiler{}
+	dst.SetSourceFiler(startLiveSourceFiler(t, src))
+	if err := dst.CreateEntry(filepath.Join(dst.Dir, "a:b"), file, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.CreateEntry(filepath.Join(dst.Dir, "a:b", "c"), file, nil); err != nil {
+		t.Fatalf("create below the file: %v", err)
+	}
+	if asked := src.asked.Load(); asked != "/src/a:b/c" {
+		t.Fatalf("asked the source for %v, want /src/a:b/c", asked)
+	}
+}

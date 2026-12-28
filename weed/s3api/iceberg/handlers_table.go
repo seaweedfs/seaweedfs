@@ -88,7 +88,7 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: ListTables error: %v", err)
@@ -461,6 +461,10 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 				// record, so nothing names the directory the server picked.
 				s.cleanupRefusedCreate(ctx, metadataBucket, metadataPath)
 			}
+			var tableErr *s3tables.S3TablesError
+			if errors.As(err, &tableErr) && strings.HasPrefix(tableErr.Message, "a view named ") {
+				return &icebergRequestError{http.StatusConflict, "AlreadyExistsException", "View with same name already exists: " + fullName(namespace, tableName)}
+			}
 			return tableAlreadyExists(namespace, tableName)
 		}
 		glog.V(1).Infof("Iceberg: CreateTable error: %v", err)
@@ -564,10 +568,10 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &tableErr) {
 			switch tableErr.Type {
 			case s3tables.ErrCodeNoSuchNamespace:
-				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 				return
 			case s3tables.ErrCodeTableAlreadyExists:
-				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("Table already exists: %s", req.Name))
+				writeError(w, http.StatusConflict, "AlreadyExistsException", "Table already exists: "+fullName(namespace, req.Name))
 				return
 			}
 		}
@@ -609,7 +613,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName))
+			writeError(w, http.StatusNotFound, "NoSuchTableException", "Table does not exist: "+fullName(namespace, tableName))
 			return
 		}
 		glog.V(1).Infof("Iceberg: LoadTable error: %v", err)
@@ -964,7 +968,7 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName))
+			writeError(w, http.StatusNotFound, "NoSuchTableException", "Table does not exist: "+fullName(namespace, tableName))
 			return
 		}
 		glog.V(1).Infof("Iceberg: DropTable error: %v", err)
@@ -1033,13 +1037,18 @@ func (s *Server) handleRenameTable(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &tableErr) {
 			switch tableErr.Type {
 			case s3tables.ErrCodeNoSuchTable:
-				writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", req.Source.Name))
+				writeError(w, http.StatusNotFound, "NoSuchTableException", "Table does not exist: "+fullName(source, req.Source.Name))
 				return
 			case s3tables.ErrCodeNoSuchNamespace:
-				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", dest))
+				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(dest))
 				return
 			case s3tables.ErrCodeTableAlreadyExists:
-				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("Table already exists: %s", req.Destination.Name))
+				taken := "Table"
+				if _, err := s.getView(r, dest, req.Destination.Name); err == nil {
+					taken = "View"
+				}
+				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("Cannot rename %s to %s. %s already exists",
+					fullName(source, req.Source.Name), fullName(dest, req.Destination.Name), taken))
 				return
 			case s3tables.ErrCodeInvalidRequest:
 				writeError(w, http.StatusBadRequest, "BadRequestException", tableErr.Message)

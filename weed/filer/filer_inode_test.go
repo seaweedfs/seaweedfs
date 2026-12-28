@@ -16,22 +16,55 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEnsureEntryInodeMatchesFuseDerivation(t *testing.T) {
-	f := &Filer{}
+func TestFileCreatedAgainGetsAnotherInode(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	ctx := context.Background()
 	crtime := time.Unix(1700000000, 0)
-
-	entry := &Entry{
-		FullPath: util.FullPath("/dir/file.txt"),
-		Attr:     Attr{Crtime: crtime},
+	create := func() uint64 {
+		entry := &Entry{FullPath: "/dir/file.txt", Attr: Attr{Mode: 0o644, Crtime: crtime}}
+		require.NoError(t, f.CreateEntry(ctx, entry, nil, false, false, nil, false, f.MaxFilenameLength))
+		return entry.Attr.Inode
 	}
-	f.ensureEntryInode(entry)
+	first := create()
+	require.Equal(t, first, create(), "an overwrite keeps the file")
+	require.NoError(t, store.DeleteEntry(ctx, "/dir/file.txt"))
+	require.NotEqual(t, first, create())
+}
 
-	// The filer stores exactly what the FUSE mount would compute for a
-	// non-hard-linked entry, and it is deterministic across calls.
-	assert.Equal(t, entry.FullPath.AsInode(crtime.Unix()), entry.Attr.Inode)
-	again := &Entry{FullPath: entry.FullPath, Attr: Attr{Crtime: crtime}}
-	f.ensureEntryInode(again)
-	assert.Equal(t, entry.Attr.Inode, again.Attr.Inode)
+func TestInheritInode(t *testing.T) {
+	crtime := time.Unix(1700000000, 0)
+	x, y := NewHardLinkId(), NewHardLinkId()
+	hashed := util.FullPath("/a").AsInode(crtime.Unix())
+	for _, tc := range []struct {
+		name             string
+		oldLink, newLink HardLinkId
+		old, sent, want  uint64 // want 0 is a number of its own
+	}{
+		{"overwrite", nil, nil, 7, 0, 7},
+		{"overwrite by a client with a number of its own", nil, nil, 7, 8, 7},
+		{"write through a name", x, x, 7, 0, 7},
+		{"first link", nil, x, 7, 7, 7},
+		{"first link by a client that sends no number", nil, x, 7, 0, 7},
+		{"another file takes a linked name", x, nil, 7, 0, 0},
+		{"another file takes a linked name with the old number", x, nil, 7, 7, 0},
+		{"another file takes a linked name with its number", x, nil, 7, 8, 8},
+		{"a name of another linked file", x, y, 7, 8, 8},
+		{"a name of a linked file over a plain one", nil, x, 7, 8, 8},
+		{"from before numbers were stored", nil, nil, 0, 0, hashed},
+		{"from before numbers were stored, sent with one", nil, nil, 0, 8, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldEntry := &Entry{FullPath: "/a", Attr: Attr{Crtime: crtime, Inode: tc.old}, HardLinkId: tc.oldLink}
+			entry := &Entry{FullPath: "/a", Attr: Attr{Crtime: crtime, Inode: tc.sent}, HardLinkId: tc.newLink}
+			(&Filer{}).inheritInode(oldEntry, entry)
+			if tc.want != 0 {
+				require.Equal(t, tc.want, entry.Attr.Inode)
+				return
+			}
+			require.NotZero(t, entry.Attr.Inode)
+			require.NotEqual(t, tc.old, entry.Attr.Inode)
+		})
+	}
 }
 
 func TestEnsureEntryInodeSharesAcrossHardLinks(t *testing.T) {

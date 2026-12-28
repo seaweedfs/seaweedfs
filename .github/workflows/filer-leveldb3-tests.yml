@@ -1,0 +1,44 @@
+name: "Filer LevelDB3 Integration Tests"
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'weed/filer/**'
+      - 'weed/server/filer_*'
+      - 'test/filer_leveldb3/**'
+      - '.github/workflows/filer-leveldb3-tests.yml'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'weed/filer/**'
+      - 'weed/server/filer_*'
+      - 'test/filer_leveldb3/**'
+      - '.github/workflows/filer-leveldb3-tests.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  filer-leveldb3-integration:
+    name: Filer LevelDB3 Integration Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version-file: 'go.mod'
+        cache: ${{ runner.environment == 'github-hosted' }}
+
+    - name: Run tests
+      run: |
+        go build -o "$RUNNER_TEMP/weed" ./weed
+        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=10m ./test/filer_leveldb3
