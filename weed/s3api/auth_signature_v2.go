@@ -260,6 +260,10 @@ func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, ki
 				accessKey, cred.Expiration, time.Now().Unix())
 			return nil, nil, s3err.ErrAccessDenied
 		}
+		if extractSessionToken(r) != "" {
+			// It adds nothing the signature does not prove, as with V4.
+			*r = *r.WithContext(s3_constants.IgnoreSessionTokenInContext(r.Context()))
+		}
 		return identity, cred, s3err.ErrNone
 	}
 	// boto3 writes the query parameter in lower case

@@ -786,6 +786,10 @@ func TestSignatureV2WithSessionCredentials(t *testing.T) {
 		assert.Equal(t, session.Principal, identity.PrincipalArn)
 		// where authorization reads it, to hold the session to its policies
 		assert.Equal(t, token, extractSessionToken(req), param)
+		// a change of the configured identities does not end its requests
+		req.Header.Set(s3_constants.AmzAuthType, "SigV2")
+		source, _ := iam.identitySource(req, identity)
+		assert.Equal(t, fromSession, source, param)
 	}
 	_, errCode := iam.isReqAuthenticatedV2(presigned("not the secret", "x-amz-security-token"))
 	assert.Equal(t, s3err.ErrSignatureDoesNotMatch, errCode)
