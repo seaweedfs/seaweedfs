@@ -122,9 +122,10 @@ func (store *LevelDB3Store) moveLinkRecord(ctx context.Context, db *leveldb_hand
 		return err
 	}
 	record := filer.LinkRecordKey(key)
-	keys := [][]byte{record, filer.LinkNamesKey(record), linkBucketKey(record)}
+	linkKeys := filer.LinkKeys(record)
+	keys := append(linkKeys, linkBucketKey(record))
 	values := make([][]byte, len(keys))
-	for i, k := range keys[:2] {
+	for i, k := range linkKeys {
 		if bytes.Equal(k, key) {
 			values[i] = value
 		} else if values[i], err = store.Get(ctx, db, k); err != nil && err != leveldb.ErrNotFound {
@@ -134,7 +135,7 @@ func (store *LevelDB3Store) moveLinkRecord(ctx context.Context, db *leveldb_hand
 	if err = store.Write(ctx, defaultDB, keys, values); err != nil {
 		return err
 	}
-	return store.Write(ctx, db, keys[:2], make([][]byte, 2))
+	return store.Write(ctx, db, linkKeys, make([][]byte, len(linkKeys)))
 }
 
 func (store *LevelDB3Store) bucketHolds(ctx context.Context, bucket string, key []byte) (bool, error) {
