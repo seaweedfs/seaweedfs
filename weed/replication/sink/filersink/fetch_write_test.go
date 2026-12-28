@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 func TestMain(m *testing.M) {
@@ -2369,6 +2370,11 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		t.Fatal(err)
 	}
 	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var viaSourceClient atomic.Int32
+	filerSrc.SetHttpClient(&util_http_client.HTTPClient{Client: &http.Client{Transport: sourceRoundTrip(func(r *http.Request) (*http.Response, error) {
+		viaSourceClient.Add(1)
+		return http.DefaultTransport.RoundTrip(r)
+	})}})
 
 	dst, dstAddr := startRecordingFiler(t, existing)
 	fs := &FilerSink{
@@ -2388,6 +2394,9 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	if proxied.Load() == 0 {
 		t.Error("the manifest was not read through the source filer")
 	}
+	if viaSourceClient.Load() != proxied.Load() {
+		t.Errorf("%d of %d manifest reads used the source side's HTTP client", viaSourceClient.Load(), proxied.Load())
+	}
 	_, volumeWaits := fs.missingVolumes.Load("6")
 	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
 	if volumeWaits || needleWaits {
@@ -2398,6 +2407,10 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		t.Fatalf("the destination must keep its copy and take the new attributes, got %+v", updated)
 	}
 }
+
+type sourceRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f sourceRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // An update that replaced the old entry's manifests leaves them to be deleted at
 // the source, so replaying it later finds them gone. The incoming entry is the
