@@ -132,13 +132,17 @@ func (c *commandRemoteMount) Do(args []string, commandEnv *CommandEnv, writer io
 	return nil
 }
 
+// aheadOfClock covers the half a second by which a filer may stamp changes ahead
+// of its clock, to keep up with its peers.
+const aheadOfClock = time.Second
+
 // insertMountMapping mounts dir as of now by the clock of the filer, which
 // stamps the changes in dir too: filer.remote.sync deletes nothing in the remote
 // for one from before.
 func insertMountMapping(commandEnv *CommandEnv, dir string, location *remote_pb.RemoteStorageLocation) error {
 	if err := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		pong, err := client.Ping(context.Background(), &filer_pb.PingRequest{})
-		location.MountedAtNs = pong.GetStartTimeNs()
+		location.MountedAtNs = pong.GetStartTimeNs() + int64(aheadOfClock)
 		return err
 	}); err != nil {
 		return fmt.Errorf("ask the filer for its time: %w", err)

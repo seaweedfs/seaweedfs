@@ -207,7 +207,9 @@ func dirRemoteLocation(mountKey, dir string, mountLocation *remote_pb.RemoteStor
 	if strings.TrimSuffix(dir, "/") == strings.TrimSuffix(mountKey, "/") {
 		return mountLocation
 	}
-	return filer.MapFullPathToRemoteStorageLocation(util.FullPath(mountKey), mountLocation, util.FullPath(dir))
+	location := filer.MapFullPathToRemoteStorageLocation(util.FullPath(mountKey), mountLocation, util.FullPath(dir))
+	location.MountedAtNs = mountLocation.MountedAtNs
+	return location
 }
 
 // startAfterMountOffset keeps a write-back of a directory below the mount at

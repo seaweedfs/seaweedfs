@@ -4,11 +4,13 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // historyRemote notes what is deleted and which buckets are made.
@@ -92,6 +94,37 @@ func TestHistoryBeforeTheMountDeletesNothingInTheRemote(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The gateway replays the mount table too, and an older one does not have the
+// bucket yet. One from after the bucket was unmounted does not have it any more.
+func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
+	const bucket = "/buckets/gold"
+	mount := &remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "gold", Path: "/", MountedAtNs: 100}
+	other := &remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "silver", Path: "/"}
+	content, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/silver": other}})
+	require.NoError(t, err)
+	for tableTime, known := range map[int64]bool{99: true, 101: false} {
+		option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
+		process, err := option.makeBucketedEventProcessor(nil)
+		require.NoError(t, err)
+		table := &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: content}
+		require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: tableTime,
+			EventNotification: &filer_pb.EventNotification{OldEntry: table, NewEntry: table, NewParentPath: filer.DirectoryEtcRemote}}))
+		require.Contains(t, option.mappings.Mappings, "/buckets/silver")
+		if known {
+			require.Contains(t, option.mappings.Mappings, bucket)
+		} else {
+			require.NotContains(t, option.mappings.Mappings, bucket)
+		}
+	}
+}
+
+// A folder below the mounted one was mounted with it.
+func TestLocationBelowTheMountKeepsItsTime(t *testing.T) {
+	mount := &remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "gold", Path: "/data", MountedAtNs: 100}
+	require.Equal(t, int64(100), dirRemoteLocation("/mirror", "/mirror/sub", mount).MountedAtNs)
+	require.Equal(t, "/data/sub", dirRemoteLocation("/mirror", "/mirror/sub", mount).Path)
 }
 
 // A file written before the mount goes up as the folder has it now.

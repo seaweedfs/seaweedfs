@@ -194,6 +194,14 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if newMappings.PrimaryBucketStorageName == "" {
 					newMappings.PrimaryBucketStorageName = option.mappings.PrimaryBucketStorageName
 				}
+				// A replay comes past tables from before a bucket was mounted.
+				// What happened in the bucket until then is told apart by the
+				// time of its mount, so it stays known.
+				for bucket, mount := range option.mappings.GetMappings() {
+					if _, found := newMappings.Mappings[bucket]; !found && beforeMount(resp, mount) {
+						newMappings.Mappings[bucket] = mount
+					}
+				}
 				option.mappings = newMappings
 			}
 			if strings.HasSuffix(message.NewEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
