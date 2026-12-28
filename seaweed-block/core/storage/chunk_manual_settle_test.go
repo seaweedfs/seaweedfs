@@ -44,8 +44,8 @@ func TestManualCutForeignHeadFenceTerminatesSettlement(t *testing.T) {
 	if !errors.Is(err, ErrChunkLayerFenced) || errors.Is(err, ErrChunkCASOutcomeUnknown) || root.Err() != nil || reads != 2 {
 		t.Fatalf("fence did not terminate: err=%v root=%v reads=%d", err, root.Err(), reads)
 	}
-	if sequence := CutProgressSequence(ctx); sequence != 1 {
-		t.Fatalf("foreign HEAD renewed own progress: sequence=%d", sequence)
+	if sequence := CutProgressSequence(ctx); sequence != 2 { // its one chunk compared, then uploaded
+		t.Fatalf("foreign HEAD renewed own progress: sequence=%d, want 2 own steps", sequence)
 	}
 	if !l.capMu.TryLock() {
 		t.Fatal("fenced worker retained capture")

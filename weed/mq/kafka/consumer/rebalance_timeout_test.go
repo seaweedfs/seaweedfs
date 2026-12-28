@@ -130,6 +130,39 @@ func TestRebalanceTimeoutManager_LeaderEviction(t *testing.T) {
 	group.Mu.RUnlock()
 }
 
+// The cleanup of an expired session and the eviction of one that did not rejoin both start a
+// rebalance, which gives those left the rebalance timeout from then
+func TestRebalanceTimeoutRestartsWithEachRebalance(t *testing.T) {
+	coordinator := NewGroupCoordinator()
+	defer coordinator.Close()
+	hourAgo := time.Now().Add(-time.Hour)
+	member := func(heartbeat time.Time, rebalanceTimeout int32) *GroupMember {
+		return &GroupMember{SessionTimeout: 30000, RebalanceTimeout: rebalanceTimeout, State: MemberStatePending, LastHeartbeat: heartbeat, JoinedAt: hourAgo}
+	}
+
+	group := coordinator.GetOrCreateGroup("session")
+	group.State = GroupStateStable
+	group.Members["live"] = member(time.Now(), 60000)
+	group.Members["gone"] = member(hourAgo, 60000)
+	coordinator.performCleanup()
+	coordinator.performCleanup()
+	if len(group.Members) != 1 || group.Members["live"] == nil {
+		t.Errorf("%d members after the session cleanup, want the live one", len(group.Members))
+	}
+
+	group = coordinator.GetOrCreateGroup("rebalance")
+	group.State, group.RebalanceStartedAt = GroupStatePreparingRebalance, time.Now().Add(-2*time.Second)
+	group.Members["never"] = member(time.Now(), 1000)
+	group.Members["other"] = member(time.Now(), 60000)
+	coordinator.rebalanceTimeoutManager.CheckRebalanceTimeouts()
+	if len(group.Members) != 1 || group.Members["other"] == nil {
+		t.Fatalf("%d members after the timeout, want the one with time left", len(group.Members))
+	}
+	if since := time.Since(group.RebalanceStartedAt); since > time.Second {
+		t.Errorf("the restarted rebalance started %v ago", since)
+	}
+}
+
 func TestRebalanceTimeoutManager_IsRebalanceStuck(t *testing.T) {
 	coordinator := NewGroupCoordinator()
 	defer coordinator.Close()

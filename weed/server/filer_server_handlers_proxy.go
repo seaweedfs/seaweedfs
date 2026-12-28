@@ -159,6 +159,10 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 			return
 		}
 		defer releaseProxySemaphore(volumeHost)
+		// Give the slot back as soon as the client leaves. Without its context the
+		// read waits for the volume server's answer, and the abandoned reads of a
+		// slow disk keep every slot from the clients that are still there.
+		proxyReq = proxyReq.WithContext(ctx)
 	}
 
 	proxyReq.Header.Set("Host", r.Host)
@@ -186,6 +190,11 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 	proxyResponse, postErr := util_http.GetGlobalHttpClient().Do(proxyReq)
 
 	if postErr != nil {
+		if isProxyReadMethod(r.Method) && ctx.Err() != nil {
+			glog.V(1).InfofCtx(ctx, "proxy %s canceled: %v", fileId, postErr)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		glog.ErrorfCtx(ctx, "post to filer: %v", postErr)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
