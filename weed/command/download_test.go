@@ -132,17 +132,18 @@ func TestReadJwtSignsBaseFileId(t *testing.T) {
 	}
 }
 
-func TestDownloadKeepsFileInSaveDir(t *testing.T) {
+func TestDownloadFileInSaveDir(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		fid    string
 		served string
 		saveAs string
 	}{
-		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "escaped.txt"},
-		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "escaped.txt"},
+		{name: "parent dir", fid: "51,01deadbeef", served: "../escaped.txt", saveAs: "51,01deadbeef"},
+		{name: "absolute path", fid: "52,01deadbeef", served: "/escaped.txt", saveAs: "52,01deadbeef"},
 		{name: "dot dot", fid: "53,01deadbeef", served: "..", saveAs: "53,01deadbeef"},
 		{name: "plain name", fid: "54,01deadbeef", served: "photo.jpg", saveAs: "photo.jpg"},
+		{name: "UTF-8", fid: "55,01deadbeef", served: "日报.txt", saveAs: "日报.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vid, _, _ := strings.Cut(tc.fid, ",")

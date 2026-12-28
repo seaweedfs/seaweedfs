@@ -106,20 +106,32 @@ func TestDownloadFile_RejectsIgnoredRange(t *testing.T) {
 }
 
 func TestDownloadFile_ContentDisposition(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Disposition", `attachment; filename="test.txt"`)
-		w.Write([]byte("data"))
-	}))
-	defer server.Close()
+	for _, tc := range []struct {
+		header string
+		want   string
+	}{
+		{`attachment; filename="test.txt"`, "test.txt"},
+		{`inline; filename="a; \"b\".txt"; size=10`, `a; "b".txt`},
+		{`inline; filename=resume.txt; filename*=utf-8''r%C3%A9sum%C3%A9%205.txt`, "résumé 5.txt"},
+		{`inline; filename="unfinished`, ""},
+		{`inline; filename*=utf-8''dir%5Cfile.txt`, ""},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Disposition", tc.header)
+				w.Write([]byte("data"))
+			}))
+			defer server.Close()
 
-	filename, _, resp, err := util_http.DownloadFile(server.URL, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-
-	if filename != "test.txt" {
-		t.Fatalf("expected filename %q, got %q", "test.txt", filename)
+			filename, _, resp, err := util_http.DownloadFile(server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if filename != tc.want {
+				t.Fatalf("expected filename %q, got %q", tc.want, filename)
+			}
+		})
 	}
 }
 

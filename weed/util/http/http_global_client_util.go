@@ -15,10 +15,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 
@@ -325,12 +328,10 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 	}
 
 	header = response.Header
-	contentDisposition := response.Header["Content-Disposition"]
-	if len(contentDisposition) > 0 {
-		idx := strings.Index(contentDisposition[0], "filename=")
-		if idx != -1 {
-			filename = contentDisposition[0][idx+len("filename="):]
-			filename = strings.Trim(filename, "\"")
+	if _, params, err := mime.ParseMediaType(header.Get("Content-Disposition")); err == nil {
+		name := params["filename"]
+		if filepath.IsLocal(name) && name != "." && utf8.ValidString(name) && !strings.ContainsAny(name, "/\\\x00\r\n") {
+			filename = name
 		}
 	}
 	resp = response

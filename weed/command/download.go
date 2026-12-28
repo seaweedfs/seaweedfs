@@ -81,16 +81,10 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 		return err
 	}
 	defer util_http.CloseResponse(rc)
-	// the name comes from the server: keep the file in saveDir
-	filename = filepath.Base(filename)
-	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
+	// A legacy chunk list needs a usable output name after removing the suffix.
+	filename, isFileList := strings.CutSuffix(filename, "-list")
+	if !filepath.IsLocal(filename) || filename == "." {
 		filename = fileId
-	}
-	isFileList := false
-	if strings.HasSuffix(filename, "-list") {
-		// old command compatible
-		isFileList = true
-		filename = filename[0 : len(filename)-len("-list")]
 	}
 	f, err := os.OpenFile(path.Join(saveDir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
 	if err != nil {
