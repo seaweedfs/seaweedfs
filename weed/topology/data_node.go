@@ -234,12 +234,11 @@ func (dn *DataNode) DeltaUpdateVolumes(newVolumes, deletedVolumes []storage.Volu
 	return
 }
 
+// AdjustMaxVolumeCounts records the volume slots a volume server reports per
+// disk type. Disks that fail, or are low on space and empty, have 0. A type that
+// is not reported keeps its count: heartbeats that carry only changes have none.
 func (dn *DataNode) AdjustMaxVolumeCounts(maxVolumeCounts map[string]uint32) {
 	for diskType, maxVolumeCount := range maxVolumeCounts {
-		if maxVolumeCount == 0 {
-			// the volume server may have set the max to zero
-			continue
-		}
 		dt := types.ToDiskType(diskType)
 		currentDiskUsage := dn.diskUsages.getOrCreateDisk(dt)
 		currentDiskUsageMaxVolumeCount := atomic.LoadInt64(&currentDiskUsage.maxVolumeCount)
@@ -255,14 +254,13 @@ func (dn *DataNode) AdjustMaxVolumeCounts(maxVolumeCounts map[string]uint32) {
 
 // AdjustDiskUsageBytes records the physical filesystem capacity a volume server
 // reports per disk type, applied as a delta so it flows through the same
-// aggregation as the volume counts. Mirrors AdjustMaxVolumeCounts; entries with a
-// zero total are treated as "not reported" and skipped.
+// aggregation as the volume counts. Mirrors AdjustMaxVolumeCounts.
 func (dn *DataNode) AdjustDiskUsageBytes(diskTotalBytes, diskFreeBytes map[string]uint64) {
 	for diskType, totalBytes := range diskTotalBytes {
-		// Unlike maxVolumeCount, a 0 here is not "unset" but "not reported": let it
-		// flow through so a later heartbeat that drops physical-capacity reporting
-		// (e.g. statfs starts failing) clears the stale bytes and the gate falls
-		// back to slot-only instead of trusting outdated capacity.
+		// A 0 here is "not reported": let it flow through so a later heartbeat
+		// that drops physical-capacity reporting (e.g. statfs starts failing)
+		// clears the stale bytes and the gate falls back to slot-only instead of
+		// trusting outdated capacity.
 		dt := types.ToDiskType(diskType)
 		currentDiskUsage := dn.diskUsages.getOrCreateDisk(dt)
 		currentTotal := atomic.LoadInt64(&currentDiskUsage.diskTotalBytes)

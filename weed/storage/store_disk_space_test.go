@@ -142,6 +142,20 @@ func TestCollectHeartbeatRespectsLowDiskSpace(t *testing.T) {
 		}
 	})
 
+	t.Run("unavailable disk", func(t *testing.T) {
+		location := newTestLocation(10, false, 3)
+		location.isDiskUnavailable.Store(true)
+		store := &Store{Locations: []*DiskLocation{location}}
+
+		hb := store.CollectHeartbeat()
+		if got, reported := hb.MaxVolumeCounts[string(diskType)]; !reported || got != 0 {
+			t.Errorf("max volume count %d, reported %t, want 0 reported", got, reported)
+		}
+		if got, reported := hb.DiskTotalBytes[string(diskType)]; !reported || got != 0 {
+			t.Errorf("total bytes %d, reported %t, want 0 reported", got, reported)
+		}
+	})
+
 	t.Run("low disk space with ec shards", func(t *testing.T) {
 		location := newTestLocation(10, true, 3)
 

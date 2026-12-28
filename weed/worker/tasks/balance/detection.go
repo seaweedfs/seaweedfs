@@ -2,6 +2,7 @@ package balance
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"time"
@@ -137,6 +138,18 @@ func detectForDiskType(diskType string, diskMetrics []*types.VolumeHealthMetrics
 			}
 		}
 		serverVolumeCounts[metric.Server]++
+	}
+
+	// Where other servers have slots, an empty one without any has disks that fail
+	// or are full: it takes no volumes. Without any slots reported, they are unknown.
+	slotsReported := false
+	for _, maxVolumes := range serverMaxVolumes {
+		slotsReported = slotsReported || maxVolumes > 0
+	}
+	if slotsReported {
+		maps.DeleteFunc(serverVolumeCounts, func(server string, count int) bool {
+			return count == 0 && serverMaxVolumes[server] <= 0
+		})
 	}
 
 	if len(serverVolumeCounts) < balanceConfig.MinServerCount {
