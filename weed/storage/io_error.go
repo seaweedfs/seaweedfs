@@ -40,11 +40,11 @@ func (t *IoErrorTracker) checkSyncError(err error) {
 	}
 	t.lastIoErrorLock.Lock()
 	defer t.lastIoErrorLock.Unlock()
-	if isStorageIoError(err) {
+	if err == nil {
+		t.lastSyncError, t.failedSyncs = nil, 0
+	} else if isStorageIoError(err) {
 		t.lastSyncError = err
 		t.failedSyncs++
-	} else {
-		t.lastSyncError, t.failedSyncs = nil, 0
 	}
 }
 

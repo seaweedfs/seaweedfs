@@ -392,7 +392,9 @@ func (v *Volume) SyncToDisk() (err error) {
 		}
 	}
 	if backend != nil {
-		if syncErr := backend.Sync(); syncErr != nil {
+		syncErr := backend.Sync()
+		v.checkSyncError(syncErr)
+		if syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
 			err = errors.Join(err, syncErr)
 		}
