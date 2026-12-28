@@ -311,6 +311,25 @@ func TestReplayOverNewerFiles(t *testing.T) {
 	b.waitContent("one", "/copy/third")
 }
 
+// Without deletes a write comes as a create, and still reaches the other names.
+func TestWriteThroughAReplacedNameWithoutDeletes(t *testing.T) {
+	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
+	a.must(a.put("/data/first", "one"))
+	a.link("/data/first", "/data/second", filer.NewHardLinkId())
+	running := startSync(t, a, b, "/data", "/copy", true, "-b.doDeleteFiles=false")
+	b.waitLinked("one", "/copy/first", "/copy/second")
+	running.stop()
+
+	a.write("/data/first", "two")
+	b.remove("/copy/first")
+	b.must(b.put("/copy/first", "another file"))
+	a.must(a.put("/data/last", "last"))
+	startSync(t, a, b, "/data", "/copy", true, "-b.doDeleteFiles=false")
+	b.waitContent("last", "/copy/last")
+	b.waitContent("two", "/copy/second")
+	b.waitContent("another file", "/copy/first")
+}
+
 // Two copies of a directory on one cluster are two sets of files.
 func TestTwoCopiesDoNotShareLinks(t *testing.T) {
 	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")

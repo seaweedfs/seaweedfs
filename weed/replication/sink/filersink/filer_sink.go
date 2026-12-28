@@ -376,11 +376,14 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			satisfied = destinationSatisfiesSource
 		}
 		var existing *filer_pb.Entry
+		isNewerFile := false
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
 			existing = resp.Entry
 			// One without a link may be from before the file was linked, unless it was written since.
 			isNewer := getEntryMtimeNs(existing) > getEntryMtimeNs(entry)
-			if (len(entry.HardLinkId) == 0 || fs.sameLink(existing, entry) || isNewer) && satisfied(existing, entry) {
+			// Such a file stays, but the linked one may have other names here that need the write.
+			isNewerFile = isNewer && checkSourceVersion && len(fs.targetLinkId(entry.HardLinkId)) > 0 && !fs.sameLink(existing, entry)
+			if !isNewerFile && (len(entry.HardLinkId) == 0 || fs.sameLink(existing, entry) || isNewer) && satisfied(existing, entry) {
 				glog.V(3).Infof("skip overwriting %s", key)
 				return nil
 			}
@@ -409,6 +412,12 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 				entry = live
 				satisfied = destinationHoldsContent // live is current whatever its mtime
 			}
+		}
+		if isNewerFile && getEntryMtimeNs(existing) > getEntryMtimeNs(entry) {
+			if len(entry.HardLinkId) == 0 {
+				return nil
+			}
+			nameReused = true
 		}
 		if nameReused && !fs.sameLink(existing, entry) && len(fs.targetLinkId(entry.HardLinkId)) > 0 {
 			return fs.writeLinkedFile(client, key, entry, signatures, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) })
