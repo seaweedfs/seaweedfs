@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -102,6 +103,13 @@ func setUpParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}
 	// compaction keeps a schemaless message's bytes as they were in _value
 	isSchemaless := isSchemalessRecordType(recordType)
+	// the columns compaction adds to the topic's, which a record does not have in the log
+	var added []string
+	for _, name := range []string{SW_COLUMN_NAME_TS, SW_COLUMN_NAME_KEY, SW_COLUMN_NAME_OFFSET} {
+		if !slices.ContainsFunc(recordType.Fields, func(field *schema_pb.Field) bool { return field.Name == name }) {
+			added = append(added, name)
+		}
+	}
 	// files compacted before the _offset column existed lack it, and a row is read by column position
 	recordTypeWithoutOffset := schema.NewRecordTypeBuilder(proto.Clone(recordType).(*schema_pb.RecordType)).
 		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
@@ -172,15 +180,25 @@ func setUpParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 					continue
 				}
 
+				// the entry as the log held it: no key rather than an empty one, and the record alone
+				key := recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue()
+				if len(key) == 0 {
+					key = nil
+				}
 				var data []byte
 				if isSchemaless {
 					data = recordValue.Fields[SW_COLUMN_NAME_VALUE].GetBytesValue()
-				} else if data, err = proto.Marshal(recordValue); err != nil {
-					return processedTsNs, false, fmt.Errorf("marshal record value: %w", err)
+				} else {
+					for _, name := range added {
+						delete(recordValue.Fields, name)
+					}
+					if data, err = proto.Marshal(recordValue); err != nil {
+						return processedTsNs, false, fmt.Errorf("marshal record value: %w", err)
+					}
 				}
 
 				logEntry := &filer_pb.LogEntry{
-					Key:    recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue(),
+					Key:    key,
 					TsNs:   tsNs,
 					Data:   data,
 					Offset: offset,

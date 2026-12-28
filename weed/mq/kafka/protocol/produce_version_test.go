@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"slices"
 	"testing"
 )
 
@@ -80,6 +81,26 @@ func TestProduceRefusesLegacyMessageSetVersions(t *testing.T) {
 		if code := produceErrorCodeAt(t, h, v, legacyMessageSet()); code != ErrorCodeUnsupportedVersion {
 			t.Fatalf("v%d: error code %d, want UNSUPPORTED_VERSION", v, code)
 		}
+	}
+}
+
+// OffsetCommit v0 and v1 lay their requests out differently from v2, the layout the gateway reads, so
+// they are neither advertised nor accepted.
+func TestOffsetCommitOffersOnlyTheLayoutItReads(t *testing.T) {
+	h := &Handler{}
+	for v := uint16(0); v <= 3; v++ {
+		if err := h.validateAPIVersion(uint16(APIKeyOffsetCommit), v); (err == nil) != (v == 2) {
+			t.Errorf("OffsetCommit v%d: %v", v, err)
+		}
+	}
+	var advertised []ApiKeyInfo
+	for _, api := range SupportedApiKeys {
+		if api.ApiKey == APIKeyOffsetCommit {
+			advertised = append(advertised, api)
+		}
+	}
+	if !slices.Equal(advertised, []ApiKeyInfo{{APIKeyOffsetCommit, 2, 2}}) {
+		t.Errorf("OffsetCommit advertised as %v, want only v2", advertised)
 	}
 }
 
