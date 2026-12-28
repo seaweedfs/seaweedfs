@@ -450,7 +450,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
 	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
-		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId); linkErr != nil {
+		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId, req.Entry.HardLinkCounter == 1); linkErr != nil {
 			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, linkErr)
 		} else if !ok {
 			return &filer_pb.CreateEntryResponse{}, status.Errorf(codes.PermissionDenied, "%s: the linked file is not in this bucket", fullpath)
@@ -503,9 +503,12 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		if replaced := resp.MetadataEvent.GetEventNotification().GetOldEntry(); replaced != nil {
 			garbage = fs.filer.KeepHardLinkedChunks(ctx, filer.FromPbEntry(req.Directory, replaced), newEntry, garbage)
 		}
-		fs.filer.DeleteChunksNotRecursive(garbage)
+		fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 	} else {
 		glog.V(3).InfofCtx(ctx, "CreateEntry %s: %v", filepath.Join(req.Directory, req.Entry.Name), createErr)
+		if errors.Is(createErr, filer.ErrFollowsLog) {
+			return nil, createErr // bucketUnary sends it to the new owner
+		}
 		resp.Error = createErr.Error()
 		resp.ErrorCode = filerErrorCode(createErr)
 	}
@@ -896,6 +899,10 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		cleanup, err := fs.applyObjectMutation(ctx, m, req.IsFromOtherCluster, req.Signatures)
 		if cleanup != nil {
 			afterUnlock = append(afterUnlock, cleanup)
+		}
+		if i == 0 && errors.Is(err, filer.ErrFollowsLog) {
+			record = false // the new owner of the bucket can run all of it
+			return nil, err
 		}
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
@@ -1379,7 +1386,7 @@ func (fs *FilerServer) ObjectTransactionBatch(ctx context.Context, req *filer_pb
 			resp.Responses = append(resp.Responses, &filer_pb.ObjectTransactionResponse{Error: "nil transaction"})
 			continue
 		}
-		one, err := fs.ObjectTransaction(ctx, txn)
+		one, err := callAtBucketOwner(fs, ctx, "ObjectTransaction", txn, fs.ObjectTransaction)
 		if err != nil {
 			// A transport-level error on one transaction is surfaced as that
 			// transaction's error; the batch RPC itself still succeeds.
@@ -1899,6 +1906,14 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeHardLinkWrite(ctx, entry, req.Entry); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	// filer.sync makes a file another name of a linked one, a mount only gives a file its first link
+	if link := req.Entry.HardLinkId; len(link) > 0 && req.IsFromOtherCluster && req.Entry.HardLinkCounter > 1 && !bytes.Equal(link, entry.HardLinkId) {
+		if ok, linkErr := fs.filer.CanAddLink(ctx, lockPath, link, false); linkErr != nil {
+			return &filer_pb.UpdateEntryResponse{}, fmt.Errorf("UpdateEntry %s: %w", fullpath, linkErr)
+		} else if !ok {
+			return &filer_pb.UpdateEntryResponse{}, status.Errorf(codes.PermissionDenied, "%s: the linked file is not in this bucket", fullpath)
+		}
+	}
 	manifests := fs.newScopeManifestReader()
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
@@ -1963,7 +1978,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// an update that is not the same hard link as entry dropped entry's
 	// link; the file's other names still read entry's chunks
 	garbage = fs.filer.KeepHardLinkedChunks(ctx, entry, newEntry, garbage)
-	fs.filer.DeleteChunksNotRecursive(garbage)
+	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
@@ -2578,6 +2593,9 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	resp = &filer_pb.DeleteEntryResponse{}
 	if refusal := lockRefusalStatus(err); refusal != err {
 		return resp, refusal
+	}
+	if errors.Is(err, filer.ErrFollowsLog) {
+		return nil, err
 	}
 	if err != nil && err != filer_pb.ErrNotFound {
 		resp.Error = err.Error()

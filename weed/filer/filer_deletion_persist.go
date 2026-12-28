@@ -208,9 +208,17 @@ func (f *Filer) signalLedgerFlush() {
 // the map is lazily created and the mutex is zero-value friendly.
 // fsync marks the ids for a durable volume delete; the mark stays until the
 // record is forgotten, so a later enqueue without fsync keeps it.
-func (f *Filer) queueDeletions(fsync bool, fileIds ...string) {
+//
+// path is that of the entry that had the chunks, and empty for chunks no entry
+// had or that HoldDeletions let go.
+func (f *Filer) queueDeletions(path util.FullPath, fsync bool, fileIds ...string) {
 	if len(fileIds) == 0 {
 		return
+	}
+	if f.HoldDeletions != nil {
+		if bucket := f.DetectBucket(path); bucket != "" && f.HoldDeletions(bucket, fsync, fileIds) {
+			return
+		}
 	}
 	// Durable ledger: record what still needs deleting. Every enqueue bumps the
 	// id's epoch so an expiry-forget carrying an older epoch cannot erase the
@@ -886,7 +894,7 @@ func (f *Filer) reloadDeletionLedger() bool {
 		// for peer meta-aggregation to settle. The ledger is deliberately NOT
 		// cleared here: it shrinks only as the delete pipeline confirms each
 		// id terminal, so a second crash mid-recovery replays everything.
-		f.queueDeletions(false, ids...)
+		f.queueDeletions("", false, ids...)
 		glog.V(0).Infof("re-queued %d recovered pending deletions", len(ids))
 	}()
 	return true
