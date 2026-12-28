@@ -528,6 +528,72 @@ func TestBatchDeleteNamesTheDeleteMarker(t *testing.T) {
 	require.Equal(t, []ObjectIdentifier{{Key: "k", VersionId: object}}, version.DeletedObjects)
 }
 
+// A suspended PUT leaves the null object current and no latest pointer. Deleting
+// it by id has to leave the newest version in .versions as the latest, in a
+// listing before anything reads the key.
+func TestDeletingTheNullVersionMakesTheNextOneLatest(t *testing.T) {
+	const older, newer = "67127da8ee8502364d1a8a3dc0e500e4", "67127da000000000000000000000000a"
+	for _, tc := range []struct{ routed, batch, history bool }{
+		{routed: true, history: true}, {routed: true, batch: true, history: true}, {routed: true},
+		{history: true}, {batch: true, history: true}, {},
+	} {
+		t.Run(fmt.Sprintf("routed=%v/batch=%v/history=%v", tc.routed, tc.batch, tc.history), func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/k": {Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: 784111777},
+					Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}},
+			}}
+			if tc.history {
+				f.entries["/buckets/b/k.versions"] = &filer_pb.Entry{Name: "k.versions", IsDirectory: true,
+					Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0755) | 1<<31},
+					Extended:   map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}}
+				for _, id := range []string{older, newer} {
+					f.entries["/buckets/b/k.versions/v_"+id] = &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: 784111000},
+						Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id), s3_constants.ExtNoncurrentSinceNsKey: []byte("5")}}
+				}
+			}
+			addr := startFakeFiler(t, f)
+			s3a := newPutTestServer(t, addr)
+			s3a.iam = &IdentityAccessManagement{}
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			if tc.routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+
+			if tc.batch {
+				require.Empty(t, batchDelete(t, s3a, "k", "null").Errors)
+			} else {
+				r := httptest.NewRequest(http.MethodDelete, "/b/k?versionId=null", nil)
+				w := httptest.NewRecorder()
+				s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+				require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			}
+
+			listing, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, entry := range listing.Entries {
+				require.NotNil(t, entry.Version)
+				latest[entry.Version.VersionId] = entry.Version.IsLatest
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			require.Nil(t, f.entries["/buckets/b/k"])
+			if !tc.history {
+				require.Empty(t, latest)
+				require.Nil(t, f.entries["/buckets/b/k.versions"])
+				return
+			}
+			assert.Equal(t, map[string]bool{newer: true, older: false}, latest)
+			pointer := f.entries["/buckets/b/k.versions"].Extended
+			assert.Equal(t, "v_"+newer, string(pointer[s3_constants.ExtLatestVersionFileNameKey]))
+			assert.NotContains(t, pointer, s3_constants.ExtNullVersionIsLatestKey)
+			assert.NotContains(t, f.entries["/buckets/b/k.versions/v_"+newer].Extended, s3_constants.ExtNoncurrentSinceNsKey)
+		})
+	}
+}
+
 // Deleting the latest version by id makes the older version current again, so
 // its NoncurrentSinceNs from the first overwrite must go: a later demotion that
 // misses the re-stamp would otherwise expire it from that old time.

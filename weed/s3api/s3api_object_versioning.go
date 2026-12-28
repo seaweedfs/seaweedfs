@@ -1631,6 +1631,21 @@ func (s3a *S3ApiServer) deleteVersionFile(ctx context.Context, bucket, normalize
 	return nil
 }
 
+// repointAfterNullVersionDelete makes the newest version latest once the null
+// object is gone. The delete has succeeded, so a failure is left to the
+// reconciler.
+func (s3a *S3ApiServer) repointAfterNullVersionDelete(ctx context.Context, bucket, object string) {
+	err := s3a.updateLatestVersionAfterDeletion(ctx, bucket, object)
+	// a key without history has no .versions directory
+	if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+		return
+	}
+	versioningHealErrorf("produced", "bucket=%s key=%s reason=update_after_delete_failed err=%v queued_for_reconciler=true", bucket, object, err)
+	if s3a.versionsHealQueue != nil {
+		s3a.versionsHealQueue.Enqueue(bucket, object)
+	}
+}
+
 // repointLatestBeforeDeletion is the "option 1" pre-step for deleting a
 // version that the .versions/ pointer currently names. It scans the
 // directory to find the next-newest version excluding the one about to
@@ -2027,6 +2042,8 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey] = []byte(latestVersionId)
 		versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(latestVersionFileName)
 		setCachedListMetadata(versionsEntry, latestVersionEntry)
+		// a pointer supersedes the mark that the null version is current
+		delete(versionsEntry.Extended, s3_constants.ExtNullVersionIsLatestKey)
 
 		glog.V(2).Infof("updateLatestVersionAfterDeletion: new latest version for %s/%s is %s (deleteMarker=%v)", bucket, object, latestVersionId, latestIsDeleteMarker)
 		if err := retryFilerOp(ctx, "updateLatestVersionAfterDeletion.mkFile", func() error {
