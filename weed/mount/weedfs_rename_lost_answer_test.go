@@ -59,6 +59,9 @@ type lostRenameFiler struct {
 	// firstEventOnly makes a rename lost on the mux deliver its first event,
 	// the entry under the new name, before it goes silent.
 	firstEventOnly bool
+	// answerLookup runs as each lookup arrives, and answers it with an error
+	// unless that is nil.
+	answerLookup func(ctx context.Context, path util.FullPath) error
 	// afterLookup runs as each lookup is answered, before the answer leaves.
 	afterLookup func(r *filer_pb.LookupDirectoryEntryRequest)
 
@@ -163,6 +166,11 @@ func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 	}
 	if n <= s.expireFirstLookups {
 		return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	}
+	if s.answerLookup != nil {
+		if err := s.answerLookup(ctx, util.NewFullPath(r.Directory, r.Name)); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
 	if resp != nil {
@@ -479,6 +487,43 @@ func TestDirectoryRenameReplayLeavesWhatIsNotOpenAndWasTakenOutBefore(t *testing
 		if got, _ := wfs.inodeToPath.GetPath(moved.inode); got != moved.to {
 			t.Errorf("after the event the path = %q, want %s", got, moved.to)
 		}
+	}
+}
+
+// The filer fails one lookup below the directory. That does not end the others,
+// and what it was about counts as moved.
+func TestDirectoryRenameReplayFinishesItsLookupsAfterAFailure(t *testing.T) {
+	wfs, served, fh := newLostDirRename(t, 1)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	served.onLost = func() {
+		served.mu.Lock()
+		defer served.mu.Unlock()
+		// as if taken out before the rename
+		delete(served.entries, "/final/a")
+		delete(served.entries, "/final/sub/b")
+	}
+	served.answerLookup = func(ctx context.Context, path util.FullPath) error {
+		switch path {
+		case "/final/a":
+			return status.Error(codes.Unknown, "read the store")
+		case "/final/sub/b":
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		return nil
+	}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if got := fh.FullPath(); got != "/tmp/sub/b" {
+		t.Errorf("the open file's path = %q, want /tmp/sub/b", got)
+	}
+	if got, _ := wfs.inodeToPath.GetPath(lostRenameInode + 1); got != "/final/a" {
+		t.Errorf("the path of a = %q, want /final/a", got)
 	}
 }
 

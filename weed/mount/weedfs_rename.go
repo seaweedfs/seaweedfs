@@ -375,7 +375,8 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 	var mu sync.Mutex
 	stored := make(map[util.FullPath]*filer_pb.Entry)
 	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		lookups, ctx := errgroup.WithContext(ctx)
+		var failed error // one without an answer, if any, for askAfresh to ask again
+		var lookups errgroup.Group
 		lookups.SetLimit(movedBelowLookups)
 		for path := range inodes {
 			mu.Lock()
@@ -387,16 +388,18 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 			lookups.Go(func() error {
 				dir, name := (newDir + path[len(oldDir):]).DirAndName()
 				resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-				if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-					return err
-				}
 				mu.Lock()
 				defer mu.Unlock()
-				stored[path] = resp.GetEntry()
+				if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+					stored[path] = resp.GetEntry()
+				} else if failed == nil || renameAnswerLost(err) {
+					failed = err
+				}
 				return nil
 			})
 		}
-		return lookups.Wait()
+		_ = lookups.Wait()
+		return failed
 	})
 	for path, inode := range inodes {
 		entry, answered := stored[path]
