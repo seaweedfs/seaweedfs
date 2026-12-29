@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -160,11 +161,13 @@ func TestEachLogEntryFnEndsOnCancel(t *testing.T) {
 func TestStopSubscriptionsEndsWriteStreams(t *testing.T) {
 	fs, store := newTxnTestServer(t, nil)
 	fs.subscriptionsStopped, fs.stopSubscriptions = context.WithCancel(context.Background())
-	storing, release := make(chan struct{}), make(chan struct{})
+	storing, stored := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(stored) })
+	t.Cleanup(release)
 	store.afterOp = func(_ string, p util.FullPath) {
 		if p == "/d/slow" {
 			close(storing)
-			<-release
+			<-stored
 		}
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -203,7 +206,7 @@ func TestStopSubscriptionsEndsWriteStreams(t *testing.T) {
 		t.Fatal("the server stopped before it answered the request")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
+	release()
 	answer, err := writing.Recv()
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), answer.RequestId)
