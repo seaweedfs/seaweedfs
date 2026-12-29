@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,8 +15,7 @@ import (
 // Its refinement therefore depends on a closed census of terminal writers:
 // success settles a HEAD binding; refusal is a HEAD fact before execution.
 func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
-	_, file, _, _ := runtime.Caller(0)
-	root := filepath.Clean(filepath.Join(filepath.Dir(file), "../../.."))
+	root := filepath.Join("..", "..", "..")
 	seen := map[string]int{}
 	for _, dir := range []string{"."} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
