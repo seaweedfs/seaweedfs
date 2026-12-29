@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -233,6 +235,7 @@ func TestCreateStoredWithItsAnswerLostIsListed(t *testing.T) {
 	wfs, _ := newCreateTestWFS(t)
 	startFakeFiler(t, wfs, fake)
 	wfs.dhMap = NewDirectoryHandleToInode()
+	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
 
 	fake.mute.Store(true)
 	created, in := &fuse.CreateOut{}, createIn(syscall.O_RDWR|syscall.O_CREAT)
@@ -241,6 +244,39 @@ func TestCreateStoredWithItsAnswerLostIsListed(t *testing.T) {
 	}
 	if st := closeFile(wfs, created.NodeId, created.Fh); st == fuse.OK {
 		t.Fatal("the close reported success without an answer")
+	}
+	requireListing(t, listWholeDirectory(t, wfs, "/", 5000, nil), []string{"f"})
+}
+
+// A listing that was read before the filer stored the file, and is not cached
+// yet, does not leave it out either.
+func TestCreateStoredWithItsAnswerLostDuringAListing(t *testing.T) {
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	defer func() { metadataFlushSleep = oldSleep }()
+	fake := &fullBucketFiler{exclusiveCreateFiler: newExclusiveCreateFiler()}
+	wfs, _ := newCreateTestWFS(t)
+	startFakeFiler(t, wfs, fake)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
+
+	fake.mute.Store(true)
+	created, in := &fuse.CreateOut{}, createIn(syscall.O_RDWR|syscall.O_CREAT)
+	if st := wfs.Create(make(chan struct{}), in, "f", created); st != fuse.OK {
+		t.Fatalf("Create = %v", st)
+	}
+	wfs.inodeToPath.InvalidateChildrenCache("/")
+	if err := wfs.metaCache.BeginDirectoryBuild(t.Context(), "/"); err != nil {
+		t.Fatal(err)
+	}
+	if st := closeFile(wfs, created.NodeId, created.Fh); st == fuse.OK {
+		t.Fatal("the close reported success without an answer")
+	}
+	if err := wfs.metaCache.CompleteDirectoryBuild(t.Context(), "/", 1, nil); !errors.Is(err, meta_cache.ErrDirectoryBuildDiscarded) {
+		t.Fatalf("the listing read before was cached: %v", err)
+	}
+	if err := wfs.metaCache.AbortDirectoryBuild(t.Context(), "/"); err != nil {
+		t.Fatal(err)
 	}
 	requireListing(t, listWholeDirectory(t, wfs, "/", 5000, nil), []string{"f"})
 }

@@ -105,7 +105,8 @@ type MetaCache struct {
 	madeDirs map[util.FullPath]madeDirectory
 
 	// distrustedBuilds are the directories whose listing in flight must not
-	// publish: it may be of an earlier directory of the name.
+	// publish: it may be of an earlier directory of the name, or lack a file
+	// stored since. See DropListing.
 	distrustedBuilds map[util.FullPath]struct{}
 
 	// dirSections is each cached directory's listing split into name-range
@@ -1451,10 +1452,28 @@ func (mc *MetaCache) DropUnstored(ctx context.Context, fp util.FullPath, inode u
 			err = mc.setEntryTombstoneLocked(ctx, fp, 0, EntryInvalidation{Inode: inode})
 		}
 	}
-	if err != nil && mc.dropListingFn != nil {
-		mc.dropListingFn(dir)
+	if err != nil {
+		mc.dropListingLocked(dir)
 	}
 	return true
+}
+
+// DropListing has a directory read from the filer again on its next use. A
+// listing of it in flight can be older than what makes the caller ask, and
+// starts over.
+func (mc *MetaCache) DropListing(dir util.FullPath) {
+	mc.Lock()
+	defer mc.Unlock()
+	mc.dropListingLocked(dir)
+}
+
+func (mc *MetaCache) dropListingLocked(dir util.FullPath) {
+	if _, building := mc.buildLookupAnswers[dir]; building {
+		mc.distrustedBuilds[dir] = struct{}{}
+	}
+	if mc.dropListingFn != nil {
+		mc.dropListingFn(dir)
+	}
 }
 
 func (mc *MetaCache) DeleteFolderChildren(ctx context.Context, fp util.FullPath) (err error) {
