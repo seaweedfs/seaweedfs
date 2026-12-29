@@ -26,6 +26,7 @@ use crate::storage::volume::{
 };
 use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
 
+use super::disk_io;
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
@@ -1206,17 +1207,11 @@ pub(crate) async fn wait_ec_decode_tail(state: &Arc<VolumeServerState>, vid: Vol
     }
 }
 
-#[tonic::async_trait]
-impl VolumeServer for VolumeGrpcService {
-    // ---- Core volume operations ----
-
-    async fn batch_delete(
-        &self,
-        request: Request<volume_server_pb::BatchDeleteRequest>,
-    ) -> Result<Response<volume_server_pb::BatchDeleteResponse>, Status> {
-        self.check_grpc_admin_auth(&request)?;
-        self.state.check_maintenance()?;
-        let req = request.into_inner();
+impl VolumeGrpcService {
+    async fn batch_delete_files(
+        self,
+        req: volume_server_pb::BatchDeleteRequest,
+    ) -> volume_server_pb::BatchDeleteResponse {
         let mut results = Vec::new();
         let mut replica_errs: std::collections::HashMap<u32, Result<(), String>> =
             std::collections::HashMap::new();
@@ -1275,17 +1270,12 @@ impl VolumeServer for VolumeGrpcService {
             if !req.skip_cookie_check || is_ec_volume {
                 let original_cookie = n.cookie;
                 if !is_ec_volume {
-                    use crate::server::handlers::delete_read_option;
+                    use crate::server::handlers::read_for_delete;
                     let vol = {
                         let store = self.state.store.read().unwrap();
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
-                    let mut found = vol
-                        .as_ref()
-                        .ok_or(crate::storage::volume::VolumeError::NotFound)
-                        .and_then(|vol| {
-                            vol.read_needle_with_option(&mut n, &mut delete_read_option())
-                        });
+                    let mut found = read_for_delete(vol.as_ref(), &mut n).await;
                     if (found.is_err() || n.cookie != original_cookie)
                         && let Some(vol) = &vol
                     {
@@ -1303,7 +1293,7 @@ impl VolumeServer for VolumeGrpcService {
                         // the write this delete undoes can still be queued here
                         vol.cancel_pending_writes(file_id.key, original_cookie);
                         n.id = file_id.key; // a failed read can have found another needle
-                        found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+                        found = read_for_delete(Some(vol), &mut n).await;
                     }
                     match found {
                         Ok(_) => {}
@@ -1432,7 +1422,7 @@ impl VolumeServer for VolumeGrpcService {
                     Some(vol) if vol.is_no_write_or_delete() => {
                         Err(crate::storage::volume::VolumeError::ReadOnly(file_id.volume_id))
                     }
-                    Some(vol) => vol.delete_needle(&mut n, req.fsync),
+                    Some(vol) => crate::server::handlers::delete_needle(vol, n, req.fsync).await,
                 };
                 match delete_result {
                     Ok(size) => {
@@ -1560,9 +1550,29 @@ impl VolumeServer for VolumeGrpcService {
             }
         }
 
-        Ok(Response::new(volume_server_pb::BatchDeleteResponse {
-            results,
-        }))
+        volume_server_pb::BatchDeleteResponse { results }
+    }
+}
+
+#[tonic::async_trait]
+impl VolumeServer for VolumeGrpcService {
+    // ---- Core volume operations ----
+
+    /// Goes on when the client gives up, as in Go.
+    async fn batch_delete(
+        &self,
+        request: Request<volume_server_pb::BatchDeleteRequest>,
+    ) -> Result<Response<volume_server_pb::BatchDeleteResponse>, Status> {
+        self.check_grpc_admin_auth(&request)?;
+        self.state.check_maintenance()?;
+        let service = VolumeGrpcService {
+            state: self.state.clone(),
+        };
+        let delete = service.batch_delete_files(request.into_inner());
+        super::request_id::spawn_with_request_id(delete)
+            .await
+            .map(Response::new)
+            .map_err(|e| Status::internal(format!("batch delete: {e}")))
     }
 
     async fn vacuum_volume_check(
@@ -3213,8 +3223,7 @@ impl VolumeServer for VolumeGrpcService {
             return Err(failed_read(Status::invalid_argument(msg)));
         }
 
-        let store = self.store_read();
-        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+        let (_, vol) = self.store_read().find_volume(vid).ok_or_else(|| {
             failed_read(Status::not_found(format!("not found volume id {}", vid)))
         })?;
 
@@ -3235,7 +3244,8 @@ impl VolumeServer for VolumeGrpcService {
             ))));
         }
 
-        let blob = vol.read_needle_blob(offset, size).map_err(|e| {
+        let read = disk_io::run(move || vol.read_needle_blob(offset, size)).await;
+        let blob = read.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
             failed_read(Status::internal(format!(
                 "read needle blob offset {} size {}: {}",
                 offset, size.0, e
@@ -3255,8 +3265,7 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let needle_id = NeedleId(req.needle_id);
 
-        let store = self.state.store.read().unwrap();
-        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+        let (_, vol) = self.store_read().find_volume(vid).ok_or_else(|| {
             failed_read(Status::not_found(format!(
                 "not found volume id {} and read needle metadata at ec shards is not supported",
                 vid
@@ -3271,7 +3280,10 @@ impl VolumeServer for VolumeGrpcService {
             flags: 0x08,
             ..Needle::default()
         };
-        vol.read_needle_meta_at(&mut n, offset, size)
+        let read = disk_io::run(move || vol.read_needle_meta_at(&mut n, offset, size).map(|_| n));
+        let n = read
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
             .map_err(|e| failed_read(Status::internal(format!("read needle meta: {}", e))))?;
 
         let ttl_str = n.ttl.as_ref().map_or(String::new(), |t| t.to_string());
@@ -3305,13 +3317,14 @@ impl VolumeServer for VolumeGrpcService {
             vol
         };
 
-        vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size)
-            .map_err(|e| {
-                failed_write(Status::internal(format!(
-                    "write blob needle {} size {}: {}",
-                    needle_id.0, size.0, e
-                )))
-            })?;
+        let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
+        let written = disk_io::append(write).await;
+        written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
+            failed_write(Status::internal(format!(
+                "write blob needle {} size {}: {}",
+                needle_id.0, size.0, e
+            )))
+        })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
     }
@@ -18987,6 +19000,56 @@ mod tests {
             "a batch delete must not read the needle's payload ({} bytes): {reads:?}",
             data.len()
         );
+    }
+
+    /// Go does not look at the context of the request, so the rest of the files is
+    /// deleted as well when the client gives up.
+    #[tokio::test]
+    async fn batch_delete_goes_on_when_its_client_leaves() {
+        const FIRST_ID: u64 = 0x6e7a_0b10;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let mut file_ids = Vec::new();
+        for id in FIRST_ID..FIRST_ID + 3 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x3344),
+                data: b"data".to_vec(),
+                data_size: 4,
+                ..Needle::default()
+            };
+            let mut store = service.state.store.write().unwrap();
+            store.write_volume_needle(VolumeId(1), &mut n, false).unwrap();
+            file_ids.push(needle::FileId::new(VolumeId(1), n.id, n.cookie).to_string());
+        }
+        let left = || {
+            let store = service.state.store.read().unwrap();
+            let live = |id: &u64| {
+                let mut n = Needle {
+                    id: NeedleId(*id),
+                    ..Needle::default()
+                };
+                store.read_volume_needle(VolumeId(1), &mut n).is_ok()
+            };
+            (FIRST_ID..FIRST_ID + 3).filter(live).count()
+        };
+        assert_eq!(left(), 3);
+
+        let mut call = service.batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+            file_ids,
+            skip_cookie_check: false,
+            fsync: false,
+            skip_replica_check: true,
+        }));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        drop(call);
+
+        for _ in 0..500 {
+            if left() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(left(), 0);
     }
 
     #[tokio::test]
