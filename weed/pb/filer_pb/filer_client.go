@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -67,15 +70,20 @@ func GetEntry(ctx context.Context, filerClient FilerClient, fullFilePath util.Fu
 // A client that keeps what it reads follows the log from the position it took
 // before its first read. The time on its own clock is no such position: the
 // clock can be ahead of the filer's, and the filer can still be behind other
-// filers, whose changes keep the time they were made at. fullpath is looked up
-// for it and has to exist. A filer that does not tell gives 0.
-func LogPosition(ctx context.Context, client SeaweedFilerClient, fullpath util.FullPath) (tsNs int64, err error) {
-	dir, name := fullpath.DirAndName()
-	resp, err := LookupEntry(ctx, client, &LookupDirectoryEntryRequest{Directory: dir, Name: name})
-	if err != nil {
-		return 0, err
+// filers, whose changes keep the time they were made at.
+//
+// It comes with the lookup of "/", which is not stored. The lookup of another
+// entry tells the position of its last change if that is later, and an earlier
+// change to something else can still be on its way then. A client that may only
+// read below dir has to make do with that one. A filer that does not tell the
+// position gives 0.
+func LogPosition(ctx context.Context, client SeaweedFilerClient, dir util.FullPath) (tsNs int64, err error) {
+	resp, err := client.LookupDirectoryEntry(ctx, &LookupDirectoryEntryRequest{Directory: "/"})
+	if status.Code(err) == codes.PermissionDenied && dir != "/" {
+		parent, name := dir.DirAndName()
+		resp, err = client.LookupDirectoryEntry(ctx, &LookupDirectoryEntryRequest{Directory: parent, Name: name})
 	}
-	return resp.LogTsNs, nil
+	return resp.GetLogTsNs(), err
 }
 
 // ListSnapshotTsNsTrailerKey carries the listing snapshot in the ListEntries
