@@ -154,3 +154,22 @@ func TestRefusedCommitIsAConflict(t *testing.T) {
 	require.Error(t, store.KvPut(ctx, []byte("key"), []byte("value")))
 	require.Empty(t, service.queries, "a write after the end is not stored on its own")
 }
+
+// YDB forgets a transaction with the query it refuses. A caller that goes on
+// after that query still has to learn that it can run again.
+func TestRefusedQueryIsAConflictToTheEnd(t *testing.T) {
+	store, service := newTransactionTestStore(t)
+	ctx, err := store.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	defer store.RollbackTransaction(ctx) // closing the store waits for it
+	service.statuses <- Ydb.StatusIds_ABORTED
+	require.ErrorIs(t, store.KvPut(ctx, []byte("key"), []byte("value")), filer.ErrTransactionConflict)
+	require.Equal(t, "tx1", <-service.queries)
+
+	_, err = store.FindEntry(ctx, "/dir/file")
+	require.ErrorIs(t, err, filer.ErrTransactionConflict)
+	require.ErrorIs(t, store.CommitTransaction(ctx), filer.ErrTransactionConflict)
+	require.NoError(t, store.RollbackTransaction(ctx))
+	require.Empty(t, service.queries)
+	require.Empty(t, service.ends)
+}

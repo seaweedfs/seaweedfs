@@ -146,8 +146,14 @@ func (store *YdbStore) runQuery(ctx context.Context, q *string, params *table.Qu
 		if tx.ended.Load() {
 			return nil, errTransactionEnded
 		}
+		if tx.conflicted.Load() {
+			return nil, errTransactionConflicted
+		}
 		rows, err = readRows(ctx, tx, *q, query.WithParameters(params))
-		return rows, conflictError(err)
+		if err = conflictError(err); errors.Is(err, filer.ErrTransactionConflict) {
+			tx.conflicted.Store(true)
+		}
+		return rows, err
 	}
 	err = store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) (err error) {
 		rows, err = readRows(ctx, s, *q, query.WithParameters(params), ts)
@@ -338,10 +344,16 @@ func (store *YdbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath
 type transaction struct {
 	query.Transaction
 	ended       atomic.Bool
+	conflicted  atomic.Bool // a query was refused for a conflict
 	giveSession func()
 }
 
-var errTransactionEnded = errors.New("the transaction has ended")
+var (
+	errTransactionEnded = errors.New("the transaction has ended")
+	// YDB drops a transaction with the query it refuses and knows it no more:
+	// what is left of it is told of the conflict.
+	errTransactionConflicted = fmt.Errorf("%w in an earlier query", filer.ErrTransactionConflict)
+)
 
 // end reports whether the transaction had not ended before.
 func (tx *transaction) end() bool {
@@ -377,6 +389,9 @@ func (store *YdbStore) CommitTransaction(ctx context.Context) error {
 			return errTransactionEnded
 		}
 		defer tx.giveSession()
+		if tx.conflicted.Load() {
+			return errTransactionConflicted
+		}
 		return conflictError(tx.CommitTx(ctx))
 	}
 	return nil
