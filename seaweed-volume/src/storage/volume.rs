@@ -890,7 +890,13 @@ impl VolumeScrub {
                     ..Needle::default()
                 };
                 let read = read_needle_with(
-                    |buf, at| Ok(self.source.read_exact_at(buf, at)?),
+                    |buf, at| {
+                        // the file can have grown since it was opened
+                        if at.saturating_add(buf.len() as u64) > dat_size {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                        }
+                        Ok(self.source.read_exact_at(buf, at)?)
+                    },
                     &mut n,
                     actual_offset,
                     on_disk_size,
@@ -12930,6 +12936,27 @@ mod tests {
         v.commit_compact().unwrap();
         assert_eq!(scrub.run(), (10, Vec::new()), "after a vacuum");
         assert_eq!(v.scrub().unwrap(), (10, Vec::new()), "a new scrub");
+    }
+
+    /// What was appended since does not complete a record that was cut short when
+    /// the scrub began. Mirrors Go's test of the same name.
+    #[test]
+    fn test_scrub_does_not_read_past_the_data_it_opened() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=2 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+
+        let mut scrub = v.open_scrub().unwrap().unwrap();
+        scrub.dat_size -= NEEDLE_PADDING_SIZE as u64;
+        let (_, broken) = scrub.run();
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert!(
+            broken[0].starts_with("failed to read needle 2 on volume 1"),
+            "{broken:?}"
+        );
     }
 
     #[test]
