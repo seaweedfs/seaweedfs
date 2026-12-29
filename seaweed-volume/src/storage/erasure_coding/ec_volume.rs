@@ -297,6 +297,11 @@ impl EcJournalAppender {
         Ok(())
     }
 
+    /// Whether the volume was closed since it was resolved.
+    pub fn is_closed(&self) -> bool {
+        self.ecj.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     /// Holds the journal lock, standing in for an append stuck in its fsync.
     #[cfg(test)]
     pub(crate) fn lock_journal(&self) -> MutexGuard<'_, EcJournal> {

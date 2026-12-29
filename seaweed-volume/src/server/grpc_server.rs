@@ -18389,6 +18389,27 @@ mod tests {
         assert!(deleted_needles.read().unwrap().contains(&NeedleId(3)));
     }
 
+    /// The index of an EC volume can be rewritten once the volume is closed. A
+    /// delete that still reads it then finds the volume gone, not its index broken.
+    #[test]
+    fn test_ec_delete_whose_volume_is_closed_during_the_lookup() {
+        let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
+        let journals = || ec_journals(&service.state.store.read().unwrap(), VolumeId(1));
+        let (of_mounted, of_closed) = (journals(), journals());
+        let lookup_error = |journals| match journals_of_live_needle(journals, NeedleId(2)) {
+            Ok(_) => panic!("a truncated index has the needle"),
+            Err(e) => e.kind(),
+        };
+
+        std::fs::File::create(tmp.path().join("data1/1.ecx")).unwrap();
+        assert_eq!(lookup_error(of_mounted), std::io::ErrorKind::UnexpectedEof);
+        for shard_id in 0..14 {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_ec_shard(VolumeId(1), shard_id, 0).unwrap();
+        }
+        assert_eq!(lookup_error(of_closed), std::io::ErrorKind::NotFound);
+    }
+
     fn quarantine_ec_1(service: &VolumeGrpcService) {
         service
             .state
