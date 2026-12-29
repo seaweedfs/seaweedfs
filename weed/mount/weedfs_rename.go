@@ -371,14 +371,14 @@ const movedBelowLookups = 16
 // directory before the move, and the event of that is still to come and finds
 // it by the old name. What no filer answers for counts as moved.
 func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPath, newPathLock **cluster.LiveLock) {
-	inodes, dirs := wfs.inodeToPath.Below(oldDir)
+	below, dirs := wfs.inodeToPath.Below(oldDir)
 	var mu sync.Mutex
 	stored := make(map[util.FullPath]*filer_pb.Entry)
 	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		var failed error // one without an answer, if any, for askAfresh to ask again
 		var lookups errgroup.Group
 		lookups.SetLimit(movedBelowLookups)
-		for path := range inodes {
+		for path := range below {
 			mu.Lock()
 			_, answered := stored[path]
 			mu.Unlock()
@@ -401,19 +401,21 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 		_ = lookups.Wait()
 		return failed
 	})
-	for path, inode := range inodes {
+	for path, known := range below {
+		newPath := newDir + path[len(oldDir):]
+		held, heldLink := known.fileInode, []byte(nil)
+		if fh, open := wfs.fhMap.FindFileHandle(known.inode); open {
+			held, _, heldLink = fh.fileIdentity()
+		}
 		entry, answered := stored[path]
-		if answered && entry == nil {
+		if answered && (entry == nil || anotherFile(meta_cache.EntryInvalidation{
+			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId}, held, heldLink)) {
 			continue
 		}
-		if fh, open := wfs.fhMap.FindFileHandle(inode); open && answered && fh.holdsAnotherFileThan(meta_cache.EntryInvalidation{
-			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId}) {
-			continue
-		}
-		if entry == nil {
+		if !answered {
 			entry = &filer_pb.Entry{}
 		}
-		wfs.moveRenamedLocally(path, newDir+path[len(oldDir):], &filer_pb.EventNotification{NewEntry: entry}, inode, newDir, newPathLock, entry.GetCommitTsNs())
+		wfs.moveRenamedLocally(path, newPath, &filer_pb.EventNotification{NewEntry: entry}, known.inode, newDir, newPathLock, entry.GetCommitTsNs())
 	}
 	for _, dir := range append(dirs, oldDir) {
 		wfs.purgeDirectoryCache(dir)

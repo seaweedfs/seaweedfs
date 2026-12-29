@@ -1136,25 +1136,37 @@ func (i *InodeToPath) MoveForgotten(sourcePath, targetPath util.FullPath, fileIn
 	return true
 }
 
+// pathBelow is the inode at a path, and the number its directory or forgotten
+// file is stored with, 0 if the table cannot tell.
+type pathBelow struct {
+	inode, fileInode uint64
+}
+
 // Below returns the paths the table has below dir with their inodes, those of
 // forgotten inodes too, and which of them are directories.
-func (i *InodeToPath) Below(dir util.FullPath) (inodes map[util.FullPath]uint64, dirs []util.FullPath) {
+func (i *InodeToPath) Below(dir util.FullPath) (known map[util.FullPath]pathBelow, dirs []util.FullPath) {
 	i.RLock()
 	defer i.RUnlock()
-	inodes = make(map[util.FullPath]uint64)
-	for _, paths := range []map[util.FullPath]uint64{i.forgottenInodes, i.path2inode} {
-		for path, inode := range paths {
-			if path.IsUnder(dir) {
-				inodes[path] = inode
+	known = make(map[util.FullPath]pathBelow)
+	for path, inode := range i.forgottenInodes {
+		if path.IsUnder(dir) {
+			known[path] = pathBelow{inode, inode}
+		}
+	}
+	for path, inode := range i.path2inode {
+		if path.IsUnder(dir) {
+			known[path] = pathBelow{inode: inode}
+		}
+	}
+	for path, d := range i.dirPaths {
+		if path.IsUnder(dir) {
+			dirs = append(dirs, path)
+			if at, found := known[path]; found {
+				known[path] = pathBelow{at.inode, d.fileInode}
 			}
 		}
 	}
-	for path := range i.dirPaths {
-		if path.IsUnder(dir) {
-			dirs = append(dirs, path)
-		}
-	}
-	return inodes, dirs
+	return known, dirs
 }
 
 // dropMovedOver drops the name a rename moved over, returning its inode, 0 if

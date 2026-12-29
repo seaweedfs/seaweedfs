@@ -490,6 +490,37 @@ func TestDirectoryRenameReplayLeavesWhatIsNotOpenAndWasTakenOutBefore(t *testing
 	}
 }
 
+// takenOut is the event of another client that moved a file or a directory.
+func takenOut(from, to util.FullPath, inode uint64, dir bool) meta_cache.EntryInvalidation {
+	return meta_cache.EntryInvalidation{Path: from, RenamedTo: to, TsNs: 4000, MutationTsNs: 4000,
+		Inode: inode, Crtime: 100, WasDirectory: dir, Signatures: []int32{77}}
+}
+
+// Another client moves a directory out and makes one of the same name before the
+// rename. The mount's own stays at its old name for the event of that.
+func TestDirectoryRenameReplayLeavesADirectoryReplacedBefore(t *testing.T) {
+	wfs, served, _ := newLostDirRename(t, 2)
+	var once sync.Once
+	served.beforeRename = func() {
+		once.Do(func() {
+			served.mu.Lock()
+			defer served.mu.Unlock()
+			served.entries["/sub2"] = lostRenameDir("sub2", lostRenameInode+2)
+			served.entries["/tmp/sub"] = lostRenameDir("sub", lostRenameInode+9)
+		})
+	}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if got, _ := wfs.inodeToPath.GetPath(lostRenameInode + 2); got != "/tmp/sub" {
+		t.Errorf("before the event the directory's path = %q, want /tmp/sub", got)
+	}
+	wfs.onEntryInvalidation(takenOut("/tmp/sub", "/sub2", lostRenameInode+2, true))
+	if got, _ := wfs.inodeToPath.GetPath(lostRenameInode + 2); got != "/sub2" {
+		t.Errorf("after the event the directory's path = %q, want /sub2", got)
+	}
+}
+
 // The filer fails one lookup below the directory. That does not end the others,
 // and what it was about counts as moved.
 func TestDirectoryRenameReplayFinishesItsLookupsAfterAFailure(t *testing.T) {
