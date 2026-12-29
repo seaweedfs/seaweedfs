@@ -2,6 +2,8 @@ package s3api
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -231,5 +233,26 @@ func TestConditionalDeleteOfFailedLookup(t *testing.T) {
 				assert.Equal(t, tc.want, got)
 			})
 		}
+	}
+}
+
+// The error text can hold the object key, so it must not tell a missing object.
+func TestMissingDeleteConditionTargetIgnoresErrorText(t *testing.T) {
+	inKey := func(err error) error {
+		return fmt.Errorf("failed to get null version of b/%s: %w", filer_pb.ErrNotFound.Error(), err)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"no error", nil, false},
+		{"failure without a status", inKey(errors.New("connection not ready")), false},
+		{"failure with a status", inKey(status.Error(codes.Unknown, "disk error")), false},
+		{"missing", inKey(filer_pb.ErrNotFound), true},
+		{"missing with a status", inKey(status.Error(codes.NotFound, "missing")), true},
+		{"delete marker", inKey(ErrDeleteMarker), true},
+	} {
+		assert.Equal(t, tc.want, isMissingDeleteConditionTarget(tc.err), tc.name)
 	}
 }

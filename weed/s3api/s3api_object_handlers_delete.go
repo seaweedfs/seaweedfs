@@ -16,6 +16,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -67,13 +69,9 @@ func validateDeleteObjectIdentifier(object ObjectIdentifier) s3err.ErrorCode {
 }
 
 // isMissingDeleteConditionTarget reports whether a conditional delete found no
-// current object. The error text can hold the object key, so it is not searched
-// for "not found".
+// current object. The error text can hold the object key, so it is not searched.
 func isMissingDeleteConditionTarget(err error) bool {
-	if errors.Is(err, errInvalidVersionID) {
-		return false
-	}
-	return isObjectEntryMiss(err) || errors.Is(err, ErrDeleteMarker)
+	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound || errors.Is(err, ErrDeleteMarker)
 }
 
 func (s3a *S3ApiServer) resolveDeleteConditionalEntry(bucket, object, versionId, versioningState string) (*filer_pb.Entry, error) {
