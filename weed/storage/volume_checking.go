@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
@@ -54,16 +55,24 @@ func (v *Volume) openIndex() (*os.File, int64, error) {
 	return idxFile, idxStat.Size(), nil
 }
 
+// scrubHoldsLock keeps a vacuum waiting for a scrub on Windows, where files that
+// are open cannot be replaced or removed.
+const scrubHoldsLock = runtime.GOOS == "windows"
+
 // ScrubIndex checks the volume's index for issues.
 func (v *Volume) ScrubIndex() (int64, []error) {
 	v.dataFileAccessLock.RLock()
+	unlock := sync.OnceFunc(v.dataFileAccessLock.RUnlock)
+	defer unlock()
+
 	idxFile, idxFileSize, err := v.openIndex()
-	v.dataFileAccessLock.RUnlock()
 	if err != nil {
 		return 0, []error{err}
 	}
 	defer idxFile.Close()
-
+	if !scrubHoldsLock {
+		unlock()
+	}
 	return idx.CheckIndexFile(io.NewSectionReader(idxFile, 0, idxFileSize), idxFileSize, v.Version())
 }
 
@@ -175,7 +184,7 @@ func (v *Volume) Scrub() (int64, []error) {
 		return 0, []error{err}
 	}
 	defer s.close()
-	if s.dataFile != nil {
+	if s.dataFile != nil && !scrubHoldsLock {
 		unlock()
 	}
 	return s.run()

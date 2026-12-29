@@ -832,6 +832,10 @@ impl NeedleStreamSource {
     }
 }
 
+/// Keeps a vacuum waiting for a scrub on Windows, where files that are open cannot
+/// be relied on to be replaced or removed. Mirrors Go's scrubHoldsLock.
+const SCRUB_HOLDS_LOCK: bool = cfg!(windows);
+
 /// Checks a volume's content and index as they were when it was opened. It takes
 /// minutes for a large volume. A write that waited for it would hold up all reads
 /// behind it, so it has files of its own and needs no lock: writes append past the
@@ -5707,14 +5711,15 @@ impl Volume {
     /// and a size that is a whole number of entries. Mirrors Go's Volume.ScrubIndex
     /// → idx.CheckIndexFile. Index-only; does not read the .dat.
     pub fn scrub_index(&self) -> Result<(u64, Vec<String>), VolumeError> {
-        let opened = {
-            let _guard = self.data_file_access_control.read_lock();
-            self.open_index_for_scrub()
-        };
-        let (idx_file, idx_file_size) = match opened {
+        // declared first, so that the file is closed before the lease ends
+        let mut guard = Some(self.data_file_access_control.read_lock());
+        let (idx_file, idx_file_size) = match self.open_index_for_scrub() {
             Ok(v) => v,
             Err(msgs) => return Ok((0, msgs)),
         };
+        if !SCRUB_HOLDS_LOCK {
+            drop(guard.take());
+        }
         Ok(crate::storage::idx::check_index_file(
             &mut FileHead::new(&idx_file, idx_file_size as u64),
             idx_file_size,
@@ -5727,13 +5732,16 @@ impl Volume {
     /// the .dat size against the needles it indexes. Mirrors Go's Volume.Scrub.
     /// Returns (rows_walked, broken_needles).
     pub fn scrub(&self) -> Result<(u64, Vec<String>), VolumeError> {
-        let guard = self.data_file_access_control.read_lock();
+        // declared first, so that the files are closed before the lease ends
+        let mut guard = Some(self.data_file_access_control.read_lock());
         let scrub = match self.open_scrub()? {
             Ok(scrub) => scrub,
             Err(msgs) => return Ok((0, msgs)),
         };
         // the object of a volume on a remote tier goes with its download
-        let _guard = matches!(scrub.source, NeedleStreamSource::Remote(_)).then_some(guard);
+        if !SCRUB_HOLDS_LOCK && !matches!(scrub.source, NeedleStreamSource::Remote(_)) {
+            drop(guard.take());
+        }
         Ok(scrub.run())
     }
 
@@ -12899,6 +12907,7 @@ mod tests {
 
     /// A scrub leaves the volume to writes, deletes and a vacuum, and checks it as
     /// it was when the scrub began. Mirrors Go's test of the same name.
+    #[cfg(not(windows))]
     #[test]
     fn test_scrub_goes_on_while_the_volume_changes() {
         let tmp = TempDir::new().unwrap();

@@ -17811,6 +17811,7 @@ mod tests {
 
     /// Starts a full scrub of volume 1 that stops at the needle `id` until the
     /// sender is dropped, and waits until it is there.
+    #[cfg(not(windows))]
     async fn start_scrub_that_stops_at(
         state: &Arc<VolumeServerState>,
         id: u64,
@@ -17848,6 +17849,7 @@ mod tests {
         (release, hook, scrub)
     }
 
+    #[cfg(not(windows))]
     fn scrub_test_needle(id: u64) -> Needle {
         Needle {
             id: NeedleId(id),
@@ -17858,6 +17860,7 @@ mod tests {
 
     /// The scan of a volume takes minutes. Neither the volume nor the store, which
     /// every request needs, may wait for it.
+    #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_scrub_holds_neither_the_volume_nor_the_store() {
         const ID: u64 = 0x6e7a_2101;
@@ -17886,6 +17889,7 @@ mod tests {
 
     /// What a scrub found in files that a vacuum has replaced since is not reported
     /// for the volume, which would be marked read-only for it.
+    #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_scrub_does_not_report_files_that_a_vacuum_replaced() {
         const DAMAGED: u64 = 0x6e7a_2111;

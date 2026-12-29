@@ -652,6 +652,9 @@ func TestMaxNeedleEnd(t *testing.T) {
 // A scrub leaves the volume to writes, deletes and a vacuum, and checks it as it
 // was when the scrub began.
 func TestScrubGoesOnWhileTheVolumeChanges(t *testing.T) {
+	if scrubHoldsLock {
+		t.Skip("a vacuum waits for a scrub here")
+	}
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
