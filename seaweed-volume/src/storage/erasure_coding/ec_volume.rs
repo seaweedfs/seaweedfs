@@ -2209,53 +2209,6 @@ impl EcVolume {
         0
     }
 
-    /// Walk the .ecx index and return (file_count, file_deleted_count, total_size).
-    /// total_size sums size.Raw() for all entries (including deleted), matching Go's WalkIndex.
-    pub fn walk_ecx_stats(&self) -> io::Result<(u64, u64, u64)> {
-        let ecx_file = match self.ecx_file.as_ref() {
-            Some(f) => f,
-            None => return Ok((0, 0, 0)),
-        };
-
-        let entry_count = self.ecx_file_size as usize / NEEDLE_MAP_ENTRY_SIZE;
-        let mut files: u64 = 0;
-        let mut files_deleted: u64 = 0;
-        let mut total_size: u64 = 0;
-        let mut entry_buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
-
-        for i in 0..entry_count {
-            let file_offset = (i * NEEDLE_MAP_ENTRY_SIZE) as u64;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                ecx_file.read_exact_at(&mut entry_buf, file_offset)?;
-            }
-            #[cfg(windows)]
-            {
-                // Positional read so concurrent readers of the shared .ecx
-                // handle can't interleave seek/read. Mirrors the
-                // read_exact_at helper at the bottom of this file.
-                read_exact_at(ecx_file, &mut entry_buf, file_offset)?;
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                compile_error!("Platform not supported: only unix and windows are supported");
-            }
-            let (_key, _offset, size) = idx_entry_from_bytes(&entry_buf);
-            // Match Go's Size.Raw(): tombstone (-1) returns 0, other negatives return abs
-            if !size.is_tombstone() {
-                total_size += size.0.unsigned_abs() as u64;
-            }
-            if size.is_deleted() {
-                files_deleted += 1;
-            } else {
-                files += 1;
-            }
-        }
-
-        Ok((files, files_deleted, total_size))
-    }
-
     /// ScrubIndex verifies index integrity of an EC volume.
     /// Matches Go's `(ev *EcVolume) ScrubIndex()` → `idx.CheckIndexFile()`.
     /// Returns (entry_count, errors).
@@ -2795,9 +2748,9 @@ impl EcVolume {
     }
 }
 
-/// The index of an EC volume for one lookup. That waits for the disk, so it runs
-/// without the store lock, and the volume can be unmounted meanwhile: the file
-/// stays open until the lookup is over.
+/// The index of an EC volume for one lookup or walk. That waits for the disk, so it
+/// runs without the store lock, and the volume can be unmounted meanwhile: the file
+/// stays open until the read is over.
 pub struct EcIndex {
     ecx_file: Option<Arc<File>>,
     ecx_file_size: i64,
@@ -2860,6 +2813,36 @@ impl EcIndex {
 
         self.io_errors.check_read_write_error(None);
         Ok(None)
+    }
+
+    /// Walk the .ecx index and return (file_count, file_deleted_count, total_size).
+    /// total_size sums size.Raw() for all entries (including deleted), matching Go's WalkIndex.
+    pub fn walk_ecx_stats(&self) -> io::Result<(u64, u64, u64)> {
+        let Some(ecx_file) = self.ecx_file.as_ref() else {
+            return Ok((0, 0, 0));
+        };
+
+        let entry_count = self.ecx_file_size as usize / NEEDLE_MAP_ENTRY_SIZE;
+        let mut files: u64 = 0;
+        let mut files_deleted: u64 = 0;
+        let mut total_size: u64 = 0;
+        let mut entry_buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+
+        for i in 0..entry_count {
+            read_exact_at(ecx_file, &mut entry_buf, (i * NEEDLE_MAP_ENTRY_SIZE) as u64)?;
+            let (_key, _offset, size) = idx_entry_from_bytes(&entry_buf);
+            // Match Go's Size.Raw(): tombstone (-1) returns 0, other negatives return abs
+            if !size.is_tombstone() {
+                total_size += size.0.unsigned_abs() as u64;
+            }
+            if size.is_deleted() {
+                files_deleted += 1;
+            } else {
+                files += 1;
+            }
+        }
+
+        Ok((files, files_deleted, total_size))
     }
 }
 
