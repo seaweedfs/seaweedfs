@@ -224,6 +224,38 @@ func TestWriteBufferAccountant_EvictsWhenNothingIsSealed(t *testing.T) {
 	}
 }
 
+// Another writer seals a chunk while the evictor looks for an idle one. Its slot is
+// on its way then, and the chunks in use stay whole.
+func TestWriteBufferAccountant_LeavesChunksInUseOnceOthersUpload(t *testing.T) {
+	acc := NewWriteBufferAccountant(2 * evictTestChunk)
+	var once sync.Once
+	var inUseSealed atomic.Int32
+	sealed := make(chan int, 1)
+	acc.SetEvictor(func(inUse bool) bool {
+		if inUse {
+			inUseSealed.Add(1)
+			go acc.ReleaseSealed(evictTestChunk, acc.Sealed(evictTestChunk))
+			return true
+		}
+		once.Do(func() { sealed <- acc.Sealed(evictTestChunk) })
+		return false
+	})
+	acc.Reserve(evictTestChunk)
+	acc.Reserve(evictTestChunk)
+	done := reserveInBackground(acc)
+	round := <-sealed
+	if reservedWithin(done, 10*evictIdle) {
+		t.Error("Reserve returned before the upload gave its slot back")
+	}
+	acc.ReleaseSealed(evictTestChunk, round)
+	if !reservedWithin(done, 2*time.Second) {
+		t.Fatal("Reserve did not return after the upload gave its slot back")
+	}
+	if n := inUseSealed.Load(); n != 0 {
+		t.Errorf("%d chunks in use were sealed", n)
+	}
+}
+
 // Every chunk is uploading: there is nothing to look for, however many wait.
 func TestWriteBufferAccountant_NothingToEvictWhenAllIsSealed(t *testing.T) {
 	acc := NewWriteBufferAccountant(2 * evictTestChunk)

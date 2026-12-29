@@ -222,7 +222,14 @@ func (a *WriteBufferAccountant) runEvictorLocked(inUse bool) {
 		}
 	}()
 	idle = evictor(false)
-	sealed = idle || inUse && evictor(true)
+	// Others may have sealed enough while it looked.
+	sealed = idle || inUse && !a.uploading() && evictor(true)
+}
+
+func (a *WriteBufferAccountant) uploading() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.due > 0
 }
 
 func (a *WriteBufferAccountant) Release(n int64) {
