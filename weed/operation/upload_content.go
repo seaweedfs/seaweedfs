@@ -377,7 +377,7 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 				jwt = filerWriteJwt(uploadOption)
 			}
 			pendingChunkCleanups.Go(func() {
-				uploader.deleteAbandonedChunk(chunkUrl, jwt)
+				uploader.deleteAbandonedChunk(context.Background(), chunkUrl, jwt)
 			})
 		}
 		return err
@@ -426,8 +426,8 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 // deleteAbandonedChunk best-effort deletes the needle a failed upload may have
 // left under a file id nobody will use. The volume server passes the delete on
 // to the other replicas.
-func (uploader *Uploader) deleteAbandonedChunk(chunkUrl string, jwt security.EncodedJwt) {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupDeleteTimeout)
+func (uploader *Uploader) deleteAbandonedChunk(ctx context.Context, chunkUrl string, jwt security.EncodedJwt) {
+	ctx, cancel := context.WithTimeout(ctx, cleanupDeleteTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, chunkUrl, nil)
 	if err != nil {
