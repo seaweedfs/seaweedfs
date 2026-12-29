@@ -267,7 +267,7 @@ read_fd_retry() { # <fd> -> stdout: content
 
 # ---- 7. handle survives a FILE rename (fwd record) --------------------------
 # Hold the file open via NFS, rename it on the seaweedvfs (server) mount, drop
-# caches, then read through the still-open descriptor: the NFS client re-uses
+# caches, then read through the still-open descriptor: the NFS client reuses
 # the file HANDLE, whose encoded path is now stale — resolution must come from
 # the daemon's fwd[inode] record (docs/nfs-stale-inode.md).
 echo "==> Checking handle survives a file rename"
