@@ -1428,16 +1428,15 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 type pastQuotaKey struct{}
 
 // isDeleteRecord reports whether entry is what a delete in a versioned bucket
-// stores: the delete marker in a .versions folder, or that folder pointing at
-// it. Neither holds data.
+// stores: the delete marker in a .versions folder, or that folder, which names
+// the latest version that is left. Neither holds data.
 func isDeleteRecord(entry *filer.Entry) bool {
 	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil || len(entry.HardLinkId) > 0 {
 		return false
 	}
 	dir, name := entry.FullPath.DirAndName()
 	if entry.IsDirectory() {
-		return strings.HasSuffix(name, s3_constants.VersionsFolder) &&
-			string(entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true"
+		return strings.HasSuffix(name, s3_constants.VersionsFolder)
 	}
 	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && strings.HasPrefix(name, "v_") &&
 		string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true"
