@@ -185,11 +185,12 @@ func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient
 	return CreateSSES3DecryptedReader(reader, sseS3Key, iv)
 }
 
-// MultiReader treats EOF as a completed chunk. Report a truncated stream
-// before the sink can accept a shorter object as a successful copy.
-type sseChunkReader struct{ io.LimitedReader }
+// FullLengthReader reads exactly N bytes and fails when R ends before them.
+// Readers that go on to the next chunk, or a sink that takes what it gets,
+// would otherwise accept shorter or shifted content as a successful copy.
+type FullLengthReader struct{ io.LimitedReader }
 
-func (r *sseChunkReader) Read(p []byte) (int, error) {
+func (r *FullLengthReader) Read(p []byte) (int, error) {
 	n, err := r.LimitedReader.Read(p)
 	if err == io.EOF && r.N != 0 {
 		err = io.ErrUnexpectedEOF
@@ -231,7 +232,7 @@ func decryptSSEChunks(reader io.Reader, chunks []*filer_pb.FileChunk, sseType fi
 			return nil, fmt.Errorf("%s chunk %s at offset %d, expected %d", sse, chunk.GetFileIdString(), chunk.GetOffset(), offset)
 		}
 		offset += int64(chunk.GetSize())
-		part := &sseChunkReader{io.LimitedReader{R: reader, N: int64(chunk.GetSize())}}
+		part := &FullLengthReader{io.LimitedReader{R: reader, N: int64(chunk.GetSize())}}
 		if chunk.GetSseType() != sseType {
 			readers = append(readers, part)
 			continue
