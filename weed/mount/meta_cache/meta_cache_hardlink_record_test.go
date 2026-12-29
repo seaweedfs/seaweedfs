@@ -520,3 +520,97 @@ func TestLinkRefreshDuringARebuild(t *testing.T) {
 		})
 	}
 }
+
+// TestDeleteOfANameCountsItOff: the other names of a hard-linked file show one
+// link less once the delete of a name arrives, whether or not that name's
+// directory is cached. No event says so for each of them. The delete says
+// nothing about the content: a write from before it can arrive later.
+func TestDeleteOfANameCountsItOff(t *testing.T) {
+	linked := func(size uint64, tsNs int64, links int32) *filer_pb.Entry {
+		entry := linkedName("/d/f", linkedFileId, size, links)
+		entry.CommitTsNs = tsNs
+		return entry.ToProtoEntry()
+	}
+	type event struct {
+		dir      string
+		tsNs     int64
+		old, new *filer_pb.Entry
+	}
+	deleted := func(tsNs int64, links int32) event { return event{"/d2", tsNs, linked(8, 100, links), nil} }
+	written := func(tsNs int64, links int32) event {
+		return event{"/d1", tsNs, linked(8, 100, links), linked(24, tsNs, links)}
+	}
+	for _, tc := range []struct {
+		name      string
+		uncached  bool
+		events    []event
+		wantSize  uint64
+		wantLinks int32
+	}{
+		{"cached directory", false, []event{deleted(200, 4)}, 8, 3},
+		{"directory not cached", true, []event{deleted(200, 4)}, 8, 3},
+		{"after links not heard of", false, []event{deleted(200, 6)}, 8, 5},
+		{"then an earlier write", false, []event{deleted(200, 4), written(150, 4)}, 24, 3},
+		{"then an earlier delete", true, []event{deleted(200, 3), deleted(150, 4)}, 8, 2},
+		{"then a new link", false, []event{deleted(200, 4), written(250, 4)}, 24, 4},
+		{"earlier than the record", true, []event{written(250, 4), deleted(200, 4)}, 24, 4},
+		{"without a position", false, []event{deleted(0, 4)}, 8, 4},
+		{"by name only", false, []event{{"/d2", 200, &filer_pb.Entry{Name: "f"}, nil}}, 8, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/d1": true, "/d2": !tc.uncached})
+			t.Cleanup(mc.Shutdown)
+			ctx := context.Background()
+			apply := func(e event, options MetadataResponseApplyOptions) {
+				t.Helper()
+				if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+					Directory: e.dir, TsNs: e.tsNs, EventNotification: &filer_pb.EventNotification{OldEntry: e.old, NewEntry: e.new},
+				}, options); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, dir := range []string{"/d1", "/d2"} {
+				apply(event{dir, 100, nil, linked(8, 100, 4)}, SubscriberMetadataResponseApplyOptions)
+			}
+			for _, e := range tc.events {
+				// The mount applies its own change, and the subscription sends it again.
+				apply(e, LocalMetadataResponseApplyOptions)
+				apply(e, SubscriberMetadataResponseApplyOptions)
+			}
+			entry, _, err := mc.FindEntry(ctx, "/d1/f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry.FileSize != tc.wantSize || entry.HardLinkCounter != tc.wantLinks {
+				t.Errorf("/d1/f has size %d and %d links, want %d and %d", entry.FileSize, entry.HardLinkCounter, tc.wantSize, tc.wantLinks)
+			}
+		})
+	}
+}
+
+// TestListingFromBeforeADeleteKeepsTheLinkCount: a listing taken before a
+// delete brings the content it has, not the count of then.
+func TestListingFromBeforeADeleteKeepsTheLinkCount(t *testing.T) {
+	for name, list := range map[string]func(*testing.T, *MetaCache, *filer.Entry){
+		"rebuild": func(t *testing.T, mc *MetaCache, listed *filer.Entry) { rebuildDir(t, mc, "/dir", 200, listed) },
+		"section": func(t *testing.T, mc *MetaCache, listed *filer.Entry) { refreshSection(t, mc, 200, listed) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+			defer mc.Shutdown()
+			buildSectionedDir(t, mc, "/dir", 100, []string{"m"})
+			applyLinkedWrite(t, mc, 110, "/dir/a", 8)
+			applyLinkedWrite(t, mc, 110, "/dir/q", 8)
+			if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/dir", TsNs: 300, EventNotification: &filer_pb.EventNotification{OldEntry: linkedName("/dir/q", linkedFileId, 24, 2).ToProtoEntry()},
+			}, SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+			list(t, mc, linkedName("/dir/a", linkedFileId, 24, 2))
+			wantLinkedSize(t, mc, "after the listing", 24, "/dir/a")
+			if entry, _, err := mc.FindEntry(context.Background(), "/dir/a"); err != nil || entry.HardLinkCounter != 1 {
+				t.Errorf("/dir/a after the listing: %+v, %v; want 1 link", entry, err)
+			}
+		})
+	}
+}

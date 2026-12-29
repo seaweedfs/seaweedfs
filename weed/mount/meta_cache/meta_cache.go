@@ -482,20 +482,27 @@ func (mc *MetaCache) dropDirectoryLocked(ctx context.Context, dirPath util.FullP
 }
 
 // replaceEntryLocked stores entry, which is at its name as of tsNs. The insert
-// counts the name off the links of another file that had it. Where the record
-// of that file is not older than tsNs, its count is without the name already,
+// counts the name off the links of another file that had it. Where the count of
+// that file is not older than tsNs, it is without the name already,
 // and counting it off again could remove the record the other names read. The
 // name is then vacated first, like a rename does.
 func (mc *MetaCache) replaceEntryLocked(ctx context.Context, entry *filer.Entry, tsNs int64) error {
 	if tsNs != 0 {
 		replaced, err := mc.leveldbStore.FindEntry(ctx, entry.FullPath)
-		if err == nil && !bytes.Equal(replaced.HardLinkId, entry.HardLinkId) && mc.hardLinkVersionFloorLocked(ctx, replaced.HardLinkId) >= tsNs {
+		if err == nil && !bytes.Equal(replaced.HardLinkId, entry.HardLinkId) && mc.linksCountedSinceLocked(ctx, replaced.HardLinkId, tsNs) {
 			if err := mc.localStore.DeleteEntry(context.WithValue(ctx, "OP", "MV"), entry.FullPath); err != nil {
 				return err
 			}
 		}
 	}
+	mc.keepHardLinkCountLocked(ctx, entry, tsNs)
 	return mc.localStore.InsertEntry(ctx, entry)
+}
+
+// linksCountedSinceLocked reports whether the shared record of hardLinkId has
+// the link count of tsNs or later.
+func (mc *MetaCache) linksCountedSinceLocked(ctx context.Context, hardLinkId filer.HardLinkId, tsNs int64) bool {
+	return max(mc.hardLinkVersionFloorLocked(ctx, hardLinkId), mc.hardLinkCountTsNsLocked(ctx, hardLinkId)) >= tsNs
 }
 
 func (mc *MetaCache) shouldHideEntry(fullpath util.FullPath) bool {
@@ -665,13 +672,6 @@ func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.Fu
 	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, hardLinkId) > versionTsNs {
 		return nil
 	}
-	setCount := func(entry *filer.Entry) {
-		entry.HardLinkCounter = count
-		if ctime.After(entry.Attr.Ctime) {
-			entry.Attr.Ctime = ctime
-		}
-	}
-
 	row, err := mc.leveldbStore.FindEntry(ctx, path)
 	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && !bytes.Equal(row.HardLinkId, hardLinkId) {
 		return nil
@@ -683,27 +683,11 @@ func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.Fu
 	if versionTsNs != 0 && row.CommitTsNs > versionTsNs {
 		return nil
 	}
-	setCount(row)
+	setLinkCount(row, count, ctime)
 	if err := mc.leveldbStore.UpdateEntry(ctx, row); err != nil {
 		return err
 	}
-
-	content, err := mc.localStore.KvGet(ctx, hardLinkId)
-	if errors.Is(err, filer.ErrKvNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	record := &filer.Entry{FullPath: path}
-	if err := record.DecodeAttributesAndChunks(content); err != nil {
-		return err
-	}
-	setCount(record)
-	if content, err = record.EncodeAttributesAndChunks(); err != nil {
-		return err
-	}
-	return mc.localStore.KvPut(ctx, hardLinkId, content)
+	return mc.setHardLinkCountLocked(ctx, hardLinkId, count, ctime, versionTsNs)
 }
 
 // UpdateEntryChecked stores an entry read from the filer. versionTsNs is the
@@ -725,6 +709,7 @@ func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry,
 		mc.Unlock()
 		return nil
 	}
+	mc.keepHardLinkCountLocked(ctx, entry, versionTsNs)
 	err := mc.localStore.UpdateEntry(ctx, entry)
 	if err == nil {
 		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
@@ -1098,6 +1083,7 @@ func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *fil
 	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
 		return nil
 	}
+	mc.keepHardLinkCountLocked(ctx, entry, versionTsNs)
 	record, err := mc.localStore.KvGet(ctx, entry.HardLinkId)
 	if err != nil && !errors.Is(err, filer.ErrKvNotFound) {
 		return err
@@ -1112,6 +1098,86 @@ func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *fil
 		}
 	}
 	return mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
+}
+
+// hardLinkCountKeyPrefix namespaces the log position a file's link count was
+// set at apart from its content, which stays at the version it has: a write
+// from before can still be on its way.
+const hardLinkCountKeyPrefix = "\x00mount.entry.hlcount\x00"
+
+func hardLinkCountKey(hardLinkId []byte) []byte {
+	return []byte(hardLinkCountKeyPrefix + hex.EncodeToString(hardLinkId))
+}
+
+// hardLinkCountTsNsLocked returns the newest log position the link count alone
+// was set at, or zero.
+func (mc *MetaCache) hardLinkCountTsNsLocked(ctx context.Context, hardLinkId filer.HardLinkId) int64 {
+	if len(hardLinkId) == 0 {
+		return 0
+	}
+	value, err := mc.localStore.KvGet(ctx, hardLinkCountKey(hardLinkId))
+	if err != nil || len(value) < 8 {
+		return 0
+	}
+	return int64(util.BytesToUint64(value[:8]))
+}
+
+// setHardLinkCountLocked gives the shared record of hardLinkId, if there is
+// one, the link count and ctime a change at tsNs (zero if unknown) left the
+// file with. A count set at tsNs or later stays.
+func (mc *MetaCache) setHardLinkCountLocked(ctx context.Context, hardLinkId filer.HardLinkId, count int32, ctime time.Time, tsNs int64) error {
+	if tsNs != 0 && mc.hardLinkCountTsNsLocked(ctx, hardLinkId) >= tsNs {
+		return nil
+	}
+	record, err := mc.hardLinkRecordLocked(ctx, hardLinkId)
+	if record == nil || err != nil {
+		return err
+	}
+	setLinkCount(record, count, ctime)
+	content, err := record.EncodeAttributesAndChunks()
+	if err != nil {
+		return err
+	}
+	if err := mc.localStore.KvPut(ctx, hardLinkId, content); err != nil || tsNs == 0 {
+		return err
+	}
+	value := make([]byte, 8)
+	util.Uint64toBytes(value, uint64(tsNs))
+	return mc.localStore.KvPut(ctx, hardLinkCountKey(hardLinkId), value)
+}
+
+// keepHardLinkCountLocked gives entry, about to be stored as of tsNs, the link
+// count of the shared record if that was set later.
+func (mc *MetaCache) keepHardLinkCountLocked(ctx context.Context, entry *filer.Entry, tsNs int64) {
+	if tsNs == 0 || mc.hardLinkCountTsNsLocked(ctx, entry.HardLinkId) <= max(tsNs, entry.CommitTsNs) {
+		return
+	}
+	if record, err := mc.hardLinkRecordLocked(ctx, entry.HardLinkId); err == nil && record != nil {
+		setLinkCount(entry, record.HardLinkCounter, record.Attr.Ctime)
+	}
+}
+
+// hardLinkRecordLocked returns the shared record of hardLinkId, nil if there is none.
+func (mc *MetaCache) hardLinkRecordLocked(ctx context.Context, hardLinkId filer.HardLinkId) (*filer.Entry, error) {
+	content, err := mc.localStore.KvGet(ctx, hardLinkId)
+	if errors.Is(err, filer.ErrKvNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	record := &filer.Entry{}
+	if err := record.DecodeAttributesAndChunks(content); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+func setLinkCount(entry *filer.Entry, count int32, ctime time.Time) {
+	entry.HardLinkCounter = count
+	if ctime.After(entry.Attr.Ctime) {
+		entry.Attr.Ctime = ctime
+	}
 }
 
 // refreshListedHardLinks brings the shared records of the hard-linked files a
@@ -2196,6 +2262,13 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 		removal = removalBy(resp).movedTo(options.renamedTo)
 	}
 	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs, removal)
+	if err == nil && message.OldEntry != nil && message.NewEntry == nil {
+		// The file's other names read their count from the shared record, and no
+		// event tells of each. The filer counted before it took the name off.
+		if old := message.OldEntry; len(old.HardLinkId) != 0 && old.HardLinkCounter > 1 && mc.hardLinkVersionFloorLocked(ctx, old.HardLinkId) < resp.TsNs {
+			err = mc.setHardLinkCountLocked(ctx, old.HardLinkId, old.HardLinkCounter-1, time.Unix(0, resp.TsNs), resp.TsNs)
+		}
+	}
 	if err == nil && hideNewPath {
 		if purgeErr := mc.purgeEntryLocked(ctx, newPath, message.NewEntry.IsDirectory); purgeErr != nil {
 			err = purgeErr
