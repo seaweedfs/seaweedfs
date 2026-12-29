@@ -1851,7 +1851,9 @@ func TestLifecycleDelete_ExpiredDeleteMarkerWithoutLatestPointer(t *testing.T) {
 }
 
 // The gateway's filer lags: it has the delete marker, the owner also has the
-// version under it, which would be the latest again without the marker.
+// version under it, which would be the latest again without the marker. A failed
+// read of the owner a moment ago does not send the check to the gateway's filer,
+// since the delete goes to the owner anyway.
 func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T) {
 	marker := &filer_pb.Entry{
 		Name:       "v_m1",
@@ -1875,29 +1877,84 @@ func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T
 			"/buckets/b/obj.versions/v_m1": proto.Clone(marker).(*filer_pb.Entry),
 		}
 	}
-	owner := &ambiguousPutFiler{apply: true, entries: entries()}
-	owner.entries["/buckets/b/obj.versions/v_1"] = &filer_pb.Entry{
+	version := &filer_pb.Entry{
 		Name:       "v_1",
 		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
 		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
 	}
-	ownerAddr := startFakeFiler(t, owner)
-	s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{apply: true, entries: entries()}))
-	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
-	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
-	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+	null := &filer_pb.Entry{
+		Name:       "obj",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+	}
+	for _, tc := range []struct {
+		path   string
+		entry  *filer_pb.Entry
+		reason string
+	}{
+		{"/buckets/b/obj.versions/v_1", version, "NOT_SOLE_SURVIVOR"},
+		{"/buckets/b/obj", null, "NULL_VERSION_PRESENT"},
+	} {
+		for _, unreachable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,unreachable=%v", tc.reason, unreachable), func(t *testing.T) {
+				owner := &ambiguousPutFiler{apply: true, entries: entries()}
+				owner.entries[tc.path] = proto.Clone(tc.entry).(*filer_pb.Entry)
+				ownerAddr := startFakeFiler(t, owner)
+				s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{apply: true, entries: entries()}))
+				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+				if unreachable {
+					s3a.unreachableOwners.Store(ownerAddr, time.Now().Add(time.Hour))
+				}
 
-	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
-		Bucket:           "b",
-		ObjectPath:       "obj",
-		VersionId:        "m1",
-		ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
-		ExpectedIdentity: computeEntryIdentity(marker),
-	})
-	require.NoError(t, err)
-	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
-	require.Equal(t, "NOT_SOLE_SURVIVOR", resp.Reason)
+				resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+					Bucket:           "b",
+					ObjectPath:       "obj",
+					VersionId:        "m1",
+					ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+					ExpectedIdentity: computeEntryIdentity(marker),
+				})
+				require.NoError(t, err)
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+				require.Equal(t, tc.reason, resp.Reason)
+			})
+		}
+	}
+}
+
+type stalledListFiler struct{ ambiguousPutFiler }
+
+func (f *stalledListFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// The worker resends a delete past its deadline, so the listing must end with it.
+func TestSoleSurvivorCheckEndsWithItsRequest(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("routed=%v", routed), func(t *testing.T) {
+			addr := startFakeFiler(t, &stalledListFiler{})
+			s3a := newPutTestServer(t, addr)
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			answer := make(chan *s3_lifecycle_pb.LifecycleDeleteResponse, 1)
+			go func() {
+				resp, _ := s3a.checkSoleSurvivorMarker(ctx, "b", "obj", "m1")
+				answer <- resp
+			}()
+			select {
+			case resp := <-answer:
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.GetOutcome(), resp.GetReason())
+			case <-time.After(10 * time.Second):
+				t.Fatal("the listing outlived its request")
+			}
+		})
+	}
 }
 
 // A null object that cannot be read may still be there. A pointer set to an older

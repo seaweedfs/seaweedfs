@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -197,7 +199,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		// and dispatch. Identity-CAS upstream covers the marker bytes;
 		// this covers the directory shape.
 		if req.ActionKind == s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER {
-			outcome, err := s3a.checkSoleSurvivorMarker(req.Bucket, req.ObjectPath, req.VersionId)
+			outcome, err := s3a.checkSoleSurvivorMarker(ctx, req.Bucket, req.ObjectPath, req.VersionId)
 			if outcome != nil || err != nil {
 				return outcome, err
 			}
@@ -583,13 +585,32 @@ const pendingLatestPointerAge = time.Minute
 // .versions/. A pointer missing next to a new marker is treated as
 // retry-later — the create races with the directory metadata update. Next to
 // an older one it was lost or cleared, and the latest is what a read takes.
-// All of it is read on the object's write owner, where the delete commits: a
-// filer that lags behind can miss a version, which the delete would make latest.
-func (s3a *S3ApiServer) checkSoleSurvivorMarker(bucket, object, versionId string) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
+// The versions, the pointer and the null version are read only on the object's
+// write owner, where the delete commits: a filer that lags behind can miss a
+// version, which the delete would make latest.
+func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, object, versionId string) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
 	bucketDir := s3a.bucketDir(bucket)
 	normalized := s3_constants.NormalizeObjectKey(object)
 	versionsName := normalized + s3_constants.VersionsFolder
-	entries, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, normalized, bucketDir+"/"+versionsName, "", "", false, 2)
+	owner := s3a.routableWriteOwner(bucket, normalized)
+	var entries []*filer_pb.Entry
+	list := func(client filer_pb.SeaweedFilerClient) error {
+		entries = nil
+		return filer_pb.SeaweedList(ctx, client, bucketDir+"/"+versionsName, "", func(entry *filer_pb.Entry, _ bool) error {
+			entries = append(entries, entry)
+			return nil
+		}, "", false, 2)
+	}
+	lookup := s3a.getEntry
+	var err error
+	if owner == "" {
+		err = s3a.withFilerClient(ctx, false, list)
+	} else {
+		err = pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, list)
+		lookup = func(dir, name string) (*filer_pb.Entry, error) {
+			return s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+		}
+	}
 	if err != nil {
 		if isObjectEntryMiss(err) {
 			return noopResolved("NOT_FOUND"), nil
@@ -609,7 +630,7 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(bucket, object, versionId string
 	// and then updates the parent directory's Extended map. Reading
 	// before the second step lands would see count==1 but no pointer;
 	// retry-later rather than mistakenly delete.
-	versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, bucketDir, versionsName)
+	versionsEntry, err := lookup(bucketDir, versionsName)
 	if err != nil {
 		if isObjectEntryMiss(err) {
 			return noopResolved("NOT_FOUND"), nil
@@ -637,15 +658,15 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(bucket, object, versionId string
 	// <bucket>/<key>. Both regular files and explicit S3 directory-key
 	// markers (object names ending in /) qualify; the listing path
 	// (s3api_object_versioning.go processExplicitDirectory) treats both
-	// as the null version.
-	bareEntry, err := s3a.getObjectEntryRoutedByKey(bucket, normalized)
+	// as the null version. A file "dir" is not the key "dir/".
+	bareEntry, err := lookup(util.NewFullPath(bucketDir, normalized).DirAndName())
 	if err != nil {
 		if isObjectEntryMiss(err) {
 			return nil, nil
 		}
 		return retryLater("TRANSPORT_ERROR: null-version lookup: " + err.Error()), nil
 	}
-	if bareEntry != nil && (!bareEntry.IsDirectory || bareEntry.IsDirectoryKeyObject()) {
+	if bareEntry.IsDirectoryKeyObject() || !bareEntry.IsDirectory && !strings.HasSuffix(normalized, "/") {
 		return noopResolved("NULL_VERSION_PRESENT"), nil
 	}
 	return nil, nil
