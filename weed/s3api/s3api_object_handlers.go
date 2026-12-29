@@ -1019,6 +1019,10 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if s3a.serveArchiveMember(w, r, bucket, object) {
+		return
+	}
+
 	// Handle directory objects with shared logic
 	if s3a.handleDirectoryObjectRequest(w, r, bucket, object, "GetObjectHandler") {
 		return // Directory object request was handled
@@ -2754,6 +2758,10 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	versionId := r.URL.Query().Get("versionId")
 	if errCode := s3a.checkVersionIdConfigured(bucket, versionId); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	if s3a.serveArchiveMember(w, r, bucket, object) {
 		return
 	}
 

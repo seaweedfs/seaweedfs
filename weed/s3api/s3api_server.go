@@ -87,6 +87,9 @@ type S3ApiServerOption struct {
 	// AllowBackslashInKey keeps '\' a literal object-key character instead of
 	// normalizing it to '/', matching AWS S3 where the two are distinct keys.
 	AllowBackslashInKey bool
+	// ReadInsideArchives serves GET, HEAD and listing of keys below a stored
+	// zip from inside the archive, unless an object has the key.
+	ReadInsideArchives bool
 	// LancePort is advertised to the master so admin can point workers at the
 	// Lance Namespace; 0 when this gateway serves none.
 	LancePort uint32
@@ -167,6 +170,9 @@ type S3ApiServer struct {
 	// teardown waits on context.Background() fetches. The chunkCache field
 	// is nil in this commit; a follow-up wires in an in-memory chunk cache.
 	readerCache *filer.ReaderCache
+	// archives has the indexes of the archives read into; nil unless
+	// ReadInsideArchives is set.
+	archives *archiveCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
 	ownerIndexReady atomic.Bool
@@ -404,6 +410,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
 	}
+	if option.ReadInsideArchives {
+		s3ApiServer.archives = newArchiveCache(archiveCacheBytes)
+	}
 
 	if len(option.Filers) > 0 {
 		// Reuse the lock client built in the masters block (already subscribed to
@@ -445,13 +454,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, code := s3ApiServer.getBucketConfig(bucket)
 		return code
 	}
-	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil {
-			return nil, errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
-		}
-		return entry.GetExtended(), true
-	}
+	iam.objectEntryForPolicy = s3ApiServer.objectEntryForPolicy
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no
 	// extra filer lookup when the answer is cached.

@@ -138,6 +138,9 @@ func (s3a *S3ApiServer) ListObjectsV2Handler(w http.ResponseWriter, r *http.Requ
 		listRequest.userMetadata = s3a.listMetadataFor(r, bucket)
 	}
 	response, err := s3a.listFilerEntries(r.Context(), listRequest)
+	if err == nil {
+		response, err = s3a.listInsideArchive(r, listRequest, response)
+	}
 
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -294,7 +297,7 @@ func (s3a *S3ApiServer) ListObjectsV1Handler(w http.ResponseWriter, r *http.Requ
 	requestMarker := decodeListContinuationToken(listMarker)
 	marker := adjustMarkerForDelimiter(requestMarker, originalPrefix, delimiter)
 
-	response, err := s3a.listFilerEntries(r.Context(), listObjectsRequest{
+	listRequest := listObjectsRequest{
 		bucket:          bucket,
 		prefix:          originalPrefix,
 		marker:          marker,
@@ -303,7 +306,11 @@ func (s3a *S3ApiServer) ListObjectsV1Handler(w http.ResponseWriter, r *http.Requ
 		maxKeys:         maxKeys,
 		encodingTypeUrl: encodingTypeUrl,
 		fetchOwner:      true,
-	})
+	}
+	response, err := s3a.listFilerEntries(r.Context(), listRequest)
+	if err == nil {
+		response, err = s3a.listInsideArchive(r, listRequest, response)
+	}
 
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)

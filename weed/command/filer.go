@@ -102,6 +102,8 @@ const s3PreStopSecondsUsage = "seconds to keep serving after SIGTERM, with /stat
 // key still collapses: a filer entry name cannot contain an empty segment.
 const allowBackslashInKeyUsage = "treat backslash as a regular object-key character instead of converting it to '/' (aws-compatible; '//' still collapses)"
 
+const readInsideArchivesUsage = "serve GET, HEAD and listing of keys below a stored .zip object, such as photos.zip/2024/a.jpg, from inside the archive. An object stored under the key itself is served first. Needs read permission on the archive too"
+
 // The S3 gateway's filer timeouts, shared by every command that runs it. They
 // decide how long a read waits on a filer it cannot reach, e.g. one across a
 // network partition that drops packets instead of refusing connections.
@@ -267,6 +269,7 @@ func init() {
 	filerS3Options.readerCacheSizeMB = cmdFiler.Flag.Int64("s3.readerCacheSizeMB", 0, "memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs (0 means unlimited)")
 	filerS3Options.allowUntrustedRemoteEndpoints = cmdFiler.Flag.Bool("s3.allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	filerS3Options.allowBackslashInKey = cmdFiler.Flag.Bool("s3.allowBackslashInKey", false, allowBackslashInKeyUsage)
+	filerS3Options.readInsideArchives = cmdFiler.Flag.Bool("s3.readInsideArchives", false, readInsideArchivesUsage)
 	filerS3Options.iamSelfServiceRequiresGrant = cmdFiler.Flag.Bool("s3.iam.selfServiceRequiresGrant", false, iamSelfServiceRequiresGrantUsage)
 	filerS3Options.routedLookupTimeout = cmdFiler.Flag.Duration("s3.routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
 	filerS3Options.unreachableOwnerTTL = cmdFiler.Flag.Duration("s3.unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)
