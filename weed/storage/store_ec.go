@@ -789,7 +789,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 		glog.V(0).Infof("read local ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, actualOffset, localErr)
 	}
 
-	for relocated := false; ; relocated = true {
+	for relocated := 0; ; relocated++ {
 		ecVolume.ShardLocationsLock.RLock()
 		known := maps.Clone(ecVolume.ShardLocations)
 		readHints := ecVolume.ShardReadHints[shardId]
@@ -816,7 +816,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 
 		// try reading by recovering from other shards
 		_, is_deleted, err = s.recoverOneRemoteEcShardInterval(needleId, ecVolume, shardId, data, actualOffset)
-		if err == nil || is_deleted || relocated || !s.relocateEcShards(ecVolume, known) {
+		if err == nil || is_deleted || relocated == ecRelocateRetries || !s.relocateEcShards(ecVolume, known) {
 			break
 		}
 		glog.V(0).Infof("recover ec shard %d.%d : %v, trying its shards where they are now", ecVolume.VolumeId, shardId, err)
@@ -1256,14 +1256,22 @@ func (s *Store) cachedLookupEcShardLocations(ecVolume *erasure_coding.EcVolume) 
 	return s.lookupEcShardLocations(ecVolume, ecCtx)
 }
 
-// relocateEcShards asks the master for the shards again after a read could not
-// gather enough of them from the holders in known, and reports whether it now
-// names another holder. Shards on the move, as while ec.balance spreads a fresh
-// volume, outrun the window of the cached map. Reads that fail together share
-// one lookup.
+// ecRelocateRetries lets a read try what another one has just learned about the
+// shards, and then what the master answers itself.
+const ecRelocateRetries = 2
+
+// relocateEcShards finds other holders after a read could not gather enough
+// shards from those in known, in the map by now or else by asking the master
+// again, and reports whether there are any. Shards on the move, as while
+// ec.balance spreads a fresh volume, outrun the window of the cached map. Reads
+// that fail together share one lookup.
 func (s *Store) relocateEcShards(ecVolume *erasure_coding.EcVolume, known map[erasure_coding.ShardId][]pb.ServerAddress) bool {
 	failedAt := time.Now()
 	ecVolume.ShardRelocateLock.Lock()
+	defer ecVolume.ShardRelocateLock.Unlock()
+	if namesOtherEcHolders(ecVolume, known) {
+		return true
+	}
 	if startedAt := time.Now(); !ecVolume.ShardRelocateTime.After(failedAt) {
 		ecCtx := ecVolume.ECContext
 		if ecCtx == nil {
@@ -1277,8 +1285,10 @@ func (s *Store) relocateEcShards(ecVolume *erasure_coding.EcVolume, known map[er
 		}
 		ecVolume.ShardRelocateTime = startedAt
 	}
-	ecVolume.ShardRelocateLock.Unlock()
+	return namesOtherEcHolders(ecVolume, known)
+}
 
+func namesOtherEcHolders(ecVolume *erasure_coding.EcVolume, known map[erasure_coding.ShardId][]pb.ServerAddress) bool {
 	ecVolume.ShardLocationsLock.RLock()
 	defer ecVolume.ShardLocationsLock.RUnlock()
 	for shardId, holders := range ecVolume.ShardLocations {

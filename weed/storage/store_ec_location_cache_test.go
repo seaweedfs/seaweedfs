@@ -728,6 +728,18 @@ func TestReadOneEcShardIntervalFollowsShardsThatMoved(t *testing.T) {
 		t.Errorf("the read asked the master %d times, want 1", got)
 	}
 
+	// What another read has learned meanwhile is used without asking again.
+	known := make(map[erasure_coding.ShardId][]pb.ServerAddress)
+	for shardId := range erasure_coding.ShardId(erasure_coding.TotalShardsCount) {
+		known[shardId] = []pb.ServerAddress{left}
+	}
+	if !store.relocateEcShards(ecVolume, known) {
+		t.Error("the holders in the map went unnoticed")
+	}
+	if got := master.lookups.Load(); got != 1 {
+		t.Errorf("%d lookups, want no other one", got)
+	}
+
 	// Shards that are nowhere else fail the reads, which share their lookups.
 	master.holder.Store(peerLocation(t, left))
 	master.onLookup = func() { time.Sleep(200 * time.Millisecond) }
@@ -776,6 +788,9 @@ func TestReadOneEcShardIntervalGivesUpOnASilentMaster(t *testing.T) {
 	case err := <-done:
 		if err == nil {
 			t.Error("the read succeeded without any shard")
+		}
+		if master.lookups.Load() == 0 {
+			t.Error("the read never asked the master")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the read still waits for the master")

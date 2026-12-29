@@ -1289,6 +1289,10 @@ fn claim_shard_locations_refresh(
     })
 }
 
+/// Bounds asking the master from connecting to the end of its answer: reads wait
+/// for it, and can go on without one (Go's `ecShardLookupTimeout`).
+const EC_SHARD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Look the shards up and merge the reply into the cache: a complete one is the
 /// new map, an incomplete one (< data_shards) only puts the holders it names
 /// first. `None` leaves the cache as it was, with the stale mark back: nothing
@@ -1299,7 +1303,11 @@ async fn lookup_ec_shard_locations(
     data_shards: usize,
     expected_encode_ts_ns: i64,
 ) -> Option<HashMap<ShardId, Vec<String>>> {
-    let merged = match cached_lookup_ec_shard_locations(state, vid).await {
+    let lookup = cached_lookup_ec_shard_locations(state, vid);
+    let reply = tokio::time::timeout(EC_SHARD_LOOKUP_TIMEOUT, lookup)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let merged = match reply {
         Ok(fresh) => {
             write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
         }
@@ -1318,11 +1326,15 @@ async fn lookup_ec_shard_locations(
     merged
 }
 
-/// Ask the master for the shards again after a read could not gather enough of
-/// them from the holders in `known`, and return the map if it now names another
-/// holder. Shards on the move, as while ec.balance spreads a fresh volume,
-/// outrun the window of the cached map. Reads that fail together share one
-/// lookup. Go's `relocateEcShards`.
+/// Lets a read try what another one has just learned about the shards, and then
+/// what the master answers itself (Go's `ecRelocateRetries`).
+const EC_RELOCATE_RETRIES: usize = 2;
+
+/// Find other holders after a read could not gather enough shards from those in
+/// `known`, in the map by now or else by asking the master again, and return the
+/// map if there are any. Shards on the move, as while ec.balance spreads a fresh
+/// volume, outrun the window of the cached map. Reads that fail together share
+/// one lookup. Go's `relocateEcShards`.
 async fn relocate_ec_shards(
     state: &Arc<VolumeServerState>,
     iv: EcInterval,
@@ -1337,6 +1349,9 @@ async fn relocate_ec_shards(
             .clone()
     };
     let mut last_started = relocate.lock().await;
+    if let Some(now) = other_ec_holders(state, iv, known) {
+        return Some(now);
+    }
     if last_started.is_none_or(|at| at <= failed_at) {
         let started = Instant::now();
         {
@@ -1347,8 +1362,15 @@ async fn relocate_ec_shards(
         lookup_ec_shard_locations(state, iv.vid, data_shards, iv.expected_encode_ts_ns).await;
         *last_started = Some(started);
     }
-    drop(last_started);
+    other_ec_holders(state, iv, known)
+}
 
+/// The cached map, if it names a holder that is not in `known`.
+fn other_ec_holders(
+    state: &Arc<VolumeServerState>,
+    iv: EcInterval,
+    known: &HashMap<ShardId, Vec<String>>,
+) -> Option<HashMap<ShardId, Vec<String>>> {
     let store = state.store.read().unwrap();
     let (now, _) = find_ec_volume_for_scrub(&store, iv.vid, iv.expected_encode_ts_ns)?
         .shard_locations_snapshot();
@@ -1366,7 +1388,9 @@ async fn cached_lookup_ec_shard_locations(
 ) -> io::Result<HashMap<ShardId, Vec<String>>> {
     let master = state.current_master().await;
     if master.is_empty() {
-        return Err(io::Error::other("no master leader known for ec shard lookup"));
+        return Err(io::Error::other(
+            "no master leader known for ec shard lookup",
+        ));
     }
 
     let grpc_addr =
@@ -1512,9 +1536,13 @@ async fn fetch_one_interval(
 ) -> io::Result<(Vec<u8>, bool)> {
     let EcInterval { vid, shard_id, .. } = iv;
     let mut result = read_or_recover_ec_shard_interval(state, iv, map).await;
-    if let Err(e) = &result
-        && let Some(locations) = relocate_ec_shards(state, iv, map.locations, map.data_shards).await
-    {
+    let mut relocated = None;
+    for _ in 0..EC_RELOCATE_RETRIES {
+        let Err(e) = &result else { break };
+        let known = relocated.as_ref().unwrap_or(map.locations);
+        let Some(locations) = relocate_ec_shards(state, iv, known, map.data_shards).await else {
+            break;
+        };
         tracing::info!(
             "read ec shard {}.{}: {}, trying its shards where they are now",
             vid.0,
@@ -1522,7 +1550,7 @@ async fn fetch_one_interval(
             e
         );
         let map = EcShardMap {
-            locations: &locations,
+            locations: relocated.insert(locations),
             ..map
         };
         result = read_or_recover_ec_shard_interval(state, iv, map).await;
