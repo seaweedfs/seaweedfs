@@ -500,11 +500,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 // holding one is reloaded instead.
 func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, copies int) error {
 	// The freeze itself is never saved, so a mark found now is an operator's.
-	savedReadOnly, err := volumeSavedReadOnly(commandEnv, volumeId, source)
+	info, err := savedVolumeInfo(commandEnv, volumeId, source)
 	if err != nil {
 		return fmt.Errorf("read volume status: %w", err)
 	}
-	if savedReadOnly {
+	if info.GetReadOnly() {
 		return operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			return remountVolume(client, volumeId)
 		})
@@ -539,13 +539,13 @@ func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.V
 	return errors.Join(leftReadonly...)
 }
 
-// volumeSavedReadOnly reports whether the server keeps a read-only mark for the
-// volume across restarts.
-func volumeSavedReadOnly(commandEnv *CommandEnv, volumeId needle.VolumeId, server pb.ServerAddress) (bool, error) {
+// savedVolumeInfo returns what the server keeps for the volume across restarts,
+// such as a read-only mark.
+func savedVolumeInfo(commandEnv *CommandEnv, volumeId needle.VolumeId, server pb.ServerAddress) (*volume_server_pb.VolumeInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	resp, err := volume_move.NewMover(commandEnv.option.GrpcDialOption).ReadVolumeFileStatus(ctx, volumeId, server)
-	return resp.GetVolumeInfo().GetReadOnly(), err
+	return resp.GetVolumeInfo(), err
 }
 
 // tierUploadSourceAttached reports whether the source already serves the
