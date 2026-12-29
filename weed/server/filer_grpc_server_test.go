@@ -149,6 +149,13 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 		Attributes:  &filer_pb.FuseAttributes{FileMode: 0770 | uint32(os.ModeDir)},
 		Extended:    map[string][]byte{s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true")},
 	}
+	// deleting the latest version makes the folder name an older one, or none
+	versionFolder := proto.Clone(markerFolder).(*filer_pb.Entry)
+	versionFolder.Extended = map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_0")}
+	emptyFolder := proto.Clone(markerFolder).(*filer_pb.Entry)
+	emptyFolder.Extended = nil
+	plainFolder := proto.Clone(markerFolder).(*filer_pb.Entry)
+	plainFolder.Name = "k"
 	emptyObject := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileMode: 0770}}
 	// entries carrying a delete's attribute without being what a delete stores
 	remoteMarker := proto.Clone(marker).(*filer_pb.Entry)
@@ -168,6 +175,9 @@ func TestOverQuotaBucketTakesDeleteRecords(t *testing.T) {
 	}{
 		{"delete marker", 1, []string{bucketRule}, "/buckets/bkt/k.versions", marker, true},
 		{"versions folder naming a marker", 1, []string{bucketRule}, "/buckets/bkt", markerFolder, true},
+		{"versions folder naming an older version", 1, []string{bucketRule}, "/buckets/bkt", versionFolder, true},
+		{"versions folder naming none", 1, []string{bucketRule}, "/buckets/bkt", emptyFolder, true},
+		{"other folder naming a marker", 1, []string{bucketRule}, "/buckets/bkt", plainFolder, false},
 		{"empty object", 1, []string{bucketRule}, "/buckets/bkt", emptyObject, false},
 		{"remote-backed marker", 1, []string{bucketRule}, "/buckets/bkt/k.versions", remoteMarker, false},
 		{"hard link to a file, marked as one", 1, []string{bucketRule}, "/buckets/bkt/k.versions", linkedMarker, false},
