@@ -138,6 +138,16 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 		})
 	}
 
+	t.Run("the table deleted right after the mount", func(t *testing.T) {
+		option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
+		process, err := option.makeBucketedEventProcessor(nil)
+		require.NoError(t, err)
+		require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: 99, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: withBucket}}}))
+		require.NoError(t, process(tableChange(nil, content, 99)))
+		require.NotContains(t, option.mappings.Mappings, bucket)
+	})
+
 	// A replay that starts past the mount sees the unmount first, and the
 	// events of the purge after it are later than the mount.
 	t.Run("unmounted before the replay saw the mount", func(t *testing.T) {

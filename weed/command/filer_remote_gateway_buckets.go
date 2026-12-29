@@ -230,6 +230,13 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					PrimaryBucketStorageName: option.mappings.PrimaryBucketStorageName,
 					Mappings:                 map[string]*remote_pb.RemoteStorageLocation{},
 				}
+				// The replay has come to what the deleted table held.
+				deleted, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
+				for bucket, mount := range later {
+					if deleted.Mappings[bucket].GetMountedAtNs() == mount.MountedAtNs {
+						delete(later, bucket)
+					}
+				}
 			}
 			if strings.HasSuffix(message.OldEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
 				conf := &remote_pb.RemoteConf{}
