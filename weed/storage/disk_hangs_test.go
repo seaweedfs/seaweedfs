@@ -48,6 +48,12 @@ func TestReadEcShardNeedleWhileADiskHangs(t *testing.T) {
 	hangDisk(t, hanging)
 	require.NoError(t, readWrittenEcNeedle(t, store, vid, n))
 
+	// not with the index of another encode run
+	other, _ := store.Locations[1].FindEcVolume(vid)
+	other.EncodeTsNs++
+	require.ErrorIs(t, readWrittenEcNeedle(t, store, vid, n), backend.ErrDiskHangs)
+	other.EncodeTsNs--
+
 	// a delete that only the disk that hangs has recorded
 	ev, _ := store.Locations[0].FindEcVolume(vid)
 	require.NoError(t, ev.DeleteNeedleFromEcx(n.Id))

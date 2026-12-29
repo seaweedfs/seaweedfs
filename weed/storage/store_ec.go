@@ -656,8 +656,12 @@ func (s *Store) UnloadEcVolume(vid needle.VolumeId) {
 
 func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadSizeFn func(size types.Size)) (int, error) {
 	var indexErr error
+	var hanging *erasure_coding.EcVolume
 	for _, location := range s.Locations {
 		if localEcVolume, found := location.FindEcVolume(vid); found {
+			if hanging != nil && localEcVolume.EncodeTsNs != hanging.EncodeTsNs {
+				continue // its index is of another encode run
+			}
 
 			offset, size, intervals, err := localEcVolume.LocateEcShardNeedle(n.Id, localEcVolume.Version)
 			if err != nil {
@@ -669,6 +673,7 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 				if localEcVolume.IsNeedleDeleted(n.Id) {
 					return 0, ErrorDeleted
 				}
+				hanging = localEcVolume
 				continue
 			}
 			if size.IsDeleted() {
