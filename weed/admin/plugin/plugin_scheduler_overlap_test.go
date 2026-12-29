@@ -363,3 +363,24 @@ func TestWorkOfAGivenUpJobIsProposedAgain(t *testing.T) {
 	}})
 	await(t, "the dispatch", done)
 }
+
+// The record of a job that is retried keeps its work from being proposed again, so it is
+// not pruned, however many newer jobs there are.
+func TestJobsThatRunAgainAreNotPruned(t *testing.T) {
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	p.setDispatching("retried", context.Background())
+
+	p.jobsMu.Lock()
+	defer p.jobsMu.Unlock()
+	for i := 0; i < maxTrackedJobsTotal; i++ {
+		id := fmt.Sprintf("waiting-%d", i)
+		p.jobs[id] = &TrackedJob{JobID: id, State: "job_state_pending"}
+	}
+	p.jobs["retried"] = &TrackedJob{JobID: "retried", State: StateFailed}
+	p.jobs["finished"] = &TrackedJob{JobID: "finished", State: StateFailed, UpdatedAt: timeToPtr(time.Now())}
+	p.pruneTrackedJobsLocked()
+	require.NotNil(t, p.jobs["retried"])
+	require.Nil(t, p.jobs["finished"])
+}

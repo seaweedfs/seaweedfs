@@ -1447,6 +1447,9 @@ func (r *Plugin) pruneTrackedJobsLocked() {
 	}
 	terminalJobs := make([]sortableJob, 0)
 	for jobID, job := range r.jobs {
+		if r.isDispatchingLocked(jobID) {
+			continue
+		}
 		if job.State == StateSucceeded ||
 			job.State == StateFailed ||
 			job.State == StateCanceled {
