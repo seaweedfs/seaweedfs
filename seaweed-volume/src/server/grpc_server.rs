@@ -26,6 +26,7 @@ use crate::storage::volume::{
 };
 use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
 
+use super::disk_io;
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
@@ -1275,17 +1276,12 @@ impl VolumeServer for VolumeGrpcService {
             if !req.skip_cookie_check || is_ec_volume {
                 let original_cookie = n.cookie;
                 if !is_ec_volume {
-                    use crate::server::handlers::delete_read_option;
+                    use crate::server::handlers::read_for_delete;
                     let vol = {
                         let store = self.state.store.read().unwrap();
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
-                    let mut found = vol
-                        .as_ref()
-                        .ok_or(crate::storage::volume::VolumeError::NotFound)
-                        .and_then(|vol| {
-                            vol.read_needle_with_option(&mut n, &mut delete_read_option())
-                        });
+                    let mut found = read_for_delete(vol.as_ref(), &mut n).await;
                     if (found.is_err() || n.cookie != original_cookie)
                         && let Some(vol) = &vol
                     {
@@ -1303,7 +1299,7 @@ impl VolumeServer for VolumeGrpcService {
                         // the write this delete undoes can still be queued here
                         vol.cancel_pending_writes(file_id.key, original_cookie);
                         n.id = file_id.key; // a failed read can have found another needle
-                        found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+                        found = read_for_delete(Some(vol), &mut n).await;
                     }
                     match found {
                         Ok(_) => {}
@@ -1432,7 +1428,7 @@ impl VolumeServer for VolumeGrpcService {
                     Some(vol) if vol.is_no_write_or_delete() => {
                         Err(crate::storage::volume::VolumeError::ReadOnly(file_id.volume_id))
                     }
-                    Some(vol) => vol.delete_needle(&mut n, req.fsync),
+                    Some(vol) => crate::server::handlers::delete_needle(vol, n, req.fsync).await,
                 };
                 match delete_result {
                     Ok(size) => {
@@ -3185,8 +3181,7 @@ impl VolumeServer for VolumeGrpcService {
             return Err(failed_read(Status::invalid_argument(msg)));
         }
 
-        let store = self.store_read();
-        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+        let (_, vol) = self.store_read().find_volume(vid).ok_or_else(|| {
             failed_read(Status::not_found(format!("not found volume id {}", vid)))
         })?;
 
@@ -3207,7 +3202,8 @@ impl VolumeServer for VolumeGrpcService {
             ))));
         }
 
-        let blob = vol.read_needle_blob(offset, size).map_err(|e| {
+        let read = disk_io::run(move || vol.read_needle_blob(offset, size)).await;
+        let blob = read.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
             failed_read(Status::internal(format!(
                 "read needle blob offset {} size {}: {}",
                 offset, size.0, e
@@ -3227,8 +3223,7 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let needle_id = NeedleId(req.needle_id);
 
-        let store = self.state.store.read().unwrap();
-        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+        let (_, vol) = self.store_read().find_volume(vid).ok_or_else(|| {
             failed_read(Status::not_found(format!(
                 "not found volume id {} and read needle metadata at ec shards is not supported",
                 vid
@@ -3243,7 +3238,10 @@ impl VolumeServer for VolumeGrpcService {
             flags: 0x08,
             ..Needle::default()
         };
-        vol.read_needle_meta_at(&mut n, offset, size)
+        let read = disk_io::run(move || vol.read_needle_meta_at(&mut n, offset, size).map(|_| n));
+        let n = read
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
             .map_err(|e| failed_read(Status::internal(format!("read needle meta: {}", e))))?;
 
         let ttl_str = n.ttl.as_ref().map_or(String::new(), |t| t.to_string());
@@ -3277,13 +3275,14 @@ impl VolumeServer for VolumeGrpcService {
             vol
         };
 
-        vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size)
-            .map_err(|e| {
-                failed_write(Status::internal(format!(
-                    "write blob needle {} size {}: {}",
-                    needle_id.0, size.0, e
-                )))
-            })?;
+        let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
+        let written = disk_io::append(write).await;
+        written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
+            failed_write(Status::internal(format!(
+                "write blob needle {} size {}: {}",
+                needle_id.0, size.0, e
+            )))
+        })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
     }

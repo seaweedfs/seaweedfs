@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::absolute_display_path;
+use super::disk_io;
 use super::grpc_client::{
     GrpcDialOptions, OutgoingGrpcTlsConfig, connect_channel, master_client, parse_grpc_address,
     volume_server_client,
@@ -5244,18 +5245,26 @@ async fn write_upload_needle(
     tokio::spawn(async move {
         let _charge = charge;
         pending.wait_for_earlier_writes().await;
-        // Inline, as the write below is: compared before the locks either way.
-        vol.check_rewrite(&n, &mut pending);
+        let write = move || {
+            // compared before the locks
+            vol.check_rewrite(&n, &mut pending);
+            if fsync {
+                vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
+                    .pop()
+                    .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
+                    .map(Ok)
+            } else {
+                vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+            }
+        };
         if fsync {
-            vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
-                .pop()
-                .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
-                .map(Ok)
+            disk_io::run(write).await
         } else {
-            vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+            disk_io::append(write).await
         }
     })
     .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     .unwrap_or_else(|e| {
         Err(crate::storage::volume::VolumeError::Io(
             std::io::Error::other(format!("upload write task failed: {e}")),
@@ -5283,6 +5292,38 @@ pub(crate) fn delete_read_option() -> ReadOption {
         attempt_meta_only: true,
         must_meta_only: true,
         ..ReadOption::default()
+    }
+}
+
+/// Reads what a delete needs to know of a needle into `n`.
+pub(crate) async fn read_for_delete(
+    vol: Option<&Arc<crate::storage::volume::Volume>>,
+    n: &mut Needle,
+) -> Result<(), crate::storage::volume::VolumeError> {
+    let vol = vol
+        .ok_or(crate::storage::volume::VolumeError::NotFound)?
+        .clone();
+    let mut read = n.clone();
+    let (found, read) = disk_io::run(move || {
+        let found = vol.read_needle_with_option(&mut read, &mut delete_read_option());
+        (found.map(|_| ()), read)
+    })
+    .await?;
+    *n = read;
+    found
+}
+
+/// Appends the tombstone of a needle.
+pub(crate) async fn delete_needle(
+    vol: Arc<crate::storage::volume::Volume>,
+    mut n: Needle,
+    fsync: bool,
+) -> Result<Size, crate::storage::volume::VolumeError> {
+    let delete = move || vol.delete_needle(&mut n, fsync);
+    if fsync {
+        disk_io::run(delete).await?
+    } else {
+        disk_io::append(delete).await?
     }
 }
 
@@ -5563,17 +5604,14 @@ pub async fn delete_handler(
         let replicated = vol
             .as_ref()
             .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
-        let mut found = vol
-            .as_ref()
-            .ok_or(crate::storage::volume::VolumeError::NotFound)
-            .and_then(|vol| vol.read_needle_with_option(&mut n, &mut delete_read_option()));
+        let mut found = read_for_delete(vol.as_ref(), &mut n).await;
         if found.is_err()
             && (is_replicate || replicated)
             && let Some(vol) = &vol
         {
             // the write this delete undoes can still be queued here
             vol.cancel_pending_writes(needle_id, original_cookie);
-            found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+            found = read_for_delete(Some(vol), &mut n).await;
         }
         match found {
             Ok(_) => {}
@@ -5678,16 +5716,7 @@ pub async fn delete_handler(
             Ok(vol) if vol.is_no_write_or_delete() => {
                 Err(crate::storage::volume::VolumeError::ReadOnly(vid))
             }
-            Ok(vol) if fsync => {
-                tokio::task::spawn_blocking(move || vol.delete_needle(&mut n, true))
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(crate::storage::volume::VolumeError::Io(
-                            std::io::Error::other(e),
-                        ))
-                    })
-            }
-            Ok(vol) => vol.delete_needle(&mut n, false),
+            Ok(vol) => delete_needle(vol, n, fsync).await,
         }
     };
 
@@ -12109,6 +12138,60 @@ pub(crate) mod tests {
             .body(Body::empty())
             .unwrap();
         delete_handler(State(state.clone()), request).await.status()
+    }
+
+    /// Uploads and deletes that wait for a disk do not take the last thread of the
+    /// runtime, which the requests for the other disks need.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_uploads_and_deletes_leave_the_runtime_a_thread() {
+        use crate::storage::volume::{needle_read_hook, needle_write_hook};
+        use std::sync::mpsc;
+
+        const FIRST_ID: u64 = 0x6e7a_0601;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        for delete in [false, true] {
+            let disk = Arc::new(std::sync::RwLock::new(()));
+            let (mut read_hooks, mut write_hooks) = (Vec::new(), Vec::new());
+            let mut requests = Vec::new();
+            let disk_hangs = disk.write().unwrap();
+            for id in FIRST_ID..FIRST_ID + 4 {
+                let disk = disk.clone();
+                let wait = move |_| drop(disk.read());
+                let state = state.clone();
+                if delete {
+                    read_hooks.push(needle_read_hook::register(NeedleId(id), wait));
+                    let path = format!("/1,{:x}{:08x}", id, 0);
+                    requests.push(tokio::spawn(async move {
+                        assert_eq!(send_delete(&state, &path).await, StatusCode::ACCEPTED);
+                    }));
+                } else {
+                    write_hooks.push(needle_write_hook::register(NeedleId(id), wait));
+                    let mut n = Needle {
+                        id: NeedleId(id),
+                        data: b"data".to_vec(),
+                        ..Needle::default()
+                    };
+                    n.checksum = CRC::new(&n.data);
+                    requests.push(tokio::spawn(async move {
+                        let written = write_tracked_needle(&state, n, false, 0).await;
+                        written.unwrap().unwrap();
+                    }));
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let all_wait = requests.iter().all(|request| !request.is_finished());
+            let (tx, rx) = mpsc::channel();
+            tokio::spawn(async move { tx.send(()) });
+            let other_request = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(disk_hangs);
+            assert!(all_wait, "delete: {delete}");
+            assert!(other_request.is_ok(), "no thread left, delete: {delete}");
+            for request in requests {
+                request.await.unwrap();
+            }
+        }
     }
 
     #[test]
