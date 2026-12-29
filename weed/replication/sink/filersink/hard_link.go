@@ -89,8 +89,8 @@ func linkedFile(client filer_pb.SeaweedFilerClient, path util.FullPath, linkId [
 
 // linkName makes key a name of the target's hard-linked file linkId and returns
 // it as stored. existing is what key holds now. It returns nil when the target
-// has no such file yet and existing cannot become it.
-func (fs *FilerSink) linkName(client filer_pb.SeaweedFilerClient, key string, existing *filer_pb.Entry, linkId []byte, signatures []int32) (*filer_pb.Entry, error) {
+// has no such file yet and existing cannot become it. condition guards existing.
+func (fs *FilerSink) linkName(client filer_pb.SeaweedFilerClient, key string, existing *filer_pb.Entry, linkId []byte, signatures []int32, condition *filer_pb.WriteCondition) (*filer_pb.Entry, error) {
 	dir, name := util.FullPath(key).DirAndName()
 	linked, err := linkedFile(client, util.FullPath(key), linkId)
 	if err != nil {
@@ -113,7 +113,7 @@ func (fs *FilerSink) linkName(client filer_pb.SeaweedFilerClient, key string, ex
 		})
 	} else {
 		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: dir, Entry: linked, IsFromOtherCluster: true, Signatures: signatures,
+			Directory: dir, Entry: linked, IsFromOtherCluster: true, Signatures: signatures, Condition: condition,
 		})
 	}
 	if err != nil {
@@ -166,7 +166,7 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	}
 	if !satisfied(linked) {
 		if own == nil {
-			if own, err = fs.linkName(client, ownKey, nil, linkId, signatures); isLinkRefused(err) {
+			if own, err = fs.linkName(client, ownKey, nil, linkId, signatures, nil); isLinkRefused(err) {
 				glog.Warningf("skip %s, a write of a file in another bucket: %v", key, err)
 				return nil
 			}

@@ -544,7 +544,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 	if existing != nil && fs.sameLink(existing, entry) {
 		linkId = existing.HardLinkId
 	} else if len(linkId) > 0 {
-		linked, err := fs.linkName(client, key, existing, linkId, signatures)
+		linked, err := fs.linkName(client, key, existing, linkId, signatures, nil)
 		if isLinkRefused(err) {
 			glog.Warningf("replicate %s as a file of its own: %v", key, err)
 			linkId = nil
@@ -678,11 +678,18 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 	// An entry newer than the renamed file is replaced only as inspected: a write
 	// made on the target since fails the update, and the retried event decides again.
-	var condition *filer_pb.WriteCondition
-	if movingTo != "" && action != updateSkip && getEntryMtimeNs(existingEntry) > getEntryMtimeNs(newEntry) {
-		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(existingEntry).(*filer_pb.Entry)},
+	renamedMtimeNs := getEntryMtimeNs(newEntry)
+	asInspected := func(existing *filer_pb.Entry) *filer_pb.WriteCondition {
+		if movingTo == "" || getEntryMtimeNs(existing) <= renamedMtimeNs {
+			return nil
+		}
+		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(existing).(*filer_pb.Entry)},
 		}}
+	}
+	var condition *filer_pb.WriteCondition
+	if action != updateSkip {
+		condition = asInspected(existingEntry)
 	}
 	isLive, isNewer := false, action == updateSkip
 	// The name became another file, whatever the mtime of the one it leaves.
@@ -747,8 +754,16 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 						return stale(linked) || destinationHoldsContent(linked, newEntry)
 					})
 				}
-				linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures)
-				return err
+				if linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures, condition); err != nil || asInspected(linked) == nil {
+					return err
+				}
+				// as the filer stored it, to tell a later write from
+				resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+				if err != nil {
+					return fmt.Errorf("lookup %s: %w", writtenKey, err)
+				}
+				linked = resp.Entry
+				return nil
 			})
 			if nameReused {
 				return true, err
@@ -774,7 +789,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 				action = updateNormal // a move found all the chunks in it
 			}
 			existingEntry, sameFile, linkCount = linked, linked, linked.HardLinkCounter
-			condition = nil // the link itself changed the entry
+			condition = asInspected(linked)
 		case len(linkId) == 0 && len(existingEntry.HardLinkId) == 0:
 			// refused: it stays the file it is
 		case isNewer && !isLive && !unlinked:

@@ -44,6 +44,8 @@ type moveCluster struct {
 	failNext string
 	// onCopy runs once, when the first chunk is copied
 	onCopy func()
+	// onLinkRead runs once, when a hard-linked file's record is read
+	onLinkRead func()
 	// misses tells whether a lookup of a volume id, or a read of a file id, finds nothing
 	misses func(id string) bool
 }
@@ -117,6 +119,13 @@ func (c *moveCluster) LookupDirectoryEntry(_ context.Context, req *filer_pb.Look
 }
 
 func (c *moveCluster) KvGet(_ context.Context, req *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	c.mu.Lock()
+	onLinkRead := c.onLinkRead
+	c.onLinkRead = nil
+	c.mu.Unlock()
+	if onLinkRead != nil {
+		onLinkRead()
+	}
 	return &filer_pb.KvGetResponse{Value: c.links[string(req.Key)]}, nil
 }
 
@@ -493,6 +502,35 @@ func TestMoveEntryKeepsLocalChangeMadeMeanwhile(t *testing.T) {
 	require.Equal(t, local.Content, target.at("/dst/.m.tmp").Content)
 	require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
 	require.Equal(t, local.Content, target.at("/dst/m").Content)
+}
+
+// The same for a file the source hard-linked meanwhile, which is linked first.
+func TestMoveEntryKeepsLocalChangeMadeWhileLinking(t *testing.T) {
+	linkId := filer.NewHardLinkId()
+	linked := func(entry *filer_pb.Entry) *filer_pb.Entry {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
+		return entry
+	}
+	for _, when := range []string{"before the link", "during the copy"} {
+		t.Run(when, func(t *testing.T) {
+			target, fs := newMoveCluster(t, liveAt(linked(renamed)))
+			target.put("/dst", copyOf(unfinished))
+			local := sourceFile(".m.tmp", 300, 300, "")
+			local.Content = []byte("local")
+			write := func() { target.put("/dst", local) }
+			if when == "before the link" {
+				target.onLinkRead = write
+			} else {
+				local.HardLinkId, local.HardLinkCounter = fs.targetLinkId(linkId), 1
+				target.onCopy = write
+			}
+			require.Error(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated), linked(renamed), nil))
+			require.Equal(t, local.Content, target.at("/dst/.m.tmp").Content)
+			require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated), linked(renamed), nil))
+			require.Equal(t, local.Content, target.at("/dst/m").Content)
+		})
+	}
 }
 
 // The source can have moved on from the new name before the sink gets to the
