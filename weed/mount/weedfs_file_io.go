@@ -518,9 +518,14 @@ func (wfs *WFS) dropUnstoredCreate(fh *FileHandle) {
 	if wfs.metaCache.DropUnstored(context.Background(), path, fh.inode) {
 		glog.V(0).Infof("%s was never stored, no longer listing it", path)
 	}
+	dir, _ := path.DirAndName()
+	if len(fh.markSince(nil).sends) > 0 {
+		// The filer may have stored the file, and sends this mount no event of
+		// its own create: the listing is read again.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+	}
 	// The kernel's listing can name the file as well. Not waited for, as in
 	// invalidateKernelEntrySoon.
-	dir, _ := path.DirAndName()
 	go wfs.invalidateKernelDirListing(util.FullPath(dir))
 }
 

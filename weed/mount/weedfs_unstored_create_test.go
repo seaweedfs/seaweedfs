@@ -32,6 +32,13 @@ func (s *fullBucketFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEnt
 	return resp, err
 }
 
+func (s *fullBucketFiler) ListEntries(r *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if stored := s.stored("/f"); stored != nil && r.StartFromFileName == "" {
+		return stream.Send(&filer_pb.ListEntriesResponse{Entry: stored, SnapshotTsNs: 1})
+	}
+	return nil
+}
+
 func closeFile(wfs *WFS, node, fh uint64) fuse.Status {
 	cancel := make(chan struct{})
 	status := wfs.Flush(cancel, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: node}, Fh: fh})
@@ -71,6 +78,9 @@ func TestCreateNeverStoredIsNotListed(t *testing.T) {
 	wfs.ReleaseHandle(FileHandleId(second.Fh))
 	if st := lookup(); st != fuse.ENOENT {
 		t.Fatalf("lookup of a file that was never stored = %v, want ENOENT", st)
+	}
+	if !wfs.inodeToPath.IsChildrenCached("/") {
+		t.Fatal("a create the filer refused dropped the listing of its directory")
 	}
 
 	fake.refuse.Store(false)
@@ -211,4 +221,26 @@ func TestCreateNeverStoredDropsTheKernelListing(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the kernel's listing still names the file")
 	}
+}
+
+// Nor may a listing leave out such a file: the filer sends the mount no event
+// of its own create.
+func TestCreateStoredWithItsAnswerLostIsListed(t *testing.T) {
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	defer func() { metadataFlushSleep = oldSleep }()
+	fake := &fullBucketFiler{exclusiveCreateFiler: newExclusiveCreateFiler()}
+	wfs, _ := newCreateTestWFS(t)
+	startFakeFiler(t, wfs, fake)
+	wfs.dhMap = NewDirectoryHandleToInode()
+
+	fake.mute.Store(true)
+	created, in := &fuse.CreateOut{}, createIn(syscall.O_RDWR|syscall.O_CREAT)
+	if st := wfs.Create(make(chan struct{}), in, "f", created); st != fuse.OK {
+		t.Fatalf("Create = %v", st)
+	}
+	if st := closeFile(wfs, created.NodeId, created.Fh); st == fuse.OK {
+		t.Fatal("the close reported success without an answer")
+	}
+	requireListing(t, listWholeDirectory(t, wfs, "/", 5000, nil), []string{"f"})
 }
