@@ -80,6 +80,24 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
+	if _, _, _, getErr := filer_pb.GetEntry(context.Background(), commandEnv, util.FullPath(path)); getErr != nil {
+		if !errors.Is(getErr, filer_pb.ErrNotFound) {
+			return fmt.Errorf("get entry %s: %w", path, getErr)
+		}
+		if path != "/" {
+			hasChild := false
+			if listErr := filer_pb.List(context.Background(), commandEnv, path, "", func(entry *filer_pb.Entry, isLast bool) error {
+				hasChild = true
+				return nil
+			}, "", false, 1); listErr != nil {
+				return fmt.Errorf("list %s: %w", path, listErr)
+			}
+			if !hasChild {
+				return fmt.Errorf("get entry %s: %w", path, filer_pb.ErrNotFound)
+			}
+		}
+	}
+
 	var cipherKey util.CipherKey
 	if *isObfuscate {
 		cipherKey = util.GenCipherKey()

@@ -124,6 +124,7 @@ func newFsMetaSaveTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFiler
 	pb.InvalidateGrpcConnection(listener.Addr().String())
 
 	cleanup := func() {
+		pb.InvalidateGrpcConnection(listener.Addr().String())
 		grpcServer.Stop()
 		_ = listener.Close()
 	}
