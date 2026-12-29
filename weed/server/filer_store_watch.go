@@ -29,7 +29,7 @@ var (
 // That is for a store that refuses conflicting commits and holds every path: the
 // ring has the filer's share of all of them. To any other store, a write that is
 // under way here when it is cut off can still get through after a write of the
-// next owner, and undo it.
+// next owner, and undo it. So can one to a store that this filer has for itself.
 func (fs *FilerServer) watchStore(ctx context.Context) {
 	if !fs.filer.DefaultStoreHolds("/") || !fs.filer.RefusesConflictingCommits(ctx, util.FullPath(fs.filer.DirBucketsPath)) {
 		return
@@ -80,15 +80,19 @@ func (fs *FilerServer) storeAnswers(ctx context.Context) bool {
 	}
 }
 
-// othersMayTakeOver reports whether another filer of the lock ring has a store
-// that answers. If none has, leaving helps nobody, and the ring would change
-// for every filer that leaves and comes back. A filer that has lost the masters
+// othersMayTakeOver reports whether the other filers of the lock ring run on
+// this store and it answers one of them. If it answers none, leaving helps nobody,
+// and the ring would change for every filer that leaves and comes back. A filer that has lost the masters
 // too is cut off itself: to stay out is what it tells them once it is back.
 func (fs *FilerServer) othersMayTakeOver(ctx context.Context) bool {
 	if fs.filer.Dlm == nil {
 		return false
 	}
 	others := slices.DeleteFunc(slices.Clone(fs.filer.Dlm.LockRing.GetSnapshot()), fs.option.Host.Equals)
+	ma := fs.filer.MetaAggregator
+	if ma == nil || slices.ContainsFunc(others, func(other pb.ServerAddress) bool { return !ma.RanOnThisStore(other) }) {
+		return false
+	}
 	if len(others) > 0 && !fs.filer.MasterClient.IsRegistered() {
 		return true
 	}
