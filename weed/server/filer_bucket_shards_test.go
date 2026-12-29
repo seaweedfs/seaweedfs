@@ -575,3 +575,94 @@ func TestNestedCallsWaitForTheNextOwner(t *testing.T) {
 		})
 	}
 }
+
+// droppingFiler gets requests, and answers none.
+type droppingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	net.Listener
+	received atomic.Int32
+	conns    chan net.Conn
+}
+
+func (f *droppingFiler) Accept() (net.Conn, error) {
+	conn, err := f.Listener.Accept()
+	if err == nil {
+		f.conns <- conn
+	}
+	return conn, err
+}
+
+func (f *droppingFiler) drop() error {
+	f.received.Add(1)
+	(<-f.conns).Close()
+	return status.Error(codes.Unavailable, "dropped")
+}
+
+func (f *droppingFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return nil, f.drop()
+}
+
+func (f *droppingFiler) StreamRenameEntry(*filer_pb.StreamRenameEntryRequest, filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	return f.drop()
+}
+
+func (f *droppingFiler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	f.received.Add(1)
+	conn, _, _ := w.(http.Hijacker).Hijack()
+	conn.Close()
+}
+
+// The owner may have made a change before its answer got lost.
+func TestLostAnswersAreNotAskedForAgain(t *testing.T) {
+	for name, call := range map[string]func(ctx context.Context, fs *FilerServer) error{
+		"unary": func(ctx context.Context, fs *FilerServer) error {
+			return pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				_, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: &filer_pb.Entry{Name: "f"}})
+				return err
+			})
+		},
+		"stream": func(ctx context.Context, fs *FilerServer) error {
+			return pb.WithFilerClient(true, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				stream, err := client.StreamRenameEntry(ctx, &filer_pb.StreamRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "f", NewDirectory: "/buckets/b", NewName: "g"})
+				if err == nil {
+					_, err = stream.Recv()
+				}
+				return err
+			})
+		},
+		"nested": func(ctx context.Context, fs *FilerServer) error {
+			return fs.createEntryAtOwner(ctx, &filer.Entry{FullPath: "/buckets/b/f"}, 255)
+		},
+		"HTTP": func(ctx context.Context, fs *FilerServer) error {
+			recorder := httptest.NewRecorder()
+			fs.proxyToBucketOwner(recorder, httptest.NewRequest(http.MethodPut, "/buckets/b/f", strings.NewReader("data")).WithContext(ctx), nil)
+			if recorder.Code != http.StatusOK {
+				return fmt.Errorf("%d %s", recorder.Code, recorder.Body)
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			owner := &droppingFiler{Listener: listener, conns: make(chan net.Conn, 100)}
+			address := serveFiler(t, owner, owner)
+			if name == "HTTP" {
+				server := httptest.NewServer(owner)
+				defer server.Close()
+				address = pb.ServerAddress(strings.TrimPrefix(server.URL, "http://"))
+			}
+			master := &shardMaster{leaseMs: 10_000}
+			fs := newShardTestFiler(t, startFakeMasterServerForLeaderLookup(t, master))
+			master.set(1, address, 10_000)
+			require.NoError(t, fs.renewBucketLease(ctx))
+			began := time.Now()
+			require.Error(t, call(ctx, fs))
+			require.Less(t, time.Since(began), notWriteOwnerRetryLimit/2)
+			require.EqualValues(t, 1, owner.received.Load())
+		})
+	}
+}
