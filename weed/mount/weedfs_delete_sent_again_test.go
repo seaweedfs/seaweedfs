@@ -18,19 +18,24 @@ import (
 // lostDeleteFiler gives no answer to the first delete, which it does all the same
 // if arrives is set. By the time the mount sends the delete again, another client
 // has stored refill, if any. The next lookup fails with lookErr, if set, or
-// shows earlier, what a filer whose store is behind still has at the name.
+// shows earlier, what a filer whose store is behind still has at the name. It
+// imports remote, if set, unless told not to, as one under a remote mount does.
 type lostDeleteFiler struct {
 	*hardLinkFiler
 	arrives bool
 	refill  *filer_pb.Entry
 	lookErr error
 	earlier *filer_pb.Entry
+	remote  *filer_pb.Entry
 	deletes atomic.Int32
 	looks   atomic.Int32
 }
 
 func (s *lostDeleteFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if s.deletes.Load() > 0 && s.looks.Add(1) == 1 {
+		if s.remote != nil && !r.SkipRemoteFetch {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: s.remote}, nil
+		}
 		if s.lookErr != nil {
 			return nil, s.lookErr
 		}
@@ -116,6 +121,9 @@ func TestDeleteSentAgain(t *testing.T) {
 					fake := &lostDeleteFiler{hardLinkFiler: stored, arrives: c.arrives, lookErr: c.lookErr}
 					if c.refilled {
 						fake.refill = entry(44, 60)
+					}
+					if status.Code(c.lookErr) == codes.NotFound {
+						fake.remote = entry(45, 50)
 					}
 					if c.earlier {
 						fake.earlier = entry(42, 40)

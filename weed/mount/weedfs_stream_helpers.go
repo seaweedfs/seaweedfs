@@ -128,7 +128,9 @@ func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntry
 			answerLost.Store(true)
 		}
 		if answerLost.Load() && target != nil {
-			found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: req.Directory, Name: req.Name})
+			// Nothing is imported from a remote here: that would look like an
+			// entry another client put at the name.
+			found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: req.Directory, Name: req.Name, SkipRemoteFetch: true})
 			if err == nil && !canBeSameEntry(target, found.Entry) && !storedBefore(found.Entry, target) {
 				resp, replaced = &filer_pb.DeleteEntryResponse{}, true
 				return nil
