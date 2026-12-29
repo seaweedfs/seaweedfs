@@ -100,6 +100,12 @@ func TestLinkThroughTheFilerWhoseAnswerWasLost(t *testing.T) {
 			t.Fatal("no answer was lost")
 		}
 		wantFile(t, fake, "final", 1, links+1)
+		if code := wfs.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp"); code != fuse.OK {
+			t.Fatalf("unlink: %v", code)
+		}
+		if cached := cachedLink(t, wfs, "/final"); cached.HardLinkCounter != links {
+			t.Errorf("the cache has %d names left, want %d", cached.HardLinkCounter, links)
+		}
 	}
 }
 
