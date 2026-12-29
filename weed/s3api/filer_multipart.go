@@ -2412,7 +2412,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 	// If no explicit encryption headers, check bucket-default encryption
 	// This matches AWS S3 behavior and putToFiler() implementation
-	if !hasExplicitSSEKMS && !hasExplicitSSES3 {
+	if !hasExplicitSSEKMS && !hasExplicitSSES3 && !hasSSECHeaders(r.Header) {
 		encryptionConfig, err := s3a.GetBucketEncryptionConfig(bucket)
 		if err != nil {
 			// Check if this is just "no encryption configured" vs a real error
