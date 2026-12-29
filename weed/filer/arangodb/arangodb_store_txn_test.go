@@ -21,6 +21,21 @@ type namedCollection struct {
 
 func (c namedCollection) Name() string { return c.name }
 
+// Indexes are those of a collection the filer made, but for "audit".
+func (c namedCollection) Indexes(context.Context) ([]driver.Index, error) {
+	if c.name == "audit" {
+		return []driver.Index{namedIndex{name: "mine"}}, nil
+	}
+	return []driver.Index{namedIndex{name: "primary"}, namedIndex{name: "directory_name_multi"}}, nil
+}
+
+type namedIndex struct {
+	driver.Index
+	name string
+}
+
+func (i namedIndex) UserName() string { return i.name }
+
 func (c namedCollection) EnsurePersistentIndex(context.Context, []string, *driver.EnsurePersistentIndexOptions) (driver.Index, bool, error) {
 	if !slices.Contains(*c.indices, c.name) {
 		*c.indices = append(*c.indices, c.name)
@@ -68,7 +83,7 @@ func (d *transactionDatabase) BeginTransaction(_ context.Context, collections dr
 // filer may not have used the bucket yet. Its first use waits for a transaction
 // that holds the collection, so it comes before.
 func TestTransactionCanWriteToEveryBucket(t *testing.T) {
-	database := &transactionDatabase{names: []string{"_users", KVMETA_COLLECTION, DEFAULT_COLLECTION, "my_bucket", "unused"}}
+	database := &transactionDatabase{names: []string{"_users", "audit", KVMETA_COLLECTION, DEFAULT_COLLECTION, "my_bucket", "unused"}}
 	store := &ArangodbStore{database: database, buckets: map[string]driver.Collection{}}
 	ctx := context.Background()
 	for _, path := range []util.FullPath{"/dir/file", "/buckets/my.bucket/file"} {

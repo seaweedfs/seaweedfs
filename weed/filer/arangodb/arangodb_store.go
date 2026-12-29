@@ -111,7 +111,7 @@ const (
 func (store *ArangodbStore) BeginTransaction(ctx context.Context) (context.Context, error) {
 	// A transaction writes only to the collections it was begun with. The entries
 	// it is for can be in a bucket this filer has not used since it started, so
-	// it gets all there are.
+	// it gets all the filer has made.
 	collections, err := store.database.Collections(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list collections: %w", err)
@@ -123,6 +123,11 @@ func (store *ArangodbStore) BeginTransaction(ctx context.Context) (context.Conte
 			continue
 		}
 		if name != KVMETA_COLLECTION {
+			if ok, err := store.isFilerCollection(ctx, collection); err != nil {
+				return nil, fmt.Errorf("collection %s: %w", name, err)
+			} else if !ok {
+				continue
+			}
 			// The first use of a collection makes its indices, which would wait
 			// for this transaction.
 			if _, err = store.ensureBucket(ctx, name); err != nil {
