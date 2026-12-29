@@ -511,6 +511,15 @@ func (s3a *S3ApiServer) lifecycleObjectLocked(req *s3_lifecycle_pb.LifecycleDele
 	if err == nil {
 		return nil
 	}
+	// Only the three lock sentinels mean the version is protected. Read or
+	// transport errors must stay retryable; treating them as a skip would
+	// advance the replay cursor past an unlocked version.
+	if !errors.Is(err, ErrComplianceModeActive) &&
+		!errors.Is(err, ErrGovernanceModeActive) &&
+		!errors.Is(err, ErrObjectUnderLegalHold) {
+		glog.V(2).Infof("lifecycle: lock check failed %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
+		return retryLater("TRANSPORT_ERROR: lock check: " + err.Error())
+	}
 	glog.V(2).Infof("lifecycle: SKIPPED_OBJECT_LOCK %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
 	return &s3_lifecycle_pb.LifecycleDeleteResponse{
 		Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK,

@@ -1552,6 +1552,73 @@ func TestLifecycleDelete_LockedExpiredDeleteMarkerSkipsWormGuard(t *testing.T) {
 	require.Nil(t, conditions[0], "marker delete must not carry WORM guards")
 }
 
+// A transient filer error during the object-lock check must remain retryable.
+// It is not a lock, so the version must not be skipped as if lock-protected.
+func TestLifecycleDelete_ObjectLockCheckTransportErrorRetries(t *testing.T) {
+	oldVersion := &filer_pb.Entry{
+		Name:       "v_1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+	}
+	newVersion := &filer_pb.Entry{
+		Name:       "v_2",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 3}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("2")},
+	}
+	entries := map[string]*filer_pb.Entry{
+		"/buckets/b/obj.versions": {
+			Name:        "obj.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("2"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_2"),
+			},
+		},
+		"/buckets/b/obj.versions/v_1": oldVersion,
+		"/buckets/b/obj.versions/v_2": newVersion,
+	}
+	fake := &ambiguousPutFiler{entries: entries, apply: true}
+	versionKey := "/buckets/b/obj.versions/v_1"
+	lookups := 0
+	fake.beforeLookup = func(key string) {
+		if key != versionKey {
+			return
+		}
+		if lookups++; lookups == 2 {
+			fake.lookupErr = status.Error(codes.Unavailable, "filer unavailable")
+			fake.lookupFailKey = key
+		}
+	}
+	addr := startFakeFiler(t, fake)
+	s3a := newPutTestServer(t, addr)
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{
+		Name:             "b",
+		Versioning:       s3_constants.VersioningEnabled,
+		ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+	})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       "obj",
+		VersionId:        "1",
+		ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+		ExpectedIdentity: computeEntryIdentity(oldVersion),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+	require.Contains(t, resp.Reason, "TRANSPORT_ERROR: lock check:")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, 2, lookups)
+	require.Contains(t, fake.entries, versionKey)
+}
+
 // A worker retries a request whose reply it lost; the replay must resolve
 // against what the first attempt already did.
 func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
