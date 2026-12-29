@@ -30,6 +30,7 @@ use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
 };
+use super::store_ec::{ec_journals, journals_of_live_needle};
 use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -606,7 +607,7 @@ impl VolumeGrpcService {
         // scrub_ec_volume the INDEX, LOCAL and CHECKSUM arms snapshot a plan and
         // scan with the guard released; FULL/READS releases it across the index
         // walk but still re-takes it per needle, in
-        // store_ec::scrub_snapshot_under_lock. The same treatment here needs
+        // store_ec::scrub_snapshot. The same treatment here needs
         // Volume to expose an equivalent plan and is left as a follow-up.
         for vid in &vids {
             // Re-resolve under a fresh guard each iteration; the volume set can
@@ -4589,112 +4590,12 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let shard_id = shard_id_try_from(req.shard_id).map_err(Status::invalid_argument)?;
 
-        let store = self.state.store.read().unwrap();
-        // Reconciled EC volumes can have their shards split across
-        // disks (e.g. shards 0/12 on disk 0, shard 1 on disk 1), so
-        // resolve the EcVolume from the *shard*'s home location
-        // rather than first-match `find_ec_volume(vid)` which would
-        // miss shards that live on a sibling. Mirrors Go's findEcShard.
-        let ec_vol = store
-            .find_ec_volume_with_shard(vid, shard_id)
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "ec volume {} shard {} not found",
-                    req.volume_id, req.shard_id
-                ))
-            })?;
-
-        // Reject a shard whose identity doesn't match the caller's index; the caller
-        // then recovers from parity. Lenient only when the caller has no identity
-        // (pre-upgrade reader): a known caller must not accept an unstamped holder,
-        // which would serve a stale shard from a different encode run.
-        if req.encode_ts_ns != 0 && req.encode_ts_ns != ec_vol.encode_ts_ns {
-            return Err(Status::failed_precondition(format!(
-                "ec shard {}.{} belongs to a different encode run",
-                req.volume_id, req.shard_id
-            )));
-        }
-        if ec_vol.get_io_error_state().2 {
-            return Err(Status::unavailable(format!(
-                "ec shard {}.{} is on a disk quarantined after IO errors",
-                req.volume_id, req.shard_id
-            )));
-        }
-
-        // Identity of the shard actually served, echoed on every response chunk so
-        // the client can reject a different encode run even from a pre-upgrade server.
-        let served_encode_ts_ns = ec_vol.encode_ts_ns;
-
-        // Check if the requested needle is deleted (via .ecx index, matching Go)
-        if req.file_key > 0 {
-            let needle_id = NeedleId(req.file_key);
-            if let Some((_offset, size)) = ec_vol
-                .find_needle_from_ecx(needle_id)
-                .map_err(|e| Status::internal(e.to_string()))?
-                && size.is_deleted()
-            {
-                let results = vec![Ok(volume_server_pb::VolumeEcShardReadResponse {
-                    is_deleted: true,
-                    encode_ts_ns: served_encode_ts_ns,
-                    ..Default::default()
-                })];
-                return Ok(Response::new(Box::pin(tokio_stream::iter(results))));
-            }
-        }
-
-        // Read from the shard. Guaranteed to be present because
-        // find_ec_volume_with_shard already verified it.
-        let shard = ec_vol
-            .shards
-            .get(shard_id as usize)
-            .and_then(|s| s.as_ref())
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "ec volume {} shard {} not mounted",
-                    req.volume_id, req.shard_id
-                ))
-            })?;
-
-        let total_size = if req.size > 0 {
-            req.size as usize
-        } else {
-            1024 * 1024
-        };
-
-        // Stream in 2MB chunks (matching Go's BufferSizeLimit)
-        const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
-        let mut results: Vec<Result<volume_server_pb::VolumeEcShardReadResponse, Status>> =
-            Vec::new();
-        let mut bytes_read: usize = 0;
-        let mut current_offset = req.offset as u64;
-
-        while bytes_read < total_size {
-            let chunk_size = std::cmp::min(BUFFER_SIZE_LIMIT, total_size - bytes_read);
-            let mut buf = vec![0u8; chunk_size];
-            let n = match shard.read_at(&mut buf, current_offset) {
-                Ok(n) => n,
-                Err(e) => {
-                    ec_vol.check_read_write_error(Some(&e));
-                    return Err(Status::internal(e.to_string()));
-                }
-            };
-            ec_vol.check_read_write_error(None);
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            bytes_read += n;
-            current_offset += n as u64;
-            results.push(Ok(volume_server_pb::VolumeEcShardReadResponse {
-                data: buf,
-                is_deleted: false,
-                encode_ts_ns: served_encode_ts_ns,
-            }));
-            if n < chunk_size {
-                break; // short read means EOF
-            }
-        }
-
+        let state = self.state.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            read_ec_shard_for_peer(&state, &req, vid, shard_id)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
         Ok(Response::new(Box::pin(tokio_stream::iter(results))))
     }
 
@@ -4707,53 +4608,44 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let needle_id = NeedleId(req.file_key);
 
-        // The store lock only resolves the volume and its needle: the append
-        // and its fsync run under the volume's journal lock, so a slow disk
-        // stalls deletes of this volume, not every store reader. The decode
+        // The store lock only resolves the volume: the lookup runs without a
+        // lock, the append and its fsync under the volume's journal lock, so a
+        // slow disk stalls deletes of this volume, not every store reader. The decode
         // tail is checked under that journal lock (see journal_delete_local).
         loop {
-            let appenders = {
-                let store = self.state.store.read().unwrap();
-                // Each disk holding shards of the volume mounts its own runtime
-                // with its own deletion set, and a shard read checks the runtime
-                // of the disk that holds the shard, so every runtime records the
-                // delete. Go's handler locates the needle first: absent from the
-                // first runtime fails the RPC so the caller moves to the next
-                // holder; an existing tombstone is a no-op. An unmounted volume
-                // is a no-op too. A retry on this server resolves the volume
-                // through the first runtime, so it records last: a failure on
-                // any other leaves it live and the retry fans out again.
-                let mut appenders = Vec::new();
-                for (i, ec_vol) in store.find_all_ec_volumes(vid).into_iter().enumerate() {
-                    match ec_vol.find_needle_from_ecx(needle_id) {
-                        Ok(Some((_, size))) if size.is_deleted() => continue,
-                        Ok(None) if i > 0 => continue,
-                        Ok(None) => {
-                            return Err(Status::not_found(format!(
-                                "needle {} not in ec volume {}",
-                                needle_id, req.volume_id
-                            )));
-                        }
-                        Ok(Some(_)) => {}
-                        Err(e) => return Err(Status::internal(e.to_string())),
-                    }
-                    appenders.push(ec_vol.journal_appender());
-                }
-                appenders
-            };
+            // Each disk holding shards of the volume mounts its own runtime
+            // with its own deletion set, and a shard read checks the runtime
+            // of the disk that holds the shard, so every runtime records the
+            // delete. Go's handler locates the needle first: absent from the
+            // first runtime fails the RPC so the caller moves to the next
+            // holder; an existing tombstone is a no-op. An unmounted volume
+            // is a no-op too. A retry on this server resolves the volume
+            // through the first runtime, so it records last: a failure on
+            // any other leaves it live and the retry fans out again.
+            let journals = ec_journals(&self.state.store.read().unwrap(), vid);
             let state = self.state.clone();
-            let committed = tokio::task::spawn_blocking(move || {
-                appenders.iter().rev().try_for_each(|appender| {
-                    appender.journal_delete(needle_id, || ec_decode_tail_contains(&state, vid))
-                })
+            let committed = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+                let Some(appenders) = journals_of_live_needle(journals, needle_id)? else {
+                    return Ok(false);
+                };
+                for appender in appenders.iter().rev() {
+                    appender.journal_delete(needle_id, || ec_decode_tail_contains(&state, vid))?;
+                }
+                Ok(true)
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
             match committed {
-                Ok(()) => {
+                Ok(true) => {
                     return Ok(Response::new(
                         volume_server_pb::VolumeEcBlobDeleteResponse {},
                     ));
+                }
+                Ok(false) => {
+                    return Err(Status::not_found(format!(
+                        "needle {} not in ec volume {}",
+                        needle_id, req.volume_id
+                    )));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     wait_ec_decode_tail(&self.state, vid).await;
@@ -8395,6 +8287,109 @@ fn require_mounted_encode_run(
         }
     }
     Ok(())
+}
+
+type EcShardReadChunk = Result<volume_server_pb::VolumeEcShardReadResponse, Status>;
+
+/// Reads a range of an EC shard for a peer. This waits for the shard's disk, so
+/// the store lock only resolves the shard.
+fn read_ec_shard_for_peer(
+    state: &VolumeServerState,
+    req: &volume_server_pb::VolumeEcShardReadRequest,
+    vid: VolumeId,
+    shard_id: ShardId,
+) -> Result<Vec<EcShardReadChunk>, Status> {
+    // Identity of the shard actually served, echoed on every response chunk so
+    // the client can reject a different encode run even from a pre-upgrade server.
+    let (index, shard, served_encode_ts_ns) = {
+        let store = state.store.read().unwrap();
+        // Reconciled EC volumes can have their shards split across
+        // disks (e.g. shards 0/12 on disk 0, shard 1 on disk 1), so
+        // resolve the EcVolume from the *shard*'s home location
+        // rather than first-match `find_ec_volume(vid)` which would
+        // miss shards that live on a sibling. Mirrors Go's findEcShard.
+        let ec_vol = store
+            .find_ec_volume_with_shard(vid, shard_id)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "ec volume {} shard {} not found",
+                    req.volume_id, req.shard_id
+                ))
+            })?;
+
+        // Reject a shard whose identity doesn't match the caller's index; the caller
+        // then recovers from parity. Lenient only when the caller has no identity
+        // (pre-upgrade reader): a known caller must not accept an unstamped holder,
+        // which would serve a stale shard from a different encode run.
+        if req.encode_ts_ns != 0 && req.encode_ts_ns != ec_vol.encode_ts_ns {
+            return Err(Status::failed_precondition(format!(
+                "ec shard {}.{} belongs to a different encode run",
+                req.volume_id, req.shard_id
+            )));
+        }
+        if ec_vol.get_io_error_state().2 {
+            return Err(Status::unavailable(format!(
+                "ec shard {}.{} is on a disk quarantined after IO errors",
+                req.volume_id, req.shard_id
+            )));
+        }
+        let shard = ec_vol.shard_file(shard_id).ok_or_else(|| {
+            Status::not_found(format!(
+                "ec volume {} shard {} not mounted",
+                req.volume_id, req.shard_id
+            ))
+        })?;
+        (ec_vol.index(), shard, ec_vol.encode_ts_ns)
+    };
+
+    // Check if the requested needle is deleted (via .ecx index, matching Go)
+    if req.file_key > 0 {
+        let entry = index.find(NeedleId(req.file_key));
+        if let Some((_offset, size)) = entry.map_err(|e| Status::internal(e.to_string()))?
+            && size.is_deleted()
+        {
+            return Ok(vec![Ok(volume_server_pb::VolumeEcShardReadResponse {
+                is_deleted: true,
+                encode_ts_ns: served_encode_ts_ns,
+                ..Default::default()
+            })]);
+        }
+    }
+
+    let total_size = if req.size > 0 {
+        req.size as usize
+    } else {
+        1024 * 1024
+    };
+
+    // Stream in 2MB chunks (matching Go's BufferSizeLimit)
+    const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+    let mut results = Vec::new();
+    let mut bytes_read: usize = 0;
+    let mut current_offset = req.offset as u64;
+
+    while bytes_read < total_size {
+        let chunk_size = std::cmp::min(BUFFER_SIZE_LIMIT, total_size - bytes_read);
+        let mut buf = vec![0u8; chunk_size];
+        let n = shard
+            .read_at(&mut buf, current_offset)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        buf.truncate(n);
+        bytes_read += n;
+        current_offset += n as u64;
+        results.push(Ok(volume_server_pb::VolumeEcShardReadResponse {
+            data: buf,
+            is_deleted: false,
+            encode_ts_ns: served_encode_ts_ns,
+        }));
+        if n < chunk_size {
+            break; // short read means EOF
+        }
+    }
+    Ok(results)
 }
 
 fn read_vif_encode_run(path: &str) -> i64 {
@@ -18330,6 +18325,61 @@ mod tests {
                 .shard_read_hints(0),
             None
         );
+    }
+
+    /// The volumes on the other disks need the store while the disk of an EC volume
+    /// is slow to answer a read, a peer's read or a delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_reads_wait_for_their_disk_without_the_store_lock() {
+        let (service, _tmp) = make_service_with_two_disk_complete_ec_volume(1);
+        let state = &service.state;
+        let deleted_needles = {
+            let store = state.store.read().unwrap();
+            let ecv = store.find_ec_volume(VolumeId(1)).unwrap();
+            ecv.deleted_needles_for_test()
+        };
+        let same_service = || VolumeGrpcService {
+            state: state.clone(),
+        };
+
+        let disk_hangs = deleted_needles.write().unwrap();
+        let (reader, peer, deleter) = (state.clone(), same_service(), same_service());
+        let read = tokio::spawn(async move {
+            let (vid, needle_id) = (VolumeId(1), NeedleId(2));
+            crate::server::store_ec::read_ec_shard_needle_or_miss(&reader, vid, needle_id).await
+        });
+        let peer_read = tokio::spawn(async move {
+            peer.volume_ec_shard_read(Request::new(volume_server_pb::VolumeEcShardReadRequest {
+                volume_id: 1,
+                shard_id: 0,
+                size: 8,
+                file_key: 2,
+                ..Default::default()
+            }))
+            .await
+            .map(|_| ())
+        });
+        let delete = tokio::spawn(async move {
+            deleter
+                .volume_ec_blob_delete(Request::new(volume_server_pb::VolumeEcBlobDeleteRequest {
+                    volume_id: 1,
+                    file_key: 3,
+                    ..Default::default()
+                }))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let all_wait = !read.is_finished() && !peer_read.is_finished() && !delete.is_finished();
+        let store_is_free = state.store.try_write().is_ok();
+        drop(disk_hangs);
+
+        assert!(all_wait);
+        assert!(store_is_free, "the store waits for the disk");
+        let needle = read.await.unwrap().unwrap().unwrap();
+        assert!(needle.data.starts_with(b"test data for needle 2"));
+        peer_read.await.unwrap().unwrap();
+        delete.await.unwrap().unwrap();
+        assert!(deleted_needles.read().unwrap().contains(&NeedleId(3)));
     }
 
     fn quarantine_ec_1(service: &VolumeGrpcService) {
