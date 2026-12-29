@@ -6,11 +6,13 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -118,6 +120,8 @@ func TestTruncatingCreateGoesOverAFileMadeSince(t *testing.T) {
 		{"a file with another mode", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), false},
 		{"a file with extended attributes", trunc, peerFile(func(e *filer_pb.Entry) { e.Extended = map[string][]byte{"xattr-user.tag": []byte("a")} }), false},
 		{"a file made read-only", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o444 }), false},
+		{"a file with a lifetime", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.TtlSec = 3600 }), false},
+		{"a file sealed by a WORM rule", trunc, peerFile(func(e *filer_pb.Entry) { e.WormEnforcedAtTsNs = 1 }), false},
 		{"a file with another name", trunc, peerFile(func(e *filer_pb.Entry) { e.HardLinkId, e.HardLinkCounter = []byte("link"), 2 }), false},
 		{"a file with an object in remote storage", trunc, peerFile(func(e *filer_pb.Entry) { e.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "s3", RemoteSize: 900} }), false},
 		{"a symlink", trunc, peerFile(func(e *filer_pb.Entry) {
@@ -208,7 +212,8 @@ func TestTruncatingCreateWhoseAnswerWasLostKeepsAPeersChange(t *testing.T) {
 }
 
 // The handle goes on after a flush that went over another client's file: what
-// it writes next is stored over its own, and it stays the file at the name.
+// it writes next is stored over its own, and it stays the file at the name. The
+// file keeps the number it had, by which a rename elsewhere finds the handle.
 func TestTruncatingCreateGoesOnAfterItWentOverAFile(t *testing.T) {
 	wfs, fh, fake, mine := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
 	fake.put(peerFile(nil))
@@ -233,6 +238,12 @@ func TestTruncatingCreateGoesOnAfterItWentOverAFile(t *testing.T) {
 	requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, 200)
 	if got := fh.FullPath(); got != util.FullPath("/file") {
 		t.Fatalf("the handle is at %q, want /file", got)
+	}
+	now := fake.stored()
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/file", RenamedTo: "/moved", TsNs: time.Now().UnixNano(),
+		Inode: now.Attributes.Inode, Crtime: now.Attributes.Crtime, Signatures: []int32{77}})
+	if got := fh.FullPath(); got != util.FullPath("/moved") {
+		t.Fatalf("the handle is at %q after its file was renamed to /moved", got)
 	}
 }
 

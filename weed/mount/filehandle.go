@@ -418,6 +418,22 @@ func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
 	}
 }
 
+// adoptIdentity gives the handle's file the inode number and the creation time
+// that an acknowledged create left it with. They are not those the create sent
+// when it went over another client's file (see createAgain): the filer keeps
+// that file's, and later events name the file by them.
+func (fh *FileHandle) adoptIdentity(stored *filer_pb.Entry) {
+	was := stored.GetAttributes()
+	if number, crtime, _ := fh.fileIdentity(); was.GetInode() == 0 || number == was.Inode && crtime == was.Crtime {
+		return
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		if e.Attributes != nil {
+			e.Attributes.Inode, e.Attributes.Crtime = was.Inode, was.Crtime
+		}
+	})
+}
+
 // withChunksAttachedSince returns processed, the chunks a flush made from
 // snapshot, followed by the chunks uploads attached to current after snapshot
 // was taken: they attach without the handle lock.

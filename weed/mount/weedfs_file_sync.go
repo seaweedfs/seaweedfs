@@ -715,7 +715,9 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		fh.rebaseEntry(merged, requestEntry)
 		baseSnapshot = merged
 	} else {
-		fh.installStoredChunks(wfs.ackedBase(resp, baseSnapshot), baseSnapshot)
+		acked := wfs.ackedBase(resp, baseSnapshot)
+		fh.installStoredChunks(acked, baseSnapshot)
+		fh.adoptIdentity(acked)
 	}
 
 	event := resp.GetMetadataEvent()
@@ -931,8 +933,8 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 // Any other create would have opened that file with what it holds, and is
 // refused. So is one with a send whose answer was lost: what is there may be
 // that send, with another client's change since (see ownLostCreate). And so is
-// one over a file whose owner, mode or extended attributes the open would have
-// kept and this create would replace.
+// one over a file with something that the open would have kept and this create
+// would replace: another owner, mode or lifetime, or extended attributes.
 func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest, mayStore bool) *filer_pb.WriteCondition_Clause {
 	if fh.truncatedBy == nil || mayStore || len(fh.markSince(nil).sends) > 0 {
 		return nil
@@ -963,10 +965,12 @@ func (wfs *WFS) mayTruncate(opener fuse.Owner, stored *filer_pb.Entry) bool {
 }
 
 // sameButContent reports whether stored loses nothing but its content when sent
-// is stored over it. The filer keeps the number and the creation time.
+// is stored over it. The filer keeps the number and the creation time. A file
+// that a WORM rule has sealed would lose the seal as well.
 func sameButContent(stored, sent *filer_pb.Entry) bool {
 	was, is := stored.GetAttributes(), sent.GetAttributes()
-	return was.GetUid() == is.GetUid() && was.GetGid() == is.GetGid() && was.GetFileMode() == is.GetFileMode() && len(stored.Extended) == 0
+	return was.GetUid() == is.GetUid() && was.GetGid() == is.GetGid() && was.GetFileMode() == is.GetFileMode() && was.GetTtlSec() == is.GetTtlSec() &&
+		len(stored.Extended) == 0 && stored.WormEnforcedAtTsNs == 0
 }
 
 // lookupRefusedEntry reads the entry a refused create ran into, with its log
