@@ -1194,6 +1194,33 @@ func TestIsUploadOverloaded(t *testing.T) {
 	}
 }
 
+func TestIsUploadRejected(t *testing.T) {
+	testCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "400 file size limit", err: &uploadStatusError{StatusCode: http.StatusBadRequest, err: errors.New("file over the limited 1048576 bytes")}, want: true},
+		{name: "413 too large", err: &uploadStatusError{StatusCode: http.StatusRequestEntityTooLarge, err: errors.New("too large")}, want: true},
+		{name: "wrapped 403", err: fmt.Errorf("upload data: %w", &uploadStatusError{StatusCode: http.StatusForbidden, err: errors.New("denied")}), want: true},
+		{name: "401 expired credential", err: &uploadStatusError{StatusCode: http.StatusUnauthorized, err: errors.New("wrong jwt")}, want: false},
+		{name: "408 timeout", err: &uploadStatusError{StatusCode: http.StatusRequestTimeout, err: errors.New("timeout")}, want: false},
+		{name: "409 unproven conflict", err: &uploadStatusError{StatusCode: http.StatusConflict, err: errors.New("conflict")}, want: false},
+		{name: "429 upload limit", err: &uploadStatusError{StatusCode: http.StatusTooManyRequests, err: errors.New("upload limit")}, want: false},
+		{name: "500 server error", err: &uploadStatusError{StatusCode: http.StatusInternalServerError, err: errors.New("fault")}, want: false},
+		{name: "transport failure", err: &uploadStatusError{StatusCode: 0, err: errors.New("dial tcp: refused")}, want: false},
+		{name: "plain 400 text", err: errors.New("400 bad request"), want: false},
+		{name: "nil", err: nil, want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsUploadRejected(tc.err); got != tc.want {
+				t.Fatalf("IsUploadRejected(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 // Only a request the stall watchdog cancelled before any response arrived is
 // a stall; a dial failure has the same status 0 and is not.
 func TestUploadStalledMatchesErrUploadStalled(t *testing.T) {

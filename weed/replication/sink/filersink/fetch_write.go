@@ -350,6 +350,12 @@ func isTransientResolveError(err error) bool {
 		(strings.Contains(errStr, "volume id") && strings.Contains(errStr, "not found"))
 }
 
+// maxNonNetworkFetchAttempts bounds retries for failures that are not network
+// interruptions, such as a source answering 500 or a malformed response.
+// Retrying those forever pins filer.sync and filer.backup on one entry; after
+// this many attempts the error is returned so the caller's retry policy applies.
+const maxNonNetworkFetchAttempts = 3
+
 // uploadManifestChunk returns the chunk as stored: its file id, and how it is
 // encoded if the sink encrypted it.
 func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, sourceFileId string, manifestData []byte) (stored *filer_pb.FileChunk, err error) {
@@ -360,6 +366,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 	}
 
 	retryName := fmt.Sprintf("replicate manifest chunk %s", sourceFileId)
+	nonNetworkAttempts := 0
 	err = util.RetryUntil(retryName, func() error {
 		cipher, err := fs.targetEncrypts()
 		if err != nil {
@@ -408,6 +415,18 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 			glog.V(1).Infof("skip retrying stale source manifest %s for %s: %v", sourceFileId, path, uploadErr)
 			return false
 		}
+		if operation.IsUploadRejected(uploadErr) {
+			glog.V(0).Infof("target rejected manifest %s for %s: %v", sourceFileId, path, uploadErr)
+			return false
+		}
+		if !isRetryableNetworkError(uploadErr) {
+			nonNetworkAttempts++
+			if nonNetworkAttempts >= maxNonNetworkFetchAttempts {
+				glog.Errorf("giving up replicating manifest %s for %s after %d attempts: %v",
+					sourceFileId, path, nonNetworkAttempts, uploadErr)
+				return false
+			}
+		}
 		glog.V(0).Infof("replicate manifest %s for %s: %v", sourceFileId, path, uploadErr)
 		return true
 	})
@@ -438,6 +457,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 	defer fs.activeTransfers.Delete(sourceChunk.GetFileIdString())
 
 	transientBackoff := time.Duration(0)
+	nonNetworkAttempts := 0
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
 	missingGate := fs.newMissingSourceChunkGate(sourceChunk.GetFileIdString())
 	var partialData []byte
@@ -578,6 +598,14 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 				sourceChunk.GetFileIdString(), path, missingGate.gracePeriod(retryErr), retryErr)
 			return false
 		}
+		if operation.IsUploadRejected(retryErr) {
+			glog.V(0).Infof("target rejected %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
+			return false
+		}
+		if isSourceChunkMissing(retryErr) {
+			// Wait out the recovery grace for a chunk the source may serve again.
+			return true
+		}
 		if isRetryableNetworkError(retryErr) {
 			transientBackoff = nextTransientBackoff(transientBackoff)
 			transferStatus.mu.Lock()
@@ -591,7 +619,14 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 			transferStatus.Status = "downloading"
 			transferStatus.mu.Unlock()
 		} else {
-			glog.V(0).Infof("replicate %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
+			nonNetworkAttempts++
+			if nonNetworkAttempts >= maxNonNetworkFetchAttempts {
+				glog.Errorf("giving up replicating %s for %s after %d non-network attempts: %v",
+					sourceChunk.GetFileIdString(), path, nonNetworkAttempts, retryErr)
+				return false
+			}
+			glog.V(0).Infof("replicate %s for %s (attempt %d/%d): %v",
+				sourceChunk.GetFileIdString(), path, nonNetworkAttempts, maxNonNetworkFetchAttempts, retryErr)
 		}
 		return true
 	})

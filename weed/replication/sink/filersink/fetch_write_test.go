@@ -2561,3 +2561,116 @@ func TestUpdateEntryKeepsFailingOnUnreadableManifest(t *testing.T) {
 		})
 	}
 }
+
+// A target that refuses an upload with a 4xx verdict (such as the configured
+// file size limit) will refuse the same bytes on every attempt. fetchAndWrite
+// must return that error instead of retrying the chunk forever.
+func TestFetchAndWriteStopsOnPermanentUploadRejection(t *testing.T) {
+	var sourceHits atomic.Int32
+	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceHits.Add(1)
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer sourceVolume.Close()
+
+	var uploadHits atomic.Int32
+	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploadHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"file over the limited 1048576 bytes"}`)
+	}))
+	defer targetVolume.Close()
+
+	targetAddr := strings.TrimPrefix(targetVolume.URL, "http://")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	targetServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(targetServer, &cipherTargetFiler{cipher: false, volume: targetAddr})
+	go targetServer.Serve(listener)
+	t.Cleanup(func() { targetServer.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+
+	live := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: uint64(len("chunk bytes"))}},
+	}
+	fs := &FilerSink{
+		filerSource:    startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+		grpcAddress:    listener.Addr().String(),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		dir:            "/dst",
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	done := make(chan error, 1)
+	go func() {
+		_, fetchErr := fs.fetchAndWrite(live.Chunks[0], "/dst/x.bin", live, "")
+		done <- fetchErr
+	}()
+	select {
+	case fetchErr := <-done:
+		if fetchErr == nil {
+			t.Fatal("expected the target rejection to propagate")
+		}
+		if !operation.IsUploadRejected(fetchErr) {
+			t.Fatalf("expected a permanent upload rejection, got %v", fetchErr)
+		}
+		if !strings.Contains(fetchErr.Error(), "file over the limited") {
+			t.Fatalf("error lost the target reason: %v", fetchErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fetchAndWrite kept retrying a permanent target rejection")
+	}
+	if got := sourceHits.Load(); got != 1 {
+		t.Fatalf("source chunk was fetched %d times, want 1: the rejected upload must not be retried", got)
+	}
+	if got := uploadHits.Load(); got == 0 {
+		t.Fatal("the target upload was never attempted")
+	}
+}
+
+// A non-network source failure such as an HTTP 500 cannot heal by repeating
+// forever. After a bounded number of attempts fetchAndWrite must return it so
+// filer.sync can retry the event and filer.backup can move on.
+func TestFetchAndWriteBoundsNonNetworkReadFailures(t *testing.T) {
+	var sourceHits atomic.Int32
+	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceHits.Add(1)
+		http.Error(w, "internal failure", http.StatusInternalServerError)
+	}))
+	defer sourceVolume.Close()
+
+	live := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: 10}},
+	}
+	fs := &FilerSink{
+		filerSource: startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+		dir:         "/dst",
+		executor:    util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	done := make(chan error, 1)
+	go func() {
+		_, fetchErr := fs.fetchAndWrite(&filer_pb.FileChunk{FileId: "5617,01abc", Size: 10}, "/dst/x.bin", live, "")
+		done <- fetchErr
+	}()
+	select {
+	case fetchErr := <-done:
+		if fetchErr == nil {
+			t.Fatal("expected the source 500 to propagate")
+		}
+		if !strings.Contains(fetchErr.Error(), "500") {
+			t.Fatalf("error lost the source status: %v", fetchErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fetchAndWrite kept retrying a non-network source failure")
+	}
+	if got := sourceHits.Load(); got != maxNonNetworkFetchAttempts {
+		t.Fatalf("source was read %d times, want %d", got, maxNonNetworkFetchAttempts)
+	}
+}

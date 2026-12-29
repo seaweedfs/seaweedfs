@@ -198,6 +198,23 @@ func IsUploadBackpressure(err error) bool {
 	return IsUploadOverloaded(err) || isBodyDeadlineCut(err)
 }
 
+// IsUploadRejected reports whether the volume server or filer proxy refused
+// the upload with a 4xx status that repeating the same chunk cannot clear,
+// such as a chunk larger than the configured file size limit. Request
+// timeouts, upload-limit responses, expired credentials and unproven conflicts
+// are excluded because a later attempt or a fresh assignment may succeed.
+func IsUploadRejected(err error) bool {
+	var se *uploadStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.StatusCode {
+	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return false
+	}
+	return se.StatusCode >= http.StatusBadRequest && se.StatusCode < http.StatusInternalServerError
+}
+
 // IsUploadOverloaded reports whether a volume server refused the upload for
 // lack of capacity (429 or 503). Retrying the same holder right away only adds
 // to its load, so callers give it at most one fresh assignment.
