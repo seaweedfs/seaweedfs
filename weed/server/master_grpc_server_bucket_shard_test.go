@@ -3,13 +3,17 @@ package weed_server
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	hashicorpRaft "github.com/hashicorp/raft"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
@@ -27,6 +31,10 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 
 	recorded := newTopology()
 	(&StateMachine{topo: recorded}).Apply(change("f1", 0, 0))
+	for version, set := range []topology.BucketAssignment{{Assignment: topology.AssignAuto}, {Bucket: "b", Assignment: topology.AssignNever}, {Bucket: "c", Assignment: topology.AssignNever}, {Bucket: "c"}} {
+		entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketAssignment: &set, BucketShardsVersion: uint64(version + 1)})
+		(&StateMachine{topo: recorded}).Apply(&hashicorpRaft.Log{Data: entry})
+	}
 	snapshot, err := StateMachine{topo: recorded}.Save()
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +44,14 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, topo := range []*topology.Topology{recorded, restored} {
-		(&StateMachine{topo: topo}).Apply(change("f2", 1, 1))
+		(&StateMachine{topo: topo}).Apply(change("f2", 1, 5))
+		shard, _ := topo.BucketShards.Get("", "b")
+		require.Equal(t, "f2", shard.Owner)
+		require.Equal(t, map[string]string{"": "auto", "b": "never"}, topo.BucketShards.Assignments(""))
+		require.Equal(t, "never", topo.BucketShards.Assignment("", "b"))
+		require.Equal(t, "auto", topo.BucketShards.Assignment("", "c"))
+		require.Equal(t, "never", topo.BucketShards.Assignment("another group", "c"))
+		require.Equal(t, []string{""}, topo.BucketShards.AutoGroups())
 	}
 	if got, want := restored.BucketShards.Table(), recorded.BucketShards.Table(); want == nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("restored %+v, want %+v", got, want)
@@ -132,5 +147,45 @@ func TestRefusedFilerLearnsWhetherThereAreBucketShards(t *testing.T) {
 	topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Version: 1}, BucketShardsVersion: 1})
 	if resp, err = ms.LeaseBucketShards(ctx, req); err != nil || resp.LeaseMs != 0 {
 		t.Fatalf("after the last shard is gone: %v, %v", resp, err)
+	}
+}
+
+func TestChooseBucketCopies(t *testing.T) {
+	const owner = "a1:8888"
+	for _, test := range []struct {
+		name   string
+		filers map[string]string // data center and rack
+		noLogs string
+		busy   string
+		want   []string
+	}{
+		{"nothing named", map[string]string{"a1:8889": "/", "a2:8888": "/", "a3:8888": "/", "a4:8888": "/"}, "", "", []string{"a2:8888", "a3:8888"}},
+		{"fewest buckets", map[string]string{"a2:8888": "/", "a3:8888": "/", "a4:8888": "/"}, "", "a2:8888", []string{"a3:8888", "a4:8888"}},
+		{"same machine as a last resort", map[string]string{"a1:8889": "/", "a2:8888": "/"}, "", "", []string{"a2:8888", "a1:8889"}},
+		{"other racks", map[string]string{"a2:8888": "/r1", "a3:8888": "/r2", "a4:8888": "/r2", "a5:8888": "/r3"}, "", "", []string{"a3:8888", "a5:8888"}},
+		{"a second data center", map[string]string{"a2:8888": "/r1", "a3:8888": "/r2", "b1:8888": "b/r1", "c1:8888": "c/r1"}, "", "", []string{"a3:8888", "b1:8888"}},
+		{"no other one in the data center", map[string]string{"b1:8888": "b/r1", "b2:8888": "b/r2", "c1:8888": "c/r1"}, "", "", []string{"b1:8888", "c1:8888"}},
+		{"another store", map[string]string{"a2:8888": "/", "a3:8888": "/"}, "a2:8888", "", []string{"a3:8888"}},
+		{"the owner on another store", map[string]string{"a2:8888": "/", "a3:8888": "/"}, owner, "", nil},
+		{"alone", nil, "", "", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ms := &MasterServer{Cluster: cluster.NewCluster(), Topo: topology.NewTopology("topo", sequence.NewMemorySequencer(), 1024, 5, false)}
+			add := func(filer, place string) {
+				dataCenter, rack, _ := strings.Cut(place, "/")
+				ms.Cluster.AddClusterNode("", cluster.FilerType, cluster.DataCenter(dataCenter), cluster.Rack(rack), pb.ServerAddress(filer), "")
+			}
+			ms.bucketLeases.lead(1)
+			add(owner, "/r1")
+			ms.bucketLeases.heard(&master_pb.LeaseBucketShardsRequest{Filer: owner, HasBucketLogs: owner != test.noLogs})
+			for filer, place := range test.filers {
+				add(filer, place)
+				ms.bucketLeases.heard(&master_pb.LeaseBucketShardsRequest{Filer: filer, HasBucketLogs: filer != test.noLogs})
+			}
+			if test.busy != "" {
+				ms.Topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "other", Owner: test.busy}})
+			}
+			require.Equal(t, test.want, ms.chooseBucketCopies("", owner, nil, nil))
+		})
 	}
 }

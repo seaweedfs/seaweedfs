@@ -1,6 +1,7 @@
 package http
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -70,5 +71,36 @@ func TestJwtForFilerServerWithoutKeys(t *testing.T) {
 		if token := JwtForFilerServer(isWrite); token != "" {
 			t.Errorf("unconfigured signing key still produced %q", token)
 		}
+	}
+}
+
+func TestWithFilerBasicAuth(t *testing.T) {
+	loadFilerJwtConfigOnce.Do(func() {})
+	write, read := filerSigningKey, filerReadSigningKey
+	t.Cleanup(func() {
+		filerSigningKey, filerReadSigningKey = write, read
+		loadFilerJwtConfigOnce = sync.Once{}
+	})
+	filerSigningKey, filerReadSigningKey = nil, nil
+	basic := security.FilerBasicAuth("admin", "secret")
+
+	if WithFilerBasicAuth(nil, "") != nil {
+		t.Fatal("no Basic credentials must keep the process-wide JWT")
+	}
+	if got := WithFilerBasicAuth(nil, basic)(false); got != basic {
+		t.Errorf("no signing key: got %q, want the Basic credentials", got)
+	}
+	readOnly := func(isWrite bool) security.EncodedJwt {
+		if isWrite {
+			return ""
+		}
+		return "read.jwt"
+	}
+	provider := WithFilerBasicAuth(readOnly, basic)
+	if got := provider(false); got != "read.jwt" {
+		t.Errorf("read with a signing key: got %q, want the JWT", got)
+	}
+	if got := provider(true); got != basic {
+		t.Errorf("write without a signing key: got %q, want the Basic credentials", got)
 	}
 }

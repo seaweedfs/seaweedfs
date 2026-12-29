@@ -403,3 +403,94 @@ func TestCopyRefusesWriteOnceDestination(t *testing.T) {
 		})
 	}
 }
+
+// A file that was there before the rule keeps its creation time when it is
+// written again: the rule's TTL counted from it would expire the file at once.
+func TestRuleTtlOnAnExistingFileCountsFromTheWrite(t *testing.T) {
+	const path = ttlRulePrefix + "old.txt"
+	for _, write := range []string{"CreateEntry", "PUT", "PUT?op=append", "PUT?offset=2"} {
+		t.Run(write, func(t *testing.T) {
+			ctx := context.Background()
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			server, _ := newInlineAppendUploadServer(t, f, 0, 1)
+			server.entryLockTable = util.NewLockTable[util.FullPath]()
+
+			old := newFileEntry(path, 11) // created long before the rule, without a TTL
+			old.Chunks = []*filer_pb.FileChunk{{FileId: "1,00000001", Size: 4}}
+			old.FileSize = 4
+			old.Crtime = time.Now().Add(-time.Hour)
+			store.entries[path] = old
+			addTtlRule(t, f)
+
+			if write == "CreateEntry" {
+				// a mount saves the file with what it looked up
+				resp, err := server.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+					Directory:                strings.TrimSuffix(ttlRulePrefix, "/"),
+					Entry:                    old.ToProtoEntry(),
+					SkipCheckParentDirectory: true,
+				})
+				if err != nil || resp.GetError() != "" {
+					t.Fatalf("CreateEntry: %v %v", err, resp.GetError())
+				}
+			} else {
+				_, query, _ := strings.Cut(write, "?")
+				req := httptest.NewRequest(http.MethodPut, path+"?"+query, strings.NewReader("new"))
+				rec := httptest.NewRecorder()
+				server.PostHandler(rec, req, 3)
+				if rec.Code != http.StatusCreated {
+					t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+
+			entry, err := f.FindEntry(ctx, path)
+			if err != nil {
+				t.Fatalf("the written file is gone: %v", err)
+			}
+			// the rule's 3 minutes after the hour the file has existed
+			if entry.TtlSec < 3780 || entry.TtlSec > 3782 {
+				t.Errorf("TtlSec = %d, want 3780", entry.TtlSec)
+			}
+		})
+	}
+}
+
+// An append that stores no chunk on a TTL volume leaves a file without a TTL
+// as it was: the file's own content is all it has.
+func TestRuleTtlAppendWithoutChunksKeepsTheFile(t *testing.T) {
+	const path = ttlRulePrefix + "inline.txt"
+	for _, body := range []string{"", "new"} {
+		t.Run(fmt.Sprintf("%q", body), func(t *testing.T) {
+			ctx := context.Background()
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			server, _ := newInlineAppendUploadServer(t, f, 1024, 1)
+			server.entryLockTable = util.NewLockTable[util.FullPath]()
+
+			old := newFileEntry(path, 11)
+			old.Content = []byte("old!")
+			old.FileSize = 4
+			old.Crtime = time.Now().Add(-time.Hour)
+			store.entries[path] = old
+			addTtlRule(t, f)
+
+			req := httptest.NewRequest(http.MethodPut, path+"?op=append", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, req, int64(len(body)))
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+
+			entry, err := f.FindEntry(ctx, path)
+			if err != nil {
+				t.Fatalf("the appended file is gone: %v", err)
+			}
+			if string(entry.Content) != "old!"+body || len(entry.GetChunks()) != 0 {
+				t.Fatalf("content = %q chunks = %d", entry.Content, len(entry.GetChunks()))
+			}
+			if entry.TtlSec != 0 {
+				t.Errorf("TtlSec = %d, want 0", entry.TtlSec)
+			}
+		})
+	}
+}

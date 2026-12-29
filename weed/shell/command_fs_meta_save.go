@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +47,7 @@ func (c *commandFsMetaSave) Help() string {
 	fs.meta.save                 # save from current directory
 
 	The meta data will be saved into a local <filer_host>-<port>-<time>.meta.gz file.
+	The output is staged in a temporary file beside it until the export completes.
 	These meta data can be later loaded by fs.meta.load command
 
 `
@@ -78,77 +80,69 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	targetPath := fileName
-	useAtomicReplace := true
-	hasExistingMode := false
-	var existingMode os.FileMode
-	if info, statErr := os.Stat(fileName); statErr == nil {
-		if !info.Mode().IsRegular() {
-			// Preserve direct opening for non-regular outputs (e.g. /dev/null,
-			// FIFOs, /dev/fd/N) without resolving kernel descriptor links.
-			useAtomicReplace = false
-		} else {
-			existingMode = info.Mode().Perm()
-			hasExistingMode = true
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("failed to stat file %s: %v", fileName, statErr)
-	}
-
-	if useAtomicReplace {
-		// Resolve symlinks (including dangling ones) so atomic rename updates the
-		// link target instead of replacing the symlink itself, while keeping
-		// fileName unchanged for format detection (.gz/.gzip) and log output.
-		var resolveErr error
-		targetPath, resolveErr = resolveOutputTarget(fileName)
-		if resolveErr != nil {
-			return fmt.Errorf("failed to resolve output path %s: %v", fileName, resolveErr)
-		}
-	}
-
-	var f *os.File
-	var tmpName string
-	committed := false
-	if useAtomicReplace {
-		var openErr error
-		f, openErr = os.CreateTemp(filepath.Dir(targetPath), ".fs-meta-save-*.tmp")
-		if openErr != nil {
-			return fmt.Errorf("failed to create temp file for %s: %v", targetPath, openErr)
-		}
-		tmpName = f.Name()
-		defer func() {
-			if !committed {
-				_ = os.Remove(tmpName)
-			}
-		}()
-	} else {
-		var openErr error
-		f, openErr = os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-		if openErr != nil {
-			return fmt.Errorf("failed to create file %s: %v", targetPath, openErr)
-		}
-	}
-	defer func() {
-		if f != nil {
-			_ = f.Close()
-		}
-	}()
-
-	var dst io.Writer = f
-	var gw *gzip.Writer
-
-	if strings.HasSuffix(fileName, ".gz") || strings.HasSuffix(fileName, ".gzip") {
-		gw = gzip.NewWriter(dst)
-		dst = gw
-	}
-
 	var cipherKey util.CipherKey
 	if *isObfuscate {
 		cipherKey = util.GenCipherKey()
 	}
 
-	requireExisting := path != "/"
-	err = traverseBfsAndSaving(commandEnv, writer, path, *verbose, true, requireExisting, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
+	err = saveMetaFile(fileName, func(dst io.Writer) error {
+		return writeMetaEntries(commandEnv, writer, path, *verbose, cipherKey, dst)
+	})
+	if err != nil {
+		return fmt.Errorf("save metadata to %s: %w", fileName, err)
+	}
+	fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.FilerAddress().ToHttpAddress(), path, fileName)
+	return nil
+}
+
+// saveMetaFile stages the export beside name and copies it over name only once
+// it is complete, so a failed export leaves the previous backup intact.
+// Writing in place keeps the owner, permissions, ACLs and links of name.
+func saveMetaFile(name string, write func(io.Writer) error) error {
+	if info, err := os.Stat(name); err == nil && !info.Mode().IsRegular() {
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_TRUNC, 0)
+		if err != nil {
+			return err
+		}
+		return errors.Join(writeMetaOutput(name, f, write), f.Close())
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(name), ".fs.meta.save-*.tmp")
+	if errors.Is(err, fs.ErrPermission) {
+		tmp, err = os.CreateTemp("", ".fs.meta.save-*.tmp")
+	}
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err = writeMetaOutput(name, tmp, write); err != nil {
+		return err
+	}
+	if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	dst, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, tmp)
+	return errors.Join(err, dst.Close())
+}
+
+func writeMetaOutput(name string, f io.Writer, write func(io.Writer) error) error {
+	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gzip") {
+		gw := gzip.NewWriter(f)
+		return errors.Join(write(gw), gw.Close())
+	}
+	return write(f)
+}
+
+func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, verbose bool, cipherKey util.CipherKey, dst io.Writer) error {
+	var found atomic.Bool
+	err := doTraverseBfsAndSaving(commandEnv, writer, path, verbose, true, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
+		found.Store(true)
 		if !entry.Entry.IsDirectory {
 			ext := filepath.Ext(entry.Entry.Name)
 			if encrypted, encErr := util.Encrypt([]byte(entry.Entry.Name), cipherKey); encErr == nil {
@@ -184,75 +178,12 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 		return nil
 	})
-
-	if gw != nil {
-		if closeErr := gw.Close(); err == nil && closeErr != nil {
-			err = closeErr
-		}
+	// An export of a missing path would replace the backup with an empty file.
+	// A directory can have children without an entry of its own.
+	if err == nil && !found.Load() && path != "/" {
+		return fmt.Errorf("get entry %s: %w", path, filer_pb.ErrNotFound)
 	}
-	if err == nil && useAtomicReplace {
-		if syncErr := f.Sync(); syncErr != nil {
-			err = syncErr
-		}
-	}
-	if closeErr := f.Close(); err == nil && closeErr != nil {
-		err = closeErr
-	}
-	f = nil
-
-	if err != nil {
-		return err
-	}
-
-	if useAtomicReplace {
-		if hasExistingMode {
-			if chmodErr := os.Chmod(tmpName, existingMode); chmodErr != nil {
-				return fmt.Errorf("failed to chmod temp file %s: %v", tmpName, chmodErr)
-			}
-		}
-		if renameErr := os.Rename(tmpName, targetPath); renameErr != nil {
-			return fmt.Errorf("failed to replace %s: %v", targetPath, renameErr)
-		}
-		committed = true
-	}
-
-	fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.FilerAddress().ToHttpAddress(), path, fileName)
-
-	return nil
-
-}
-
-func resolveOutputTarget(path string) (string, error) {
-	cur := path
-	const maxSymlinkHops = 40
-	for i := 0; i < maxSymlinkHops; i++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			return resolved, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-
-		info, lstatErr := os.Lstat(cur)
-		if lstatErr != nil {
-			if errors.Is(lstatErr, os.ErrNotExist) {
-				return cur, nil
-			}
-			return "", lstatErr
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			return cur, nil
-		}
-
-		linkTarget, readErr := os.Readlink(cur)
-		if readErr != nil {
-			return "", readErr
-		}
-		if !filepath.IsAbs(linkTarget) {
-			linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
-		}
-		cur = filepath.Clean(linkTarget)
-	}
-	return "", fmt.Errorf("too many symbolic links resolving %s", path)
+	return err
 }
 
 // skipSystemLog excludes the metadata-log subtree (SystemLogDir) from the
@@ -388,21 +319,13 @@ func doTraverseSnapshotAndSaving(filerClient filer_pb.FilerClient, writer io.Wri
 }
 
 func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
-	return traverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, false, genFn, saveFn)
-}
-
-func traverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, requireExisting bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Look up the directory/entry itself before starting traversal.
-	// Propagate non-ErrNotFound errors; ErrNotFound may still be an implicit
-	// prefix whose children are listable via TraverseBfs.
-	rootEntry, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path))
-	rootNotFound := errors.Is(getErr, filer_pb.ErrNotFound)
-	if getErr != nil && !rootNotFound {
-		return fmt.Errorf("failed to get entry %s: %w", path, getErr)
+	e, _, _, getErr := filer_pb.GetEntry(ctx, filerClient, util.FullPath(path))
+	if getErr != nil && !errors.Is(getErr, filer_pb.ErrNotFound) {
+		return fmt.Errorf("get entry %s: %w", path, getErr)
 	}
 
 	var wg sync.WaitGroup
@@ -423,12 +346,12 @@ func traverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, pa
 	var firstErr error
 	var hasErr atomic.Bool
 
-	// also save the directory itself (path) if it exists in the filer
-	if rootEntry != nil {
+	// Also save the directory itself if it exists in the filer.
+	if getErr == nil && e != nil {
 		parentDir, _ := util.FullPath(path).DirAndName()
 		protoMessage := &filer_pb.FullEntry{
 			Dir:   parentDir,
-			Entry: rootEntry,
+			Entry: e,
 		}
 
 		if genErr := genFn(ctx, protoMessage, outputChan); genErr != nil {
@@ -441,7 +364,7 @@ func traverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, pa
 			<-saveErrChan
 			return genErr
 		} else {
-			if rootEntry.IsDirectory {
+			if e.IsDirectory {
 				atomic.AddUint64(&dirCount, 1)
 			} else {
 				atomic.AddUint64(&fileCount, 1)
@@ -449,6 +372,7 @@ func traverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, pa
 		}
 	}
 
+	defer cancel()
 	systemLogChildPrefix := filer.SystemLogDir + "/"
 	err := filer_pb.TraverseBfs(ctx, filerClient, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
@@ -500,9 +424,6 @@ func traverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, pa
 	}
 	if saveErr != nil {
 		return saveErr
-	}
-	if requireExisting && rootNotFound && dirCount == 0 && fileCount == 0 {
-		return fmt.Errorf("path %s not found: %w", path, filer_pb.ErrNotFound)
 	}
 
 	if writer != nil {

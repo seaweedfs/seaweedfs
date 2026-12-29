@@ -10,6 +10,7 @@ import seaweedfs.client.SeaweedInputStream;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 /**
  * SeaweedFS Hadoop InputStream.
@@ -38,12 +39,40 @@ public class SeaweedHadoopInputStream extends FSInputStream {
 
     @Override
     public int read() throws IOException {
-        return seaweedInputStream.read();
+        int value = seaweedInputStream.read();
+        if (value >= 0) {
+            countRead(1);
+        }
+        return value;
     }
 
     @Override
     public int read(final byte[] b, final int off, final int len) throws IOException {
-        return seaweedInputStream.read(b, off, len);
+        int count = seaweedInputStream.read(b, off, len);
+        if (count > 0) {
+            countRead(count);
+        }
+        return count;
+    }
+
+    // Does not use the position of the stream, so threads that share it do not wait for each other.
+    @Override
+    public int read(final long position, final byte[] b, final int off, final int len) throws IOException {
+        validatePositionedReadArgs(position, b, off, len);
+        if (len == 0) {
+            return 0;
+        }
+        int count = seaweedInputStream.read(position, ByteBuffer.wrap(b, off, len));
+        if (count > 0) {
+            countRead(count);
+        }
+        return count;
+    }
+
+    private void countRead(int count) {
+        if (statistics != null) {
+            statistics.incrementBytesRead(count);
+        }
     }
 
     /**

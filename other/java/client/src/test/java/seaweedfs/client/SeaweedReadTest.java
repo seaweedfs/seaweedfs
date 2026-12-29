@@ -257,6 +257,42 @@ public class SeaweedReadTest {
         }
 
     }
+
+    // Many chunks share a time: the latest counts for each byte, of equal ones the last in the list.
+    @Test
+    public void testChunksWithEqualTimes() throws IOException {
+        Random random = new Random(1);
+        for (int round = 0; round < 1000; round++) {
+            int[] expected = new int[100];
+            Arrays.fill(expected, -1);
+            List<FilerProto.FileChunk> chunks = new ArrayList<>();
+            for (int i = 0; i < 1 + random.nextInt(8); i++) {
+                int start = random.nextInt(10) * 10;
+                int size = random.nextInt(4) * 10;
+                long ts = random.nextInt(3);
+                chunks.add(FilerProto.FileChunk.newBuilder().setFileId("" + i)
+                        .setOffset(start).setSize(size).setModifiedTsNs(ts).build());
+                for (int x = start; x < Math.min(start + size, expected.length); x++) {
+                    if (expected[x] < 0 || chunks.get(expected[x]).getModifiedTsNs() <= ts) {
+                        expected[x] = i;
+                    }
+                }
+            }
+
+            int[] actual = new int[expected.length];
+            Arrays.fill(actual, -1);
+            for (SeaweedRead.VisibleInterval visible : ReadChunks.readResolvedChunks(chunks)) {
+                int i = Integer.parseInt(visible.fileId);
+                Assert.assertEquals(visible.start - chunks.get(i).getOffset(), visible.chunkOffset);
+                for (long x = visible.start; x < Math.min(visible.stop, actual.length); x++) {
+                    Assert.assertEquals("byte " + x + " is visible twice", -1, actual[(int) x]);
+                    actual[(int) x] = i;
+                }
+            }
+            Assert.assertArrayEquals("round " + round + ": " + chunks, expected, actual);
+        }
+    }
+
     private FilerProto.FileChunk randomWrite(long[] array, int start, int size, long ts) {
         for (int i=start;i<start+size;i++) {
             array[i] = ts;

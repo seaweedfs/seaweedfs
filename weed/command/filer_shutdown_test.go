@@ -56,7 +56,7 @@ func TestFilerShutdownJoinsServeDuringParallelDrain(t *testing.T) {
 	grpcStopped := make(chan struct{})
 	filerClosed := make(chan struct{})
 	var closes atomic.Int32
-	shutdown := newFilerShutdown(func() {}, func() {}, func() {}, func() {
+	shutdown := newFilerShutdown(func() {}, func() {}, func() {}, func() {}, func() {
 		close(grpcStarted)
 		<-grpcRelease
 		close(grpcStopped)
@@ -138,7 +138,7 @@ func TestFilerShutdownWaitsForHTTPAfterGrpcStops(t *testing.T) {
 	server.Config.RegisterOnShutdown(func() { close(httpClosing) })
 	grpcStopped := make(chan struct{})
 	filerClosed := make(chan struct{})
-	shutdown := newFilerShutdown(func() {}, func() {}, func() {}, func() { close(grpcStopped) }, func() { close(filerClosed) }, server.Config)
+	shutdown := newFilerShutdown(func() {}, func() {}, func() {}, func() {}, func() { close(grpcStopped) }, func() { close(filerClosed) }, server.Config)
 	joined := make(chan struct{})
 	go func() { shutdown(); close(joined) }()
 	<-httpClosing
@@ -169,7 +169,7 @@ func TestFilerShutdownLeavesLockRingBeforeDraining(t *testing.T) {
 	finishLeave := sync.OnceFunc(func() { close(releaseLeave) })
 	t.Cleanup(finishLeave)
 	grpcStopping := make(chan struct{})
-	shutdown := newFilerShutdown(func() {}, func() {
+	shutdown := newFilerShutdown(func() {}, func() {}, func() {
 		close(leaving)
 		<-releaseLeave
 	}, func() {}, func() { close(grpcStopping) }, func() {}, server.Config)
@@ -211,7 +211,7 @@ func TestFilerShutdownStopsSubscriptionsBeforeGrpc(t *testing.T) {
 			order = append(order, step)
 		}
 	}
-	shutdown := newFilerShutdown(func() {}, record("leave"), record("subscriptions"), record("grpc"), record("filer"))
+	shutdown := newFilerShutdown(func() {}, func() {}, record("leave"), record("subscriptions"), record("grpc"), record("filer"))
 	shutdown()
 
 	want := []string{"leave", "subscriptions", "grpc", "filer"}
@@ -238,7 +238,7 @@ func TestFilerShutdownFlushesMetadataLogFirst(t *testing.T) {
 	shutdown := newFilerShutdown(func() {
 		close(flushing)
 		<-releaseFlush
-	}, func() {
+	}, func() {}, func() {
 		select {
 		case <-flushing:
 			flushedBeforeLeave = true

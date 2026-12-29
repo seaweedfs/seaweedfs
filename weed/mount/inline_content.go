@@ -2,7 +2,9 @@ package mount
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -48,6 +50,29 @@ func (fh *FileHandle) bufferInlineContent(entry *filer_pb.Entry, tsNs int64) err
 	fh.dirtyMetadata.Store(true)
 	fh.dirtyContent = true
 	return nil
+}
+
+// storeInlineContent waits until the content that bufferInlineContent took out
+// of the entry is in a chunk: published without either, the file would have
+// zeros for it. The caller holds the handle's lock for writing.
+func (fh *FileHandle) storeInlineContent() error {
+	if len(fh.baseEntry.Load().GetContent()) == 0 {
+		return nil
+	}
+	return fh.dirtyPages.FlushData()
+}
+
+// inlineContentStored reports whether the content that bufferInlineContent
+// took out of the entry is in a chunk. The caller holds the handle's lock.
+func (fh *FileHandle) inlineContentStored() bool {
+	end := int64(len(inlineContent(fh.baseEntry.Load())))
+	fh.entry.RLock()
+	defer fh.entry.RUnlock()
+	if end == 0 || len(fh.entry.Content) > 0 {
+		return true
+	}
+	stored := slices.SortedFunc(slices.Values(fh.entry.Chunks), func(a, b *filer_pb.FileChunk) int { return cmp.Compare(a.Offset, b.Offset) })
+	return storedFrom(stored, 0) >= min(end, int64(filer.FileSize(fh.entry.Entry)))
 }
 
 // cacheRemoteOnlyEntry has the filer cache the object of a file that is only

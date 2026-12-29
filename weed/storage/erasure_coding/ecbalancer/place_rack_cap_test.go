@@ -2,6 +2,7 @@ package ecbalancer
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -295,6 +296,62 @@ func TestRackTotalCap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := rackTotalCap(keys(tc.racks), tc.held, tc.room, tc.total); got != tc.want {
 				t.Errorf("rackTotalCap = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlaceKeepsAMachineWithinParity: a disk takes at most the parity shards, so
+// a machine with several disks or volume servers in a rack of its own took that
+// rack's whole share. Where the machines cannot hold the volume within parity,
+// or strict caps leave no such placement, Place does as before.
+func TestPlaceKeepsAMachineWithinParity(t *testing.T) {
+	cases := []struct {
+		name     string
+		racks    [][]int // volume servers on each machine of each rack, with 2 disks each
+		diskFree []int   // free slots per disk in each rack, 100 when unset
+		mode     PlacementMode
+		fullest  int // shards on the fullest machine
+	}{
+		{name: "4 and 1", racks: [][]int{{1, 1, 1, 1}, {1}}, mode: PlaceDurabilityFirst, fullest: 4},
+		{name: "6 and 1", racks: [][]int{{1, 1, 1, 1, 1, 1}, {1}}, mode: PlaceDurabilityFirst, fullest: 4},
+		{name: "3 and a machine with 3 servers", racks: [][]int{{1, 1, 1}, {3}}, mode: PlaceDurabilityFirst, fullest: 4},
+		// The roomier lone machine wins every tie, so strict mode gave it 5.
+		{name: "3, 3 and 1, strict", racks: [][]int{{1, 1, 1}, {1, 1, 1}, {1}}, diskFree: []int{10, 10, 100}, mode: PlaceStrict, fullest: 4},
+		{name: "4 and 1, strict", racks: [][]int{{1, 1, 1, 1}, {1}}, mode: PlaceStrict, fullest: 7},
+		{name: "3 machines", racks: [][]int{{1, 1}, {1}}, mode: PlaceDurabilityFirst, fullest: 7},
+		{name: "3 machines, strict", racks: [][]int{{1, 1}, {1}}, mode: PlaceStrict, fullest: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := NewTopology()
+			for r, machines := range tc.racks {
+				free := 100
+				if tc.diskFree != nil {
+					free = tc.diskFree[r]
+				}
+				for m, servers := range machines {
+					for i := range servers {
+						n := topo.AddNode(fmt.Sprintf("10.0.%d.%d:%d", r, m, 8080+i), "dc1", fmt.Sprintf("dc1:rack%d", r), 2*free)
+						n.SetHost(fmt.Sprintf("10.0.%d.%d", r, m))
+						n.AddDisk(0, "", free, 0)
+						n.AddDisk(1, "", free, 0)
+					}
+				}
+			}
+			res, err := topo.Place(1, "c1", allShards(), Constraints{}, tc.mode)
+			if err != nil {
+				t.Fatalf("Place: %v", err)
+			}
+			placedTotalsPerRack(t, res)
+			perMachine, fullest := map[string]int{}, 0
+			for _, d := range res.Destinations {
+				host, _, _ := strings.Cut(d.Node, ":")
+				perMachine[host]++
+				fullest = max(fullest, perMachine[host])
+			}
+			if fullest != tc.fullest {
+				t.Errorf("fullest machine holds %d shards, want %d: %v", fullest, tc.fullest, perMachine)
 			}
 		})
 	}

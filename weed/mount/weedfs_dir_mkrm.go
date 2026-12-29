@@ -68,6 +68,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		},
 	}
 
+	wfs.markIndexed(newEntry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(newEntry)
 	// Defer restoring to local uid/gid AFTER the entry is sent to the filer
 	// but BEFORE outputPbEntry writes attributes to the kernel.  We restore

@@ -23,6 +23,8 @@ var (
 	// refused transaction were committed; an unknown commit result must not
 	// carry this sentinel. Running the transaction again reads the other write.
 	ErrTransactionConflict = errors.New("transaction conflict")
+	// ErrFollowsLog refuses a change to a copy that is not from its owner's log.
+	ErrFollowsLog = errors.New("a copy is changed by its owner's log only")
 )
 
 type ListEachEntryFunc func(entry *Entry) (bool, error)
@@ -204,6 +206,20 @@ func ConflictsRefused(ctx context.Context) bool {
 // KvGet of the link id without a path finds the record in any bucket.
 type BucketLinkStore interface {
 	KeepsLinksInBucket() bool
+	// LinkBucket returns the bucket that has the record of a hard link, empty
+	// for a record that is in none or not there.
+	LinkBucket(ctx context.Context, hardLinkId HardLinkId) (bucket string, err error)
+}
+
+// BucketLogStore is implemented by a store that can keep a bucket as a copy of
+// another filer's, by that filer's log of the changes.
+type BucketLogStore interface {
+	// FollowsBucketLog reports whether the bucket is such a copy, and refuses
+	// other changes.
+	FollowsBucketLog(bucket string) bool
+	// BucketLogHas reports whether a change to the bucket at tsNs is in the log
+	// of this filer or of the owner it follows, or was lost with a former owner.
+	BucketLogHas(bucket string, tsNs int64) bool
 }
 
 type kvPathKey struct{}

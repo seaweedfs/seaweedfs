@@ -37,7 +37,7 @@ are the rendered ones: each `blockNodes[]` entry's `serverID`, or its `name`
 when no `serverID` is set.
 
 Set `TAG` to the release you checked out (the chart and the images must be the
-same release), for example `TAG=v1.1.4`:
+same release), for example `TAG=v1.2.1`:
 
 ```bash
 sw-block ops generate-helm-values --out values.day1.yaml \
