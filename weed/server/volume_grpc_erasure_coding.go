@@ -240,8 +240,13 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	var rebuildLocation *storage.DiskLocation
 	var rebuildShardCount int
 	var otherLocationsWithShards []*storage.DiskLocation
+	var unavailable []string
 
 	for _, location := range vs.store.Locations {
+		if location.IsUnavailable() {
+			unavailable = append(unavailable, location.Directory)
+			continue
+		}
 		_, _, existingShardCount, err := checkEcVolumeStatus(baseFileName, location)
 		if err != nil {
 			return nil, err
@@ -270,6 +275,9 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	}
 
 	if rebuildLocation == nil {
+		if len(unavailable) > 0 {
+			return nil, fmt.Errorf("no index of ec volume %d on a disk that works, unavailable: %s", req.VolumeId, strings.Join(unavailable, ", "))
+		}
 		return &volume_server_pb.VolumeEcShardsRebuildResponse{}, nil
 	}
 
@@ -284,16 +292,41 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	// and corrupt ones are regenerated; unsafe_ignore_sidecar bypasses the guard.
 	start := time.Now()
 	dataBaseFileName := path.Join(rebuildDataDir, baseFileName)
+	// The only sidecar may be on a disk left out above. The volume mounted from
+	// that disk still has it in memory: put it beside the rebuilt shards.
+	restoredSidecar := ""
+	// A sidecar that cannot be looked at is not one the rebuild can read.
+	_, sidecarErr := os.Stat(erasure_coding.FindBitrotSidecar(0, dataBaseFileName, dataBaseFileName, additionalDirs...))
+	if len(unavailable) > 0 && !req.UnsafeIgnoreSidecar && sidecarErr != nil {
+		prot, bitrotStatus := erasure_coding.SelectBitrotProtection(vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)))
+		if bitrotStatus == erasure_coding.BitrotInvalid {
+			recordEcRebuild("failure", time.Since(start))
+			return nil, fmt.Errorf("bitrot sidecar of ec volume %d is malformed/unverifiable; refusing to rebuild (pass unsafeIgnoreSidecar to override)", req.VolumeId)
+		}
+		if bitrotStatus == erasure_coding.BitrotOn && prot.Generation == 0 {
+			restoredSidecar = erasure_coding.BitrotSidecarPath(dataBaseFileName, 0)
+			if err := erasure_coding.SaveBitrotSidecar(restoredSidecar, prot); err != nil {
+				recordEcRebuild("failure", time.Since(start))
+				return nil, fmt.Errorf("restore bitrot sidecar: %w", err)
+			}
+		}
+	}
 	// Resolve the layout ONCE and use that same answer for the rebuild and for
 	// the backfill below: a manifest describing these shards has to record the
 	// geometry they were actually reconstructed with.
 	rebuildCtx, resolveErr := erasure_coding.ResolveRebuildECContext(dataBaseFileName, erasure_coding.BackgroundECContext(), additionalDirs)
 	if resolveErr != nil {
+		if restoredSidecar != "" {
+			os.Remove(restoredSidecar)
+		}
 		recordEcRebuild("failure", time.Since(start))
 		return nil, fmt.Errorf("resolve rebuild layout for %s: %v", dataBaseFileName, resolveErr)
 	}
 	generatedShardIds, err := erasure_coding.RebuildEcFiles(dataBaseFileName, rebuildCtx, req.UnsafeIgnoreSidecar, additionalDirs...)
 	if err != nil {
+		if restoredSidecar != "" {
+			os.Remove(restoredSidecar) // it may be what the shards disagree with
+		}
 		recordEcRebuild("failure", time.Since(start))
 		return nil, fmt.Errorf("RebuildEcFiles %s: %v", dataBaseFileName, err)
 	}
@@ -353,7 +386,17 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	// generatedShardIds, yet its mounted handle is still stale.
 	for _, location := range vs.store.Locations {
 		for _, shardId := range location.MountedEcShardIds(needle.VolumeId(req.VolumeId)) {
-			if _, rerr := location.ReopenEcShard(needle.VolumeId(req.VolumeId), shardId); rerr == nil {
+			if location.IsUnavailable() {
+				// A failing disk is not touched. A shard with a file on a
+				// working one, from this rebuild or one that failed after
+				// writing it, is served from there, the rest stays as it is.
+				shardFile := baseFileName + erasure_coding.ToExt(int(shardId))
+				if !slices.ContainsFunc(vs.store.Locations, func(l *storage.DiskLocation) bool {
+					return !l.IsUnavailable() && util.FileExists(path.Join(l.Directory, shardFile))
+				}) {
+					continue
+				}
+			} else if _, rerr := location.ReopenEcShard(needle.VolumeId(req.VolumeId), shardId); rerr == nil {
 				continue
 			}
 			// The mounted disk lost the file and the rebuild wrote it
@@ -378,13 +421,14 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	// every shard, compute and write a generation-0 sidecar. The TOFU baseline
 	// blesses current bytes; ComputeProtectionFromShards refuses a partial
 	// manifest, so a multi-server rebuild that cannot reach all shards just skips.
-	if erasure_coding.BitrotProtectionEnabled {
+	if erasure_coding.BitrotProtectionEnabled && len(unavailable) == 0 {
 		// "No sidecar yet" has to be asked of every place one could be, not
 		// just this directory. A split -dir/-dir.idx layout keeps it with the
 		// index and a sibling disk may hold it, and answering from the data
 		// base alone would write a fresh TOFU baseline over a volume that
 		// already has a manifest — blessing whatever the shards currently say
 		// and shadowing the real record, since the data base is searched first.
+		// A failing disk left out above is such a place too.
 		if erasure_coding.FindBitrotSidecar(0, dataBaseFileName, indexBaseFileName, additionalDirs...) == "" {
 			sidecarPath := erasure_coding.BitrotSidecarPath(dataBaseFileName, 0)
 			// The manifest must describe the shards as rebuilt, so it takes the
@@ -464,6 +508,9 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 		location = vs.store.Locations[req.DiskId]
 		if req.DiskType != "" && location.DiskType != types.ToDiskType(req.DiskType) {
 			return nil, status.Errorf(codes.InvalidArgument, "disk %d is %s, not the requested disk type %s", req.DiskId, location.DiskType.ReadableString(), req.DiskType)
+		}
+		if location.IsUnavailable() {
+			return nil, status.Errorf(codes.ResourceExhausted, "no space left on disk %d, which is unavailable", req.DiskId)
 		}
 		glog.V(1).Infof("Using disk %d for EC shard copy: %s", req.DiskId, location.Directory)
 	} else {

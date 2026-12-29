@@ -1781,25 +1781,53 @@ impl VolumeServer for VolumeGrpcService {
             crate::storage::types::Version::current()
         };
 
-        // Same window as volume_mount: add_volume registers the volume, and a
-        // copy in flight clears or rewrites the files it would open.
-        let _copy_claim = claim_volume_against_copy(&self.state, vid)?;
+        // Same window as volume_mount: add_created_volume registers the volume,
+        // and a copy in flight clears or rewrites the files it would open.
+        let copy_claim = claim_volume_against_copy(&self.state, vid)?;
 
-        let mut store = self.state.store.write().unwrap();
-        store
-            .add_volume(
-                vid,
-                disk_type,
-                &VolumeSpec {
-                    collection: &req.collection,
-                    replica_placement: Some(rp),
-                    ttl,
-                    preallocate: req.preallocate as u64,
-                    version,
-                },
-            )
-            .map_err(|e| Status::internal(e.to_string()))?;
-        self.state.volume_state_notify.notify_one();
+        // A disk that hangs holds up neither a runtime worker nor the store,
+        // where the volumes of the other disks are. The master gives a creation
+        // up after a while, which drops this call: a volume that is done after
+        // that is discarded, since its collection may be deleted by then.
+        let call = Arc::new(());
+        let asked_for = Arc::downgrade(&call);
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _copy_claim = copy_claim;
+            let spec = VolumeSpec {
+                collection: &req.collection,
+                replica_placement: Some(rp),
+                ttl,
+                preallocate: req.preallocate as u64,
+                version,
+            };
+            let stamps = state.store.read().unwrap().vid_stamps.clone();
+            stamps.update(vid.0, "");
+            let place = state
+                .store
+                .write()
+                .unwrap()
+                .place_volume(vid, disk_type, &spec)?;
+            let found_files = place.has_files(vid, &spec);
+            let volume = place.create(vid, &spec)?;
+            let mut store = state.store.write().unwrap();
+            if asked_for.strong_count() == 0 {
+                drop(store);
+                tracing::warn!(volume_id = vid.0, "created too late, discarded");
+                if !found_files && let Err(e) = volume.destroy(true, false, true) {
+                    tracing::warn!(volume_id = vid.0, "discard: {e}");
+                }
+                return Ok(());
+            }
+            store.add_created_volume(place, vid, volume)?;
+            drop(store);
+            state.volume_state_notify.notify_one();
+            Ok(())
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e: VolumeError| Status::internal(e.to_string()))?;
+        drop(call);
 
         Ok(Response::new(volume_server_pb::AllocateVolumeResponse {}))
     }
@@ -2249,6 +2277,17 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
         let mut store = self.state.store.write().unwrap();
+        if self
+            .state
+            .ec_decodes_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&vid)
+        {
+            return Err(Status::unavailable(format!(
+                "volume {vid} is being decoded from its EC shards"
+            )));
+        }
         // The copy announces its replica before its last message: deleting that
         // replica would make a failed copy bring back the one it replaced.
         refuse_during_copy(&self.state, vid)?;
@@ -17017,6 +17056,92 @@ mod tests {
         assert!(err.message().contains("is being copied"), "{}", err.message());
     }
 
+    /// A pipe that nobody writes to stands in for a file on a disk that hangs: the
+    /// store stays free, and other volumes can be created meanwhile. The volume is
+    /// taken in once the disk answers, unless the master has given it up. Then its
+    /// files go as well, but not those that an unmounted volume left.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_allocate_volume_on_a_disk_that_hangs_does_not_hold_the_store() {
+        for (given_up, unmounted_before) in [(false, false), (true, false), (true, true)] {
+            allocate_volume_on_a_disk_that_hangs(given_up, unmounted_before).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn allocate_volume_on_a_disk_that_hangs(given_up: bool, unmounted_before: bool) {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = service.state.clone();
+        if unmounted_before {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(VolumeId(7), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            assert!(store.unmount_volume(VolumeId(7)).unwrap());
+            std::fs::remove_file(tmp.path().join("7.vif")).unwrap();
+        }
+        let allocate = |vid: u32| {
+            let service = VolumeGrpcService {
+                state: state.clone(),
+            };
+            tokio::spawn(async move {
+                service
+                    .allocate_volume(Request::new(volume_server_pb::AllocateVolumeRequest {
+                        volume_id: vid,
+                        ..Default::default()
+                    }))
+                    .await
+            })
+        };
+        let pipe = tmp.path().join("7.vif");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        let mut hanging = allocate(7);
+        let mut in_creation = false;
+        for _ in 0..500 {
+            in_creation = state
+                .store
+                .try_read()
+                .is_ok_and(|store| store.locations[0].volumes_in_creation() == 1);
+            if in_creation {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let other = allocate(8);
+        let created = tokio::time::timeout(std::time::Duration::from_secs(10), other).await;
+        if given_up {
+            hanging.abort();
+            assert!((&mut hanging).await.unwrap_err().is_cancelled());
+        }
+        // the disk answers from here on
+        drop(release_ecj_fifo(pipe.to_str().unwrap()));
+        if !given_up {
+            hanging.await.unwrap().unwrap();
+        }
+        for _ in 0..500 {
+            if state.store.read().unwrap().locations[0].volumes_in_creation() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(in_creation, "the creation holds the store");
+        created
+            .expect("the creation of another volume waits for the disk that hangs")
+            .unwrap()
+            .unwrap();
+        let store = state.store.read().unwrap();
+        assert!(store.has_volume(VolumeId(8)));
+        assert_eq!(store.locations[0].volumes_in_creation(), 0);
+        assert_eq!(store.has_volume(VolumeId(7)), !given_up);
+        assert_eq!(
+            tmp.path().join("7.dat").exists(),
+            !given_up || unmounted_before
+        );
+    }
+
     #[tokio::test]
     async fn test_handlers_reject_a_collection_that_leaves_the_volume_dir() {
         use volume_server_pb::*;
@@ -20395,6 +20520,25 @@ mod tests {
             .expect_err("deleting an absent volume must fail");
         assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
         assert!(err.message().contains("not found"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn volume_delete_waits_for_a_decode_of_the_volume() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let request = || {
+            Request::new(volume_server_pb::VolumeDeleteRequest {
+                volume_id: 1,
+                only_empty: false,
+                only_garbage: false,
+                keep_remote_data: false,
+            })
+        };
+        let decodes = &service.state.ec_decodes_in_flight;
+        decodes.lock().unwrap().insert(VolumeId(1));
+        let err = service.volume_delete(request()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        decodes.lock().unwrap().remove(&VolumeId(1));
+        service.volume_delete(request()).await.unwrap();
     }
 
     #[tokio::test]

@@ -62,6 +62,7 @@ type Volume struct {
 	commitFootprint uint64
 	known           *statusSnapshot
 	knownAt         time.Time
+	maxFileKeyRead  types.NeedleId // of the last status read, also when that was dropped
 	refreshing      atomic.Bool
 	refreshAsked    atomic.Uint64
 
@@ -90,6 +91,7 @@ type Volume struct {
 	ldbTimeout             int64
 
 	isCompactionInProgress atomic.Bool
+	unloading              atomic.Bool   // an unload has begun: no new compaction step starts
 	loadGeneration         atomic.Uint64 // changes on every load, including a compaction commit
 	lastDiskCheckNs        atomic.Int64  // unix time in nanoseconds for phantom volume detection
 
@@ -405,13 +407,20 @@ func (v *Volume) SyncToDisk() (err error) {
 
 // Close cleanly shuts down this volume
 func (v *Volume) Close() {
-	// Wait for any in-progress compaction to finish and claim the flag so no
-	// new compaction can start. This must happen BEFORE acquiring
-	// dataFileSyncLock and dataFileAccessLock to avoid deadlocking with
-	// CommitCompact which holds the flag while waiting for the locks.
-	for !v.isCompactionInProgress.CompareAndSwap(false, true) {
+	for !v.closeUnlessCompacting() {
 		time.Sleep(521 * time.Millisecond)
 		glog.Warningf("Volume Close wait for compaction %d", v.Id)
+	}
+}
+
+// closeUnlessCompacting closes the volume and returns true, or false while a
+// compaction runs. It claims the compaction flag so no new one can start. This
+// must happen BEFORE acquiring dataFileSyncLock and dataFileAccessLock to avoid
+// deadlocking with CommitCompact which holds the flag while waiting for the
+// locks.
+func (v *Volume) closeUnlessCompacting() bool {
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false
 	}
 	defer v.isCompactionInProgress.Store(false)
 
@@ -421,6 +430,7 @@ func (v *Volume) Close() {
 	defer v.dataFileAccessLock.Unlock()
 
 	v.doClose()
+	return true
 }
 
 // SwapDataBackend atomically replaces the data backend and updates the
@@ -555,6 +565,26 @@ func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
 	return snap.status, ok
 }
 
+// peekDatSize returns the size of the .dat without waiting for a write or the
+// disk: ok is false for a volume that a write holds and whose status was not
+// read yet.
+func (v *Volume) peekDatSize() (size uint64, ok bool) {
+	if v.dataFileAccessLock.TryRLock() {
+		defer v.dataFileAccessLock.RUnlock()
+		if v.DataBackend == nil {
+			return 0, false
+		}
+		datSize, _, err := v.DataBackend.GetStat()
+		return uint64(datSize), err == nil
+	}
+	v.statusLock.Lock()
+	defer v.statusLock.Unlock()
+	if v.known == nil {
+		return 0, false
+	}
+	return uint64(v.known.status.datFileSize), true
+}
+
 // statusSnapshot is the status and disk footprint of a volume, read together
 // from the live volume at readAt.
 type statusSnapshot struct {
@@ -571,7 +601,7 @@ type statusSnapshot struct {
 // timeout, and the master dropped the server with all its volumes. While a
 // write holds the volume, the last status read from it is reported, and a read
 // in the background replaces it once the write is done. Only a volume not read
-// yet, or one being closed, is waited for.
+// yet, for firstStatusWait at most, or one being closed, is waited for.
 func (v *Volume) snapshot() (statusSnapshot, bool) {
 	v.statusLock.Lock()
 	if pinned := v.commitStatus; pinned != nil {
@@ -583,15 +613,45 @@ func (v *Volume) snapshot() (statusSnapshot, bool) {
 		// A volume being closed holds the lock while it syncs its files, with
 		// closed already set: wait for the close rather than report the
 		// volume as it was before.
-		if known := v.known; known != nil && !v.closed.Load() {
+		if !v.closed.Load() {
+			if v.knownAt.IsZero() {
+				v.knownAt = time.Now()
+			}
+			known, deadline := v.known, v.knownAt.Add(firstStatusWait)
 			v.statusLock.Unlock()
 			v.refreshSnapshot()
-			return *known, true
+			if known != nil {
+				return *known, true
+			}
+			return v.awaitSnapshot(deadline)
 		}
 		v.dataFileAccessLock.RLock()
 	}
 	v.statusLock.Unlock()
 	return v.readSnapshot()
+}
+
+// firstStatusWait is how long after the status of a volume was dropped a status
+// read still waits for a write in progress. On a disk that hangs the write may
+// never be done, and the first report to a master, with the server's other
+// disks, would never go out.
+var firstStatusWait = 10 * time.Second
+
+// awaitSnapshot waits for the read that refreshSnapshot started.
+func (v *Volume) awaitSnapshot(deadline time.Time) (statusSnapshot, bool) {
+	for {
+		reading := v.refreshing.Load()
+		v.statusLock.Lock()
+		known := v.known
+		v.statusLock.Unlock()
+		if known != nil {
+			return *known, true
+		}
+		if !reading || !time.Now().Before(deadline) {
+			return statusSnapshot{}, false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // refreshSnapshot reads the volume once the write holding it is done, so the
@@ -636,6 +696,7 @@ func (v *Volume) readSnapshot() (snap statusSnapshot, ok bool) {
 	if ok {
 		known := snap
 		v.known = &known
+		v.maxFileKeyRead = known.status.maxFileKey
 	}
 	return snap, ok
 }
@@ -736,14 +797,18 @@ func (v *Volume) dataFileMissing() (missing, settled bool) {
 
 // ToVolumeInformationMessage fills into with what the master is told about this
 // volume, allocating a message when into is nil. A heartbeat that keeps only
-// the volumes it reports fills the same message for all the rest.
+// the volumes it reports fills the same message for all the rest. Without a
+// message it still returns the largest needle id known, since the master goes on
+// from there with new ones.
 func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMessage) (types.NeedleId, *master_pb.VolumeInformationMessage) {
 
 	status, ok := v.collectStatus()
 
 	if !ok {
-		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
-		return 0, nil
+		glog.Warningf("Volume %d: closed, or held by a write for over %v - not reporting to master", v.Id, firstStatusWait)
+		v.statusLock.Lock()
+		defer v.statusLock.Unlock()
+		return v.maxFileKeyRead, nil
 	}
 
 	// Detect phantom volumes: the .dat was unlinked from disk but is still held

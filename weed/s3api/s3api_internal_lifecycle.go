@@ -146,8 +146,15 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			if nullEntry == nil {
 				return done(), nil
 			}
-			return s3a.lifecycleDeleteNullVersion(req, nullEntry, metadataOnly), nil
+			// The marker already hides the null version: finish past the deadline.
+			if _, resp := s3a.lifecycleDeleteNullVersion(context.WithoutCancel(ctx), req, nullEntry, metadataOnly); resp != nil && resp.Outcome == s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER {
+				return resp, nil
+			}
+			return done(), nil
 		default:
+			if entry.IsPrefixObject() {
+				return s3a.lifecycleDeletePrefixObject(ctx, req, entry), nil
+			}
 			err := s3a.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
 				return s3a.deleteUnversionedObjectWithClient(ctx, c, req.Bucket, req.ObjectPath, metadataOnly)
 			})
@@ -180,7 +187,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			req.ActionKind == s3_lifecycle_pb.ActionKind_NEWER_NONCURRENT {
 			isLatest, lookupErr := s3a.isCurrentLatestVersion(req.Bucket, req.ObjectPath, req.VersionId)
 			if lookupErr != nil {
-				if errors.Is(lookupErr, filer_pb.ErrNotFound) || errors.Is(lookupErr, ErrObjectNotFound) {
+				if isObjectEntryMiss(lookupErr) {
 					return noopResolved("NOT_FOUND"), nil
 				}
 				return retryLater("TRANSPORT_ERROR: latest-pointer lookup: " + lookupErr.Error()), nil
@@ -224,30 +231,24 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			default:
 				return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
 			}
+		} else if req.VersionId == "null" && !nullMarker {
+			// The "null" version is the object entry, which a suspended PUT can
+			// replace after the checks above.
+			tsNs, resp := s3a.lifecycleDeleteNullVersion(ctx, req, entry, metadataOnly)
+			if resp != nil {
+				return resp, nil
+			}
+			versionDeleted, logTsNs = true, tsNs
 		} else if owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 			if lockErr == nil {
-				if req.VersionId == "null" {
-					// The "null" version is the object entry, not a .versions file.
-					tsNs, code, settled := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, nil)
-					if settled {
-						if code == s3err.ErrAccessDenied {
-							return retryLater("ACCESS_DENIED: deleteSpecificVersion: object lock"), nil
-						}
-						if code != s3err.ErrNone {
-							return retryLater("TRANSPORT_ERROR: routedDeleteNullVersion: " + s3err.GetAPIError(code).Code), nil
-						}
-						versionDeleted, logTsNs = true, tsNs
-					}
-				} else {
-					switch tsNs, code := s3a.routedDeleteSpecificVersion(owner, req.Bucket, req.ObjectPath, req.VersionId, worm && !isDeleteMarkerEntry(entry), false, metadataOnly, nil); code {
-					case s3err.ErrNone:
-						versionDeleted, logTsNs = true, tsNs
-					case s3err.ErrAccessDenied:
-						return retryLater("ACCESS_DENIED: deleteSpecificVersion: object lock"), nil
-					default:
-						return retryLater("TRANSPORT_ERROR: routedDeleteSpecificVersion: " + s3err.GetAPIError(code).Code), nil
-					}
+				switch tsNs, code := s3a.routedDeleteSpecificVersion(owner, req.Bucket, req.ObjectPath, req.VersionId, worm && !isDeleteMarkerEntry(entry), false, metadataOnly, nil); code {
+				case s3err.ErrNone:
+					versionDeleted, logTsNs = true, tsNs
+				case s3err.ErrAccessDenied:
+					return retryLater("ACCESS_DENIED: deleteSpecificVersion: object lock"), nil
+				default:
+					return retryLater("TRANSPORT_ERROR: routedDeleteSpecificVersion: " + s3err.GetAPIError(code).Code), nil
 				}
 			}
 		}
@@ -342,6 +343,36 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 	return done()
 }
 
+// lifecycleDeletePrefixObject removes an object that other keys are nested under
+// as DeleteObject does, the directory staying for them. It commits only on the
+// entry that was checked.
+func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, entry *filer_pb.Entry) *s3_lifecycle_pb.LifecycleDeleteResponse {
+	unchanged := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+		Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+		ExpectedEntry: entry,
+	}}}
+	var logTsNs int64
+	var err error
+	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
+		// not "locked": the plain delete that would allow on a filer without
+		// transactions does not check the entry
+		logTsNs, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, false)
+		return s3err.ErrNone
+	})
+	switch {
+	case code != s3err.ErrNone:
+		return retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code)
+	case errors.Is(err, errObjectPrecondition):
+		return noopResolved("STALE_IDENTITY")
+	case errors.Is(err, errNoObjectTransaction):
+		return noopResolved("NO_OBJECT_TRANSACTION")
+	case err != nil:
+		return retryLater("TRANSPORT_ERROR: deleteObjectKey: " + err.Error())
+	}
+	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, LogTsNs: logTsNs})
+	return done()
+}
+
 // lifecycleDeleteMarker writes an expiration's delete marker as a
 // compare-and-set on the .versions pointer, skipping it when the latest is
 // already a delete marker. An attempt the worker gave up on may still be
@@ -416,27 +447,29 @@ func (s3a *S3ApiServer) lifecycleNullVersion(req *s3_lifecycle_pb.LifecycleDelet
 	return nullEntry, nil
 }
 
-// lifecycleDeleteNullVersion deletes the null version once the marker hides
-// it, even past the attempt deadline. Only the entry read before the marker is
-// deleted: a null object written since is newer and stays. Lifecycle never
+// lifecycleDeleteNullVersion deletes the null object and returns a nil
+// response once it is gone. Only nullEntry is deleted: a null object written
+// since is newer, stays, and resolves as STALE_IDENTITY. Lifecycle never
 // bypasses retention.
-func (s3a *S3ApiServer) lifecycleDeleteNullVersion(req *s3_lifecycle_pb.LifecycleDeleteRequest, nullEntry *filer_pb.Entry, metadataOnly bool) *s3_lifecycle_pb.LifecycleDeleteResponse {
+func (s3a *S3ApiServer) lifecycleDeleteNullVersion(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, nullEntry *filer_pb.Entry, metadataOnly bool) (int64, *s3_lifecycle_pb.LifecycleDeleteResponse) {
 	if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
 		worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 		if lockErr != nil {
-			return retryLater("TRANSPORT_ERROR: object lock lookup: " + lockErr.Error())
+			return 0, retryLater("TRANSPORT_ERROR: object lock lookup: " + lockErr.Error())
 		}
 		guard := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
 			ExpectedEntry: nullEntry,
 		}}}
-		switch _, code, _ := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, guard); code {
-		case s3err.ErrNone, s3err.ErrPreconditionFailed:
-			return done()
+		switch tsNs, code, _ := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, guard); code {
+		case s3err.ErrNone:
+			return tsNs, nil
+		case s3err.ErrPreconditionFailed:
+			return 0, noopResolved("STALE_IDENTITY")
 		case s3err.ErrAccessDenied:
-			return retryLater("ACCESS_DENIED: deleteNullVersion: object lock")
+			return 0, retryLater("ACCESS_DENIED: deleteNullVersion: object lock")
 		default:
-			return retryLater("TRANSPORT_ERROR: routedDeleteNullVersion: " + s3err.GetAPIError(code).Code)
+			return 0, retryLater("TRANSPORT_ERROR: routedDeleteNullVersion: " + s3err.GetAPIError(code).Code)
 		}
 	}
 	// Off the ring, writers serialize on the object write lock instead.
@@ -455,18 +488,20 @@ func (s3a *S3ApiServer) lifecycleDeleteNullVersion(req *s3_lifecycle_pb.Lifecycl
 		}
 		return s3err.ErrNone
 	}, func() s3err.ErrorCode {
-		if opErr = s3a.deleteSpecificObjectVersion(context.Background(), req.Bucket, req.ObjectPath, "null", metadataOnly); opErr != nil {
+		if opErr = s3a.deleteSpecificObjectVersion(ctx, req.Bucket, req.ObjectPath, "null", metadataOnly); opErr != nil {
 			return s3err.ErrInternalError
 		}
 		return s3err.ErrNone
 	})
 	switch {
-	case code == s3err.ErrNone || code == s3err.ErrPreconditionFailed:
-		return done()
+	case code == s3err.ErrNone:
+		return 0, nil
+	case code == s3err.ErrPreconditionFailed:
+		return 0, noopResolved("STALE_IDENTITY")
 	case opErr != nil:
-		return retryLater("TRANSPORT_ERROR: deleteNullVersion: " + opErr.Error())
+		return 0, retryLater("TRANSPORT_ERROR: deleteNullVersion: " + opErr.Error())
 	default:
-		return retryLater("TRANSPORT_ERROR: deleteNullVersion: " + s3err.GetAPIError(code).Code)
+		return 0, retryLater("TRANSPORT_ERROR: deleteNullVersion: " + s3err.GetAPIError(code).Code)
 	}
 }
 
@@ -475,8 +510,8 @@ func (s3a *S3ApiServer) lifecycleDeleteNullVersion(req *s3_lifecycle_pb.Lifecycl
 // null object, the null-is-latest signal names the null version, and anything
 // else leaves the latest to the caller's earlier read.
 func pointerLatestVersion(pointer *filer_pb.Entry) string {
-	id := string(pointer.Extended[s3_constants.ExtLatestVersionIdKey])
-	if id != "" && len(pointer.Extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
+	id := string(pointer.GetExtended()[s3_constants.ExtLatestVersionIdKey])
+	if id != "" && len(pointer.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
 		return id
 	}
 	if nullVersionIsLatest(pointer) {
@@ -660,28 +695,20 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 // .versions/ directory currently points to. SeaweedFS records the latest
 // version on the parent directory's Extended map; without consulting it,
 // a noncurrent-kind dispatch can't safely distinguish current from
-// noncurrent and would risk deleting the live version. Returns
-// (false, nil) when the directory has no latest pointer (e.g., the
-// bucket isn't versioned in this object's history).
+// noncurrent and would risk deleting the live version. While the pointer
+// names no version, reads return the "null" object, so it is the latest.
+// The pointer commits on the object's write owner, so it is read there.
 func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string) (bool, error) {
-	versionsDir := s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
-	parent, name := path.Split(versionsDir)
-	parent = strings.TrimRight(parent, "/")
-	if parent == "" {
-		parent = "/"
-	}
-	entry, err := s3a.getEntry(parent, name)
+	normalized := s3_constants.NormalizeObjectKey(object)
+	entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, s3a.bucketDir(bucket), normalized+s3_constants.VersionsFolder)
 	if err != nil {
 		return false, err
 	}
-	if entry == nil || len(entry.Extended) == 0 {
-		return false, nil
+	latest := pointerLatestVersion(entry)
+	if latest == "" {
+		latest = "null"
 	}
-	latest, ok := entry.Extended[s3_constants.ExtLatestVersionIdKey]
-	if !ok {
-		return false, nil
-	}
-	return string(latest) == versionId, nil
+	return latest == versionId, nil
 }
 
 // computeEntryIdentity captures (mtime, size, head fid, sorted-Extended hash):

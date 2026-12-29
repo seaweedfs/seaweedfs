@@ -48,6 +48,8 @@ import (
 //	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
+//	interruptedCopy             dropped: it only speaks for the handle's unpublished content, and a dirty
+//	                            handle does not cross. A clean one takes on such a copy from its event.
 //	pendingAttrs                empty: only an unlinked file's handle crosses dirty, and it never flushes.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
@@ -63,6 +65,9 @@ import (
 //	dirSaved                    dropped: the export is refused while a directory's times are still to
 //	                            be saved, so a flush after it has nothing to wait for.
 //	takenOver                   rebuilt: set on import.
+//	leftOutTsNs                 dropped: a handle with data left to upload does not cross.
+//	growth                      dropped: growth not published yet keeps the handle dirty, and a dirty
+//	                            handle does not cross.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.

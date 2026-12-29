@@ -902,9 +902,8 @@ async fn do_heartbeat(
                         let adjusted = alive
                             .during(async {
                                 off_runtime(config, state, move |_, state| {
-                                    let store = state.store.read().unwrap();
-                                    store.update_max_volume_id_seen(echo_max_volume_id);
-                                    store.update_last_seen_topology_id(&echo_topology_id);
+                                    let stamps = state.store.read().unwrap().vid_stamps.clone();
+                                    stamps.update(echo_max_volume_id, &echo_topology_id);
                                 })
                                 .await?;
                                 if !volume_options_pass(config, state, &hb_resp).await?
@@ -2385,9 +2384,15 @@ mod tests {
             });
             volume.age_write_for_test();
             assert_eq!(stalled(&mut store), [first], "{name}: while it runs");
+            // also when a volume is being created on the other disk
+            let in_creation = store
+                .place_volume(VolumeId(6), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            assert!(!in_creation.is_on(&store.locations[first as usize]));
             for vid in 2..=4 {
                 assert_ne!(add(&mut store, vid), first, "{name}: volume {vid}");
             }
+            drop(in_creation);
 
             drop(lease);
             writer.join().unwrap();

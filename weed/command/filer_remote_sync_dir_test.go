@@ -891,6 +891,10 @@ func TestIsSuperseded(t *testing.T) {
 		if superseded(t, &stubFilerClient{entry: &filer_pb.Entry{Name: "touch.txt"}}, empty) {
 			t.Error("isSuperseded = true, want false: the file is still empty")
 		}
+		imported := entryWith("touch.txt", &filer_pb.RemoteEntry{StorageName: "b2", RemoteSize: 4096, RemoteMtime: 1786096700})
+		if !superseded(t, &stubFilerClient{entry: imported}, empty) {
+			t.Error("isSuperseded = false, want true: the path now holds an object imported from the remote")
+		}
 	})
 
 	t.Run("mid-write snapshot with a hole, filled in since", func(t *testing.T) {
@@ -3077,6 +3081,47 @@ func TestRenameIntoMountWritesAnEmptyFile(t *testing.T) {
 	})
 }
 
+// TestCreateOfAnEmptyFile: an S3 or HTTP upload of no bytes is a whole object
+// and reaches the remote. A create that the data still has to follow, as a
+// mount's, does not.
+func TestCreateOfAnEmptyFile(t *testing.T) {
+	const mountedDir = "/buckets/mount"
+	mountLoc := &remote_pb.RemoteStorageLocation{Name: "b2", Bucket: "bucket", Path: "/"}
+	emptyMd5 := util.Md5(nil)
+	for name, tc := range map[string]struct {
+		md5      []byte
+		extended map[string][]byte
+		stamp    *filer_pb.RemoteEntry
+		want     int
+	}{
+		"S3 or HTTP upload":      {md5: emptyMd5, want: 1},
+		"empty multipart upload": {extended: map[string][]byte{s3_constants.ExtETagKey: []byte("d41d8cd98f00b204e9800998ecf8427e-1")}, want: 1},
+		"mount create":           {want: 0},
+		"imported from remote":   {md5: emptyMd5, stamp: &filer_pb.RemoteEntry{StorageName: "b2", RemoteMtime: 1786096669}, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entry := &filer_pb.Entry{
+				Name:        "_SUCCESS",
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 1786096669, Md5: tc.md5},
+				Extended:    tc.extended,
+				RemoteEntry: tc.stamp,
+			}
+			remote := &recordingRemote{}
+			filerClient := &stubFilerClient{entry: entry}
+			resp := &filer_pb.SubscribeMetadataResponse{
+				Directory:         mountedDir,
+				EventNotification: &filer_pb.EventNotification{NewEntry: entry, NewParentPath: mountedDir},
+			}
+			if err := processCreateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, resp, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			if len(remote.writes) != tc.want {
+				t.Errorf("writes = %+v, want %d", remote.writes, tc.want)
+			}
+		})
+	}
+}
+
 // TestSupersededRenameInRecoversTheCurrentEntry covers a rename into the
 // mount whose create event the sync reaches only after remote.uncache dropped
 // the moved file's chunks: the upload is superseded, and skipping it leaves
@@ -3151,6 +3196,27 @@ func TestSupersededRenameInRecoversTheCurrentEntry(t *testing.T) {
 		}
 		if filerClient.updates != 1 {
 			t.Errorf("updates = %d, want the entry stamped", filerClient.updates)
+		}
+	})
+
+	t.Run("an empty file renamed in from no mount, replaced by an import: only a stamp", func(t *testing.T) {
+		empty := &filer_pb.Entry{Name: "a.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096669}}
+		imported := &filer_pb.Entry{
+			Name:        "a.txt",
+			Attributes:  &filer_pb.FuseAttributes{Mtime: 1786096700, FileSize: 4},
+			RemoteEntry: &filer_pb.RemoteEntry{StorageName: "b2", RemoteETag: "def", RemoteSize: 4, RemoteMtime: 1786096700},
+		}
+		remote := &recordingRemote{objects: map[string][]byte{"/mnt/lock/a.txt": []byte("data")}, statETags: map[string]string{"/mnt/lock/a.txt": "def"}}
+		filerClient := newFilerClient(imported)
+		resp := &filer_pb.SubscribeMetadataResponse{
+			Directory:         mountedDir + "/lock",
+			EventNotification: &filer_pb.EventNotification{NewParentPath: mountedDir + "/lock", NewEntry: empty},
+		}
+		if err := processCreateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, resp, true, "/unmounted/a.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if len(remote.writes) != 0 {
+			t.Errorf("writes = %+v, want the imported object left alone", remote.writes)
 		}
 	})
 

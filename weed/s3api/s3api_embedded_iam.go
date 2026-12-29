@@ -1391,7 +1391,8 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 	if resource == "*" {
 		return "*", true
 	}
-	res := strings.Split(resource, ":")
+	// the path may hold colons itself, as in ${aws:username}
+	res := strings.SplitN(resource, ":", 6)
 	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 		return "", false
 	}
@@ -2248,10 +2249,7 @@ func (e *EmbeddedIamApi) CreateServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, 
 
 	now := time.Now()
 
-	// Copy parent's actions to avoid shared slice reference
-	actions := make([]string, len(parentIdent.Actions))
-	copy(actions, parentIdent.Actions)
-
+	// Without actions of its own, the key may do what its parent may.
 	sa := &iam_pb.ServiceAccount{
 		Id:          saId,
 		ParentUser:  parentUser,
@@ -2261,7 +2259,6 @@ func (e *EmbeddedIamApi) CreateServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, 
 			SecretKey: secretAccessKey,
 			Status:    iamAccessKeyStatusActive,
 		},
-		Actions:    actions, // Independent copy of parent's actions
 		Expiration: expiration,
 		Disabled:   false,
 		CreatedAt:  now.Unix(),

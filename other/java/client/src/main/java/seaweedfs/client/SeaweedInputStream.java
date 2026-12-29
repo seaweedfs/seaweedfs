@@ -11,7 +11,10 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public class SeaweedInputStream extends InputStream {
 
@@ -26,7 +29,15 @@ public class SeaweedInputStream extends InputStream {
 
     private long position = 0; // cursor of the file
 
-    private boolean closed = false;
+    private volatile boolean closed = false;
+
+    // Where the last positioned reads end. One that starts there is taken for one of many in order.
+    private final Map<Long, Boolean> readEnds = Collections.synchronizedMap(new LinkedHashMap<Long, Boolean>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, Boolean> eldest) {
+            return size() > 64;
+        }
+    });
 
     public SeaweedInputStream(
             final FilerClient filerClient,
@@ -113,6 +124,29 @@ public class SeaweedInputStream extends InputStream {
 
     // implement ByteBufferReadable
     public synchronized int read(ByteBuffer buf) throws IOException {
+        int bytesRead = read(position, buf, true);
+        if (bytesRead > 0) {
+            this.position += bytesRead;
+        }
+        return bytesRead;
+    }
+
+    /**
+     * Reads from a position in the file, without using or moving that of the stream. Threads can do so at the same
+     * time.
+     *
+     * @return the number of bytes read, or -1 at the end of the file
+     */
+    public int read(long position, ByteBuffer buf) throws IOException {
+        if (closed) {
+            throw EXCEPTION_STREAM_IS_CLOSED;
+        }
+        boolean inOrder = readEnds.remove(position) != null;
+        readEnds.put(position + buf.remaining(), true);
+        return read(position, buf, inOrder);
+    }
+
+    private int read(long position, ByteBuffer buf, boolean inOrder) throws IOException {
 
         if (position < 0) {
             throw new IllegalArgumentException("attempting to read from negative offset");
@@ -123,15 +157,15 @@ public class SeaweedInputStream extends InputStream {
 
         long bytesRead = 0;
         long inlineEnd = Math.min(entry.getContent().size(), contentLength);
-        if (this.position < inlineEnd) {
-            int len = (int) Math.min(buf.remaining(), inlineEnd - this.position);
-            entry.getContent().substring((int) this.position, (int) this.position + len).copyTo(buf);
+        if (position < inlineEnd) {
+            int len = (int) Math.min(buf.remaining(), inlineEnd - position);
+            entry.getContent().substring((int) position, (int) position + len).copyTo(buf);
             bytesRead = len;
         } else {
             // Use the known contentLength instead of recomputing from the entry to avoid
             // races
-            bytesRead = SeaweedRead.read(this.filerClient, this.visibleIntervalList, this.position, buf,
-                    this.contentLength);
+            bytesRead = SeaweedRead.read(this.filerClient, this.visibleIntervalList, position, buf,
+                    this.contentLength, inOrder);
         }
 
         if (bytesRead > Integer.MAX_VALUE) {
@@ -141,10 +175,6 @@ public class SeaweedInputStream extends InputStream {
         // Clamp premature EOFs: do not return -1 unless position >= contentLength
         if (bytesRead < 0 && position < contentLength) {
             bytesRead = 0;
-        }
-
-        if (bytesRead > 0) {
-            this.position += bytesRead;
         }
 
         return (int) bytesRead;

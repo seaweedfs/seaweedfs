@@ -4925,8 +4925,8 @@ impl Volume {
         if let Some(nm) = &mut io.nm
             && let Err(e) = nm.delete(n.id, Offset::from_actual_offset(offset as i64))
         {
-            // The map already dropped the needle, so a retry, durable or not,
-            // would ack without the missing .idx row. Stop taking writes.
+            // The tombstone is down but may not be indexed. Stop taking writes
+            // rather than append past it.
             self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
             tracing::error!(
                 "volume {}: failed to index a delete at {}, marking read only: {}",
@@ -7100,6 +7100,22 @@ impl Volume {
         self.status_snapshot().disk_footprint
     }
 
+    /// The size of the .dat for a caller that must not wait for a write: while one
+    /// holds the volume, the size that the last status read has seen, and `None`
+    /// before the first.
+    pub fn dat_file_size_if_known(&self) -> Option<u64> {
+        // another status read can wait for the write with this lock
+        let state = self.status_state.try_lock().ok();
+        if let Some(pinned) = state.as_ref().and_then(|state| state.commit) {
+            return Some(pinned.status.dat_file_size);
+        }
+        match self.io.try_read() {
+            Ok(io) => Some(self.current_dat_file_size_io(&io).unwrap_or(0)),
+            Err(TryLockError::WouldBlock) => Some(state?.known?.status.dat_file_size),
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        }
+    }
+
     /// What status reads report about the volume, without waiting for a write
     /// in progress. A write holds `io` for its whole append, and under memory
     /// pressure one append can take seconds. The heartbeat reads every
@@ -9005,8 +9021,13 @@ mod tests {
             v.write_needle(&mut status_test_needle(id), true, false)
                 .unwrap();
         }
+        // before the first status read there is nothing to report
+        let io = v.io_write_for_test();
+        assert!(v.dat_file_size_if_known().is_none());
+        drop(io);
         let before = (v.collect_status(), v.disk_footprint());
         assert_eq!(before.0.file_count, 3);
+        assert_eq!(v.dat_file_size_if_known(), Some(before.0.dat_file_size));
 
         // A write in progress: the locks a write holds while it appends.
         let sync_guard = v.sync_lock_for_test();
@@ -9018,6 +9039,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the status read waited for the write in progress");
         assert_eq!(during, before, "not the volume as last read");
+        assert_eq!(v.dat_file_size_if_known(), Some(before.0.dat_file_size));
         drop(io);
         drop(lease);
         drop(sync_guard);
@@ -11207,9 +11229,8 @@ mod tests {
         assert_eq!(size, idx_len + 8);
     }
 
-    /// A delete whose .idx row fails has already dropped the needle
-    /// from the map, so a retry would find nothing to delete and ack. The
-    /// volume stops taking writes instead: nothing is appended past the
+    /// A delete whose .idx row fails leaves the needle in the map. The
+    /// volume stops taking writes: nothing is appended past the
     /// tombstone, so a reload re-indexes it from the .dat tail rather than
     /// resurrect the needle.
     #[test]
@@ -11244,6 +11265,16 @@ mod tests {
                 v.delete_needle(&mut batch_needle(1, 0xaa, b""), first_fsync)
                     .is_err()
             );
+            {
+                let io = v.io.read().unwrap();
+                let nm = io.nm.as_ref().unwrap();
+                let nv = nm.get(NeedleId(1)).unwrap();
+                assert!(
+                    nv.is_some_and(|nv| !nv.size.is_deleted()),
+                    "the map dropped a needle the .idx still has"
+                );
+                assert_eq!(nm.deleted_count(), 0);
+            }
             assert!(
                 v.write_needle(&mut batch_needle(2, 0xbb, b"later"), true, true)
                     .is_err(),

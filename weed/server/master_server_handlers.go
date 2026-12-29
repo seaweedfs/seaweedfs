@@ -234,6 +234,12 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 						repickedAfterGrow = true
 						continue
 					}
+					if initiatedGrow {
+						if full := ms.fullDespiteFreeSlots(vl, option); full != nil {
+							lastErr = full
+							break // picks once more before it surfaces this
+						}
+					}
 					w.Header().Set("Retry-After", "1")
 					writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{
 						Error: fmt.Sprintf("no writable volumes for %s, volume growth in progress", option.String()),

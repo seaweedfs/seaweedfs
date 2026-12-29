@@ -60,19 +60,30 @@ func doLoading(file *os.File, nm *NeedleMap, version needle.Version) (*NeedleMap
 	return nm, e
 }
 
+// Put writes the index file first. A row that only the map has is gone after a
+// restart, and until then a client that repeats the failed write is told that
+// the needle is there.
 func (nm *NeedleMap) Put(key NeedleId, offset Offset, size Size) error {
+	if err := nm.appendToIndexFile(key, offset, size); err != nil {
+		return err
+	}
 	_, oldSize := nm.m.Set(NeedleId(key), offset, size)
 	nm.logPut(key, oldSize, size)
-	return nm.appendToIndexFile(key, offset, size)
+	return nil
 }
 func (nm *NeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
 	element, ok = nm.m.Get(NeedleId(key))
 	return
 }
+
+// Delete writes the index file first, as Put does.
 func (nm *NeedleMap) Delete(key NeedleId, offset Offset) error {
+	if err := nm.appendToIndexFile(key, offset, TombstoneFileSize); err != nil {
+		return err
+	}
 	deletedBytes := nm.m.Delete(NeedleId(key))
 	nm.logDelete(deletedBytes)
-	return nm.appendToIndexFile(key, offset, TombstoneFileSize)
+	return nil
 }
 
 // reset drops all mappings and counters, e.g. before the index is reloaded

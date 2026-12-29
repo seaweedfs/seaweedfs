@@ -132,10 +132,11 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			for _, vlc := range layouts {
 				var err error
 				vl := vlc.VolumeLayout
-				lastGrowCount := vl.GetLastGrowCount()
 				if vl.HasGrowRequest() {
 					continue
 				}
+				assigned := vl.TakeAssigned()
+				lastGrowCount := vl.GetLastGrowCount()
 				writable, crowded := vl.GetWritableVolumeCount()
 				vgr := vlc.ToVolumeGrowRequest()
 				underReplicated := vl.CountUnderReplicatedVolumes()
@@ -144,7 +145,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
-				if ms.option.VolumeGrowthDisabled {
+				if ms.option.VolumeGrowthDisabled || !assigned {
 					continue
 				}
 				growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)

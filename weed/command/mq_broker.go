@@ -131,7 +131,7 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) listenQueueServer() (grpcL, localL
 	if mqBrokerOpt.listenOnLocalhost != nil {
 		listenOnLocalhost = *mqBrokerOpt.listenOnLocalhost
 	}
-	grpcL, localL, err = util.NewIpAndLocalListeners(*mqBrokerOpt.ipBind, *mqBrokerOpt.port, 0, listenOnLocalhost)
+	grpcL, localL, err = pb.NewGrpcListeners(*mqBrokerOpt.ipBind, *mqBrokerOpt.port, listenOnLocalhost)
 	if err != nil {
 		return nil, nil, fmt.Errorf("message queue broker failed to listen on grpc port %d: %v", *mqBrokerOpt.port, err)
 	}

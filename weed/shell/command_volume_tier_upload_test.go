@@ -314,11 +314,13 @@ func (s *tierUploadVolumeServer) VolumeUnmount(context.Context, *volume_server_p
 	return &volume_server_pb.VolumeUnmountResponse{}, nil
 }
 
-// VolumeMount loads a tiered volume, which accepts deletes whatever is saved.
+// VolumeMount loads a tiered volume, which accepts deletes whatever is saved,
+// and a local one as saved.
 func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.offline, s.frozen, s.listedFrozen = false, false, false
+	s.offline, s.frozen = false, s.savedReadOnly && !s.tiered
+	s.listedFrozen = s.frozen
 	return &volume_server_pb.VolumeMountResponse{}, nil
 }
 
@@ -337,7 +339,7 @@ func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.Vol
 func (s *tierUploadVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.frozen, s.listedFrozen = false, false
+	s.frozen, s.listedFrozen, s.tiered = false, false, true
 	return nil
 }
 
@@ -349,13 +351,18 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 		tiered        bool
 		savedReadOnly bool
 		markedLater   bool
+		keepLocal     bool
 	}{
-		{"two replicas", 2, 10, false, false, false},
-		{"one replica is missing", 1, 10, false, false, false},
-		{"a saved read-only mark is kept", 2, 10, false, true, false},
-		{"a read-only mark saved during the upload is kept", 2, 10, false, false, true},
-		{"a single copy", 1, 0, false, false, false},
-		{"a single copy that is already tiered", 1, 0, true, false, false},
+		{"two replicas", 2, 10, false, false, false, false},
+		{"one replica is missing", 1, 10, false, false, false, false},
+		{"a saved read-only mark is kept", 2, 10, false, true, false, false},
+		{"a read-only mark saved during the upload is kept", 2, 10, false, false, true, false},
+		{"a single copy", 1, 0, false, false, false, false},
+		{"a single copy that is already tiered", 1, 0, true, false, false, false},
+		{"two replicas keeping the local .dat", 2, 10, false, false, false, true},
+		{"a saved read-only mark is kept with the local .dat", 2, 10, false, true, false, true},
+		{"a single copy keeping the local .dat", 1, 0, false, false, false, true},
+		{"a tiered single copy keeping the local .dat", 1, 0, true, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var servers []*tierUploadVolumeServer
@@ -378,17 +385,22 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 			env, cancel := discoveryEnv(master.leader, 3*time.Second)
 			defer cancel()
 
-			if err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", false, 0); err != nil {
+			if err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", tc.keepLocal, 0); err != nil {
 				t.Fatal(err)
 			}
+			if tc.replicas > 1 && !slices.ContainsFunc(servers, func(s *tierUploadVolumeServer) bool { return !s.listedWritable }) {
+				t.Errorf("the master sees every replica writable")
+			}
 			for i, server := range servers {
-				if server.frozen || server.offline {
-					t.Errorf("replica %d: refuses deletes %v, offline %v", i, server.frozen, server.offline)
+				// only a mark saved on a replica that stays local goes on refusing them
+				refuses := tc.savedReadOnly && !server.tiered
+				if server.frozen != refuses || server.offline {
+					t.Errorf("replica %d: refuses deletes %v, want %v, offline %v", i, server.frozen, refuses, server.offline)
 				}
 				if server.copies == 1 && server.listedWritable {
 					t.Errorf("replica %d: the master hands out a tiered volume for writes", i)
 				}
-				if server.copies > 1 && server.listedFrozen {
+				if server.copies > 1 && server.listedFrozen != refuses {
 					t.Errorf("replica %d: the master lists it as refusing deletes", i)
 				}
 				want := tc.savedReadOnly || server.markDuringUpload
