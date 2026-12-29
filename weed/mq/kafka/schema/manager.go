@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -194,6 +195,9 @@ func (m *Manager) decodeAvroMessage(envelope *ConfluentEnvelope, cachedSchema *C
 	return recordValue, recordType, nil
 }
 
+// ErrNoFieldSet is a Protobuf message that is empty
+var ErrNoFieldSet = errors.New("a Protobuf message with no field set cannot be stored")
+
 // decodeProtobufMessage decodes a Protobuf message using cached or new decoder
 func (m *Manager) decodeProtobufMessage(envelope *ConfluentEnvelope, cachedSchema *CachedSchema) (*schema_pb.RecordValue, *schema_pb.RecordType, error) {
 	// Get or create Protobuf decoder
@@ -217,7 +221,7 @@ func (m *Manager) decodeProtobufMessage(envelope *ConfluentEnvelope, cachedSchem
 
 	// a record without fields is stored as no bytes, which reads back as a null value
 	if envelope.Indexes != nil && len(recordValue.Fields) == 0 {
-		return nil, nil, fmt.Errorf("a Protobuf message with no field set cannot be stored")
+		return nil, nil, ErrNoFieldSet
 	}
 
 	// Get RecordType from descriptor

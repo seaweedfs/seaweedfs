@@ -3,6 +3,7 @@ package schema
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
@@ -147,7 +148,7 @@ func readMessageIndexes(data []byte) (indexes []int, n int) {
 	}
 	for range count {
 		index, m := binary.Varint(data[n:])
-		if m <= 0 || index < 0 {
+		if m <= 0 || index < 0 || index > math.MaxInt {
 			return nil, 0
 		}
 		indexes = append(indexes, int(index))

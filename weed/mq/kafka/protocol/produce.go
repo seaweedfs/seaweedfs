@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"slices"
 	"strings"
 	"time"
@@ -726,8 +727,8 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		if isSchematized {
 			var err error
 			keyDecodedMsg, err = h.schemaManager.DecodeMessage(key)
-			// a key of a schema such as "string" has no fields to add to the record
-			if err != nil && !errors.Is(err, schema.ErrNotRecord) {
+			// a key of a schema such as "string", or an empty one, has no fields to add to the record
+			if err != nil && !errors.Is(err, schema.ErrNotRecord) && !errors.Is(err, schema.ErrNoFieldSet) {
 				// Add delay before returning schema decoding error to prevent overloading
 				time.Sleep(100 * time.Millisecond)
 				return nil, nil, nil, nil, fmt.Errorf("failed to decode schematized key: %w", err)
@@ -1034,23 +1035,16 @@ func (h *Handler) ensureTopicKeySchemaFromRegistryCache(topicName string, schema
 	}
 }
 
-// getRecordTypeHash generates a simple hash for RecordType to use as a key
+// getRecordTypeHash tells record types apart, to register each of them once
 func (h *Handler) getRecordTypeHash(recordType *schema_pb.RecordType) uint32 {
 	if recordType == nil {
 		return 0
 	}
-
-	// Simple hash based on field count and first field name
-	hash := uint32(len(recordType.Fields))
-	if len(recordType.Fields) > 0 {
-		// Use first field name for additional uniqueness
-		firstFieldName := recordType.Fields[0].Name
-		for _, char := range firstFieldName {
-			hash = hash*31 + uint32(char)
-		}
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(recordType)
+	if err != nil {
+		return 0
 	}
-
-	return hash
+	return crc32.ChecksumIEEE(data)
 }
 
 // createCombinedRecordValue creates a RecordValue that combines fields from both key and value decoded messages

@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -164,21 +165,38 @@ func TestProtobufMessageIndexes(t *testing.T) {
 	if got := fetchValue("unseen"); !bytes.Equal(got, frame(nil, first)) {
 		t.Errorf("first produce without a list: fetched % x, want % x", got, frame(nil, first))
 	}
-	// a framed key, under a value and under a tombstone
-	for _, value := range [][]byte{frame([]byte{0}, first), nil} {
-		key := frame([]byte{2, 2}, second)
-		if err := produce("keyed", key, value); err != nil {
-			t.Fatalf("framed key: %v", err)
-		}
-		if got := h.decodeRecordValueToKafkaMessage("keyed", stored.key, true, func() bool { return h.hasKeySchema("keyed") }); !bytes.Equal(got, key) {
-			t.Errorf("framed key: fetched % x, want % x", got, key)
-		}
-		if got := fetchValue("keyed"); !bytes.Equal(got, value) {
-			t.Errorf("value under a framed key: fetched % x, want % x", got, value)
+	// a framed key, also one with no field set, under a value and under a tombstone
+	for _, key := range [][]byte{frame([]byte{2, 2}, second), frame([]byte{2, 2}, nil)} {
+		for _, value := range [][]byte{frame([]byte{0}, first), nil} {
+			if err := produce("keyed", key, value); err != nil {
+				t.Fatalf("framed key: %v", err)
+			}
+			if got := h.decodeRecordValueToKafkaMessage("keyed", stored.key, true, func() bool { return h.hasKeySchema("keyed") }); !bytes.Equal(got, key) {
+				t.Errorf("framed key: fetched % x, want % x", got, key)
+			}
+			if got := fetchValue("keyed"); !bytes.Equal(got, value) {
+				t.Errorf("value under a framed key: fetched % x, want % x", got, value)
+			}
 		}
 	}
 	if err := produce("empty", nil, frame([]byte{0}, nil)); err == nil {
 		t.Error("an empty message was stored, as no value")
+	}
+}
+
+// The messages of one schema can differ in the type of a field alone. Each is registered with the
+// brokers, once.
+func TestRecordTypesAreRegisteredByTheirWholeType(t *testing.T) {
+	typeOf := func(scalar schema_pb.ScalarType) *schema_pb.RecordType {
+		return &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "value", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: scalar}}}}}
+	}
+	h := &Handler{}
+	number := h.getRecordTypeHash(typeOf(schema_pb.ScalarType_INT32))
+	if number == h.getRecordTypeHash(typeOf(schema_pb.ScalarType_STRING)) {
+		t.Error("a number and a string of the same name are taken for one type")
+	}
+	if number != h.getRecordTypeHash(typeOf(schema_pb.ScalarType_INT32)) {
+		t.Error("the same type is not recognized")
 	}
 }
 
