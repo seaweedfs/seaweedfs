@@ -207,10 +207,18 @@ func (m *Manager) decodeProtobufMessage(envelope *ConfluentEnvelope, cachedSchem
 	}
 
 	// the message the producer's index list names, and the message itself
-	envelope.Indexes, envelope.Payload, decoder = decoder.splitMessageIndexes(envelope.Payload)
+	first, payload := decoder, envelope.Payload
+	envelope.Indexes, envelope.Payload, decoder = first.splitMessageIndexes(payload)
 
 	// Decode to RecordValue
 	recordValue, err := decoder.DecodeToRecordValue(envelope.Payload)
+	if err != nil && envelope.Indexes != nil {
+		// a message without a list can start like one
+		if value, firstErr := first.DecodeToRecordValue(payload); firstErr == nil {
+			envelope.Indexes, envelope.Payload, decoder = nil, payload, first
+			recordValue, err = value, nil
+		}
+	}
 	if err != nil {
 		if m.config.ValidationMode == ValidationStrict {
 			return nil, nil, fmt.Errorf("strict validation failed: %w", err)

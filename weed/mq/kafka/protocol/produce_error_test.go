@@ -101,12 +101,16 @@ func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
 // stored as no value, is refused.
 func TestProtobufMessageIndexes(t *testing.T) {
 	const proto = `syntax = "proto3"; message First { string name = 1; } message Second { int32 count = 1; message Inner { string tag = 1; } }`
+	const deep = `syntax = "proto2"; message Numbers { repeated int32 n = 1; message A {} message B {} message C {} message D {} message E { message F {
+		message G {} message H {} message I {} message J {} message K { optional string tag = 1; } } } }`
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/subjects":
 			w.Write([]byte("[]"))
 		case "/schemas/ids/1":
 			json.NewEncoder(w).Encode(map[string]string{"schema": proto, "schemaType": "PROTOBUF"})
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": deep, "schemaType": "PROTOBUF"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -142,6 +146,8 @@ func TestProtobufMessageIndexes(t *testing.T) {
 		{"without-a-list", frame(nil, first), frame(nil, first)},
 		// a count of 5 and five indexes, which name no message
 		{"like-a-list", frame(nil, []byte("\x0a\x0abbbbbbbbbb")), frame(nil, []byte("\x0a\x0abbbbbbbbbb"))},
+		// Numbers{n: 0, 0, 1}, which starts with the list of K, but the rest is no message
+		{"like-the-list-of-a-message", []byte{0, 0, 0, 0, 2, 8, 0, 8, 0, 8, 1}, []byte{0, 0, 0, 0, 2, 8, 0, 8, 0, 8, 1}},
 		// the topic's producer stops sending a list
 		{"second", frame(nil, first), frame(nil, first)},
 	} {
