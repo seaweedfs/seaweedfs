@@ -84,7 +84,7 @@ func (at *ActiveTopology) GetEffectiveAvailableEcShardSlots(nodeID string, diskI
 
 	info := disk.DiskInfo.DiskInfo
 	base := info.MaxVolumeCount - info.VolumeCount
-	if base <= 0 && info.MaxVolumeCount == 0 && info.VolumeCount == 0 &&
+	if base <= 0 && !at.slotsReported && info.MaxVolumeCount == 0 && info.VolumeCount == 0 &&
 		len(info.VolumeInfos) == 0 && len(info.EcShardInfos) == 0 {
 		// Freshly started empty servers can report max=0 before publishing concrete
 		// limits; keep one provisional slot so EC placement still sees the disk,
@@ -363,7 +363,7 @@ func (at *ActiveTopology) getEffectiveAvailableCapacityUnsafe(disk *activeDisk) 
 	}
 
 	baseAvailable := disk.DiskInfo.DiskInfo.MaxVolumeCount - disk.DiskInfo.DiskInfo.VolumeCount
-	if baseAvailable <= 0 &&
+	if baseAvailable <= 0 && !at.slotsReported &&
 		disk.DiskInfo.DiskInfo.MaxVolumeCount == 0 &&
 		disk.DiskInfo.DiskInfo.VolumeCount == 0 &&
 		len(disk.DiskInfo.DiskInfo.VolumeInfos) == 0 &&

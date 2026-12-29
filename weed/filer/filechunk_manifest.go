@@ -102,8 +102,9 @@ func cutToManifestSpan(manifest *filer_pb.FileChunk, held []*filer_pb.FileChunk)
 // ResolveChunkManifestWithFilerJwt is ResolveChunkManifest that signs proxied
 // manifest downloads with filerJwtFn instead of the process-wide filer read
 // key, for readers carrying per-source credentials.
-func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
+func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator, cutToSpan bool) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
 	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, invalidator, filerJwtFn)
+	resolver.cutToSpan = cutToSpan
 	defer resolver.close()
 	return resolver.resolve(chunks, startOffset, stopOffset)
 }

@@ -61,8 +61,9 @@ func TestObjectTransactionMultiEntry(t *testing.T) {
 				Extended:   map[string][]byte{"isDeleteMarker": []byte("true")},
 			}},
 			{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b/obj", Name: ".versions",
-				SetExtended:    map[string][]byte{"latest": []byte("marker")},
-				DeleteExtended: nil},
+				SetExtended:        map[string][]byte{"latest": []byte("marker")},
+				DeleteExtended:     nil,
+				WormEnforcedAtTsNs: now.UnixNano()},
 		},
 	}
 
@@ -82,6 +83,9 @@ func TestObjectTransactionMultiEntry(t *testing.T) {
 	}
 	if got := string(store.entries["/buckets/b/obj/.versions"].Extended["latest"]); got != "marker" {
 		t.Errorf("latest pointer = %q, want marker", got)
+	}
+	if got := store.entries["/buckets/b/obj/.versions"].WORMEnforcedAtTsNs; got != now.UnixNano() {
+		t.Errorf("WORM stamp = %d, want %d", got, now.UnixNano())
 	}
 }
 
@@ -1274,6 +1278,45 @@ func TestObjectTransactionConditionPreferAltHonorsNullIsLatest(t *testing.T) {
 	}
 	if store.entries["/buckets/bkt/obj"] == nil {
 		t.Fatal("mutation did not apply over a null-is-latest .versions")
+	}
+}
+
+// A .versions directory from before the null-is-latest stamp has neither the
+// stamp nor a pointer. S3 reads answer with the null object then, so the
+// condition holds for it too; without a null object nothing tells what is current.
+func TestObjectTransactionConditionPreferAltWithoutAPointer(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	for _, hasNull := range []bool{true, false} {
+		seed := map[string]*filer.Entry{
+			"/buckets/bkt/obj.versions": {Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: os.ModeDir | 0755}},
+		}
+		if hasNull {
+			seed["/buckets/bkt/obj"] = &filer.Entry{
+				Attr:     filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644},
+				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("nulletag")},
+			}
+		}
+		fs, store := newTxnTestServer(t, seed)
+		resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+			LockKey:            "/buckets/bkt/obj",
+			ConditionAltKey:    "/buckets/bkt/obj.versions",
+			ConditionPreferAlt: true,
+			Condition: &filer_pb.WriteCondition{
+				Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"nulletag"`}}},
+			},
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type:      filer_pb.ObjectMutation_PUT,
+				Directory: "/buckets/bkt",
+				Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 9}},
+			}},
+		})
+		stored := store.entries["/buckets/bkt/obj"]
+		switch {
+		case hasNull && (err != nil || resp.Error != "" || resp.ErrorCode != filer_pb.FilerError_OK || len(stored.Extended) != 0):
+			t.Errorf("with a null object: resp = %v, err = %v, stored %+v, want it replaced", resp, err, stored)
+		case !hasNull && (err == nil || stored != nil):
+			t.Errorf("without a null object: resp = %v, err = %v, stored %+v, want an error", resp, err, stored)
+		}
 	}
 }
 

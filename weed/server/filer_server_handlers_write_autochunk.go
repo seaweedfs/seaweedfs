@@ -511,6 +511,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			newChunks = append(append([]*filer_pb.FileChunk(nil), entry.GetChunks()...), fileChunks...)
 		}
+		// the new chunks are on volumes with this TTL, so the file gets it too
+		if entry.TtlSec == 0 && len(fileChunks) > 0 {
+			entry.ApplyStorageTtl(so.TtlSeconds)
+		}
 
 	} else {
 		if isAppend && !so.SaveInside && content != nil {

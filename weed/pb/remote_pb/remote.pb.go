@@ -553,6 +553,7 @@ type RemoteStorageLocation struct {
 	ListingCacheTtlSeconds int32                  `protobuf:"varint,4,opt,name=listing_cache_ttl_seconds,json=listingCacheTtlSeconds,proto3" json:"listing_cache_ttl_seconds,omitempty"` // 0 = disabled; >0 enables on-demand directory listing with this TTL in seconds
 	CacheWaitMs            *int32                 `protobuf:"varint,5,opt,name=cache_wait_ms,json=cacheWaitMs,proto3,oneof" json:"cache_wait_ms,omitempty"`                              // unset = size based default; 0 = read straight from the remote without caching
 	IfMatchEtag            string                 `protobuf:"bytes,6,opt,name=if_match_etag,json=ifMatchEtag,proto3" json:"if_match_etag,omitempty"`                                     // on a read: the ETag the object must still have, empty = read whatever is there
+	LazyMetadata           bool                   `protobuf:"varint,7,opt,name=lazy_metadata,json=lazyMetadata,proto3" json:"lazy_metadata,omitempty"`                                   // mounted lazy and not yet pulled whole: the filer may not list every remote file
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -629,6 +630,13 @@ func (x *RemoteStorageLocation) GetIfMatchEtag() string {
 	return ""
 }
 
+func (x *RemoteStorageLocation) GetLazyMetadata() bool {
+	if x != nil {
+		return x.LazyMetadata
+	}
+	return false
+}
+
 var File_remote_proto protoreflect.FileDescriptor
 
 const file_remote_proto_rawDesc = "" +
@@ -698,14 +706,15 @@ const file_remote_proto_rawDesc = "" +
 	"\x1bprimary_bucket_storage_name\x18\x02 \x01(\tR\x18primaryBucketStorageName\x1a]\n" +
 	"\rMappingsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x126\n" +
-	"\x05value\x18\x02 \x01(\v2 .remote_pb.RemoteStorageLocationR\x05value:\x028\x01\"\xf1\x01\n" +
+	"\x05value\x18\x02 \x01(\v2 .remote_pb.RemoteStorageLocationR\x05value:\x028\x01\"\x96\x02\n" +
 	"\x15RemoteStorageLocation\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06bucket\x18\x02 \x01(\tR\x06bucket\x12\x12\n" +
 	"\x04path\x18\x03 \x01(\tR\x04path\x129\n" +
 	"\x19listing_cache_ttl_seconds\x18\x04 \x01(\x05R\x16listingCacheTtlSeconds\x12'\n" +
 	"\rcache_wait_ms\x18\x05 \x01(\x05H\x00R\vcacheWaitMs\x88\x01\x01\x12\"\n" +
-	"\rif_match_etag\x18\x06 \x01(\tR\vifMatchEtagB\x10\n" +
+	"\rif_match_etag\x18\x06 \x01(\tR\vifMatchEtag\x12#\n" +
+	"\rlazy_metadata\x18\a \x01(\bR\flazyMetadataB\x10\n" +
 	"\x0e_cache_wait_msBP\n" +
 	"\x10seaweedfs.clientB\n" +
 	"FilerProtoZ0github.com/seaweedfs/seaweedfs/weed/pb/remote_pbb\x06proto3"

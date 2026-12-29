@@ -565,13 +565,18 @@ func (ev *EcVolume) loadActiveBitrotSidecar(additionalDirs ...string) error {
 func (ev *EcVolume) loadBitrotForGeneration(generation uint32, additionalDirs ...string) error {
 	ev.bitrotLock.Lock()
 	defer ev.bitrotLock.Unlock()
-	ev.bitrot = nil
-	ev.bitrotStatus = BitrotOff
 
-	if ev.ECContext == nil {
+	path := ""
+	if ev.ECContext != nil {
+		path = findBitrotSidecar(generation, ev.DataBaseFileName(), ev.IndexBaseFileName(), additionalDirs...)
+	}
+	// What was found before, protection or a malformed sidecar, stays when no
+	// sidecar can be found any more: its disk may have stopped answering.
+	if path == "" && ev.bitrotStatus != BitrotOff {
 		return nil
 	}
-	path := findBitrotSidecar(generation, ev.DataBaseFileName(), ev.IndexBaseFileName(), additionalDirs...)
+	ev.bitrot = nil
+	ev.bitrotStatus = BitrotOff
 	if path == "" {
 		return nil
 	}
@@ -686,15 +691,30 @@ func RemoveBitrotSidecars(base string) {
 // answers "does this volume already have a manifest, and where" — a question
 // that cannot be settled from one base name, because a split -dir/-dir.idx
 // layout keeps the sidecar with the index and a multi-disk server may keep it
-// on a sibling. Returns "" when no candidate exists.
+// on a sibling. A candidate that cannot be looked at counts as one: its disk may
+// be failing. Returns "" when no candidate exists.
 func FindBitrotSidecar(generation uint32, dataBase, indexBase string, additionalDirs ...string) string {
-	return findBitrotSidecar(generation, dataBase, indexBase, additionalDirs...)
+	for _, c := range bitrotSidecarCandidates(generation, dataBase, indexBase, additionalDirs...) {
+		if _, err := os.Stat(c); err == nil || !os.IsNotExist(err) {
+			return c
+		}
+	}
+	return ""
 }
 
 // findBitrotSidecar resolves the sidecar path for a generation, searching the
 // data base, the index base, and any additional directories — mirroring how
 // shard/.vif lookups handle split data/idx layouts and per-disk mirrors.
 func findBitrotSidecar(generation uint32, dataBase, indexBase string, additionalDirs ...string) string {
+	for _, c := range bitrotSidecarCandidates(generation, dataBase, indexBase, additionalDirs...) {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
+}
+
+func bitrotSidecarCandidates(generation uint32, dataBase, indexBase string, additionalDirs ...string) []string {
 	candidates := []string{
 		BitrotSidecarPath(dataBase, generation),
 		BitrotSidecarPath(indexBase, generation),
@@ -703,13 +723,5 @@ func findBitrotSidecar(generation uint32, dataBase, indexBase string, additional
 	for _, dir := range additionalDirs {
 		candidates = append(candidates, BitrotSidecarPath(filepath.Join(dir, base), generation))
 	}
-	for _, c := range candidates {
-		if c == "" {
-			continue
-		}
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
-	}
-	return ""
+	return candidates
 }

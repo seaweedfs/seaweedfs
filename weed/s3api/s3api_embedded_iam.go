@@ -2248,10 +2248,7 @@ func (e *EmbeddedIamApi) CreateServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, 
 
 	now := time.Now()
 
-	// Copy parent's actions to avoid shared slice reference
-	actions := make([]string, len(parentIdent.Actions))
-	copy(actions, parentIdent.Actions)
-
+	// Without actions of its own, the key may do what its parent may.
 	sa := &iam_pb.ServiceAccount{
 		Id:          saId,
 		ParentUser:  parentUser,
@@ -2261,7 +2258,6 @@ func (e *EmbeddedIamApi) CreateServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, 
 			SecretKey: secretAccessKey,
 			Status:    iamAccessKeyStatusActive,
 		},
-		Actions:    actions, // Independent copy of parent's actions
 		Expiration: expiration,
 		Disabled:   false,
 		CreatedAt:  now.Unix(),

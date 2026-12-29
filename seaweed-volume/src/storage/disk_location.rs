@@ -41,6 +41,9 @@ pub struct DiskLocation {
     volumes: HashMap<VolumeId, Arc<Volume>>,
     ec_volumes: HashMap<VolumeId, EcVolume>,
     pub is_disk_space_low: Arc<AtomicBool>,
+    /// The last verdict on the data disk, and on that of the index directory.
+    low_verdict: AtomicBool,
+    index_low_verdict: AtomicBool,
     /// Go's `DiskLocation.readOnlyMount`: dir or idx_dir is on a read-only
     /// filesystem. Volumes load read-only and the location offers no free
     /// slots. Fixed at startup.
@@ -120,6 +123,8 @@ impl DiskLocation {
             volumes: HashMap::new(),
             ec_volumes: HashMap::new(),
             is_disk_space_low: Arc::new(AtomicBool::new(false)),
+            low_verdict: AtomicBool::new(false),
+            index_low_verdict: AtomicBool::new(false),
             available_space: AtomicU64::new(0),
             reserved_space: AtomicU64::new(0),
             disk_total_bytes: AtomicU64::new(0),
@@ -898,6 +903,41 @@ impl DiskLocation {
         }
     }
 
+    /// Removes the files of a volume that is not loaded, as the shards made
+    /// from it are: the volume server was started again before the encode
+    /// deleted the original. A .dat of another size than the encode recorded is
+    /// not that original and stays, as in validate_ec_volume. Mirrors Go's
+    /// deleteSourceOfEcShards.
+    pub fn delete_source_of_ec_shards(&self, vid: VolumeId) -> Result<bool, VolumeError> {
+        let Some(ec_volume) = self.ec_volumes.get(&vid) else {
+            return Ok(false);
+        };
+        if self.volumes.contains_key(&vid) {
+            return Ok(false);
+        }
+        let base = volume_file_name(&self.directory, &ec_volume.collection, vid);
+        let dat_size = match fs::metadata(format!("{}.dat", base)) {
+            Ok(meta) => meta.len() as i64,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if dat_size != ec_volume.dat_file_size {
+            warn!(
+                volume_id = vid.0,
+                "{}.dat is not what its shards were made from, not deleted", base
+            );
+            return Ok(false);
+        }
+        // The index disk first: while the .dat is there, a delete that failed
+        // can be repeated. The shards need the .vif.
+        if self.idx_directory != self.directory {
+            let idx_base = volume_file_name(&self.idx_directory, &ec_volume.collection, vid);
+            remove_volume_files(&idx_base, true)?;
+        }
+        remove_volume_files(&base, true)?;
+        Ok(true)
+    }
+
     /// Deletes a volume the heartbeat found expired, if it still is once no
     /// write holds it. Ok(false) leaves it mounted. Mirrors Go's
     /// deleteExpiredVolumeById.
@@ -1045,9 +1085,29 @@ impl DiskLocation {
     /// Mirrors Go's DiskLocation.updateDiskSpaceLow for a reading with space
     /// values.
     fn update_disk_space_low(&self, free: u64, total: u64) -> bool {
-        let was_low = self.is_disk_space_low.load(Ordering::Relaxed);
-        let is_low = self.min_free_space.is_low_from(was_low, free, total);
+        let was_low = self.low_verdict.load(Ordering::Relaxed);
+        let data_is_low = self.min_free_space.is_low_from(was_low, free, total);
+        self.low_verdict.store(data_is_low, Ordering::Relaxed);
+        let index_is_low = !super::store::same_filesystem(&self.directory, &self.idx_directory)
+            && self.update_index_disk_space_low(get_disk_stats(&self.idx_directory));
+        let is_low = data_is_low || index_is_low;
         self.is_disk_space_low.store(is_low, Ordering::Relaxed);
+        is_low
+    }
+
+    /// Mirrors Go's DiskLocation.indexDiskSpaceLow: no volume can take a write
+    /// when its .idx cannot grow.
+    fn update_index_disk_space_low(&self, (total, free): (u64, u64)) -> bool {
+        let was_low = self.index_low_verdict.load(Ordering::Relaxed);
+        if total == 0 {
+            return was_low;
+        }
+        let limit = self.min_free_space.for_index_disk(total);
+        let is_low = limit.is_low_from(was_low, free, total);
+        self.index_low_verdict.store(is_low, Ordering::Relaxed);
+        if is_low {
+            warn!("index dir {} is low on space", self.idx_directory);
+        }
         is_low
     }
 
@@ -2114,6 +2174,41 @@ mod tests {
                 "free {free} of {total}"
             );
             assert_eq!(loc.is_disk_space_low.load(Ordering::Relaxed), want);
+        }
+    }
+
+    // Mirrors Go's TestDiskSpaceLowOnTheIndexDisk.
+    #[test]
+    fn test_index_disk_space_low() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let total = 100_000u64;
+        for (limit, steps) in [
+            (
+                MinFreeSpace::Percent(1.0),
+                vec![(1_100, false), (900, true), (1_900, true), (2_100, false)],
+            ),
+            (
+                MinFreeSpace::Percent(7.0),
+                vec![(1_100, false), (900, true)],
+            ),
+            (MinFreeSpace::Percent(0.0), vec![(0, false)]),
+            (
+                MinFreeSpace::Bytes(50_000),
+                vec![(1_100, false), (900, true)],
+            ),
+            (MinFreeSpace::Bytes(100), vec![(200, false), (90, true)]),
+        ] {
+            let name = format!("{limit:?}");
+            let loc =
+                DiskLocation::new(dir, dir, 0, DiskType::HardDrive, limit, Vec::new()).unwrap();
+            for (free, want) in steps {
+                assert_eq!(
+                    loc.update_index_disk_space_low((total, free)),
+                    want,
+                    "{name}: {free} of {total} free"
+                );
+            }
         }
     }
 

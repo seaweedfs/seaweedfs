@@ -107,6 +107,15 @@ func RequireAuthAPI(store sessions.Store) mux.MiddlewareFunc {
 	}
 }
 
+// RequireSameOrigin refuses state-changing requests a browser sends from another origin.
+func RequireSameOrigin() mux.MiddlewareFunc {
+	protection := http.NewCrossOriginProtection()
+	protection.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONError(w, http.StatusForbidden, "cross-origin request refused")
+	}))
+	return protection.Handler
+}
+
 // RequireWriteAccess checks if user has admin role (write access).
 // Returns JSON error for API endpoints, redirects for HTML endpoints.
 func RequireWriteAccess() mux.MiddlewareFunc {

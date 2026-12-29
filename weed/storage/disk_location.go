@@ -50,6 +50,9 @@ type DiskLocation struct {
 	volumes        map[needle.VolumeId]*Volume
 	volumesLock    sync.RWMutex
 
+	vidStamp        atomic.Value // string: the stamp Directory has
+	vidStampWriting atomic.Bool
+
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume
 	ecVolumesLock sync.RWMutex
@@ -76,7 +79,9 @@ type DiskLocation struct {
 
 	isDiskSpaceLow atomic.Bool
 	// lowVerdict: last verdict from a reading with space values.
-	lowVerdict        atomic.Bool
+	lowVerdict atomic.Bool
+	// indexLowVerdict: the same for the disk of the index directory.
+	indexLowVerdict   atomic.Bool
 	isDiskUnavailable atomic.Bool
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
 	// read-only and the location offers no free slots. Fixed at startup.
@@ -802,7 +807,8 @@ func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSiz
 			continue
 		}
 		if volumeSizeLimit > 0 {
-			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+			// without waiting for a write in progress; a volume not read yet counts
+			if size, ok := v.peekDatSize(); ok && size >= volumeSizeLimit {
 				continue
 			}
 		}
@@ -884,19 +890,44 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
+// indexDiskSpaceLow tells whether the disk of the index directory is low on
+// space, if that is another one. No volume can take a write when its .idx cannot
+// grow.
+func (l *DiskLocation) indexDiskSpaceLow() (isLow bool, desc string) {
+	if onSameDisk(l.Directory, l.IdxDirectory) {
+		return false, ""
+	}
+	if s := diskStatusOf(l.IdxDirectory); s.All > 0 {
+		isLow, desc = l.MinFreeSpace.ForIndexDisk(s.All).IsLowFrom(l.indexLowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.indexLowVerdict.Store(isLow)
+	}
+	return l.indexLowVerdict.Load(), "index dir " + l.IdxDirectory + " " + desc
+}
+
+// onSameDisk is a variable so that a test can have an index disk.
+var onSameDisk = sameFilesystem
+
 // updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
 // disk check goroutine writes the flag. A reading without space values (All
 // is 0) is judged by IsLow alone and leaves the remembered verdict alone.
 func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
 	if s.All == 0 {
 		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-		l.isDiskSpaceLow.Store(isLow)
-		return isLow, desc
+	} else {
+		isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.lowVerdict.Store(isLow)
 	}
-	isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
-	l.lowVerdict.Store(isLow)
+	if indexIsLow, indexDesc := l.indexDiskSpaceLow(); indexIsLow && !isLow {
+		isLow, desc = true, indexDesc
+	}
 	l.isDiskSpaceLow.Store(isLow)
 	return isLow, desc
+}
+
+// IsUnavailable tells whether the last disk check found the disk failing. The
+// master hears of nothing on it, volumes or EC shards, until it works again.
+func (l *DiskLocation) IsUnavailable() bool {
+	return l.isDiskUnavailable.Load()
 }
 
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
