@@ -180,12 +180,23 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 			close(cleared.resume)
 			finish(t, r, "B", b)
 		}},
+		{"A deletes the source between B's check and its clearing, and detection saw A's shards", func(t *testing.T, r *run) {
+			a, del := verifyDegraded(t, r)
+			clear := r.steps.before("B", "VolumeEcShardsUnmount")
+			b := r.start("B", &worker_pb.TaskSource{Node: r.node(1), ShardIds: shardRange(5, 10)})
+			waitOrEnd(t, "B to have seen the source", clear.reached, b)
+			close(del.resume)
+			finish(t, r, "A", a)
+			close(clear.resume)
+			finish(t, r, "B", b)
+		}},
 		{"B clears what A left when it died", func(t *testing.T, r *run) {
 			a, _ := verifyDegraded(t, r)
 			r.stop("A")
 			finish(t, r, "A", a)
 			require.Error(t, r.result["A"])
-			finish(t, r, "B", r.start("B", &worker_pb.TaskSource{Node: r.node(1), ShardIds: shardRange(5, 10)}))
+			r.lose(1, []uint32{5}) // 9 are left: the volume cannot be rebuilt from them
+			finish(t, r, "B", r.start("B", &worker_pb.TaskSource{Node: r.node(1), ShardIds: shardRange(6, 10)}))
 			require.NoError(t, r.result["B"])
 		}},
 		{"A ends while B still encodes", func(t *testing.T, r *run) {

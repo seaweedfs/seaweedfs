@@ -1430,13 +1430,10 @@ func (t *ErasureCodingTask) hasNoEcShards(err error) bool {
 // checkSafeToClear returns an error if clearing the EC shards on nodes could
 // remove the only copy of the volume: another job may be about to delete the
 // source, which it does once it sees enough shards to rebuild the volume. So
-// nothing is cleared while one encode's EC copy is complete. Detection does not
-// propose such a volume either; it deletes the source.
-//
-// An incomplete copy that the volume can be rebuilt from may be all that is left
-// too, or it may be what a failed encode left. Detection has seen the latter, so
-// this job's plan names its shards and they are cleared. Any others are kept
-// until the next detection has seen them.
+// nothing is cleared while the volume can be rebuilt from the shards of one
+// encode. They may also be what a dead job left. This job cannot tell, and
+// detection could not either, so they stay until an operator replaces them with
+// ec.encode in weed shell.
 //
 // Nothing is cleared either while a node does not say which shards it has, because
 // it does not answer or cannot read their index, or while some are mounted and
@@ -1448,7 +1445,6 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 		gap = lookupErr
 	}
 	data, total := 0, 0
-	planned, allPlanned := t.plannedShards(), true
 	// Shards of different encodes do not add up to a copy. Those of an encode
 	// that is not reported may belong to any.
 	runs := make(map[int64]erasure_coding.ShardBits)
@@ -1464,7 +1460,6 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 		} else {
 			anyRun |= inventory.Bits
 		}
-		allPlanned = allPlanned && inventory.Bits&^planned[node] == 0
 		if err := inventory.QueryError; err != nil && !t.hasNoEcShards(err) {
 			gap = fmt.Errorf("%s: %w", node, err)
 		}
@@ -1482,27 +1477,15 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 	for _, shards := range runs {
 		most = max(most, (shards | anyRun).Count())
 	}
-	if most < data || most < total && allPlanned {
+	if most < data {
 		return nil
 	}
-	return fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them",
-		most, total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer))
-}
-
-// plannedShards returns the shards that detection saw on each node when it planned
-// this job. The plan does not name those beside a regular replica, so all of them
-// count as seen.
-func (t *ErasureCodingTask) plannedShards() map[string]erasure_coding.ShardBits {
-	planned := make(map[string]erasure_coding.ShardBits)
-	for _, source := range t.sources {
-		for _, id := range source.GetShardIds() {
-			planned[source.GetNode()] = planned[source.GetNode()].Set(erasure_coding.ShardId(id))
-		}
+	hint := ""
+	if most < total {
+		hint = fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
 	}
-	for _, replica := range t.replicaLocations() {
-		planned[replica.Url] = ^erasure_coding.ShardBits(0)
-	}
-	return planned
+	return fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
+		most, total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer), hint)
 }
 
 // cleanupStaleEcShards unmounts and deletes any EC shards for this volume on

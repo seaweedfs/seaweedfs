@@ -38,11 +38,6 @@ func startEcHolders(t *testing.T, holders ...*fakeEcTeardownServer) *ErasureCodi
 	return task
 }
 
-// seenByDetection adds shards of the second server to the task's plan.
-func seenByDetection(task *ErasureCodingTask, from, to int) {
-	task.sources = append(task.sources, &worker_pb.TaskSource{Node: task.targets[len(task.targets)-1].Node, VolumeId: task.volumeID, ShardIds: shardRange(from, to)})
-}
-
 func wasCleared(holder *fakeEcTeardownServer) bool {
 	unmounted, deleted := holder.calls()
 	return len(unmounted)+len(deleted) > 0
@@ -85,11 +80,11 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 			{shards: shardRange(5, 9), generation: otherEncode, ratio: [2]uint32{10, 4}},
 		}, change: func(_ *testing.T, task *ErasureCodingTask) { task.dataShards, task.parityShards = 6, 3 }},
 		{name: "enough to rebuild", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 10, otherEncode)},
-			refused: "10 of 14 EC shards"},
-		{name: "enough to rebuild, seen by detection", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 10, otherEncode)},
-			change: func(_ *testing.T, task *ErasureCodingTask) { seenByDetection(task, 5, 10) }},
-		{name: "enough to rebuild, one shard more than detection saw", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 10, otherEncode)},
-			change: func(_ *testing.T, task *ErasureCodingTask) { seenByDetection(task, 5, 9) }, refused: "10 of 14 EC shards"},
+			refused: "ec.encode -volumeId=147"},
+		{name: "enough to rebuild, in the plan", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 10, otherEncode)},
+			change: func(_ *testing.T, task *ErasureCodingTask) {
+				task.sources = append(task.sources, &worker_pb.TaskSource{Node: task.targets[1].Node, VolumeId: task.volumeID, ShardIds: shardRange(5, 10)})
+			}, refused: "10 of 14 EC shards"},
 		{name: "too few to rebuild", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 9, otherEncode)}},
 		{name: "shards of two encodes", holders: []*fakeEcTeardownServer{served(0, 7, otherEncode), served(7, 14, ownEncode)}},
 		{name: "complete, beside a shard of another encode", holders: []*fakeEcTeardownServer{served(0, 14, otherEncode), served(13, 14, ownEncode)},
@@ -98,12 +93,8 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 			refused: "14 of 14 EC shards"},
 		{name: "an index cannot be read", holders: []*fakeEcTeardownServer{served(0, 9, otherEncode), {infoErr: errors.New("cannot read the index")}},
 			refused: "cannot read the index"},
-		{name: "an index cannot be read, shards seen by detection", holders: []*fakeEcTeardownServer{served(0, 9, otherEncode), {infoErr: errors.New("cannot read the index")}},
-			change: func(_ *testing.T, task *ErasureCodingTask) { seenByDetection(task, 9, 14) }, refused: "cannot read the index"},
 		{name: "no index can be read", holders: []*fakeEcTeardownServer{{infoErr: errors.New("cannot read the index")}, {infoErr: errors.New("cannot read the index")}},
 			refused: "cannot read the index"},
-		{name: "no index can be read, shards seen by detection", holders: []*fakeEcTeardownServer{{}, {infoErr: errors.New("cannot read the index")}},
-			change: func(_ *testing.T, task *ErasureCodingTask) { seenByDetection(task, 0, 14) }, refused: "cannot read the index"},
 		{name: "no server answers", holders: []*fakeEcTeardownServer{{infoErr: noAnswer}, {infoErr: noAnswer}}, refused: "connection refused"},
 		{name: "too few to rebuild, beside a Rust server without shards", holders: []*fakeEcTeardownServer{served(0, 9, otherEncode), {infoErr: rustNotFound}}},
 		{name: "no shards", holders: []*fakeEcTeardownServer{{}, {}}},
