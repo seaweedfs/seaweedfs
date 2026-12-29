@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
@@ -317,8 +318,17 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	third.LogFenceTsNs() // is lost with the crash that follows
 
 	fourth := start("10.0.0.4:8888")
-	wantJustAbove("restarted after a crash", fourth.LogFenceTsNs(), saved+int64(LogFlushInterval))
-	stop(fourth)
+	wantJustAbove("restarted after a crash", fourth.LogFenceTsNs(), saved+int64(time.Second))
+	fourth.keepMetaLogClock(LogFlushInterval)
+	t.Cleanup(func() { close(fourth.deletionQuit) })
+	fifth := start("10.0.0.5:8888")
+	wantJustAbove("restarted after another crash", fifth.LogFenceTsNs(), saved+int64(2*time.Second))
+	stop(fifth)
+	kept, _ := store.KvGet(context.Background(), []byte(fifth.metaLogClockKey()))
+	fifth.keepMetaLogClock(LogFlushInterval) // the loop can still be at it
+	if late, _ := store.KvGet(context.Background(), []byte(fifth.metaLogClockKey())); !bytes.Equal(late, kept) {
+		t.Fatal("a save after the last one of a run replaces it")
+	}
 
 	// A local store is this filer's whatever its host is called now, here as the
 	// port is part of that. In another store it can be another filer's.
@@ -339,13 +349,13 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 
 	// with the right clock a crash does not put the stamps ahead of it
 	store = newStubFilerStore()
-	fifth := start("10.0.0.5:8888")
-	t.Cleanup(func() { close(fifth.deletionQuit) })
-	fifth.LogFenceTsNs()
-	fifth.keepMetaLogClock(LogFlushInterval)
 	sixth := start("10.0.0.6:8888")
-	if ahead := time.Duration(sixth.LogFenceTsNs() - time.Now().UnixNano()); ahead > 0 {
+	t.Cleanup(func() { close(sixth.deletionQuit) })
+	sixth.LogFenceTsNs()
+	sixth.keepMetaLogClock(LogFlushInterval)
+	seventh := start("10.0.0.8:8888")
+	if ahead := time.Duration(seventh.LogFenceTsNs() - time.Now().UnixNano()); ahead > 0 {
 		t.Fatalf("the stamps start %v ahead of a clock that is right", ahead)
 	}
-	stop(sixth)
+	stop(seventh)
 }

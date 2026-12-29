@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -126,15 +127,30 @@ func (f *Filer) loopKeepMetaLogClock() {
 	}
 }
 
+// keptMetaLogClock is what the saves under it need.
+type keptMetaLogClock struct {
+	sync.Mutex      // a save must not land after a later one
+	closed     bool // the last one is done
+}
+
 // keepMetaLogClock saves what is reached now, and what can be reached until the
-// next save.
+// next save, which is not to come after the last one of 0. While the clock is
+// behind, each stamp and claim is only a nanosecond after the one before.
 func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
-	f.metaLogClockSave.Lock() // a save must not land after a later one
-	defer f.metaLogClockSave.Unlock()
+	f.metaLogClock.Lock()
+	defer f.metaLogClock.Unlock()
+	if f.metaLogClock.closed {
+		return
+	}
+	f.metaLogClock.closed = untilNext == 0
 	reached := f.metaLogInflight.fence()
+	end := reached
+	if untilNext > 0 {
+		end = max(reached, time.Now().Add(untilNext).UnixNano()) + int64(time.Second)
+	}
 	value := make([]byte, 16)
 	util.Uint64toBytes(value, uint64(reached))
-	util.Uint64toBytes(value[8:], uint64(reached+int64(untilNext)))
+	util.Uint64toBytes(value[8:], uint64(end))
 	key := f.metaLogClockKey()
 	if err := f.Store.KvPut(context.Background(), []byte(key), value); err != nil {
 		glog.Warningf("save %s: %v", key, err)
@@ -154,7 +170,7 @@ func (f *Filer) restoreMetaLogClock() {
 		}
 		return err
 	}); err != nil {
-		glog.Errorf("read %s: %v", key, err)
+		glog.Fatalf("read %s: %v", key, err) // as without the id of the store
 	}
 	if len(value) != 16 {
 		return
