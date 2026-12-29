@@ -103,10 +103,13 @@ func TestProtobufMessageIndexes(t *testing.T) {
 	const proto = `syntax = "proto3"; message First { string name = 1; } message Second { int32 count = 1; message Inner { string tag = 1; } }`
 	const deep = `syntax = "proto2"; message Numbers { repeated int32 n = 1; message A {} message B {} message C {} message D {} message E { message F {
 		message G {} message H {} message I {} message J {} message K { optional string tag = 1; } } } }`
+	const imports = `syntax = "proto3"; import "google/protobuf/timestamp.proto"; message Event { google.protobuf.Timestamp at = 1; }`
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/subjects":
 			w.Write([]byte("[]"))
+		case "/schemas/ids/3":
+			json.NewEncoder(w).Encode(map[string]string{"schema": imports, "schemaType": "PROTOBUF"})
 		case "/schemas/ids/1":
 			json.NewEncoder(w).Encode(map[string]string{"schema": proto, "schemaType": "PROTOBUF"})
 		case "/schemas/ids/2":
@@ -148,6 +151,8 @@ func TestProtobufMessageIndexes(t *testing.T) {
 		{"like-a-list", frame(nil, []byte("\x0a\x0abbbbbbbbbb")), frame(nil, []byte("\x0a\x0abbbbbbbbbb"))},
 		// Numbers{n: 0, 0, 1}, which starts with the list of K, but the rest is no message
 		{"like-the-list-of-a-message", []byte{0, 0, 0, 0, 2, 8, 0, 8, 0, 8, 1}, []byte{0, 0, 0, 0, 2, 8, 0, 8, 0, 8, 1}},
+		// Event{at: {seconds: 7}}, of a schema with an import
+		{"imports", []byte{0, 0, 0, 0, 3, 0, 0x0a, 2, 8, 7}, []byte{0, 0, 0, 0, 3, 0, 0x0a, 2, 8, 7}},
 		// the topic's producer stops sending a list
 		{"second", frame(nil, first), frame(nil, first)},
 	} {

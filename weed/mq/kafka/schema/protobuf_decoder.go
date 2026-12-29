@@ -7,7 +7,6 @@ import (
 
 	"github.com/jhump/protoreflect/desc/protoparse"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
@@ -72,16 +71,8 @@ func NewProtobufDecoderFromString(schemaStr string) (*ProtobufDecoder, error) {
 		return nil, fmt.Errorf("no file descriptors found in schema")
 	}
 
-	fileDesc := fileDescs[0]
-
-	// Convert to protoreflect FileDescriptor
-	fileDescProto := fileDesc.AsFileDescriptorProto()
-
-	// Create a FileDescriptor from the proto
-	protoFileDesc, err := protodesc.NewFile(fileDescProto, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create file descriptor: %w", err)
-	}
+	// with its imports resolved, such as google/protobuf/timestamp.proto
+	protoFileDesc := fileDescs[0].UnwrapFile()
 
 	// Find the first message in the file
 	messages := protoFileDesc.Messages()
