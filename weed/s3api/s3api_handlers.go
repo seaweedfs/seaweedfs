@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -166,6 +167,11 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 		// A non-replayable fn that ran may have committed server-side; only a
 		// channel that never became ready proves nothing was sent.
 		if !replayable && fnRan {
+			// What the caller sends next goes to another filer. A failed owner says
+			// nothing about the current filer, unless it is the same.
+			if next := slices.Index(ordered, filer) + 1; next < len(ordered) && (filer != preferred || filer == currentFiler) {
+				s3a.filerClient.SwitchCurrentFiler(currentFiler, ordered[next])
+			}
 			return err
 		}
 		lastErr = err
@@ -180,6 +186,16 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 // errFilerConnNotReady marks a candidate whose channel never became usable, so
 // the request was provably never sent and the walk may continue.
 var errFilerConnNotReady = errors.New("filer connection not ready")
+
+// filerAnswerLost reports whether a request that failed with err was sent and may
+// have been applied.
+func filerAnswerLost(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
+		return true
+	}
+	return false
+}
 
 // callerContextEnded reports whether ctx, not the filer, ended the call. gRPC
 // can surface its own DeadlineExceeded a tick before ctx.Err() becomes visible.
