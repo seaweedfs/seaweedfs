@@ -242,7 +242,11 @@ func (wfs *WFS) takeKernelSize(fh *FileHandle) {
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
 	record := wfs.kernelAttrRecordOf(fh.inode)
-	if record == nil || record.unknown && !record.failed {
+	if record == nil {
+		return
+	}
+	fh.kernelSizeReply = record.reply
+	if record.unknown && !record.failed {
 		return
 	}
 	size := int64(record.size) + 1
@@ -358,7 +362,8 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	}
 	// After the record is written and unlocked: a handle that is being made takes
 	// the size from there, or is found.
-	defer wfs.noteKernelSize(inode, out.Size)
+	var reply uint64
+	defer func() { wfs.noteKernelSize(inode, out.Size, reply) }()
 	sent := kernelAttr{size: out.Size, mtime: out.Mtime, mtimensec: out.Mtimensec}
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
@@ -366,23 +371,30 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	// times the records carry.
 	now := wfs.kernelAttrClock()
 	wfs.kernelAttrReplies++
+	reply = wfs.kernelAttrReplies
 	if element, found := wfs.kernelAttrs[inode]; found {
 		// A reply the kernel stopped trusting, or one before a change through
 		// this mount, does not make the record of a differing one mixed.
 		record := element.Value.(*kernelAttrRecord)
 		mixed := !record.unknown && wfs.kernelAttrTrusted(record.at, now) && (record.mixed || record.kernelAttr != sent)
-		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed, lateAt: record.lateAt}
+		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: reply, mixed: mixed, lateAt: record.lateAt}
 		wfs.kernelAttrOrder.MoveToBack(element)
 		return
 	}
 	wfs.makeKernelAttrRoom(now)
-	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies})
+	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: reply})
 }
 
 // noteKernelSize has the open handle of a file go by the size of an attribute
-// reply.
-func (wfs *WFS) noteKernelSize(inode, size uint64) {
+// reply, unless it has taken that reply or a later one into account.
+func (wfs *WFS) noteKernelSize(inode, size, reply uint64) {
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+		wfs.openMtimeMu.Lock()
+		defer wfs.openMtimeMu.Unlock()
+		if fh.kernelSizeReply >= reply {
+			return
+		}
+		fh.kernelSizeReply = reply
 		if told := int64(size) + 1; fh.kernelSize.Load() != told {
 			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
 			fh.kernelSize.Store(told)

@@ -221,6 +221,35 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 	}
 }
 
+// Two replies can still be on their way to the handle when an open finds the
+// record of both. Neither makes the size sure again, and the next one does.
+func TestAttrRepliesOvertakenByAnOpen(t *testing.T) {
+	const was, is = 300000, 100000
+	f := newFormerTest(t, 'a', was)
+	f.wfs.ReleaseHandle(FileHandleId(f.fh))
+	reply := func(size uint64) uint64 {
+		f.wfs.noteKernelAttr(f.inode, &fuse.Attr{Mode: syscall.S_IFREG, Size: size})
+		return f.wfs.kernelAttrReplies
+	}
+	first, second := reply(was), reply(is)
+	f.openFile()
+	told := func(what string, want int64) {
+		t.Helper()
+		if got := f.wfs.GetHandle(FileHandleId(f.fh)).kernelSize.Load(); got != want {
+			t.Fatalf("%s: the handle takes the kernel's size for %d, want %d", what, got, want)
+		}
+	}
+	told("opened", kernelSizeUnsure)
+	f.wfs.noteKernelSize(f.inode, is, second)
+	told("the second reply", kernelSizeUnsure)
+	f.wfs.noteKernelSize(f.inode, was, first)
+	told("the first reply", kernelSizeUnsure)
+	third := reply(is)
+	told("a later reply", is+1)
+	f.wfs.noteKernelSize(f.inode, was, third-1)
+	told("one from before that", is+1)
+}
+
 // A file can grow and be made shorter again before the kernel hears of the one
 // or the other. What it asks for then is the file as it is.
 func TestReadOfAFileLongerForAMoment(t *testing.T) {

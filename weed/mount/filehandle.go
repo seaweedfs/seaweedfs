@@ -48,6 +48,9 @@ type FileHandle struct {
 	kernelSize atomic.Int64
 	// kernelSizeSince is when kernelSize last changed, a time.Time.
 	kernelSizeSince atomic.Value
+	// kernelSizeReply numbers the last attribute reply kernelSize accounts for,
+	// under openMtimeMu.
+	kernelSizeReply uint64
 
 	// cache file has been written to
 	pendingAppend       bool
