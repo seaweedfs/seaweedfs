@@ -280,6 +280,20 @@ func DownloadFile(fileUrl string, jwt string, offset ...int64) (filename string,
 	return DownloadFileWithClient(GetGlobalHttpClient(), fileUrl, jwt, offset...)
 }
 
+// HTTPStatusError is a read the server answered with a non-file status (or a
+// partial answer that did not honor the requested range). It keeps the status
+// code separate from its text so callers can classify the answer without
+// matching words in the URL or the status line, such as a host name that
+// happens to contain a transient keyword.
+type HTTPStatusError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *HTTPStatusError) Error() string { return e.Err.Error() }
+
+func (e *HTTPStatusError) Unwrap() error { return e.Err }
+
 // DownloadFileWithClient is like DownloadFile but uses the provided HTTP client
 // instead of the global one. This is used by filer.sync to download from
 // remote clusters that use different TLS certificates.
@@ -312,8 +326,8 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		if response.StatusCode != http.StatusPartialContent ||
 			!strings.HasPrefix(response.Header.Get("Content-Range"), expected) {
 			CloseResponse(response)
-			return "", nil, nil, fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
-				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))
+			return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
+				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))}
 		}
 	}
 
@@ -321,9 +335,9 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 	if response.StatusCode >= http.StatusMultipleChoices {
 		CloseResponse(response)
 		if response.StatusCode == http.StatusNotFound {
-			return "", nil, nil, fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)
+			return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)}
 		}
-		return "", nil, nil, fmt.Errorf("%s: %s", fileUrl, response.Status)
+		return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s", fileUrl, response.Status)}
 	}
 
 	header = response.Header
