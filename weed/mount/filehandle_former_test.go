@@ -729,6 +729,39 @@ func TestAPageBeingReadIsNotDropped(t *testing.T) {
 	}
 }
 
+// While a handover has the FUSE server stopped, the kernel could wait for a read of
+// the page that no one answers.
+func TestAPageIsNotDroppedDuringAHandover(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("on Linux only")
+	}
+	setFormerEndWait(t, time.Minute)
+	f := newFormerTest(t, 'a', 100)
+	if err := f.wfs.holdKernelNotifies(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.replace('b', 300)
+	f.until("the page waits for the end of the handover", func() bool {
+		f.wfs.kernelNotifies.mu.Lock()
+		defer f.wfs.kernelNotifies.mu.Unlock()
+		return len(f.wfs.kernelNotifies.held) == 1
+	})
+	if sent := f.fileNotifies(); len(sent) != 0 {
+		t.Fatalf("notifies %+v during the handover", sent)
+	}
+	if attr := f.getAttr(); attr.Size != 100 {
+		t.Fatalf("attribute reply size %d with the page not dropped, want 100", attr.Size)
+	}
+	<-f.wfs.releaseKernelNotifies()
+	want := []kernelAttrNotify{{inode: f.inode, length: int64(os.Getpagesize())}, {inode: f.inode, off: -1}}
+	if sent := f.notified(); !slices.Equal(sent, want) {
+		t.Fatalf("notifies %+v after it, want %+v", sent, want)
+	}
+	if attr := f.getAttr(); attr.Size != 300 {
+		t.Fatalf("attribute reply size %d, want 300", attr.Size)
+	}
+}
+
 // The kernel may not get to it, with a read of the page on its way. That holds
 // back the new size only for a moment.
 func TestAPageInUseHoldsBackTheSizeOnlyForAMoment(t *testing.T) {
