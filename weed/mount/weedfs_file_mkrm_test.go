@@ -323,6 +323,64 @@ func TestTruncateEntryClearsDirtyPagesForOpenHandle(t *testing.T) {
 	}
 }
 
+// The caller can read as the owner in one state and as a group member in
+// the other. Access must not mix one state's mode with the other's owner.
+func TestAccessOpenFileConcurrentSetAttrRace(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	fh.entry.Attributes.Uid, fh.entry.Attributes.Gid, fh.entry.Attributes.FileMode = 1, 3, 0o400
+
+	checkWhileChangingPermissions(t, wfs, inode, func() fuse.Status {
+		in := fuse.AccessIn{InHeader: callerHeader(inode, 1, 2), Mask: fuse.R_OK}
+		return wfs.Access(nil, &in)
+	})
+}
+
+func TestAcquireHandleConcurrentSetAttr(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 0, true)
+	fh, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{
+		Name: "file", Attributes: &filer_pb.FuseAttributes{Uid: 1, Gid: 3, FileMode: 0o400, Inode: inode},
+	}, 0, 0)
+	defer wfs.ReleaseHandle(id)
+	fh.RememberPath("/file")
+	fh.dirtyMetadata.Store(true) // SetAttr updates the open entry in place.
+	checkWhileChangingPermissions(t, wfs, inode, func() fuse.Status {
+		_, opened, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDONLY, 1, 2)
+		if code == fuse.OK {
+			wfs.ReleaseHandle(opened)
+		}
+		return code
+	})
+}
+
+func checkWhileChangingPermissions(t *testing.T, wfs *WFS, inode uint64, check func() fuse.Status) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 1000 {
+			in := fuse.SetAttrIn{}
+			in.NodeId = inode
+			in.Valid = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
+			in.Owner, in.Mode = fuse.Owner{Uid: 2, Gid: 2}, 0o040
+			if i%2 != 0 {
+				in.Owner, in.Mode = fuse.Owner{Uid: 1, Gid: 3}, 0o400
+			}
+			if code := wfs.SetAttr(nil, &in, &fuse.AttrOut{}); code != fuse.OK {
+				t.Errorf("SetAttr: %v", code)
+				return
+			}
+		}
+	})
+	for range 1000 {
+		if code := check(); code != fuse.OK {
+			t.Errorf("read permission: %v, want OK", code)
+			break
+		}
+	}
+	wg.Wait()
+}
+
 func TestAccessChecksPermissions(t *testing.T) {
 	wfs := newCopyRangeTestWFS()
 	oldLookupSupplementaryGroupIDs := lookupSupplementaryGroupIDs
