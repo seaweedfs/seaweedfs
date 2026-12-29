@@ -39,6 +39,10 @@ func (readOnlyIndex) Delete(types.NeedleId, types.Offset) error {
 	return fmt.Errorf("cannot write to indexfile: %w", syscall.EROFS)
 }
 
+func (readOnlyIndex) Sync() error {
+	return fmt.Errorf("cannot sync indexfile: %w", syscall.EROFS)
+}
+
 // Linux makes a filesystem read-only when it finds an error in it. The first
 // write that finds out stops the writes to all volumes there, so that the master
 // assigns others. What they hold can still be read.
@@ -117,6 +121,9 @@ func TestIndexThatTurnsReadOnlyStopsTheWrites(t *testing.T) {
 		"write": func(v *Volume, _ *needle.Needle) error {
 			_, _, _, err := v.writeNeedle2(newRandomNeedle(2), true, false, false)
 			return err
+		},
+		"sync": func(v *Volume, _ *needle.Needle) error {
+			return v.SyncToDisk()
 		},
 		"delete": func(v *Volume, n *needle.Needle) error {
 			_, err := v.deleteNeedle2(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, false)

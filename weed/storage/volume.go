@@ -389,12 +389,14 @@ func (v *Volume) SyncToDisk() (err error) {
 	if nm != nil {
 		if syncErr := nm.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
+			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
 		}
 	}
 	if backend != nil {
 		if syncErr := backend.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
+			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
 		}
 	}
