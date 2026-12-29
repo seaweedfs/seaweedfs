@@ -74,6 +74,7 @@ type cursorProbes struct {
 	sink   *filersink.FilerSink
 	load   func() (filer.SyncCursor, error)
 	seeded bool
+	saved  int
 }
 
 // seed gives the sink the probes of the previous run, once.
@@ -90,21 +91,32 @@ func (p *cursorProbes) seed() error {
 	return nil
 }
 
+// unsaved reports whether the sink has more probes than the cursor.
+func (p *cursorProbes) unsaved() bool {
+	return len(p.sink.ServedChunks()) > p.saved
+}
+
 // save writes the cursor only after the previous one was read, whose probes it
 // would replace.
 func (p *cursorProbes) save(write func(servedChunks []string) error) error {
 	if err := p.seed(); err != nil {
 		return err
 	}
-	return write(p.sink.ServedChunks())
+	servedChunks := p.sink.ServedChunks()
+	if err := write(servedChunks); err != nil {
+		return err
+	}
+	p.saved = len(servedChunks)
+	return nil
 }
 
 // keepSyncCursor saves the cursor once the sync has a position, retries a
 // failed save on the next tick, and then rewrites it hourly even when the
 // position is stuck, so the purge keeps honoring a running sync and lets a
-// stopped one expire. A fresh sync has no checkpoint until its oldest event finishes, and
+// stopped one expire. A tick that finds something unsaved does not wait for
+// the hour. A fresh sync has no checkpoint until its oldest event finishes, and
 // a restart replays everything it has received.
-func keepSyncCursor(stop, firstSeen <-chan struct{}, tick <-chan time.Time, storedOffsetTsNs, firstSeenTsNs *atomic.Int64, save func(tsNs int64, checkpointed bool) error) {
+func keepSyncCursor(stop, firstSeen <-chan struct{}, tick <-chan time.Time, storedOffsetTsNs, firstSeenTsNs *atomic.Int64, unsaved func() bool, save func(tsNs int64, checkpointed bool) error) {
 	var lastSaveTime time.Time
 	for {
 		tsNs := storedOffsetTsNs.Load()
@@ -112,7 +124,7 @@ func keepSyncCursor(stop, firstSeen <-chan struct{}, tick <-chan time.Time, stor
 		if !checkpointed {
 			tsNs = firstSeenTsNs.Load() - 1
 		}
-		if tsNs > 0 && (lastSaveTime.IsZero() || time.Since(lastSaveTime) >= syncCursorSaveInterval) {
+		if tsNs > 0 && (lastSaveTime.IsZero() || time.Since(lastSaveTime) >= syncCursorSaveInterval || unsaved()) {
 			if save(tsNs, checkpointed) == nil {
 				lastSaveTime = time.Now()
 			}

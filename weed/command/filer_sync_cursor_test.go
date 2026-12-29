@@ -34,7 +34,7 @@ func startKeepSyncCursor(t *testing.T, stored int64, failures int) (firstSeenTsN
 	})
 	go func() {
 		defer close(done)
-		keepSyncCursor(stop, firstSeen, tick, &storedOffsetTsNs, firstSeenTsNs, func(tsNs int64, checkpointed bool) error {
+		keepSyncCursor(stop, firstSeen, tick, &storedOffsetTsNs, firstSeenTsNs, func() bool { return false }, func(tsNs int64, checkpointed bool) error {
 			saves <- cursorSave{tsNs, checkpointed}
 			if failures > 0 {
 				failures--
@@ -180,5 +180,62 @@ func TestCursorProbesReadBeforeTheyAreReplaced(t *testing.T) {
 	}
 	if len(written) != 1 || !slices.Equal(written[0], []string{"5,01abc"}) {
 		t.Fatalf("saved %v, want the probes of the previous run", written)
+	}
+}
+
+// Probes the cursor lacks are saved on the next tick, not after an hour: a
+// reconnect starts from the cursor again.
+func TestKeepSyncCursorSavesNewProbes(t *testing.T) {
+	sink := &filersink.FilerSink{}
+	probes := &cursorProbes{sink: sink, load: func() (filer.SyncCursor, error) {
+		return filer.SyncCursor{}, filer_pb.ErrNotFound
+	}}
+	var stored, firstSeenTsNs atomic.Int64
+	stored.Store(500)
+	stop, done := make(chan struct{}), make(chan struct{})
+	tick := make(chan time.Time)
+	saves := make(chan []string, 16)
+	failures := 0
+	go func() {
+		defer close(done)
+		keepSyncCursor(stop, nil, tick, &stored, &firstSeenTsNs, probes.unsaved, func(int64, bool) error {
+			return probes.save(func(servedChunks []string) error {
+				saves <- servedChunks
+				if len(servedChunks) == 2 && failures == 0 {
+					failures++
+					return errors.New("filer unavailable")
+				}
+				return nil
+			})
+		})
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	expect := func(want ...string) {
+		t.Helper()
+		select {
+		case got := <-saves:
+			if !slices.Equal(got, want) {
+				t.Fatalf("saved %v, want %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no cursor save, want %v", want)
+		}
+	}
+	expect()
+	sink.SeedServedChunks([]string{"5,01abc"})
+	tick <- time.Now()
+	expect("5,01abc")
+	sink.SeedServedChunks([]string{"6,02def"})
+	tick <- time.Now()
+	expect("5,01abc", "6,02def")
+	tick <- time.Now()
+	expect("5,01abc", "6,02def")
+	tick <- time.Now()
+	tick <- time.Now()
+	if len(saves) != 0 {
+		t.Fatalf("unexpected cursor save %v", <-saves)
 	}
 }

@@ -450,7 +450,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	firstSeen := make(chan struct{})
 	cursorTicker := time.NewTicker(time.Minute)
 	defer cursorTicker.Stop()
-	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, func(tsNs int64, checkpointed bool) error {
+	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, probes.unsaved, func(tsNs int64, checkpointed bool) error {
 		cursor.TsNs = tsNs
 		cursor.Checkpointed = checkpointed
 		cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
