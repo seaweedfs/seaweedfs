@@ -29,6 +29,7 @@ var removeKinds = []struct {
 	{"rmdir", true, false, func(wfs *WFS) fuse.Status { return wfs.Rmdir(make(chan struct{}), rootHeader(), "in") }},
 	{"rename", false, true, func(wfs *WFS) fuse.Status { return renameFile(wfs, 1, 1, "in", "out") }},
 	{"rename of a directory", true, true, func(wfs *WFS) fuse.Status { return renameFile(wfs, 1, 1, "in", "out") }},
+	{"rename to a free name", false, true, func(wfs *WFS) fuse.Status { return renameWithFlags(wfs, 1, "in", "out", RenameNoReplace) }},
 }
 
 func rootHeader() *fuse.InHeader {
@@ -42,6 +43,7 @@ func rootHeader() *fuse.InHeader {
 func ownerDownRemoveMount(t *testing.T, dir bool, fail error, ownerMade bool) (*WFS, *renameRaceFiler, *atomic.Int32) {
 	t.Helper()
 	store := newLostRenameStore()
+	store.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
 	entry := lostRenameFile("in", lostRenameInode)
 	if dir {
 		entry.IsDirectory, entry.Content = true, nil
@@ -235,5 +237,22 @@ func TestRemovalRefusedOnTheStreamIsNotSentAgain(t *testing.T) {
 				t.Fatalf("sent %d times on the stream, stored %v", streamed.Load(), store.stored("/in"))
 			}
 		})
+	}
+}
+
+// The second send of a rename that must not replace its target still says so.
+func TestRenameSentAgainDoesNotReplaceItsTarget(t *testing.T) {
+	down := status.Error(codes.Unavailable, "error reading from server: EOF")
+	wfs, store, streamed := ownerDownRemoveMount(t, false, down, false)
+	target := lostRenameFile("out", lostRenameInode+1)
+	store.mu.Lock()
+	store.entries["/out"] = target // another client's, which this mount does not know
+	store.mu.Unlock()
+	st := renameWithFlags(wfs, 1, "in", "out", RenameNoReplace)
+	if st == fuse.OK || streamed.Load() != 1 {
+		t.Fatalf("rename = %v after %d sends on the stream, want a failure after one", st, streamed.Load())
+	}
+	if in, out := store.stored("/in"), store.stored("/out"); in == nil || out.GetAttributes().GetInode() != target.Attributes.Inode {
+		t.Fatalf("stored /in %v, /out %v, want both as they were", in, out)
 	}
 }
