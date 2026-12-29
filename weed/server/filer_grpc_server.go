@@ -65,7 +65,7 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 func (fs *FilerServer) committedThroughTsNs() int64 {
 	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		tsNs = min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon))
+		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)))
 	}
 	return tsNs
 }
@@ -108,7 +108,7 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
 	snapshotTsNs := fs.filer.LocalDeliveredThroughTsNs(nowNs)
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		snapshotTsNs = min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon))
+		snapshotTsNs = ma.ClaimThrough(min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon)))
 	}
 	return snapshotTsNs
 }
@@ -283,15 +283,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	routed := req.OExcl || conditionIsSet(req.Condition)
 	if !req.IsMoved && routed {
 		fullpath := util.NewFullPath(req.Directory, req.Entry.Name)
+		key := entryRouteKey(fullpath)
 		// Held apart from the named resp, which the local path below writes into:
 		// a failed forward must not leave it nil.
 		var ownerResp *filer_pb.CreateEntryResponse
 		// A scoped caller's token goes along (withCallerAuthContext), and the
 		// owner runs every scope check again before it applies the create.
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, entryRouteKey(fullpath), func(owner pb.ServerAddress) error {
+		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
 			fs.moveCreate(req, owner)
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
@@ -675,6 +676,8 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_LOCK_NOT_HELD
 	case errors.Is(err, filer_pb.ErrStoreNotShared):
 		return filer_pb.FilerError_STORE_NOT_SHARED
+	case errors.Is(err, filer_pb.ErrReadOnly):
+		return filer_pb.FilerError_READ_ONLY
 	}
 	return filer_pb.FilerError_OK
 }
@@ -723,7 +726,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		var resp *filer_pb.ObjectTransactionResponse
 		handled, err := fs.forwardToWriteOwner(ctx, req.RouteKey, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s: forwarding to owner %s", req.LockKey, owner)
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, req.RouteKey, owner, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
 				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
 				if e == nil {
@@ -811,12 +814,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				current, findErr = nil, filer_pb.ErrNotFound
 			}
 		}
-		// The caller can name a fallback evaluated when the primary is absent —
-		// a suspended-versioning write checks "the null slot if present, else
-		// the latest version" atomically under this lock. condition_alt_key is
-		// the object's .versions directory, and the latest it resolves to is
-		// read from the pointer maintained by the same lock, so a concurrent
-		// version delete cannot move which entry the condition sees.
+		// condition_alt_key is the object's .versions directory, checked when
+		// the primary is absent, or first with condition_prefer_alt. The latest
+		// it resolves to is read from the pointer maintained by the same lock,
+		// so a concurrent version delete cannot move which entry the condition
+		// sees.
 		if req.ConditionAltKey != "" {
 			altEntry, altPath, altErr := fs.latestVersionedConditionEntry(ctx, util.FullPath(req.ConditionAltKey))
 			if req.ConditionPreferAlt {
@@ -828,6 +830,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				case altErr == nil:
 					current, conditionPath, findErr = altEntry, altPath, nil
 				case errors.Is(altErr, filer_pb.ErrNotFound):
+				case errors.Is(altErr, errNoLatestVersionPointer) && findErr == nil && current != nil:
+					// An S3 read takes the null object as the current one here.
 				default:
 					record = false
 					return nil, fmt.Errorf("ObjectTransaction condition %s: %w", conditionPath, altErr)
@@ -1327,14 +1331,17 @@ func (fs *FilerServer) rememberObjectTxn(requestID string, lockPath util.FullPat
 	}
 }
 
+var errNoLatestVersionPointer = errors.New("no latest-version pointer")
+
 // latestVersionedConditionEntry resolves the object a conditional write should
 // be checked against inside a .versions directory: the entry the latest-version
 // pointer names, or nothing when the pointer names a delete marker — a
 // tombstone is not a current version. A suspended-versioning write clears the
 // pointer and stamps null-version-is-latest instead, which reports not-found so
-// the regular path's null object decides. Any other missing pointer, or a
-// pointer to a file that is gone, means the metadata cannot answer the
-// question, which reports an error rather than guessing at either branch.
+// the regular path's null object decides. Any other missing pointer
+// (errNoLatestVersionPointer), or a pointer to a file that is gone, means the
+// metadata cannot answer the question, which reports an error rather than
+// guessing at either branch.
 func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versionsDir util.FullPath) (*filer.Entry, util.FullPath, error) {
 	versionsEntry, err := fs.filer.FindEntry(ctx, versionsDir)
 	if err != nil {
@@ -1348,7 +1355,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
 		}
-		return nil, versionsDir, fmt.Errorf("%s has no latest-version pointer", versionsDir)
+		return nil, versionsDir, fmt.Errorf("%s: %w", versionsDir, errNoLatestVersionPointer)
 	}
 	latestPath := util.NewFullPath(string(versionsDir), latestName)
 	entry, err := fs.filer.FindEntry(ctx, latestPath)
@@ -1405,12 +1412,52 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 	if entry.Remote != nil {
 		entry.TtlSec = 0
 	}
+	if quotaRule := fs.quotaRuleToPass(ctx, entry); quotaRule != "" {
+		ctx = context.WithValue(ctx, pastQuotaKey{}, quotaRule)
+	}
 	so, err := fs.detectStorageOption(ctx, string(entry.FullPath), "", "", entry.TtlSec, "", "", "", "")
 	if err != nil {
 		return nil, err
 	}
 	entry.ApplyStorageTtl(so.TtlSeconds)
 	return so, nil
+}
+
+// pastQuotaKey carries the rule quota enforcement set, which the write may pass
+// where no other rule makes its path read-only.
+type pastQuotaKey struct{}
+
+// isDeleteRecord reports whether entry is what a delete in a versioned bucket
+// stores: the delete marker in a .versions folder, or that folder, which names
+// the latest version that is left. Neither holds data.
+func isDeleteRecord(entry *filer.Entry) bool {
+	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil || len(entry.HardLinkId) > 0 {
+		return false
+	}
+	dir, name := entry.FullPath.DirAndName()
+	if entry.IsDirectory() {
+		return strings.HasSuffix(name, s3_constants.VersionsFolder)
+	}
+	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && strings.HasPrefix(name, "v_") &&
+		string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true"
+}
+
+// quotaRuleToPass is the rule of entry's bucket, when entry is what a delete
+// stores, its path is read-only and the bucket has a quota: enforcement sets the
+// flag on that rule, and a bucket over quota still takes deletes.
+func (fs *FilerServer) quotaRuleToPass(ctx context.Context, entry *filer.Entry) string {
+	if !isDeleteRecord(entry) || !fs.filer.FilerConf.MatchStorageRule(string(entry.FullPath)).ReadOnly {
+		return ""
+	}
+	bucket := fs.filer.DetectBucket(entry.FullPath)
+	if bucket == "" {
+		return ""
+	}
+	bucketEntry, err := fs.filer.FindEntry(ctx, util.NewFullPath(fs.filer.DirBucketsPath, bucket))
+	if err != nil || bucketEntry.Quota <= 0 {
+		return ""
+	}
+	return fs.filer.DirBucketsPath + "/" + bucket + "/"
 }
 
 // applyObjectMutation applies a single mutation while the transaction's path
@@ -1511,6 +1558,9 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 	}
 	if m.TouchMtime {
 		newEntry.Attr.Mtime = time.Now()
+	}
+	if m.WormEnforcedAtTsNs != 0 {
+		newEntry.WORMEnforcedAtTsNs = m.WormEnforcedAtTsNs
 	}
 	return newEntry
 }
@@ -1793,10 +1843,11 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	routed := conditionIsSet(req.Condition) || len(req.ExpectedExtended) > 0
 	if !req.IsMoved && routed {
 		var ownerResp *filer_pb.UpdateEntryResponse
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, entryRouteKey(util.FullPath(fullpath)), func(owner pb.ServerAddress) error {
+		key := entryRouteKey(util.FullPath(fullpath))
+		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.UpdateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
@@ -2191,7 +2242,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		resp, err = fs.appendToEntry(ctx, req, key)
 	}
 	if err == nil {
-		resp.ConditionsChecked = conditions
+		resp.ConditionsChecked, resp.LogSignature = conditions, fs.filer.Signature
 		return resp, nil
 	}
 	var refused *appendConditionRefused
@@ -2242,7 +2293,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	lockClient := fs.newLockClient()
 	lock := lockClient.NewBlockingLongLivedLock(string(fullpath), string(fs.option.Host), 0)
 	if lock == nil {
-		return nil, fmt.Errorf("failed to acquire lock for %s", fullpath)
+		// As when the host of the filer that grants it is gone, and the masters
+		// have not noticed yet. Nothing is stored: the caller may send it again.
+		return nil, filer_pb.LockUnsettledError("failed to acquire lock for %s; retry the request", fullpath)
 	}
 	defer lock.Stop()
 	generation := lock.Generation()
@@ -2333,6 +2386,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
+	// A lookup makes up for a size that lacks the chunks. The reply and the event
+	// have the entry as it is here.
+	entry.FileSize = uint64(offset)
 	if len(req.Chunks) > 0 {
 		entry.ClearContentDigest()
 		// New content moves the mtime and ctime, as a write does; one ahead of
@@ -2362,13 +2418,14 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// is not conditional, so a lapse after this check still goes unnoticed.
 	if !lock.IsLocked() || lock.Generation() != generation {
 		fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(entry.GetChunks(), appended))
-		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("lost distributed lock for %s; retry the request", fullpath)
+		return &filer_pb.AppendToEntryResponse{}, filer_pb.LockUnsettledError("lost distributed lock for %s; retry the request", fullpath)
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs(), ResendChecked: resend}, err
+	event := eventSink.Last()
+	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err
 }
 
 // appendResendMissing returns the chunks of req's resend that entryChunks does

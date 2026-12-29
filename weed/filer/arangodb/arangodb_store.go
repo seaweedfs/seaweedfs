@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +33,7 @@ type ArangodbStore struct {
 	database     driver.Database
 	kvCollection driver.Collection
 
-	buckets map[string]driver.Collection
+	buckets map[string]driver.Collection // by the name of the collection
 	mu      sync.RWMutex
 
 	databaseName string
@@ -108,13 +109,35 @@ const (
 )
 
 func (store *ArangodbStore) BeginTransaction(ctx context.Context) (context.Context, error) {
-	keys := make([]string, 0, len(store.buckets)+1)
-	for k := range store.buckets {
-		keys = append(keys, k)
+	// A transaction writes only to the collections it was begun with. The entries
+	// it is for can be in a bucket this filer has not used since it started, so
+	// it gets all the filer has made.
+	collections, err := store.database.Collections(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list collections: %w", err)
 	}
-	keys = append(keys, store.kvCollection.Name())
+	names := make([]string, 0, len(collections))
+	for _, collection := range collections {
+		name := collection.Name()
+		if strings.HasPrefix(name, "_") { // the server's own
+			continue
+		}
+		if name != KVMETA_COLLECTION {
+			if ok, err := store.isFilerCollection(ctx, collection); err != nil {
+				return nil, fmt.Errorf("collection %s: %w", name, err)
+			} else if !ok {
+				continue
+			}
+			// The first use of a collection makes its indices, which would wait
+			// for this transaction.
+			if _, err = store.ensureBucket(ctx, name); err != nil {
+				return nil, fmt.Errorf("collection %s: %w", name, err)
+			}
+		}
+		names = append(names, name)
+	}
 	txn, err := store.database.BeginTransaction(ctx, driver.TransactionCollections{
-		Exclusive: keys,
+		Exclusive: names,
 	}, &driver.BeginTransactionOptions{})
 	if err != nil {
 		return nil, err

@@ -76,6 +76,10 @@ type UploadOption struct {
 	// their ctx has no deadline.
 	BodyDeadline bool
 
+	// Reassigns says that the caller sends a failed upload to another volume, so
+	// a server that does not answer is not asked a second time.
+	Reassigns bool
+
 	// stallWatchdogDisarmed turns the watchdog off for this upload's later
 	// attempts once it fired: a re-arm could burn every retry. The body
 	// deadline (uploadBodyDeadline), when opted into, still bounds them.
@@ -337,6 +341,11 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 	if err != nil {
 		return "", nil, err
 	}
+	// Reassigns holds for this call, not for what the caller does with its
+	// option afterwards.
+	option := *uploadOption
+	option.Reassigns = true
+	uploadOption = &option
 	doUploadFunc := func() error {
 		var host string
 		var auth security.EncodedJwt
@@ -435,7 +444,7 @@ func (uploader *Uploader) deleteAbandonedChunk(chunkUrl string, jwt security.Enc
 		return
 	}
 	if jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
+		req.Header.Set("Authorization", security.AuthorizationValue(jwt))
 	}
 	resp, err := uploader.httpClient.Do(req)
 	if err != nil {
@@ -616,10 +625,11 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
 				return nil, err
 			}
-			// A holder that stopped taking the body is not asked again: a
-			// fresh conn reaches the same stopped process. The caller's
-			// reassign loop moves the chunk to another volume instead.
-			if statusErr.noProgress {
+			// A holder that stopped taking the body, or took it and does not
+			// answer, is not asked again: a fresh conn reaches the same stopped
+			// process. The caller's reassign loop moves the chunk to another
+			// volume instead.
+			if statusErr.noProgress || statusErr.unanswered && option.Reassigns {
 				return nil, err
 			}
 			if statusErr.stalled {
@@ -887,7 +897,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 		req.Header.Set(needle.ContentCrc32cHeader, option.ContentCrc32c)
 	}
 	if option.Jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+string(option.Jwt))
+		req.Header.Set("Authorization", security.AuthorizationValue(option.Jwt))
 	}
 
 	request_id.InjectToRequest(ctx, req)

@@ -11,16 +11,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lifecycleExpire runs one lifecycle verdict on object as the worker sends it.
-func lifecycleExpire(t *testing.T, s3a *S3ApiServer, object, versionId string, kind s3_lifecycle_pb.ActionKind) s3_lifecycle_pb.LifecycleDeleteOutcome {
+// lifecycleVerdict is one lifecycle verdict on object as the worker sends it,
+// and sends again.
+func lifecycleVerdict(t *testing.T, s3a *S3ApiServer, object, versionId string, kind s3_lifecycle_pb.ActionKind) (send func() s3_lifecycle_pb.LifecycleDeleteOutcome) {
 	t.Helper()
 	entry, err := s3a.getObjectEntry("b", object, versionId)
 	require.NoError(t, err)
-	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
-		Bucket: "b", ObjectPath: object, VersionId: versionId, ActionKind: kind, ExpectedIdentity: computeEntryIdentity(entry),
-	})
-	require.NoError(t, err)
-	return resp.Outcome
+	identity := computeEntryIdentity(entry)
+	return func() s3_lifecycle_pb.LifecycleDeleteOutcome {
+		resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+			Bucket: "b", ObjectPath: object, VersionId: versionId, ActionKind: kind, ExpectedIdentity: identity,
+		})
+		require.NoError(t, err)
+		return resp.Outcome
+	}
+}
+
+// lifecycleExpire runs one lifecycle verdict on object.
+func lifecycleExpire(t *testing.T, s3a *S3ApiServer, object, versionId string, kind s3_lifecycle_pb.ActionKind) s3_lifecycle_pb.LifecycleDeleteOutcome {
+	t.Helper()
+	return lifecycleVerdict(t, s3a, object, versionId, kind)()
 }
 
 func (f *fakeNotificationPublisher) reset() {
@@ -61,7 +71,8 @@ func TestLifecycleExpirationPublishesWhatItDeleted(t *testing.T) {
 			putLifecycleTestObject(t, s3a, "in/x", "v1")
 			publisher.reset()
 
-			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, lifecycleExpire(t, s3a, "in/x", "", s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS))
+			expire := lifecycleVerdict(t, s3a, "in/x", "", s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS)
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, expire())
 			records := publishedRecords(t, publisher)
 			require.Len(t, records, 1, "only the lifecycle rule matches: %v", records)
 			expired := records["expired"]
@@ -77,11 +88,26 @@ func TestLifecycleExpirationPublishesWhatItDeleted(t *testing.T) {
 			if tc.versioning != "" {
 				// a repeat finds the marker already latest and publishes nothing more
 				publisher.reset()
-				lifecycleExpire(t, s3a, "in/x", "", s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS)
+				expire()
 				require.Empty(t, publisher.published())
 			}
 		})
 	}
+
+	t.Run("object with keys under it", func(t *testing.T) {
+		s3a, f, publisher := routedNotificationServer(t, "")
+		f.entries["/buckets/b/in/x"] = &filer_pb.Entry{
+			Name: "x", IsDirectory: true, Content: []byte("v1"), Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 2},
+			Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+		}
+		f.entries["/buckets/b/in/x/y"] = &filer_pb.Entry{Name: "y", Attributes: &filer_pb.FuseAttributes{}}
+
+		require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, lifecycleExpire(t, s3a, "in/x", "", s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS))
+		expired := publishedRecords(t, publisher)["expired"]
+		require.Equal(t, "LifecycleExpiration:Delete", expired.Name)
+		require.Equal(t, "in/x", expired.Key)
+		require.Equal(t, f.lastStamp(), expired.Sequencer, "the owner's commit stamp orders the event")
+	})
 
 	t.Run("noncurrent version", func(t *testing.T) {
 		s3a, f, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)

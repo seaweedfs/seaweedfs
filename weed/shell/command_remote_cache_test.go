@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -242,6 +243,10 @@ func newMountFiler(t *testing.T, local map[string]*filer_pb.Entry, remote map[st
 	return fake, conf, &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"}
 }
 
+func (f *mountFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	return &filer_pb.PingResponse{StartTimeNs: time.Now().UnixNano()}, nil
+}
+
 // write puts the entry at path, or nothing if it is nil.
 func (f *mountFiler) write(path string, entry *filer_pb.Entry) {
 	f.mu.Lock()
@@ -372,6 +377,33 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 				require.NotContains(t, fake.lists, "/mnt/sub/f", output)
 			})
 		}
+	}
+}
+
+// The age filters go by the creation time, which for a file only the remote
+// has is its modification time there.
+func TestRemoteCacheSetsTheCreationTimeOfAnImportedFile(t *testing.T) {
+	fake, _, err := runRemoteCache(t, map[string]*filer_pb.Entry{}, map[string]string{"/f": "v1"}, "/mnt", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := fake.entries["/mnt/f"]
+	if entry == nil || entry.Attributes.Crtime != 100 {
+		t.Fatalf("imported entry %v, want creation time 100", entry)
+	}
+}
+
+// The first run already selects a new file by the creation time it gives it.
+func TestRemoteCacheSelectsANewFileByItsAge(t *testing.T) {
+	fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{}, map[string]string{"/f": "v1"})
+	filter := newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))
+	*filter.maxAge = filter.now - 50 // the remote file is of second 100
+	var out strings.Builder
+	if err := new(commandRemoteCache).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", loc, "/mnt", conf, true, false, 1, 0, 0, true, filter); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "CACHE: /mnt/f") {
+		t.Fatalf("the file is not selected:\n%s", out.String())
 	}
 }
 

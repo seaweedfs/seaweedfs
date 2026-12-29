@@ -185,16 +185,10 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 		entryPos := walkPosition(pos, passEntries, e.Name)
 		full := dir + "/" + e.Name
 		key := strings.TrimPrefix(full, bucketRoot+"/")
-		if e.IsDirectory && isVersionsDir(e) {
-			if versioned {
-				return nil // handled in pass 1
-			}
-			// No versioning on this bucket: a *-suffixed user folder
-			// holds ordinary objects, not version files.
-			if !dirInRuleScope(prefixes, key) {
-				return nil
-			}
-			return walkBucketTree(ctx, client, full, bucketRoot, entryPos, inner, false, prefixes, cb)
+		// Pass 1 handled the version folders. Without versioning a
+		// *.versions folder is a user folder like any other.
+		if versioned && e.IsDirectory && isVersionsDir(e) {
+			return nil
 		}
 		if e.IsDirectory {
 			if isMPUInitDir(key, e) {
@@ -213,7 +207,28 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 			if key != s3_constants.MultipartUploadsFolder && !dirInRuleScope(prefixes, key) {
 				return nil
 			}
-			return walkBucketTree(ctx, client, full, bucketRoot, entryPos, inner, versioned, prefixes, cb)
+			if err := walkBucketTree(ctx, client, full, bucketRoot, entryPos, inner, versioned, prefixes, cb); err != nil {
+				return err
+			}
+			path := key
+			switch {
+			case router.IsFolderObject(key, e):
+				path += "/"
+			case !e.IsPrefixObject() || skipBare[key]:
+				// a plain directory, or a null version its .versions group listed
+				return nil
+			}
+			// The object comes after what is under it, so that a directory they
+			// leave empty goes with it.
+			return cb(&bootstrap.Entry{
+				Path:     path,
+				ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
+				Size:     int64(e.Attributes.FileSize),
+				IsLatest: true,
+				Tags:     extractTags(e.Extended),
+				Identity: router.BuildIdentityFromEntry(e),
+				Resume:   entryPos,
+			})
 		}
 		if skipBare[key] {
 			return nil

@@ -2,9 +2,11 @@ package page_writer
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"io"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -197,6 +199,49 @@ func TestMaybeReadDataAt_ReadsChunkSealedBeforeAnUploadingOne(t *testing.T) {
 	saver.open(0)
 	waitSealedAt0(t, up, 0)
 	checkRead(t, up, saver, want)
+}
+
+// What was written is not stored while it waits in a chunk to be filled, nor while
+// the chunk uploads.
+func TestEachUnstored(t *testing.T) {
+	for name, swapDir := range map[string]string{"memory": "", "swap": t.TempDir()} {
+		t.Run(name, func(t *testing.T) {
+			saver := newGatedSave(t, 100, 200)
+			up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 100, saver.save, 16, swapDir, nil)
+			defer up.Shutdown()
+			sequential := swapDir == ""
+			check := func(want ...fileRange) {
+				t.Helper()
+				var got []fileRange
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					got = got[:0]
+					up.EachUnstored(func(start, stop int64) { got = append(got, fileRange{start, stop}) })
+					slices.SortFunc(got, func(a, b fileRange) int { return cmp.Compare(a.start, b.start) })
+					if slices.Equal(got, want) {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("unstored %v, want %v", got, want)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			check()
+			up.SaveDataAt(make([]byte, 10), 10, sequential, 1)
+			up.SaveDataAt(make([]byte, 20), 30, sequential, 2)
+			check(fileRange{10, 20}, fileRange{30, 50})
+			up.SaveDataAt(make([]byte, 100), 100, sequential, 3)
+			saver.waitStarted(t, 100)
+			up.SaveDataAt(make([]byte, 100), 200, sequential, 4)
+			saver.waitStarted(t, 200)
+			check(fileRange{10, 20}, fileRange{30, 50}, fileRange{100, 200}, fileRange{200, 300})
+			saver.open(200)
+			check(fileRange{10, 20}, fileRange{30, 50}, fileRange{100, 200})
+			saver.open(100)
+			check(fileRange{10, 20}, fileRange{30, 50})
+		})
+	}
 }
 
 // Bytes written again after a seal come from the later chunk, also once the

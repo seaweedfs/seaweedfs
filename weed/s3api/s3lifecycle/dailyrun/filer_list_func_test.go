@@ -167,6 +167,55 @@ func TestFilerListFunc_RecursesIntoSubdirs(t *testing.T) {
 	assert.Equal(t, []string{"logs/2026/b.log", "logs/a.log", "root.txt"}, paths)
 }
 
+func TestFilerListFunc_ListsFolderObjects(t *testing.T) {
+	// PutObject keeps the object "dir/" in the directory itself. A plain
+	// directory, as a mount or the filer makes it, is no object.
+	mtime := time.Now().Add(-7 * 24 * time.Hour)
+	folder := dir("dir")
+	folder.Attributes.Mime = s3_constants.FolderMimeType
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt":       {folder, dir("plain")},
+		"/buckets/bkt/dir":   {file("f", mtime, 1)},
+		"/buckets/bkt/plain": {file("g", mtime, 1)},
+	}}
+	var paths []string
+	require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{"dir/f", "dir/", "plain/g"}, paths)
+}
+
+func TestFilerListFunc_ListsObjectsWithKeysUnderThem(t *testing.T) {
+	// The object "a" moves onto the directory entry "a" once "a/b" is written.
+	mtime := time.Now().Add(-7 * 24 * time.Hour)
+	holder := dir("a")
+	holder.Attributes.Mtime = mtime.Add(-time.Hour).Unix()
+	holder.Extended = map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+	version := file("v_1", mtime, 1)
+	version.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")}
+	for _, tc := range []struct {
+		name string
+		top  []*filer_pb.Entry
+		want []string
+	}{
+		{"on its own", []*filer_pb.Entry{holder}, []string{"a/b@", "a@"}},
+		{"with a newer version", []*filer_pb.Entry{holder, dir("a" + s3_constants.VersionsFolder)}, []string{"a@1", "a@null", "a/b@"}},
+	} {
+		client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+			"/buckets/bkt":            tc.top,
+			"/buckets/bkt/a":          {file("b", mtime, 1)},
+			"/buckets/bkt/a.versions": {version},
+		}}
+		var got []string
+		require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+			got = append(got, e.Path+"@"+e.VersionID)
+			return nil
+		}))
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+}
+
 func TestFilerListFunc_MPUInitEmitsWithDestKey(t *testing.T) {
 	// .uploads/<id>/ with ExtMultipartObjectKey is the MPU init record.
 	// One Entry per init, IsMPUInit=true, DestKey = the user's path.

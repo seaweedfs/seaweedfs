@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -33,6 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // compactionFiler keeps a filer's entries and a volume server's blobs in memory,
@@ -489,6 +492,263 @@ func TestCompactionKeepsKeylessAndValuelessMessages(t *testing.T) {
 	want := []string{"0::keyless", "1:tombstone:", "2:json:" + string(jsonString), "4:k4:value-4"}
 	if !slices.Equal(got, want) {
 		t.Errorf("read %q, want %q", got, want)
+	}
+}
+
+// compactNames compacts the test partition of a topic of records with a name, after storing bytes
+// as the data of the messages from offset on, keyed k<offset>.
+func compactNames(t *testing.T, client listingFilerClient) error {
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: schema.TypeString}}}
+	recordType = schema.NewRecordTypeBuilder(recordType).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	return compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, recordType, &operation.StoragePreference{})
+}
+
+func (f *compactionFiler) putMessages(t *testing.T, offset int64, data ...[]byte) {
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).Add(time.Duration(offset) * time.Second)
+	var entries []*filer_pb.LogEntry
+	for i, value := range data {
+		entries = append(entries, &filer_pb.LogEntry{TsNs: start.UnixNano() + int64(i), Key: fmt.Appendf(nil, "k%d", offset+int64(i)), Data: value, Offset: offset + int64(i)})
+	}
+	f.putLogEntries(t, start, entries...)
+}
+
+func nameRecord(t *testing.T, name string) []byte {
+	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"name": {Kind: &schema_pb.Value_StringValue{StringValue: name}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A message parquet would lose, bytes that are not a record of the topic or a deletion, ends the
+// compaction there: its file and the later ones stay logs, where reads find them.
+func TestCompactionStopsAtWhatParquetWouldLose(t *testing.T) {
+	for name, message := range map[string][]byte{
+		"not a record":                  []byte("raw text"),
+		"parses as a record of another": {0x0a, 0x05, 0x0a, 0x03, 'b', 'o', 'b'}, // a field "bob"
+		"a deletion":                    nil,
+	} {
+		f, client := newCompactionFiler(t)
+		f.putTopicConf(t)
+		f.putMessages(t, 0, nameRecord(t, "a"), nameRecord(t, "b"))
+		f.putMessages(t, 2, message)
+		f.putMessages(t, 3, nameRecord(t, "c"))
+
+		for run := range 2 {
+			err := compactNames(t, client)
+			// the message names the file and the offset, and quotes no key
+			if err == nil || !strings.Contains(err.Error(), "offset 2") || strings.Contains(err.Error(), "k2") {
+				t.Fatalf("%s, run %d: %v, want the message at offset 2", name, run, err)
+			}
+			files := f.parquetFiles()
+			if len(files) != 1 {
+				t.Fatalf("%s, run %d: %d parquet files, want 1", name, run, len(files))
+			}
+			var sources []string
+			if err := json.Unmarshal(files[0].Extended[mq.ExtendedAttrSources], &sources); err != nil || len(sources) != 1 {
+				t.Errorf("%s, run %d: parquet made from %v (%v), want the file of offsets 0 and 1", name, run, sources, err)
+			}
+		}
+	}
+}
+
+// A partition that cannot be compacted does not stop the next one.
+func TestCompactionGoesOnPastAFailedPartition(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	partitionDir := topic.PartitionDir(compactionTopic, compactionPartition)
+	versionDir, version := path.Split(path.Dir(partitionDir))
+	f.entries[versionDir+version] = &filer_pb.Entry{Name: version, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	for _, name := range []string{"0000-1260", path.Base(partitionDir)} {
+		f.entries[versionDir+version+"/"+name] = &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	}
+	// the first partition holds a log file whose chunk is gone
+	f.putMessages(t, 0, nameRecord(t, "lost"))
+	for key, entry := range f.entries {
+		if path.Dir(key) == partitionDir {
+			delete(f.entries, key)
+			delete(f.blobs, "/"+entry.Chunks[0].FileId)
+			f.entries[versionDir+version+"/0000-1260/"+entry.Name] = entry
+		}
+	}
+	f.putMessages(t, 1, nameRecord(t, "e"))
+
+	recordType := schema.NewRecordTypeBuilder(&schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: schema.TypeString}}}).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	err := CompactTopicPartitions(client, compactionTopic, 0, recordType, &operation.StoragePreference{})
+	if err == nil || !strings.Contains(err.Error(), "0000-1260") {
+		t.Errorf("error %v, want the first partition's", err)
+	}
+	if files := f.parquetFiles(); len(files) != 1 {
+		t.Errorf("%d parquet files, want the second partition's", len(files))
+	}
+}
+
+// A record with a part parquet has no column for, or that it would give back otherwise, stays a log;
+// the copies of a key's fields, which the key column holds, do not
+func TestCompactionKeepsRecordsParquetCannotHold(t *testing.T) {
+	list := func(element *schema_pb.Type) *schema_pb.Type {
+		return &schema_pb.Type{Kind: &schema_pb.Type_ListType{ListType: &schema_pb.ListType{ElementType: element}}}
+	}
+	item := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "sku", Type: schema.TypeString}, {Name: "codes", Type: list(schema.TypeString)}}}
+	record := &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: item}}
+	fields := []*schema_pb.Field{
+		{Name: "name", Type: schema.TypeString}, {Name: "age", Type: schema.TypeInt32},
+		{Name: "tags", Type: list(schema.TypeString)}, {Name: "addr", Type: record}, {Name: "at", Type: schema.TypeTimestamp},
+	}
+
+	str := func(v string) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: v}}
+	}
+	rec := func(fields map[string]*schema_pb.Value) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{Fields: fields}}}
+	}
+	values := func(v ...*schema_pb.Value) *schema_pb.Value {
+		return &schema_pb.Value{Kind: &schema_pb.Value_ListValue{ListValue: &schema_pb.ListValue{Values: v}}}
+	}
+	id := &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: 5}}
+	other := &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: 7}}
+	// a field 99 this build does not know
+	unknown := func(m proto.Message) { m.ProtoReflect().SetUnknown(protoreflect.RawFields{0x98, 0x06, 0x01}) }
+	extraValue := str("a")
+	unknown(extraValue)
+	onlyUnknown := &schema_pb.Value{}
+	unknown(onlyUnknown)
+	stamp := &schema_pb.TimestampValue{TimestampMicros: 1, IsUtc: true}
+	unknown(stamp)
+	nested := rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c"))})
+	unknown(nested.GetRecordValue())
+	keyRecord, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"id": id}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// each case changes a record that sets every field: a nil value leaves the field out
+	for _, c := range []struct {
+		name    string
+		key     []byte
+		changes map[string]*schema_pb.Value
+		kept    bool
+	}{
+		{"declared fields", nil, nil, true},
+		{"a left out scalar", nil, map[string]*schema_pb.Value{"age": nil}, true},
+		{"a left out record", nil, map[string]*schema_pb.Value{"addr": nil}, false},
+		{"a left out list", nil, map[string]*schema_pb.Value{"tags": nil}, false},
+		{"a left out nested list", nil, map[string]*schema_pb.Value{"addr": rec(map[string]*schema_pb.Value{"sku": str("s")})}, false},
+		{"a null record", nil, map[string]*schema_pb.Value{"addr": {}}, false},
+		{"an empty list", nil, map[string]*schema_pb.Value{"tags": values()}, false},
+		{"a null list", nil, map[string]*schema_pb.Value{"tags": {}}, false},
+		{"a null in a list", nil, map[string]*schema_pb.Value{"tags": values(&schema_pb.Value{}, str("x"))}, false},
+		{"unknown bytes in a value", nil, map[string]*schema_pb.Value{"name": extraValue}, false},
+		{"a value of unknown bytes alone", nil, map[string]*schema_pb.Value{"age": onlyUnknown}, false},
+		{"a timestamp", nil, map[string]*schema_pb.Value{"at": {Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 1, IsUtc: true}}}}, true},
+		{"unknown bytes in a timestamp", nil, map[string]*schema_pb.Value{"at": {Kind: &schema_pb.Value_TimestampValue{TimestampValue: stamp}}}, false},
+		{"unknown bytes in a nested record", nil, map[string]*schema_pb.Value{"addr": nested}, false},
+		{"the key's fields", keyRecord, map[string]*schema_pb.Value{"key_id": id}, true},
+		{"a key_ field beside a framed key", []byte{0, 0, 0, 0, 1, 10}, map[string]*schema_pb.Value{"key_id": id}, false},
+		{"another field", nil, map[string]*schema_pb.Value{"extra": str("e")}, false},
+		{"a key_ field the key does not have", []byte("plain"), map[string]*schema_pb.Value{"key_id": id}, false},
+		{"a key_ field with another value than the key's", keyRecord, map[string]*schema_pb.Value{"key_id": other}, false},
+		{"text in an int column", nil, map[string]*schema_pb.Value{"age": str("abc")}, false},
+		{"another nested field", nil, map[string]*schema_pb.Value{"addr": rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c")), "extra": str("e")})}, false},
+		{"text for a record", nil, map[string]*schema_pb.Value{"addr": str("x")}, false},
+		{"text for a list", nil, map[string]*schema_pb.Value{"tags": str("x")}, false},
+		{"a list of records", nil, map[string]*schema_pb.Value{"items": values(nested)}, false},
+	} {
+		recordFields := map[string]*schema_pb.Value{"name": str("a"), "age": id, "tags": values(str("x")), "addr": rec(map[string]*schema_pb.Value{"sku": str("s"), "codes": values(str("c"))})}
+		recordType := &schema_pb.RecordType{Fields: slices.Clone(fields)}
+		for name, value := range c.changes {
+			if value == nil {
+				delete(recordFields, name)
+				continue
+			}
+			recordFields[name] = value
+		}
+		if _, found := c.changes["items"]; found {
+			recordType.Fields = append(recordType.Fields, &schema_pb.Field{Name: "items", Type: list(record)})
+		}
+		recordType = schema.NewRecordTypeBuilder(recordType).WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).RecordTypeEnd()
+		f, client := newCompactionFiler(t)
+		f.putTopicConf(t)
+		data, err := proto.Marshal(&schema_pb.RecordValue{Fields: recordFields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+		f.putLogEntries(t, start, &filer_pb.LogEntry{TsNs: start.UnixNano(), Key: c.key, Data: data})
+		err = compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, recordType, &operation.StoragePreference{})
+		if compacted := len(f.parquetFiles()) == 1; compacted != c.kept || (err == nil) != c.kept {
+			t.Errorf("%s: compacted %v, error %v, want compacted %v", c.name, compacted, err, c.kept)
+		}
+	}
+}
+
+// Files are compacted in offset order, so none above the one that ends the run is written first
+func TestCompactionStopsBeforeHigherOffsets(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	// the clock stepped back: the file of offset 1 is named before the file of offset 0
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogEntries(t, start, &filer_pb.LogEntry{TsNs: start.UnixNano(), Data: nameRecord(t, "b"), Offset: 1})
+	f.putLogEntries(t, start.Add(time.Second), &filer_pb.LogEntry{TsNs: start.UnixNano(), Key: []byte("k"), Offset: 0})
+	for _, entry := range f.entries {
+		entry.Attributes.FileSize = 100 << 20 // each file fills a group of its own
+	}
+	if err := compactNames(t, client); err == nil || !strings.Contains(err.Error(), "offset 0") {
+		t.Fatalf("%v, want the deletion at offset 0", err)
+	}
+	if files := f.parquetFiles(); len(files) != 0 {
+		t.Errorf("wrote %s, which holds offsets above the deletion", files[0].Name)
+	}
+}
+
+// putLegacyEntry stores a window flushed without offsets, named by its start second alone
+func (f *compactionFiler) putLegacyEntry(t *testing.T, at time.Time, entry *filer_pb.LogEntry) {
+	f.putLogEntries(t, at, entry)
+	dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
+	stored := f.entries[dir+topic.LogFileName(at, entry.Offset)]
+	delete(f.entries, dir+stored.Name)
+	stored.Name, stored.Extended = at.Format(topic.TIME_FORMAT), nil
+	f.entries[dir+stored.Name] = stored
+}
+
+// Offset order can compact a file named after a legacy file before it: a retry must still report the
+// legacy file that stopped the run
+func TestCompactionRetriesALegacyFileNamedBetweenOthers(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	start := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	later := start.Add(15 * time.Second).UnixNano()
+	// by name: offsets 10, the legacy file, offsets 0; by offset the last comes first
+	f.putLogEntries(t, start, &filer_pb.LogEntry{TsNs: later, Data: nameRecord(t, "c"), Offset: 10})
+	f.putLegacyEntry(t, start.Add(5*time.Second), &filer_pb.LogEntry{TsNs: later, Data: []byte("raw text"), Offset: 5})
+	f.putLogEntries(t, start.Add(15*time.Second), &filer_pb.LogEntry{TsNs: later, Data: nameRecord(t, "a"), Offset: 0})
+	for run := range 2 {
+		if err := compactNames(t, client); err == nil || !strings.Contains(err.Error(), start.Add(5*time.Second).Format(topic.TIME_FORMAT)+" ") {
+			t.Fatalf("run %d: %v, want the legacy file", run, err)
+		}
+	}
+}
+
+// A retried compaction reports the same legacy file again: what it wrote before the stop must not
+// pass for that file by the time of its newest row
+func TestCompactionRetriesAStoppedLegacyFile(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	// windows flushed without offsets, each named by its start second alone
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for i, data := range [][]byte{nameRecord(t, "a"), []byte("raw text")} {
+		at := start.Add(time.Duration(i) * 10 * time.Second)
+		f.putLegacyEntry(t, at, &filer_pb.LogEntry{TsNs: start.Add(20 * time.Second).UnixNano(), Data: data, Offset: int64(i)})
+	}
+	for run := range 2 {
+		if err := compactNames(t, client); err == nil || !strings.Contains(err.Error(), start.Add(10*time.Second).Format(topic.TIME_FORMAT)) {
+			t.Fatalf("run %d: %v, want the second file", run, err)
+		}
 	}
 }
 

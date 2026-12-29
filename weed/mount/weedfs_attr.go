@@ -281,7 +281,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	resized := false
 	defer func() {
 		if code != fuse.OK {
-			wfs.distrustKernelAttr(input.NodeId, began)
+			wfs.distrustKernelAttr(input.NodeId)
 		} else if resized {
 			wfs.noteKernelAttr(input.NodeId, &out.Attr)
 		}
@@ -358,6 +358,10 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// charge nothing; the growth is counted here or the quota never
 		// sees it. Matches Write and Fallocate.
 		wfs.AddUncommittedBytes(int64(grown))
+		if fh != nil {
+			cut.former = fh.former.Swap(nil)
+			fh.changedHere()
+		}
 	}
 
 	modeBefore := entry.GetAttributes().GetFileMode()
@@ -379,7 +383,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if includeSize {
 		// The flush or the save of the new size comes after the handle's
 		// locks: an open meanwhile serves it, and the kernel has the old one.
-		wfs.distrustKernelAttr(input.NodeId, began)
+		wfs.distrustKernelReply(input.NodeId, began)
 		resized = true
 	}
 
@@ -467,10 +471,7 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 		}
 	}
 	if size > oldFileSize && fh != nil {
-		fh.noteGrow()
-	}
-	if fh != nil {
-		fh.changedHere()
+		fh.noteGrow(size)
 	}
 	truncNow := time.Now()
 	entry.Attributes.Mtime = truncNow.Unix()

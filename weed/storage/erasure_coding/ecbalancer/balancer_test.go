@@ -1,6 +1,7 @@
 package ecbalancer
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -414,7 +415,7 @@ func TestGlobalImbalanceMovesFromFullToEmpty(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 30)
 	n2.AddShards(300, "col1", 0, allBits(2))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected global balance moves")
 	}
@@ -434,7 +435,7 @@ func TestGlobalImbalanceHeterogeneousCapacity(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 2)
 	n2.AddShards(200, "col1", 0, allBits(3))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected moves from high-util node2 to low-util node1")
 	}
@@ -458,7 +459,7 @@ func TestGlobalImbalanceSkipsFullNodes(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 0) // full, cannot receive
 	n2.AddShards(200, "col1", 0, allBits(2))
 
-	if moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true); len(moves) != 0 {
+	if moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true); len(moves) != 0 {
 		t.Fatalf("expected 0 moves (node2 full), got %d", len(moves))
 	}
 }
@@ -561,7 +562,7 @@ func TestGlobalPrefersVolumeAbsentFromDestination(t *testing.T) {
 	n2 := topo.AddNode("node2", "dc1", "dc1:rack1", 3)
 	n2.AddShards(100, "col1", 0, bits(2))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected a global move from the full node")
 	}
@@ -858,7 +859,7 @@ func TestGlobalDoesNotConcentrateVolumeAcrossMachines(t *testing.T) {
 
 	data := map[volKey]int{{collection: "col1", vid: 100}: 2}
 	parity := map[volKey]int{{collection: "col1", vid: 100}: 2}
-	for _, m := range detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, data, parity, 0, true) {
+	for _, m := range detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, data, parity, nil, 0, true) {
 		if m.source.host != m.target.host {
 			t.Errorf("cross-machine global move %d.%d from %s to %s concentrates the volume on a machine",
 				m.volumeID, m.shardID, m.source.host, m.target.host)
@@ -918,7 +919,7 @@ func TestGlobalPrefersVolumeAbsentFromDestinationMachine(t *testing.T) {
 	n3 := topo.AddNode("n3", "dc1", "dc1:rack1", 5)
 	n3.SetHost("boxB") // empty destination node, but its machine holds vol100
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, 0, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.01, nil, nil, nil, 0, true)
 	if len(moves) == 0 {
 		t.Fatal("expected a global move from the full node")
 	}
@@ -1016,7 +1017,7 @@ func TestGlobalDrainsToSameMachineWhenOtherMachinesAreBlocked(t *testing.T) {
 		data[volKey{"col1", vid}], parity[volKey{"col1", vid}] = 2, 1
 	}
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 10, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 10, true)
 	if len(moves) == 0 {
 		t.Fatal("no global moves: the fullest server never drained")
 	}
@@ -1055,13 +1056,112 @@ func TestGlobalTriesTargetsByFullnessAfterTheMove(t *testing.T) {
 		data[volKey{"col1", vid}], parity[volKey{"col1", vid}] = 2, 1
 	}
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 10, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 10, true)
 	if len(moves) == 0 {
 		t.Fatal("no global moves: the one-slot server stopped the search")
 	}
 	for _, m := range moves {
 		if m.source != src || m.target != big {
 			t.Errorf("move %d.%d %s -> %s, want src -> big", m.volumeID, m.shardID, m.source.id, m.target.id)
+		}
+	}
+}
+
+// TestPlanGlobalPhaseKeepsARequestedLimit: draining a nearly full node must not
+// take another past the requested SameRackCount. Where the limit cannot be met,
+// the surplus is still spread.
+func TestPlanGlobalPhaseKeepsARequestedLimit(t *testing.T) {
+	cases := []struct {
+		name         string
+		limit        int
+		nodesPerHost int
+		held         [][]int // the shards of each node at the start
+		free         []int
+		maxPerNode   int
+	}{
+		{name: "002, two servers per host", limit: 2, nodesPerHost: 2, maxPerNode: 2,
+			held: [][]int{{0, 1}, {2, 10}, {3, 11}, {4}, {5, 12}, {6}, {7, 13}, {8, 9}},
+			free: []int{1, 100, 1000, 100, 100, 100, 100, 100}},
+		{name: "005, three servers", limit: 5, nodesPerHost: 1, maxPerNode: 5,
+			held: [][]int{{0, 1, 2, 10, 11}, {3, 4, 5, 12, 13}, {6, 7, 8, 9}},
+			free: []int{1, 1000, 100}},
+		{name: "002 on 4 servers cannot be met", limit: 2, nodesPerHost: 1, maxPerNode: 4,
+			held: [][]int{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, nil, nil, nil},
+			free: []int{86, 100, 100, 100}}, // every node has 100 slots
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := NewTopology()
+			var nodes []*Node
+			for i, held := range tc.held {
+				n := addCapNode(topo, fmt.Sprintf("n%d", i), "dc1:rack1", tc.free[i]+len(held))
+				n.SetHost(fmt.Sprintf("h%d", i/tc.nodesPerHost))
+				putShards(n, held...)
+				nodes = append(nodes, n)
+			}
+
+			opts := Options{ReplicaPlacement: &super_block.ReplicaPlacement{SameRackCount: tc.limit}, Ratio: ratio(10, 4), GlobalUtilizationBased: true}
+			Plan(topo, opts)
+
+			sum := 0
+			for _, n := range nodes {
+				count := volumeShardCount(n, capTestVk)
+				sum += count
+				if count > tc.maxPerNode {
+					t.Errorf("node %s holds %d shards, want at most %d", n.id, count, tc.maxPerNode)
+				}
+			}
+			if sum != erasure_coding.TotalShardsCount {
+				t.Errorf("%d shards placed, want %d", sum, erasure_coding.TotalShardsCount)
+			}
+			if first := volumeShardCount(nodes[0], capTestVk); first >= len(tc.held[0]) {
+				t.Errorf("the fullest node kept %d shards, want it drained", first)
+			}
+		})
+	}
+}
+
+// TestPlanMeetsARequestedPlacement: one Plan brings a volume within the limits
+// of a requested placement whenever the nodes can hold it that way, from all
+// shards on one node, as ec.encode generates them.
+func TestPlanMeetsARequestedPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		sameRackCount, diffRackCount int
+		nodesPerRack                 []int
+	}{
+		{sameRackCount: 4, nodesPerRack: []int{2, 2, 1}},
+		{sameRackCount: 2, nodesPerRack: []int{5, 2, 2}},
+		{sameRackCount: 1, diffRackCount: 4, nodesPerRack: []int{1, 4, 4, 3, 2}},
+		{sameRackCount: 2, diffRackCount: 4, nodesPerRack: []int{2, 1, 3, 4}},
+		{diffRackCount: 4, nodesPerRack: []int{1, 1, 1, 1}},
+	} {
+		total := 0
+		for _, count := range tc.nodesPerRack {
+			total += count
+		}
+		for source := range total {
+			topo := NewTopology()
+			var nodes []*Node
+			for r, count := range tc.nodesPerRack {
+				for i := range count {
+					nodes = append(nodes, addCapNode(topo, fmt.Sprintf("n%d-%d", r, i), fmt.Sprintf("dc1:rack%d", r), 100))
+				}
+			}
+			putShards(nodes[source], 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+
+			rp := &super_block.ReplicaPlacement{SameRackCount: tc.sameRackCount, DiffRackCount: tc.diffRackCount}
+			opts := Options{ReplicaPlacement: rp, Ratio: ratio(10, 4), GlobalUtilizationBased: true}
+			Plan(topo, opts)
+			for _, n := range nodes {
+				if count := volumeShardCount(n, capTestVk); tc.sameRackCount > 0 && count > tc.sameRackCount {
+					t.Errorf("%s on racks of %v: node %s holds %d shards", rp, tc.nodesPerRack, n.id, count)
+				}
+			}
+			for rk, count := range shardTotalsPerRack(topo) {
+				if tc.diffRackCount > 0 && count > tc.diffRackCount {
+					t.Errorf("%s on racks of %v: %s holds %d shards", rp, tc.nodesPerRack, rk, count)
+				}
+			}
 		}
 	}
 }
@@ -1079,7 +1179,7 @@ func TestGlobalMoveFreesTheSourceDisk(t *testing.T) {
 		data[volKey{"col1", vid}], parity[volKey{"col1", vid}] = 2, 1
 	}
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 1, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 1, true)
 	if len(moves) != 1 {
 		t.Fatalf("got %d moves, want 1", len(moves))
 	}
@@ -1103,7 +1203,7 @@ func TestGlobalSameMachineMoveSkipsASiblingHoldingTheVolume(t *testing.T) {
 	}
 	a2.AddShards(1, "col1", 0, bits(1))
 
-	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, 10, true)
+	moves := detectGlobalImbalance(topo.nodes, buildRacks(topo.nodes), "", 0.2, data, parity, nil, 10, true)
 	if len(moves) == 0 {
 		t.Fatal("no global moves")
 	}
@@ -1111,5 +1211,77 @@ func TestGlobalSameMachineMoveSkipsASiblingHoldingTheVolume(t *testing.T) {
 		if m.volumeID == 1 {
 			t.Errorf("moved shard 1.%d %s -> %s onto a server holding the volume", m.shardID, m.source.id, m.target.id)
 		}
+	}
+}
+
+// TestPlanSettles: volumes start on one server each, as ec.encode generates
+// them. After one Plan another has nothing left to move: the global phase leaves
+// the spread of data and parity shards as the within-rack phase wants it.
+func TestPlanSettles(t *testing.T) {
+	for _, racks := range [][]int{{6}, {10}, {5, 5}, {4, 4, 4}} {
+		for _, slots := range [][]int{{5000}, {3000, 6000, 12000}} {
+			topo := NewTopology()
+			var nodes []*Node
+			for r, servers := range racks {
+				for i := range servers {
+					free := slots[len(nodes)%len(slots)]
+					n := topo.AddNode(fmt.Sprintf("n%d-%02d", r, i), "dc1", fmt.Sprintf("dc1:rack%d", r), free)
+					n.AddDisk(0, "", free, 0)
+					nodes = append(nodes, n)
+				}
+			}
+			for vid := range 100 {
+				n := nodes[vid*7%len(nodes)]
+				n.AddShards(uint32(vid), "c1", 0, allBits(erasure_coding.TotalShardsCount))
+				n.freeSlots -= erasure_coding.TotalShardsCount
+				n.disks[0].freeSlots -= erasure_coding.TotalShardsCount
+				n.disks[0].shardCount += erasure_coding.TotalShardsCount
+			}
+			opts := Options{GlobalUtilizationBased: true}
+			first := Plan(topo, opts)
+			if again := Plan(topo, opts); len(first) == 0 || len(again) != 0 {
+				t.Errorf("racks of %v servers with %v slots: %d moves, then %d more", racks, slots, len(first), len(again))
+			}
+		}
+	}
+}
+
+// TestGlobalRelievesAFullNodeOnASharedMachine: the within-rack phase spreads the
+// sum of the shards over machines with several nodes, so there the global phase
+// may move any shard. a1 is full, the others are half full.
+func TestGlobalRelievesAFullNodeOnASharedMachine(t *testing.T) {
+	topo := NewTopology()
+	var nodes []*Node
+	for _, n := range []struct {
+		id, host string
+		slots    int
+		shards   []int
+	}{
+		{"a1", "a", 14, []int{0}},
+		{"a2", "a", 84, []int{1, 2, 10}},
+		{"b", "b", 84, []int{3, 11, 12}},
+		{"c", "c", 84, []int{4, 5, 13}},
+		{"d", "d", 112, []int{6, 7, 8, 9}},
+	} {
+		free := n.slots - 14*len(n.shards)
+		node := topo.AddNode(n.id, "dc1", "dc1:rack1", free)
+		node.SetHost(n.host)
+		node.AddDisk(0, "", free, 14*len(n.shards))
+		for vid := range 14 {
+			node.AddShards(uint32(vid), "c1", 0, bits(n.shards...))
+		}
+		nodes = append(nodes, node)
+	}
+	opts := Options{GlobalUtilizationBased: true}
+	Plan(topo, opts)
+	held := 0
+	for _, info := range nodes[0].shards {
+		held += info.shardBits.Count()
+	}
+	if held > 8 {
+		t.Errorf("a1 still has %d of 14 shards", held)
+	}
+	if again := Plan(topo, opts); len(again) != 0 {
+		t.Errorf("a second Plan has %d moves", len(again))
 	}
 }

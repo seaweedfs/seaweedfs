@@ -246,7 +246,7 @@ type FilerServer struct {
 
 	// subscriptionsStopped is cancelled by StopSubscriptions when the filer
 	// starts shutting down; every metadata subscription derives its context
-	// from it as well as from its stream.
+	// from it as well as from its stream, and mounts' write streams end with it.
 	subscriptionsStopped context.Context
 	stopSubscriptions    context.CancelFunc
 	// posixLockReadyAt is the unix-nanos when this filer began serving POSIX

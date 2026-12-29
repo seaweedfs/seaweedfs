@@ -30,7 +30,13 @@ echo changed >> big1
 git stash -q
 git stash pop -q
 git commit -q -a -m "from the stash"
-git push -q origin main topic
+# Linux 7 stamps files anew as an NFS 4.2 client returns their delegations, on any file system.
+again() { case $PWD in *nfs4.2*) sleep 5; git push -q origin main topic ;; *) false ;; esac; }
+git push -q origin main topic || again || {
+	cd ../origin
+	for f in $(git diff-files --name-only | head -4); do git ls-files --debug "$f"; stat "$f"; done
+	exit 1
+}
 git gc -q --prune=now
 git repack -q -a -d -f
 git worktree remove ../worktree

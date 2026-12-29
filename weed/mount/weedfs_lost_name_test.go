@@ -1273,3 +1273,21 @@ func TestLostNamesAreForgotten(t *testing.T) {
 		t.Fatal("/c is still the file's")
 	}
 }
+
+// A truncate undone because the file lost its name leaves the handle with what
+// the kernel may still read of the longer file.
+func TestFormerContentAfterAnUndoneTruncate(t *testing.T) {
+	r := newLostNameRun(t)
+	fh := r.wfs.GetHandle(r.open(1, syscall.O_RDWR, fuse.OK))
+	former := &formerContent{size: 300000}
+	fh.former.Store(former)
+	fh.kernelSize.Store(former.size + 1)
+	r.renameOnFiler("tmp", "final", 77)
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: r.header(1), Valid: fuse.FATTR_SIZE}}
+	if code := r.wfs.setAttr(make(chan struct{}), in, &fuse.AttrOut{}, "/tmp"); code != nameLost {
+		t.Fatalf("truncate of a name the file lost: %v", code)
+	}
+	if got, told := fh.former.Load(), fh.kernelSize.Load(); got != former || told != kernelSizeUnsure {
+		t.Fatalf("former content %p, kernel size %d, want %p, %d", got, told, former, kernelSizeUnsure)
+	}
+}

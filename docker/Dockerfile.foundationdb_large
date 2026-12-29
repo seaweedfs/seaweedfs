@@ -67,7 +67,7 @@ RUN set -euo pipefail && \
     cd weed \
   && COMMIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown") \
   && export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=${COMMIT_SHA}" \
-  && go install -tags "5BytesOffset foundationdb" -ldflags "${LDFLAGS}"
+  && go install -trimpath -tags "5BytesOffset foundationdb" -ldflags "${LDFLAGS}"
 
 
 FROM debian:bookworm-slim AS final

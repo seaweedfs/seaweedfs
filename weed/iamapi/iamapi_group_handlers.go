@@ -376,6 +376,9 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
+	if iamErr := iama.checkInlinePolicy(policyDocument); iamErr != nil {
+		return resp, iamErr
+	}
 
 	// Find group and get its members for action recomputation
 	var targetGroup *iam_pb.Group

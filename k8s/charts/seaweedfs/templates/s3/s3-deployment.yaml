@@ -174,10 +174,8 @@ spec:
               -preStopSeconds={{ $preStopSeconds }} \
               {{- end }}
               -filer={{ include "seaweedfs.componentName" (list . "filer-client") }}.{{ include "seaweedfs.namespace" . }}:{{ .Values.filer.port }} \
-              {{- if .Values.s3.icebergPort }}
-              -port.iceberg={{ .Values.s3.icebergPort }} \
-              {{- end }}
-              {{- /* rendered even when 0: an if would drop the flag and weed would serve its default */}}
+              {{- /* both rendered even when 0: an if would drop the flag and weed would serve its default */}}
+              -port.iceberg={{ .Values.s3.icebergPort | default 0 }} \
               -port.lance={{ .Values.s3.lancePort | default 0 }} \
               {{- with (include "seaweedfs.mqBroker" (list . "s3") | fromJson).args }}
               {{ . }} \

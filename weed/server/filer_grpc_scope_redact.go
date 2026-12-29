@@ -127,6 +127,15 @@ func scopeRedactUpdateResponse(resp *filer_pb.UpdateEntryResponse) *filer_pb.Upd
 	return out
 }
 
+func scopeRedactAppendResponse(resp *filer_pb.AppendToEntryResponse) *filer_pb.AppendToEntryResponse {
+	if resp == nil || !scopeEntryNeedsRedaction(resp.GetEntry()) {
+		return resp
+	}
+	out := proto.Clone(resp).(*filer_pb.AppendToEntryResponse)
+	redactScopeEntry(out.GetEntry())
+	return out
+}
+
 func scopeRedactDeleteResponse(resp *filer_pb.DeleteEntryResponse) *filer_pb.DeleteEntryResponse {
 	if resp == nil || !scopeMetadataNeedsRedaction(resp.GetMetadataEvent()) {
 		return resp
@@ -193,6 +202,8 @@ func scopeRedactResponse(resp any) any {
 		return scopeRedactCreateResponse(out)
 	case *filer_pb.UpdateEntryResponse:
 		return scopeRedactUpdateResponse(out)
+	case *filer_pb.AppendToEntryResponse:
+		return scopeRedactAppendResponse(out)
 	case *filer_pb.DeleteEntryResponse:
 		return scopeRedactDeleteResponse(out)
 	case *filer_pb.StreamRenameEntryResponse:

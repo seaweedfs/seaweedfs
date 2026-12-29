@@ -205,18 +205,28 @@ func (wfs *WFS) invalidateOpenMtimeCache(inode uint64) {
 	wfs.openMtimeMu.Lock()
 	delete(wfs.openMtimeCache, inode)
 	if record := wfs.kernelAttrRecordOf(inode); record != nil {
-		record.unknown = true
+		record.unknown, record.failed = true, false
 	}
 	wfs.openMtimeMu.Unlock()
 }
 
 // distrustKernelAttr marks the record of a node id unknown: the kernel may
-// hold other attributes than the replies recorded for it carried, as a request
-// that began then has failed.
-func (wfs *WFS) distrustKernelAttr(inode uint64, began time.Time) {
+// hold other attributes than the replies recorded for it carried.
+func (wfs *WFS) distrustKernelAttr(inode uint64) {
 	wfs.openMtimeMu.Lock()
 	if record := wfs.kernelAttrRecordOf(inode); record != nil {
 		record.unknown = true
+	}
+	wfs.openMtimeMu.Unlock()
+}
+
+// distrustKernelReply is distrustKernelAttr for a request that began then,
+// recorded its reply, and has failed or still can.
+func (wfs *WFS) distrustKernelReply(inode uint64, began time.Time) {
+	wfs.openMtimeMu.Lock()
+	if record := wfs.kernelAttrRecordOf(inode); record != nil {
+		record.unknown = true
+		record.failed = record.failed || !record.at.Before(began)
 	}
 	wfs.openMtimeMu.Unlock()
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
@@ -234,11 +244,15 @@ func (wfs *WFS) takeKernelSize(fh *FileHandle) {
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
 	record := wfs.kernelAttrRecordOf(fh.inode)
-	if record == nil || record.unknown {
+	if record == nil {
+		return
+	}
+	fh.kernelSizeReply = record.reply
+	if record.unknown && !record.failed {
 		return
 	}
 	size := int64(record.size) + 1
-	if record.mixed {
+	if record.mixed || record.failed {
 		size = kernelSizeUnsure
 	}
 	fh.kernelSizeSince.Store(record.at)
@@ -295,6 +309,8 @@ type kernelAttrRecord struct {
 	// its way (not with lateAttrReplies). The kernel may hold its attributes
 	// all the same, so an open refreshes; a reply starts over.
 	unknown bool
+	// failed: the last reply did, so the kernel may go by the one before.
+	failed bool
 	// lateAt is when the last reply was sent that a notify was meant to retire
 	// and need not have (lateAttrReplies). While the kernel may trust it, an
 	// open sends the notify again, whatever was replied since.
@@ -352,11 +368,11 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 		fh.formerEnd.mu.Lock()
 		defer fh.formerEnd.mu.Unlock()
 		out.Size = fh.formerEnd.told(out.Size)
-		if told := int64(out.Size) + 1; fh.kernelSize.Load() != told {
-			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
-			fh.kernelSize.Store(told)
-		}
 	}
+	// After the record is written and unlocked: a handle that is being made takes
+	// the size from there, or is found.
+	var reply uint64
+	defer func() { wfs.noteKernelSize(inode, out.Size, reply) }()
 	sent := kernelAttr{size: out.Size, mtime: out.Mtime, mtimensec: out.Mtimensec}
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
@@ -364,17 +380,35 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	// times the records carry.
 	now := wfs.kernelAttrClock()
 	wfs.kernelAttrReplies++
+	reply = wfs.kernelAttrReplies
 	if element, found := wfs.kernelAttrs[inode]; found {
 		// A reply the kernel stopped trusting, or one before a change through
 		// this mount, does not make the record of a differing one mixed.
 		record := element.Value.(*kernelAttrRecord)
 		mixed := !record.unknown && wfs.kernelAttrTrusted(record.at, now) && (record.mixed || record.kernelAttr != sent)
-		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed, lateAt: record.lateAt}
+		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: reply, mixed: mixed, lateAt: record.lateAt}
 		wfs.kernelAttrOrder.MoveToBack(element)
 		return
 	}
 	wfs.makeKernelAttrRoom(now)
-	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies})
+	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: reply})
+}
+
+// noteKernelSize has the open handle of a file go by the size of an attribute
+// reply, unless it has taken that reply or a later one into account.
+func (wfs *WFS) noteKernelSize(inode, size, reply uint64) {
+	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+		wfs.openMtimeMu.Lock()
+		defer wfs.openMtimeMu.Unlock()
+		if fh.kernelSizeReply >= reply {
+			return
+		}
+		fh.kernelSizeReply = reply
+		if told := int64(size) + 1; fh.kernelSize.Load() != told {
+			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
+			fh.kernelSize.Store(told)
+		}
+	}
 }
 
 // makeKernelAttrRoom frees a slot of a full kernelAttrs, under openMtimeMu:
@@ -538,6 +572,33 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 		}
 	}
 	wfs.ReleaseHandle(FileHandleId(in.Fh))
+}
+
+// dropUnstoredCreate takes a file out of the metadata cache whose create no
+// filer has stored, when the last close could not store it either. A cached
+// directory would go on answering with that entry, and every later open took
+// it for the filer's: its flush, a change of an entry the filer does not have,
+// was refused, however well the filer was by then. From here on the name is
+// free, and an open with O_CREAT creates the file.
+func (wfs *WFS) dropUnstoredCreate(fh *FileHandle) {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("dropUnstoredCreate", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if !fh.unpublishedCreate() || fh.isDeleted {
+		return
+	}
+	path := fh.FullPath()
+	if wfs.metaCache.DropUnstored(context.Background(), path, fh.inode) {
+		glog.V(0).Infof("%s was never stored, no longer listing it", path)
+	}
+	dir, _ := path.DirAndName()
+	if len(fh.markSince(nil).sends) > 0 {
+		// The filer may have stored the file, and sends this mount no event of
+		// its own create: the listing is read again.
+		wfs.metaCache.DropListing(util.FullPath(dir))
+	}
+	// The kernel's listing can name the file as well. Not waited for, as in
+	// invalidateKernelEntrySoon.
+	go wfs.invalidateKernelDirListing(util.FullPath(dir))
 }
 
 // encryptedOpenFlags decides an open of an S3-encrypted file. Reading needs

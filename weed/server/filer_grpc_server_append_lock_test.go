@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -107,6 +108,43 @@ func takeAppendLock(fs *FilerServer, expiresIn time.Duration) {
 	fs.filer.Dlm.InsertLock(appendLockTestPath, time.Now().Add(expiresIn).UnixNano(), "other-token", "", "other-filer", 1<<30, 1)
 }
 
+// requireAppendAgain wants an error on which the caller sends the append again,
+// and does not take the connection for broken.
+func requireAppendAgain(t *testing.T, err error, reason string) {
+	t.Helper()
+	require.ErrorContains(t, err, reason)
+	require.True(t, filer_pb.IsLockUnsettled(err), "%v", err)
+}
+
+// The filer that grants the lock is gone but still on the ring, as until the
+// masters notice the loss of its host.
+func TestAppendToEntryWithoutItsLockMaySendAgain(t *testing.T) {
+	t.Parallel()
+	fs, store := newAppendLockServer(t)
+	close(store.release)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	gone := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, lis.Close())
+	withRing(fs, fs.option.Host, fs.option.Host, gone)
+
+	var path util.FullPath
+	for i := 0; path == ""; i++ {
+		p := util.FullPath(fmt.Sprintf("/data/app%d.log", i))
+		if fs.filer.Dlm.LockRing.GetPrimary(string(p)) == gone && !fs.appendsAtOwner(p) {
+			path = p
+		}
+	}
+	dir, name := path.DirAndName()
+	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
+		Directory: dir,
+		EntryName: name,
+		Chunks:    []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}},
+	})
+	requireAppendAgain(t, err, "failed to acquire lock")
+	require.NotContains(t, store.entries, string(path))
+}
+
 // An append whose lock renewal finds another owner must not commit.
 func TestAppendToEntryAbortsAfterLosingLock(t *testing.T) {
 	t.Parallel()
@@ -118,7 +156,7 @@ func TestAppendToEntryAbortsAfterLosingLock(t *testing.T) {
 	time.Sleep(5 * time.Second) // past the first renewal and its retry pause
 	close(store.release)
 
-	require.ErrorContains(t, <-done, "lost distributed lock")
+	requireAppendAgain(t, <-done, "lost distributed lock")
 	require.NotContains(t, store.entries, appendLockTestPath)
 }
 
@@ -134,6 +172,6 @@ func TestAppendToEntryAbortsAfterRetakingLock(t *testing.T) {
 	time.Sleep(8 * time.Second) // the first renewal fails, the second takes the lock again
 	close(store.release)
 
-	require.ErrorContains(t, <-done, "lost distributed lock")
+	requireAppendAgain(t, <-done, "lost distributed lock")
 	require.NotContains(t, store.entries, appendLockTestPath)
 }

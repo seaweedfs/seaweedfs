@@ -206,12 +206,13 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		apart time.Duration
-		fails bool
+		fails string // before or after the open
 		want  int64
 	}{
-		{"one that came alone", time.Minute, false, is + 1},
-		{"one that fails", time.Minute, true, kernelSizeUnsure},
-		{"two at a time", 0, false, kernelSizeUnsure},
+		{"one that came alone", time.Minute, "", is + 1},
+		{"one that fails", time.Minute, "after", kernelSizeUnsure},
+		{"one that has failed", time.Minute, "before", kernelSizeUnsure},
+		{"two at a time", 0, "", kernelSizeUnsure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFormerTest(t, 'a', was)
@@ -222,9 +223,12 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 			f.advance(tc.apart)
 			began := f.wfs.kernelAttrClock()
 			reply(is)
+			if tc.fails == "before" {
+				f.wfs.distrustKernelReply(f.inode, began)
+			}
 			f.openFile()
-			if tc.fails {
-				f.wfs.distrustKernelAttr(f.inode, began)
+			if tc.fails == "after" {
+				f.wfs.distrustKernelReply(f.inode, began)
 			}
 			if told := f.wfs.GetHandle(FileHandleId(f.fh)).kernelSize.Load(); told != tc.want {
 				t.Fatalf("the handle takes the kernel's size for %d, want %d", told, tc.want)
@@ -241,6 +245,35 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Two replies can still be on their way to the handle when an open finds the
+// record of both. Neither makes the size sure again, and the next one does.
+func TestAttrRepliesOvertakenByAnOpen(t *testing.T) {
+	const was, is = 300000, 100000
+	f := newFormerTest(t, 'a', was)
+	f.wfs.ReleaseHandle(FileHandleId(f.fh))
+	reply := func(size uint64) uint64 {
+		f.wfs.noteKernelAttr(f.inode, &fuse.Attr{Mode: syscall.S_IFREG, Size: size})
+		return f.wfs.kernelAttrReplies
+	}
+	first, second := reply(was), reply(is)
+	f.openFile()
+	told := func(what string, want int64) {
+		t.Helper()
+		if got := f.wfs.GetHandle(FileHandleId(f.fh)).kernelSize.Load(); got != want {
+			t.Fatalf("%s: the handle takes the kernel's size for %d, want %d", what, got, want)
+		}
+	}
+	told("opened", kernelSizeUnsure)
+	f.wfs.noteKernelSize(f.inode, is, second)
+	told("the second reply", kernelSizeUnsure)
+	f.wfs.noteKernelSize(f.inode, was, first)
+	told("the first reply", kernelSizeUnsure)
+	third := reply(is)
+	told("a later reply", is+1)
+	f.wfs.noteKernelSize(f.inode, was, third-1)
+	told("one from before that", is+1)
 }
 
 // A file can grow and be made shorter again before the kernel hears of the one
@@ -265,6 +298,28 @@ func TestReadOfAFileMadeShorterAndWrittenHere(t *testing.T) {
 		t.Fatalf("Write: %d bytes, %v", n, status)
 	}
 	f.read("the page written", page, page, 0, append(mine, bytes.Repeat([]byte{'b'}, is-page-len(mine))...), fuse.OK)
+}
+
+// So is a file the filer copied over it, or one created in its place.
+func TestReadOfAFileMadeShorterAndReplacedHere(t *testing.T) {
+	const page, is = 4096, 5000
+	for name, replace := range map[string]func(*formerTest, *FileHandle, *filer_pb.Entry){
+		"copy": func(f *formerTest, fh *FileHandle, entry *filer_pb.Entry) {
+			f.wfs.applyServerSideWholeFileCopyResult(fh, fh, "/dir/file", entry, entryVersion{}, is)
+		},
+		"create": func(f *formerTest, fh *FileHandle, entry *filer_pb.Entry) {
+			if !f.wfs.installOverHandle(fh, "/dir/file", false, entry, false) {
+				f.t.Fatal("the handle was not taken over")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFormerTest(t, 'a', 300000)
+			f.replace('b', 0)
+			replace(f, f.wfs.GetHandle(FileHandleId(f.fh)), formerTestEntry('m', is, f.mtime+1))
+			f.read("the page of the end", page, page, 0, bytes.Repeat([]byte{'m'}, is-page), fuse.OK)
+		})
+	}
 }
 
 // A truncate that fails leaves the file as it is, for the kernel too.
@@ -296,7 +351,7 @@ func TestReadOfAFileMadeShorterAfterAFailedAttrReply(t *testing.T) {
 	f.replace('b', is)
 	began := time.Now()
 	f.getAttr()
-	f.wfs.distrustKernelAttr(f.inode, began)
+	f.wfs.distrustKernelReply(f.inode, began)
 	f.read("the page of the end", is/page*page, page, 0, nil, stale)
 	f.read("up to the page of the end", 65536, 102400-65536, 0, nil, stale)
 	f.read("before the end", 65536, page, 0, b[:page], fuse.OK)
@@ -330,6 +385,20 @@ func TestReadOfAFileMadeShorterAfterAFailedChange(t *testing.T) {
 	f.getAttr()
 	fail()
 	f.read("the page of the end once the kernel knows", is/page*page, page, 0, b[:is%page], fuse.OK)
+
+	// The kernel gets the new size while the change is on its way to fail.
+	f.replace('c', is-1)
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: f.inode}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: f.fh, Size: was}}
+	lock := f.wfs.fhLockTable.AcquireLock("test", FileHandleId(f.fh), util.ExclusiveLock)
+	done := make(chan fuse.Status)
+	go func() { done <- f.wfs.SetAttr(nil, in, &fuse.AttrOut{}) }()
+	waitForHandleLockWaiter(t, "setAttr")
+	f.wfs.noteKernelAttr(f.inode, &fuse.Attr{Mode: syscall.S_IFREG, Size: is - 1})
+	f.wfs.fhLockTable.ReleaseLock(FileHandleId(f.fh), lock)
+	if status := <-done; status == fuse.OK {
+		t.Fatal("the file grew over the quota")
+	}
+	f.read("the page of the end the kernel heard of meanwhile", is/page*page, page, 0, bytes.Repeat([]byte{'c'}, is%page-1), fuse.OK)
 }
 
 // The kernel can be more than one change behind: a read for a file longer than

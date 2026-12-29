@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -51,6 +52,7 @@ type LockClient struct {
 	ring        *lock_manager.HashRing
 	ringServers []pb.ServerAddress
 	ringVersion int64
+	dropped     map[string]bool // http addresses of filers that an earlier ring had and this one has not
 
 	// priorRing is the ring before the most recent change, kept for priorWindow so a
 	// route-by-key caller can consult a just-moved key's previous owner during a
@@ -98,11 +100,26 @@ func NewLockClientVia(client filer_pb.SeaweedFilerClient) *LockClient {
 	return lc
 }
 
-func (lc *LockClient) withFiler(host pb.ServerAddress, grpcDialOption grpc.DialOption, fn func(filer_pb.SeaweedFilerClient) error) error {
-	if lc.via != nil {
-		return fn(lc.via)
+var errLockHostNotReached = errors.New("the masters dropped the filer before it was reached")
+
+// withFiler makes a request to host. When the host is gone, gRPC tries for 20 seconds
+// to connect to it: this stops with errLockHostNotReached once the masters have dropped
+// the filer from the ring.
+func (lc *LockClient) withFiler(host pb.ServerAddress, grpcDialOption grpc.DialOption, timeout time.Duration, fn func(context.Context, filer_pb.SeaweedFilerClient) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if lc.RequestContext != nil {
+		ctx = lc.RequestContext(ctx)
 	}
-	return pb.WithGrpcFilerClient(false, 0, host, grpcDialOption, lc.TokenSource, fn)
+	if lc.via != nil {
+		return fn(ctx, lc.via)
+	}
+	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+		if !pb.AwaitGrpcConnection(ctx, conn, func() bool { return !lc.ringDropped(host) }) {
+			return errLockHostNotReached
+		}
+		return fn(ctx, filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, lc.TokenSource)))
+	}, host.ToGrpcAddress(), false, grpcDialOption)
 }
 
 // SetRing mirrors the master's LockRingUpdate so the client computes the same
@@ -120,6 +137,15 @@ func (lc *LockClient) SetRing(servers []pb.ServerAddress, version int64) {
 	slices.Sort(sorted)
 	if slices.Equal(sorted, lc.ringServers) {
 		return
+	}
+	if lc.dropped == nil {
+		lc.dropped = make(map[string]bool)
+	}
+	for _, server := range lc.ringServers {
+		lc.dropped[server.ToHttpAddress()] = true
+	}
+	for _, server := range sorted {
+		delete(lc.dropped, server.ToHttpAddress())
 	}
 	lc.ringServers = sorted
 	// Build a fresh ring (not an in-place mutation) so the outgoing ring survives as
@@ -157,6 +183,14 @@ func (lc *LockClient) hostForKey(key string) pb.ServerAddress {
 		return primary
 	}
 	return lc.seedFiler
+}
+
+// ringDropped tells whether the masters took filer out of the ring. A filer that never
+// was in it, such as a seed filer given by another name, was not.
+func (lc *LockClient) ringDropped(filer pb.ServerAddress) bool {
+	lc.ringMu.RLock()
+	defer lc.ringMu.RUnlock()
+	return lc.dropped[filer.ToHttpAddress()]
 }
 
 // PrimaryForKey returns the ring owner for key, or "" before any ring arrives.
@@ -199,6 +233,7 @@ type LiveLock struct {
 	renewToken          string
 	expireAtNs          int64
 	hostFiler           pb.ServerAddress
+	sentAt              time.Time // when the last lock request was sent
 	cancelCh            chan struct{}
 	renewalDone         chan struct{} // closed when the renewal goroutine exits; nil if there is none
 	grpcDialOption      grpc.DialOption
@@ -213,20 +248,21 @@ type LiveLock struct {
 	contended           int             // "already owned" answers during this acquisition
 }
 
-// NewShortLivedLock creates a lock with a 5-second duration.
+// NewShortLivedLock creates a lock that lasts for lockTTL unless it is
+// released before; it is not renewed.
 // It returns nil when the lock cannot be acquired because no lock server
 // exists; ordinary contention is still waited out.
-func (lc *LockClient) NewShortLivedLock(key string, owner string) (lock *LiveLock) {
+func (lc *LockClient) NewShortLivedLock(key string, owner string, lockTTL time.Duration) (lock *LiveLock) {
 	lock = &LiveLock{
 		key:            key,
 		hostFiler:      lc.hostForKey(key),
 		cancelCh:       make(chan struct{}),
-		expireAtNs:     time.Now().Add(5 * time.Second).UnixNano(),
+		expireAtNs:     time.Now().Add(lockTTL).UnixNano(),
 		grpcDialOption: lc.grpcDialOption,
 		self:           owner,
 		lc:             lc,
 	}
-	if err := lock.retryUntilLocked(context.Background(), 5*time.Second, 0); err != nil {
+	if err := lock.retryUntilLocked(context.Background(), lockTTL, 0); err != nil {
 		glog.Warningf("create lock %s: %v", key, err)
 		return nil
 	}
@@ -496,7 +532,6 @@ func (lock *LiveLock) releaseWait(attemptTimeout time.Duration) time.Duration {
 
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
-	sentAt := time.Now()
 	wait := lock.releaseWait(attemptTimeout)
 	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout, wait)
 	if err != nil {
@@ -507,7 +542,7 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 	if errorMessage != "" {
 		if strings.Contains(errorMessage, "lock already owned") {
 			glog.V(3).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
-			if wait == 0 || time.Since(sentAt) < wait {
+			if wait == 0 || time.Since(lock.sentAt) < wait {
 				// the server did not wait for the release: space the polls
 				lock.pauseFor(lock.contendedPause())
 			}
@@ -530,7 +565,7 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 	}
 	// The server counts the lease from when it got the request, so a lease
 	// counted from the send never outlives the one the server holds.
-	atomic.StoreInt64(&lock.expireAtNs, sentAt.Add(lockDuration.Truncate(time.Second)).UnixNano())
+	atomic.StoreInt64(&lock.expireAtNs, lock.sentAt.Add(lockDuration.Truncate(time.Second)).UnixNano())
 	atomic.StoreInt32(&lock.isLocked, 1)
 	return true, nil
 }
@@ -542,12 +577,7 @@ func (lock *LiveLock) StopShortLivedLock() error {
 	defer func() {
 		atomic.StoreInt32(&lock.isLocked, 0)
 	}()
-	return lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		ctx, cancel := context.WithTimeout(context.Background(), lock.lc.lockRpcTimeout)
-		defer cancel()
-		if lock.lc.RequestContext != nil {
-			ctx = lock.lc.RequestContext(ctx)
-		}
+	return lock.callHost(lock.lc.lockRpcTimeout, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		_, err := client.DistributedUnlock(ctx, &filer_pb.UnlockRequest{
 			Name:       lock.key,
 			RenewToken: lock.Token(),
@@ -594,6 +624,28 @@ func (lock *LiveLock) Stop() error {
 	return lock.StopShortLivedLock()
 }
 
+// callHost makes a request to the filer of the lock. One that is not answered goes to the
+// filer that the ring names for the lock now, with a timeout of its own, if the masters
+// have dropped the filer of the lock.
+func (lock *LiveLock) callHost(timeout time.Duration, fn func(context.Context, filer_pb.SeaweedFilerClient) error) error {
+	for {
+		err := lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, timeout, fn)
+		if err == nil || !lock.lc.ringDropped(lock.hostFiler) {
+			return err
+		}
+		select {
+		case <-lock.acquireDone:
+			return err // nobody waits for this acquisition any more
+		default:
+		}
+		host := lock.lc.hostForKey(lock.key)
+		if host.Equals(lock.hostFiler) {
+			return err
+		}
+		lock.hostFiler, lock.consecutiveFailures = host, 0
+	}
+}
+
 func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (errorMessage string, granted bool, err error) {
 	glog.V(4).Infof("LOCK: doLock calling DistributedLock - key=%s filer=%s owner=%s",
 		lock.key, lock.hostFiler, lock.self)
@@ -601,14 +653,10 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (
 	previousHostFiler := lock.hostFiler
 	previousOwner := lock.LockOwner()
 
-	err = lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		// Bound each attempt: a ring member that is reachable from the masters
-		// but not from this filer would otherwise block on the connect timeout.
-		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
-		defer cancel()
-		if lock.lc.RequestContext != nil {
-			ctx = lock.lc.RequestContext(ctx)
-		}
+	// Bound each attempt: a ring member that is reachable from the masters
+	// but not from this filer would otherwise block on the connect timeout.
+	err = lock.callHost(attemptTimeout, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		lock.sentAt = time.Now()
 		resp, err := client.DistributedLock(ctx, &filer_pb.LockRequest{
 			Name:          lock.key,
 			SecondsToLock: int64(lockDuration.Seconds()),

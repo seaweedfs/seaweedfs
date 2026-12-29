@@ -113,3 +113,24 @@ func TestDeleteIndexKeepsReplacedRecord(t *testing.T) {
 		t.Fatal("DeleteIndex removed the table that replaced the index")
 	}
 }
+
+// A vector bucket policy that names a user by ARN grants that user, and not
+// another account's user of the same name.
+func TestVectorBucketPolicyNamingTheUserArnGrants(t *testing.T) {
+	fs := s3tablestest.Start(t)
+	s := NewServer(s3tables.NewManagerClient(fs.Client), allowAllAuth{}, newFakeVectors(0))
+	if w := postJSON(t, s.handleCreateVectorBucket, &CreateVectorBucketRequest{VectorBucketName: "vec-bucket"}); w.Code != http.StatusOK {
+		t.Fatalf("create bucket: %d %s", w.Code, w.Body.String())
+	}
+	const arn = "arn:aws:iam::000000000000:user/bob"
+	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"` + arn + `"},"Action":"s3vectors:GetVectorBucket","Resource":"*"}]}`
+	if w := postJSONAs(t, "", s.handlePutVectorBucketPolicy, &PutVectorBucketPolicyRequest{VectorBucketName: "vec-bucket", Policy: policy}); w.Code != http.StatusOK {
+		t.Fatalf("put policy: %d %s", w.Code, w.Body.String())
+	}
+	for principal, want := range map[string]int{arn: http.StatusOK, "arn:aws:iam::111111111111:user/bob": http.StatusForbidden} {
+		w := postJSONAsIdentity(t, &s3api.Identity{Name: "bob", PrincipalArn: principal}, s.handleGetVectorBucket, &GetVectorBucketRequest{VectorBucketName: "vec-bucket"})
+		if w.Code != want {
+			t.Errorf("get as %s = %d %s, want %d", principal, w.Code, w.Body.String(), want)
+		}
+	}
+}

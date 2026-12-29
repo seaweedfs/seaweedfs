@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -206,7 +207,9 @@ func dirRemoteLocation(mountKey, dir string, mountLocation *remote_pb.RemoteStor
 	if strings.TrimSuffix(dir, "/") == strings.TrimSuffix(mountKey, "/") {
 		return mountLocation
 	}
-	return filer.MapFullPathToRemoteStorageLocation(util.FullPath(mountKey), mountLocation, util.FullPath(dir))
+	location := filer.MapFullPathToRemoteStorageLocation(util.FullPath(mountKey), mountLocation, util.FullPath(dir))
+	location.MountedAtNs = mountLocation.MountedAtNs
+	return location
 }
 
 // startAfterMountOffset keeps a write-back of a directory below the mount at
@@ -539,6 +542,13 @@ func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.Rem
 			}
 			resp, message = reshaped, reshaped.EventNotification
 		}
+		if beforeMount(resp, remoteStorageMountLocation) {
+			left, err := leftByMount(filerSource, resp)
+			if left == nil || err != nil {
+				return err
+			}
+			resp, message = left, left.EventNotification
+		}
 		if filer_pb.IsCreate(resp) {
 			return processCreateEvent(option, filerSource, *option.storageClass, client, mountedDir, remoteStorageMountLocation, resp, mustSend, renameSrc)
 		}
@@ -635,6 +645,44 @@ func reshapeCrossMountRename(mountedDir string, resp *filer_pb.SubscribeMetadata
 	}
 }
 
+// beforeMount reports whether resp happened before mount, a location in the
+// mount table, was mounted. The time is known of mounts made since remote.mount
+// keeps it.
+func beforeMount(resp *filer_pb.SubscribeMetadataResponse, mount *remote_pb.RemoteStorageLocation) bool {
+	return cmp.Or(resp.MutationTsNs, resp.TsNs) < mount.GetMountedAtNs()
+}
+
+// leftByMount returns what an event from before the folder was mounted still
+// asks for, nil for nothing. The remote had no part in that history, and may
+// hold an object under a name that was deleted or renamed in it, so nothing is
+// deleted there. A file written then goes up as it is now, if it is still in the
+// folder, and of a versioned object only the latest version.
+func leftByMount(filerSource filer_pb.FilerClient, resp *filer_pb.SubscribeMetadataResponse) (*filer_pb.SubscribeMetadataResponse, error) {
+	message := resp.EventNotification
+	uploads := func(entry *filer_pb.Entry) bool { return filer.HasData(entry) || isWholeEmptyFile(entry) }
+	if message.NewEntry == nil || !uploads(message.NewEntry) {
+		return nil, nil
+	}
+	dir, name := message.NewParentPath, message.NewEntry.Name
+	if isVersionedPath(dir, name, false) {
+		parent, versionsFolder := util.FullPath(dir).DirAndName()
+		versions, err := currentEntry(filerSource, parent, versionsFolder)
+		if err != nil || string(versions.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) != name {
+			return nil, err
+		}
+	}
+	current, err := currentEntry(filerSource, dir, name)
+	if err != nil || current == nil || !uploads(current) {
+		return nil, err
+	}
+	return &filer_pb.SubscribeMetadataResponse{
+		Directory:         dir,
+		EventNotification: &filer_pb.EventNotification{NewEntry: current, NewParentPath: dir, Signatures: message.Signatures},
+		TsNs:              resp.TsNs,
+		MutationTsNs:      resp.MutationTsNs,
+	}, nil
+}
+
 // isUnderMount reports whether dir/name is the mounted directory or lies
 // below it; a trailing slash on the mount flag does not change the answer.
 func isUnderMount(mountedDir string, dir string, name string) bool {
@@ -677,12 +725,13 @@ func processCreateEvent(
 		}
 		return nil
 	}
-	// A create reshaped from a rename into the mount (mustSend) writes an empty
+	// Without data a create uploads nothing, unless it is a whole empty file. A
+	// create reshaped from a rename into the mount (mustSend) writes an empty
 	// entry as a zero-byte object; a dropped local copy still skips since the
 	// rename already copied its object to the new key. A stamped entry whose
 	// size diverged since (a truncate) is not a dropped copy and sends its
 	// new content.
-	if !filer.HasData(message.NewEntry) && !(mustSend && !isDroppedLocalCopy(message.NewEntry)) {
+	if !filer.HasData(message.NewEntry) && !(mustSend && !isDroppedLocalCopy(message.NewEntry)) && !isWholeEmptyFile(message.NewEntry) {
 		return nil
 	}
 	glog.V(2).Infof("create: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
@@ -1121,6 +1170,15 @@ func holdsRemoteContent(entry *filer_pb.Entry) bool {
 	return isRemoteOnly(entry) || !filer.HasData(entry) && len(entry.GetExtended()[filer.ExtRemoteRenameSourceKey]) > 0
 }
 
+// isWholeEmptyFile reports a new empty file that was written in one piece, as
+// by an S3 or HTTP upload, which record the digest of what they wrote. A mount
+// creates a file empty, writes it afterwards and records no digest: that
+// create is left to the update that brings the data.
+func isWholeEmptyFile(entry *filer_pb.Entry) bool {
+	return !entry.IsDirectory && entry.RemoteEntry == nil && filer.FileSize(entry) == 0 &&
+		(len(entry.GetAttributes().GetMd5()) > 0 || len(entry.GetExtended()[s3_constants.ExtETagKey]) > 0)
+}
+
 // isDroppedLocalCopy reports a remote-only entry whose size is still the
 // remote object's: its local copy was dropped and the object describes it.
 // Uncache and eviction keep the size, and remote.meta.sync sets it from the
@@ -1363,18 +1421,20 @@ func copyRenameInSource(
 	dest *remote_pb.RemoteStorageLocation,
 	storageClass string,
 ) error {
+	existing, statErr := client.StatFile(dest)
+	if statErr == nil && remote_storage.Describes(current.RemoteEntry, existing) {
+		glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
+		return updateLocalEntry(filerClient, dir, current, existing, client, dest)
+	}
+	if statErr != nil && !errors.Is(statErr, remote_storage.ErrRemoteObjectNotFound) {
+		return statErr
+	}
 	srcClient, srcLoc, err := renameInSource(filerClient, client, mountedDir, remoteStorageMountLocation, current, renameSrc)
 	if err != nil {
 		return err
 	}
-	if existing, err := client.StatFile(dest); err == nil {
-		if remote_storage.Describes(current.RemoteEntry, existing) {
-			glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
-			return updateLocalEntry(filerClient, dir, current, existing, client, dest)
-		}
+	if statErr == nil {
 		glog.V(0).Infof("%s holds an object the entry does not describe (size %d, want %d); replacing it from %s", remote_storage.FormatLocation(dest), existing.RemoteSize, current.RemoteEntry.RemoteSize, remote_storage.FormatLocation(srcLoc))
-	} else if !errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
-		return err
 	}
 	stat, err := srcClient.StatFile(srcLoc)
 	if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
@@ -1497,10 +1557,11 @@ func isSuperseded(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.
 	if err != nil {
 		return false, err
 	}
-	if !filer.HasData(entry) && filer.HasData(current) {
+	if !filer.HasData(entry) && (filer.HasData(current) || isRemoteOnly(current) && !isRemoteOnly(entry)) {
 		// The event described an entry without data (remote-only, or empty);
-		// the filer has written to it since. Uploading the snapshot would put
-		// an empty object where the write belongs.
+		// the filer has written to it since, or imported a remote object
+		// over it. Uploading the snapshot would put an empty object where
+		// that content belongs.
 		return true, nil
 	}
 	if len(entry.Content) > 0 || len(current.Content) > 0 {

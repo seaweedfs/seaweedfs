@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,8 @@ type memCompleteFiler struct {
 	createFailure   error
 	storedOnFailure func(*filer_pb.Entry) *filer_pb.Entry
 	deletedData     map[string]bool
+	// before, when set, runs before a call on the directory is answered
+	before func(call, dir string)
 }
 
 func (f *memCompleteFiler) put(dir string, entry *filer_pb.Entry) {
@@ -39,6 +42,9 @@ func (f *memCompleteFiler) put(dir string, entry *filer_pb.Entry) {
 }
 
 func (f *memCompleteFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.before != nil {
+		f.before("lookup", req.Directory)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if entry := f.entries[req.Directory][req.Name]; entry != nil {
@@ -50,6 +56,9 @@ func (f *memCompleteFiler) LookupDirectoryEntry(ctx context.Context, req *filer_
 // ListEntries pages like the filer: in name order, from StartFromFileName on,
 // at most Limit entries.
 func (f *memCompleteFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if f.before != nil {
+		f.before("list", req.Directory)
+	}
 	f.mu.Lock()
 	var entries []*filer_pb.Entry
 	for name, entry := range f.entries[req.Directory] {
@@ -229,6 +238,40 @@ func TestCompleteMultipartUploadCommittedDespiteFailure(t *testing.T) {
 	}
 	if deleteData, ok := f.deletedData["u1"]; !ok || deleteData {
 		t.Errorf("upload directory deleted = %v, with data = %v; want metadata only, its parts are the object's", ok, deleteData)
+	}
+}
+
+// A client that gives up waiting for a completion sends it again. The two run
+// side by side, and the first one commits the object and removes the upload
+// between the second one's look for the object and its look for the upload.
+func TestCompleteMultipartUploadSentTwiceAtOnce(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, gap := range []struct{ call, dir string }{{"list", "/u1"}, {"lookup", ""}} {
+			t.Run(versioning+" "+gap.call, func(t *testing.T) {
+				f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+				s3a := newCompleteTestServer(t, f)
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+
+				var first *CompleteMultipartUploadResult
+				var firstCode s3err.ErrorCode
+				var sent atomic.Bool
+				f.before = func(call, dir string) {
+					if call == gap.call && dir == s3a.genUploadsFolder("b")+gap.dir && sent.CompareAndSwap(false, true) {
+						first, firstCode = completeU1(s3a)
+					}
+				}
+				second, code := completeU1(s3a)
+				if !sent.Load() || firstCode != s3err.ErrNone || code != s3err.ErrNone {
+					t.Fatalf("answers = %s and %s, want success for both", s3err.GetAPIError(firstCode).Code, s3err.GetAPIError(code).Code)
+				}
+				if aws.StringValue(second.ETag) != aws.StringValue(first.ETag) || aws.StringValue(second.VersionId) != aws.StringValue(first.VersionId) {
+					t.Errorf("the second answer names %s version %q, the first %s version %q", aws.StringValue(second.ETag), aws.StringValue(second.VersionId), aws.StringValue(first.ETag), aws.StringValue(first.VersionId))
+				}
+				if versions := f.entries[s3a.bucketDir("b")+"/a.bin"+s3_constants.VersionsFolder]; versioning == s3_constants.VersioningEnabled && len(versions) != 1 {
+					t.Errorf("%d versions stored, want 1", len(versions))
+				}
+			})
+		}
 	}
 }
 
@@ -470,5 +513,33 @@ func TestCompleteMultipartUploadChecksObjectSize(t *testing.T) {
 				t.Errorf("upload kept = %v", kept)
 			}
 		})
+	}
+}
+
+// A completion is sent again when its answer is lost. The upload is gone by
+// then, and the object it committed says what it was created with.
+func TestUploadEncryptionIsReadFromTheCommittedObject(t *testing.T) {
+	s3a, f := newVersionedCommitTestServer(t, s3_constants.VersioningEnabled)
+	committed := func(uploadID string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "v_3a1b", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.SeaweedFSUploadId:        []byte(uploadID),
+			s3_constants.ExtVersionIdKey:          []byte("3a1b"),
+			s3_constants.SeaweedFSSSES3Encryption: []byte(s3_constants.SSEAlgorithmAES256),
+		}}
+	}
+	pointLatestVersion(f, s3a, "3a1b", committed("u1"))
+	f.put(s3a.bucketDir("b"), &filer_pb.Entry{Name: "plain.bin", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.SeaweedFSUploadId: []byte("u2"),
+	}})
+
+	for _, c := range []struct{ key, uploadID, want string }{
+		{"a.bin", "u1", s3_constants.SSEAlgorithmAES256},
+		{"a.bin", "another upload", ""},
+		{"plain.bin", "u2", ""},
+		{"missing.bin", "u1", ""},
+	} {
+		if got := s3a.getMultipartSSEAlgorithm("b", c.key, c.uploadID); got != c.want {
+			t.Errorf("upload %s of %s: %q, want %q", c.uploadID, c.key, got, c.want)
+		}
 	}
 }

@@ -247,7 +247,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return err
 		}
-		return fmt.Errorf("%w: %v", ErrStreamTransport, err)
+		return fmt.Errorf("%w: %v", errStreamNotSent, err)
 	}
 	defer m.release(gen)
 
@@ -264,24 +264,8 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 		errCh: make(chan error, 1),
 		gen:   gen,
 	}
-	select {
-	case m.sendCh <- sendReq:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	sendTimer := time.NewTimer(m.wfs.filerRPCWait())
-	select {
-	case err := <-sendReq.errCh:
-		sendTimer.Stop()
-		if err != nil {
-			return fmt.Errorf("rename send: %w: %v", ErrStreamTransport, err)
-		}
-	case <-sendTimer.C:
-		m.teardownStream(gen)
-		return fmt.Errorf("rename send: %w: timed out", ErrStreamTransport)
-	case <-ctx.Done():
-		sendTimer.Stop()
-		return ctx.Err()
+	if err := m.send(ctx, sendReq); err != nil {
+		return fmt.Errorf("rename send: %w", err)
 	}
 
 	// Collect rename events until is_last=true. The timer bounds silence
@@ -349,28 +333,8 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 		errCh: make(chan error, 1),
 		gen:   gen,
 	}
-	select {
-	case m.sendCh <- sendReq:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	// Most callers pass context.Background(), so a stream blocked on Send or
-	// Recv over a dead transport would never surface an error here. Bound the
-	// wait and tear the stream down so the call can fall back to a unary RPC
-	// on another filer.
-	sendTimer := time.NewTimer(m.wfs.filerRPCWait())
-	select {
-	case err := <-sendReq.errCh:
-		sendTimer.Stop()
-		if err != nil {
-			return nil, err
-		}
-	case <-sendTimer.C:
-		m.teardownStream(gen)
-		return nil, fmt.Errorf("%w: send timed out", ErrStreamTransport)
-	case <-ctx.Done():
-		sendTimer.Stop()
-		return nil, ctx.Err()
+	if err := m.send(ctx, sendReq); err != nil {
+		return nil, err
 	}
 
 	respTimer := time.NewTimer(m.wfs.filerRPCWait())
@@ -394,6 +358,51 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 	case <-ctx.Done():
 		respTimer.Stop()
 		return nil, ctx.Err()
+	}
+}
+
+// send queues req for the send loop of its generation and waits until the loop
+// has given it to the stream.
+//
+// The stream can end between a request's admission and this. Its send loop
+// answers what it finds in the queue as it exits. Nobody takes what is queued
+// after that before a later mutation opens the next stream, so the wait ends
+// with the loop: the request never went out, and goes over a unary RPC.
+func (m *streamMutateMux) send(ctx context.Context, req *streamMutateReq) error {
+	m.mu.Lock()
+	sendDone, ended := m.sendDone, m.generation != req.gen
+	m.mu.Unlock()
+	if ended {
+		return fmt.Errorf("%w: stream ended", errStreamNotSent)
+	}
+	select {
+	case m.sendCh <- req:
+	case <-sendDone:
+		return fmt.Errorf("%w: stream ended", errStreamNotSent)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	// Most callers pass context.Background(), so a stream blocked on Send or
+	// Recv over a dead transport would never surface an error here. Bound the
+	// wait and tear the stream down so the call can fall back to a unary RPC
+	// on another filer.
+	timer := time.NewTimer(m.wfs.filerRPCWait())
+	defer timer.Stop()
+	select {
+	case err := <-req.errCh:
+		return err
+	case <-sendDone:
+		select {
+		case err := <-req.errCh: // the loop took it before it exited
+			return err
+		default:
+			return fmt.Errorf("%w: stream ended", errStreamNotSent)
+		}
+	case <-timer.C:
+		m.teardownStream(req.gen)
+		return fmt.Errorf("%w: send timed out", ErrStreamTransport)
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -746,7 +755,14 @@ func (m *streamMutateMux) recvLoop(stream filer_pb.SeaweedFiler_StreamMutateEntr
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
-			if err != io.EOF {
+			if status.Code(err) == codes.Unimplemented {
+				// The stream opened without a round trip, so a filer that does
+				// not have the RPC says so only here.
+				m.mu.Lock()
+				m.disabled = true
+				m.mu.Unlock()
+				glog.V(0).Infof("filer does not support StreamMutateEntry, falling back to unary RPCs")
+			} else if err != io.EOF {
 				glog.V(1).Infof("stream mutate recv error (gen=%d): %v", gen, err)
 			}
 			m.teardownStream(gen)

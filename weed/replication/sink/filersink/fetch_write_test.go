@@ -20,7 +20,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -29,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 func TestMain(m *testing.M) {
@@ -659,6 +662,11 @@ type recordingFilerServer struct {
 	renames    atomic.Int32
 	lastCreate atomic.Pointer[filer_pb.Entry]
 	lastUpdate atomic.Pointer[filer_pb.Entry]
+	// lastSignatures are the signatures of the last create or update
+	lastSignatures atomic.Pointer[[]int32]
+	lastCondition  atomic.Pointer[filer_pb.WriteCondition]
+	// updateCode, when not OK, is the code UpdateEntry refuses with
+	updateCode atomic.Uint32
 }
 
 func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -671,12 +679,18 @@ func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *fi
 func (s *recordingFilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.creates.Add(1)
 	s.lastCreate.Store(req.Entry)
+	s.lastSignatures.Store(&req.Signatures)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 func (s *recordingFilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.updates.Add(1)
 	s.lastUpdate.Store(req.Entry)
+	s.lastSignatures.Store(&req.Signatures)
+	s.lastCondition.Store(req.Condition)
+	if code := codes.Code(s.updateCode.Load()); code != codes.OK {
+		return nil, status.Error(code, "refused")
+	}
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
@@ -1095,8 +1109,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 
 	t.Run("source still serving", func(t *testing.T) {
 		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
 			t.Fatalf("expected the entry to be skipped, got %v", err)
@@ -1127,8 +1140,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 
 	t.Run("source locating nothing", func(t *testing.T) {
 		fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst"}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
 			t.Fatalf("expected the error to be held for a retry, got %v", err)
@@ -1144,8 +1156,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 			filerSource: startSourceFiler(t, 5, strings.TrimPrefix(gone.URL, "http://"), "5616"),
 			dir:         "/dst",
 		}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
 			t.Fatalf("a volume the master lists but no server answers must not license a skip, got %v", err)
@@ -1159,6 +1170,66 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 			t.Fatalf("expected the error to be held with no probe to check, got %v", err)
 		}
 	})
+
+	t.Run("newest probe down, an older one of another volume serving", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
+		fs.rememberServed(probe)
+		fs.rememberServed("5618,03abc")
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
+			t.Fatalf("one probe the source still serves shows it is not an outage, got %v", err)
+		}
+	})
+
+	t.Run("restarted with the probes of its previous run", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
+		fs.SeedServedChunks([]string{"5618,03abc", probe})
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
+			t.Fatalf("a restarted sync that has served nothing yet must still skip, got %v", err)
+		}
+	})
+
+	t.Run("restarted, the source serving none of the probes", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst"}
+		fs.SeedServedChunks([]string{"5618,03abc", probe})
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
+			t.Fatalf("expected the error to be held while no probe can be read, got %v", err)
+		}
+	})
+}
+
+// The probes are the newest served chunks, one per volume and at most
+// maxServedProbes; those taken from a previous run never push out a chunk served
+// since.
+func TestServedChunksOnePerVolume(t *testing.T) {
+	fs := &FilerSink{}
+	fs.rememberServed("1,01")
+	fs.rememberServed("2,01")
+	fs.rememberServed("1,02")
+	require.Equal(t, []string{"1,02", "2,01"}, fs.ServedChunks())
+
+	fs = &FilerSink{}
+	for v := 1; v <= maxServedProbes+2; v++ {
+		fs.rememberServed(fmt.Sprintf("%d,01", v))
+	}
+	fs.rememberServed("3,02")
+	fs.rememberServed("3,03")
+	require.Equal(t, []string{"3,03", "10,01", "9,01", "8,01", "7,01", "6,01", "5,01", "4,01"}, fs.ServedChunks())
+
+	fs = &FilerSink{}
+	fs.rememberServed("7,05")
+	fs.SeedServedChunks([]string{"7,01", "", "8,01", "8,02"})
+	require.Equal(t, []string{"7,05", "8,01"}, fs.ServedChunks())
+
+	seeds := make([]string, 0, maxServedProbes+2)
+	for v := 1; v <= maxServedProbes+2; v++ {
+		seeds = append(seeds, fmt.Sprintf("%d,01", v))
+	}
+	fs.SeedServedChunks(seeds)
+	require.Len(t, fs.ServedChunks(), maxServedProbes)
+	require.Equal(t, "7,05", fs.ServedChunks()[0])
 }
 
 // An incremental sink's dated target keys cannot be mapped back to a source path,
@@ -2369,6 +2440,11 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		t.Fatal(err)
 	}
 	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var viaSourceClient atomic.Int32
+	filerSrc.SetHttpClient(&util_http_client.HTTPClient{Client: &http.Client{Transport: sourceRoundTrip(func(r *http.Request) (*http.Response, error) {
+		viaSourceClient.Add(1)
+		return http.DefaultTransport.RoundTrip(r)
+	})}})
 
 	dst, dstAddr := startRecordingFiler(t, existing)
 	fs := &FilerSink{
@@ -2388,6 +2464,9 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	if proxied.Load() == 0 {
 		t.Error("the manifest was not read through the source filer")
 	}
+	if viaSourceClient.Load() != proxied.Load() {
+		t.Errorf("%d of %d manifest reads used the source side's HTTP client", viaSourceClient.Load(), proxied.Load())
+	}
 	_, volumeWaits := fs.missingVolumes.Load("6")
 	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
 	if volumeWaits || needleWaits {
@@ -2398,6 +2477,10 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		t.Fatalf("the destination must keep its copy and take the new attributes, got %+v", updated)
 	}
 }
+
+type sourceRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f sourceRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // An update that replaced the old entry's manifests leaves them to be deleted at
 // the source, so replaying it later finds them gone. The incoming entry is the
