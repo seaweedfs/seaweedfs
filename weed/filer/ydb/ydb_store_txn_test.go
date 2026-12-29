@@ -113,6 +113,7 @@ func TestTransactionCoversEntriesAndKv(t *testing.T) {
 	}
 	ctx, err := store.BeginTransaction(context.Background())
 	require.NoError(t, err)
+	defer store.RollbackTransaction(ctx) // closing the store waits for it
 	for name, call := range calls {
 		require.NoError(t, call(ctx), name)
 		require.Equal(t, "tx1", <-service.queries, name)
