@@ -1,10 +1,12 @@
 package s3api
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -281,4 +283,47 @@ func TestDeleteDirectoryKeyIsNotReportedDoneOnAFilerWithoutTheMarker(t *testing.
 	filer.mu.Lock()
 	defer filer.mu.Unlock()
 	require.Equal(t, directoryMarkerRemoveAttempts, txns, "each attempt reads the marker again")
+}
+
+// Other clients write the key all the time. Each time the delete commits, the
+// object is no longer the one it had read. It goes on until it gets one, for as
+// long as a client can be left waiting.
+func TestDeleteObjectGoesOnWhileTheKeyIsWritten(t *testing.T) {
+	timeout := busyKeyDeleteTimeout
+	t.Cleanup(func() { busyKeyDeleteTimeout = timeout })
+	for _, tt := range []struct {
+		name    string
+		writes  int
+		timeout time.Duration
+		want    int
+	}{
+		{"for a while", 20, timeout, http.StatusNoContent},
+		{"without end", math.MaxInt, 100 * time.Millisecond, http.StatusInternalServerError},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			busyKeyDeleteTimeout = tt.timeout
+			s3a, filer, _ := newHeaderTestServer(t, "")
+			object := func(n int) *filer_pb.Entry {
+				return &filer_pb.Entry{Name: "k", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 1, Mtime: int64(n)}}
+			}
+			filer.mu.Lock()
+			filer.entries["/buckets/b/k"] = object(0)
+			txns := 0
+			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				if txns++; txns <= tt.writes {
+					filer.entries["/buckets/b/k"] = object(txns)
+				}
+			}
+			filer.mu.Unlock()
+
+			rr := deleteInBucketB(s3a, "k")
+
+			require.Equal(t, tt.want, rr.Code, rr.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if tt.want == http.StatusNoContent {
+				require.NotContains(t, filer.entries, "/buckets/b/k")
+			}
+		})
+	}
 }
