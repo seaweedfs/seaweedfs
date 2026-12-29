@@ -19,19 +19,28 @@ import (
 )
 
 // brokenOffStore can fail its failAt-th write, and with down all later ones too,
-// which change nothing then. With rollsBack it has transactions, which not every
+// which change nothing then. With takesEffect the failAt-th write is done all
+// the same, and only its answer is lost. With rollsBack it has transactions, which not every
 // store that has them declares.
 type brokenOffStore struct {
 	*renameTestStore
 	writes, failAt int
 	down           bool
+	takesEffect    bool
 	rollsBack      bool
 	declares       bool
 	before         map[string]*filer.Entry
 }
 
 func (s *brokenOffStore) write(do func() error) error {
-	if s.writes++; s.writes == s.failAt || s.down && s.writes > s.failAt {
+	s.writes++
+	if s.writes == s.failAt && s.takesEffect {
+		if err := do(); err != nil {
+			return err
+		}
+		return errors.New("the answer of the store was lost")
+	}
+	if s.writes == s.failAt || s.down && s.writes > s.failAt {
 		return errors.New("the store failed")
 	}
 	return do()
@@ -208,17 +217,20 @@ func TestRenameThatLosesItsClientTellsFollowersWhatMoved(t *testing.T) {
 	}
 }
 
-// The same when a write of the store fails on the way. A file is left under both
+// The same when a write of the store fails on the way, also one that took effect. A file is left under both
 // names only while the store stays down, and followers have to see both then.
 // filer.sync renames with one call: its signature keeps the events from the
 // cluster that the rename came from.
 func TestRenameThatTheStoreFailsTellsFollowersWhatMoved(t *testing.T) {
 	for _, tc := range brokenOffCases {
-		for _, kind := range []struct{ down, rollsBack, declares bool }{{}, {down: true}, {rollsBack: true, declares: true}, {rollsBack: true}} {
+		for _, kind := range []struct{ down, takesEffect, rollsBack, declares bool }{
+			{}, {down: true}, {takesEffect: true}, {down: true, takesEffect: true},
+			{rollsBack: true, declares: true}, {rollsBack: true}, {takesEffect: true, rollsBack: true},
+		} {
 			for _, stream := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s, %+v, stream %v", tc.name, kind, stream), func(t *testing.T) {
 					cutOffs(t, "write", func(t *testing.T, at int) error {
-						store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: at, down: kind.down, rollsBack: kind.rollsBack, declares: kind.declares}
+						store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: at, down: kind.down, takesEffect: kind.takesEffect, rollsBack: kind.rollsBack, declares: kind.declares}
 						store.overwritesAtOnce = tc.atOnce
 						rename := atomicAToB
 						if stream {

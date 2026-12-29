@@ -509,11 +509,48 @@ func (fs *FilerServer) endFailedRename(ctx, txCtx context.Context, events []meta
 	}
 	ctx = context.WithoutCancel(ctx)
 	for _, event := range events {
-		if event.oldStays && (event.newEntry.IsDirectory() || !fs.dropCutOffName(ctx, event)) {
-			event.oldEntry = nil
+		if event.oldStays {
+			gone := false
+			if event.newEntry.IsDirectory() {
+				gone = fs.deletedAnyway(ctx, event.oldEntry.FullPath)
+			} else {
+				gone = fs.dropCutOffName(ctx, event)
+			}
+			if !gone {
+				event.oldEntry = nil
+			}
 		}
 		fs.filer.NotifyUpdateEvent(ctx, event.oldEntry, event.newEntry, event.deleteChunks, false, signatures)
 	}
+}
+
+// deletedAnyway reports whether a delete that returned an error has removed the
+// entry from a store without transactions: Redis deletes the entry before it
+// takes the name out of the directory listing.
+func (fs *FilerServer) deletedAnyway(ctx context.Context, p util.FullPath) bool {
+	if fs.filer.HasTransaction(ctx) {
+		return false
+	}
+	_, err := fs.filer.Store.FindEntry(context.WithoutCancel(ctx), p)
+	return errors.Is(err, filer_pb.ErrNotFound)
+}
+
+// writtenAnyway reports whether a write that returned an error has left entry in
+// a store without transactions, and whether writing it once more succeeded: the
+// first one may have stopped between the entry and the directory listing.
+func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, oldPath util.FullPath) (stored, complete bool) {
+	if fs.filer.HasTransaction(ctx) || entry.CommitTsNs == 0 {
+		return false, false
+	}
+	ctx = filer.WithMovedLink(context.WithoutCancel(ctx), oldPath)
+	current, err := fs.filer.Store.FindEntry(ctx, entry.FullPath)
+	if err != nil || current.CommitTsNs != entry.CommitTsNs {
+		return false, false
+	}
+	if err = fs.filer.Store.InsertEntry(ctx, entry); err != nil {
+		glog.ErrorfCtx(ctx, "%s is stored, and %s is kept: %v", entry.FullPath, oldPath, err)
+	}
+	return true, err == nil
 }
 
 // dropCutOffName deletes the old name of a file whose move was cut off once the
@@ -1073,6 +1110,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			false,
 			signatures,
 			time.Time{}); deleteErr != nil {
+			if fs.deletedAnyway(ctx, newPath) {
+				targetGone()
+			}
 			return deleteErr
 		}
 		targetGone()
@@ -1114,25 +1154,20 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		newEntry.Extended = maps.Clone(newEntry.Extended)
 		delete(newEntry.Extended, filer.ExtRemoteRenameSourceKey)
 	}
+	var writeErr error
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, maxNameLength)
+		writeErr = fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, maxNameLength)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
 			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent})
 		}
-		if replaceErr != nil {
-			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
-			return replaceErr
-		}
-		targetGone()
 	} else if skipTargetLookup {
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx, oldPath)), newEntry); createErr != nil {
-			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
-			return fmt.Errorf("insert entry %s: %v", newEntry.FullPath, createErr)
+			writeErr = fmt.Errorf("insert entry %s: %v", newEntry.FullPath, createErr)
 		}
 	} else {
 		var createdParents []*filer.Entry
@@ -1142,9 +1177,22 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		for _, parent := range createdParents {
 			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent, checkParents: fs.filer.TransactionCovers(ctx, parent.FullPath)})
 		}
-		if createErr != nil {
-			return createErr
+		writeErr = createErr
+	}
+	if writeErr != nil {
+		stored, complete := fs.writtenAnyway(ctx, newEntry, oldPath)
+		if !stored {
+			return writeErr
 		}
+		if !complete {
+			// the old name stays, and followers have both as the store does
+			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: newEntry})
+			selfEvent = len(*metadataEvents) - 1
+			return writeErr
+		}
+	}
+	if inPlace {
+		targetGone()
 	}
 	*metadataEvents = append(*metadataEvents, metadataEvent{
 		oldEntry:        sourceEntry,
@@ -1154,6 +1202,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		oldStays:        true,
 	})
 	selfEvent = len(*metadataEvents) - 1
+	if writeErr != nil {
+		return writeErr
+	}
 	// Drawn after the write, not the stamp the entry got before it: a listing
 	// through another filer can claim a position past that stamp and not have
 	// the move. Drawn before the target's chunks are resolved, which can take
