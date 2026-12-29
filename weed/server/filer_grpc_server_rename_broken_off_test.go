@@ -318,6 +318,27 @@ func TestFailedRenameKeepsTheOldNameUntilTheNewOneIsListed(t *testing.T) {
 	checkOneName(t, store)
 }
 
+// A directory stored by a write that returned an error is this rename's own:
+// followers are told of it like of any it makes.
+func TestRenameTellsOfADirectoryStoredDespiteAnError(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream %v", stream), func(t *testing.T) {
+			// the writes are the file, then its directory
+			store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: 2, takesEffect: true}
+			checkFollowers(t, store, []*filer.Entry{newFileEntry("/d/a", 10)}, func(fs *FilerServer) error {
+				if stream {
+					return fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{OldDirectory: "/d", OldName: "a", NewDirectory: "/d/n", NewName: "b"}, &renameTestStream{})
+				}
+				_, err := fs.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/d", OldName: "a", NewDirectory: "/d/n", NewName: "b"})
+				return err
+			})
+			if store.entries["/d/n"] == nil || store.entries["/d/n/b"] == nil || store.writes < 2 {
+				t.Fatalf("after %d writes: %v", store.writes, slices.Sorted(maps.Keys(store.entries)))
+			}
+		})
+	}
+}
+
 // takenNameStore deletes an entry, but its answer is lost, and another client
 // has stored next at the name by then.
 type takenNameStore struct {

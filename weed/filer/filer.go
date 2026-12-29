@@ -1069,18 +1069,28 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
 		unlock()
-		if mkdirErr != nil {
-			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
+		made := mkdirErr == nil
+		if !made {
+			fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath))
+			// the row can be this write's own, stored before it failed
+			made = fEntry != nil && fEntry.CommitTsNs == dirEntry.CommitTsNs
+			if !made {
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
+			if err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %w", dirPath, mkdirErr)
 			}
-		} else if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
-			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
-		} else if !recordCreatedParent(ctx, dirEntry) {
-			// No event adopts this stamp: a suppressing caller covers only its
-			// own entry, unless it collects the parents created on the way.
-			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+		}
+		// a directory another writer made is announced by that writer
+		if made {
+			if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
+				f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
+			} else if !recordCreatedParent(ctx, dirEntry) {
+				// No event adopts this stamp: a suppressing caller covers only its
+				// own entry, unless it collects the parents created on the way.
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
 		}
 		if !f.TransactionCovers(ctx, dirEntry.FullPath) {
 			// Its parent was looked up before this directory was stored, so
