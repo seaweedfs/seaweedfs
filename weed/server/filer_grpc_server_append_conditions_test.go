@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -88,6 +89,27 @@ func TestAppendWithConditionsReportsThemChecked(t *testing.T) {
 	resp, err = conditionalAppend(fs, false, 0)
 	if err != nil || resp.GetConditionsChecked() {
 		t.Fatalf("append without conditions: %v, %v; want placed, conditions_checked unset", resp, err)
+	}
+}
+
+// The reply has the entry as the append stored it, and its log position: the
+// caller need not look it up.
+func TestAppendRepliesWithTheStoredEntry(t *testing.T) {
+	fs, store := newAppendConditionServer(t, false)
+	fs.filer.Signature = 41
+	resp, err := conditionalAppend(fs, true, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.FindEntry(context.Background(), appendLockTestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := stored.ToProtoEntry(); !proto.Equal(resp.GetEntry(), want) {
+		t.Fatalf("the reply has %v, the store %v", resp.GetEntry(), want)
+	}
+	if resp.GetLogTsNs() == 0 || resp.GetLogSignature() != 41 {
+		t.Fatalf("the reply's log position is %d of filer %d, want one of filer 41", resp.GetLogTsNs(), resp.GetLogSignature())
 	}
 }
 
