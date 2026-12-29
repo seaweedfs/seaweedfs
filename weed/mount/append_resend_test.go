@@ -127,6 +127,80 @@ func TestAppendThatDidNotArriveIsSentAgain(t *testing.T) {
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
+// rewriteFirstRecord gives the file's first record another id, as a peer that
+// rewrites it does.
+func rewriteFirstRecord(fake *resendFiler) {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	fake.stored.Chunks[0].FileId = "7,010123abcd"
+}
+
+// A filer that got no lock for the append stored nothing. What is sent next is
+// no resend: it asks neither for a filer that checks one nor for an inode, and a
+// peer may have rewritten the file in between.
+func TestAppendThatGotNoLockIsSentAgainAsNew(t *testing.T) {
+	for name, change := range map[string]func(fh *FileHandle, fake *resendFiler){
+		"rewritten by a peer": func(_ *FileHandle, fake *resendFiler) { rewriteFirstRecord(fake) },
+		"filer without the check": func(_ *FileHandle, fake *resendFiler) {
+			fake.capabilities, fake.old = []string{filer_pb.CapabilityAppendConditions}, true
+		},
+		"entry without an inode": func(fh *FileHandle, _ *resendFiler) {
+			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+			base.Attributes.Inode = 0
+			fh.setAuthoritativeBase(base)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			change(fh, fake)
+			fake.refuse, fake.refused = 2, filer_pb.LockUnsettledError("no lock")
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("close = %v, want OK once the filer has the lock", got)
+			}
+			wantAppends(t, fake, 3)
+			wantFileOfThreeRecords(t, fh, fake.appendFiler)
+		})
+	}
+}
+
+// No filer gets the lock for as long as a flush tries: the handle keeps the
+// record as one that was never stored, for a file a peer rewrites meanwhile.
+func TestAppendKeptForWantOfALockIsSentAsNew(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.refuse, fake.refused = appendResendAttempts, filer_pb.LockUnsettledError("no lock")
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if !fh.dirtyMetadata.Load() {
+		t.Fatal("the handle gave the record up")
+	}
+	rewriteFirstRecord(fake)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("the next fsync = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// The reply was lost and then a filer got no lock: the record is in the file from
+// the first send, so what is sent next stays a resend, refused over a peer's
+// rewrite.
+func TestAppendWithALostReplyStaysAResendWithoutALock(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = 1
+	fake.refused = filer_pb.LockUnsettledError("no lock")
+	fake.afterAppend = func() {
+		renameStoredChunks(fake)
+		fake.refuse = 2
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO: the outcome cannot be told", got)
+	}
+	wantAppends(t, fake, 3)
+	if got := len(fake.entry().Chunks); got != 3 {
+		t.Fatalf("stored chunks = %d, want 3: the record was placed twice", got)
+	}
+}
+
 // Nothing answers for as long as a flush tries, while the first attempt did
 // store the record. The flush fails, the handle keeps the record, and its next
 // flush neither loses it nor stores it twice.
