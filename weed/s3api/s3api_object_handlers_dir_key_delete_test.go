@@ -1,10 +1,14 @@
 package s3api
 
 import (
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/xml"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -285,6 +289,25 @@ func TestDeleteDirectoryKeyIsNotReportedDoneOnAFilerWithoutTheMarker(t *testing.
 	require.Equal(t, directoryMarkerRemoveAttempts, txns, "each attempt reads the marker again")
 }
 
+// newBusyKeyServer returns a server whose filer writes the key k once more before
+// each transaction, up to writes times.
+func newBusyKeyServer(t *testing.T, writes int) (*S3ApiServer, *ambiguousPutFiler) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	object := func(n int) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "k", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 1, Mtime: int64(n)}}
+	}
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	filer.entries["/buckets/b/k"] = object(0)
+	txns := 0
+	filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+		if txns++; txns <= writes {
+			filer.entries["/buckets/b/k"] = object(txns)
+		}
+	}
+	return s3a, filer
+}
+
 // Other clients write the key all the time. Each time the delete commits, the
 // object is no longer the one it had read. It goes on until it gets one, for as
 // long as a client can be left waiting.
@@ -302,23 +325,13 @@ func TestDeleteObjectGoesOnWhileTheKeyIsWritten(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			busyKeyDeleteTimeout = tt.timeout
-			s3a, filer, _ := newHeaderTestServer(t, "")
-			object := func(n int) *filer_pb.Entry {
-				return &filer_pb.Entry{Name: "k", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 1, Mtime: int64(n)}}
-			}
-			filer.mu.Lock()
-			filer.entries["/buckets/b/k"] = object(0)
-			txns := 0
-			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
-				if txns++; txns <= tt.writes {
-					filer.entries["/buckets/b/k"] = object(txns)
-				}
-			}
-			filer.mu.Unlock()
+			s3a, filer := newBusyKeyServer(t, tt.writes)
 
+			started := time.Now()
 			rr := deleteInBucketB(s3a, "k")
 
 			require.Equal(t, tt.want, rr.Code, rr.Body.String())
+			require.Less(t, time.Since(started), 2*time.Second)
 			filer.mu.Lock()
 			defer filer.mu.Unlock()
 			if tt.want == http.StatusNoContent {
@@ -326,4 +339,28 @@ func TestDeleteObjectGoesOnWhileTheKeyIsWritten(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A request may name busy keys as often as it likes: it does not wait for each of
+// them anew.
+func TestDeleteObjectsWaitsOnceForBusyKeys(t *testing.T) {
+	budget := filerRetryRequestBudget
+	t.Cleanup(func() { filerRetryRequestBudget = budget })
+	filerRetryRequestBudget = 100 * time.Millisecond
+	s3a, _ := newBusyKeyServer(t, math.MaxInt)
+	const deletes = 20
+	body := "<Delete>" + strings.Repeat("<Object><Key>k</Key></Object>", deletes) + "</Delete>"
+	r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(body))
+	sum := md5.Sum([]byte(body))
+	r.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+	w := httptest.NewRecorder()
+
+	started := time.Now()
+	s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var result DeleteObjectsResponse
+	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
+	require.Len(t, result.Errors, deletes)
+	require.Less(t, time.Since(started), 2*time.Second)
 }
