@@ -93,7 +93,7 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 		RoleName: "app", TrustPolicy: stsTestTrust, AttachedPolicies: []string{"read-bucket"}, MaxSessionDuration: 3600,
 	}})
 	require.NoError(t, err)
-	assert.Equal(t, "arn:aws:iam::role/app", put.RoleArn)
+	assert.Equal(t, "arn:aws:iam:::role/app", put.RoleArn)
 
 	stored, err := roles.GetRole(context.Background(), "", "app")
 	require.NoError(t, err)
