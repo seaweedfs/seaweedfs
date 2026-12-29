@@ -216,6 +216,29 @@ func TestLateChangeIsHandedOnAsTheStoreTakesIt(t *testing.T) {
 	}
 }
 
+// flakyCopyStore is a flakyListStore whose buckets are copies of their owners'.
+type flakyCopyStore struct{ *flakyListStore }
+
+func (flakyCopyStore) FollowsBucketLog(string) bool    { return true }
+func (flakyCopyStore) BucketLogHas(string, int64) bool { return true }
+
+// A change in a bucket that is a copy comes to the store by the log of the
+// bucket, but to the clients only by the event: a failed read must not drop it.
+func TestLateChangeOfABucketCopyIsHandedOnAfterAFailedRead(t *testing.T) {
+	f := newReplayTestFiler(flakyCopyStore{&flakyListStore{stubFilerStore: newStubFilerStore()}})
+	f.DirBucketsPath = "/buckets"
+	event := deleteEvent("/buckets/b", "dir", time.Now().Add(-time.Minute).UnixNano())
+	event.EventNotification.OldEntry.IsDirectory = true
+	var handedOn []string
+	err := replicateMetadataChange(f, "peer:1", event, func(event *filer_pb.SubscribeMetadataResponse) (int64, error) {
+		handedOn = append(handedOn, filer_pb.MetadataEventSourceFullPath(event))
+		return event.TsNs + 1, nil
+	}, nil)
+	if err != nil || !slices.Equal(handedOn, []string{"/buckets/b/dir"}) {
+		t.Fatalf("handed on the removal of %q, want that of /buckets/b/dir (%v)", handedOn, err)
+	}
+}
+
 // A store pages by the bytes of a name, also where they are no valid text.
 func TestHoldsNewerPagesByTheStoredNames(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

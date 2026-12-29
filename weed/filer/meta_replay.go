@@ -49,11 +49,6 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 	if inBucketLog && handOn == nil {
 		return nil
 	}
-	defer func() {
-		if err != nil && f.followsBucketLog(inBucket) { // became a copy meanwhile
-			err = nil
-		}
-	}()
 	message := resp.EventNotification
 	dir := resp.Directory
 	if message.NewParentPath != "" {
@@ -91,6 +86,11 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 			return nil
 		}
 	}
+	defer func() {
+		if err != nil && f.followsBucketLog(inBucket) { // became a copy meanwhile
+			err = nil
+		}
+	}()
 
 	samePath := oldPath != "" && oldPath == newPath
 	if samePath {
