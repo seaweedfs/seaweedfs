@@ -781,9 +781,14 @@ func TestSignatureV2WithSessionCredentials(t *testing.T) {
 	}
 	for _, param := range []string{"x-amz-security-token", "X-Amz-Security-Token"} {
 		req := presigned(cred.SecretKey, param)
+		req = s3_constants.EnsureIdentityHolder(req)
 		identity, errCode := iam.isReqAuthenticatedV2(req)
 		require.Equal(t, s3err.ErrNone, errCode, param)
 		assert.Equal(t, session.Principal, identity.PrincipalArn)
+		// credentials vended to it end with the session, and are not tied to
+		// a key that no configured identity holds
+		assert.Empty(t, s3_constants.StoredAccessKeyIdFromContext(req.Context()), param)
+		assert.Positive(t, s3_constants.CredentialExpirationFromContext(req.Context()), param)
 		// where authorization reads it, to hold the session to its policies
 		assert.Equal(t, token, extractSessionToken(req), param)
 		// a change of the configured identities does not end its requests

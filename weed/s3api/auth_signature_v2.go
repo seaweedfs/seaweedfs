@@ -177,7 +177,7 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 		return nil, errCode
 	}
 
-	identity, cred, errCode := iam.credentialV2(r, accessKey, "signed")
+	identity, cred, stored, errCode := iam.credentialV2(r, accessKey, "signed")
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
@@ -193,8 +193,7 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
-	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
-	s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
+	recordCredentialV2(r.Context(), cred, stored)
 	return identity, s3err.ErrNone
 }
 
@@ -229,7 +228,7 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 		return nil, s3err.ErrMissingFields
 	}
 
-	identity, cred, errCode := iam.credentialV2(r, accessKey, "presigned")
+	identity, cred, stored, errCode := iam.credentialV2(r, accessKey, "presigned")
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
@@ -243,35 +242,46 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
-	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
-	s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
+	recordCredentialV2(r.Context(), cred, stored)
 	return identity, s3err.ErrNone
+}
+
+// recordCredentialV2 keeps what verified the request for those who vend
+// credentials from it: a session ends when it does, and only a configured key
+// is one the identity store knows.
+func recordCredentialV2(ctx context.Context, cred *Credential, stored bool) {
+	s3_constants.RecordAccessKeyId(ctx, cred.AccessKey)
+	s3_constants.RecordCredentialExpiration(ctx, cred.Expiration)
+	if stored {
+		s3_constants.RecordStoredAccessKeyId(ctx, cred.AccessKey, cred.SecretKey)
+	}
 }
 
 // credentialV2 finds the credential a V2 signature names: a configured one, or
 // the temporary one that the request's session token carries. kind says where
-// the signature was, for the log.
-func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, kind string) (*Identity, *Credential, s3err.ErrorCode) {
+// the signature was, for the log. stored reports a configured credential.
+func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, kind string) (_ *Identity, _ *Credential, stored bool, _ s3err.ErrorCode) {
 	identity, cred, found := iam.lookupByAccessKey(accessKey)
 	if found {
 		// Check service account expiration
 		if cred.isCredentialExpired() {
 			glog.V(2).Infof("Service account credential %s has expired (expiration: %d, now: %d)",
 				accessKey, cred.Expiration, time.Now().Unix())
-			return nil, nil, s3err.ErrAccessDenied
+			return nil, nil, false, s3err.ErrAccessDenied
 		}
 		if extractSessionToken(r) != "" {
 			// It adds nothing the signature does not prove, as with V4.
 			*r = *r.WithContext(s3_constants.IgnoreSessionTokenInContext(r.Context()))
 		}
-		return identity, cred, s3err.ErrNone
+		return identity, cred, true, s3err.ErrNone
 	}
 	// boto3 writes the query parameter in lower case
 	if token := cmp.Or(extractSessionToken(r), r.URL.Query().Get("x-amz-security-token")); token != "" {
 		// Signature V2 signs the x-amz- parameters of a presigned URL as the
 		// headers they stand for, and authorization reads the token there.
 		r.Header.Set("X-Amz-Security-Token", token)
-		return iam.validateSTSSessionToken(r, token, accessKey)
+		identity, cred, errCode := iam.validateSTSSessionToken(r, token, accessKey)
+		return identity, cred, false, errCode
 	}
 
 	iam.m.RLock()
@@ -281,7 +291,7 @@ func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, ki
 	glog.Warningf("InvalidAccessKeyId (V2 %s): attempted key '%s' not found. Available keys: %d, Auth enabled: %v",
 		kind, accessKey, availableKeyCount, iam.isAuthEnabled)
 
-	return nil, nil, s3err.ErrInvalidAccessKeyID
+	return nil, nil, false, s3err.ErrInvalidAccessKeyID
 }
 
 // matchesResourceV2 reports whether the request's signature matches for resource.
