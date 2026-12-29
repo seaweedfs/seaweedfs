@@ -616,14 +616,15 @@ impl VolumeGrpcService {
                 } else {
                     scanned.scrub()
                 };
-                result
+                // counted here, since it waits for a vacuum that reads its new index
+                let file_count = result.as_ref().map_or_else(|_| scanned.file_count(), |_| 0);
+                (result, file_count)
             });
-            let scrub_result = match scan.await {
+            let (scrub_result, file_count) = match scan.await {
                 Ok(done) => done,
-                Err(e) if e.is_panic() => Err(VolumeError::Io(std::io::Error::other(e))),
+                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), 0),
                 Err(_) => continue, // the runtime shuts down
             };
-            let file_count = vol.file_count();
             if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty())
                 && !self.has_files_of(&vol, generation).await
             {
