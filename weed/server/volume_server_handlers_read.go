@@ -93,13 +93,13 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	answered, err := vs.forwardRead(w, r, volumeId)
+	answered, err, noLocation := vs.forwardRead(w, r, volumeId)
 	switch {
 	case answered:
 	case err != nil && vs.ReadMode == "proxy":
 		InternalError(w, r, nil)
 	default:
-		if err == nil && !vs.hasVolume(volumeId) {
+		if err == nil && noLocation && !vs.hasVolume(volumeId) {
 			// No other server has the volume: like a forwarded read the 404
 			// says nothing about the file, and no other server holds it.
 			// Re-check local presence: the volume can be mounted after
@@ -108,8 +108,9 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 			w.Header().Set(respVolumeNotLocal, util_http.VolumeNoLocationValue)
 		} else {
 			// A volume-level 404 that does not confirm the volume is missing:
-			// a lookup that failed in redirect mode, or a volume mounted here
-			// after GetOrHeadHandler found it absent. Mark it not-local (another
+			// a lookup that failed in redirect mode, listed servers that only
+			// answered marked 404s, or a volume mounted here after
+			// GetOrHeadHandler found it absent. Mark it not-local (another
 			// server may hold the volume) so it is not taken for a missing
 			// needle.
 			w.Header().Set(respVolumeNotLocal, util_http.VolumeNotLocalValue)
@@ -125,24 +126,28 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 // redirect does not show that, so it takes no cached ones. It returns whether the
 // read is answered, or its client gone. If not, err is what failed last: the file
 // can be on a server that is down, although the master lists none. It is nil when
-// no other server has the volume.
-func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volumeId needle.VolumeId) (answered bool, err error) {
+// no other server has the volume. noLocation reports whether the master listed
+// no other usable server for the volume; it is false when listed servers were
+// exhausted with marked 404s (the volume's location is still unknown) or the
+// lookup failed.
+func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volumeId needle.VolumeId) (answered bool, err error, noLocation bool) {
 	asked := make(map[string]bool)
 	for stale, round := true, 0; stale && round < 2; round++ {
 		targets, listed, lookupErr := vs.lookupReadTargets(r.Context(), volumeId)
 		if r.Context().Err() != nil {
-			return true, nil
+			return true, nil, false
 		}
 		if lookupErr != nil {
 			glog.V(0).InfofCtx(r.Context(), "lookup error: %v %s", lookupErr, r.URL.Path)
-			return false, lookupErr
+			return false, lookupErr, false
 		}
 		stale = listed && !vs.hasVolume(volumeId)
+		noLocation = len(targets) == 0
 		for _, target := range targets {
 			if vs.ReadMode != "proxy" {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadRedirectReq).Inc()
 				http.Redirect(w, r, forwardedURL(r, target).String(), http.StatusMovedPermanently)
-				return true, nil
+				return true, nil, false
 			}
 			if asked[target.Host] {
 				stale = true // it failed, whatever the master says
@@ -155,25 +160,25 @@ func (vs *VolumeServer) forwardRead(w http.ResponseWriter, r *http.Request, volu
 			response, proxyErr := vs.proxyRead(r, target)
 			if r.Context().Err() != nil {
 				util_http.CloseResponse(response)
-				return true, nil
+				return true, nil, false
 			}
 			if proxyErr != nil {
 				stale, err = true, proxyErr
 				continue
 			}
 			if response.StatusCode == http.StatusNotFound && response.Header.Get(respVolumeNotLocal) != "" {
-				stale = true
+				stale, noLocation = true, false
 				util_http.CloseResponse(response)
 				continue
 			}
 			relayResponse(w, response)
-			return true, nil
+			return true, nil, false
 		}
 		if stale {
 			operation.InvalidateVolumeIdLocationCache(volumeId.String())
 		}
 	}
-	return false, err
+	return false, err, noLocation && err == nil
 }
 
 func (vs *VolumeServer) hasVolume(volumeId needle.VolumeId) bool {

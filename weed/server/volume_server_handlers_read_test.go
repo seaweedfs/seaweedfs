@@ -560,7 +560,7 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 		{name: "the server is down, the volume is elsewhere", cached: []string{down.URL}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the file has the header", cached: []string{marked}, listed: []string{moved}, status: http.StatusOK, body: "marked", notLocal: "true"},
 		{name: "the file does not exist", cached: []string{empty}, listed: []string{holder}, status: http.StatusNotFound, body: "empty"},
-		{name: "no server has the volume", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound, notLocal: "no-location"},
+		{name: "the listed server answers a marked 404", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound, notLocal: "true"},
 		{name: "every server is down", cached: []string{down.URL}, listed: []string{down.URL}, status: http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -603,6 +603,61 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A peer answering a marked 404 leaves the volume's location unknown while the
+// master still lists it. Once a refreshed lookup returns no location at all,
+// the 404 is the master's no-location answer.
+func TestProxiedReadMarksNoLocationOnlyWhenMasterListsNoServer(t *testing.T) {
+	const volumeID = "849300113"
+	peer := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Volume-Not-Local", "true")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	remoteAddress := strings.TrimPrefix(peer.URL, "http://")
+
+	t.Run("listed peer answers a marked 404", func(t *testing.T) {
+		vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: remoteAddress}}, nil)
+		if _, err := operation.LookupVolumeId(vs.GetMaster, vs.grpcDialOption, volumeID); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status %d, want %d", w.Code, http.StatusNotFound)
+		}
+		if got := w.Header().Get("X-Volume-Not-Local"); got != "true" {
+			t.Errorf("listed target exhausted: X-Volume-Not-Local = %q, want %q", got, "true")
+		}
+	})
+
+	t.Run("refreshed lookup finds no location", func(t *testing.T) {
+		vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: remoteAddress}}, nil)
+		if _, err := operation.LookupVolumeId(vs.GetMaster, vs.grpcDialOption, volumeID); err != nil {
+			t.Fatal(err)
+		}
+		vs.setCurrentMaster(newProxyTestMaster(t, nil, nil))
+		w := httptest.NewRecorder()
+		vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status %d, want %d", w.Code, http.StatusNotFound)
+		}
+		if got := w.Header().Get("X-Volume-Not-Local"); got != "no-location" {
+			t.Errorf("master lists no server: X-Volume-Not-Local = %q, want %q", got, "no-location")
+		}
+	})
+
+	t.Run("lookup returns no location", func(t *testing.T) {
+		vs := newProxyTestVolumeServer(t, volumeID, nil, nil)
+		w := httptest.NewRecorder()
+		vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status %d, want %d", w.Code, http.StatusNotFound)
+		}
+		if got := w.Header().Get("X-Volume-Not-Local"); got != "no-location" {
+			t.Errorf("master lists no location: X-Volume-Not-Local = %q, want %q", got, "no-location")
+		}
+	})
 }
 
 // Only this server itself is left out, not one whose address ends like its own.
