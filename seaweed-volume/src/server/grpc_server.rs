@@ -588,7 +588,7 @@ impl VolumeGrpcService {
         let mut total_files: u64 = 0;
         let mut broken_volume_ids: Vec<u32> = Vec::new();
         let mut details: Vec<String> = Vec::new();
-        let mut broken_vols: Vec<(Arc<Volume>, Option<u64>)> = Vec::new();
+        let mut broken_vols: Vec<(Arc<Volume>, u64)> = Vec::new();
 
         // Scrub phase. The scan of a large volume takes minutes, so it runs on the
         // blocking pool and without the store guard: once a writer waits for that,
@@ -604,20 +604,23 @@ impl VolumeGrpcService {
                 }
                 continue;
             };
+            // read apart from the scan, so that it is known when the scan panics
+            let Some(generation) = Self::load_generation_of(&vol).await else {
+                continue; // the runtime shuts down
+            };
             let scanned = vol.clone();
             let scan = tokio::task::spawn_blocking(move || {
-                let generation = scanned.load_generation();
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
                 let result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
                     scanned.scrub()
                 };
-                (result, Some(generation))
+                result
             });
-            let (scrub_result, generation) = match scan.await {
+            let scrub_result = match scan.await {
                 Ok(done) => done,
-                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), None),
+                Err(e) if e.is_panic() => Err(VolumeError::Io(std::io::Error::other(e))),
                 Err(_) => continue, // the runtime shuts down
             };
             let file_count = vol.file_count();
@@ -714,15 +717,21 @@ impl VolumeGrpcService {
     }
 
     /// Whether the volume is still mounted with the files that it had at that load
-    /// generation (`None`: at any). Mirrors Go's hasFilesOf.
-    async fn has_files_of(&self, vol: &Arc<Volume>, generation: Option<u64>) -> bool {
+    /// generation. Mirrors Go's hasFilesOf.
+    async fn has_files_of(&self, vol: &Arc<Volume>, generation: u64) -> bool {
         let now = self.state.store.read().unwrap().find_volume(vol.id);
         if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, vol)) {
             return false;
         }
+        Self::load_generation_of(vol).await == Some(generation)
+    }
+
+    /// Off the async runtime, since it waits for a vacuum that is replacing the files.
+    async fn load_generation_of(vol: &Arc<Volume>) -> Option<u64> {
         let vol = vol.clone();
-        let now = tokio::task::spawn_blocking(move || vol.load_generation()).await;
-        generation.is_none() || now.ok() == generation
+        tokio::task::spawn_blocking(move || vol.load_generation())
+            .await
+            .ok()
     }
 
     /// The EC scrub loop over an already-resolved volume list. Same split, and
@@ -17829,7 +17838,7 @@ mod tests {
     }
 
     /// Starts a full scrub of the volumes that stops at the needle `id` until the
-    /// sender is dropped, and waits until it is there.
+    /// sender is dropped, and waits until it is there. What is sent makes it panic.
     #[cfg(not(windows))]
     async fn start_scrub_that_stops_at(
         state: &Arc<VolumeServerState>,
@@ -17848,7 +17857,7 @@ mod tests {
             let released = released.lock().unwrap().take();
             if let Some(released) = released {
                 let _ = reached_tx.send(());
-                let _ = released.recv();
+                assert!(released.recv().is_err(), "the scan is to panic");
             }
         });
         let service = VolumeGrpcService {
@@ -17936,6 +17945,32 @@ mod tests {
                 vol.commit_compact().unwrap();
             }
             drop(release);
+            let resp = scrub.await.unwrap();
+            let broken = if vacuum { vec![] } else { vec![1] };
+            assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
+        }
+    }
+
+    /// The same for a scan that panics.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_that_panics_does_not_report_replaced_files() {
+        const ID: u64 = 0x6e7a_2131;
+        for vacuum in [false, true] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            let state = service.state;
+            let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+            let vol = vol.unwrap().1;
+            vol.write_needle(&mut scrub_test_needle(ID), true, false)
+                .unwrap();
+
+            let (release, _hook, scrub) =
+                start_scrub_that_stops_at(&state, ID, vec![VolumeId(1)]).await;
+            if vacuum {
+                vol.compact_by_index(0, 0, |_| true).unwrap();
+                vol.commit_compact().unwrap();
+            }
+            release.send(()).unwrap();
             let resp = scrub.await.unwrap();
             let broken = if vacuum { vec![] } else { vec![1] };
             assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
