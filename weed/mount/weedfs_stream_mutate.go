@@ -247,7 +247,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return err
 		}
-		return fmt.Errorf("%w: %v", ErrStreamTransport, err)
+		return fmt.Errorf("%w: %v", errStreamNotSent, err)
 	}
 	defer m.release(gen)
 
