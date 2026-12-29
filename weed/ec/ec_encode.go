@@ -63,6 +63,32 @@ func ChunkVolumeIds(volumeIds []needle.VolumeId, batchSize int) [][]needle.Volum
 	return batches
 }
 
+// ExcludeEmptyVolumes drops the volumes that no replica holds a live file of.
+// Their .ecx would be empty, which the servers refuse to copy, and that fails
+// the whole batch. A volume with a replica that does not answer is kept.
+func ExcludeEmptyVolumes(env *Env, writer io.Writer, volumeIds []needle.VolumeId, maxParallelization int) (kept []needle.VolumeId) {
+	empty := make([]bool, len(volumeIds))
+	ewg := util.NewErrorWaitGroup(maxParallelization)
+	for i, vid := range volumeIds {
+		ewg.Add(func() error {
+			locations, _ := env.GetVolumeLocations(uint32(vid))
+			empty[i] = len(locations) > 0 && !slices.ContainsFunc(volume_replica.GetReplicaStatuses(env.GrpcDialOption, vid, locations), func(s volume_replica.ReplicaStatus) bool {
+				return s.Error != nil || s.FileCount > s.FileDeletedCount
+			})
+			return nil
+		})
+	}
+	ewg.Wait()
+	for i, vid := range volumeIds {
+		if empty[i] {
+			fmt.Fprintf(writer, "skip volume %d: it has no files to encode\n", vid)
+			continue
+		}
+		kept = append(kept, vid)
+	}
+	return kept
+}
+
 func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeId, rp *super_block.ReplicaPlacement, diskType types.DiskType, maxParallelization int, applyBalancing bool, collectionForMessage string) (err error) {
 	topologyInfo, _, err := env.FetchTopology(0)
 	if err != nil {
