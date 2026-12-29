@@ -349,14 +349,12 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 	deadPort := dead.Addr().(*net.TCPAddr).Port
 	dead.Close()
 
+	limit := notWriteOwnerRetryLimit
+	notWriteOwnerRetryLimit = 500 * time.Millisecond
+	t.Cleanup(func() { notWriteOwnerRetryLimit = limit })
 	store := newRenameTestStore()
 	store.kv = map[string][]byte{}
-	fs := &FilerServer{
-		filer:          newRenameTestFiler(t, store),
-		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		option:         &FilerOption{Host: "127.0.0.1:1"},
-	}
-	fs.filer.DirBucketsPath = "/buckets"
+	fs := newShardTestFilerOn(t, "127.0.0.1:1", store)
 	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
 	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
 		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
@@ -521,4 +519,150 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	resp, err = old.KvGet(withIncomingShardVersion(ctx, "2"), &filer_pb.KvGetRequest{Key: id})
 	require.NoError(t, err)
 	require.Empty(t, resp.Value)
+}
+
+func serveFiler(t *testing.T, listener net.Listener, service filer_pb.SeaweedFilerServer) pb.ServerAddress {
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, service)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port)
+}
+
+// A request can need the owner of another bucket than its own, or that of one
+// it learns of only later.
+func TestNestedCallsWaitForTheNextOwner(t *testing.T) {
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:3", dead.Addr().(*net.TCPAddr).Port)
+	dead.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	next := serveFiler(t, listener, &linkRecordFiler{value: []byte("record")})
+
+	link := filer.NewHardLinkId()
+	isRecord := func(value []byte, err error) error {
+		if err == nil && string(value) != "record" {
+			err = fmt.Errorf("got %q", value)
+		}
+		return err
+	}
+	for name, call := range map[string]func(ctx context.Context, fs *FilerServer) error{
+		"find": func(ctx context.Context, fs *FilerServer) error {
+			_, err := fs.findEntryAtOwner(ctx, "/buckets/b/f")
+			return err
+		},
+		"create": func(ctx context.Context, fs *FilerServer) error {
+			return fs.createEntryAtOwner(ctx, &filer.Entry{FullPath: "/buckets/b/f"}, 255)
+		},
+		"link": func(ctx context.Context, fs *FilerServer) error {
+			return isRecord(fs.linkRecordAtOwner(ctx, link))
+		},
+		"link of an unknown bucket": func(ctx context.Context, fs *FilerServer) error {
+			return isRecord(fs.linkRecordAtOwner(ctx, filer.NewHardLinkId()))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			master := &shardMaster{leaseMs: 10_000}
+			fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+			require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), link, []byte("old record")))
+			master.set(1, gone, 10_000)
+			require.NoError(t, fs.renewBucketLease(ctx))
+			time.AfterFunc(300*time.Millisecond, func() { master.set(2, next, 10_000) })
+			require.NoError(t, call(ctx, fs))
+		})
+	}
+}
+
+// droppingFiler gets requests, and answers none.
+type droppingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	net.Listener
+	received atomic.Int32
+	conns    chan net.Conn
+}
+
+func (f *droppingFiler) Accept() (net.Conn, error) {
+	conn, err := f.Listener.Accept()
+	if err == nil {
+		f.conns <- conn
+	}
+	return conn, err
+}
+
+func (f *droppingFiler) drop() error {
+	f.received.Add(1)
+	(<-f.conns).Close()
+	return status.Error(codes.Unavailable, "dropped")
+}
+
+func (f *droppingFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return nil, f.drop()
+}
+
+func (f *droppingFiler) StreamRenameEntry(*filer_pb.StreamRenameEntryRequest, filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	return f.drop()
+}
+
+func (f *droppingFiler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	f.received.Add(1)
+	conn, _, _ := w.(http.Hijacker).Hijack()
+	conn.Close()
+}
+
+// The owner may have made a change before its answer got lost.
+func TestLostAnswersAreNotAskedForAgain(t *testing.T) {
+	for name, call := range map[string]func(ctx context.Context, fs *FilerServer) error{
+		"unary": func(ctx context.Context, fs *FilerServer) error {
+			return pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				_, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: &filer_pb.Entry{Name: "f"}})
+				return err
+			})
+		},
+		"stream": func(ctx context.Context, fs *FilerServer) error {
+			return pb.WithFilerClient(true, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				stream, err := client.StreamRenameEntry(ctx, &filer_pb.StreamRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "f", NewDirectory: "/buckets/b", NewName: "g"})
+				if err == nil {
+					_, err = stream.Recv()
+				}
+				return err
+			})
+		},
+		"nested": func(ctx context.Context, fs *FilerServer) error {
+			return fs.createEntryAtOwner(ctx, &filer.Entry{FullPath: "/buckets/b/f"}, 255)
+		},
+		"HTTP": func(ctx context.Context, fs *FilerServer) error {
+			recorder := httptest.NewRecorder()
+			fs.proxyToBucketOwner(recorder, httptest.NewRequest(http.MethodPut, "/buckets/b/f", strings.NewReader("data")).WithContext(ctx), nil)
+			if recorder.Code != http.StatusOK {
+				return fmt.Errorf("%d %s", recorder.Code, recorder.Body)
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			owner := &droppingFiler{Listener: listener, conns: make(chan net.Conn, 100)}
+			address := serveFiler(t, owner, owner)
+			if name == "HTTP" {
+				server := httptest.NewServer(owner)
+				defer server.Close()
+				address = pb.ServerAddress(strings.TrimPrefix(server.URL, "http://"))
+			}
+			master := &shardMaster{leaseMs: 10_000}
+			fs := newShardTestFiler(t, startFakeMasterServerForLeaderLookup(t, master))
+			master.set(1, address, 10_000)
+			require.NoError(t, fs.renewBucketLease(ctx))
+			began := time.Now()
+			require.Error(t, call(ctx, fs))
+			require.Less(t, time.Since(began), notWriteOwnerRetryLimit/2)
+			require.EqualValues(t, 1, owner.received.Load())
+		})
+	}
 }
