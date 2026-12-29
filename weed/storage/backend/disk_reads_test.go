@@ -1,0 +1,83 @@
+package backend
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func openTestDiskFile(t testing.TB) *DiskFile {
+	name := filepath.Join(t.TempDir(), "1.dat")
+	require.NoError(t, os.WriteFile(name, []byte("12345678"), 0o644))
+	f, err := os.Open(name)
+	require.NoError(t, err)
+	df := NewDiskFile(f)
+	t.Cleanup(func() { df.Close() })
+	return df
+}
+
+func setDiskHangTime(t *testing.T, d time.Duration) {
+	before := diskHangTime
+	diskHangTime = d
+	t.Cleanup(func() { diskHangTime = before })
+}
+
+func TestReadsOfADiskThatHangsAreRefused(t *testing.T) {
+	setDiskHangTime(t, 100*time.Millisecond)
+	hanging, other := openTestDiskFile(t), openTestDiskFile(t)
+	buf := make([]byte, 8)
+	for range MaxDiskReads - 1 {
+		require.NoError(t, hanging.reads.Begin())
+	}
+	_, err := hanging.ReadAt(buf, 0)
+	require.NoError(t, err, "one more read is allowed")
+
+	require.NoError(t, hanging.reads.Begin())
+	start := time.Now()
+	_, err = hanging.ReadAt(buf, 0)
+	require.ErrorIs(t, err, ErrDiskHangs)
+	require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond, "the disk gets some time")
+	_, err = hanging.Snapshot().ReadAt(buf, 0)
+	require.ErrorIs(t, err, ErrDiskHangs)
+	_, err = other.ReadAt(buf, 0)
+	require.NoError(t, err, "a read of another disk")
+
+	hanging.reads.End()
+	_, err = hanging.ReadAt(buf, 0)
+	require.NoError(t, err, "once the disk answers again")
+}
+
+// A disk with more reads than it may have at a time is only slow as long as some
+// of them finish.
+func TestReadsOfABusyDiskWait(t *testing.T) {
+	setDiskHangTime(t, time.Second)
+	df := openTestDiskFile(t)
+	for range MaxDiskReads {
+		require.NoError(t, df.reads.Begin())
+	}
+	const waiting = 10
+	errs := make(chan error, waiting)
+	for range waiting {
+		go func() { errs <- df.reads.Begin() }()
+	}
+	for range waiting {
+		time.Sleep(150 * time.Millisecond)
+		df.reads.End()
+		require.NoError(t, <-errs)
+	}
+}
+
+func BenchmarkDiskFileReadAt(b *testing.B) {
+	df := openTestDiskFile(b)
+	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, 8)
+		for pb.Next() {
+			if _, err := df.ReadAt(buf, 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

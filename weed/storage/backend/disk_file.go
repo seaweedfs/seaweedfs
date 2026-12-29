@@ -23,6 +23,7 @@ type DiskFile struct {
 	fileSize     int64
 	modTime      time.Time
 	reader       *datReader
+	reads        *DiskReads
 }
 
 func NewDiskFile(f *os.File) *DiskFile {
@@ -40,6 +41,7 @@ func NewDiskFile(f *os.File) *DiskFile {
 		File:         f,
 		fileSize:     offset,
 		modTime:      stat.ModTime(),
+		reads:        DiskReadsOf(f),
 	}
 }
 
@@ -59,6 +61,10 @@ func (df *DiskFile) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (df *DiskFile) readAt(f *os.File, r *datReader, p []byte, off int64) (n int, err error) {
+	if err = df.reads.Begin(); err != nil {
+		return 0, err
+	}
+	defer df.reads.End()
 	if r != nil && off >= 0 && int64(len(p)) <= math.MaxInt64-directAlign-off {
 		n, err = df.readAtMode(f, r, p, off)
 	} else {

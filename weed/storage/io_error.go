@@ -6,6 +6,7 @@ import (
 	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 )
 
 const IoErrorTolerance = 3
@@ -25,6 +26,9 @@ func (t *IoErrorTracker) checkReadWriteError(err error) {
 	if isStorageIoError(err) {
 		t.noteIoError(err)
 		return
+	}
+	if errors.Is(err, backend.ErrDiskHangs) {
+		return // the disk was not asked
 	}
 	t.clearIoError()
 }

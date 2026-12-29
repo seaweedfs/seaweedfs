@@ -1,0 +1,55 @@
+package erasure_coding
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
+	"github.com/stretchr/testify/require"
+)
+
+// Reads of a shard and of an index count as reads of their disk.
+func TestEcReadsAreReadsOfTheirDisk(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(dir+"/7.ec00", make([]byte, 16), 0o644))
+	require.NoError(t, os.WriteFile(dir+"/7.ecx", make([]byte, 16), 0o644))
+	shard, err := NewEcVolumeShard("", dir, "", 7, 0)
+	require.NoError(t, err)
+	defer shard.Close()
+	ecx, err := os.Open(dir + "/7.ecx")
+	require.NoError(t, err)
+	defer ecx.Close()
+
+	reads := backend.DiskReadsOf(ecx)
+	for range backend.MaxDiskReads {
+		require.NoError(t, reads.Begin())
+	}
+	done := make(chan error, 2)
+	go func() {
+		_, err := shard.ReadAt(make([]byte, 16), 0)
+		done <- err
+	}()
+	go func() {
+		_, _, err := SearchNeedleFromSortedIndex(ecx, 16, 0, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("a read did not wait for the others of its disk: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	reads.End()
+	require.NoError(t, <-done)
+	require.NoError(t, <-done)
+}
+
+func TestRefusedReadKeepsTheIoErrorsOfAnEcVolume(t *testing.T) {
+	ev := &EcVolume{}
+	ev.CheckReadWriteError(syscall.EIO)
+	ev.CheckReadWriteError(fmt.Errorf("read: %w", backend.ErrDiskHangs))
+	_, count, _ := ev.GetIoErrorState()
+	require.EqualValues(t, 1, count)
+}

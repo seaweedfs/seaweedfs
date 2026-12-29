@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
@@ -68,6 +69,18 @@ func TestCheckReadWriteErrorNonEIOResetsStreak(t *testing.T) {
 	v.checkReadWriteError(fmt.Errorf("eio: %w", syscall.EIO))
 	if _, count, _ := v.getIoErrorState(); count != 1 {
 		t.Fatalf("EIO after non-EIO did not restart streak: count=%d, want 1", count)
+	}
+}
+
+// A read that is refused because the disk hangs says nothing about the errors of
+// those that it did answer.
+func TestCheckReadWriteErrorRefusedReadKeepsStreak(t *testing.T) {
+	v := &Volume{}
+	v.checkReadWriteError(syscall.EIO)
+	v.checkReadWriteError(fmt.Errorf("read: %w", backend.ErrDiskHangs))
+	v.checkReadWriteError(syscall.EIO)
+	if _, count, _ := v.getIoErrorState(); count != 2 {
+		t.Fatalf("count = %d, want 2", count)
 	}
 }
 
