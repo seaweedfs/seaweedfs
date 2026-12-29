@@ -514,6 +514,41 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	}
 }
 
+// A proxied 404 marked X-Volume-Not-Local is the source having no server for
+// the volume, not a missing needle, whether read from the start or resuming.
+func TestReadPartProxyVolumeNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset int64
+	}{
+		{"no offset", 0},
+		{"resuming from an offset", 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Volume-Not-Local", "true")
+				http.Error(w, "Not Found", http.StatusNotFound)
+			}))
+			defer server.Close()
+			address := strings.TrimPrefix(server.URL, "http://")
+			filerSource := &FilerSource{}
+			if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+				t.Fatal(err)
+			}
+			_, _, resp, err := filerSource.ReadPart("5617,01abc", tc.offset)
+			if !errors.Is(err, ErrVolumeNotFound) {
+				t.Fatalf("a marked proxied 404 must be ErrVolumeNotFound, got %v", err)
+			}
+			if errors.Is(err, ErrChunkNotFound) {
+				t.Fatalf("a volume-level 404 must not be a confirmed missing chunk: %v", err)
+			}
+			if resp != nil {
+				t.Fatal("expected no response alongside the error")
+			}
+		})
+	}
+}
+
 func TestReadPartViaFilerProxySendsBasicAuth(t *testing.T) {
 	check := security.NewBasicAuth("admin", "secret")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

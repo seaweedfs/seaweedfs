@@ -232,6 +232,9 @@ func (fs *FilerSource) ReadPart(fileId string, offset int64) (filename string, h
 		filename, header, resp, err = downloadFn(fileUrl, jwt, offset)
 		if err != nil {
 			glog.V(0).Infof("read part %s via filer proxy %s offset %d: %v", fileId, fs.address, offset, err)
+			if errors.Is(err, util_http.ErrNotFound) && header.Get(util_http.VolumeNotLocalHeader) != "" {
+				err = fmt.Errorf("%w: %w", ErrVolumeNotFound, err)
+			}
 			return "", nil, nil, err
 		}
 		glog.V(4).Infof("read part %s via filer proxy %s offset %d content-length:%s", fileId, fs.address, offset, header.Get("Content-Length"))
