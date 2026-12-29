@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -364,5 +365,29 @@ func TestDeleteObjectsWaitsOnceForBusyKeys(t *testing.T) {
 	var result DeleteObjectsResponse
 	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
 	require.Len(t, result.Errors, deletes)
+	require.Less(t, time.Since(started), 2*time.Second)
+}
+
+// The key held what If-Match names and is then written with other content all the
+// time: the delete is refused, and does not wait for the writes to stop.
+func TestDeleteObjectIfMatchIsRefusedWhileTheKeyIsWritten(t *testing.T) {
+	s3a, filer := newBusyKeyServer(t, 0)
+	filer.mu.Lock()
+	first := filer.entries["/buckets/b/k"]
+	txns := 0
+	filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+		txns++
+		content := []byte(strconv.Itoa(txns))
+		filer.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Content: content, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(content)), Mtime: int64(txns)}}
+	}
+	filer.mu.Unlock()
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	r.Header.Set("If-Match", s3a.getObjectETag(first))
+	w := httptest.NewRecorder()
+
+	started := time.Now()
+	s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+
+	require.Equal(t, http.StatusPreconditionFailed, w.Code, w.Body.String())
 	require.Less(t, time.Since(started), 2*time.Second)
 }

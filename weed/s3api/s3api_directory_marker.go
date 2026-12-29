@@ -426,9 +426,9 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 			return 0, err
 		}
 		markerOnly := isDirectoryMarkerOnly(entry)
-		if ifMatch != nil && (entry == nil || markerOnly || previous != nil && proto.Equal(previous, entry)) {
-			// Nothing is stored for the key, or the condition failed on the entry
-			// as it still is, so on If-Match.
+		if ifMatch != nil && (entry == nil || markerOnly || previous != nil && (proto.Equal(previous, entry) || !s3a.deleteConditionNames(ifMatch, entry))) {
+			// Nothing is stored for the key, the condition failed on the entry as
+			// it still is, so on If-Match, or the key was written with another ETag.
 			return 0, errObjectPrecondition
 		}
 
@@ -500,6 +500,17 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 		}
 		previous = entry
 	}
+}
+
+// deleteConditionNames tells whether entry has an ETag that ifMatch, a condition
+// of buildDeleteCondition, asks for.
+func (s3a *S3ApiServer) deleteConditionNames(ifMatch *filer_pb.WriteCondition, entry *filer_pb.Entry) bool {
+	for _, c := range ifMatch.GetClauses() {
+		if c.Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && !s3a.etagMatches(strings.Join(c.Etags, ","), s3a.getObjectETag(entry), c.AllowWeak) {
+			return false
+		}
+	}
+	return true
 }
 
 // deleteObjectKeyOnOwner runs deleteObjectKey where the key's writes commit: on
