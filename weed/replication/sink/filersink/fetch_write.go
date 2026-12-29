@@ -695,12 +695,14 @@ func isRetryableNetworkError(err error) bool {
 }
 
 // isRetryableUploadError reports whether a target upload failure is a transient
-// transport interruption worth backing off on. An answer the target gave with
-// an HTTP status is not a network failure, whatever words its formatted error
-// (which carries the target URL) might match; the attempt bound handles it.
+// transport interruption worth backing off on. A failure status the target
+// answered with (4xx or 5xx) is not a network failure, whatever words its
+// formatted error (which carries the target URL) might match; the attempt bound
+// handles it. A success status whose response body was cut off still is a
+// transport failure, so its error's cause is checked normally.
 // Backpressure and permanent rejections are classified before this check.
 func isRetryableUploadError(err error) bool {
-	if operation.IsUploadAnswered(err) {
+	if operation.IsUploadAnsweredFailure(err) {
 		return false
 	}
 	return isRetryableNetworkError(err)

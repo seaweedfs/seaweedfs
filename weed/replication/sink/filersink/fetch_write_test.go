@@ -2864,6 +2864,36 @@ func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
 	}
 }
 
+// A 201 response whose body is cut off is still an interrupted transport
+// reply, not an answered upload failure: it must stay retryable so temporary
+// connection errors cannot exhaust the non-network attempt bound.
+func TestInterruptedSuccessReplyRemainsRetryableUploadError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("{"))
+	}))
+	defer server.Close()
+
+	uploader := operation.NewUploaderWithHttpClient(&http.Client{})
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   server.URL + "/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the truncated 201 response")
+	}
+	if !operation.IsUploadAnswered(err) {
+		t.Fatalf("expected a 201 reply to count as answered, got %v", err)
+	}
+	if operation.IsUploadAnsweredFailure(err) {
+		t.Fatalf("truncated 201 reply must not count as an answered failure, got %v", err)
+	}
+	if !isRetryableUploadError(err) {
+		t.Fatalf("truncated 201 reply should remain a retryable upload error, got %v", err)
+	}
+}
+
 // An upload failure the target answered with an HTTP status is not a network
 // interruption: matching keywords in the formatted target URL would let a
 // host name containing "unavailable" make both loops retry it forever. Use a

@@ -240,6 +240,13 @@ func IsUploadAnswered(err error) bool {
 	return errors.As(err, &se) && se.StatusCode != 0
 }
 
+// IsUploadAnsweredFailure reports whether a failed upload carries a failure
+// status (4xx or 5xx) the volume server answered, as opposed to a request that
+// got no answer or a success status whose response body was interrupted.
+func IsUploadAnsweredFailure(err error) bool {
+	return answeredFailure(err)
+}
+
 // IsUploadUnanswered reports whether a failed upload was sent whole and the
 // volume server did not answer within the transport's response header timeout.
 func IsUploadUnanswered(err error) bool {
