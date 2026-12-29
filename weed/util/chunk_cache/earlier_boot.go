@@ -48,11 +48,13 @@ func noteBoot(dir string) {
 	}
 }
 
-// emptyDiskFiles drops the chunks of all disk files and reports whether it
-// could. A file it could not empty stays closed, see OnDiskCacheLayer.reset.
+// emptyDiskFiles drops the chunks of all disk files and reports whether none is
+// left. A file it could not empty stays closed, see OnDiskCacheLayer.reset, and
+// one that did not open keeps its chunks.
 func (c *TieredChunkCache) emptyDiskFiles() bool {
 	emptied := true
 	for _, layer := range c.diskCaches {
+		emptied = emptied && !layer.skippedFile
 		for i := range layer.diskCaches {
 			emptied = layer.reset(i) && emptied
 		}

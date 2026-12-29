@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +113,42 @@ func TestFilesInUseAreNotDropped(t *testing.T) {
 	setChunks(c, 6, 6)
 	if got := chunksIn(t, c); got != "[1 2 3 4 5 6]" {
 		t.Errorf("found chunks %s in the cache that has the files open", got)
+	}
+}
+
+// A file that does not open after the machine came up keeps its chunks, so the
+// next start has to drop them.
+func TestFileThatDidNotOpenIsDroppedByTheNextStart(t *testing.T) {
+	setBoot(t, "first")
+	dir := t.TempDir()
+	open := func() *TieredChunkCache { return NewTieredChunkCache(0, dir, 256, 1<<20, nil) }
+	c := open()
+	setChunks(c, 1, 5)
+	c.Shutdown()
+
+	setBoot(t, "second")
+	files, _ := filepath.Glob(filepath.Join(dir, "*.dat"))
+	files = slices.DeleteFunc(files, func(file string) bool {
+		info, err := os.Stat(file)
+		return err != nil || info.Size() == 0
+	})
+	if len(files) != 1 {
+		t.Fatalf("chunks are in files %v, want one", files)
+	}
+	inUse, err := LoadOrCreateChunkCacheVolume(strings.TrimSuffix(files[0], ".dat"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = open()
+	if got := chunksIn(t, c); got != "[]" {
+		t.Errorf("found chunks %s without the file that has them", got)
+	}
+	c.Shutdown()
+	inUse.Shutdown()
+
+	c = open()
+	defer c.Shutdown()
+	if got := chunksIn(t, c); got != "[]" {
+		t.Errorf("found chunks %s of the earlier boot once the file opened", got)
 	}
 }
