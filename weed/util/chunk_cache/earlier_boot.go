@@ -50,19 +50,26 @@ func noteBoot(dir string) {
 
 // emptyDiskFiles drops the chunks of all disk files and reports whether none is
 // left in dir. A file it could not empty stays closed, see
-// OnDiskCacheLayer.reset. One that this cache has not open keeps its chunks: it
-// did not open, or is one of a larger cache before this one.
+// OnDiskCacheLayer.reset. The files of a larger cache before this one are
+// emptied too, and stay closed. One that another process has open keeps its
+// chunks.
 func (c *TieredChunkCache) emptyDiskFiles(dir string) bool {
-	emptied, opened := true, make(map[string]bool)
+	emptied, seen := true, make(map[string]bool)
 	for _, layer := range c.diskCaches {
 		for i := range layer.diskCaches {
-			opened[filepath.Base(layer.diskCaches[i].fileName)] = true
+			seen[filepath.Base(layer.diskCaches[i].fileName)] = true
 			emptied = layer.reset(i) && emptied
 		}
 	}
 	entries, err := os.ReadDir(dir)
-	return emptied && err == nil && !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		name := entry.Name()
-		return isDiskLayerFile(name) && !opened[strings.TrimSuffix(name, filepath.Ext(name))]
-	})
+	for _, entry := range entries {
+		name := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		if !isDiskLayerFile(entry.Name()) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		v, openErr := LoadOrCreateChunkCacheVolume(filepath.Join(dir, name), 0)
+		emptied = openErr == nil && v.doReset() == nil && emptied
+	}
+	return emptied && err == nil
 }

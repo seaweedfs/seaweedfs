@@ -117,7 +117,8 @@ func TestFilesInUseAreNotDropped(t *testing.T) {
 }
 
 // A smaller cache that starts after the machine came up opens only some of the
-// files. The others keep their chunks, so a larger one after it has to drop them.
+// files. It empties the others as well, so a larger one after it does not find
+// their chunks, and its own are kept from then on.
 func TestFilesOfALargerCacheAreDroppedOnceTheyOpen(t *testing.T) {
 	setBoot(t, "first")
 	dir := t.TempDir()
@@ -150,6 +151,12 @@ func TestFilesOfALargerCacheAreDroppedOnceTheyOpen(t *testing.T) {
 	c = open()
 	if got := chunksIn(t, c); got != "[]" {
 		t.Errorf("found chunks %s without the files that have them", got)
+	}
+	setChunks(c, 6, 7)
+	c.Shutdown()
+	c = open()
+	if got := chunksIn(t, c); got != "[6 7]" {
+		t.Errorf("found chunks %s after an exit of the process", got)
 	}
 	c.Shutdown()
 
