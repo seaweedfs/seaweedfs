@@ -299,6 +299,10 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	}
 
 	first := start("10.0.0.1:8888")
+	// what a filer stamps right after it got its store is covered already
+	if _, err := store.KvGet(context.Background(), []byte(first.metaLogClockKey())); err != nil {
+		t.Fatalf("nothing is saved yet when the store is set: %v", err)
+	}
 	reported := first.LocalDeliveredThroughTsNs(time.Now().Add(5 * time.Minute).UnixNano())
 	stop(first)
 

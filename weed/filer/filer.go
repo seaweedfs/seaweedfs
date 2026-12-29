@@ -518,6 +518,7 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	isFresh = f.setOrLoadFilerStoreSignature(store)
 	f.replayUnflushedMetaLog()
 	f.restoreMetaLogClock()
+	f.keepMetaLogClock(LogFlushInterval) // before anything can be stamped
 
 	// Recover deletions that were pending when a previous process died, and keep
 	// the durable ledger snapshotted while running (see filer_deletion_persist.go).
