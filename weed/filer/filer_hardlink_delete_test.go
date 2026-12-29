@@ -428,7 +428,40 @@ func TestRecursiveDeleteAnnouncesTheLinkCountOfEachDelete(t *testing.T) {
 	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), "/d/sub", true, false, true, false, nil, time.Time{}))
 	require.Equal(t, int32(1), linkCount(t, store, id))
 
-	var announced []int32
+	require.Equal(t, []int32{3, 2}, announcedLinkCounts(t, f))
+}
+
+// A name that could not be read or deleted by itself is announced once the
+// folder's delete took it, with the count as listed: the file has a name left.
+// If it stays, it is not announced.
+func TestRecursiveDeleteAnnouncesANameOnlyOnceItIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fail        func(store *stubFilerStore)
+		ignoreError bool
+		announced   []int32
+	}{
+		{"read fails", func(s *stubFilerStore) { s.findErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, true, []int32{3, 3}},
+		{"delete fails", func(s *stubFilerStore) { s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, true, []int32{3, 3}},
+		{"delete fails and stops the rest", func(s *stubFilerStore) { s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			f := newTestFiler(t, store, NewFilerRemoteStorage())
+			store.entries["/d/sub"] = &Entry{FullPath: "/d/sub", Attr: Attr{Mode: os.ModeDir | 0o755}}
+			linkedFile(t, store, "/d/sub/a", "/d/sub/b", "/d/c")
+			tc.fail(store)
+
+			err := f.DeleteEntryMetaAndData(context.Background(), "/d/sub", true, tc.ignoreError, true, false, nil, time.Time{})
+			require.Equal(t, tc.ignoreError, err == nil, "%v", err)
+			require.Equal(t, tc.announced, announcedLinkCounts(t, f))
+		})
+	}
+}
+
+// announcedLinkCounts returns the link count in each delete event of a file.
+func announcedLinkCounts(t *testing.T, f *Filer) (announced []int32) {
+	t.Helper()
 	_, _, err := f.LocalMetaLogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(1, log_buffer.EvictionGatedOffset), 0,
 		func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
 			event := &filer_pb.SubscribeMetadataResponse{}
@@ -441,5 +474,5 @@ func TestRecursiveDeleteAnnouncesTheLinkCountOfEachDelete(t *testing.T) {
 			return false, nil
 		})
 	require.NoError(t, err)
-	require.Equal(t, []int32{3, 2}, announced)
+	return announced
 }
