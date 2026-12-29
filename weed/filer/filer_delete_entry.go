@@ -68,6 +68,25 @@ func IsMetadataOnlyDelete(oldEntry *filer_pb.Entry) bool {
 	return marked
 }
 
+// ExtReplacedByRenameKey marks the entry in the delete event of a file that a
+// rename replaced. The event of the rename follows and brings the new file, so a
+// filer that applies both to its own store leaves the old one there until then.
+// It is set on the event only, like ExtKeepRemoteObjectKey.
+const ExtReplacedByRenameKey = "Seaweed-X-Replaced-By-Rename"
+
+// IsReplacedByRename reports a delete event's entry marked with
+// ExtReplacedByRenameKey.
+func IsReplacedByRename(oldEntry *filer_pb.Entry) bool {
+	_, marked := oldEntry.GetExtended()[ExtReplacedByRenameKey]
+	return marked
+}
+
+// dropEventMarks takes what is set on events only off an entry to store.
+func dropEventMarks(entry *Entry) {
+	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	delete(entry.Extended, ExtReplacedByRenameKey)
+}
+
 type keepRemoteObjectKey struct{}
 
 // WithKeepRemoteObject marks a delete as metadata-only: neither the filer nor
@@ -107,12 +126,17 @@ func deleteEventEntry(ctx context.Context, entry *Entry) *Entry {
 	if !keepsRemoteObject(ctx) {
 		return entry
 	}
+	return MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+}
+
+// MarkedForEvent returns a copy of entry with key set, for an event.
+func MarkedForEvent(entry *Entry, key string) *Entry {
 	marked := entry.ShallowClone()
 	marked.Extended = maps.Clone(entry.Extended)
 	if marked.Extended == nil {
 		marked.Extended = map[string][]byte{}
 	}
-	marked.Extended[ExtKeepRemoteObjectKey] = []byte("true")
+	marked.Extended[key] = []byte("true")
 	return marked
 }
 

@@ -1119,8 +1119,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	}
 
 	if existingTarget != nil {
+		replaced := existingTarget
+		if !replaced.IsDirectory() {
+			replaced = filer.MarkedForEvent(replaced, filer.ExtReplacedByRenameKey)
+		}
 		*metadataEvents = append(*metadataEvents, metadataEvent{
-			oldEntry:        existingTarget,
+			oldEntry:        replaced,
 			deleteChunks:    true,
 			deleteOldRemote: existingTarget.Remote != nil && copiedRemote == nil && !deferredCopy,
 		})
