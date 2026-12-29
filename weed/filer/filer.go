@@ -1547,8 +1547,8 @@ func (f *Filer) Shutdown() {
 	// applies those old events over newer local state.
 	if f.MetaAggregator != nil {
 		f.MetaAggregator.Shutdown()
+		f.keepMetaLogClock(0)
 	}
-	f.keepMetaLogClock(0)
 	// Persist the deletion ledger one last time before the store closes, so a
 	// clean shutdown leaves the recovery set exactly consistent with reality.
 	f.snapshotDeletionLedger()

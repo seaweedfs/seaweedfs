@@ -100,16 +100,26 @@ func (p *peerClock) event(now time.Time) {
 // none of them would ever get these.
 const KvKeyMetaLogClock = "filer.metaLog.clock.v1"
 
+// metaLogClockKeys are the keys the clock is kept under, the last one in a store
+// that is shared with other filers. A pod that is started again often has another
+// address, but still its host name.
+func (f *Filer) metaLogClockKeys() []string {
+	if f.Dlm == nil {
+		return []string{KvKeyMetaLogClock}
+	}
+	return []string{KvKeyMetaLogClock, KvKeyMetaLogClock + "." + f.logWriterHost()}
+}
+
 // loopKeepMetaLogClock saves it while the filer runs, for a start after a crash.
 func (f *Filer) loopKeepMetaLogClock() {
 	ticker := time.NewTicker(LogFlushInterval)
 	defer ticker.Stop()
 	for {
+		f.keepMetaLogClock(LogFlushInterval)
 		select {
 		case <-f.deletionQuit:
 			return
 		case <-ticker.C:
-			f.keepMetaLogClock(LogFlushInterval)
 		}
 	}
 }
@@ -117,34 +127,43 @@ func (f *Filer) loopKeepMetaLogClock() {
 // keepMetaLogClock saves what is reached now, and what can be reached until the
 // next save.
 func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
-	reached := f.metaLogInflight.reached()
-	if reached == 0 {
-		return
-	}
+	reached := f.metaLogInflight.fence()
 	value := make([]byte, 16)
 	util.Uint64toBytes(value, uint64(reached))
 	util.Uint64toBytes(value[8:], uint64(reached+int64(untilNext)))
-	key := f.metaLogKey(KvKeyMetaLogClock)
+	keys := f.metaLogClockKeys()
+	key := keys[0]
+	if f.MetaAggregator != nil && f.MetaAggregator.storeShared.Load() {
+		key = keys[len(keys)-1]
+	}
 	if err := f.Store.KvPut(context.Background(), []byte(key), value); err != nil {
 		glog.Warningf("save %s: %v", key, err)
 	}
 }
 
 // restoreMetaLogClock goes on from what the last run had reached if the clock is
-// behind that.
+// behind that. If it crashed and the clock is behind by less than what it can
+// have reached since its last save, that cannot be told from a clock that is
+// right.
 func (f *Filer) restoreMetaLogClock() {
 	var reached, end int64
-	for _, key := range f.metaLogKeys(KvKeyMetaLogClock) {
-		value, err := f.Store.KvGet(context.Background(), []byte(key))
-		if err == nil && len(value) == 16 {
+	for _, key := range f.metaLogClockKeys() {
+		var value []byte
+		if err := util.Retry("read "+key, func() (err error) {
+			if value, err = f.Store.KvGet(context.Background(), []byte(key)); errors.Is(err, ErrKvNotFound) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			glog.Errorf("read %s: %v", key, err)
+		} else if len(value) == 16 {
 			reached = max(reached, int64(util.BytesToUint64(value[:8])))
 			end = max(end, int64(util.BytesToUint64(value[8:])))
-		} else if !errors.Is(err, ErrKvNotFound) {
-			glog.Warningf("read %s: %d bytes, %v", key, len(value), err)
 		}
 	}
 	if behind := time.Duration(reached - time.Now().UnixNano()); behind > 0 {
 		glog.Warningf("the clock is %v behind what this filer has already reported: changes are stamped after that until the clock has passed it", behind)
 		f.metaLogInflight.delivered(end)
+		f.startedTsNs = max(f.startedTsNs, end) // what the last run wrote is from before this start
 	}
 }

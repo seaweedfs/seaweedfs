@@ -25,15 +25,11 @@ func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte
 		return err
 	}
 
-	// A reader skips the chunk when its position is past this time, which can be
-	// before the records after the clock was set back.
-	chunk.ModifiedTsNs = max(chunk.ModifiedTsNs, lastTsNs)
-
 	// The piece is already uploaded; commit it on a detached context so an
 	// expired shutdown deadline does not strand the chunk.
 	ctx = context.WithoutCancel(ctx)
 
-	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec)
+	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec, lastTsNs)
 }
 
 // These name, on a metadata log file, the filer that wrote it. The id in the
@@ -56,7 +52,7 @@ func (f *Filer) logWriterHost() string {
 
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
-func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32) error {
+func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32, lastTsNs int64) error {
 	// Expiry cleanup deletes by path under this lock, so it cannot remove the
 	// row this append writes after the old one expired.
 	if lt := f.EntryLockTable; lt != nil {
@@ -70,7 +66,7 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 			Attr: Attr{
 				// The volume counts the chunk's TTL from its append, so the
 				// row's must not start later.
-				Crtime: time.Unix(0, min(chunk.ModifiedTsNs, time.Now().UnixNano())),
+				Crtime: time.Unix(0, chunk.ModifiedTsNs),
 				Mtime:  time.Now(),
 				Mode:   os.FileMode(0644),
 				Uid:    OS_UID,
@@ -91,6 +87,10 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 	} else {
 		chunk.Offset = int64(TotalSize(entry.GetChunks()))
 	}
+
+	// A reader skips the chunk when its position is past this time, which is
+	// before the records if the clock was set back after they were stamped.
+	chunk.ModifiedTsNs = max(chunk.ModifiedTsNs, lastTsNs)
 
 	// append to existing chunks
 	entry.Chunks = append(entry.GetChunks(), chunk)

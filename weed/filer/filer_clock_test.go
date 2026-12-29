@@ -278,6 +278,7 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	start := func(host pb.ServerAddress) *Filer {
 		f := NewFiler(pb.ServerDiscovery{}, nil, host, "", "", "", "", 255, nil)
 		f.SetStore(store)
+		followSelf(f, host)
 		return f
 	}
 	stop := func(f *Filer) {
@@ -298,14 +299,22 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	second := start("10.0.0.2:8888") // a pod has another address
 	stamp := second.LogFenceTsNs()
 	wantJustAbove("restarted", stamp, reported)
+	if second.startedTsNs <= reported {
+		t.Fatal("log files of the first run count as written since the start of the second")
+	}
 	stop(second)
 
+	// In a store shared with other filers, each keeps its own clock.
 	third := start("10.0.0.3:8888")
+	third.MetaAggregator.storeShared.Store(true)
 	t.Cleanup(func() { close(third.deletionQuit) })
 	saved := third.LogFenceTsNs()
 	wantJustAbove("restarted again", saved, stamp)
 	third.keepMetaLogClock(LogFlushInterval)
 	third.LogFenceTsNs() // is lost with the crash that follows
+	if err := store.KvDelete(context.Background(), []byte(KvKeyMetaLogClock)); err != nil {
+		t.Fatal(err)
+	}
 
 	fourth := start("10.0.0.4:8888")
 	wantJustAbove("restarted after a crash", fourth.LogFenceTsNs(), saved+int64(LogFlushInterval))

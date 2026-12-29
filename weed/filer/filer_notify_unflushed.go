@@ -22,23 +22,23 @@ const (
 	unflushedMetaLogPartSize = 64 * 1024
 )
 
-// metaLogKey scopes a key kept by this filer by address only once a peer has been
+// unflushedMetaLogKey scopes the kept log by address only once a peer has been
 // seen on this filer's store: a store of its own stays this filer's under
 // whatever address it restarts with.
-func (f *Filer) metaLogKey(key string) string {
+func (f *Filer) unflushedMetaLogKey() string {
 	if f.MetaAggregator != nil && f.MetaAggregator.storeShared.Load() {
-		keys := f.metaLogKeys(key)
-		return keys[len(keys)-1]
+		if key := f.scopedUnflushedMetaLogKey(); key != "" {
+			return key
+		}
 	}
-	return key
+	return KvKeyUnflushedMetaLog
 }
 
-// metaLogKeys are the keys under which an earlier run can have kept key.
-func (f *Filer) metaLogKeys(key string) []string {
+func (f *Filer) scopedUnflushedMetaLogKey() string {
 	if f.Dlm == nil || f.Dlm.Host == "" {
-		return []string{key}
+		return ""
 	}
-	return []string{key, key + "." + f.Dlm.Host.ToHttpAddress()}
+	return KvKeyUnflushedMetaLog + "." + f.Dlm.Host.ToHttpAddress()
 }
 
 // restoredMetaLog holds the kept copies a start restored until the log buffer
@@ -78,7 +78,7 @@ func (f *Filer) keepUnflushedMetaLog(buf []byte) error {
 	}
 	f.restoredMetaLog.parts = nil
 	f.restoredMetaLog.Unlock()
-	key := f.metaLogKey(KvKeyUnflushedMetaLog)
+	key := f.unflushedMetaLogKey()
 	parts, err := f.unflushedMetaLogParts(ctx, key)
 	if errors.Is(err, ErrKvNotFound) {
 		parts, err = 0, nil
@@ -151,9 +151,13 @@ func (f *Filer) dropRestoredMetaLogLocked() {
 // the kept copy stays until that flush lands.
 func (f *Filer) replayUnflushedMetaLog() {
 	ctx := context.Background()
+	keys := []string{KvKeyUnflushedMetaLog}
+	if scoped := f.scopedUnflushedMetaLogKey(); scoped != "" {
+		keys = append(keys, scoped)
+	}
 	var entries []*filer_pb.LogEntry
 	read := make(map[string]int)
-	for _, key := range f.metaLogKeys(KvKeyUnflushedMetaLog) {
+	for _, key := range keys {
 		data, parts, err := f.readUnflushedMetaLog(ctx, key)
 		if errors.Is(err, ErrKvNotFound) && parts == 0 {
 			continue

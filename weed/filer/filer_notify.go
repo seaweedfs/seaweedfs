@@ -164,13 +164,6 @@ func (t *metaLogInflight) delivered(positionNs int64) {
 	}
 }
 
-// reached returns the highest stamp or claim issued so far.
-func (t *metaLogInflight) reached() int64 {
-	t.Lock()
-	defer t.Unlock()
-	return max(t.lastStampNs, t.lastClaimNs)
-}
-
 // done removes a stamp once the event has been appended to the buffer.
 func (t *metaLogInflight) done(tsNs int64) {
 	t.Lock()
