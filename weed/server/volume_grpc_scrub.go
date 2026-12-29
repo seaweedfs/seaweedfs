@@ -76,6 +76,11 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			return nil, fmt.Errorf("unsupported volume scrub mode %d", m)
 		}
 
+		if len(serrs) != 0 && vs.store.GetVolume(vid) != v {
+			// what was found is not of the volume that is here now
+			details = append(details, fmt.Sprintf("volume %d was unmounted or replaced during the scrub; skipped", vid))
+			continue
+		}
 		totalVolumes += 1
 		totalFiles += uint64(files)
 		if len(serrs) != 0 {

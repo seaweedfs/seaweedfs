@@ -23,7 +23,7 @@ use tracing::{debug, error, info, warn};
 use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
 use crate::storage::disk_location::is_read_only_mount;
 use crate::storage::idx;
-use crate::storage::io::read_exact_at;
+use crate::storage::io::{FileHead, read_exact_at};
 use crate::storage::io_error::{IoErrorTracker, StreakMark};
 use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
@@ -829,6 +829,110 @@ impl NeedleStreamSource {
             } => reader.read_exact_at(file, buf, offset, *read_only),
             NeedleStreamSource::Remote(remote) => remote.read_exact_at(buf, offset),
         }
+    }
+}
+
+/// Checks a volume's content and index as they were when it was opened. It takes
+/// minutes for a large volume. A write that waited for it would hold up all reads
+/// behind it, so it has files of its own and needs no lock: writes append past the
+/// sizes it knows, and a vacuum puts other files in the place of these. Mirrors
+/// Go's volumeScrub.
+struct VolumeScrub {
+    volume_id: VolumeId,
+    version: Version,
+    idx_file: File,
+    idx_file_size: i64,
+    source: NeedleStreamSource,
+    dat_size: u64,
+}
+
+impl VolumeScrub {
+    fn run(&self) -> (u64, Vec<String>) {
+        let (version, dat_size) = (self.version, self.dat_size);
+        let mut idx_file = FileHead::new(&self.idx_file, self.idx_file_size as u64);
+
+        // Full scrub also runs the index structural check.
+        let (_, mut broken) =
+            crate::storage::idx::check_index_file(&mut idx_file, self.idx_file_size, version);
+
+        let mut count: u64 = 0;
+        let mut total_read: i64 = 0;
+        let dat_file = match &self.source {
+            NeedleStreamSource::Local(file) | NeedleStreamSource::Dat { file, .. } => Some(file),
+            NeedleStreamSource::Remote(_) => None,
+        };
+        let mut cache = ReadCacheDropper::new(dat_file, page_cache::OP_SCRUB, false);
+        let walk =
+            crate::storage::idx::walk_index_file(&mut idx_file, 0, |needle_id, offset, size| {
+                count += 1;
+                // A remote-tier delete records an offset-0 tombstone with no physical
+                // .dat bytes, so it must not contribute to total_read.
+                if offset.is_zero() && size.is_deleted() {
+                    return Ok(());
+                }
+                let on_disk_size = Size(size.raw() as i32);
+                // compute the actual size of the needle in disk, including needle header, body and alignment padding.
+                total_read += get_actual_size(on_disk_size, version);
+                let actual_offset = offset.to_actual_offset();
+                if actual_offset < 0 || actual_offset as u64 >= dat_size {
+                    broken.push(format!(
+                        "needle {} offset {} out of range (dat_size={})",
+                        needle_id.0, actual_offset, dat_size
+                    ));
+                    return Ok(());
+                }
+                let mut n = Needle {
+                    id: needle_id,
+                    ..Needle::default()
+                };
+                let read = read_needle_with(
+                    |buf, at| Ok(self.source.read_exact_at(buf, at)?),
+                    &mut n,
+                    actual_offset,
+                    on_disk_size,
+                    version,
+                );
+                cache.done(
+                    actual_offset as u64,
+                    get_actual_size(on_disk_size, version) as u64,
+                );
+                if let Err(e) = read {
+                    broken.push(format!(
+                        "failed to read needle {} on volume {}: {}",
+                        needle_id.0, self.volume_id.0, e
+                    ));
+                } else if n.id != needle_id {
+                    // The data CRC does not cover the header: a damaged needle id
+                    // still reads clean while every live-needle lookup on this
+                    // replica keeps finding the index key here. (Go parity:
+                    // the check covers live needles too, not just tombstones.)
+                    broken.push(format!(
+                        "index key {} does not match needle's Id {} on volume {}",
+                        needle_id.0, n.id.0, self.volume_id.0
+                    ));
+                }
+                Ok(())
+            });
+        drop(cache);
+        if let Err(e) = walk {
+            broken.push(format!("walk index file: {}", e));
+        }
+
+        // Reconcile the physical .dat size against the needles read.
+        let want_size = total_read + SUPER_BLOCK_SIZE as i64;
+        if (dat_size as i64) < want_size {
+            broken.push(format!(
+                "data file for volume {} is smaller ({}) than the {} needles it contains ({})",
+                self.volume_id.0, dat_size, count, want_size
+            ));
+        } else if dat_size as i64 != want_size {
+            broken.push(format!(
+                "data file size for volume {} ({}) doesn't match the size for {} needles read ({})",
+                self.volume_id.0, dat_size, count, want_size
+            ));
+        }
+
+        (count, broken)
     }
 }
 
@@ -5598,13 +5702,16 @@ impl Volume {
     /// and a size that is a whole number of entries. Mirrors Go's Volume.ScrubIndex
     /// → idx.CheckIndexFile. Index-only; does not read the .dat.
     pub fn scrub_index(&self) -> Result<(u64, Vec<String>), VolumeError> {
-        let _guard = self.data_file_access_control.read_lock();
-        let (mut idx_file, idx_file_size) = match self.open_index_for_scrub() {
+        let opened = {
+            let _guard = self.data_file_access_control.read_lock();
+            self.open_index_for_scrub()
+        };
+        let (idx_file, idx_file_size) = match opened {
             Ok(v) => v,
             Err(msgs) => return Ok((0, msgs)),
         };
         Ok(crate::storage::idx::check_index_file(
-            &mut idx_file,
+            &mut FileHead::new(&idx_file, idx_file_size as u64),
             idx_file_size,
             self.version(),
         ))
@@ -5612,106 +5719,42 @@ impl Volume {
 
     /// Scrub the volume: walk the on-disk .idx (every physical row, including
     /// superseded and deleted entries), CRC-verify each live needle, and reconcile
-    /// the .dat size against the needles it indexes. Mirrors Go's Volume.Scrub →
-    /// scrubVolumeData. Returns (rows_walked, broken_needles).
+    /// the .dat size against the needles it indexes. Mirrors Go's Volume.Scrub.
+    /// Returns (rows_walked, broken_needles).
     pub fn scrub(&self) -> Result<(u64, Vec<String>), VolumeError> {
-        // Matches Go's scrubVolumeData: a volume with no data backend can't be
+        let guard = self.data_file_access_control.read_lock();
+        let scrub = match self.open_scrub()? {
+            Ok(scrub) => scrub,
+            Err(msgs) => return Ok((0, msgs)),
+        };
+        // the object of a volume on a remote tier goes with its download
+        let _guard = matches!(scrub.source, NeedleStreamSource::Remote(_)).then_some(guard);
+        Ok(scrub.run())
+    }
+
+    /// For a caller that holds a read lease on the data file. The inner error is
+    /// what a scrub reports of an index that it cannot use.
+    fn open_scrub(&self) -> Result<Result<VolumeScrub, Vec<String>>, VolumeError> {
+        // Matches Go's openScrub: a volume with no data backend can't be
         // scrubbed (and a zero dat_size would flag every needle out of range).
         if !self.has_data_backend() {
             return Err(VolumeError::NotFound);
         }
-        let _guard = self.data_file_access_control.read_lock();
-        let (mut idx_file, idx_file_size) = match self.open_index_for_scrub() {
+        let (idx_file, idx_file_size) = match self.open_index_for_scrub() {
             Ok(v) => v,
-            Err(msgs) => return Ok((0, msgs)),
+            Err(msgs) => return Ok(Err(msgs)),
         };
-
-        let version = self.version();
         let io = self.io.read().unwrap();
-        let dat_size = self
-            .current_dat_file_size_io(&io)
-            .map_err(VolumeError::Io)?;
-
-        // Full scrub also runs the index structural check.
-        let (_, mut broken) =
-            crate::storage::idx::check_index_file(&mut idx_file, idx_file_size, version);
-
-        let mut count: u64 = 0;
-        let mut total_read: i64 = 0;
-        let mut cache = ReadCacheDropper::new(io.dat_file.as_ref(), page_cache::OP_SCRUB, false);
-        let walk =
-            crate::storage::idx::walk_index_file(&mut idx_file, 0, |needle_id, offset, size| {
-                count += 1;
-                // A remote-tier delete records an offset-0 tombstone with no physical
-                // .dat bytes, so it must not contribute to total_read.
-                if offset.is_zero() && size.is_deleted() {
-                    return Ok(());
-                }
-                let on_disk_size = Size(size.raw() as i32);
-                // compute the actual size of the needle in disk, including needle header, body and alignment padding.
-                total_read += get_actual_size(on_disk_size, version);
-                let actual_offset = offset.to_actual_offset();
-                if actual_offset < 0 || actual_offset as u64 >= dat_size {
-                    broken.push(format!(
-                        "needle {} offset {} out of range (dat_size={})",
-                        needle_id.0, actual_offset, dat_size
-                    ));
-                    return Ok(());
-                }
-                // Lock held above; read directly via the unlocked path (matches Go).
-                let mut n = Needle {
-                    id: needle_id,
-                    ..Needle::default()
-                };
-                let mut read_option = ReadOption::default();
-                let read = self.read_needle_data_at_unlocked(
-                    &io,
-                    &mut n,
-                    actual_offset,
-                    on_disk_size,
-                    &mut read_option,
-                );
-                cache.done(
-                    actual_offset as u64,
-                    get_actual_size(on_disk_size, version) as u64,
-                );
-                if let Err(e) = read {
-                    broken.push(format!(
-                        "failed to read needle {} on volume {}: {}",
-                        needle_id.0, self.id.0, e
-                    ));
-                } else if n.id != needle_id {
-                    // The data CRC does not cover the header: a damaged needle id
-                    // still reads clean while every live-needle lookup on this
-                    // replica keeps finding the index key here. (Go parity:
-                    // the check covers live needles too, not just tombstones.)
-                    broken.push(format!(
-                        "index key {} does not match needle's Id {} on volume {}",
-                        needle_id.0, n.id.0, self.id.0
-                    ));
-                }
-                Ok(())
-            });
-        drop(cache);
-        if let Err(e) = walk {
-            broken.push(format!("walk index file: {}", e));
-        }
-
-        // Reconcile the physical .dat size against the needles read.
-        let want_size = total_read + SUPER_BLOCK_SIZE as i64;
-        if (dat_size as i64) < want_size {
-            broken.push(format!(
-                "data file for volume {} is smaller ({}) than the {} needles it contains ({})",
-                self.id.0, dat_size, count, want_size
-            ));
-        } else if dat_size as i64 != want_size {
-            broken.push(format!(
-                "data file size for volume {} ({}) doesn't match the size for {} needles read ({})",
-                self.id.0, dat_size, count, want_size
-            ));
-        }
-
-        Ok((count, broken))
+        Ok(Ok(VolumeScrub {
+            volume_id: self.id,
+            version: self.version(),
+            idx_file,
+            idx_file_size,
+            source: self.read_source(&io)?,
+            dat_size: self
+                .current_dat_file_size_io(&io)
+                .map_err(VolumeError::Io)?,
+        }))
     }
 
     /// Capture a `.dat` scan from `from_offset` that the caller can run after
@@ -12847,6 +12890,29 @@ mod tests {
             v.is_no_write_or_delete(),
             "volume with truncated .dat tail must load read-only"
         );
+    }
+
+    /// A scrub leaves the volume to writes, deletes and a vacuum, and checks it as
+    /// it was when the scrub began. Mirrors Go's test of the same name.
+    #[test]
+    fn test_scrub_goes_on_while_the_volume_changes() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let write = |id| {
+            let mut n = status_test_needle(id);
+            v.write_needle(&mut n, true, false).unwrap();
+        };
+        (1..=10).for_each(write);
+
+        let scrub = v.open_scrub().unwrap().unwrap();
+        assert_eq!(scrub.run(), (10, Vec::new()));
+        write(11);
+        v.delete_needle(&mut status_test_needle(5), false).unwrap();
+        assert_eq!(scrub.run(), (10, Vec::new()), "after a write and a delete");
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+        assert_eq!(scrub.run(), (10, Vec::new()), "after a vacuum");
+        assert_eq!(v.scrub().unwrap(), (10, Vec::new()), "a new scrub");
     }
 
     #[test]

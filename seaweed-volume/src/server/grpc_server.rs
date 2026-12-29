@@ -590,44 +590,46 @@ impl VolumeGrpcService {
         let mut details: Vec<String> = Vec::new();
         let mut broken_vids: Vec<VolumeId> = Vec::new();
 
-        // Scrub phase. The store read guard is taken PER VOLUME, never across the
-        // whole loop.
-        //
-        // Holding one guard for the entire loop meant a node-wide scrub pinned the
-        // store lock for the full scan of every volume it holds. The periodic
-        // heartbeat takes store.write(); once that writer is pending, a
-        // write-preferring std::sync::RwLock queues every later reader behind it,
-        // so every HTTP handler blocks and the node stops serving and
-        // heart-beating until the scrub finishes. Re-acquiring per volume lets the
-        // writer land between volumes.
-        //
-        // NOTE: v.scrub() still runs under the guard for the duration of ONE
-        // volume, which for a large volume is still a long hold. In
-        // scrub_ec_volume the INDEX, LOCAL and CHECKSUM arms snapshot a plan and
-        // scan with the guard released; FULL/READS releases it across the index
-        // walk but still re-takes it per needle, in
-        // store_ec::scrub_snapshot_under_lock. The same treatment here needs
-        // Volume to expose an equivalent plan and is left as a follow-up.
+        // Scrub phase. The scan of a large volume takes minutes, so it runs on the
+        // blocking pool and without the store guard: once a writer waits for that,
+        // every later reader queues behind it, and the node stops serving and
+        // heart-beating.
         for vid in &vids {
-            // Re-resolve under a fresh guard each iteration; the volume set can
-            // legitimately change between volumes now that the lock is released.
-            let Some((scrub_result, file_count)) = ({
-                let store = self.state.store.read().unwrap();
-                store.find_volume(*vid).map(|(_, v)| {
-                    // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
-                    let r = if mode == 1 {
-                        v.scrub_index()
-                    } else {
-                        v.scrub()
-                    };
-                    (r, v.file_count())
-                })
-            }) else {
+            // Resolved for each iteration; the volume set can legitimately change
+            // between volumes.
+            let found = self.state.store.read().unwrap().find_volume(*vid);
+            let Some((_, vol)) = found else {
                 if let Some(status) = scrub_vanished_volume(explicit, "volume", *vid) {
                     return Err(status);
                 }
                 continue;
             };
+            let scanned = vol.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
+                if mode == 1 {
+                    scanned.scrub_index()
+                } else {
+                    scanned.scrub()
+                }
+            });
+            let scrub_result = match scan.await {
+                Ok(result) => result,
+                Err(e) if e.is_panic() => Err(VolumeError::Io(std::io::Error::other(e))),
+                Err(_) => continue, // the runtime shuts down
+            };
+            let file_count = vol.file_count();
+            if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty()) {
+                let now = self.state.store.read().unwrap().find_volume(*vid);
+                if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, &vol)) {
+                    // what was found is not of the volume that is here now
+                    details.push(format!(
+                        "volume {} was unmounted or replaced during the scrub; skipped",
+                        vid.0
+                    ));
+                    continue;
+                }
+            }
             total_volumes += 1;
 
             match scrub_result {
@@ -17802,6 +17804,50 @@ mod tests {
             resp.total_volumes, 1,
             "the volume behind the vanished one must still be scrubbed"
         );
+    }
+
+    /// The scan of a volume takes minutes. Neither the volume nor the store, which
+    /// every request needs, may wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_holds_neither_the_volume_nor_the_store() {
+        use crate::storage::volume::needle_read_hook;
+        const ID: u64 = 0x6e7a_2101;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let state = service.state.clone();
+        let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+        let vol = vol.unwrap().1;
+        let needle = |id| Needle {
+            id: NeedleId(id),
+            data: b"data".to_vec(),
+            ..Needle::default()
+        };
+        vol.write_needle(&mut needle(ID), true, false).unwrap();
+
+        let disk = Arc::new(std::sync::RwLock::new(()));
+        let disk_reads = disk.write().unwrap();
+        let read_from = disk.clone();
+        let _hook = needle_read_hook::register(NeedleId(ID), move |_| drop(read_from.read()));
+        let scrub = tokio::spawn(async move {
+            let req = volume_server_pb::ScrubVolumeRequest {
+                mode: 2,
+                ..Default::default()
+            };
+            service.scrub_volumes(&req, vec![VolumeId(1)], true).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let scans = !scrub.is_finished();
+        let store_is_free = state.store.try_write().is_ok();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(vol.write_needle(&mut needle(ID + 1), true, false)));
+        let written = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(disk_reads);
+
+        assert!(scans);
+        assert!(store_is_free, "the store waits for the scan");
+        written.expect("a write waits for the scan").unwrap();
+        let resp = scrub.await.unwrap().unwrap().into_inner();
+        assert_eq!(resp.total_volumes, 1);
+        assert_eq!(resp.broken_volume_ids, Vec::<u32>::new());
     }
 
     /// A caller who NAMES a volume that is not here is making a mistake, not
