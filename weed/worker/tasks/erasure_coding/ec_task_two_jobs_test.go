@@ -233,9 +233,12 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 			steps := &jobSteps{stops: map[string]*stop{}}
 			dial := grpc.WithTransportCredentials(insecure.NewCredentials())
 			// The jobs reuse the cached connections made here, and with them the
-			// interceptor.
+			// interceptor. An earlier cluster may have left one for the same address.
 			for server := 0; server < 3; server++ {
-				require.NoError(t, operation.WithVolumeServerClientOptions(false, pb.ServerAddress(serverAddress(cluster, server)),
+				address := pb.ServerAddress(serverAddress(cluster, server))
+				pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+				t.Cleanup(func() { pb.InvalidateGrpcConnection(address.ToGrpcAddress()) })
+				require.NoError(t, operation.WithVolumeServerClientOptions(false, address,
 					func(volume_server_pb.VolumeServerClient) error { return nil }, dial, grpc.WithChainUnaryInterceptor(steps.intercept)))
 			}
 

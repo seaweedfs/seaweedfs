@@ -251,7 +251,7 @@ func TestCleanupStaleEcShardsTreatsMasterNotFoundAsNoHolders(t *testing.T) {
 }
 
 // Without the master's answer the cleanup cannot know every holder, so it
-// reports a failure, but still clears the planned nodes.
+// reports a failure and clears nothing.
 func TestCleanupStaleEcShardsFailsWhenMasterLookupFails(t *testing.T) {
 	target, targetLocation := startFakeEcTeardownServer(t)
 	master := &fakeEcLookupMaster{err: fmt.Errorf("raft: not leader")}
@@ -262,8 +262,8 @@ func TestCleanupStaleEcShardsFailsWhenMasterLookupFails(t *testing.T) {
 	require.Equal(t, 1, master.lookupCount())
 
 	unmounted, deleted := target.calls()
-	require.Equal(t, []uint32{147}, unmounted)
-	require.Equal(t, []uint32{147}, deleted)
+	require.Empty(t, unmounted)
+	require.Empty(t, deleted)
 }
 
 func TestCleanupStaleEcShardsSkipsMasterLookupWithoutMasterAddress(t *testing.T) {

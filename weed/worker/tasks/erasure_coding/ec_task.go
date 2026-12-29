@@ -1435,31 +1435,30 @@ func (t *ErasureCodingTask) hasNoEcShards(err error) bool {
 // detection could not either, so they stay until an operator replaces them with
 // ec.encode in weed shell.
 //
-// Nothing is cleared either while a node does not say which shards it has, because
-// it does not answer or cannot read their index, or while some are mounted and
-// lookupErr leaves other holders unknown.
+// Nothing is cleared either while lookupErr leaves other holders unknown, or a node
+// does not say which shards it has, because it does not answer or cannot read their
+// index.
 func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string, lookupErr error) error {
 	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, nodes, t.grpcDialOption)
-	var gap error
-	if union.Count() > 0 {
-		gap = lookupErr
+	gap := lookupErr
+	// Shards of different encodes do not add up to a copy, and each encode has its
+	// own ratio, which can differ from the one this job was asked for.
+	type encode struct {
+		shards      erasure_coding.ShardBits
+		data, total int
 	}
-	data, total := 0, 0
-	// Shards of different encodes do not add up to a copy. Those of an encode
-	// that is not reported may belong to any.
-	runs := make(map[int64]erasure_coding.ShardBits)
-	var anyRun erasure_coding.ShardBits
+	merge := func(a, b encode) encode {
+		a.shards |= b.shards
+		if a.data == 0 || b.data > 0 && b.data < a.data {
+			a.data, a.total = b.data, b.total
+		}
+		return a
+	}
+	encodes := make(map[int64]encode)
 	for node, inventory := range perServer {
-		// The mounted shards say how many make them complete; this job may have
-		// been asked for another ratio.
-		if inventory.TotalShards > 0 && (total == 0 || inventory.TotalShards < total) {
-			data, total = inventory.DataShards, inventory.TotalShards
-		}
-		if inventory.EncodeTsNs > 0 {
-			runs[inventory.EncodeTsNs] |= inventory.Bits
-		} else {
-			anyRun |= inventory.Bits
-		}
+		// 0 if the node does not report the encode, or serves shards of several
+		id := max(inventory.EncodeTsNs, 0)
+		encodes[id] = merge(encodes[id], encode{inventory.Bits, inventory.DataShards, inventory.TotalShards})
 		if err := inventory.QueryError; err != nil && !t.hasNoEcShards(err) {
 			gap = fmt.Errorf("%s: %w", node, err)
 		}
@@ -1467,25 +1466,26 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 	if gap != nil {
 		return fmt.Errorf("volume %d has %d EC shards mounted, maybe more; refusing to clear them: %w", t.volumeID, union.Count(), gap)
 	}
-	if union.Count() == 0 {
-		return nil
+	for _, e := range encodes {
+		e = merge(e, encodes[0]) // those may belong to any encode
+		if e.data == 0 {
+			e.data, e.total = erasure_coding.DataShardsCount, erasure_coding.TotalShardsCount
+			if t.dataShards > 0 {
+				e.data, e.total = int(t.dataShards), int(t.dataShards+t.parityShards)
+			}
+		}
+		count := e.shards.Count()
+		if count < e.data {
+			continue
+		}
+		hint := ""
+		if count < e.total {
+			hint = fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
+		}
+		return fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
+			count, e.total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer), hint)
 	}
-	if total == 0 {
-		data, total = int(t.dataShards), len(fullShardIdRange(t.dataShards, t.parityShards))
-	}
-	most := anyRun.Count()
-	for _, shards := range runs {
-		most = max(most, (shards | anyRun).Count())
-	}
-	if most < data {
-		return nil
-	}
-	hint := ""
-	if most < total {
-		hint = fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
-	}
-	return fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
-		most, total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer), hint)
+	return nil
 }
 
 // cleanupStaleEcShards unmounts and deletes any EC shards for this volume on

@@ -71,6 +71,10 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 			change: func(t *testing.T, task *ErasureCodingTask) {
 				task.masterAddresses = []string{startFakeEcLookupMaster(t, &fakeEcLookupMaster{err: errors.New("not leader")})}
 			}, refused: "lookup EC shard holders"},
+		{name: "master does not answer, no shards seen", holders: []*fakeEcTeardownServer{{}, {}},
+			change: func(t *testing.T, task *ErasureCodingTask) {
+				task.masterAddresses = []string{startFakeEcLookupMaster(t, &fakeEcLookupMaster{err: errors.New("not leader")})}
+			}, refused: "lookup EC shard holders"},
 		{name: "complete, but of a smaller ratio than asked for", holders: []*fakeEcTeardownServer{
 			{shards: shardRange(0, 5), generation: otherEncode, ratio: [2]uint32{6, 3}},
 			{shards: shardRange(5, 9), generation: otherEncode, ratio: [2]uint32{6, 3}},
@@ -79,6 +83,18 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 			{shards: shardRange(0, 5), generation: otherEncode, ratio: [2]uint32{10, 4}},
 			{shards: shardRange(5, 9), generation: otherEncode, ratio: [2]uint32{10, 4}},
 		}, change: func(_ *testing.T, task *ErasureCodingTask) { task.dataShards, task.parityShards = 6, 3 }},
+		{name: "enough to rebuild, beside another encode that needs more", holders: []*fakeEcTeardownServer{
+			{shards: shardRange(0, 1), generation: ownEncode, ratio: [2]uint32{6, 3}},
+			{shards: shardRange(0, 5), generation: otherEncode, ratio: [2]uint32{5, 5}},
+		}, refused: "5 of 10 EC shards"},
+		{name: "enough to rebuild, some of an encode that is not reported and needs more", holders: []*fakeEcTeardownServer{
+			{shards: shardRange(0, 1), ratio: [2]uint32{6, 3}},
+			{shards: shardRange(0, 5), generation: otherEncode, ratio: [2]uint32{5, 5}},
+		}, refused: "5 of 10 EC shards"},
+		{name: "two encodes of different ratios, neither enough", holders: []*fakeEcTeardownServer{
+			{shards: shardRange(0, 5), generation: ownEncode, ratio: [2]uint32{6, 3}},
+			{shards: shardRange(5, 9), generation: otherEncode, ratio: [2]uint32{5, 5}},
+		}},
 		{name: "enough to rebuild", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 10, otherEncode)},
 			refused: "ec.encode -volumeId=147"},
 		{name: "enough to rebuild, in the plan", holders: []*fakeEcTeardownServer{served(0, 5, otherEncode), served(5, 10, otherEncode)},
