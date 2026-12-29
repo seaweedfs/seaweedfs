@@ -120,12 +120,9 @@ func (g *missingSourceChunkGate) wrap(err error) error {
 // topLevelId anchors nested chunks to the entry-level chunk that contains them:
 // supersession is judged by whether the live entry still lists that chunk, since
 // a manifest's id is the identity of its contents.
-func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (replicatedChunks []*filer_pb.FileChunk, err error) {
+func (fs *FilerSink) copyChunks(ctx context.Context, sourceChunks []*filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string, stored *storedFileIds) (replicatedChunks []*filer_pb.FileChunk, err error) {
 	if len(sourceChunks) == 0 {
 		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	// a simple progress bar. Not ideal. Fix me.
@@ -171,11 +168,12 @@ func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_
 			if anchor == "" {
 				anchor = sourceChunk.GetFileIdString()
 			}
-			replicatedChunk, replicateErr := fs.replicateOneManifestChunk(ctx, sourceChunk, path, replayed, anchor)
+			replicatedChunk, replicateErr := fs.replicateOneManifestChunk(ctx, sourceChunk, path, replayed, anchor, stored)
 			if replicateErr != nil {
 				setError(replicateErr)
 				break
 			}
+			stored.add(replicatedChunk.FileId)
 			replicatedChunks[chunkIndex] = replicatedChunk
 			if bar != nil {
 				bar.Add(1)
@@ -201,6 +199,7 @@ func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_
 				return
 			}
 
+			stored.add(replicatedChunk.FileId)
 			replicatedChunks[index] = replicatedChunk
 			if bar != nil {
 				bar.Add(1)
@@ -233,7 +232,7 @@ func (fs *FilerSink) replicateOneChunk(sourceChunk *filer_pb.FileChunk, path str
 	}, nil
 }
 
-func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (*filer_pb.FileChunk, error) {
+func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string, stored *storedFileIds) (*filer_pb.FileChunk, error) {
 	// LookupFileId can transiently fail during a write burst (volume not yet
 	// registered). Retry like the data-chunk path does; the gate stops on
 	// supersession or, when that cannot be checked, after a few attempts.
@@ -254,7 +253,7 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 	}
 	fs.sourceServed(sourceChunk.GetFileIdString())
 
-	replicatedResolvedChunks, err := fs.replicateChunks(ctx, resolvedChunks, path, replayed, topLevelId)
+	replicatedResolvedChunks, err := fs.copyChunks(ctx, resolvedChunks, path, replayed, topLevelId, stored)
 	if err != nil {
 		return nil, fmt.Errorf("replicate manifest data chunks %s: %w", sourceChunk.GetFileIdString(), err)
 	}
@@ -271,15 +270,15 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 		return nil, fmt.Errorf("marshal manifest %s: %w", sourceChunk.GetFileIdString(), err)
 	}
 
-	stored, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
+	manifest, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
 	if err != nil {
 		return nil, err
 	}
 
 	return &filer_pb.FileChunk{
-		FileId:          stored.FileId,
-		CipherKey:       stored.CipherKey,
-		IsCompressed:    stored.IsCompressed,
+		FileId:          manifest.FileId,
+		CipherKey:       manifest.CipherKey,
+		IsCompressed:    manifest.IsCompressed,
 		Offset:          sourceChunk.Offset,
 		Size:            sourceChunk.Size,
 		ModifiedTsNs:    sourceChunk.ModifiedTsNs,
