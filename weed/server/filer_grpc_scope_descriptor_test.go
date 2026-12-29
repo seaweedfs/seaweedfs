@@ -25,6 +25,9 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 		"GetFilerConfiguration":  reflect.TypeOf((*filer_pb.GetFilerConfigurationRequest)(nil)),
 	}
 	explicitlyRefusedUnary := map[string]bool{
+		"IndexInodes":                     true,
+		"LinkEntry":                       true,
+		"LookupInode":                     true,
 		"ObjectTransaction":               true,
 		"ObjectTransactionBatch":          true,
 		"CollectionList":                  true,
@@ -40,6 +43,7 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 		"ReplicateLock":                   true,
 		"MountRegister":                   true,
 		"MountList":                       true,
+		"LookupBucketLogs":                true,
 	}
 	expectedStreams := map[string]bool{
 		"ListEntries":            true,
@@ -50,6 +54,8 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 	}
 	explicitlyRefusedStreams := map[string]bool{
 		"TraverseBfsMetadata":  true,
+		"FollowBuckets":        true,
+		"CopyBucket":           true,
 		"ListEntriesRecursive": true,
 	}
 

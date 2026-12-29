@@ -141,6 +141,8 @@ type g6ConditionalPeer struct {
 	blobs        map[string][]byte
 	clock        int64
 	beforeCreate func(context.Context)
+	// failing is how many creates it fails without storing them.
+	failing int
 }
 
 func g6EntryEqual(current, expected *filer_pb.Entry) bool {
@@ -190,6 +192,10 @@ func (s *g6ConditionalPeer) CreateEntry(ctx context.Context, r *filer_pb.CreateE
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failing > 0 {
+		s.failing--
+		return nil, status.Error(codes.Internal, "filer store failed")
+	}
 	if s.refuse {
 		s.rejected++
 		return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil

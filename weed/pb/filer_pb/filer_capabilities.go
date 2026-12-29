@@ -21,6 +21,21 @@ func OfEveryFiler(capability string) string {
 	return "every-filer:" + capability
 }
 
+// CapabilityInodeIndex is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it keeps rows for indexed
+// entries, and has IndexInodes and LookupInode.
+const CapabilityInodeIndex = "inode-index"
+
+// CapabilityInodeIndexFromRoot is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it also finds an entry with
+// indexed_from_root without being told its bucket.
+const CapabilityInodeIndexFromRoot = "inode-index-from-root"
+
+// CapabilityLinkEntry is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it has LinkEntry and checks
+// link_must_exist of a CreateEntry.
+const CapabilityLinkEntry = "link-entry"
+
 // CapabilityRenameNoReplace is the capability a filer reports in
 // GetFilerConfigurationResponse.capabilities when StreamRenameEntry checks
 // fail_if_target_exists and says so in fail_if_target_exists_checked. An older

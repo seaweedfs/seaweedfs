@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 )
@@ -64,9 +65,10 @@ func LoadCompileInputs(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 				return nil
 			}
 			inputs = append(inputs, engine.CompileInput{
-				Bucket:    entry.Name,
-				Rules:     rules,
-				Versioned: IsBucketVersioned(entry),
+				Bucket:     entry.Name,
+				Rules:      rules,
+				Versioned:  IsBucketVersioned(entry),
+				ObjectLock: s3_objectlock.IsObjectLockEnabled(entry),
 			})
 			return nil
 		}, startFrom, false, pageSize)
@@ -92,7 +94,7 @@ func IsBucketVersioned(entry *filer_pb.Entry) bool {
 			return true
 		}
 	}
-	return string(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == s3_constants.ObjectLockEnabled
+	return s3_objectlock.IsObjectLockEnabled(entry)
 }
 
 // AllActivePriorStates seeds every compiled action as bootstrap-complete +

@@ -332,6 +332,10 @@ func ClonePathConf(src *filer_pb.FilerConf_PathConf) *filer_pb.FilerConf_PathCon
 	if src == nil {
 		return &filer_pb.FilerConf_PathConf{}
 	}
+	var filerCopies *uint32
+	if src.FilerCopies != nil {
+		filerCopies = proto.Uint32(*src.FilerCopies)
+	}
 	var fsync, worm *bool
 	if src.Fsync != nil {
 		fsync = proto.Bool(*src.Fsync)
@@ -356,6 +360,7 @@ func ClonePathConf(src *filer_pb.FilerConf_PathConf) *filer_pb.FilerConf_PathCon
 		Worm:                     worm,
 		WormGracePeriodSeconds:   src.WormGracePeriodSeconds,
 		WormRetentionTimeSeconds: src.WormRetentionTimeSeconds,
+		FilerCopies:              filerCopies,
 	}
 }
 
@@ -635,7 +640,7 @@ func ClearBucketLifecycleDayTTLs(ctx context.Context, client filer_pb.SeaweedFil
 // flag, a placement pin - is an operator's, and deleting the whole rule to
 // retire its TTL would take their configuration with it.
 func isLifecycleOwnedPathConf(c *filer_pb.FilerConf_PathConf) bool {
-	return c.GetDiskType() == "" && c.Fsync == nil && !c.GetReadOnly() &&
+	return c.GetDiskType() == "" && c.Fsync == nil && c.FilerCopies == nil && !c.GetReadOnly() &&
 		c.GetDataCenter() == "" && c.GetRack() == "" && c.GetDataNode() == "" &&
 		c.GetMaxFileNameLength() == 0 && !c.GetDisableChunkDeletion() &&
 		c.Worm == nil && c.GetWormGracePeriodSeconds() == 0 && c.GetWormRetentionTimeSeconds() == 0
@@ -663,6 +668,9 @@ func mergePathConf(a, b *filer_pb.FilerConf_PathConf) {
 	// must not be able to lift a lock the bucket set.
 	if b.Fsync != nil {
 		a.Fsync = proto.Bool(*b.Fsync)
+	}
+	if b.FilerCopies != nil {
+		a.FilerCopies = proto.Uint32(*b.FilerCopies)
 	}
 	if b.VolumeGrowthCount > 0 {
 		a.VolumeGrowthCount = b.VolumeGrowthCount

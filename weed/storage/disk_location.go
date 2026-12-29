@@ -76,7 +76,9 @@ type DiskLocation struct {
 
 	isDiskSpaceLow atomic.Bool
 	// lowVerdict: last verdict from a reading with space values.
-	lowVerdict        atomic.Bool
+	lowVerdict atomic.Bool
+	// indexLowVerdict: the same for the disk of the index directory.
+	indexLowVerdict   atomic.Bool
 	isDiskUnavailable atomic.Bool
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
 	// read-only and the location offers no free slots. Fixed at startup.
@@ -675,17 +677,39 @@ func (l *DiskLocation) DeleteVolume(vid needle.VolumeId, onlyEmpty bool, onlyGar
 	return err
 }
 
+// UnloadVolume closes a volume and takes it off the list. It waits for a running
+// compaction of the volume, but not under volumesLock: that can take minutes,
+// and every lookup of a volume on this disk needs the lock.
 func (l *DiskLocation) UnloadVolume(vid needle.VolumeId) error {
-	l.volumesLock.Lock()
-	defer l.volumesLock.Unlock()
-
-	v, ok := l.volumes[vid]
+	v, ok := l.FindVolume(vid)
 	if !ok {
 		return ErrVolumeNotFound
 	}
-	v.Close()
+	v.unloading.Store(true)
+	for {
+		unloaded, err := l.unloadUnlessCompacting(vid, v)
+		if unloaded || err != nil {
+			return err
+		}
+		time.Sleep(521 * time.Millisecond)
+		glog.Warningf("unload of volume %d waits for its compaction", vid)
+	}
+}
+
+// unloadUnlessCompacting unloads v only: while the caller waited, the volume may
+// have been unloaded and mounted again.
+func (l *DiskLocation) unloadUnlessCompacting(vid needle.VolumeId, v *Volume) (unloaded bool, err error) {
+	l.volumesLock.Lock()
+	defer l.volumesLock.Unlock()
+
+	if l.volumes[vid] != v {
+		return false, ErrVolumeNotFound
+	}
+	if !v.closeUnlessCompacting() {
+		return false, nil
+	}
 	delete(l.volumes, vid)
-	return nil
+	return true, nil
 }
 
 func (l *DiskLocation) unmountVolumeByCollection(collectionName string) map[needle.VolumeId]*Volume {
@@ -862,17 +886,36 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
+// indexDiskSpaceLow tells whether the disk of the index directory is low on
+// space, if that is another one. No volume can take a write when its .idx cannot
+// grow.
+func (l *DiskLocation) indexDiskSpaceLow() (isLow bool, desc string) {
+	if onSameDisk(l.Directory, l.IdxDirectory) {
+		return false, ""
+	}
+	if s := diskStatusOf(l.IdxDirectory); s.All > 0 {
+		isLow, desc = l.MinFreeSpace.ForIndexDisk(s.All).IsLowFrom(l.indexLowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.indexLowVerdict.Store(isLow)
+	}
+	return l.indexLowVerdict.Load(), "index dir " + l.IdxDirectory + " " + desc
+}
+
+// onSameDisk is a variable so that a test can have an index disk.
+var onSameDisk = sameFilesystem
+
 // updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
 // disk check goroutine writes the flag. A reading without space values (All
 // is 0) is judged by IsLow alone and leaves the remembered verdict alone.
 func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
 	if s.All == 0 {
 		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-		l.isDiskSpaceLow.Store(isLow)
-		return isLow, desc
+	} else {
+		isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.lowVerdict.Store(isLow)
 	}
-	isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
-	l.lowVerdict.Store(isLow)
+	if indexIsLow, indexDesc := l.indexDiskSpaceLow(); indexIsLow && !isLow {
+		isLow, desc = true, indexDesc
+	}
 	l.isDiskSpaceLow.Store(isLow)
 	return isLow, desc
 }

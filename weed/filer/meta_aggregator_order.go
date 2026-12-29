@@ -2,10 +2,17 @@ package filer
 
 import (
 	"container/heap"
+	"math"
+	"slices"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 // waitingPeerEvent is an event a peer delivered that is not in the aggregated
@@ -146,6 +153,38 @@ func (ma *MetaAggregator) FirstWaitingEventTsNs() int64 {
 	return ma.waitingEvents[0].tsNs
 }
 
+// EventsSince hands on what the peers have delivered since then, as far as it is
+// in memory.
+func (ma *MetaAggregator) EventsSince(sinceNs int64, each func(*filer_pb.SubscribeMetadataResponse)) error {
+	// The waiting events first: they move on to the log.
+	ma.peerWatermarksLock.Lock()
+	waiting := slices.Clone(ma.waitingEvents)
+	ma.peerWatermarksLock.Unlock()
+	read := func(data []byte) error {
+		event := &filer_pb.SubscribeMetadataResponse{}
+		if err := proto.Unmarshal(data, event); err != nil {
+			return err
+		}
+		each(event)
+		return nil
+	}
+	for _, event := range waiting {
+		if event.tsNs < sinceNs {
+			continue
+		}
+		if err := read(event.data); err != nil {
+			return err
+		}
+	}
+	if earliest := ma.MetaLogBuffer.GetEarliestTime(); !earliest.IsZero() {
+		sinceNs = max(sinceNs, earliest.UnixNano())
+	}
+	from := log_buffer.NewMessagePosition(sinceNs-1, -1)
+	_, _, err := ma.MetaLogBuffer.LoopProcessLogData("EventsSince", from, math.MaxInt64, func() bool { return false },
+		func(logEntry *filer_pb.LogEntry) (bool, error) { return false, read(logEntry.Data) })
+	return err
+}
+
 // appendPeerEvent appends an event to the aggregated log and wakes the
 // subscribers of the directories it is about.
 func (ma *MetaAggregator) appendPeerEvent(event waitingPeerEvent) (int64, error) {
@@ -154,4 +193,55 @@ func (ma *MetaAggregator) appendPeerEvent(event waitingPeerEvent) (int64, error)
 		ma.MetaLogBuffer.NotifySubscribers([]byte(event.target))
 	}
 	return tsNs, err
+}
+
+// supersededEvents are those of the buckets, up to the time through.
+type supersededEvents struct {
+	through int64
+	buckets map[string]bool
+}
+
+// DropDeadPeer has no event wait for a peer any more that can not be reached and
+// whose buckets have new owners. These sent its last events in them again, so
+// what it still brings of them once it is back is left out. It returns false
+// while the peer answers.
+func (ma *MetaAggregator) DropDeadPeer(peer pb.ServerAddress, buckets map[string]bool) bool {
+	ma.peerChansLock.Lock()
+	for followed := range ma.peerChans {
+		if _, isUnreachable := ma.peerUnreachableSinceNs[followed]; !isUnreachable && followed.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.peerChansLock.Unlock()
+			return false
+		}
+	}
+	ma.peerWatermarksLock.Lock()
+	now := time.Now().UnixNano()
+	for known := range ma.peerWatermarks {
+		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
+			ma.superseded[known] = supersededEvents{through: now, buckets: buckets}
+			ma.peerRemovedAtNs[known] = now - int64(peerWatermarkRemovalGrace) - 1
+		}
+	}
+	ma.dropExpiredRemovedPeersLocked()
+	ma.peerWatermarksLock.Unlock()
+	ma.peerChansLock.Unlock()
+	ma.appendWaitingEvents()
+	return true
+}
+
+func (ma *MetaAggregator) isSuperseded(peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) bool {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	superseded, found := ma.superseded[peer]
+	if !found {
+		return false
+	}
+	if event.TsNs > superseded.through {
+		delete(ma.superseded, peer)
+		return false
+	}
+	path := filer_pb.MetadataEventSourceFullPath(event)
+	if event.GetEventNotification().GetOldEntry() == nil {
+		path = filer_pb.MetadataEventTargetFullPath(event)
+	}
+	return superseded.buckets[ma.filer.DetectBucket(util.FullPath(path))]
 }

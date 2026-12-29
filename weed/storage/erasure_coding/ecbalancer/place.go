@@ -3,6 +3,7 @@ package ecbalancer
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -199,7 +200,17 @@ func (t *Topology) Place(vid uint32, collection string, need []int, c Constraint
 		eligible := func(d *disk) bool {
 			return typeEligible(d) && (len(tt) == 0 || diskHasAnyTag(d, tt))
 		}
-		res, err := t.tryPlace(vk, need, dataShards, parityShards, racks, rackKeys, mode, c.ReplicaPlacement, eligible, prefer, volumeDeadbandToShardSlots(c.FreeSlotsDeadband, dataShards))
+		deadband := volumeDeadbandToShardSlots(c.FreeSlotsDeadband, dataShards)
+		var res *PlaceResult
+		var err error
+		// First with no more shards on a machine than the volume can lose, unless
+		// a SameRackCount is requested. If a shard finds no place that way, without.
+		if c.ReplicaPlacement == nil || c.ReplicaPlacement.SameRackCount <= 0 {
+			res, err = t.tryPlace(vk, need, dataShards, parityShards, parityShards, racks, rackKeys, mode, c.ReplicaPlacement, eligible, prefer, deadband)
+		}
+		if res == nil {
+			res, err = t.tryPlace(vk, need, dataShards, parityShards, 0, racks, rackKeys, mode, c.ReplicaPlacement, eligible, prefer, deadband)
+		}
 		if err != nil {
 			lastErr = err
 			continue
@@ -228,8 +239,10 @@ func tagTiers(preferredTags []string) [][]string {
 // tryPlace runs one whole-plan placement attempt restricted to disks satisfying
 // `eligible`, with `prefer` (may be nil) ranking soft-preferred disks first. It
 // journals reservations and rolls them all back if any shard cannot be placed, so
-// a failed tier leaves the snapshot unchanged for the next attempt.
-func (t *Topology) tryPlace(vk volKey, need []int, dataShards, parityShards int, racks map[string]*rack, rackKeys []string, mode PlacementMode, rp *super_block.ReplicaPlacement, eligible func(*disk) bool, prefer func(*disk) bool, freeSlotsDeadband int) (*PlaceResult, error) {
+// a failed tier leaves the snapshot unchanged for the next attempt. A
+// maxPerMachine > 0 bounds the shards of the volume on one host, and neither it
+// nor rp is relaxed.
+func (t *Topology) tryPlace(vk volKey, need []int, dataShards, parityShards, maxPerMachine int, racks map[string]*rack, rackKeys []string, mode PlacementMode, rp *super_block.ReplicaPlacement, eligible func(*disk) bool, prefer func(*disk) bool, freeSlotsDeadband int) (*PlaceResult, error) {
 	result := &PlaceResult{Destinations: make(map[int]Destination, len(need))}
 
 	// Per-type shard ids per rack (even caps), total shard count per rack
@@ -261,7 +274,7 @@ func (t *Topology) tryPlace(vk volKey, need []int, dataShards, parityShards int,
 	numEligibleRacks := 0
 	for _, rk := range rackKeys {
 		rackRoom[rk] = rackShardRoom(racks[rk], vk, eligible, parityShards)
-		rackRoomRP[rk] = rackShardRoomUnderRP(racks[rk], vk, eligible, parityShards, rp)
+		rackRoomRP[rk] = rackShardRoomUnderRP(racks[rk], vk, eligible, parityShards, maxPerMachine, rp)
 		if rackRoom[rk] > 0 {
 			numEligibleRacks++
 		}
@@ -292,6 +305,9 @@ func (t *Topology) tryPlace(vk volKey, need []int, dataShards, parityShards int,
 	if mode == PlaceDurabilityFirst {
 		attempts = durabilityAttempts
 	}
+	if maxPerMachine > 0 {
+		attempts = slices.DeleteFunc(slices.Clone(attempts), func(rl relaxation) bool { return !rl.rp })
+	}
 
 	var journal []placedEntry
 	relaxedSeen := map[string]bool{}
@@ -303,7 +319,7 @@ func (t *Topology) tryPlace(vk volKey, need []int, dataShards, parityShards int,
 			typeTotal = parityShards
 		}
 		for _, rl := range attempts {
-			node, diskID, spilled, ok := chooseShardDest(vk, sid, isData, dataShards, typeTotal, numEligibleRacks, parityShards, rackCap(rl), racks, rackKeys, rp, eligible, prefer, shardsPerRack[isData], rackShardCount, bearing, rl, freeSlotsDeadband)
+			node, diskID, spilled, ok := chooseShardDest(vk, sid, isData, dataShards, typeTotal, numEligibleRacks, parityShards, maxPerMachine, rackCap(rl), racks, rackKeys, rp, eligible, prefer, shardsPerRack[isData], rackShardCount, bearing, rl, freeSlotsDeadband)
 			if !ok {
 				continue
 			}
@@ -362,7 +378,7 @@ func (t *Topology) tryPlace(vk volKey, need []int, dataShards, parityShards int,
 // is at SameRackCount), the next-best rack is tried. The third return reports
 // whether the disk spilled off the soft-preferred type. ok=false when no
 // rack/node/disk fits.
-func chooseShardDest(vk volKey, sid int, isData bool, dataShards, typeTotal, numEligibleRacks, maxPerDisk, maxTotalPerRack int, racks map[string]*rack, rackKeys []string, rp *super_block.ReplicaPlacement, eligible func(*disk) bool, prefer func(*disk) bool, shardsPerRackType map[string][]int, rackShardCount map[string]int, bearing map[bool]map[string]bool, rl relaxation, freeSlotsDeadband int) (*Node, uint32, bool, bool) {
+func chooseShardDest(vk volKey, sid int, isData bool, dataShards, typeTotal, numEligibleRacks, maxPerDisk, maxPerMachine, maxTotalPerRack int, racks map[string]*rack, rackKeys []string, rp *super_block.ReplicaPlacement, eligible func(*disk) bool, prefer func(*disk) bool, shardsPerRackType map[string][]int, rackShardCount map[string]int, bearing map[bool]map[string]bool, rl relaxation, freeSlotsDeadband int) (*Node, uint32, bool, bool) {
 	maxPerRack := numEligibleRacks*typeTotal + 1 // effectively unlimited when caps are relaxed
 	if rl.caps {
 		if maxPerRack = ceilDivide(typeTotal, numEligibleRacks); maxPerRack < 1 {
@@ -400,7 +416,7 @@ func chooseShardDest(vk volKey, sid int, isData bool, dataShards, typeTotal, num
 		if !ok {
 			return nil, 0, false, false
 		}
-		if node := pickNodeInRackEligible(racks[destRack], vk, rp, eligible, maxPerDisk, freeSlotsDeadband); node != nil {
+		if node := pickNodeInRackEligible(racks[destRack], vk, rp, eligible, maxPerDisk, maxPerMachine, freeSlotsDeadband); node != nil {
 			if diskID, ok, spilled := pickBestDiskEligible(node, vk, eligible, prefer, sid, dataShards, maxPerDisk); ok {
 				return node, diskID, spilled, true
 			}
@@ -476,16 +492,26 @@ func rackShardRoom(r *rack, vk volKey, eligible func(*disk) bool, maxPerDisk int
 
 // rackShardRoomUnderRP is rackShardRoom with each node further bounded by the
 // shards it may still take under ReplicaPlacement's SameRackCount (max shards of
-// the volume per node), which pickNodeInRackEligible enforces.
-func rackShardRoomUnderRP(r *rack, vk volKey, eligible func(*disk) bool, maxPerDisk int, rp *super_block.ReplicaPlacement) int {
-	if rp == nil || rp.SameRackCount <= 0 {
-		return rackShardRoom(r, vk, eligible, maxPerDisk)
-	}
-	room := 0
+// the volume per node), and each machine by maxPerMachine when > 0, both of which
+// pickNodeInRackEligible enforces.
+func rackShardRoomUnderRP(r *rack, vk volKey, eligible func(*disk) bool, maxPerDisk, maxPerMachine int, rp *super_block.ReplicaPlacement) int {
+	perMachine := make(map[string]int)
 	for _, n := range r.nodes {
-		room += min(nodeShardRoom(n, vk, eligible, maxPerDisk), max(rp.SameRackCount-volumeShardCount(n, vk), 0))
+		room := nodeShardRoom(n, vk, eligible, maxPerDisk)
+		if rp != nil && rp.SameRackCount > 0 {
+			room = min(room, max(rp.SameRackCount-volumeShardCount(n, vk), 0))
+		}
+		perMachine[n.host] += room
 	}
-	return room
+	held := countShardsByHost(vk, r.nodes)
+	total := 0
+	for host, room := range perMachine {
+		if maxPerMachine > 0 {
+			room = min(room, max(maxPerMachine-held[host], 0))
+		}
+		total += room
+	}
+	return total
 }
 
 // pickRackEligible is pickTarget for Place racks. Even this-type / cap /
@@ -560,8 +586,9 @@ func rackLiveShardCount(r *rack) int {
 // freeSlots, keep |free−maxFree| ≤ shard-slot deadband, then lower
 // liveShards. Machine freeSlots (mFree) stays dropped as on origin/master.
 // SameRackCount / 2+2 unchanged. M=0 is only maxFree then live. Callers
-// convert UI volume M via volumeDeadbandToShardSlots.
-func pickNodeInRackEligible(r *rack, vk volKey, rp *super_block.ReplicaPlacement, eligible func(*disk) bool, maxPerDisk, freeSlotsDeadband int) *Node {
+// convert UI volume M via volumeDeadbandToShardSlots. A maxPerMachine > 0
+// passes over a machine with that many shards.
+func pickNodeInRackEligible(r *rack, vk volKey, rp *super_block.ReplicaPlacement, eligible func(*disk) bool, maxPerDisk, maxPerMachine, freeSlotsDeadband int) *Node {
 	machineShards := countShardsByHost(vk, r.nodes)
 	var nodes []*Node
 	var bestMCount, bestNCount int
@@ -575,6 +602,9 @@ func pickNodeInRackEligible(r *rack, vk volKey, rp *super_block.ReplicaPlacement
 			continue
 		}
 		mCount := machineShards[node.host]
+		if maxPerMachine > 0 && mCount >= maxPerMachine {
+			continue
+		}
 		if len(nodes) == 0 || mCount < bestMCount || (mCount == bestMCount && count < bestNCount) {
 			nodes = nodes[:0]
 			bestMCount, bestNCount = mCount, count

@@ -20,6 +20,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -106,20 +107,32 @@ func TestDownloadFile_RejectsIgnoredRange(t *testing.T) {
 }
 
 func TestDownloadFile_ContentDisposition(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Disposition", `attachment; filename="test.txt"`)
-		w.Write([]byte("data"))
-	}))
-	defer server.Close()
+	for _, tc := range []struct {
+		header string
+		want   string
+	}{
+		{`attachment; filename="test.txt"`, "test.txt"},
+		{`inline; filename="a; \"b\".txt"; size=10`, `a; "b".txt`},
+		{`inline; filename=resume.txt; filename*=utf-8''r%C3%A9sum%C3%A9%205.txt`, "résumé 5.txt"},
+		{`inline; filename="unfinished`, ""},
+		{`inline; filename*=utf-8''dir%5Cfile.txt`, ""},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Disposition", tc.header)
+				w.Write([]byte("data"))
+			}))
+			defer server.Close()
 
-	filename, _, resp, err := util_http.DownloadFile(server.URL, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-
-	if filename != "test.txt" {
-		t.Fatalf("expected filename %q, got %q", "test.txt", filename)
+			filename, _, resp, err := util_http.DownloadFile(server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if filename != tc.want {
+				t.Fatalf("expected filename %q, got %q", tc.want, filename)
+			}
+		})
 	}
 }
 
@@ -498,5 +511,37 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
 	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrChunkNotFound) {
 		t.Fatalf("a proxied 404 must remain ambiguous: %v", err)
+	}
+}
+
+func TestReadPartViaFilerProxySendsBasicAuth(t *testing.T) {
+	check := security.NewBasicAuth("admin", "secret")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !check.Allows(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get(util_http.ProxyChunkIdParam) != "3,01637037d6" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		w.Write([]byte("chunk"))
+	}))
+	defer server.Close()
+	address := strings.TrimPrefix(server.URL, "http://")
+
+	filerSource := &FilerSource{}
+	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+		t.Fatalf("DoInitialize: %v", err)
+	}
+	noJwt := func(bool) security.EncodedJwt { return "" }
+	filerSource.SetFilerJwtProvider(util_http.WithFilerBasicAuth(noJwt, security.FilerBasicAuth("admin", "secret")))
+
+	_, _, resp, err := filerSource.ReadPart("3,01637037d6", 0)
+	if err != nil {
+		t.Fatalf("ReadPart: %v", err)
+	}
+	defer resp.Body.Close()
+	if data, _ := io.ReadAll(resp.Body); string(data) != "chunk" {
+		t.Fatalf("got %q", data)
 	}
 }

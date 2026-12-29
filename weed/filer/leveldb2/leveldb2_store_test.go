@@ -323,3 +323,24 @@ func BenchmarkCreateEntryNewFile(b *testing.B) {
 		}
 	}
 }
+
+func TestStoreDirectoryWhoseHashLooksLikeALogKey(t *testing.T) {
+	store := &LevelDB2Store{}
+	store.initialize(t.TempDir(), 2)
+	defer store.Shutdown()
+	ctx := context.Background()
+	// md5("/d43wox3o") starts with "\x00dir"
+	fullpath := util.FullPath("/d43wox3o/file")
+	if err := store.InsertEntry(ctx, &filer.Entry{FullPath: fullpath, Attr: filer.Attr{Mode: 0644}}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if _, err := store.FindEntry(ctx, fullpath); err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if err := store.DeleteEntry(ctx, fullpath); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := store.FindEntry(ctx, fullpath); err != filer_pb.ErrNotFound {
+		t.Fatalf("find after delete: %v", err)
+	}
+}

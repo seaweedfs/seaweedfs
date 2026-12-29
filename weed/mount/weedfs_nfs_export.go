@@ -58,6 +58,9 @@ type exportedHandles struct {
 	// currentPath, when set, gives the inode's path as the mount knows it now,
 	// which a rename moves before it updates the open handles.
 	currentPath func(inode uint64) util.FullPath
+	// unneeded, when set, reports that the filer finds every file without a
+	// record. A record an older mount left is still read.
+	unneeded func() bool
 	// unwritten counts, per inode, the writes the writer took from dirty and
 	// has not finished: in flight, or failed and waiting for the retry. A
 	// handover carries these as dirty, since they are lost with the process.
@@ -272,7 +275,7 @@ func formatExportedHandle(registrations []exportedHandleRegistration) (value []b
 // AcquireHandle records the path of an inode the mount opens a new file
 // handle for, cancelling a pending removal.
 func (h *exportedHandles) AcquireHandle(inode uint64, path util.FullPath) {
-	if h == nil || path == "" {
+	if h == nil || path == "" || h.unneeded != nil && h.unneeded() {
 		return
 	}
 	h.mu.Lock()
@@ -379,7 +382,7 @@ func (wfs *WFS) newExportedHandles() *exportedHandles {
 	}
 	h := newExportedHandles(owner, func(key, value []byte) error {
 		return wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: key, Value: value})
+			resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: key, Value: value, Directory: wfs.option.FilerMountRootPath})
 			if err != nil {
 				return err
 			}
@@ -390,7 +393,7 @@ func (wfs *WFS) newExportedHandles() *exportedHandles {
 		})
 	}, func(ctx context.Context, key []byte) (value []byte, err error) {
 		err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: key})
+			resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: key, Directory: wfs.option.FilerMountRootPath})
 			if err != nil {
 				return err
 			}
@@ -412,6 +415,7 @@ func (wfs *WFS) newExportedHandles() *exportedHandles {
 		}
 		return func() { lock.Stop() }, nil
 	})
+	h.unneeded = wfs.indexesEveryInode
 	h.currentPath = func(inode uint64) util.FullPath {
 		if path, status := wfs.inodeToPath.GetPath(inode); status == fuse.OK {
 			return path

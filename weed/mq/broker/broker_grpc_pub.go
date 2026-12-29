@@ -107,29 +107,78 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	publisher := topic.NewLocalPublisher()
 	localTopicPartition.Publishers.AddPublisher(clientName, publisher)
 
+	// send a hello message
+	stream.Send(&mq_pb.PublishMessageResponse{})
+
+	// The acks follow the messages in order, and no message waits for the ack of the one before:
+	// with a follower that would be a round trip each. The messages are received apart from here,
+	// so that a follower that fails ends the stream while no message comes in.
+	acks := make(chan publishAck, maxPendingAcks)
+	received := make(chan struct{})
+	var last *mq_pb.PublishMessageResponse
+	var receiveErr error
+	go func() {
+		last, receiveErr = b.receiveMessages(stream, initMessage, localTopicPartition, acks)
+		close(received)
+		close(acks)
+	}()
 	defer func() {
-		// remove the publisher
-		localTopicPartition.Publishers.RemovePublisher(clientName)
-		// Use topic-aware shutdown logic to prevent aggressive removal of system topics
-		if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
-			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
-			glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
+		removePublisher := func() {
+			// remove the publisher
+			localTopicPartition.Publishers.RemovePublisher(clientName)
+			// Use topic-aware shutdown logic to prevent aggressive removal of system topics
+			if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
+				b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
+				glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
+			}
+		}
+		select {
+		case <-received:
+			removePublisher()
+		default:
+			// returning ends the stream, and with it receiveMessages
+			go func() {
+				<-received
+				removePublisher()
+			}()
 		}
 	}()
 
-	// send a hello message
-	stream.Send(&mq_pb.PublishMessageResponse{})
+	if err := sendPublishAcks(stream, acks, localTopicPartition.Replica, publisher); err != nil {
+		if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
+			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, err))
+			return stream.Send(response)
+		}
+		return err
+	}
+	if last != nil {
+		return stream.Send(last)
+	}
+	if receiveErr != nil {
+		return receiveErr
+	}
+
+	glog.V(0).Infof("topic %v partition %v publish stream from %s closed.", initMessage.Topic, initMessage.Partition, initMessage.PublisherName)
+
+	return nil
+}
+
+// receiveMessages stores the messages of a publish stream and queues their acks, until the stream
+// ends or a message is refused. It returns the response to send after the acks, or the error to
+// end the stream with, if any.
+func (b *MessageQueueBroker) receiveMessages(stream mq_pb.SeaweedMessaging_PublishMessageServer, initMessage *mq_pb.PublishMessageRequest_InitMessage, localTopicPartition *topic.LocalPartition, acks chan<- publishAck) (last *mq_pb.PublishMessageResponse, err error) {
+	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
+	last = &mq_pb.PublishMessageResponse{}
 
 	// process each published messages
 	for {
 		// receive a message
 		req, err := stream.Recv()
 		if err != nil {
-			if err == io.EOF {
-				break
+			if err != io.EOF {
+				glog.V(0).Infof("topic %v partition %v publish stream from %s error: %v", initMessage.Topic, initMessage.Partition, initMessage.PublisherName, err)
 			}
-			glog.V(0).Infof("topic %v partition %v publish stream from %s error: %v", initMessage.Topic, initMessage.Partition, initMessage.PublisherName, err)
-			break
+			return nil, nil
 		}
 
 		// Process the received message
@@ -139,7 +188,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 
 		// Validate RecordValue structure only for schema-based messages
-		// Note: Only messages sent via ProduceRecordValue should be in RecordValue format
+		// Note: Only records framed with a schema should be in RecordValue format
 		// Regular Kafka messages and offset management messages are stored as raw bytes
 		if dataMessage.Value != nil {
 			record := &schema_pb.RecordValue{}
@@ -154,55 +203,83 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 
 		if localTopicPartition.IsFenced() {
-			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
-			return stream.Send(response)
+			last.ErrorCode, last.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
+			return last, nil
 		}
 
-		if dataMessage.Ctrl != nil && len(dataMessage.Key) == 0 && len(dataMessage.Value) == 0 {
-			// a bare close marker is acked, not logged: every message before it on this stream is acked already
-			if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: dataMessage.TsNs}); err != nil {
-				return fmt.Errorf("failed to send ack: %v", err)
+		ack := publishAck{response: &mq_pb.PublishMessageResponse{AckTsNs: dataMessage.TsNs}, offset: -1}
+		// a bare close marker is acked, not logged
+		if dataMessage.Ctrl == nil || len(dataMessage.Key) > 0 || len(dataMessage.Value) > 0 {
+			assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
+			if err != nil {
+				if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
+					last.ErrorCode, last.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replica.Err()))
+					return last, nil
+				}
+				return nil, fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
 			}
-			continue
-		}
 
-		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
-		if replica := localTopicPartition.Replica; replica != nil {
-			// acked only once the follower holds it too
-			if err == nil {
-				err = replica.WaitAcked(assignedOffset)
+			// No ForceFlush - subscribers use per-subscriber notification channels for instant wake-up
+			// Data is served from in-memory LogBuffer with <1ms latency
+			glog.V(2).Infof("Published offset %d to %s", assignedOffset, initMessage.Topic.Name)
+
+			// Per-message ack WITH offset
+			// This is critical for Gateway to return correct offsets to Kafka clients
+			ack.offset, ack.response.AssignedOffset = assignedOffset, assignedOffset
+		}
+		select {
+		case acks <- ack:
+		case <-stream.Context().Done():
+			return nil, nil
+		}
+	}
+}
+
+// maxPendingAcks is how many messages of a publisher the broker takes before their acks are sent.
+const maxPendingAcks = 1024
+
+// publishAck answers the message stored at offset, or a close marker, which has none, at -1.
+type publishAck struct {
+	response *mq_pb.PublishMessageResponse
+	offset   int64
+}
+
+// sendPublishAcks sends the acks in order, each once the follower, if there is one, holds the message too.
+func sendPublishAcks(stream mq_pb.SeaweedMessaging_PublishMessageServer, acks <-chan publishAck, replica *topic.Replicator, publisher *topic.LocalPublisher) error {
+	var broken <-chan struct{}
+	if replica != nil {
+		broken = replica.Broken()
+	}
+	for {
+		var ack publishAck
+		var more bool
+		select {
+		case ack, more = <-acks:
+		case <-broken:
+			// what waits here may be messages the follower holds
+			select {
+			case ack, more = <-acks:
+			default:
+				return replica.Err()
 			}
-			if replicaErr := replica.Err(); replicaErr != nil {
-				response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replicaErr))
-				return stream.Send(response)
+		}
+		if !more {
+			return nil
+		}
+		if replica != nil {
+			if err := replica.WaitAcked(ack.offset); err != nil {
+				return err
 			}
 		}
-		if err != nil {
-			return fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
-		}
-
-		// No ForceFlush - subscribers use per-subscriber notification channels for instant wake-up
-		// Data is served from in-memory LogBuffer with <1ms latency
-		glog.V(2).Infof("Published offset %d to %s", assignedOffset, initMessage.Topic.Name)
-
-		// Send immediate per-message ack WITH offset
-		// This is critical for Gateway to return correct offsets to Kafka clients
-		response := &mq_pb.PublishMessageResponse{
-			AckTsNs:        dataMessage.TsNs,
-			AssignedOffset: assignedOffset,
-		}
-		if err := stream.Send(response); err != nil {
-			glog.Errorf("Error sending immediate ack %v: %v", response, err)
+		if err := stream.Send(ack.response); err != nil {
+			glog.Errorf("Error sending immediate ack %v: %v", ack.response, err)
 			return fmt.Errorf("failed to send ack: %v", err)
 		}
-
-		// Update published offset and last seen time for this publisher
-		publisher.UpdatePublishedOffset(assignedOffset)
+		if ack.offset >= 0 {
+			// Update published offset and last seen time for this publisher
+			publisher.UpdatePublishedOffset(ack.offset)
+		}
 	}
-
-	glog.V(0).Infof("topic %v partition %v publish stream from %s closed.", initMessage.Topic, initMessage.Partition, initMessage.PublisherName)
-
-	return nil
 }
 
 // validateRecordValue validates the structure and content of a RecordValue message

@@ -127,6 +127,7 @@ type MasterServer struct {
 	adminLocks *AdminLocks
 
 	bucketLeases        bucketLeases
+	bucketLoads         bucketLoads
 	forgetsBucketShards bool
 
 	Cluster *cluster.Cluster
@@ -210,6 +211,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	writableChangesCtx, stopWritableChanges := context.WithCancel(context.Background())
 	ms.stopWritableChanges = stopWritableChanges
 	go ms.broadcastWritableChanges(writableChangesCtx)
+	go ms.assignBuckets(writableChangesCtx)
 	ms.Topo.SetGrowthFreezeConfig(
 		v.GetBool("master.volume_growth.freeze_on_topology_mismatch"),
 		v.GetDuration("master.volume_growth.state_loss_recovery_wait"))

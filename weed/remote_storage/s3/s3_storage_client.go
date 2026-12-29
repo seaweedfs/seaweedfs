@@ -654,8 +654,17 @@ func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, 
 	if entry.Attributes != nil && entry.Attributes.Mime != "" {
 		uploadInput.ContentType = aws.String(entry.Attributes.Mime)
 	}
-	if contentEncoding := remote_storage.EntryContentEncoding(entry); contentEncoding != "" {
-		uploadInput.ContentEncoding = aws.String(contentEncoding)
+	headers := remote_storage.StoredObjectHeaders(entry)
+	uploadInput.ContentEncoding = headers.ContentEncoding
+	uploadInput.CacheControl = headers.CacheControl
+	uploadInput.Expires = headers.Expires
+	uploadInput.ContentLanguage = headers.ContentLanguage
+	uploadInput.ContentDisposition = headers.ContentDisposition
+	metadata := remote_storage.ToMetadata(entry.Extended)
+	if size := remote_storage.MetadataSize(metadata); size <= remote_storage.MaxMetadataSize {
+		uploadInput.Metadata = metadata
+	} else {
+		glog.Warningf("%s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", remote_storage.FormatLocation(loc), size, remote_storage.MaxMetadataSize)
 	}
 	if s.conf.S3StorageClass != "" {
 		uploadInput.StorageClass = aws.String(s.conf.S3StorageClass)

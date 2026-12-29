@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -27,6 +28,9 @@ type Attr struct {
 	FileSize      uint64
 	Rdev          uint32
 	Inode         uint64
+	Indexed       bool // the filer keeps a row that leads from Inode to the entry
+	// IndexedFromRoot has it lead there without the bucket being known.
+	IndexedFromRoot bool
 }
 
 func (attr Attr) IsDirectory() bool {
@@ -213,6 +217,26 @@ func (entry *Entry) ApplyStorageTtl(ttlSec int32) {
 	}
 	entry.TtlSec = ttlSec
 	entry.ApplyS3ExpiryMetadata()
+}
+
+// countTtlFromWrite adjusts the TTL of an entry written over old. A TTL counts
+// from the creation time, which an overwrite keeps: a file that had none counts
+// it from this write, and no write stores a file that has already expired.
+func (entry *Entry) countTtlFromWrite(old *Entry) {
+	// an S3 expiry counts from the mtime
+	if entry.TtlSec <= 0 || entry.IsDirectory() || entry.IsExpireS3Enabled() {
+		return
+	}
+	age := int64(time.Since(old.Crtime) / time.Second)
+	if age <= 0 || (old.TtlSec > 0 && age < int64(entry.TtlSec)) {
+		return
+	}
+	ttl := int64(entry.TtlSec) + age
+	if old.TtlSec > 0 {
+		// no later than before: the chunks written then expire by it
+		ttl = min(ttl, int64(old.TtlSec))
+	}
+	entry.TtlSec = int32(min(ttl, math.MaxInt32))
 }
 
 func (entry *Entry) ApplyS3ExpiryMetadata() {

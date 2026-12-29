@@ -64,6 +64,7 @@ func newLinkingFilers(t *testing.T, shared filer.FilerStore) *linkingFilers {
 		self, peer pb.ServerAddress
 	}{{c.fsA, c.addrA, c.addrB}, {c.fsB, c.addrB, c.addrA}} {
 		on.fs.filer.MetaAggregator = filer.NewMetaAggregator(on.fs.filer, on.self, c.dial)
+		t.Cleanup(on.fs.filer.MetaAggregator.Shutdown)
 		on.fs.filer.MetaAggregator.TrackPeerForTesting(on.peer)
 		on.fs.filer.MetaAggregator.NotePeerStoreForTesting(on.peer, true)
 	}

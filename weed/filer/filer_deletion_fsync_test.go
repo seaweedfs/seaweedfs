@@ -130,7 +130,7 @@ func TestDeleteChunksFsyncSurvivesRetry(t *testing.T) {
 	v.failOnce[fid] = "volume 4 is read only"
 
 	f.DeleteChunks(ctx, util.FullPath("/buckets/b/obj"), []*filer_pb.FileChunk{{FileId: fid}})
-	f.queueDeletions(false, fid)
+	f.queueDeletions("", false, fid)
 	f.FlushFileIdDeletionQueue(ctx, lookup)
 	if f.DeletionRetryQueue.Size() != 1 {
 		t.Fatalf("retry queue size %d, want 1", f.DeletionRetryQueue.Size())
@@ -196,8 +196,8 @@ func TestDeletionLedgerKeepsFsyncMarks(t *testing.T) {
 				plain = append(plain, fmt.Sprintf("7,%08xbeefcafe", i))
 				synced = append(synced, fmt.Sprintf("8,%08xbeefcafe", i))
 			}
-			f.queueDeletions(false, plain...)
-			f.queueDeletions(true, synced...)
+			f.queueDeletions("", false, plain...)
+			f.queueDeletions("", true, synced...)
 			f.snapshotDeletionLedger()
 
 			if got := readLedgerAsOlderFiler(t, f); len(got) != 2*n || !contains(got, plain[0]) || !contains(got, synced[n-1]) {
@@ -241,8 +241,8 @@ func TestDeletionLedgerClaimKeepsFsyncMarks(t *testing.T) {
 	store := newStubFilerStore()
 	fOld := newLedgerTestFiler(store)
 	fOld.Dlm = lock_manager.NewDistributedLockManager("filer-old:8888")
-	fOld.queueDeletions(false, "1,01")
-	fOld.queueDeletions(true, "1,02")
+	fOld.queueDeletions("", false, "1,01")
+	fOld.queueDeletions("", true, "1,02")
 	fOld.snapshotDeletionLedger()
 
 	fNew := newLedgerTestFiler(store)
@@ -269,7 +269,7 @@ func TestQueueDeletionsMarksBeforePublishing(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < n; i++ {
-			f.queueDeletions(true, fmt.Sprintf("9,%08xbeefcafe", i))
+			f.queueDeletions("", true, fmt.Sprintf("9,%08xbeefcafe", i))
 		}
 	}()
 	seen := 0

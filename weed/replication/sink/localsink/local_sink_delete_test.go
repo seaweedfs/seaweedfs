@@ -25,6 +25,7 @@ import (
 type liveSourceFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	live    *filer_pb.Entry
+	byPath  map[string]*filer_pb.Entry
 	err     error
 	lookups atomic.Int32
 	asked   atomic.Value
@@ -35,6 +36,12 @@ func (s *liveSourceFiler) LookupDirectoryEntry(ctx context.Context, req *filer_p
 	s.asked.Store(req.Directory + "/" + req.Name)
 	if s.err != nil {
 		return nil, s.err
+	}
+	if s.byPath != nil {
+		if entry := s.byPath[req.Directory+"/"+req.Name]; entry != nil {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+		}
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
 	if s.live == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -225,6 +232,7 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 		{"same version", renamed, nil, "old"},
 		{"source behind", stampedEntry("new", 50, 10, false), nil, "old"},
 		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "newer"},
+		{"newer link", stampedEntry("new", 200, 10, false), nil, "newer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
@@ -233,6 +241,15 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 			key := filepath.Join(dst.Dir, "new")
 			if err := os.WriteFile(key, []byte("newer"), 0600); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "newer link" {
+				// reads the same through a link
+				if err := os.Rename(key, key+".target"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("new.target", key); err != nil {
+					t.Skipf("symlink: %v", err)
+				}
 			}
 			err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil)
 			if (err != nil) != (tc.lookup != nil) {

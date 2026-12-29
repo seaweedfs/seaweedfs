@@ -13,7 +13,6 @@ import (
 func TestCommandsReturnFlagParseErrors(t *testing.T) {
 	for _, c := range Commands {
 		t.Run(c.Name(), func(t *testing.T) {
-			// fs.meta.load parses every argument but the last as flags.
 			err, needsEnv := doWithoutCommandEnv(c, []string{"-notAFlagOfAnyCommand", "arg"})
 			if needsEnv {
 				t.Skip("uses the command environment before parsing any flags")

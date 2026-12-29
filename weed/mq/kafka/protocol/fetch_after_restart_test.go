@@ -241,7 +241,7 @@ func TestFetchLeavesSubjectNamedTopicsUnconfigured(t *testing.T) {
 	}
 
 	// the first produce after a restart still tries to register its key and value schemas
-	h.produceSchemaBasedRecord(context.Background(), "total-value", 0, []byte{0, 0, 0, 0, 3, 2, 'a'}, []byte{0, 0, 0, 0, 2, 2, 'a'})
+	h.produceToSeaweedMQ(context.Background(), "total-value", 0, []struct{ Key, Value []byte }{{Key: []byte{0, 0, 0, 0, 3, 2, 'a'}, Value: []byte{0, 0, 0, 0, 2, 2, 'a'}}})
 	if got := broker.brokerLookups.Load(); got != 2 {
 		t.Errorf("produce made %d attempts to register the key and value schemas, want 2", got)
 	}

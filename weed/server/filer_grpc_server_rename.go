@@ -258,7 +258,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	if err != nil {
 		return nil, lockRefusalStatus(err)
 	}
-	lastEventTsNs := fs.finishRename(afterCommitCtx, effects, req.Signatures)
+	lastEventTsNs := fs.finishRename(afterCommitCtx, newParent.Child(req.NewName), effects, req.Signatures)
 	if req.IsMoved {
 		return &filer_pb.AtomicRenameEntryResponse{TsNs: lastEventTsNs}, nil
 	}
@@ -428,7 +428,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	var lastEventTsNs int64
 	go func() {
 		defer close(finished)
-		lastEventTsNs = fs.finishRename(afterCommitCtx, effects, req.Signatures)
+		lastEventTsNs = fs.finishRename(afterCommitCtx, newParent.Child(req.NewName), effects, req.Signatures)
 	}()
 	if held != nil {
 		err = held.release()
@@ -490,7 +490,7 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 		if !retryable || n == renameAttempts || !errors.Is(commitErr, filer.ErrTransactionConflict) {
 			// Filers that never run a directory's rename again say "move
 			// commit error: " here, which has a mount send it again.
-			return nil, fmt.Errorf("%s move commit error, attempt %d: %v", oldPath, n, commitErr)
+			return nil, fmt.Errorf("%s move commit error, attempt %d: %w", oldPath, n, commitErr)
 		}
 		glog.V(0).Infof("rename %s: running it again (%d of %d) after a concurrent write: %v", oldPath, n+1, renameAttempts, commitErr)
 		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
@@ -562,13 +562,13 @@ func retryableRename(oldEntry *filer.Entry, effects *renameEffects) bool {
 
 // finishRename does what a committed rename leaves for after its commit and
 // returns the log position of the last event it emitted.
-func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects, signatures []int32) int64 {
+func (fs *FilerServer) finishRename(ctx context.Context, target util.FullPath, effects *renameEffects, signatures []int32) int64 {
 	// Chunks from an overwritten rename target are only deletable after the
 	// rename transaction has committed: anything that fails mid-rename (move,
 	// child moves, oldPath delete, CommitTransaction) would otherwise leave
 	// live metadata pointing at freshly-deleted chunks.
 	if len(effects.pendingChunkDeletes) > 0 {
-		fs.filer.DeleteChunksNotRecursive(effects.pendingChunkDeletes)
+		fs.filer.DeleteReplacedChunks(target, effects.pendingChunkDeletes)
 	}
 	for _, event := range effects.metadataEvents {
 		if event.checkParents {
@@ -1041,7 +1041,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, maxNameLength)
+		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, maxNameLength)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
@@ -1053,13 +1053,13 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 	} else if skipTargetLookup {
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx)), newEntry); createErr != nil {
+		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx, oldPath)), newEntry); createErr != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
 			return fmt.Errorf("insert entry %s: %v", newEntry.FullPath, createErr)
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, maxNameLength)
+		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, nil, false, false, signatures, false, maxNameLength)
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {

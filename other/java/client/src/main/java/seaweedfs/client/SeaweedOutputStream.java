@@ -89,6 +89,25 @@ public class SeaweedOutputStream extends OutputStream {
     }
 
     /**
+     * Lets the file and its data expire this many seconds after the file was created. Set it before the first write.
+     * A file that replaces an older one keeps the older one's creation time, and the ttl counts from it.
+     */
+    public synchronized void setTtlSec(int ttlSec) {
+        if (ttlSec < 0) {
+            throw new IllegalArgumentException("negative ttl " + ttlSec + " for " + path);
+        }
+        synchronized (entry) {
+            if (ttlSec == entry.getAttributes().getTtlSec()) {
+                return;
+            }
+            if (position > 0 || (buffer != null && buffer.position() > 0) || entry.getChunksCount() > 0) {
+                throw new IllegalStateException("the ttl of " + path + " can only be set before its first write");
+            }
+            entry.getAttributesBuilder().setTtlSec(ttlSec);
+        }
+    }
+
+    /**
      * Get the current position in the output stream.
      * This returns the total position including both flushed and buffered data.
      * 
