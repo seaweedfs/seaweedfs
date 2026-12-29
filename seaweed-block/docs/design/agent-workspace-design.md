@@ -269,7 +269,7 @@ stateDiagram-v2
   Restoring --> Hydrating: driver starts the paced walker
   Hydrating --> Owning: batch cuts start (the walker may still run)
   Owning --> Owning: one bounded batch cut replaces up to N foreign refs with own keys
-  Owning --> Independent: no foreign ref in the resolved HEAD; RESTORE-INDEPENDENT created
+  Owning --> Independent: no foreign ref in the resolved HEAD#59; RESTORE-INDEPENDENT created
   Independent --> [*]
   Aborted --> [*]: target deleted
 ```
@@ -354,7 +354,7 @@ sequenceDiagram
     M->>M: wait for expiry, restart deadline and skew bound, then mint epoch e+1
   end
   M->>M: the issue write also starts B's lease (deadline issue+TTL)
-  Note over M,B: target B may be source A; the same clean proof or forced barrier applies
+  Note over M,B: target B may be source A#59; the same clean proof or forced barrier applies
   M->>B: assignment at epoch e+1 and a lease
   opt B dies before renewing or claiming (HEAD still at epoch e)
     M->>M: wait for B's lease expiry, deadline and skew bound
@@ -381,16 +381,16 @@ stateDiagram-v2
   state "Lease (blockmaster)" as L {
     [*] --> Granted: first Renew after bind (registered server id, from its registered host)
     [*] --> Granted: move issue starts the new holder's lease
-    Granted --> Granted: Renew before the deadline (from memory, no write; registered server id, from its registered host)
+    Granted --> Granted: Renew before the deadline (from memory, no write#59; registered server id, from its registered host)
     Granted --> Revoking: BeginWorkspaceRevocation
-    Revoking --> Acked: registered host acks detached HEAD gen; publisher-clock validity after half max(configured, persisted) skew is positive
+    Revoking --> Acked: registered host acks detached HEAD gen#59; publisher-clock validity after half max(configured, persisted) skew is positive
     Acked --> Moved: CLEAN move, including same host, new epoch
     Granted --> Expired: the deadline passes
-    Expired --> Granted: unchanged holder from its registered host, no move/revocation, MAX expiry + skew passed; durable re-grant
+    Expired --> Granted: unchanged holder from its registered host, no move/revocation, MAX expiry + skew passed#59; durable re-grant
     Expired --> Moved: FORCED move after expiry + skew bound, then HEAD read (an older-epoch HEAD is accepted)
     Granted --> DeleteReserved: lifecycle deletion committed, then exclusion published under publisher mu -> leaseMu
     Expired --> DeleteReserved: same permanent reservation
-    DeleteReserved --> DeleteReserved: every grant/renewal/extension refuses; restart rebuilds exclusion before serving
+    DeleteReserved --> DeleteReserved: every grant/renewal/extension refuses#59; restart rebuilds exclusion before serving
     DeleteReserved --> NoLiveLease: the granted or restart deadline plus skew has passed
   }
 ```
@@ -541,7 +541,7 @@ stateDiagram-v2
   AwaitingAssignment --> SealedReplay: assigned same-epoch sealed HEAD
   SealedReplay --> Exit75: lease fence
   SealedReplay --> [*]: signal
-  AwaitingAssignment --> Draining: planned revoke owns shutdown; retire startup watcher
+  AwaitingAssignment --> Draining: planned revoke owns shutdown#59; retire startup watcher
   Serving --> Draining: planned revoke owns shutdown
   SealedReplay --> Draining: planned revoke owns shutdown
   Draining --> [*]: stored detached proof and revoke ACK
