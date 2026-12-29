@@ -4300,6 +4300,7 @@ mod tests {
 
         let during = vol.collect_status();
         let footprint_during = vol.disk_footprint();
+        let size_during = vol.dat_file_size_if_known();
         release.send(()).unwrap();
         commit
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -4307,6 +4308,7 @@ mod tests {
             .unwrap();
         assert_eq!(during, before);
         assert_eq!(footprint_during, footprint);
+        assert_eq!(size_during, Some(before.dat_file_size));
         let after = vol.collect_status();
         assert_eq!(after.file_count, 1);
         assert!(after.dat_file_size > 0);

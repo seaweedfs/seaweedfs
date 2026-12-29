@@ -7054,13 +7054,14 @@ impl Volume {
     /// holds the volume, the size that the last status read has seen, and `None`
     /// before the first.
     pub fn dat_file_size_if_known(&self) -> Option<u64> {
+        // another status read can wait for the write with this lock
+        let state = self.status_state.try_lock().ok();
+        if let Some(pinned) = state.as_ref().and_then(|state| state.commit) {
+            return Some(pinned.status.dat_file_size);
+        }
         match self.io.try_read() {
             Ok(io) => Some(self.current_dat_file_size_io(&io).unwrap_or(0)),
-            Err(TryLockError::WouldBlock) => {
-                // another status read can wait for the write with this lock
-                let state = self.status_state.try_lock().ok()?;
-                Some(state.commit.or(state.known)?.status.dat_file_size)
-            }
+            Err(TryLockError::WouldBlock) => Some(state?.known?.status.dat_file_size),
             Err(TryLockError::Poisoned(e)) => panic!("{e}"),
         }
     }
