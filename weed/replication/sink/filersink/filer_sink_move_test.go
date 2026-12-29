@@ -383,8 +383,18 @@ func TestMoveEntryComparesCopies(t *testing.T) {
 	t.Run("unreadable", func(t *testing.T) {
 		target, fs := newMoveCluster(t, liveAt(renamed))
 		target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
-		delete(target.needles, "8,01637037d6")
+		target.volume = "127.0.0.1:1"
 		require.Error(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil), "the event must be retried")
+		require.NotNil(t, target.at("/dst/.m.tmp"))
+	})
+
+	t.Run("lost", func(t *testing.T) {
+		target, fs := newMoveCluster(t, liveAt(renamed))
+		target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
+		delete(target.needles, "8,01637037d6")
+		require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil), "a retry would find it lost again")
+		require.Zero(t, target.copied)
+		require.NotNil(t, target.at("/dst/m"))
 	})
 }
 

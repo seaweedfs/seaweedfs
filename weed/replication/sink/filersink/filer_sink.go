@@ -1230,6 +1230,11 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 			}
 		}
 		folded, _, err := filer.ResolveChunkManifestWithFilerJwt(util_http.WithHttpClient(ctx, fs.httpClient), lookup, fs.jwtForFiler, ownManifests, 0, math.MaxInt64, nil, true)
+		if errors.Is(err, util_http.ErrNotFound) {
+			// gone for good: a retry would hold up the sync for ever
+			glog.Warningf("%s: moved as it is, a manifest on the target is lost: %v", existing.Name, err)
+			return updateSkip, nil
+		}
 		if err != nil {
 			return updateSkip, err
 		}
