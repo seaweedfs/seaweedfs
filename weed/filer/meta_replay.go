@@ -128,6 +128,21 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 	return nil
 }
 
+// replacedSince reports whether the store holds something newer at each path of a
+// peer's event, so that Replay takes nothing of it.
+func (f *Filer) replacedSince(event *filer_pb.SubscribeMetadataResponse) bool {
+	if filer_pb.IsEmpty(event) {
+		return false
+	}
+	paths := []string{filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)}
+	for _, path := range slices.Compact(paths) {
+		if newer, err := f.replayBlockedByLocal(context.Background(), util.FullPath(path), eventMutationTsNs(event)); err != nil || !newer {
+			return false
+		}
+	}
+	return true
+}
+
 // eventMutationTsNs returns the mutation's commit stamp: TsNs carries the
 // delivery stream position while MutationTsNs was stamped before the store
 // write. Events from older peers lack the field and fall back to TsNs.

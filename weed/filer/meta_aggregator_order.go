@@ -67,13 +67,21 @@ const waitingEventsBatch = 256
 // would be left without the file. So an event waits until every peer has
 // delivered everything before it. That delays no subscriber: they are not given
 // an event earlier than that (see PeerLowWatermarkTsNs).
-func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse, data []byte) (int64, error) {
+//
+// copied is set for a peer with a store of its own. A change of it that comes
+// after clients were told that they have everything up to its time was in none of
+// their reads. Its position is one after what they were told (see ClaimThrough).
+// A change of a peer on the store of this filer was in them.
+func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse, data []byte, copied bool) (int64, error) {
 	waiting := waitingPeerEvent{tsNs: event.TsNs, dir: event.Directory, data: data}
 	if target := filer_pb.MetadataEventTargetDirectory(event); target != event.Directory {
 		waiting.target = target
 	}
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
+	if copied && waiting.tsNs <= ma.claimedTsNs && ma.MetaLogBuffer.LastTsNs.Load() < ma.claimedTsNs {
+		ma.MetaLogBuffer.LastTsNs.Store(ma.claimedTsNs)
+	}
 	if waiting.tsNs <= ma.MetaLogBuffer.LastTsNs.Load() {
 		// Too late for its place: the log is past it.
 		return ma.appendPeerEvent(waiting)

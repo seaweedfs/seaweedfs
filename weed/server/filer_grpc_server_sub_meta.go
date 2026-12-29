@@ -742,6 +742,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		return fs.subscribeLocalMetadata(req, stream, nil)
 	}
 
+	fs.filer.MetaAggregator.NoteFollowed(min(req.SinceNs, fs.filer.LogFenceTsNs()))
 	ctx, cancelSubscription := fs.subscriptionContext(stream.Context())
 	defer cancelSubscription()
 	defer func() { err = fs.endOfSubscription(stream.Context(), err) }()

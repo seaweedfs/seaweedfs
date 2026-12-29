@@ -557,3 +557,34 @@ func TestSubscribeLoop_AggregatedCrossesTheStartMark(t *testing.T) {
 		})
 	}
 }
+
+// A peer with a store of its own was out of reach for a while. A client that
+// starts to follow the changes after that did not read what was changed on the
+// peer meanwhile, and gets it once the peer brings it.
+func TestSubscribeLoop_AggregatedGetsALateChange(t *testing.T) {
+	h := newSubscribeHarness(t)
+	ma := h.startAggregator()
+	start := time.Now()
+	reportPeers(ma, start.UnixNano())
+	r := h.subscribeAggregated(start.UnixNano())
+	for deadline := time.Now().Add(5 * time.Second); !h.fs.hasClient(11, 1); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the subscription did not start")
+		}
+	}
+
+	if err := ma.DeliverPeerEventForTesting("copied:8888", scopeTestEvent("/t", "late", start.Add(-time.Hour).UnixNano())); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	reportPeers(ma, time.Now().UnixNano())
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		for _, m := range r.stream.snapshot() {
+			if m.GetEventNotification().GetNewEntry().GetName() == "late" {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the change that came late was not sent")
+		}
+	}
+}

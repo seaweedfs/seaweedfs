@@ -52,7 +52,7 @@ func (ma *MetaAggregator) NotePeerStoreForTesting(peer pb.ServerAddress, sharesS
 func (ma *MetaAggregator) DeliverPeerEventForTesting(peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) error {
 	data, err := proto.Marshal(event)
 	if err == nil {
-		_, err = ma.addPeerEvent(event, data)
+		_, err = ma.addPeerEvent(event, data, !ma.SharesStore(peer))
 	}
 	ma.advancePeerWatermark(peer, event.TsNs)
 	return err
