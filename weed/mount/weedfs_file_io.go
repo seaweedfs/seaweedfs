@@ -209,14 +209,19 @@ func (wfs *WFS) invalidateOpenMtimeCache(inode uint64) {
 }
 
 // distrustKernelAttr marks the record of a node id unknown: the kernel may
-// hold other attributes than the replies recorded for it carried, as a request
-// that began then has failed.
-func (wfs *WFS) distrustKernelAttr(inode uint64, began time.Time) {
+// hold other attributes than the replies recorded for it carried.
+func (wfs *WFS) distrustKernelAttr(inode uint64) {
 	wfs.openMtimeMu.Lock()
 	if record := wfs.kernelAttrRecordOf(inode); record != nil {
 		record.unknown = true
 	}
 	wfs.openMtimeMu.Unlock()
+}
+
+// distrustKernelReply is distrustKernelAttr for a request that began then,
+// recorded its reply, and has failed or still can.
+func (wfs *WFS) distrustKernelReply(inode uint64, began time.Time) {
+	wfs.distrustKernelAttr(inode)
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 		// Without another size since, the kernel goes by the one it had.
 		if since, ok := fh.kernelSizeSince.Load().(time.Time); ok && !since.Before(began) {

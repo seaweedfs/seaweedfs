@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // formerTest is an open file that another client replaces.
@@ -197,7 +198,7 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 			reply(is)
 			f.openFile()
 			if tc.fails {
-				f.wfs.distrustKernelAttr(f.inode, began)
+				f.wfs.distrustKernelReply(f.inode, began)
 			}
 			if told := f.wfs.GetHandle(FileHandleId(f.fh)).kernelSize.Load(); told != tc.want {
 				t.Fatalf("the handle takes the kernel's size for %d, want %d", told, tc.want)
@@ -291,7 +292,7 @@ func TestReadOfAFileMadeShorterAfterAFailedAttrReply(t *testing.T) {
 	f.replace('b', is)
 	began := time.Now()
 	f.getAttr()
-	f.wfs.distrustKernelAttr(f.inode, began)
+	f.wfs.distrustKernelReply(f.inode, began)
 	f.read("the page of the end", is/page*page, page, 0, nil, stale)
 	f.read("up to the page of the end", 65536, 102400-65536, 0, nil, stale)
 	f.read("before the end", 65536, page, 0, b[:page], fuse.OK)
@@ -325,6 +326,20 @@ func TestReadOfAFileMadeShorterAfterAFailedChange(t *testing.T) {
 	f.getAttr()
 	fail()
 	f.read("the page of the end once the kernel knows", is/page*page, page, 0, b[:is%page], fuse.OK)
+
+	// The kernel gets the new size while the change is on its way to fail.
+	f.replace('c', is-1)
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: f.inode}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: f.fh, Size: was}}
+	lock := f.wfs.fhLockTable.AcquireLock("test", FileHandleId(f.fh), util.ExclusiveLock)
+	done := make(chan fuse.Status)
+	go func() { done <- f.wfs.SetAttr(nil, in, &fuse.AttrOut{}) }()
+	waitForHandleLockWaiter(t, "setAttr")
+	f.wfs.noteKernelAttr(f.inode, &fuse.Attr{Mode: syscall.S_IFREG, Size: is - 1})
+	f.wfs.fhLockTable.ReleaseLock(FileHandleId(f.fh), lock)
+	if status := <-done; status == fuse.OK {
+		t.Fatal("the file grew over the quota")
+	}
+	f.read("the page of the end the kernel heard of meanwhile", is/page*page, page, 0, bytes.Repeat([]byte{'c'}, is%page-1), fuse.OK)
 }
 
 // The kernel can be more than one change behind: a read for a file longer than

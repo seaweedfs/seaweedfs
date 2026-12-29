@@ -256,7 +256,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	defer func() {
 		if code != fuse.OK {
 			for _, inode := range replied {
-				wfs.distrustKernelAttr(inode, began)
+				wfs.distrustKernelReply(inode, began)
 				if takesLookupRef {
 					wfs.Forget(inode, 1)
 				}

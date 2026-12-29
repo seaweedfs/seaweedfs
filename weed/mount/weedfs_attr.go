@@ -281,7 +281,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	resized := false
 	defer func() {
 		if code != fuse.OK {
-			wfs.distrustKernelAttr(input.NodeId, began)
+			wfs.distrustKernelAttr(input.NodeId)
 		} else if resized {
 			wfs.noteKernelAttr(input.NodeId, &out.Attr)
 		}
@@ -383,7 +383,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if includeSize {
 		// The flush or the save of the new size comes after the handle's
 		// locks: an open meanwhile serves it, and the kernel has the old one.
-		wfs.distrustKernelAttr(input.NodeId, began)
+		wfs.distrustKernelReply(input.NodeId, began)
 		resized = true
 	}
 
