@@ -59,7 +59,7 @@ func startChunkSource(t *testing.T, chunks map[string]string) *source.FilerSourc
 
 func copyEntry(t *testing.T, filerSource *source.FilerSource, entry *filer_pb.Entry) ([]byte, error) {
 	t.Helper()
-	views, err := filer.ViewFromChunks(context.Background(), filerSource.LookupFileId, entry.GetChunks(), 0, int64(entry.GetAttributes().GetFileSize()))
+	views, err := ViewFromChunks(filerSource, entry.GetChunks(), int64(entry.GetAttributes().GetFileSize()))
 	if err != nil {
 		t.Fatal(err)
 	}

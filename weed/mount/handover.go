@@ -227,8 +227,9 @@ type HandoverOptions struct {
 	MountDir string
 	// PreFlushTimeout bounds the flush done while still serving (default 120 s).
 	PreFlushTimeout time.Duration
-	// StopTimeout bounds quiescing the background writers and the drain of
-	// requests in flight, Server.Stop (default 10 s).
+	// StopTimeout bounds quiescing the background writers, the wait for the
+	// kernel to take the notifications sent, and the drain of requests in
+	// flight, Server.Stop (default 10 s each).
 	StopTimeout time.Duration
 	// FlushTimeout bounds the second flush, inside the pause (default 30 s).
 	FlushTimeout time.Duration
@@ -367,7 +368,8 @@ func refuseOffer(conn net.Conn, reason string) {
 func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *controlMsg, uid uint32) (err error) {
 	var (
 		offered, stateStarted, exported bool
-		quiesced, stopped, paused, gone bool
+		quiesced, held, stopped, paused bool
+		gone                            bool
 	)
 	defer func() {
 		if r := recover(); r != nil {
@@ -385,10 +387,16 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 		// The server first: every request to the mount waits until it
 		// reads again, and a subscription that did not end in time may be
 		// waiting for one of them.
+		if held {
+			h.wfs.inodeToPath.KeepLostNames(false)
+		}
 		if stopped {
 			if serr := h.srv.Start(); serr != nil {
 				glog.Errorf("handover rollback: resume FUSE server: %v", serr)
 			}
+		}
+		if held {
+			h.wfs.releaseKernelNotifies()
 		}
 		if quiesced {
 			h.wfs.ResumeBackground()
@@ -453,6 +461,17 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 	cancel()
 	if qerr != nil {
 		return fmt.Errorf("quiesce background writers: %w", qerr)
+	}
+
+	// And have the kernel drop no lookup and no page from here on: it may wait
+	// for a request to be served before it does.
+	ctx, cancel = context.WithTimeout(context.Background(), h.opts.StopTimeout)
+	held = true
+	h.wfs.inodeToPath.KeepLostNames(true)
+	herr := h.wfs.holdKernelNotifies(ctx)
+	cancel()
+	if herr != nil {
+		return fmt.Errorf("wait for the kernel to take a notification: %w", herr)
 	}
 
 	// 3. Stop reading requests and wait for those in flight.
@@ -529,8 +548,11 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 	gone = true
 	glog.V(0).Infof("handover: go sent unix_ns=%d pause_so_far_ms=%d", time.Now().UnixNano(), time.Since(stopStart).Milliseconds())
 
-	// 9. Close the server without unmounting; Serve returns and the process
-	// ends. A failure here cannot be rolled back: the successor serves.
+	// 9. The successor serves, so the kernel can take what was kept back. No
+	// one else would send it, and the process cannot end while the kernel takes
+	// one. Then close the server without unmounting; Serve returns and the
+	// process ends. A failure here cannot be rolled back.
+	<-h.wfs.releaseKernelNotifies()
 	ctx, cancel = context.WithTimeout(context.Background(), h.opts.StopTimeout)
 	defer cancel()
 	if serr := h.srv.Shutdown(ctx); serr != nil {

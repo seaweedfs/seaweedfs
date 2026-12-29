@@ -1,8 +1,10 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
@@ -68,10 +71,10 @@ func refusal(code s3err.ErrorCode) error {
 // marker, is filer_pb.ErrNotFound.
 //
 // A version file under the object's .versions directory (versionFile, as the
-// caller resolved it) is written once, and nothing replaces its data in place, so
-// its update stays unconditioned, on the object's owner, as before. A condition
-// would be evaluated by the filer the version file's own path routes to, which
-// need not have the version yet.
+// caller resolved it) is updated under the same condition by patchVersionFile. A
+// conditioned UpdateEntry goes to the filer the version file's own path routes
+// to, which need not have the version yet. Without an owner the update of a
+// version file stays unconditioned.
 func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name string, versionFile bool, change func(entry *filer_pb.Entry) (bool, error)) (entry *filer_pb.Entry, logTsNs int64, err error) {
 	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 1; ; attempt++ {
@@ -85,24 +88,25 @@ func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name stri
 			if isDeleteMarkerEntry(resp.Entry) {
 				return filer_pb.ErrNotFound
 			}
-			var condition *filer_pb.WriteCondition
-			if !versionFile {
-				condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
-					Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-					ExpectedEntry: proto.Clone(resp.Entry).(*filer_pb.Entry),
-				}}}
-			}
+			read := proto.Clone(resp.Entry).(*filer_pb.Entry)
 			if write, err := change(resp.Entry); err != nil || !write {
 				return err
 			}
-			updated, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
-				Directory: dir,
-				Entry:     resp.Entry,
-				Condition: condition,
-			})
+			var stamp int64
+			if versionFile && owner != "" {
+				stamp, err = s3a.patchVersionFile(owner, dir, read, resp.Entry)
+			} else {
+				update := &filer_pb.UpdateEntryRequest{Directory: dir, Entry: resp.Entry}
+				if !versionFile {
+					update.Condition = entryUnchanged(read)
+				}
+				var updated *filer_pb.UpdateEntryResponse
+				updated, err = filer_pb.UpdateEntryWithResponse(context.Background(), client, update)
+				stamp = updated.GetLogTsNs()
+			}
 			switch status.Code(err) {
 			case codes.OK:
-				entry, logTsNs = resp.Entry, updated.GetLogTsNs()
+				entry, logTsNs = resp.Entry, stamp
 				return nil
 			case codes.FailedPrecondition:
 				// A refusal the filer names, such as a lock's, is not a change of the entry.
@@ -124,4 +128,59 @@ func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name stri
 		}
 	})
 	return entry, logTsNs, err
+}
+
+func entryUnchanged(read *filer_pb.Entry) *filer_pb.WriteCondition {
+	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+		Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: read,
+	}}}
+}
+
+// patchVersionFile brings the extended attributes of a version file in dir, and
+// the WORM stamp a retention sets, from those of read to those of changed, in a
+// transaction on the owner of the object, while the file is still as read.
+// Otherwise the error is FailedPrecondition. It returns the filer's stamp of the
+// update.
+func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, dir string, read, changed *filer_pb.Entry) (logTsNs int64, err error) {
+	return patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+		LockKey: dir + "/" + read.Name,
+		// as objectRouteKey, which the owner comes from: the versions of "dir/" are in "dir/.versions"
+		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(dir, s3_constants.VersionsFolder), "/"),
+		Condition: entryUnchanged(read),
+		Mutations: []*filer_pb.ObjectMutation{extendedPatch(dir, read, changed)},
+	}))
+}
+
+// extendedPatch is the PATCH_EXTENDED of changed in dir that brings its extended
+// attributes and WORM stamp from those of read to its own.
+func extendedPatch(dir string, read, changed *filer_pb.Entry) *filer_pb.ObjectMutation {
+	patch := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: dir, Name: changed.Name, SetExtended: map[string][]byte{}}
+	for k, v := range changed.Extended {
+		if old, found := read.Extended[k]; !found || !bytes.Equal(old, v) {
+			patch.SetExtended[k] = v
+		}
+	}
+	for k := range read.Extended {
+		if _, found := changed.Extended[k]; !found {
+			patch.DeleteExtended = append(patch.DeleteExtended, k)
+		}
+	}
+	if changed.WormEnforcedAtTsNs != read.WormEnforcedAtTsNs {
+		patch.WormEnforcedAtTsNs = changed.WormEnforcedAtTsNs
+	}
+	return patch
+}
+
+// patchAnswer is the filer's stamp of a patch transaction, or why it failed: a
+// failed condition as FailedPrecondition.
+func patchAnswer(resp *filer_pb.ObjectTransactionResponse, err error) (int64, error) {
+	switch {
+	case err != nil:
+		return 0, err
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+		return 0, status.Error(codes.FailedPrecondition, resp.Error)
+	case resp.Error != "":
+		return 0, errors.New(resp.Error)
+	}
+	return resp.LogTsNs, nil
 }

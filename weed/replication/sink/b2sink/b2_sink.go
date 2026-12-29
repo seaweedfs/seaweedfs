@@ -107,7 +107,7 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 	}
 
 	totalSize := filer.FileSize(entry)
-	chunkViews, err := filer.ViewFromChunks(context.Background(), g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
+	chunkViews, err := repl_util.ViewFromChunks(g.filerSource, entry.GetChunks(), int64(totalSize))
 	if err != nil {
 		return fmt.Errorf("resolve chunks of %s: %w", key, err)
 	}
