@@ -5778,7 +5778,9 @@ pub async fn status_handler(
     let mut volumes = Vec::new();
 
     for loc in &store.locations {
-        for (_vid, vol) in loc.volumes() {
+        for (_vid, vol) in loc.iter_volumes() {
+            // without waiting for a write, whose disk may be slow or hang
+            let status = vol.collect_status();
             let mut vol_info = serde_json::Map::new();
             vol_info.insert("Id".to_string(), serde_json::Value::from(vol.id.0));
             vol_info.insert(
@@ -5787,19 +5789,19 @@ pub async fn status_handler(
             );
             vol_info.insert(
                 "Size".to_string(),
-                serde_json::Value::from(vol.content_size()),
+                serde_json::Value::from(status.content_size),
             );
             vol_info.insert(
                 "FileCount".to_string(),
-                serde_json::Value::from(vol.file_count()),
+                serde_json::Value::from(status.file_count),
             );
             vol_info.insert(
                 "DeleteCount".to_string(),
-                serde_json::Value::from(vol.deleted_count()),
+                serde_json::Value::from(status.deleted_count),
             );
             vol_info.insert(
                 "DeletedByteCount".to_string(),
-                serde_json::Value::from(vol.deleted_size()),
+                serde_json::Value::from(status.deleted_size),
             );
             vol_info.insert(
                 "ReadOnly".to_string(),
@@ -9842,9 +9844,22 @@ pub(crate) mod tests {
         Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
         crate::storage::volume::VolumeError,
     > {
+        write_tracked_needle_to(VolumeId(1), state, n, fsync, bytes).await
+    }
+
+    async fn write_tracked_needle_to(
+        vid: VolumeId,
+        state: &Arc<VolumeServerState>,
+        n: Needle,
+        fsync: bool,
+        bytes: i64,
+    ) -> Result<
+        Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
+        crate::storage::volume::VolumeError,
+    > {
         let pending = {
             let store = state.store.read().unwrap();
-            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            let (_, vol) = store.find_volume(vid).unwrap();
             vol.track_pending_write(&n)
         };
         state
@@ -9856,7 +9871,7 @@ pub(crate) mod tests {
             intake: Default::default(),
             received: Arc::default(),
         });
-        write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
+        write_upload_needle(state, vid, n, fsync, Some(pending), charge).await
     }
 
     /// Starts an upload whose body has been sent but not ended. The first
@@ -12141,27 +12156,44 @@ pub(crate) mod tests {
     }
 
     /// Uploads and deletes that wait for a disk do not take the last thread of the
-    /// runtime, which the requests for the other disks need.
+    /// runtime, which the requests for the other disks need. The status page does
+    /// not wait with them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_uploads_and_deletes_leave_the_runtime_a_thread() {
-        use crate::storage::volume::{needle_read_hook, needle_write_hook};
-        use std::sync::mpsc;
+        use crate::storage::volume::{VolumeSpec, needle_read_hook, needle_write_hook};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
 
-        const FIRST_ID: u64 = 0x6e7a_0601;
+        const FIRST_ID: u64 = 0x6e7a_0600;
+        const REQUESTS: u32 = 4;
         let tmp = tempfile::TempDir::new().unwrap();
         let state = volume_test_state(&tmp);
+        for vid in 2..=REQUESTS {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        let status = || status_handler(Query(ReadQueryParams::default()), State(state.clone()));
+        assert_eq!(status().await.status(), StatusCode::OK);
+
         for delete in [false, true] {
             let disk = Arc::new(std::sync::RwLock::new(()));
+            let waiting = Arc::new(AtomicUsize::new(0));
             let (mut read_hooks, mut write_hooks) = (Vec::new(), Vec::new());
             let mut requests = Vec::new();
             let disk_hangs = disk.write().unwrap();
-            for id in FIRST_ID..FIRST_ID + 4 {
-                let disk = disk.clone();
-                let wait = move |_| drop(disk.read());
+            for vid in 1..=REQUESTS {
+                let id = FIRST_ID + vid as u64;
+                let (disk, waiting) = (disk.clone(), waiting.clone());
+                let wait = move |_| {
+                    waiting.fetch_add(1, Ordering::SeqCst);
+                    drop(disk.read());
+                };
                 let state = state.clone();
                 if delete {
                     read_hooks.push(needle_read_hook::register(NeedleId(id), wait));
-                    let path = format!("/1,{:x}{:08x}", id, 0);
+                    let path = format!("/{vid},{id:x}{:08x}", 0);
                     requests.push(tokio::spawn(async move {
                         assert_eq!(send_delete(&state, &path).await, StatusCode::ACCEPTED);
                     }));
@@ -12174,20 +12206,31 @@ pub(crate) mod tests {
                     };
                     n.checksum = CRC::new(&n.data);
                     requests.push(tokio::spawn(async move {
-                        let written = write_tracked_needle(&state, n, false, 0).await;
+                        let vid = VolumeId(vid);
+                        let written = write_tracked_needle_to(vid, &state, n, false, 0).await;
                         written.unwrap().unwrap();
                     }));
                 }
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let all_wait = requests.iter().all(|request| !request.is_finished());
-            let (tx, rx) = mpsc::channel();
-            tokio::spawn(async move { tx.send(()) });
-            let other_request = rx.recv_timeout(std::time::Duration::from_secs(5));
+            // not on the runtime, whose threads can all be taken here
+            for _ in 0..500 {
+                if waiting.load(Ordering::SeqCst) == REQUESTS as usize {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let at_the_disk = waiting.load(Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let polled = state.clone();
+            tokio::spawn(async move {
+                let page = status_handler(Query(ReadQueryParams::default()), State(polled)).await;
+                tx.send(page.status())
+            });
+            let other_request = rx.recv_timeout(Duration::from_secs(5));
             drop(disk_hangs);
-            assert!(all_wait, "delete: {delete}");
-            assert!(other_request.is_ok(), "no thread left, delete: {delete}");
+            assert_eq!(at_the_disk, REQUESTS as usize, "delete: {delete}");
+            assert_eq!(other_request, Ok(StatusCode::OK), "delete: {delete}");
             for request in requests {
                 request.await.unwrap();
             }
