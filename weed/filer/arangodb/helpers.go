@@ -102,11 +102,11 @@ func (store *ArangodbStore) ensureBucket(ctx context.Context, bucket string) (bc
 	if bc, ok = store.buckets[name]; ok && bc != nil {
 		return bc, nil
 	}
-	store.buckets[name], err = store.ensureCollection(ctx, name)
-	if err != nil {
-		return nil, err
+	if bc, err = store.ensureCollection(ctx, name); err != nil {
+		return nil, err // not kept: it may lack indices, which the next use makes
 	}
-	return store.buckets[name], nil
+	store.buckets[name] = bc
+	return bc, nil
 }
 
 // transform to an arango compliant name

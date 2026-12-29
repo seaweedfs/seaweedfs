@@ -43,8 +43,8 @@ func (c namedCollection) EnsurePersistentIndex(context.Context, []string, *drive
 	return nil, true, nil
 }
 
-func (c namedCollection) EnsureTTLIndex(context.Context, string, int, *driver.EnsureTTLIndexOptions) (driver.Index, bool, error) {
-	return nil, true, nil
+func (c namedCollection) EnsureTTLIndex(ctx context.Context, _ string, _ int, _ *driver.EnsureTTLIndexOptions) (driver.Index, bool, error) {
+	return nil, true, ctx.Err()
 }
 
 // transactionDatabase holds collections and notes with which of them a
@@ -130,6 +130,24 @@ func TestCollectionIsMadeOnce(t *testing.T) {
 	}
 	if database.looked != 1 {
 		t.Errorf("made %d times", database.looked)
+	}
+}
+
+// A collection whose indices were not all made, as the request that used it was
+// cancelled, gets them with the next use.
+func TestUnfinishedCollectionIsNotKept(t *testing.T) {
+	database := &transactionDatabase{names: []string{"bucket"}}
+	store := &ArangodbStore{database: database, buckets: map[string]driver.Collection{}}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := store.ensureBucket(cancelled, "bucket"); err == nil {
+		t.Fatal("no error without the TTL index")
+	}
+	if _, err := store.ensureBucket(context.Background(), "bucket"); err != nil {
+		t.Fatal(err)
+	}
+	if database.looked != 2 {
+		t.Error("the collection is used without its TTL index")
 	}
 }
 
