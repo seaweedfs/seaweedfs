@@ -7806,11 +7806,13 @@ impl Volume {
         if let Some(ref nm) = io.nm
             && let Err(e) = nm.sync()
         {
+            self.check_read_only_disk(&e);
             result = result.and(Err(e));
         }
         if let Some(ref dat_file) = io.dat_file
             && let Err(e) = dat_file.sync_all()
         {
+            self.check_read_only_disk(&e);
             result = result.and(Err(e));
         }
         result
@@ -8896,14 +8898,14 @@ mod tests {
         }
         impl crate::storage::needle_map::IdxFileWriter for ReadOnlyIdx {
             fn sync_all(&self) -> io::Result<()> {
-                Ok(())
+                Err(io::Error::from_raw_os_error(libc::EROFS))
             }
             fn truncate_to(&mut self, _: u64) -> io::Result<()> {
                 Ok(())
             }
         }
 
-        for delete in [false, true] {
+        for change in ["write", "delete", "sync"] {
             let tmp = TempDir::new().unwrap();
             let v = make_test_volume(tmp.path().to_str().unwrap());
             let mut n = batch_needle(1, 0xaa, b"landed");
@@ -8912,13 +8914,15 @@ mod tests {
             let mut io = v.io.write().unwrap();
             io.nm.as_mut().unwrap().set_idx_file(Box::new(ReadOnlyIdx), 0);
             drop(io);
-            if delete {
-                v.delete_needle(&mut n, false).unwrap_err();
-            } else {
-                let mut other = batch_needle(2, 0xbb, b"not-indexed");
-                v.write_needle(&mut other, true, false).unwrap_err();
+            match change {
+                "delete" => drop(v.delete_needle(&mut n, false).unwrap_err()),
+                "sync" => drop(v.sync_to_disk().unwrap_err()),
+                _ => {
+                    let mut other = batch_needle(2, 0xbb, b"not-indexed");
+                    drop(v.write_needle(&mut other, true, false).unwrap_err());
+                }
             }
-            assert!(v.location_read_only.load(Ordering::Relaxed) > 0);
+            assert!(v.location_read_only.load(Ordering::Relaxed) > 0, "{change}");
         }
     }
 
