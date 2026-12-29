@@ -86,7 +86,7 @@ func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, un
 
 	// The files are emptied after they opened, which locks them: those that
 	// another process has open are not touched.
-	if (!earlierBoot || c.emptyDiskFiles()) && c.holdsDiskFiles() {
+	if (!earlierBoot || c.emptyDiskFiles(dir)) && c.holdsDiskFiles() {
 		noteBoot(dir)
 	}
 	if c.diskSpace != nil && c.holdsDiskFiles() {

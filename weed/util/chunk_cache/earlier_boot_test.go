@@ -116,6 +116,57 @@ func TestFilesInUseAreNotDropped(t *testing.T) {
 	}
 }
 
+// A smaller cache that starts after the machine came up opens only some of the
+// files. The others keep their chunks, so a larger one after it has to drop them.
+func TestFilesOfALargerCacheAreDroppedOnceTheyOpen(t *testing.T) {
+	setBoot(t, "first")
+	dir := t.TempDir()
+	open := func() *TieredChunkCache { return NewTieredChunkCache(0, dir, 256, 1<<20, nil) }
+	c := open()
+	setChunks(c, 1, 5)
+	c.Shutdown()
+
+	// number adds n to the numbers of the files. The cache has at most 3 in a layer.
+	number := func(n int) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			for _, layer := range diskLayerNames {
+				var i int
+				var ext string
+				if _, err := fmt.Sscanf(entry.Name(), layer+"_%d.%s", &i, &ext); err != nil || i+n < 0 {
+					continue
+				}
+				if err := os.Rename(filepath.Join(dir, entry.Name()), filepath.Join(dir, fmt.Sprintf("%s_%d.%s", layer, i+n, ext))); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	number(10)
+	setBoot(t, "second")
+	c = open()
+	if got := chunksIn(t, c); got != "[]" {
+		t.Errorf("found chunks %s without the files that have them", got)
+	}
+	c.Shutdown()
+
+	files, _ := filepath.Glob(filepath.Join(dir, "*_[0-9].*"))
+	for _, file := range files {
+		if err := os.RemoveAll(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	number(-10)
+	c = open()
+	defer c.Shutdown()
+	if got := chunksIn(t, c); got != "[]" {
+		t.Errorf("found chunks %s of the earlier boot once their files opened", got)
+	}
+}
+
 // A file that does not open after the machine came up keeps its chunks, so the
 // next start has to drop them.
 func TestFileThatDidNotOpenIsDroppedByTheNextStart(t *testing.T) {

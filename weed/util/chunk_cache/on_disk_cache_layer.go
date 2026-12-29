@@ -14,9 +14,6 @@ import (
 type OnDiskCacheLayer struct {
 	diskCaches []*ChunkCacheVolume
 	diskSpace  *diskSpaceGuard
-	// skippedFile is whether a file did not open: it is not in diskCaches, but
-	// may have chunks that another start finds.
-	skippedFile bool
 
 	// After a failed reset the layer rotates no file until resetRetryAt.
 	// Guarded by the TieredChunkCache write lock, like diskCaches.
@@ -48,7 +45,6 @@ func NewOnDiskCacheLayer(dir, namePrefix string, diskSize int64, segmentCount in
 		diskCache, err := LoadOrCreateChunkCacheVolume(fileName, volumeSize)
 		if err != nil {
 			glog.Errorf("failed to add cache %s : %v", fileName, err)
-			c.skippedFile = true
 		} else {
 			c.diskCaches = append(c.diskCaches, diskCache)
 		}
