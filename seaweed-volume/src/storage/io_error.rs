@@ -39,6 +39,9 @@ pub(crate) struct IoErrorTracker {
     /// `record_success_at` updates both in one step: reads record their
     /// outcomes here without the volume's write lock.
     streak: AtomicU64,
+    /// The .dat syncs that failed in a row, also counted in `streak`, and
+    /// the last one's error.
+    failed_syncs: Mutex<(i32, Option<String>)>,
     quarantined: AtomicBool,
 }
 
@@ -126,20 +129,33 @@ impl IoErrorTracker {
         }
     }
 
+    /// Keep a count of its own of the syncs that fail in a row. A disk that
+    /// cannot write still takes appends into the page cache and serves reads,
+    /// and their success must not hide the failed syncs.
+    pub(crate) fn check_sync_error(&self, err: Option<&io::Error>) {
+        let mut failed = self.failed_syncs.lock().unwrap();
+        match err {
+            None => *failed = (0, None),
+            Some(e) if is_storage_io_error(e) => *failed = (failed.0 + 1, Some(e.to_string())),
+            Some(_) => {}
+        }
+    }
+
     /// The last recorded error, the consecutive count, and the quarantine flag.
     pub(crate) fn get_io_error_state(&self) -> (Option<String>, i32, bool) {
-        let err = self.last.lock().ok().and_then(|g| g.clone());
-        let count = self.count();
         let quarantined = self.quarantined.load(Ordering::Relaxed);
+        let count = streak_count(self.streak.load(Ordering::Relaxed));
+        let (failed_syncs, sync_err) = self.failed_syncs.lock().unwrap().clone();
+        if failed_syncs > count {
+            return (sync_err, failed_syncs, quarantined);
+        }
+        let err = self.last.lock().ok().and_then(|g| g.clone());
         (err, count, quarantined)
     }
 
-    fn count(&self) -> i32 {
-        streak_count(self.streak.load(Ordering::Relaxed))
-    }
-
     pub(crate) fn should_quarantine(&self) -> bool {
-        self.quarantined.load(Ordering::Relaxed) || self.count() >= IO_ERROR_TOLERANCE
+        let (_, count, quarantined) = self.get_io_error_state();
+        quarantined || count >= IO_ERROR_TOLERANCE
     }
 
     pub(crate) fn mark_io_quarantined(&self) {
@@ -148,6 +164,7 @@ impl IoErrorTracker {
 
     pub(crate) fn reset_io_error_state(&self) {
         self.clear_count();
+        self.check_sync_error(None);
         self.quarantined.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.last.lock() {
             *guard = None;
@@ -324,9 +341,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_successful_sync_ends_the_count_of_failed_ones() {
+        let tracker = IoErrorTracker::default();
+        for _ in 0..2 {
+            tracker.check_sync_error(Some(&media_error()));
+            tracker.check_read_write_error(None);
+        }
+        tracker.check_sync_error(Some(&io::Error::from(io::ErrorKind::StorageFull)));
+        assert_eq!(
+            tracker.get_io_error_state(),
+            (Some(media_error().to_string()), 2, false)
+        );
+
+        tracker.check_sync_error(None);
+        assert_eq!(tracker.get_io_error_state(), (None, 0, false));
+    }
+
+    #[test]
     fn reset_io_error_state_lifts_the_quarantine() {
         let tracker = IoErrorTracker::default();
         tracker.check_read_write_error(Some(&media_error()));
+        tracker.check_sync_error(Some(&media_error()));
         tracker.mark_io_quarantined();
         tracker.reset_io_error_state();
 
