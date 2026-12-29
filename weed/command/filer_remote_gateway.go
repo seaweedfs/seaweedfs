@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -26,7 +27,15 @@ type RemoteGatewayOptions struct {
 	include                  *string
 	exclude                  *string
 
+	// mountsLock guards mappings, newMounts, remoteConfs and createBucketAt,
+	// which the event jobs share. mountTableLock keeps two of them from
+	// rewriting the mount table in the filer at once, which would lose one of
+	// the changes. newMounts are the mounts made here that no table in the log
+	// has had yet.
+	mountsLock       sync.RWMutex
+	mountTableLock   sync.Mutex
 	mappings         *remote_pb.RemoteStorageMapping
+	newMounts        map[string]*remote_pb.RemoteStorageLocation
 	remoteConfs      map[string]*remote_pb.RemoteConf
 	bucketsDir       string
 	clientId         int32

@@ -1,0 +1,219 @@
+package command
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+// tableFiler keeps the mount table. A read of it waits a moment for a second
+// one, so that two writers which do not take turns both read the same table.
+type tableFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu     sync.Mutex
+	table  []byte
+	reads  int
+	second chan struct{}
+	full   bool // takes no writes
+}
+
+func (f *tableFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	table := f.table
+	f.reads++
+	if f.reads == 2 {
+		close(f.second)
+	}
+	f.mu.Unlock()
+	select {
+	case <-f.second:
+	case <-time.After(200 * time.Millisecond):
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: table, Attributes: &filer_pb.FuseAttributes{}}}, nil
+}
+
+func (f *tableFiler) ListEntries(*filer_pb.ListEntriesRequest, grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	return nil
+}
+
+func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.full {
+		return nil, errors.New("no space left on device")
+	}
+	f.table = req.Entry.Content
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+type bucketRemote struct{ *recordingRemote }
+
+func (r bucketRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r bucketRemote) HasBucket() bool           { return true }
+func (r bucketRemote) CreateBucket(string) error { return nil }
+func (r bucketRemote) DeleteBucket(string) error { return nil }
+
+// newTableGateway returns a gateway with one remote storage, the filer that keeps
+// its mount table, and what processes the events. mounts are in the table and
+// known to the gateway.
+func newTableGateway(t *testing.T, mounts map[string]*remote_pb.RemoteStorageLocation) (*RemoteGatewayOptions, *tableFiler, func(*filer_pb.SubscribeMetadataResponse) error) {
+	remote_storage.RemoteStorageClientMakers[tableStorage] = bucketRemote{&recordingRemote{}}
+	t.Cleanup(func() {
+		delete(remote_storage.RemoteStorageClientMakers, tableStorage)
+		remote_storage.ResetRemoteStorageClients()
+	})
+	table, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: mounts})
+	require.NoError(t, err)
+
+	var listener net.Listener
+	// the filer address carries the HTTP port, which is the gRPC port - 10000
+	for port := 0; port <= 10000; port = listener.Addr().(*net.TCPAddr).Port {
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+	}
+	fake := &tableFiler{table: table, second: make(chan struct{})}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, fake)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	address := "127.0.0.1:" + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port-10000)
+	createAt, no, noSuffix := "", "", false
+	option := &RemoteGatewayOptions{filerAddress: &address, grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		bucketsDir: "/buckets", createBucketAt: &createAt, createBucketRandomSuffix: &noSuffix, include: &no, exclude: &no,
+		mappings:    &remote_pb.RemoteStorageMapping{PrimaryBucketStorageName: tableStorage, Mappings: mounts},
+		remoteConfs: map[string]*remote_pb.RemoteConf{tableStorage: {Name: tableStorage, Type: tableStorage}},
+	}
+	process, err := option.makeBucketedEventProcessor(nil)
+	require.NoError(t, err)
+	return option, fake, process
+}
+
+const tableStorage = "mounttabletest"
+
+func newEntryEvent(dir string, entry *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
+	return &filer_pb.SubscribeMetadataResponse{Directory: dir, TsNs: 1, EventNotification: &filer_pb.EventNotification{NewParentPath: dir, NewEntry: entry}}
+}
+
+func folderEvent(dir, name string) *filer_pb.SubscribeMetadataResponse {
+	return newEntryEvent(dir, &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}})
+}
+
+func tableEvent(table []byte) *filer_pb.SubscribeMetadataResponse {
+	return newEntryEvent(filer.DirectoryEtcRemote, &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: table})
+}
+
+// The gateway's jobs run side by side: two buckets created at once both stay in
+// the mount table, while the gateway takes in the table and configuration it is
+// told of and looks buckets up in them.
+func TestGatewayJobsShareTheMountTable(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/bronze": {Name: tableStorage, Bucket: "bronze", Path: "/", MountedAtNs: 1},
+	})
+	before := fake.table
+	confContent, err := proto.Marshal(&remote_pb.RemoteConf{Name: tableStorage, Type: tableStorage})
+	require.NoError(t, err)
+	sideBySide := func(events ...*filer_pb.SubscribeMetadataResponse) {
+		var wg sync.WaitGroup
+		for _, resp := range events {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := process(resp); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		option.findRemoteStorageClient("gold")
+		option.detectBucketInfo("/buckets/silver")
+		wg.Wait()
+	}
+
+	// An entry without data is looked up in the table and no more.
+	sideBySide(folderEvent("/buckets", "gold"), folderEvent("/buckets", "silver"), folderEvent("/buckets/gold", "folder"),
+		tableEvent(before), newEntryEvent(filer.DirectoryEtcRemote, &filer_pb.Entry{Name: tableStorage + filer.REMOTE_STORAGE_CONF_SUFFIX, Content: confContent}))
+	// The creation of a bucket that is mounted comes again.
+	sideBySide(folderEvent("/buckets", "bronze"), folderEvent("/buckets/bronze", "1"), folderEvent("/buckets/bronze", "2"), folderEvent("/buckets/bronze", "3"))
+
+	mappings, err := filer.UnmarshalRemoteStorageMappings(fake.table)
+	require.NoError(t, err)
+	for _, bucket := range []string{"/buckets/gold", "/buckets/silver", "/buckets/bronze"} {
+		require.Contains(t, mappings.Mappings, bucket)
+		require.NotNil(t, option.mountOf(bucket), bucket)
+	}
+}
+
+// The table that is written for one new bucket comes along the log while another
+// one is mounted already, but not in that table. What is written to the second
+// bucket until its own table comes has to go up too.
+func TestMountOfANewBucketOutlastsAnOlderTable(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	older := fake.table
+	require.NoError(t, process(folderEvent("/buckets", "silver")))
+	newer := fake.table
+
+	require.NoError(t, process(tableEvent(older)))
+	require.NotNil(t, option.mountOf("/buckets/gold"))
+	require.NotNil(t, option.mountOf("/buckets/silver"), "the table is from before the mount")
+	require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: older},
+	}}))
+	require.NotNil(t, option.mountOf("/buckets/silver"), "the table was deleted before the mount")
+
+	require.NoError(t, process(tableEvent(newer)))
+	require.NotNil(t, option.mountOf("/buckets/silver"))
+	require.NoError(t, process(tableEvent(older)))
+	require.Nil(t, option.mountOf("/buckets/silver"), "a table without a mount that was in one before has it unmounted")
+}
+
+// A bucket is deleted and created again under its name, and the tables from
+// before and after the deletion come only then.
+func TestMountOfABucketCreatedAgain(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/"},
+	})
+	*option.createBucketRandomSuffix = true
+	first := fake.table
+	require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets", TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+	deleted := fake.table
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	mount := option.mountOf("/buckets/gold")
+	require.NotNil(t, mount)
+	require.NotEqual(t, "gold-1", mount.Bucket)
+
+	require.NoError(t, process(tableEvent(first)))
+	require.Same(t, mount, option.mountOf("/buckets/gold"), "the table has the mount of the deleted bucket")
+	require.NoError(t, process(tableEvent(deleted)))
+	require.Same(t, mount, option.mountOf("/buckets/gold"), "the table is from before the second mount")
+}
+
+// A mount that cannot be saved is made anew when the stream starts again. The
+// remote may have refused the name.
+func TestUnsavedMountEndsWithTheStream(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	fake.full = true
+	require.Error(t, process(folderEvent("/buckets", "gold")))
+	require.NoError(t, option.collectRemoteStorageConf())
+	require.Nil(t, option.mountOf("/buckets/gold"))
+	require.NoError(t, process(tableEvent(nil)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
