@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 // moveCluster is a target cluster that keeps its entries by path and counts the
@@ -33,6 +34,7 @@ type moveCluster struct {
 	mu      sync.Mutex
 	needles map[string][]byte
 	entries map[string]*filer_pb.Entry
+	links   map[string][]byte // stored records of hard-linked files, by link id
 	copied  int
 	// moved is each renamed entry as the rename found it
 	moved []*filer_pb.Entry
@@ -91,8 +93,8 @@ func (c *moveCluster) LookupDirectoryEntry(_ context.Context, req *filer_pb.Look
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 }
 
-func (c *moveCluster) KvGet(context.Context, *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
-	return &filer_pb.KvGetResponse{}, nil // no hard-linked file yet
+func (c *moveCluster) KvGet(_ context.Context, req *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	return &filer_pb.KvGetResponse{Value: c.links[string(req.Key)]}, nil
 }
 
 func (c *moveCluster) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -171,7 +173,7 @@ func (c *moveCluster) sourcesAt(path string) (sources []string) {
 // answers for the source filer.
 func newMoveCluster(t *testing.T, live func(dir, name string) (*filer_pb.Entry, error)) (*moveCluster, *FilerSink) {
 	t.Helper()
-	target := &moveCluster{needles: map[string][]byte{}, entries: map[string]*filer_pb.Entry{}}
+	target := &moveCluster{needles: map[string][]byte{}, entries: map[string]*filer_pb.Entry{}, links: map[string][]byte{}}
 	volumeServer := httptest.NewServer(target)
 	t.Cleanup(volumeServer.Close)
 	target.volume = strings.TrimPrefix(volumeServer.URL, "http://")
@@ -346,6 +348,21 @@ func TestMoveEntryComparesCopies(t *testing.T) {
 		requireFinished(t, target)
 	})
 
+	t.Run("folded, target with an HTTP client of its own", func(t *testing.T) {
+		target, fs := newMoveCluster(t, liveAt(renamed))
+		target.put("/dst", foldedBy(t, target, copyOf(sourceFile(".m.tmp", 200, 200, "abc"))))
+		volume := target.volume
+		target.volume = "127.0.0.1:1" // out of reach for the global client
+		fs.SetHttpClient(&util_http_client.HTTPClient{Client: &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, volume)
+			},
+		}}})
+		require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
+		require.Zero(t, target.copied)
+		requireRenamedAttributes(t, target)
+	})
+
 	t.Run("unreadable", func(t *testing.T) {
 		target, fs := newMoveCluster(t, liveAt(renamed))
 		target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
@@ -419,7 +436,8 @@ func TestMoveEntryOfUnfinishedCopyFollowsSource(t *testing.T) {
 }
 
 // A file the source hard-linked meanwhile is linked and completed under the old
-// name, the only one the target has before the rename.
+// name, the only one the target has before the rename. The target can have the
+// linked file already, unfinished as well, under another name.
 func TestMoveEntryLinksUnfinishedCopy(t *testing.T) {
 	linkId := filer.NewHardLinkId()
 	linked := func(entry *filer_pb.Entry) *filer_pb.Entry {
@@ -427,12 +445,23 @@ func TestMoveEntryLinksUnfinishedCopy(t *testing.T) {
 		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
 		return entry
 	}
-	target, fs := newMoveCluster(t, liveAt(linked(renamed)))
-	target.put("/dst", copyOf(unfinished))
-	require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated), linked(renamed), nil))
-	require.Equal(t, 3, target.copied)
-	require.Len(t, target.sourcesAt("/dst/m"), 3)
-	require.Len(t, target.moved[0].Chunks, 3)
-	require.Equal(t, fs.targetLinkId(linkId), target.at("/dst/m").HardLinkId)
-	require.Nil(t, target.at("/dst/.m.tmp"))
+	for _, already := range []bool{false, true} {
+		t.Run(fmt.Sprintf("linked already %v", already), func(t *testing.T) {
+			target, fs := newMoveCluster(t, liveAt(linked(renamed)))
+			target.put("/dst", copyOf(unfinished))
+			if already {
+				record := copyOf(unfinished)
+				filer_pb.BeforeEntrySerialization(record.Chunks) // as filers store it
+				value, err := filer.FromPbEntry("/dst", record).EncodeAttributesAndChunks()
+				require.NoError(t, err)
+				target.links[string(fs.targetLinkId(linkId))] = value
+			}
+			require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated), linked(renamed), nil))
+			require.Equal(t, 3, target.copied)
+			require.Len(t, target.sourcesAt("/dst/m"), 3)
+			require.Len(t, target.moved[0].Chunks, 3)
+			require.Equal(t, fs.targetLinkId(linkId), target.at("/dst/m").HardLinkId)
+			require.Nil(t, target.at("/dst/.m.tmp"))
+		})
+	}
 }

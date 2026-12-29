@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 // ChunkTransferSnapshot is a lock-free, copyable view of a chunk transfer's
@@ -68,6 +69,7 @@ type FilerSink struct {
 	signature         int32
 	activeTransfers   sync.Map // chunkFileId -> *ChunkTransferStatus
 	uploader          *operation.Uploader
+	httpClient        *util_http_client.HTTPClient // nil reads the target with the global one
 	jwtForFiler       security.FilerJwtProvider
 	filerTokenSource  security.FilerTokenSource
 	// lastServedFileId is the most recent chunk the source did serve, the probe
@@ -170,6 +172,14 @@ func (fs *FilerSink) targetEncrypts() (bool, error) {
 // start, since it writes fs.uploader without synchronization.
 func (fs *FilerSink) SetUploader(uploader *operation.Uploader) {
 	fs.uploader = uploader
+}
+
+// SetHttpClient sets the HTTP client for chunks on the target, used when the
+// target cluster requires different TLS certificates than the global config.
+// Must be called during initialization, before any replication goroutines start.
+func (fs *FilerSink) SetHttpClient(client *util_http_client.HTTPClient) {
+	fs.httpClient = client
+	fs.SetUploader(operation.NewUploaderWithHttpClient(client))
 }
 
 // SetTwoWay tells the sink that another sync runs back from its target.
@@ -1192,7 +1202,7 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 	// which show only inside what they are copies of.
 	var chunks, ownManifests []*filer_pb.FileChunk
 	for _, chunk := range existing.GetChunks() {
-		if chunk.IsChunkManifest && chunk.SourceFileId == "" {
+		if chunk.IsChunkManifest && chunk.GetSourceFileIdString() == "" {
 			ownManifests = append(ownManifests, chunk)
 		} else {
 			chunks = append(chunks, chunk)
@@ -1205,7 +1215,7 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 				return []string{util_http.ProxyChunkUrl(fs.address, fileId)}, nil
 			}
 		}
-		folded, _, err := filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, fs.jwtForFiler, ownManifests, 0, math.MaxInt64, nil, true)
+		folded, _, err := filer.ResolveChunkManifestWithFilerJwt(util_http.WithHttpClient(ctx, fs.httpClient), lookup, fs.jwtForFiler, ownManifests, 0, math.MaxInt64, nil, true)
 		if err != nil {
 			return updateSkip, err
 		}
@@ -1219,10 +1229,11 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 	}
 	held, want := make(map[sourceRange]bool), make(map[sourceRange]bool)
 	for _, chunk := range chunks {
-		if chunk.SourceFileId == "" {
+		sourceFileId := chunk.GetSourceFileIdString()
+		if sourceFileId == "" {
 			return updateSkip, nil
 		}
-		held[sourceRange{filer.ChunkIdentity(chunk.SourceFileId), chunk.Offset, chunk.Size}] = true
+		held[sourceRange{filer.ChunkIdentity(sourceFileId), chunk.Offset, chunk.Size}] = true
 	}
 	for _, chunk := range incoming.GetChunks() {
 		want[sourceRange{filer.ChunkIdentity(chunk.GetFileIdString()), chunk.Offset, chunk.Size}] = true
