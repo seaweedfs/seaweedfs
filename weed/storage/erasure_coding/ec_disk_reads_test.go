@@ -23,7 +23,9 @@ func TestEcReadsAreReadsOfTheirDisk(t *testing.T) {
 	require.NoError(t, err)
 	defer ecx.Close()
 
-	reads := backend.DiskReadsOf(ecx)
+	ev := &EcVolume{ecxFile: ecx, ecxFileSize: 16, ecxActualDir: dir}
+
+	reads := backend.DiskReadsOf(dir)
 	for range backend.MaxDiskReads {
 		require.NoError(t, reads.Begin())
 	}
@@ -33,7 +35,7 @@ func TestEcReadsAreReadsOfTheirDisk(t *testing.T) {
 		done <- err
 	}()
 	go func() {
-		_, _, err := SearchNeedleFromSortedIndex(ecx, 16, 0, nil)
+		_, _, err := ev.FindNeedleFromEcx(0)
 		done <- err
 	}()
 	select {

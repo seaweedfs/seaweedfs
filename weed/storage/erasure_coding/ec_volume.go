@@ -1199,7 +1199,12 @@ func (ev *EcVolume) IntervalToShardIdAndOffset(interval Interval) (ShardId, int6
 }
 
 func (ev *EcVolume) FindNeedleFromEcx(needleId types.NeedleId) (offset types.Offset, size types.Size, err error) {
+	reads := backend.DiskReadsOf(ev.ecxActualDir)
+	if err = reads.Begin(); err != nil {
+		return
+	}
 	offset, size, err = SearchNeedleFromSortedIndex(ev.ecxFile, ev.ecxFileSize, needleId, nil)
+	reads.End()
 	if err != nil {
 		ev.CheckReadWriteError(err)
 		return
@@ -1212,12 +1217,6 @@ func (ev *EcVolume) FindNeedleFromEcx(needleId types.NeedleId) (offset types.Off
 }
 
 func SearchNeedleFromSortedIndex(ecxFile *os.File, ecxFileSize int64, needleId types.NeedleId, processNeedleFn func(file *os.File, offset int64) error) (offset types.Offset, size types.Size, err error) {
-	reads := backend.DiskReadsOf(ecxFile)
-	if err = reads.Begin(); err != nil {
-		return
-	}
-	defer reads.End()
-
 	var key types.NeedleId
 	buf := make([]byte, types.NeedleMapEntrySize)
 	l, h := int64(0), ecxFileSize/types.NeedleMapEntrySize

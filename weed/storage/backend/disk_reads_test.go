@@ -20,9 +20,9 @@ func openTestDiskFile(t testing.TB) *DiskFile {
 }
 
 func setDiskHangTime(t *testing.T, d time.Duration) {
-	before := diskHangTime
-	diskHangTime = d
-	t.Cleanup(func() { diskHangTime = before })
+	before := DiskHangTime
+	DiskHangTime = d
+	t.Cleanup(func() { DiskHangTime = before })
 }
 
 func TestReadsOfADiskThatHangsAreRefused(t *testing.T) {

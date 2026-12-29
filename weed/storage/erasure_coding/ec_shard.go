@@ -91,7 +91,7 @@ func NewEcVolumeShard(diskType types.DiskType, dirname string, collection string
 		return nil, fmt.Errorf("can not stat ec volume shard %s%s: %v", baseFileName, ToExt(int(shardId)), statErr)
 	}
 	v.ecdFileSize = ecdFi.Size()
-	v.reads = backend.DiskReadsOf(v.ecdFile)
+	v.reads = backend.DiskReadsOf(dirname)
 
 	v.Mount()
 

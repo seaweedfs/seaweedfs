@@ -2,7 +2,6 @@ package backend
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -16,9 +15,9 @@ import (
 // and the Go runtime ends a process that has 10,000 threads.
 const MaxDiskReads = 512
 
-// diskHangTime is how long a disk may take to finish any of MaxDiskReads reads
-// before others are refused.
-var diskHangTime = 10 * time.Second
+// DiskHangTime is how long a disk may take to finish any of MaxDiskReads reads
+// before others are refused. A var for tests to shorten it.
+var DiskHangTime = 10 * time.Second
 
 // ErrDiskHangs refuses a read, so that the client asks another replica, or the
 // server other EC shards, at once.
@@ -39,13 +38,10 @@ var (
 	diskReads    sync.Map // *DiskReads by directory
 )
 
-// DiskReadsOf returns what counts the reads of the disk with the file: a volume
-// server has a directory on each.
-func DiskReadsOf(f *os.File) *DiskReads {
-	var dir string
-	if f != nil { // else the read fails
-		dir = filepath.Dir(f.Name())
-	}
+// DiskReadsOf returns what counts the reads of the files in dir: a volume server
+// has one directory on each disk.
+func DiskReadsOf(dir string) *DiskReads {
+	dir = filepath.Clean(dir)
 	reads, ok := diskReads.Load(dir)
 	if !ok {
 		reads, _ = diskReads.LoadOrStore(dir, &DiskReads{dir: dir, running: make(chan struct{}, MaxDiskReads)})
@@ -80,10 +76,10 @@ func (d *DiskReads) wait() error {
 		if since == 0 {
 			since = int64(now) // one has ended just now
 		}
-		left := time.Duration(since) + diskHangTime - now
+		left := time.Duration(since) + DiskHangTime - now
 		if left <= 0 {
 			if d.warned.Swap(since) != since {
-				glog.Warningf("disk %s: none of %d reads has ended for %v, refusing others until one does", d.dir, MaxDiskReads, diskHangTime)
+				glog.Warningf("disk %s: none of %d reads has ended for %v, refusing others until one does", d.dir, MaxDiskReads, DiskHangTime)
 			}
 			return ErrDiskHangs
 		}

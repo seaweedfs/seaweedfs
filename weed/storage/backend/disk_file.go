@@ -4,6 +4,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -41,7 +42,7 @@ func NewDiskFile(f *os.File) *DiskFile {
 		File:         f,
 		fileSize:     offset,
 		modTime:      stat.ModTime(),
-		reads:        DiskReadsOf(f),
+		reads:        DiskReadsOf(filepath.Dir(f.Name())),
 	}
 }
 
