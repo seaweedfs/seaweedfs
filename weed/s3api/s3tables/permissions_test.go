@@ -907,6 +907,23 @@ func TestArnScopedPrincipalMatchesOnlyForDeny(t *testing.T) {
 	}
 }
 
+// A statement that names the caller's own ARN, the form AWS documents, names
+// the caller.
+func TestPrincipalNamingTheCallersArnGrants(t *testing.T) {
+	const arn = "arn:aws:iam::000000000000:user/bob"
+	bucket := "arn:aws:s3tables:us-east-1:000000000000:bucket/b"
+	for _, principal := range []string{`"` + arn + `"`, `["` + arn + `"]`, `{"AWS":"` + arn + `"}`} {
+		policy := `{"Statement":[{"Effect":"Allow","Principal":` + principal + `,"Action":"s3tables:GetTable","Resource":"*"}]}`
+		if !CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, &PolicyContext{PrincipalArn: arn}) {
+			t.Errorf("%s: want the user it names allowed", principal)
+		}
+		other := &PolicyContext{PrincipalArn: "arn:aws:iam::111111111111:user/bob"}
+		if CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, other) {
+			t.Errorf("%s: want another account's user of that name denied", principal)
+		}
+	}
+}
+
 // A service wildcard administers only its own service: s3tables:* satisfies
 // the admin and identity grants for table operations but must not reach an
 // s3vectors operation.
