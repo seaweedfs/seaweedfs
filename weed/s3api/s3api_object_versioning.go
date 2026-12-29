@@ -2266,6 +2266,29 @@ func lookupVersionsEntryWithRetry(lookup func() (*filer_pb.Entry, error), maxRet
 	return entry, err
 }
 
+// regularObjectWithoutVersionsDir answers a latest-version lookup for a key that
+// has no .versions directory, which can happen for objects that existed before
+// versioning was enabled: the regular (non-versioned) object, or a miss that
+// wraps versionsErr.
+func (s3a *S3ApiServer) regularObjectWithoutVersionsDir(bucket, normalizedObject string, versionsErr error) (*filer_pb.Entry, error) {
+	glog.V(1).Infof("getLatestObjectVersion: no .versions directory for %s/%s (error: %v), checking for pre-versioning object", bucket, normalizedObject, versionsErr)
+
+	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
+	if regularErr != nil {
+		if !isObjectEntryMiss(regularErr) {
+			return nil, fmt.Errorf("failed to get regular object %s/%s: %w", bucket, normalizedObject, regularErr)
+		}
+		glog.V(1).Infof("getLatestObjectVersion: no pre-versioning object found for %s/%s (error: %v)", bucket, normalizedObject, regularErr)
+		return nil, fmt.Errorf("failed to get %s/%s .versions directory and no regular object found: %w", bucket, normalizedObject, versionsErr)
+	}
+	if !isNullVersionObject(regularEntry, normalizedObject) {
+		return nil, fmt.Errorf("no regular object found for %s/%s: %w", bucket, normalizedObject, filer_pb.ErrNotFound)
+	}
+
+	glog.V(1).Infof("getLatestObjectVersion: found pre-versioning object for %s/%s", bucket, normalizedObject)
+	return regularEntry, nil
+}
+
 // doGetLatestObjectVersion resolves the latest real version or a matching regular-path null object.
 func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetries int) (*filer_pb.Entry, error) {
 	// Normalize object path to ensure consistency with toFilerPath behavior
@@ -2289,25 +2312,7 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 		if !isObjectEntryMiss(err) {
 			return nil, fmt.Errorf("failed to get %s/%s .versions directory: %w", bucket, normalizedObject, err)
 		}
-		// .versions directory doesn't exist - this can happen for objects that existed
-		// before versioning was enabled on the bucket. Fall back to checking for a
-		// regular (non-versioned) object file.
-		glog.V(1).Infof("getLatestObjectVersion: no .versions directory for %s/%s after %d attempts (error: %v), checking for pre-versioning object", bucket, normalizedObject, maxRetries, err)
-
-		regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-		if regularErr != nil {
-			if !isObjectEntryMiss(regularErr) {
-				return nil, fmt.Errorf("failed to get regular object %s/%s: %w", bucket, normalizedObject, regularErr)
-			}
-			glog.V(1).Infof("getLatestObjectVersion: no pre-versioning object found for %s/%s (error: %v)", bucket, normalizedObject, regularErr)
-			return nil, fmt.Errorf("failed to get %s/%s .versions directory and no regular object found: %w", bucket, normalizedObject, err)
-		}
-		if !isNullVersionObject(regularEntry, normalizedObject) {
-			return nil, fmt.Errorf("no regular object found for %s/%s: %w", bucket, normalizedObject, filer_pb.ErrNotFound)
-		}
-
-		glog.V(1).Infof("getLatestObjectVersion: found pre-versioning object for %s/%s", bucket, normalizedObject)
-		return regularEntry, nil
+		return s3a.regularObjectWithoutVersionsDir(bucket, normalizedObject, err)
 	}
 
 	// Check if directory has latest version metadata - retry if missing due to race condition
@@ -2319,7 +2324,12 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 			time.Sleep(time.Millisecond * 100)
 			versionsEntry, err = s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsObjectPath)
 			if err != nil {
-				break
+				// A concurrent delete can remove the directory between the
+				// two reads: same answer as finding no directory at first.
+				if isObjectEntryMiss(err) {
+					return s3a.regularObjectWithoutVersionsDir(bucket, normalizedObject, err)
+				}
+				return nil, fmt.Errorf("failed to re-read %s/%s .versions directory: %w", bucket, normalizedObject, err)
 			}
 
 			if versionsEntry.Extended != nil {

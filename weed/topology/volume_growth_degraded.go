@@ -80,40 +80,56 @@ func topologyCanHold(topo *Topology, rp *super_block.ReplicaPlacement) bool {
 }
 
 // findDegradedSlots looks for servers for one volume under a relaxed
-// placement, when the topology cannot hold the requested one. It tries the
-// relaxed placements the topology can hold, most copies first. Once one of
-// them fails to find slots (no free space, or not in the requested
-// location), it still tries the others with as many copies, but never fewer:
-// a lack of space must not drop copies. Servers that refused an allocation
-// are only tried again when no other server fits, as in findAndGrow.
+// placement, when the topology cannot hold the requested one. Servers that
+// refused an allocation are only tried again when no other server fits, as in
+// findAndGrow.
 func (vg *VolumeGrowth) findDegradedSlots(topo *Topology, option *VolumeGrowOption) (servers []*DataNode, reservation *VolumeGrowReservation, placement *super_block.ReplicaPlacement, ok bool) {
-	if topologyCanHold(topo, option.ReplicaPlacement) {
-		return nil, nil, nil, false
-	}
-	placements := degradedPlacements(option.ReplicaPlacement, degradedGrowthMinCopies)
-	search := func(refused map[*DataNode]bool) ([]*DataNode, *VolumeGrowReservation, *super_block.ReplicaPlacement, bool) {
-		failedAt := 0
-		for _, rp := range placements {
-			if failedAt > 0 && rp.GetCopyCount() < failedAt {
-				break
-			}
-			if !topologyCanHold(topo, rp) {
-				continue
-			}
-			relaxed := *option
-			relaxed.ReplicaPlacement = rp
+	search := func(refused map[*DataNode]bool) bool {
+		return topo.tryDegraded(option, func(relaxed *VolumeGrowOption) bool {
 			relaxed.refused = refused
-			if s, r, err := vg.findEmptySlotsForOneVolume(topo, &relaxed, true); err == nil {
-				return s, r, rp, true
+			s, r, err := vg.findEmptySlotsForOneVolume(topo, relaxed, true)
+			if err != nil {
+				return false
 			}
-			failedAt = rp.GetCopyCount()
+			servers, reservation, placement = s, r, relaxed.ReplicaPlacement
+			return true
+		})
+	}
+	ok = search(option.refused) || len(option.refused) > 0 && search(nil)
+	return
+}
+
+// CanGrowDegraded reports whether findDegradedSlots may find a place, going by
+// free slots alone.
+func (t *Topology) CanGrowDegraded(option *VolumeGrowOption) bool {
+	return t.tryDegraded(option, func(relaxed *VolumeGrowOption) bool { return t.GrowthBlocker(relaxed) == nil })
+}
+
+// tryDegraded calls place with option under relaxed placements the topology can
+// hold, most copies first, until one finds a place, if the topology cannot hold
+// the requested placement. Once one of them fails to find slots (no free space,
+// or not in the requested location), it still tries the others with as many
+// copies, but never fewer: a lack of space must not drop copies.
+func (t *Topology) tryDegraded(option *VolumeGrowOption, place func(relaxed *VolumeGrowOption) bool) bool {
+	if topologyCanHold(t, option.ReplicaPlacement) {
+		return false
+	}
+	failedAt := 0
+	for _, rp := range degradedPlacements(option.ReplicaPlacement, degradedGrowthMinCopies) {
+		if failedAt > 0 && rp.GetCopyCount() < failedAt {
+			break
 		}
-		return nil, nil, nil, false
+		if !topologyCanHold(t, rp) {
+			continue
+		}
+		relaxed := *option
+		relaxed.ReplicaPlacement = rp
+		if place(&relaxed) {
+			return true
+		}
+		failedAt = rp.GetCopyCount()
 	}
-	if servers, reservation, placement, ok = search(option.refused); ok || len(option.refused) == 0 {
-		return
-	}
-	return search(nil)
+	return false
 }
 
 // markDegraded lets vid be writable on exactly the servers it is grown on.

@@ -12,3 +12,11 @@ updates:
     interval: weekly
   ignore:
     - dependency-name: "github.com/seaweedfs/goexif"
+# Security updates only. The contract tests of Hadoop need the old assertj.
+- package-ecosystem: maven
+  directory: "/other/java/hdfs3"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 0
+  ignore:
+    - dependency-name: "org.assertj:assertj-core"

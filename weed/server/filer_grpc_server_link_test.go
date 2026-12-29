@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -221,5 +222,82 @@ func TestCreateOfALinkWhoseFileIsGone(t *testing.T) {
 	}
 	if _, err := r.lookup(h.addrA, "z"); err == nil {
 		t.Error("the refused name was stored")
+	}
+}
+
+// replayedStore hands each name stored here on to replay, as the other filer
+// gets it from this one's log.
+type replayedStore struct {
+	filer.FilerStore
+	replay func(ctx context.Context, entry *filer.Entry)
+}
+
+func (s *replayedStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	err := s.FilerStore.InsertEntry(ctx, entry)
+	if err == nil && s.replay != nil {
+		s.replay(ctx, entry)
+	}
+	return err
+}
+
+// The filer that stores the new name has a store of its own, and has not heard
+// of the names made just before. The last event of the file counts them all.
+func TestLinkEntryOnAFilerThatLagsBehind(t *testing.T) {
+	swapNotificationQueue(t, &captureQueue{})
+	var stores []*replayedStore
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		store := &replayedStore{FilerStore: newMapStore(t)}
+		stores = append(stores, store)
+		fs.filer.Store = filer.NewFilerStoreWrapper(store)
+		filer.CountLinksForTesting(fs.filer)
+		fs.filer.Signature = int32(len(stores))
+	})
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links", fileId: needle.NewFileId(3, 1, 1).String()}
+
+	ctx := context.Background()
+	x := r.nameOwnedBy("x", c.addrA)
+	attributes := raceFileAttributes()
+	attributes.Inode = 77
+	if err := r.create(c.addrA, &filer_pb.Entry{Name: x, Attributes: attributes, Chunks: raceChunk(r.fileId)}, false); err != nil {
+		t.Fatal(err)
+	}
+	link := func(name string) *filer_pb.LinkEntryResponse {
+		t.Helper()
+		resp, err := r.linkEntry(c.addrA, 77, x, name)
+		if err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+			t.Fatalf("link %s: %v %v", name, resp, err)
+		}
+		return resp
+	}
+	link(r.nameOwnedBy("a", c.addrA))
+	known, err := r.lookup(c.addrA, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known.HardLinkCounter = 1
+	if err := c.fsB.filer.Store.InsertEntry(ctx, filer.FromPbEntry(r.dir, known)); err != nil {
+		t.Fatal(err)
+	}
+	link(r.nameOwnedBy("aa", c.addrA))
+	stores[1].replay = func(ctx context.Context, entry *filer.Entry) {
+		if len(entry.HardLinkId) == 0 {
+			return
+		}
+		replayed := *entry
+		if err := c.fsA.filer.Store.InsertEntry(context.Background(), &replayed); err != nil {
+			t.Error(err)
+		}
+	}
+
+	resp := link(r.nameOwnedBy("b", c.addrB))
+	created, source := resp.Created.GetMetadataEvent(), resp.Source.GetMetadataEvent()
+	if count := created.GetEventNotification().GetNewEntry().GetHardLinkCounter(); count != 3 {
+		t.Fatalf("the filer that lags behind counts %d names, want the 3 it was told of", count)
+	}
+	if count := source.GetEventNotification().GetNewEntry().GetHardLinkCounter(); count != 4 || source.TsNs <= created.TsNs {
+		t.Errorf("the file's last event counts %d names at %d, after the new name's at %d; want 4", count, source.GetTsNs(), created.TsNs)
 	}
 }

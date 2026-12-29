@@ -93,7 +93,7 @@ func (s *Store) FindEcShardTargetLocation(collection string, vid needle.VolumeId
 	)
 	for _, loc := range s.Locations {
 		owned := ownedEcShardCount(loc, vid, shardIds)
-		if loc.readOnlyMount || (requiredDiskType != "" && loc.DiskType != types.ToDiskType(requiredDiskType)) {
+		if loc.readOnlyMount || loc.IsUnavailable() || (requiredDiskType != "" && loc.DiskType != types.ToDiskType(requiredDiskType)) {
 			// An owner that cannot take the copy still owns the shard:
 			// placing another copy on a sibling would register it on two disks.
 			// A typed copy also yields to an unmounted file of the shard there,
@@ -259,6 +259,9 @@ func (s *Store) CollectErasureCodingHeartbeat() *master_pb.Heartbeat {
 	var ecShardMessages []*master_pb.VolumeEcShardInformationMessage
 	collectionEcShardSize := make(map[string]int64)
 	for diskId, location := range s.Locations {
+		if location.IsUnavailable() {
+			continue
+		}
 		location.ecVolumesLock.RLock()
 		for _, ecShards := range location.ecVolumes {
 			if _, _, quarantined := ecShards.GetIoErrorState(); quarantined {
@@ -385,6 +388,10 @@ func (s *Store) loadEcShardAcrossDisks(collection string, vid needle.VolumeId, s
 	var failures []diskError
 
 	for diskId, location := range s.Locations {
+		if location.IsUnavailable() {
+			failures = append(failures, diskError{dir: location.Directory, err: errors.New("disk is unavailable")})
+			continue
+		}
 		idxDir := location.IdxDirectory
 		if ecxFound {
 			// Fast path: if findEcxIdxDirForVolume already pointed at

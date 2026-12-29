@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -92,6 +93,12 @@ func (s *Store) bootstrapMaxVolumeIdSeen() {
 	s.saveVidStamps()
 }
 
+// vidStampWait is how long saveVidStamps waits for the disks.
+const vidStampWait = time.Second
+
+// saveVidStamps writes the stamp to every disk that does not have it yet. The
+// heartbeat stream and the creation of volumes wait for it, so it does not wait
+// for a disk that hangs. That one gets the stamp in a later call.
 func (s *Store) saveVidStamps() {
 	s.vidStampLock.Lock()
 	defer s.vidStampLock.Unlock()
@@ -102,19 +109,44 @@ func (s *Store) saveVidStamps() {
 	if err != nil {
 		return
 	}
-	failed := false
+	missing, writing := false, 0
+	written := make(chan bool, len(s.Locations))
 	for _, location := range s.Locations {
-		// The stamp lives on the data directory, which stays writable when
-		// only IdxDirectory is read-only.
-		if util.IsReadOnlyMount(location.Directory) {
+		if location.vidStampWriting.Load() {
+			// The last one is not done, and will take the place of what is there.
+			missing = true
 			continue
 		}
-		if err := writeVidStamp(location.Directory, stamp); err != nil {
-			glog.Warningf("write vid stamp in %s: %v", location.Directory, err)
-			failed = true
+		// The stamp lives on the data directory, which stays writable when
+		// only IdxDirectory is read-only.
+		if location.vidStamp.Load() == string(stamp) || util.IsReadOnlyMount(location.Directory) {
+			continue
+		}
+		writing++
+		location.vidStampWriting.Store(true)
+		location.vidStamp.Store("") // a write that fails may have replaced it
+		go func() {
+			err := writeVidStamp(location.Directory, stamp)
+			if err != nil {
+				glog.Warningf("write vid stamp in %s: %v", location.Directory, err)
+			} else {
+				location.vidStamp.Store(string(stamp))
+			}
+			location.vidStampWriting.Store(false)
+			written <- err == nil
+		}()
+	}
+	for timeout := time.After(vidStampWait); writing > 0; writing-- {
+		select {
+		case ok := <-written:
+			missing = missing || !ok
+		case <-timeout:
+			glog.Warningf("vid stamp not written to %d disks after %v", writing, vidStampWait)
+			s.vidStampDirty.Store(true)
+			return
 		}
 	}
-	s.vidStampDirty.Store(failed)
+	s.vidStampDirty.Store(missing)
 }
 
 func readVidStamp(dir string) (*vidStamp, error) {
