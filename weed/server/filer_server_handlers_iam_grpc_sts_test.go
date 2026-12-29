@@ -132,6 +132,20 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 	assert.NotEqual(t, stored.RoleId, recreated.RoleId, "a role created again under a deleted role's name reuses its ID")
 }
 
+// Replacing a role that was stored with another form of ARN does not rename it.
+func TestIamGrpc_PutRoleKeepsTheStoredArn(t *testing.T) {
+	s, ctx, _, roles := newSTSTestServer(t)
+	const arn = "arn:aws:iam::role/app"
+	for _, roleArn := range []string{arn, ""} {
+		put, err := s.PutRole(ctx, &iam_pb.PutRoleRequest{Role: &iam_pb.Role{RoleName: "app", RoleArn: roleArn, TrustPolicy: stsTestTrust}})
+		require.NoError(t, err)
+		assert.Equal(t, arn, put.RoleArn)
+		stored, err := roles.GetRole(context.Background(), "", "app")
+		require.NoError(t, err)
+		assert.Equal(t, arn, stored.RoleArn)
+	}
+}
+
 func TestIamGrpc_STSRefusals(t *testing.T) {
 	s, ctx, _, _ := newSTSTestServer(t)
 	cases := []struct {
