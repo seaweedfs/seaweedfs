@@ -150,6 +150,7 @@ func TestAnswerWaitsForCopies(t *testing.T) {
 }
 
 func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
+	require.Greater(t, bucketCopyFirstWait, bucketFollowRetryWait, "a copy has to have the time to follow again")
 	copied := pb.ServerAddress("127.0.0.1:2")
 	master := &shardMaster{leaseMs: 60_000}
 	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
