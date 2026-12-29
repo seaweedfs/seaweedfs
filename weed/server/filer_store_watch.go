@@ -26,11 +26,12 @@ var (
 // here, while the other filers could make them: one that is cut off from the
 // store, or that is back on the network before its connections to the store are.
 //
-// That is for a store that refuses conflicting commits. To any other, a write that
-// is under way here when the store is cut off can still get through after a write
-// of the next owner, and undo it.
+// That is for a store that refuses conflicting commits and holds every path: the
+// ring has the filer's share of all of them. To any other store, a write that is
+// under way here when it is cut off can still get through after a write of the
+// next owner, and undo it.
 func (fs *FilerServer) watchStore(ctx context.Context) {
-	if !fs.filer.RefusesConflictingCommits(ctx, util.FullPath(fs.filer.DirBucketsPath)) {
+	if !fs.filer.DefaultStoreHolds("/") || !fs.filer.RefusesConflictingCommits(ctx, util.FullPath(fs.filer.DirBucketsPath)) {
 		return
 	}
 	ticker := time.NewTicker(storeCheckInterval)

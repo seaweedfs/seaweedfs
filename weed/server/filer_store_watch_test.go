@@ -57,8 +57,9 @@ type watchedFilers struct {
 	master         *MasterServer
 }
 
-// newWatchedFilers returns once both are in the ring.
-func newWatchedFilers(t *testing.T, lastWins bool) *watchedFilers {
+// newWatchedFilers returns once both are in the ring. If other is set, /other has a
+// store of its own.
+func newWatchedFilers(t *testing.T, lastWins bool, other filer.FilerStore) *watchedFilers {
 	t.Helper()
 	interval, limit := storeCheckInterval, storeSilenceLimit
 	storeCheckInterval, storeSilenceLimit = 100*time.Millisecond, 500*time.Millisecond
@@ -76,7 +77,11 @@ func newWatchedFilers(t *testing.T, lastWins bool) *watchedFilers {
 	made := 0
 	c := &watchedFilers{storeA: stores[0], storeB: stores[1], master: ms}
 	c.twoFilers = newTwoFilers(t, func(fs *FilerServer) {
-		fs.filer.Store = filer.NewFilerStoreWrapper(stores[made])
+		store := filer.NewFilerStoreWrapper(stores[made])
+		if other != nil {
+			store.AddPathSpecificStore("/other", "other", other)
+		}
+		fs.filer.Store = store
 		fs.filer.DirBucketsPath = "/buckets"
 		made++
 	})
@@ -121,7 +126,7 @@ func (c *twoFilers) requireRing(t *testing.T, want ...pb.ServerAddress) {
 // A filer whose store does not answer fails the writes the ring sends it, while
 // the others could make them.
 func TestAFilerIsOutOfTheRingWhileItsStoreDoesNotAnswer(t *testing.T) {
-	c := newWatchedFilers(t, false)
+	c := newWatchedFilers(t, false, nil)
 	c.storeA.silent.Store(true)
 	c.requireRing(t, c.addrB)
 	c.storeA.silent.Store(false)
@@ -131,7 +136,7 @@ func TestAFilerIsOutOfTheRingWhileItsStoreDoesNotAnswer(t *testing.T) {
 // A store may never return from a read it does not answer. Later ones tell that
 // it is back.
 func TestAFilerIsBackInTheRingWithReadsStuckInItsStore(t *testing.T) {
-	c := newWatchedFilers(t, false)
+	c := newWatchedFilers(t, false, nil)
 	c.storeA.stuck = make(chan struct{})
 	defer close(c.storeA.stuck)
 	c.storeA.silent.Store(true)
@@ -141,18 +146,29 @@ func TestAFilerIsBackInTheRingWithReadsStuckInItsStore(t *testing.T) {
 }
 
 // What the filer has under way may reach such a store after a write of the next
-// owner, and undo it.
+// owner, and undo it. That goes for a store of a single directory as well.
 func TestAFilerStaysInTheRingOfAStoreThatTakesTheLastWrite(t *testing.T) {
-	c := newWatchedFilers(t, true)
-	c.storeA.silent.Store(true)
-	require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 2 }, storeSilenceLimit+5*storeCheckInterval, time.Millisecond, "a filer left the ring")
+	for _, tc := range []struct {
+		name     string
+		lastWins bool
+		other    filer.FilerStore
+	}{
+		{name: "of every path", lastWins: true},
+		{name: "of a directory", other: &silentStore{renameTestStore: newRenameTestStore(), lastWins: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newWatchedFilers(t, tc.lastWins, tc.other)
+			c.storeA.silent.Store(true)
+			require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 2 }, storeSilenceLimit+5*storeCheckInterval, time.Millisecond, "a filer left the ring")
+		})
+	}
 }
 
 // When no store answers, no other filer could do better, and the ring stays. It
 // also does when they are back: the first answer another filer gets is no reason
 // to leave.
 func TestNoFilerLeavesTheRingWhenNoStoreAnswers(t *testing.T) {
-	c := newWatchedFilers(t, false)
+	c := newWatchedFilers(t, false, nil)
 	stays := func(when string, wait time.Duration) {
 		t.Helper()
 		require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 2 }, wait, time.Millisecond, "a filer left the ring %s", when)
