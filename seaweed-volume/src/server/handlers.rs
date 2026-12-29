@@ -1590,7 +1590,20 @@ async fn proxy_or_redirect_to_target(
         Ok(resp) => resp,
         // Go: master lookup failure is 500 in proxy mode, 404 for redirect
         Err(NotForwarded::Failed) if state.read_mode == ReadMode::Proxy => read_internal_error(()),
-        Err(NotForwarded::NoLocation) => read_volume_no_location(),
+        Err(NotForwarded::NoLocation) => {
+            // Go re-checks local presence: the volume can be mounted after
+            // the read handler found it absent, and then it is not missing
+            // anywhere.
+            let held_here = {
+                let store = state.store.read().unwrap();
+                store.has_volume(vid) || store.has_ec_volume(vid)
+            };
+            if held_here {
+                read_volume_not_local()
+            } else {
+                read_volume_no_location()
+            }
+        }
         Err(NotForwarded::Failed) | Err(NotForwarded::NotLocal) => read_volume_not_local(),
     }
 }
@@ -8969,6 +8982,74 @@ pub(crate) mod tests {
                 .get(VOLUME_NOT_LOCAL)
                 .and_then(|value| value.to_str().ok()),
             Some("true")
+        );
+    }
+
+    /// A volume mounted locally while the proxy lookup ran must not be
+    /// reported as having no location: the 404 is only not-local.
+    #[tokio::test]
+    async fn test_proxied_read_local_volume_is_not_marked_no_location() {
+        for (name, locations) in [
+            ("no locations", Vec::new()),
+            (
+                "only this server listed",
+                vec![master_pb::Location {
+                    url: "127.0.0.1:8080".to_string(),
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            let locations = locations.clone();
+            *state.current_master_url.write().await =
+                spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
+            let info = ProxyRequestInfo {
+                method: Method::GET,
+                original_headers: HeaderMap::new(),
+                original_query: String::new(),
+                path: "/1,01637037d6".to_string(),
+            };
+            let resp = proxy_or_redirect_to_target(&state, info, VolumeId(1)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(
+                resp.headers()
+                    .get(VOLUME_NOT_LOCAL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("true"),
+                "{name}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.self_url = "127.0.0.1:8080".to_string();
+            s.read_mode = ReadMode::Proxy;
+        }
+        put_ec_manifest(&state, &tmp, 0x99, b"ec", false);
+        *state.current_master_url.write().await =
+            spawn_lookup_master(|vid| Ok(lookup_answer(vid, Vec::new(), ""))).await;
+        let info = ProxyRequestInfo {
+            method: Method::GET,
+            original_headers: HeaderMap::new(),
+            original_query: String::new(),
+            path: "/2,01637037d6".to_string(),
+        };
+        let resp = proxy_or_redirect_to_target(&state, info, VolumeId(2)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "EC volume");
+        assert_eq!(
+            resp.headers()
+                .get(VOLUME_NOT_LOCAL)
+                .and_then(|value| value.to_str().ok()),
+            Some("true"),
+            "EC volume"
         );
     }
 
