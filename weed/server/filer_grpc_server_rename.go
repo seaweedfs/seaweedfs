@@ -536,19 +536,29 @@ func (fs *FilerServer) deletedAnyway(ctx context.Context, p util.FullPath) bool 
 }
 
 // writtenAnyway reports whether a write that returned an error has left entry in
-// a store without transactions, and whether it could be completed: the first one
-// may have stopped between the entry and the directory listing, or before the
-// parent directories were made. Those made now are added to createdParents.
+// a store without transactions, and whether it is complete there: listed in its
+// directory, with the directories above it. Redis stores an entry before it lists
+// it, and the directories are made after it; those made now are added to
+// createdParents. The entry is not written again: another filer may have changed
+// it, and these stores have no conditional write.
 func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, oldPath util.FullPath, createdParents *[]*filer.Entry) (stored, complete bool) {
 	if fs.filer.HasTransaction(ctx) || entry.CommitTsNs == 0 {
 		return false, false
 	}
-	ctx = filer.WithMovedLink(context.WithoutCancel(ctx), oldPath)
+	ctx = context.WithoutCancel(ctx)
 	current, err := fs.filer.Store.FindEntry(ctx, entry.FullPath)
 	if err != nil || current.CommitTsNs != entry.CommitTsNs {
 		return false, false
 	}
-	err = fs.filer.Store.InsertEntry(ctx, entry)
+	listed := false
+	dir, name := entry.FullPath.DirAndName()
+	_, err = fs.filer.Store.ListDirectoryEntries(ctx, util.FullPath(dir), name, true, 1, func(first *filer.Entry) (bool, error) {
+		listed = first.FullPath == entry.FullPath
+		return false, nil
+	})
+	if err == nil && !listed {
+		err = errors.New("its directory does not list it")
+	}
 	if err == nil {
 		err = fs.filer.EnsureParentDirectories(filer.WithCreatedParents(ctx, createdParents), entry, false)
 	}

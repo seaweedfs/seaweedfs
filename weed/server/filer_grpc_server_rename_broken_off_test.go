@@ -30,6 +30,19 @@ type brokenOffStore struct {
 	rollsBack      bool
 	declares       bool
 	before         map[string]*filer.Entry
+	// with unlisted, a failed insert that took effect has not listed the name,
+	// as Redis stores an entry before it lists it
+	unlisted bool
+	hidden   util.FullPath
+}
+
+func (s *brokenOffStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
+	return s.renameTestStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, func(entry *filer.Entry) (bool, error) {
+		if entry.FullPath == s.hidden {
+			return true, nil
+		}
+		return eachEntryFunc(entry)
+	})
 }
 
 func (s *brokenOffStore) write(do func() error) error {
@@ -47,7 +60,13 @@ func (s *brokenOffStore) write(do func() error) error {
 }
 
 func (s *brokenOffStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
-	return s.write(func() error { return s.renameTestStore.InsertEntry(ctx, entry) })
+	err := s.write(func() error { return s.renameTestStore.InsertEntry(ctx, entry) })
+	if err == nil && s.hidden == entry.FullPath {
+		s.hidden = ""
+	} else if err != nil && s.unlisted && s.writes == s.failAt {
+		s.hidden = entry.FullPath
+	}
+	return err
 }
 
 func (s *brokenOffStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
@@ -280,6 +299,23 @@ func TestFailedRenameMakesTheDirectoryOfTheNewName(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Without its place in the directory listing the new name does not replace the
+// old one: both stay, nothing is written over what another filer may have
+// stored since, and the rename can be sent again.
+func TestFailedRenameKeepsTheOldNameUntilTheNewOneIsListed(t *testing.T) {
+	store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: 1, takesEffect: true, unlisted: true}
+	checkFollowers(t, store, []*filer.Entry{newFileEntry("/d/a", 10)}, func(fs *FilerServer) error {
+		if err := atomicAToB(fs); err == nil {
+			t.Fatal("the rename did not notice that the write failed")
+		}
+		if store.entries["/d/a"] == nil || store.entries["/d/b"] == nil || store.writes != 1 {
+			t.Fatalf("after %d writes: %v", store.writes, slices.Sorted(maps.Keys(store.entries)))
+		}
+		return atomicAToB(fs)
+	})
+	checkOneName(t, store)
 }
 
 // takenNameStore deletes an entry, but its answer is lost, and another client
