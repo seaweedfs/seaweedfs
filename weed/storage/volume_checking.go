@@ -70,10 +70,11 @@ func (v *Volume) ScrubIndex() (int64, []error) {
 		return 0, []error{err}
 	}
 	defer idxFile.Close()
+	version := v.Version()
 	if !scrubHoldsLock {
 		unlock()
 	}
-	return idx.CheckIndexFile(io.NewSectionReader(idxFile, 0, idxFileSize), idxFileSize, v.Version())
+	return idx.CheckIndexFile(io.NewSectionReader(idxFile, 0, idxFileSize), idxFileSize, version)
 }
 
 // volumeScrub checks a volume's content and index as they were when it was opened.

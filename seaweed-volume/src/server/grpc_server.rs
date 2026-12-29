@@ -24,7 +24,7 @@ use crate::storage::types::*;
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
 };
-use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
+use crate::storage::volume::{TailPosition, TailSearch, Volume, VolumeError};
 
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
@@ -588,7 +588,7 @@ impl VolumeGrpcService {
         let mut total_files: u64 = 0;
         let mut broken_volume_ids: Vec<u32> = Vec::new();
         let mut details: Vec<String> = Vec::new();
-        let mut broken_vids: Vec<VolumeId> = Vec::new();
+        let mut broken_vols: Vec<(Arc<Volume>, Option<u64>)> = Vec::new();
 
         // Scrub phase. The scan of a large volume takes minutes, so it runs on the
         // blocking pool and without the store guard: once a writer waits for that,
@@ -604,34 +604,32 @@ impl VolumeGrpcService {
                 }
                 continue;
             };
-            let generation = vol.load_generation();
             let scanned = vol.clone();
             let scan = tokio::task::spawn_blocking(move || {
+                let generation = scanned.load_generation();
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
-                if mode == 1 {
+                let result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
                     scanned.scrub()
-                }
+                };
+                (result, Some(generation))
             });
-            let scrub_result = match scan.await {
-                Ok(result) => result,
-                Err(e) if e.is_panic() => Err(VolumeError::Io(std::io::Error::other(e))),
+            let (scrub_result, generation) = match scan.await {
+                Ok(done) => done,
+                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), None),
                 Err(_) => continue, // the runtime shuts down
             };
             let file_count = vol.file_count();
-            if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty()) {
-                let now = self.state.store.read().unwrap().find_volume(*vid);
-                if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, &vol))
-                    || vol.load_generation() != generation
-                {
-                    // what was found is not of the files that are here now
-                    details.push(format!(
-                        "volume {} was vacuumed, unmounted or replaced during the scrub; skipped",
-                        vid.0
-                    ));
-                    continue;
-                }
+            if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty())
+                && !self.has_files_of(&vol, generation).await
+            {
+                // what was found is not of the files that are here now
+                details.push(format!(
+                    "volume {} was vacuumed, unmounted or replaced during the scrub; skipped",
+                    vid.0
+                ));
+                continue;
             }
             total_volumes += 1;
 
@@ -639,7 +637,7 @@ impl VolumeGrpcService {
                 Ok((files, broken)) => {
                     total_files += files;
                     if !broken.is_empty() {
-                        broken_vids.push(*vid);
+                        broken_vols.push((vol.clone(), generation));
                         broken_volume_ids.push(vid.0);
                         for msg in broken {
                             details.push(format!("vol {}: {}", vid.0, msg));
@@ -648,7 +646,7 @@ impl VolumeGrpcService {
                 }
                 Err(e) => {
                     total_files += file_count.max(0) as u64;
-                    broken_vids.push(*vid);
+                    broken_vols.push((vol.clone(), generation));
                     broken_volume_ids.push(vid.0);
                     details.push(format!("vol {}: scrub error: {}", vid.0, e));
                 }
@@ -659,7 +657,16 @@ impl VolumeGrpcService {
         // Collect errors via errors.Join semantics (return joined error if any fail).
         let mut errs: Vec<String> = Vec::new();
         if req.mark_broken_volumes_readonly {
-            for vid in &broken_vids {
+            for (vol, generation) in &broken_vols {
+                let vid = &vol.id;
+                // the scrub of the volumes after it can have taken hours
+                if !self.has_files_of(vol, *generation).await {
+                    details.push(format!(
+                        "volume {} was vacuumed, unmounted or replaced after its scrub; not marked read-only",
+                        vid.0
+                    ));
+                    continue;
+                }
                 match self.make_volume_readonly(*vid, false, true).await {
                     Ok(()) => {
                         details.push(format!("volume {} is now read-only", vid.0));
@@ -692,7 +699,7 @@ impl VolumeGrpcService {
 
         // Record metrics before the post-scrub error check so scrub failures are
         // persisted even when a follow-up admin action (mark-readonly) fails.
-        emit_scrub_metrics(mode, broken_vids.len(), None);
+        emit_scrub_metrics(mode, broken_vols.len(), None);
 
         if !errs.is_empty() {
             return Err(Status::internal(errs.join("\n")));
@@ -704,6 +711,18 @@ impl VolumeGrpcService {
             broken_volume_ids,
             details,
         }))
+    }
+
+    /// Whether the volume is still mounted with the files that it had at that load
+    /// generation (`None`: at any). Mirrors Go's hasFilesOf.
+    async fn has_files_of(&self, vol: &Arc<Volume>, generation: Option<u64>) -> bool {
+        let now = self.state.store.read().unwrap().find_volume(vol.id);
+        if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, vol)) {
+            return false;
+        }
+        let vol = vol.clone();
+        let now = tokio::task::spawn_blocking(move || vol.load_generation()).await;
+        generation.is_none() || now.ok() == generation
     }
 
     /// The EC scrub loop over an already-resolved volume list. Same split, and
@@ -17809,12 +17828,13 @@ mod tests {
         );
     }
 
-    /// Starts a full scrub of volume 1 that stops at the needle `id` until the
+    /// Starts a full scrub of the volumes that stops at the needle `id` until the
     /// sender is dropped, and waits until it is there.
     #[cfg(not(windows))]
     async fn start_scrub_that_stops_at(
         state: &Arc<VolumeServerState>,
         id: u64,
+        vids: Vec<VolumeId>,
     ) -> (
         std::sync::mpsc::Sender<()>,
         crate::storage::volume::needle_read_hook::Registration,
@@ -17824,23 +17844,23 @@ mod tests {
         let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
         // only for the scrub: a vacuum reads the needle as well
         let released = std::sync::Mutex::new(Some(released));
-        let hook =
-            crate::storage::volume::needle_read_hook::register(NeedleId(id), move |_| {
-                let released = released.lock().unwrap().take();
-                if let Some(released) = released {
-                    let _ = reached_tx.send(());
-                    let _ = released.recv();
-                }
-            });
+        let hook = crate::storage::volume::needle_read_hook::register(NeedleId(id), move |_| {
+            let released = released.lock().unwrap().take();
+            if let Some(released) = released {
+                let _ = reached_tx.send(());
+                let _ = released.recv();
+            }
+        });
         let service = VolumeGrpcService {
             state: state.clone(),
         };
         let scrub = tokio::spawn(async move {
             let req = volume_server_pb::ScrubVolumeRequest {
                 mode: 2,
+                mark_broken_volumes_readonly: vids.len() > 1,
                 ..Default::default()
             };
-            let resp = service.scrub_volumes(&req, vec![VolumeId(1)], true).await;
+            let resp = service.scrub_volumes(&req, vids, true).await;
             resp.unwrap().into_inner()
         });
         let at_the_needle =
@@ -17871,7 +17891,8 @@ mod tests {
         vol.write_needle(&mut scrub_test_needle(ID), true, false)
             .unwrap();
 
-        let (release, _hook, scrub) = start_scrub_that_stops_at(&state, ID).await;
+        let (release, _hook, scrub) =
+            start_scrub_that_stops_at(&state, ID, vec![VolumeId(1)]).await;
         let store_is_free = state.store.try_write().is_ok();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -17904,16 +17925,10 @@ mod tests {
                 .unwrap();
             vol.write_needle(&mut scrub_test_needle(ID), true, false)
                 .unwrap();
-            {
-                use std::io::{Seek, SeekFrom, Write};
-                let dat = tmp.path().join("1.dat");
-                let mut dat = std::fs::OpenOptions::new().write(true).open(dat).unwrap();
-                let data = offset + NEEDLE_HEADER_SIZE as u64 + DATA_SIZE_SIZE as u64;
-                dat.seek(SeekFrom::Start(data)).unwrap();
-                dat.write_all(b"X").unwrap();
-            }
+            damage_scrub_test_needle(tmp.path(), offset);
 
-            let (release, _hook, scrub) = start_scrub_that_stops_at(&state, ID).await;
+            let (release, _hook, scrub) =
+                start_scrub_that_stops_at(&state, ID, vec![VolumeId(1)]).await;
             if vacuum {
                 vol.delete_needle(&mut scrub_test_needle(DAMAGED), false)
                     .unwrap();
@@ -17925,6 +17940,61 @@ mod tests {
             let broken = if vacuum { vec![] } else { vec![1] };
             assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
         }
+    }
+
+    #[cfg(not(windows))]
+    fn damage_scrub_test_needle(dir: &std::path::Path, offset: u64) {
+        use std::io::{Seek, SeekFrom, Write};
+        let dat = dir.join("1.dat");
+        let mut dat = std::fs::OpenOptions::new().write(true).open(dat).unwrap();
+        let data = offset + NEEDLE_HEADER_SIZE as u64 + DATA_SIZE_SIZE as u64;
+        dat.seek(SeekFrom::Start(data)).unwrap();
+        dat.write_all(b"X").unwrap();
+    }
+
+    /// Broken volumes are marked read-only once all are scrubbed, which can be hours
+    /// later. One that was vacuumed meanwhile has other files.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_does_not_mark_a_volume_that_was_vacuumed_since() {
+        const DAMAGED: u64 = 0x6e7a_2121;
+        const ID: u64 = DAMAGED + 1;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = service.state;
+        let volume = |vid| {
+            let store = state.store.read().unwrap();
+            store.find_volume(VolumeId(vid)).unwrap().1
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(
+                VolumeId(2),
+                DiskType::HardDrive,
+                &crate::storage::volume::VolumeSpec::default(),
+            )
+            .unwrap();
+        let (offset, _, _) = volume(1)
+            .write_needle(&mut scrub_test_needle(DAMAGED), true, false)
+            .unwrap();
+        damage_scrub_test_needle(tmp.path(), offset);
+        volume(2)
+            .write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+
+        let vids = vec![VolumeId(1), VolumeId(2)];
+        let (release, _hook, scrub) = start_scrub_that_stops_at(&state, ID, vids).await;
+        volume(1)
+            .delete_needle(&mut scrub_test_needle(DAMAGED), false)
+            .unwrap();
+        volume(1).compact_by_index(0, 0, |_| true).unwrap();
+        volume(1).commit_compact().unwrap();
+        drop(release);
+        let resp = scrub.await.unwrap();
+        assert_eq!(resp.broken_volume_ids, vec![1], "{:?}", resp.details);
+        assert!(!volume(1).is_read_only(), "{:?}", resp.details);
+        assert!(resp.details.last().unwrap().contains("not marked"));
     }
 
     /// A caller who NAMES a volume that is not here is making a mistake, not

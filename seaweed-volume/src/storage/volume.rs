@@ -5703,7 +5703,9 @@ impl Volume {
     }
 
     /// Changes when the volume's files are replaced or read again, as by a vacuum.
+    /// Waits for one that is replacing them.
     pub fn load_generation(&self) -> u64 {
+        let _guard = self.data_file_access_control.read_lock();
         self.load_generation.load(Ordering::Relaxed)
     }
 
