@@ -443,6 +443,45 @@ func TestDirectoryRenameReplayLeavesAFileTakenOutBefore(t *testing.T) {
 	}
 }
 
+// So does what is not open there: the kernel goes on by its inode, and a program
+// may work in the directory.
+func TestDirectoryRenameReplayLeavesWhatIsNotOpenAndWasTakenOutBefore(t *testing.T) {
+	wfs, served, _ := newLostDirRename(t, 2)
+	var once sync.Once
+	served.beforeRename = func() {
+		once.Do(func() {
+			served.mu.Lock()
+			defer served.mu.Unlock()
+			for from, to := range map[util.FullPath]util.FullPath{"/tmp/a": "/a2", "/tmp/sub/b": "/sub2/b", "/tmp/sub/c": "/sub2/c", "/tmp/sub": "/sub2"} {
+				entry := served.entries[from]
+				delete(served.entries, from)
+				entry.Name = to.Name()
+				served.entries[to] = entry
+			}
+		})
+	}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if path, _ := wfs.inodeToPath.GetForgottenPath(lostRenameInode + 4); path != "/tmp/sub/c" {
+		t.Errorf("forgotten path = %q, want /tmp/sub/c", path)
+	}
+	for _, moved := range []struct {
+		from, to util.FullPath
+		inode    uint64
+		dir      bool
+	}{{"/tmp/a", "/a2", lostRenameInode + 1, false}, {"/tmp/sub", "/sub2", lostRenameInode + 2, true}} {
+		if got, _ := wfs.inodeToPath.GetPath(moved.inode); got != moved.from {
+			t.Errorf("before the event the path = %q, want %s", got, moved.from)
+		}
+		wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: moved.from, RenamedTo: moved.to, TsNs: 4000, MutationTsNs: 4000,
+			Inode: moved.inode, Crtime: 100, WasDirectory: moved.dir, Signatures: []int32{77}})
+		if got, _ := wfs.inodeToPath.GetPath(moved.inode); got != moved.to {
+			t.Errorf("after the event the path = %q, want %s", got, moved.to)
+		}
+	}
+}
+
 // roundRobinProxy forwards each new connection to the next backend in turn,
 // as a Kubernetes Service spreads connections over the filer pods: one
 // address, a filer per connection.

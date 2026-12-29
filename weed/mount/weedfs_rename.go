@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 )
@@ -356,36 +358,53 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	return true
 }
 
+// movedBelowLookups bounds the lookups moveRenamedBelow has under way at once.
+const movedBelowLookups = 16
+
 // moveRenamedBelow moves what this mount has below a directory it renamed from
 // oldDir to newDir when the filer's events, one for each entry there, are lost:
 // the paths its inodes are known by, with the handles open on them, and not the
 // listings, which are made again when they are asked for.
 //
-// An open file goes along with the entry the filer has at its new name, as with
-// the event. One that is not there stays: another client took it out of the
+// What is there goes along when the filer has it at its new name, as with the
+// event. One that is not there stays: another client took it out of the
 // directory before the move, and the event of that is still to come and finds
-// the handle by the old name. A file no filer answers for counts as moved.
+// it by the old name. What no filer answers for counts as moved.
 func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPath, newPathLock **cluster.LiveLock) {
 	inodes, dirs := wfs.inodeToPath.Below(oldDir)
+	var mu sync.Mutex
 	stored := make(map[util.FullPath]*filer_pb.Entry)
 	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		for path, inode := range inodes {
-			if _, open := wfs.fhMap.FindFileHandle(inode); !open {
-				continue
+		lookups, ctx := errgroup.WithContext(ctx)
+		lookups.SetLimit(movedBelowLookups)
+		for path := range inodes {
+			mu.Lock()
+			_, answered := stored[path]
+			mu.Unlock()
+			if answered {
+				continue // by an earlier attempt
 			}
-			dir, name := (newDir + path[len(oldDir):]).DirAndName()
-			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-			if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-				return err
-			}
-			stored[path] = resp.GetEntry()
+			lookups.Go(func() error {
+				dir, name := (newDir + path[len(oldDir):]).DirAndName()
+				resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+				if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				stored[path] = resp.GetEntry()
+				return nil
+			})
 		}
-		return nil
+		return lookups.Wait()
 	})
 	for path, inode := range inodes {
 		entry, answered := stored[path]
-		if fh, open := wfs.fhMap.FindFileHandle(inode); open && answered && (entry == nil || fh.holdsAnotherFileThan(meta_cache.EntryInvalidation{
-			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId})) {
+		if answered && entry == nil {
+			continue
+		}
+		if fh, open := wfs.fhMap.FindFileHandle(inode); open && answered && fh.holdsAnotherFileThan(meta_cache.EntryInvalidation{
+			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId}) {
 			continue
 		}
 		if entry == nil {
