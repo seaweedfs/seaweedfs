@@ -356,6 +356,24 @@ func TestFailedRenameWhereListingsAreNotByName(t *testing.T) {
 	}
 }
 
+// The event of a write that took effect with an error is stamped like the row
+// it stored: a later stamp would pass for newer than a change made since.
+func TestFailedRenameStampsItsEventLikeTheRow(t *testing.T) {
+	store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: 1, takesEffect: true}
+	ctx, sink := filer.WithMetadataEventSink(context.Background())
+	checkFollowers(t, store, []*filer.Entry{newFileEntry("/d/a", 10)}, func(fs *FilerServer) error {
+		_, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/d", OldName: "a", NewDirectory: "/d", NewName: "b"})
+		return err
+	})
+	row, event := store.entries["/d/b"], sink.Last()
+	if row == nil || event.GetEventNotification().GetNewEntry().GetName() != "b" {
+		t.Fatalf("row %v, last event %v", row, event)
+	}
+	if event.MutationTsNs != row.CommitTsNs {
+		t.Errorf("the event is stamped %d, the row %d", event.MutationTsNs, row.CommitTsNs)
+	}
+}
+
 // takenNameStore deletes an entry, but its answer is lost, and another client
 // has stored next at the name by then.
 type takenNameStore struct {

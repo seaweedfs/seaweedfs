@@ -1190,7 +1190,8 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, nil, false, false, signatures, false, maxNameLength)
+		createCtx := filer.WithFailedStampKept(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents))
+		createErr := fs.filer.CreateEntry(createCtx, newEntry, nil, false, false, signatures, false, maxNameLength)
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {

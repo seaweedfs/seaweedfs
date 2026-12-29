@@ -802,7 +802,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	// On abort, release the stamp this call made — one the entry already
 	// carried is a concurrent mutation's and stays for its own event.
 	defer func() {
-		if !emitted && stamped {
+		if !emitted && stamped && ctx.Value(failedStampKeptKey{}) == nil {
 			f.releaseEntryCommitTsNs(entry.CommitTsNs)
 		}
 	}()
