@@ -65,7 +65,7 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 func (fs *FilerServer) committedThroughTsNs() int64 {
 	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		tsNs = min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon))
+		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)))
 	}
 	return tsNs
 }
@@ -108,7 +108,7 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
 	snapshotTsNs := fs.filer.LocalDeliveredThroughTsNs(nowNs)
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		snapshotTsNs = min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon))
+		snapshotTsNs = ma.ClaimThrough(min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon)))
 	}
 	return snapshotTsNs
 }
