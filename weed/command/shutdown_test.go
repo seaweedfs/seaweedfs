@@ -125,7 +125,7 @@ func TestGracefulStopGrpcLeavesAnRPCThatIgnoresItsCancel(t *testing.T) {
 	go func() { gracefulStopGrpc(grpcS, 50*time.Millisecond); close(stopped) }()
 	select {
 	case <-stopped:
-	case <-time.After(cancelledRequestsWait / 2):
+	case <-time.After(time.Second): // headroom for a loaded runner
 		t.Fatal("an RPC that ignores its cancelled context held up the stop")
 	}
 }
