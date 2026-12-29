@@ -291,7 +291,7 @@ func (cm *CredentialManager) PutUserInlinePolicy(ctx context.Context, userName, 
 	if store, ok := cm.Store.(InlinePolicyStore); ok {
 		return store.PutUserInlinePolicy(ctx, userName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 // GetUserInlinePolicy retrieves a per-user inline policy document.
@@ -336,7 +336,7 @@ func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName
 	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {
 		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.
