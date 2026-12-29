@@ -659,7 +659,8 @@ func beforeMount(resp *filer_pb.SubscribeMetadataResponse, mount *remote_pb.Remo
 // folder, and of a versioned object only the latest version.
 func leftByMount(filerSource filer_pb.FilerClient, resp *filer_pb.SubscribeMetadataResponse) (*filer_pb.SubscribeMetadataResponse, error) {
 	message := resp.EventNotification
-	if message.NewEntry == nil || !filer.HasData(message.NewEntry) {
+	uploads := func(entry *filer_pb.Entry) bool { return filer.HasData(entry) || isWholeEmptyFile(entry) }
+	if message.NewEntry == nil || !uploads(message.NewEntry) {
 		return nil, nil
 	}
 	dir, name := message.NewParentPath, message.NewEntry.Name
@@ -671,7 +672,7 @@ func leftByMount(filerSource filer_pb.FilerClient, resp *filer_pb.SubscribeMetad
 		}
 	}
 	current, err := currentEntry(filerSource, dir, name)
-	if err != nil || current == nil || !filer.HasData(current) {
+	if err != nil || current == nil || !uploads(current) {
 		return nil, err
 	}
 	return &filer_pb.SubscribeMetadataResponse{

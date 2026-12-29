@@ -180,7 +180,10 @@ func TestFilesWrittenBeforeTheMountGoUpAsTheyAre(t *testing.T) {
 	data := func(name, content string) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: name, Content: []byte(content), Attributes: &filer_pb.FuseAttributes{}}
 	}
+	// as an S3 upload of no bytes leaves it
+	empty := &filer_pb.Entry{Name: "empty", Attributes: &filer_pb.FuseAttributes{Md5: []byte("digest of nothing")}}
 	filerSource := &stubFilerClient{entries: map[string]*filer_pb.Entry{
+		"/buckets/b/empty":          empty,
 		"/buckets/b/kept":           data("kept", "now"),
 		"/buckets/b/moved":          data("moved", "moved"),
 		"/buckets/b/remote":         {Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 3}, RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 3}},
@@ -218,7 +221,13 @@ func TestFilesWrittenBeforeTheMountGoUpAsTheyAre(t *testing.T) {
 		require.Equal(t, tc.dir, left.EventNotification.NewParentPath)
 	}
 
+	// no bytes to compare, so it is told by being there at all
+	left, err := leftByMount(filerSource, &filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewParentPath: "/buckets/b", NewEntry: empty}})
+	require.NoError(t, err)
+	require.NotNil(t, left)
+	require.Equal(t, "empty", left.EventNotification.NewEntry.Name)
+
 	filerSource.err = errors.New("no answer")
-	_, err := leftByMount(filerSource, &filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewParentPath: "/buckets/b", NewEntry: data("kept", "then")}})
+	_, err = leftByMount(filerSource, &filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewParentPath: "/buckets/b", NewEntry: data("kept", "then")}})
 	require.Error(t, err)
 }
