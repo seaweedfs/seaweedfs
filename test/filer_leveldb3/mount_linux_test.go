@@ -174,6 +174,8 @@ func TestMountJobs(t *testing.T) {
 					dir := m.dir
 					if way != "direct" {
 						dir = m.overNFS(t, way)
+					}
+					if way == "4.2" {
 						withoutDelegations(t)
 					}
 					work := filepath.Join(dir, "work"+way)
