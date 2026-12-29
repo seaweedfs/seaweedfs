@@ -59,6 +59,10 @@ func (fs *FilerServer) DistributedLock(ctx context.Context, req *filer_pb.LockRe
 			}
 			return err
 		})
+		if err != nil {
+			// Not a verdict: the filer that comes next on the ring has a copy of the lease.
+			resp.RenewToken = req.RenewToken
+		}
 	}
 
 	if err != nil {
