@@ -18,11 +18,17 @@ import (
 )
 
 // stuckTestServer marks volume 7 read-only, with readonlyErr after freezing it
-// locally, and with writableErr cannot mark it writable again.
+// locally, and with writableErr cannot mark it writable again. A sealed one has it
+// read-only from the start.
 type stuckTestServer struct {
 	trimTestVolumeServer
+	sealed                   bool
 	readonlyErr, writableErr error
 	frozen, reopened         atomic.Bool
+}
+
+func (s *stuckTestServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.sealed}, nil
 }
 
 func (s *stuckTestServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -101,6 +107,27 @@ func TestTierMoveReopensReplicasWhenTheFreezeFails(t *testing.T) {
 	assert.Contains(t, out, "master unreachable")
 	assert.True(t, ssd.reopened.Load(), "the replica that failed the freeze may be half-marked")
 	assert.Equal(t, hdd.frozen.Load(), hdd.reopened.Load())
+}
+
+// A replica that was read-only before the move, as one sealed by an operator, is not
+// reopened by it, whether the move fails or keeps the replica.
+func TestTierMoveLeavesASealedReplicaReadonly(t *testing.T) {
+	t.Run("the move keeps it", func(t *testing.T) {
+		ssd := &stuckTestServer{sealed: true}
+		moved, _, _ := moveOntoSsdReplica(t, &stuckTestServer{sealed: true}, ssd)
+
+		assert.Equal(t, []needle.VolumeId{7}, moved)
+		assert.False(t, ssd.reopened.Load())
+	})
+	t.Run("the move fails", func(t *testing.T) {
+		hdd, ssd := &stuckTestServer{sealed: true, readonlyErr: errors.New("disk is broken")}, &stuckTestServer{sealed: true, readonlyErr: errors.New("disk is broken")}
+		moved, out, _ := moveOntoSsdReplica(t, hdd, ssd)
+
+		assert.Empty(t, moved)
+		assert.Contains(t, out, "disk is broken")
+		assert.False(t, hdd.reopened.Load())
+		assert.False(t, ssd.reopened.Load())
+	})
 }
 
 // failingUploadTestServer fails the upload, and then cannot reopen the volume.
