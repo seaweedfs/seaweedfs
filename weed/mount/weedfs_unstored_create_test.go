@@ -177,3 +177,38 @@ func TestOpenDuringTheCloseOfACreateNeverStored(t *testing.T) {
 		t.Fatal("opened a file that was never stored and that nothing has open")
 	}
 }
+
+// The kernel keeps the listing it read while the file was open, and answers
+// from it without asking the mount.
+func TestCreateNeverStoredDropsTheKernelListing(t *testing.T) {
+	fake := &fullBucketFiler{exclusiveCreateFiler: newExclusiveCreateFiler()}
+	wfs, _ := newCreateTestWFS(t)
+	startFakeFiler(t, wfs, fake)
+	wfs.fuseServer = &fuse.Server{}
+	dropped := make(chan uint64, 10)
+	oldNotify := kernelInodeNotify
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, off, _ int64) fuse.Status {
+		if off == 0 {
+			dropped <- inode
+		}
+		return fuse.OK
+	}
+	t.Cleanup(func() { kernelInodeNotify = oldNotify })
+
+	fake.refuse.Store(true)
+	created, in := &fuse.CreateOut{}, createIn(syscall.O_RDWR|syscall.O_CREAT)
+	if st := wfs.Create(make(chan struct{}), in, "f", created); st != fuse.OK {
+		t.Fatalf("Create = %v", st)
+	}
+	if st := closeFile(wfs, created.NodeId, created.Fh); st == fuse.OK {
+		t.Fatal("the close reported a file the filer refused as stored")
+	}
+	select {
+	case inode := <-dropped:
+		if inode != in.NodeId {
+			t.Fatalf("dropped the listing of inode %d, want the directory %d", inode, in.NodeId)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kernel's listing still names the file")
+	}
+}

@@ -518,6 +518,10 @@ func (wfs *WFS) dropUnstoredCreate(fh *FileHandle) {
 	if wfs.metaCache.DropUnstored(context.Background(), path, fh.inode) {
 		glog.V(0).Infof("%s was never stored, no longer listing it", path)
 	}
+	// The kernel's listing can name the file as well. Not waited for, as in
+	// invalidateKernelEntrySoon.
+	dir, _ := path.DirAndName()
+	go wfs.invalidateKernelDirListing(util.FullPath(dir))
 }
 
 // encryptedOpenFlags decides an open of an S3-encrypted file. Reading needs
