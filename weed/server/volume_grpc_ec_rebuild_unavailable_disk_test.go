@@ -272,6 +272,12 @@ func TestVolumeEcShardsRebuild_RefusesTheMalformedSidecarOfAnUnavailableDisk(t *
 	require.NoError(t, os.Rename(failing, failing+".gone"))
 	store.Locations[0].CheckDiskSpace(stats.DiskIOProbeConfig{MaxStatFailures: 1})
 	require.True(t, store.Locations[0].IsUnavailable())
+	// A mount reloads the sidecar of every mounted runtime; what the one of the
+	// disk that is gone found stays.
+	_, err = vs.VolumeEcShardsMount(context.Background(), &volume_server_pb.VolumeEcShardsMountRequest{
+		VolumeId: uint32(vid), Collection: collection, ShardIds: []uint32{1},
+	})
+	require.NoError(t, err)
 
 	request := &volume_server_pb.VolumeEcShardsRebuildRequest{VolumeId: uint32(vid), Collection: collection}
 	_, err = vs.VolumeEcShardsRebuild(context.Background(), request)

@@ -570,9 +570,9 @@ func (ev *EcVolume) loadBitrotForGeneration(generation uint32, additionalDirs ..
 	if ev.ECContext != nil {
 		path = findBitrotSidecar(generation, ev.DataBaseFileName(), ev.IndexBaseFileName(), additionalDirs...)
 	}
-	// What was loaded stays when no sidecar can be found any more: the disk
-	// that has it may have stopped answering.
-	if path == "" && ev.bitrotStatus == BitrotOn {
+	// What was found before, protection or a malformed sidecar, stays when no
+	// sidecar can be found any more: its disk may have stopped answering.
+	if path == "" && ev.bitrotStatus != BitrotOff {
 		return nil
 	}
 	ev.bitrot = nil
