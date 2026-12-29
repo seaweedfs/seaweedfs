@@ -418,7 +418,7 @@ type IamError struct {
 }
 
 // checkInlinePolicy refuses, before anything is written, a document that the
-// credential store would keep without its Condition.
+// credential store would keep without its Condition or Deny.
 func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocument) *IamError {
 	if iama.iam == nil || iama.iam.GetCredentialManager() == nil {
 		return nil

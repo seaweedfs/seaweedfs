@@ -286,8 +286,8 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 }
 
 // CheckInlinePolicy answers ErrPolicyNotKept for a document that the store
-// would keep without its Condition, so a caller can refuse it before writing
-// anything.
+// would keep without its Condition or Deny, so a caller can refuse it before
+// writing anything.
 func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
 	store := cm.Store
 	if propagating, ok := store.(*PropagatingCredentialStore); ok {
