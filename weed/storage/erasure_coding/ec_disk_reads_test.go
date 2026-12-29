@@ -94,4 +94,10 @@ func TestChecksumScrubDoesNotBlameShardsOfADiskThatHangs(t *testing.T) {
 	_, broken, _ = ev.ChecksumScrub()
 	require.Len(t, broken, 1)
 	require.EqualValues(t, 5, broken[0].ShardId)
+
+	// The other shards still tell that the checksum of a shard is wrong, not the shard.
+	shardChecksums(prot, 6).BlockCrc32C[0] ^= 1
+	_, broken, _ = ev.ChecksumScrub()
+	require.Len(t, broken, 1)
+	require.EqualValues(t, 5, broken[0].ShardId)
 }
