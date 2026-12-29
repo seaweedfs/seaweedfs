@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -218,6 +219,203 @@ func (c *twoFilers) stored(t *testing.T, p util.FullPath) string {
 		t.Fatalf("read %s: %v", p, err)
 	}
 	return string(e.Extended["v"])
+}
+
+// goneFiler is a filer that answers until its host is gone. From then on, as
+// far as gRPC can tell, a connection to it is made and never hears a word: gRPC
+// keeps trying for 20 seconds.
+type goneFiler struct {
+	net.Listener
+	addr   pb.ServerAddress
+	gone   atomic.Bool
+	tried  chan struct{} // gets a value for each connection to the gone host
+	silent []net.Conn
+}
+
+func (g *goneFiler) Accept() (net.Conn, error) {
+	for {
+		conn, err := g.Listener.Accept()
+		if err != nil || !g.gone.Load() {
+			return conn, err
+		}
+		g.silent = append(g.silent, conn)
+		g.tried <- struct{}{}
+	}
+}
+
+func newGoneFiler(t *testing.T) *goneFiler {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	g := &goneFiler{
+		Listener: lis,
+		addr:     pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port),
+		tried:    make(chan struct{}, 100),
+	}
+	pb.InvalidateGrpcConnection(g.addr.ToGrpcAddress())
+	srv := grpc.NewServer()
+	go func() { _ = srv.Serve(g) }()
+	t.Cleanup(func() {
+		pb.InvalidateGrpcConnection(g.addr.ToGrpcAddress())
+		srv.Stop()
+		for _, conn := range g.silent {
+			conn.Close()
+		}
+	})
+	return g
+}
+
+// pathOfGone returns a path that A's ring gives to gone, and B's to B.
+func (c *twoFilers) pathOfGone(t *testing.T, gone *goneFiler) util.FullPath {
+	t.Helper()
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, gone.addr})
+	setRing(c.fsB, 0, []pb.ServerAddress{c.addrA, c.addrB})
+	return c.keyOwnedBy(t, gone.addr, c.addrB)
+}
+
+// callWhileOwnerIsGone has call ask A for a write that A forwards to gone, whose
+// host is gone. When the forward has tried to connect, it runs meanwhile and
+// gives A's ring the members next. It returns what became of the call.
+func (c *twoFilers) callWhileOwnerIsGone(t *testing.T, gone *goneFiler, next []pb.ServerAddress, meanwhile func(), call func() error) error {
+	t.Helper()
+	gone.gone.Store(true)
+	answered := make(chan error, 1)
+	go func() { answered <- call() }()
+	awaitTry := func() {
+		t.Helper()
+		select {
+		case err := <-answered:
+			t.Fatalf("answered while the ring names a filer that is gone: %v", err)
+		case <-gone.tried:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the forward did not try to connect to the owner")
+		}
+	}
+	awaitTry()
+	if meanwhile != nil {
+		meanwhile()
+		awaitTry()
+	}
+	c.fsA.filer.Dlm.LockRing.SetSnapshot(next, 2)
+	select {
+	case err := <-answered:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("the forward still waits for a filer that has left the ring")
+		return nil
+	}
+}
+
+// A forward that has not reached its owner goes to the filer that takes over,
+// as soon as the ring names it. So does one whose connection was closed because
+// another call over it failed: it was not sent.
+func TestForwardFollowsTheRingWhileTheOwnerIsGone(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%v", closed), func(t *testing.T) {
+			c, gone := newTwoFilers(t), newGoneFiler(t)
+			p := c.pathOfGone(t, gone)
+			seeded := c.seed(t, p)
+			var meanwhile func()
+			if closed {
+				meanwhile = func() { pb.InvalidateGrpcConnection(gone.addr.ToGrpcAddress()) }
+			}
+			if err := c.callWhileOwnerIsGone(t, gone, []pb.ServerAddress{c.addrA, c.addrB}, meanwhile, func() error {
+				return c.update(c.addrA, p, seeded, "via-A")
+			}); err != nil {
+				t.Fatalf("update via A once B took over: %v", err)
+			}
+			if got := c.stored(t, p); got != "via-A" {
+				t.Fatalf("stored %q, want via-A", got)
+			}
+			if ub, mb := c.callsB.counts(); ub != 1 || mb != 1 {
+				t.Fatalf("B received %d updates (%d forwarded), want one forwarded", ub, mb)
+			}
+		})
+	}
+}
+
+// The stream of a rename has a connection of its own. That one is waited for:
+// the shared one may be up from before the host went away.
+func TestForwardedStreamRenameFollowsTheRingWhileTheOwnerIsGone(t *testing.T) {
+	c, gone := newTwoFilers(t), newGoneFiler(t)
+	target := c.pathOfGone(t, gone)
+	source := target + "-source"
+	c.seed(t, source)
+	c.noteStores(t, true)
+	c.fsA.filer.MetaAggregator.NotePeerStoreForTesting(gone.addr, true, filer_pb.CapabilityRenameByTarget)
+	_ = pb.WithFilerClient(false, 0, gone.addr, c.dial, func(client filer_pb.SeaweedFilerClient) error {
+		if _, err := client.Ping(context.Background(), &filer_pb.PingRequest{}); status.Code(err) != codes.Unimplemented {
+			t.Fatalf("no shared connection to %s: %v", gone.addr, err)
+		}
+		return nil
+	})
+	if err := c.callWhileOwnerIsGone(t, gone, []pb.ServerAddress{c.addrA, c.addrB}, nil, func() error {
+		return noReplaceRenames[0].rename(c.fsA, source, target, false, true)
+	}); err != nil {
+		t.Fatalf("rename via A once B took over: %v", err)
+	}
+	if !c.exists(target) || c.exists(source) {
+		t.Fatalf("%s was not moved to %s", source, target)
+	}
+}
+
+// A itself taking over does not apply the update: what was checked before the
+// wait is stale, as after a refusal.
+func TestForwardIsRefusedOnceTheRingNamesItsSender(t *testing.T) {
+	c, gone := newTwoFilers(t), newGoneFiler(t)
+	p := c.pathOfGone(t, gone)
+	seeded := c.seed(t, p)
+	err := c.callWhileOwnerIsGone(t, gone, []pb.ServerAddress{c.addrA}, nil, func() error {
+		return c.update(c.addrA, p, seeded, "via-A")
+	})
+	if !filer_pb.IsNotWriteOwner(err) {
+		t.Fatalf("want the update refused for the client to send again, got %v", err)
+	}
+	if got := c.stored(t, p); got != "seed" {
+		t.Fatalf("a refused update changed the entry to %q", got)
+	}
+}
+
+// What the owner is known not to take is made on this filer, without trying to
+// connect to the owner first.
+func TestLocalWritesDoNotWaitForAnOwnerThatIsGone(t *testing.T) {
+	c, gone := newTwoFilers(t), newGoneFiler(t)
+	gone.gone.Store(true)
+	p := c.pathOfGone(t, gone)
+	dir, name := p.DirAndName()
+	c.noteStores(t, true)
+	c.fsA.filer.MetaAggregator.NotePeerStoreForTesting(gone.addr, true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for what, forward := range map[string]func() (handled bool, err error){
+		"append": func() (bool, error) {
+			_, handled, err := c.fsA.forwardAppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name}, p)
+			return handled, err
+		},
+		"atomic rename": func() (bool, error) {
+			_, handled, err := c.fsA.forwardAtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+				OldDirectory: dir, OldName: "source", NewDirectory: dir, NewName: name, FailIfTargetExists: true,
+			}, p)
+			return handled, err
+		},
+		"stream rename": func() (bool, error) {
+			return c.fsA.forwardStreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: dir, OldName: "source", NewDirectory: dir, NewName: name, FailIfTargetExists: true,
+			}, &renameTestStream{}, p)
+		},
+	} {
+		if handled, err := forward(); handled || err != nil {
+			t.Errorf("%s: handled=%v err=%v, want it made on this filer", what, handled, err)
+		}
+		select {
+		case <-gone.tried:
+			t.Errorf("%s: tried to connect to an owner that does not take it", what)
+		default:
+		}
+	}
 }
 
 // A's ring names B as the write owner of the entry, while B, inside the

@@ -155,9 +155,10 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 			return err // success or application error
 		}
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
-		// A filer that is not the write owner has moved nothing. An owner that
-		// went away may have, like one whose answer was lost.
-		if !filer_pb.IsNotWriteOwner(err) {
+		// One that never went out has moved nothing, nor has a filer that is not
+		// the write owner. An owner that went away may have, like one whose
+		// answer was lost.
+		if !errors.Is(err, errStreamNotSent) && !filer_pb.IsNotWriteOwner(err) {
 			answerLost.Store(true)
 			streamErr = err
 			if !errors.Is(err, ErrStreamTransport) {

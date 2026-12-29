@@ -285,13 +285,27 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 	return cm.Store.PutPolicy(ctx, name, document)
 }
 
+// CheckInlinePolicy answers ErrPolicyNotKept for a document that the store
+// would keep without its Condition or Deny, so a caller can refuse it before
+// writing anything.
+func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
+	store := cm.Store
+	if propagating, ok := store.(*PropagatingCredentialStore); ok {
+		store = propagating.CredentialStore
+	}
+	if _, ok := store.(InlinePolicyStore); ok {
+		return nil
+	}
+	return unkeptPolicyError(document)
+}
+
 // PutUserInlinePolicy stores a per-user inline policy document.
 // Returns nil without error if the underlying store does not support inline policies.
 func (cm *CredentialManager) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
 	if store, ok := cm.Store.(InlinePolicyStore); ok {
 		return store.PutUserInlinePolicy(ctx, userName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 // GetUserInlinePolicy retrieves a per-user inline policy document.
@@ -336,7 +350,7 @@ func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName
 	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {
 		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.

@@ -171,6 +171,7 @@ func (h *S3TablesHandler) handlePutTableBucketPolicy(w http.ResponseWriter, r *h
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		TableBucketTags:  bucketTags,
@@ -283,6 +284,7 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 	if !CheckPermissionWithContext("GetTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, string(policy), bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		TableBucketTags:  bucketTags,
@@ -362,6 +364,7 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 	if !CheckPermissionWithContext("DeleteTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		TableBucketTags:  bucketTags,
@@ -505,6 +508,7 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
@@ -639,6 +643,7 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
@@ -744,6 +749,7 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
@@ -885,6 +891,7 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 		ctx := &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        tableNamespace,
@@ -1050,6 +1057,7 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 		ctx := &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        tableNamespace,
@@ -1182,6 +1190,7 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 		ctx := &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        tableNamespace,

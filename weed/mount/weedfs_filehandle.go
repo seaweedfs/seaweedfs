@@ -114,7 +114,10 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter
 		var existed, draining bool
-		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, func(*FileHandle) bool {
+		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, func(fh *FileHandle) bool {
+			// Not later: a change through this mount finds the handle from
+			// then on, and resets this.
+			wfs.takeKernelSize(fh)
 			// A change that ended the answer found no handle to go to either,
 			// and a slow permission check may have outlived it. An open does not
 			// wait for a file that changes all the time to stop: the next event
@@ -296,10 +299,14 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	// pending-flush registration.  Lock ordering: pendingAsyncFlushMu → fhMap.
 	wfs.pendingAsyncFlushMu.Lock()
 	fhToRelease := wfs.fhMap.ReleaseByHandle(handleId)
+	workLeft := false
 	if fhToRelease != nil {
 		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
+		// The map goes on with a handle that has something left to do.
+		kept, _ := wfs.fhMap.FindFileHandle(fhToRelease.inode)
+		workLeft = kept == fhToRelease
 	}
-	if fhToRelease != nil && (fhToRelease.asyncFlushPending.Load() || wfs.option.SSES3CSIWrite) {
+	if workLeft {
 		done := make(chan struct{})
 		if wfs.pendingAsyncFlush == nil {
 			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
@@ -310,6 +317,7 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 			// holding the map mutex or delaying unrelated opens. The
 			// deletion itself joins the shutdown drain before its RPC.
 			wfs.pendingAsyncFlushMu.Unlock()
+			wfs.dropUnstoredCreate(fhToRelease)
 			fhToRelease.ReleaseHandle()
 			wfs.pendingAsyncFlushMu.Lock()
 			wfs.fhMap.RemoveFileHandle(fhToRelease.fh, fhToRelease.inode)

@@ -48,11 +48,18 @@ import (
 //	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
+//	interruptedCopy             dropped: it only speaks for the handle's unpublished content, and a dirty
+//	                            handle does not cross. A clean one takes on such a copy from its event.
 //	pendingAttrs                empty: only an unlinked file's handle crosses dirty, and it never flushes.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
+//	former                      dropped: read state of a few seconds, the content of the file before
+//	                            a peer made it shorter.
+//	kernelSize                  dropped: not known until the next attribute reply.
+//	kernelSizeSince             dropped with it.
+//	kernelSizeReply             dropped with it.
 //	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,

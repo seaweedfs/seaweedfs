@@ -811,7 +811,8 @@ func buildObjectInfo(ev *reader.Event, versioned bool) *s3lifecycle.ObjectInfo {
 		}
 	}
 	key := ev.Key
-	if entry.IsDirectory {
+	// the object "<key>" stays on the entry once keys are nested under it
+	if entry.IsDirectory && !entry.IsPrefixObject() {
 		if !IsFolderObject(key, entry) {
 			return nil
 		}

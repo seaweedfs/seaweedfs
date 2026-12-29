@@ -50,7 +50,6 @@ func (s *directoryCheckFiler) CreateEntry(ctx context.Context, r *filer_pb.Creat
 // not look for it by itself is asked to check it, whatever is created there.
 func TestCreatesHaveAnOlderFilerCheckTheirDirectory(t *testing.T) {
 	defer func(wait time.Duration) { filerCapsWait = wait }(filerCapsWait)
-	filerCapsWait = 20 * time.Millisecond
 	for _, tc := range []struct {
 		name         string
 		capabilities []string
@@ -65,6 +64,12 @@ func TestCreatesHaveAnOlderFilerCheckTheirDirectory(t *testing.T) {
 		{name: "a filer that does not answer", silent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Even the filer that does not answer has to get the question in
+			// this time, on a busy machine too.
+			filerCapsWait = 10 * time.Second
+			if tc.silent {
+				filerCapsWait = time.Second
+			}
 			fake := &directoryCheckFiler{exclusiveCreateFiler: newExclusiveCreateFiler(), capabilities: tc.capabilities, capabilitiesErr: tc.err, silent: tc.silent, skips: map[string]bool{}}
 			wfs, _ := newCreateTestWFS(t)
 			startFakeFiler(t, wfs, fake)

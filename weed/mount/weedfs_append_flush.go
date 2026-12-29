@@ -298,9 +298,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
-	lookupCtx, end := commit.begin(ctx)
-	stored, version, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
-	end()
+	stored, version, lookupErr := wfs.appendedEntry(ctx, path, base, resp, err == nil, commit)
 	if lookupErr != nil {
 		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
 			// The record is placed, in the file the handle opened, which
@@ -451,6 +449,19 @@ func appendAt(entry *filer_pb.Entry, offset int64, tail []*filer_pb.FileChunk) {
 	entry.Attributes.FileSize = uint64(offset)
 }
 
+// appendedEntry returns the entry that an append to base's file left: placed
+// says that it did, and then the reply has the entry. An earlier filer sends
+// none, nor does one that finds a resent record in the file.
+func (wfs *WFS) appendedEntry(ctx context.Context, path util.FullPath, base *filer_pb.Entry, resp *filer_pb.AppendToEntryResponse, placed bool, commit *commitBudget) (*filer_pb.Entry, entryVersion, error) {
+	if stored := resp.GetEntry(); placed && stored.GetAttributes() != nil {
+		wfs.mapPbIdFromFilerToLocal(stored)
+		return stored, entryVersion{tsNs: resp.GetLogTsNs(), signature: resp.GetLogSignature()}, nil
+	}
+	ctx, end := commit.begin(ctx)
+	defer end()
+	return wfs.lookupAppendedEntry(ctx, path, base)
+}
+
 var errAppendedFileReplaced = errors.New("another file has the name appended to")
 
 // lookupAppendedEntry reads the entry at path after an append to base's file.
@@ -523,7 +534,15 @@ func (wfs *WFS) dropKernelFileCache(inode uint64) {
 	if server == nil {
 		return
 	}
-	go kernelInodeNotify(server, inode, 0, -1)
+	// One that has not been sent yet drops these pages as well.
+	if _, waiting := wfs.kernelNotifies.pages.LoadOrStore(inode, true); waiting {
+		return
+	}
+	notify := kernelInodeNotify
+	go wfs.sendKernelNotify(func() {
+		wfs.kernelNotifies.pages.Delete(inode)
+		notify(server, inode, 0, -1)
+	})
 }
 
 // waitForUploads waits, within what is left of the flush's budget, for the

@@ -1391,7 +1391,8 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 	if resource == "*" {
 		return "*", true
 	}
-	res := strings.Split(resource, ":")
+	// the path may hold colons itself, as in ${aws:username}
+	res := strings.SplitN(resource, ":", 6)
 	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 		return "", false
 	}
@@ -1468,6 +1469,14 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName string) 
 	return aggregated, nil
 }
 
+// inlinePolicyErrCode is the code for an inline policy that was not stored.
+func inlinePolicyErrCode(err error) string {
+	if errors.Is(err, credential.ErrPolicyNotKept) {
+		return iam.ErrCodeInvalidInputException
+	}
+	return iam.ErrCodeServiceFailureException
+}
+
 // PutUserPolicy attaches a policy to a user.
 func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamPutUserPolicyResponse, *iamError) {
 	resp := &iamPutUserPolicyResponse{}
@@ -1496,7 +1505,7 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		ctx := context.Background()
 		if e.credentialManager != nil {
 			if storeErr := e.credentialManager.PutUserInlinePolicy(ctx, userName, policyName, policyDocument); storeErr != nil {
-				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: storeErr}
+				return resp, &iamError{Code: inlinePolicyErrCode(storeErr), Error: storeErr}
 			}
 		}
 
@@ -2771,7 +2780,7 @@ func (e *EmbeddedIamApi) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("group %s does not exist", groupName)}
 	}
 	if err := e.credentialManager.PutGroupInlinePolicy(context.Background(), groupName, policyName, policyDocument); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: inlinePolicyErrCode(err), Error: err}
 	}
 	// DoActions reloads the IAM configuration for PutGroupPolicy, so the
 	// engine registration via hydrateRuntimePolicies happens there. No

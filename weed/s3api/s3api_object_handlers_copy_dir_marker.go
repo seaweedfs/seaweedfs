@@ -66,8 +66,7 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object string) (*filer_pb.
 }
 
 // copyToDirectoryMarker copies source onto a "dir/" key as a PUT of its bytes
-// would store them, with the metadata the copy resolved. The chunks of an SSE-C
-// object are not read, as by UploadPartCopy; a marker holds its bytes inline.
+// would store them, with the metadata the copy resolved.
 func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Request, source *filer_pb.Entry, metadata map[string][]byte, mime, bucket, object string, t time.Time) {
 	var data []byte
 	size := int64(filer.FileSize(source))
@@ -80,14 +79,10 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 			return
 		}
 	} else if size > 0 {
-		reader, err := s3a.openSourcePlaintextReader(r.Context(), source, 0, size-1)
+		reader, err := s3a.openSourcePlaintextReader(r.Context(), source, r.Header, 0, size-1)
 		if err == nil {
 			data, err = io.ReadAll(reader)
 			reader.Close()
-		}
-		if errors.Is(err, errCopySourceSSEUnsupported) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
-			return
 		}
 		if err != nil || int64(len(data)) != size {
 			glog.Errorf("CopyObjectHandler: read %s/%s source: %d of %d bytes: %v", bucket, object, len(data), size, err)

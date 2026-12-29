@@ -660,6 +660,12 @@ func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, buck
 	return s3a.enforceObjectLockOnEntry(entry, bucket, object, versionId, governanceBypassAllowed)
 }
 
+// isObjectLocked tells a lock from a check that failed: read or transport errors
+// say nothing about a lock.
+func isObjectLocked(err error) bool {
+	return errors.Is(err, ErrComplianceModeActive) || errors.Is(err, ErrGovernanceModeActive) || errors.Is(err, ErrObjectUnderLegalHold)
+}
+
 // enforceObjectLockOnEntry reports whether a lock recorded on an entry stops the
 // operation. Callers holding the entry already -- one reached without a version id
 // of its own, or the one a write is about to replace -- use it directly, so that

@@ -503,6 +503,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		fh.sseStage = stage
 	}
 	stage.mtime = ""
+	fh.changedHere()
 
 	now := time.Now()
 	fh.entry.Lock()
@@ -649,6 +650,7 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 		fh.sseCreate = &sseEmptyCreate{path: path, entry: empty}
 	}
 	fh.entryLock.Lock()
+	fh.changedHere()
 	fh.SetEntry(ack)
 	fh.setAuthoritativeBase(proto.Clone(ack).(*filer_pb.Entry))
 	fh.advanceEntryVersion(version.tsNs, version.signature)
