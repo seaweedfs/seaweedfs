@@ -1097,6 +1097,81 @@ func TestCreateEntryConfirmedMissingChunksUseShortGrace(t *testing.T) {
 	}
 }
 
+// A filer-proxied 404 without X-Volume-Not-Local is the needle lookup's answer:
+// the sink gives it the short confirmed-missing grace and skips it without the
+// source liveness probe, even when the probe would have succeeded.
+func TestCreateEntryProxiedUnmarked404UsesShortGraceWithoutProbe(t *testing.T) {
+	prevConfirmed, prevRecovery := confirmedChunkMissingGrace, sourceRecoveryGrace
+	confirmedChunkMissingGrace = 20 * time.Millisecond
+	sourceRecoveryGrace = 5 * time.Second
+	t.Cleanup(func() {
+		confirmedChunkMissingGrace, sourceRecoveryGrace = prevConfirmed, prevRecovery
+	})
+
+	const probeFid = "5616,01abc"
+	var probeHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get(util_http.ProxyChunkIdParam) == probeFid {
+			probeHits.Add(1)
+			_, _ = w.Write([]byte("chunk bytes"))
+			return
+		}
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}))
+	defer proxy.Close()
+
+	entry := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,02def", Size: 10}},
+	}
+	sourceListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(sourceServer, &sourceFilerServer{entry: entry})
+	go sourceServer.Serve(sourceListener)
+	t.Cleanup(func() { sourceServer.Stop(); pb.InvalidateGrpcConnection(sourceListener.Addr().String()) })
+
+	filerSrc := &source.FilerSource{}
+	if err := filerSrc.DoInitialize(strings.TrimPrefix(proxy.URL, "http://"), sourceListener.Addr().String(), "/src", true); err != nil {
+		t.Fatalf("DoInitialize: %v", err)
+	}
+	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	dst, dstAddr := startRecordingFiler(t, nil)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	served := probeFid
+	fs.lastServedFileId.Store(&served)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fs.CreateEntry("/dst/x.bin", entry, nil)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("an unmarked proxied 404 should be skipped after the short grace: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("unmarked proxied 404 waited for the volume recovery grace")
+	}
+	if hits := probeHits.Load(); hits != 0 {
+		t.Fatalf("a confirmed missing needle must not run the liveness probe, got %d probe read(s)", hits)
+	}
+	if dst.creates.Load() != 0 {
+		t.Fatal("missing chunk data must not be committed to the destination")
+	}
+}
+
 // Once the source has lost a chunk for good, holding the sync offset for its
 // entry only stops every later event from ever being checkpointed: the bytes are
 // not coming back. Skip it loudly instead — but only while the source is
@@ -1125,7 +1200,20 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 		}
 	})
 
-	t.Run("proxied 404 still needs the probe", func(t *testing.T) {
+	t.Run("confirmed missing chunk through the proxy needs no probe", func(t *testing.T) {
+		proxied := &source.FilerSource{}
+		if err := proxied.DoInitialize("127.0.0.1:1", "127.0.0.1:1", "/src", true); err != nil {
+			t.Fatalf("DoInitialize: %v", err)
+		}
+		fs := &FilerSink{filerSource: proxied, dir: "/dst"}
+		notFound := fmt.Errorf("copy 5617,02def: %w: %w", errSourceChunkMissing, source.ErrChunkNotFound)
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, notFound); err != nil {
+			t.Fatalf("a confirmed missing needle through the proxy needs no probe, got %v", err)
+		}
+	})
+
+	t.Run("ambiguous proxied 404 still needs the probe", func(t *testing.T) {
 		proxied := &source.FilerSource{}
 		if err := proxied.DoInitialize("127.0.0.1:1", "127.0.0.1:1", "/src", true); err != nil {
 			t.Fatalf("DoInitialize: %v", err)
@@ -1134,7 +1222,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 		notFound := fmt.Errorf("copy 5617,02def: %w: %w", errSourceChunkMissing, util_http.ErrNotFound)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, notFound); !errors.Is(err, errSourceChunkMissing) {
-			t.Fatalf("a filer-proxied 404 also covers missing locations, so it must not skip without the probe, got %v", err)
+			t.Fatalf("a proxied 404 marked not-local only also covers missing locations, so it must not skip without the probe, got %v", err)
 		}
 	})
 

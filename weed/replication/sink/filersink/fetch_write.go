@@ -33,15 +33,17 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-// sourceRecoveryGrace allows missing volume locations and ambiguous/proxied
+// sourceRecoveryGrace allows missing volume locations and ambiguous proxied
 // 404s to recover from a volume server restart or master failover before the
 // chunk counts as permanently missing.
 var sourceRecoveryGrace = 30 * time.Minute
 
-// confirmedChunkMissingGrace bounds retries when every located volume replica
-// answers 404. Allow brief read/write races without stalling each vacuumed
-// needle for the volume recovery window. Keep the longer grace for missing
-// volume locations and ambiguous/proxied 404s.
+// confirmedChunkMissingGrace bounds retries when the source answers that the
+// chunk itself is missing: every located volume replica answered 404, or a
+// filer-proxied 404 carried no volume-level marker. Allow brief read/write
+// races without stalling each vacuumed needle for the volume recovery window.
+// Keep the longer grace for missing volume locations and ambiguous proxied
+// 404s.
 var confirmedChunkMissingGrace = 30 * time.Second
 
 // sourceLookupTimeout bounds a best-effort source entry probe: a source that

@@ -454,7 +454,7 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 		}
 	})
 
-	t.Run("master lookup failure in redirect mode is not marked", func(t *testing.T) {
+	t.Run("master lookup failure in redirect mode is not a no-location answer", func(t *testing.T) {
 		const volumeID = "849300111"
 		vs := newProxyTestVolumeServer(t, volumeID, nil, status.Error(codes.Unavailable, "master unavailable"))
 		vs.ReadMode = "redirect"
@@ -463,8 +463,10 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 		if w.Code != http.StatusNotFound {
 			t.Errorf("status %d, want %d", w.Code, http.StatusNotFound)
 		}
-		if got := w.Header().Get("X-Volume-Not-Local"); got != "" {
-			t.Errorf("a failed lookup must not mark the volume as not local: %q", got)
+		// A failed lookup is a volume-level 404, not a missing needle: mark it
+		// not-local (another server may hold the volume), never no-location.
+		if got := w.Header().Get("X-Volume-Not-Local"); got != "true" {
+			t.Errorf("a failed lookup in redirect mode: X-Volume-Not-Local = %q, want %q", got, "true")
 		}
 	})
 
@@ -496,8 +498,10 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 }
 
 // A volume mounted here after GetOrHeadHandler found it absent must not be
-// reported as "no server has it": mark only when this server still lacks it.
-func TestProxyReqToTargetServerDoesNotMarkALocallyMountedVolume(t *testing.T) {
+// reported as "no server has it": it is marked not-local only, never
+// no-location, so a replicating client keeps the 404 ambiguous rather than
+// taking it for a missing needle.
+func TestProxyReqToTargetServerMarksALocallyMountedVolumeNotLocalOnly(t *testing.T) {
 	const volumeID = "849300112"
 	vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: "192.0.2.10:8080"}}, nil)
 
@@ -515,8 +519,8 @@ func TestProxyReqToTargetServerDoesNotMarkALocallyMountedVolume(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status %d, want %d", w.Code, http.StatusNotFound)
 	}
-	if got := w.Header().Get("X-Volume-Not-Local"); got != "" {
-		t.Errorf("a volume held locally must not be marked no-location: X-Volume-Not-Local = %q", got)
+	if got := w.Header().Get("X-Volume-Not-Local"); got != "true" {
+		t.Errorf("a volume held locally: X-Volume-Not-Local = %q, want %q", got, "true")
 	}
 }
 

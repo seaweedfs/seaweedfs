@@ -498,7 +498,9 @@ func TestReadPartPreservesReplicaFailure(t *testing.T) {
 	}
 }
 
-func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
+// A proxied 404 without X-Volume-Not-Local is the needle lookup's answer: every
+// volume-level 404 carries the marker, so this is a confirmed missing chunk.
+func TestReadPartProxyNotFoundIsConfirmedChunkMissing(t *testing.T) {
 	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not Found", http.StatusNotFound)
 	}))
@@ -508,9 +510,15 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
-	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrChunkNotFound) {
-		t.Fatalf("a proxied 404 must remain ambiguous: %v", err)
+	_, _, resp, err := filerSource.ReadPart("5617,01abc", 0)
+	if !errors.Is(err, util_http.ErrNotFound) || !errors.Is(err, ErrChunkNotFound) {
+		t.Fatalf("an unmarked proxied 404 must be a confirmed missing chunk: %v", err)
+	}
+	if errors.Is(err, ErrVolumeNotFound) {
+		t.Fatalf("an unmarked proxied 404 must not be a missing volume: %v", err)
+	}
+	if resp != nil {
+		t.Fatal("expected no response alongside the error")
 	}
 }
 
@@ -550,9 +558,10 @@ func TestReadPartProxyVolumeNotFound(t *testing.T) {
 	}
 }
 
-// A server that only does not hold the volume (a forwarded read, or
-// -readMode=local) marks its 404 X-Volume-Not-Local: true without knowing
-// whether another server holds it, so it must not be taken for a missing volume.
+// A volume-level 404 that only marks this server as not holding the volume (a
+// forwarded read, -readMode=local, a redirect-mode lookup failure, or a volume
+// mounted during the lookup) sends X-Volume-Not-Local: true without knowing
+// whether another server holds it, so it stays ambiguous.
 func TestReadPartProxyNotLocalOnlyIsUnconfirmed(t *testing.T) {
 	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Volume-Not-Local", "true")

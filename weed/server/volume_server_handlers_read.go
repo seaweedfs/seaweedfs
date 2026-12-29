@@ -35,9 +35,10 @@ import (
 
 const reqIsProxied = "proxied"
 
-// respVolumeNotLocal tells a server that forwarded a read here that this one does
-// not have the volume: the 404 says nothing about the file. Its value is
-// util_http.VolumeNoLocationValue when the master listed no other server.
+// respVolumeNotLocal marks a volume-level 404 from this server: the 404 says
+// nothing about the file. util_http.VolumeNoLocationValue means the master
+// listed no other server holding the volume; util_http.VolumeNotLocalValue
+// means only that this server did not answer it from a local volume.
 const respVolumeNotLocal = util_http.VolumeNotLocalHeader
 
 func NotFound(w http.ResponseWriter) {
@@ -99,13 +100,19 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 		InternalError(w, r, nil)
 	default:
 		if err == nil && !vs.hasVolume(volumeId) {
-			// No other server has the volume, so like a forwarded read the 404
-			// says nothing about the file. The value separates this confirmed
-			// answer from a server that only lacks the volume itself. Re-check
-			// local presence: the volume can be mounted after GetOrHeadHandler
-			// found it absent, and then it is not missing anywhere. A lookup
-			// that failed in redirect mode lands here too, and is not marked.
+			// No other server has the volume: like a forwarded read the 404
+			// says nothing about the file, and no other server holds it.
+			// Re-check local presence: the volume can be mounted after
+			// GetOrHeadHandler found it absent, and then it is not missing
+			// anywhere.
 			w.Header().Set(respVolumeNotLocal, util_http.VolumeNoLocationValue)
+		} else {
+			// A volume-level 404 that does not confirm the volume is missing:
+			// a lookup that failed in redirect mode, or a volume mounted here
+			// after GetOrHeadHandler found it absent. Mark it not-local (another
+			// server may hold the volume) so it is not taken for a missing
+			// needle.
+			w.Header().Set(respVolumeNotLocal, util_http.VolumeNotLocalValue)
 		}
 		stats.VolumeServerFileReadInvalidNeedles.Inc()
 		NotFound(w)

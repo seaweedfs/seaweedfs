@@ -111,6 +111,9 @@ func (fs *FilerServer) proxyToVolumeServer(w http.ResponseWriter, r *http.Reques
 	}
 
 	if len(urlStrings) == 0 {
+		// Defensive: the lookup functions return an error when no location
+		// exists. A 404 here is still volume-level, not a missing needle.
+		w.Header().Set(util_http.VolumeNotLocalHeader, util_http.VolumeNotLocalValue)
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
