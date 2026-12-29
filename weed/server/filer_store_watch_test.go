@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -169,6 +170,31 @@ func TestAFilerStaysInTheRingOfAStoreThatTakesTheLastWrite(t *testing.T) {
 			require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 2 }, storeSilenceLimit+5*storeCheckInterval, time.Millisecond, "a filer left the ring")
 		})
 	}
+}
+
+// The leave of a filer can reach the master after its next registration, which
+// is on another stream.
+func TestALateLeaveKeepsTheFilerInTheRing(t *testing.T) {
+	c := newWatchedFilers(t, false, nil, false)
+	filerC := &master_pb.KeepConnectedRequest{ClientType: cluster.FilerType, ClientAddress: "127.0.0.1:1.1"}
+	register := func() master_pb.Seaweed_KeepConnectedClient {
+		t.Helper()
+		conn, err := grpc.NewClient(pb.ServerAddress(c.master.Topo.RaftServer.Leader()).ToGrpcAddress(), c.dial)
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		stream, err := master_pb.NewSeaweedClient(conn).KeepConnected(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(filerC))
+		_, err = stream.Recv() // the master answers once it has registered it
+		require.NoError(t, err)
+		return stream
+	}
+	old, now := register(), register()
+	leave := &master_pb.KeepConnectedRequest{LeaveLockRing: true}
+	require.NoError(t, old.Send(leave))
+	require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 3 }, 500*time.Millisecond, time.Millisecond, "the filer left the ring")
+	require.NoError(t, now.Send(leave))
+	c.requireRing(t, c.addrA, c.addrB)
 }
 
 // When no store answers, no other filer could do better, and the ring stays. It

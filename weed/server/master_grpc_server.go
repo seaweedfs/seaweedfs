@@ -813,7 +813,12 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 				close(stopChan)
 				return
 			}
-			ms.onKeepConnectedMessage(req, peerAddress, message)
+			ms.clusterNodeLock.Lock()
+			// The client may have registered again, on a stream that is ahead of this one.
+			if ms.isRegisteredClient(clientName, messageChan) {
+				ms.onKeepConnectedMessage(req, peerAddress, message)
+			}
+			ms.clusterNodeLock.Unlock()
 		}
 	}()
 
@@ -1057,6 +1062,12 @@ func (ms *MasterServer) addClient(filerGroup, clientType string, clientAddress p
 	ms.clientChans[clientName] = messageChan
 	ms.clientChansLock.Unlock()
 	return
+}
+
+func (ms *MasterServer) isRegisteredClient(clientName string, messageChan chan *master_pb.KeepConnectedResponse) bool {
+	ms.clientChansLock.RLock()
+	defer ms.clientChansLock.RUnlock()
+	return ms.clientChans[clientName] == messageChan
 }
 
 func (ms *MasterServer) deleteClient(clientName string, messageChan chan *master_pb.KeepConnectedResponse) {
