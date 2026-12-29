@@ -8458,9 +8458,12 @@ pub(crate) mod tests {
     type LookupAnswer =
         dyn Fn(&str) -> Result<master_pb::LookupVolumeResponse, tonic::Status> + Send + Sync;
 
-    /// A master that answers only LookupVolume.
+    /// A master that answers only LookupVolume and LookupEcVolume.
     #[derive(Clone)]
-    struct LookupMaster(Arc<LookupAnswer>);
+    struct LookupMaster(
+        Arc<LookupAnswer>,
+        Arc<Vec<master_pb::lookup_ec_volume_response::EcShardIdLocation>>,
+    );
 
     impl tonic::server::NamedService for LookupMaster {
         const NAME: &'static str = "master_pb.Seaweed";
@@ -8481,12 +8484,39 @@ pub(crate) mod tests {
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let svc = self.clone();
             Box::pin(async move {
-                if req.uri().path() != "/master_pb.Seaweed/LookupVolume" {
-                    return Ok(tonic::Status::unimplemented("").into_http());
+                match req.uri().path() {
+                    "/master_pb.Seaweed/LookupVolume" => {
+                        let codec = tonic_prost::ProstCodec::default();
+                        Ok(tonic::server::Grpc::new(codec).unary(svc, req).await)
+                    }
+                    "/master_pb.Seaweed/LookupEcVolume" => {
+                        let codec = tonic_prost::ProstCodec::default();
+                        Ok(tonic::server::Grpc::new(codec)
+                            .unary(EcLookup(svc), req)
+                            .await)
+                    }
+                    _ => Ok(tonic::Status::unimplemented("").into_http()),
                 }
-                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                Ok(grpc.unary(svc, req).await)
             })
+        }
+    }
+
+    struct EcLookup(LookupMaster);
+
+    impl tonic::server::UnaryService<master_pb::LookupEcVolumeRequest> for EcLookup {
+        type Response = master_pb::LookupEcVolumeResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<master_pb::LookupEcVolumeRequest>,
+        ) -> Self::Future {
+            let answer = master_pb::LookupEcVolumeResponse {
+                volume_id: request.into_inner().volume_id,
+                shard_id_locations: self.0.1.to_vec(),
+                ..Default::default()
+            };
+            Box::pin(async move { Ok(tonic::Response::new(answer)) })
         }
     }
 
@@ -8512,11 +8542,23 @@ pub(crate) mod tests {
         + Sync
         + 'static,
     ) -> String {
+        spawn_master(LookupMaster(Arc::new(answer), Arc::default())).await
+    }
+
+    /// A master that places the EC shards of every volume on `holders`.
+    pub(crate) async fn spawn_ec_lookup_master(
+        holders: Vec<master_pb::lookup_ec_volume_response::EcShardIdLocation>,
+    ) -> String {
+        let no_volumes = |_: &str| Err(tonic::Status::not_found(""));
+        spawn_master(LookupMaster(Arc::new(no_volumes), Arc::new(holders))).await
+    }
+
+    async fn spawn_master(master: LookupMaster) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(LookupMaster(Arc::new(answer)))
+                .add_service(master)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
         format!("127.0.0.1:1.{}", port)

@@ -74,6 +74,15 @@ func TestSSEKMSMultipartUploadWithoutAKeyIDUsesTheAWSManagedKey(t *testing.T) {
 		require.True(t, config.IsSSEKMS, bucket)
 		require.Equal(t, s3_constants.SSEKMSDefaultKeyID, config.KMSKeyID, bucket)
 	}
+
+	// The parts of an SSE-C upload are encrypted under the customer's key. A
+	// policy that asks for aws:kms must not be told it is a KMS upload.
+	ssec := httptest.NewRequest(http.MethodPost, "/default/o?uploads", nil)
+	ssec.Header.Set(s3_constants.AmzServerSideEncryptionCustomerAlgorithm, "AES256")
+	config, err := s3a.prepareMultipartEncryptionConfig(ssec, "default", "upload")
+	require.NoError(t, err)
+	require.False(t, config.IsSSEKMS)
+	require.Empty(t, config.KMSKeyID)
 }
 
 func TestSSEKMSCopyWithoutAKeyIDEncryptsWithTheAWSManagedKey(t *testing.T) {

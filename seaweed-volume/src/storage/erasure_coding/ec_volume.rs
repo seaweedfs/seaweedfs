@@ -357,6 +357,9 @@ pub struct EcVolume {
     /// holding the Store write lock — mirrors Go's `ShardLocationsLock
     /// sync.RWMutex` in `weed/storage/erasure_coding/ec_volume.go`.
     shard_locations: RwLock<ShardLocationCache>,
+    /// Lets one read at a time look the shards up again after it found too few;
+    /// holds when the last such lookup started.
+    pub(crate) shard_relocate: Arc<tokio::sync::Mutex<Option<Instant>>>,
     /// EC volume expiration time (unix epoch seconds), set during EC encode from TTL.
     pub expire_at_sec: u64,
     /// Encode-run identity (unix nanos) loaded from the .vif EcShardConfig. A read
@@ -980,6 +983,7 @@ impl EcVolume {
             disk_type: DiskType::default(),
             ecx_actual_dir: dir_idx.to_string(),
             shard_locations: RwLock::new(ShardLocationCache::default()),
+            shard_relocate: Arc::default(),
             expire_at_sec,
             encode_ts_ns,
             bitrot: None,
