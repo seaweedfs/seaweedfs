@@ -488,8 +488,8 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 			if w.Code != http.StatusNotFound {
 				t.Errorf("status %d, want %d", w.Code, http.StatusNotFound)
 			}
-			if got := w.Header().Get("X-Volume-Not-Local"); got == "" {
-				t.Errorf("no other server has the volume: X-Volume-Not-Local = %q, want it marked", got)
+			if got := w.Header().Get("X-Volume-Not-Local"); got != "no-location" {
+				t.Errorf("no other server has the volume: X-Volume-Not-Local = %q, want %q", got, "no-location")
 			}
 		})
 	}
@@ -523,15 +523,15 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 		cached, listed []string
 		status         int
 		body           string
-		notLocal       bool
+		notLocal       string
 	}{
 		{name: "a replica is down", cached: []string{down.URL, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "a replica has moved", cached: []string{moved, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the volume has moved", cached: []string{moved}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the server is down, the volume is elsewhere", cached: []string{down.URL}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
-		{name: "the file has the header", cached: []string{marked}, listed: []string{moved}, status: http.StatusOK, body: "marked", notLocal: true},
+		{name: "the file has the header", cached: []string{marked}, listed: []string{moved}, status: http.StatusOK, body: "marked", notLocal: "true"},
 		{name: "the file does not exist", cached: []string{empty}, listed: []string{holder}, status: http.StatusNotFound, body: "empty"},
-		{name: "no server has the volume", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound, notLocal: true},
+		{name: "no server has the volume", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound, notLocal: "no-location"},
 		{name: "every server is down", cached: []string{down.URL}, listed: []string{down.URL}, status: http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -563,8 +563,8 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 				if w.Code != tc.status || w.Body.String() != tc.body {
 					t.Fatalf("answer %d %q, want %d %q (asked %v)", w.Code, w.Body.String(), tc.status, tc.body, asked)
 				}
-				if got := w.Header().Get("X-Volume-Not-Local") != ""; got != tc.notLocal {
-					t.Errorf("X-Volume-Not-Local present = %t, want %t (headers %v)", got, tc.notLocal, w.Header())
+				if got := w.Header().Get("X-Volume-Not-Local"); got != tc.notLocal {
+					t.Errorf("X-Volume-Not-Local = %q, want %q (headers %v)", got, tc.notLocal, w.Header())
 				}
 				for name, times := range asked {
 					if times > 1 {
@@ -621,8 +621,8 @@ func TestGetOrHeadHandlerDoesNotReproxyAProxiedRequest(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	vs.GetOrHeadHandler(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",01637037d6?proxied=true", nil))
-	if w.Code != http.StatusNotFound || w.Header().Get("X-Volume-Not-Local") == "" {
-		t.Errorf("status %d, headers %v, want %d and X-Volume-Not-Local", w.Code, w.Header(), http.StatusNotFound)
+	if w.Code != http.StatusNotFound || w.Header().Get("X-Volume-Not-Local") != "true" {
+		t.Errorf("status %d, headers %v, want %d and X-Volume-Not-Local: true", w.Code, w.Header(), http.StatusNotFound)
 	}
 }
 
@@ -759,8 +759,10 @@ func TestGetOrHeadHandlerServesStoredBytesWhenDecompressionFails(t *testing.T) {
 }
 
 // A 404 for a needle that is not in a volume this server holds is about the
-// file, not the volume, and must not carry the volume-not-local marker.
-func TestGetOrHeadHandlerLocal404sAreNotMarkedVolumeNotLocal(t *testing.T) {
+// file, not the volume, and is unmarked. A server in -readMode=local that does
+// not hold the volume marks its 404 X-Volume-Not-Local: true, which says only
+// that this server lacks the volume, not that no other server has it.
+func TestGetOrHeadHandlerLocal404Headers(t *testing.T) {
 	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
 		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "",
 		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
@@ -789,4 +791,16 @@ func TestGetOrHeadHandlerLocal404sAreNotMarkedVolumeNotLocal(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("volume not held in read mode local", func(t *testing.T) {
+		local := &VolumeServer{store: store, ReadMode: "local", guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
+		w := httptest.NewRecorder()
+		local.GetOrHeadHandler(w, httptest.NewRequest(http.MethodGet, "/2,0100001234", nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status %d, want %d", w.Code, http.StatusNotFound)
+		}
+		if got := w.Header().Get("X-Volume-Not-Local"); got != "true" {
+			t.Errorf("a local-mode server not holding the volume: X-Volume-Not-Local = %q, want %q", got, "true")
+		}
+	})
 }

@@ -232,7 +232,10 @@ func (fs *FilerSource) ReadPart(fileId string, offset int64) (filename string, h
 		filename, header, resp, err = downloadFn(fileUrl, jwt, offset)
 		if err != nil {
 			glog.V(0).Infof("read part %s via filer proxy %s offset %d: %v", fileId, fs.address, offset, err)
-			if errors.Is(err, util_http.ErrNotFound) && header.Get(util_http.VolumeNotLocalHeader) != "" {
+			// Only the no-location value means no server has the volume. A
+			// forwarded read or a -readMode=local server marks its 404 with
+			// VolumeNotLocalValue too, without knowing about other servers.
+			if errors.Is(err, util_http.ErrNotFound) && header.Get(util_http.VolumeNotLocalHeader) == util_http.VolumeNoLocationValue {
 				err = fmt.Errorf("%w: %w", ErrVolumeNotFound, err)
 			}
 			return "", nil, nil, err

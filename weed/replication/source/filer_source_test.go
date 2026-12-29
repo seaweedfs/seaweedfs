@@ -514,8 +514,9 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	}
 }
 
-// A proxied 404 marked X-Volume-Not-Local is the source having no server for
-// the volume, not a missing needle, whether read from the start or resuming.
+// A proxied 404 marked X-Volume-Not-Local: no-location is the source having no
+// server for the volume, not a missing needle, whether read from the start or
+// resuming.
 func TestReadPartProxyVolumeNotFound(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -526,7 +527,7 @@ func TestReadPartProxyVolumeNotFound(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("X-Volume-Not-Local", "true")
+				w.Header().Set("X-Volume-Not-Local", "no-location")
 				http.Error(w, "Not Found", http.StatusNotFound)
 			}))
 			defer server.Close()
@@ -546,6 +547,26 @@ func TestReadPartProxyVolumeNotFound(t *testing.T) {
 				t.Fatal("expected no response alongside the error")
 			}
 		})
+	}
+}
+
+// A server that only does not hold the volume (a forwarded read, or
+// -readMode=local) marks its 404 X-Volume-Not-Local: true without knowing
+// whether another server holds it, so it must not be taken for a missing volume.
+func TestReadPartProxyNotLocalOnlyIsUnconfirmed(t *testing.T) {
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Volume-Not-Local", "true")
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}))
+	defer gone.Close()
+	address := strings.TrimPrefix(gone.URL, "http://")
+	filerSource := &FilerSource{}
+	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
+	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrVolumeNotFound) || errors.Is(err, ErrChunkNotFound) {
+		t.Fatalf("a not-local-only proxied 404 must remain ambiguous: %v", err)
 	}
 }
 

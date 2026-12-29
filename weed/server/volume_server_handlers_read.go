@@ -36,7 +36,8 @@ import (
 const reqIsProxied = "proxied"
 
 // respVolumeNotLocal tells a server that forwarded a read here that this one does
-// not have the volume: the 404 says nothing about the file.
+// not have the volume: the 404 says nothing about the file. Its value is
+// util_http.VolumeNoLocationValue when the master listed no other server.
 const respVolumeNotLocal = util_http.VolumeNotLocalHeader
 
 func NotFound(w http.ResponseWriter) {
@@ -99,9 +100,10 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 	default:
 		if err == nil {
 			// No other server has the volume, so like a forwarded read the 404
-			// says nothing about the file. A lookup that failed in redirect mode
-			// lands here too, and is not marked.
-			w.Header().Set(respVolumeNotLocal, "true")
+			// says nothing about the file. The value separates this confirmed
+			// answer from a server that only lacks the volume itself. A lookup
+			// that failed in redirect mode lands here too, and is not marked.
+			w.Header().Set(respVolumeNotLocal, util_http.VolumeNoLocationValue)
 		}
 		stats.VolumeServerFileReadInvalidNeedles.Inc()
 		NotFound(w)
@@ -299,7 +301,7 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		if vs.ReadMode == "local" || r.URL.Query().Get(reqIsProxied) == "true" {
 			stats.VolumeServerFileReadInvalidNeedles.Inc()
 			glog.V(0).Infoln("volume is not local:", err, r.URL.Path)
-			w.Header().Set(respVolumeNotLocal, "true")
+			w.Header().Set(respVolumeNotLocal, util_http.VolumeNotLocalValue)
 			NotFound(w)
 			return
 		}

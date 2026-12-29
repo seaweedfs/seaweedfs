@@ -15,9 +15,21 @@ import (
 const ProxyChunkIdParam = "proxyChunkId"
 
 // VolumeNotLocalHeader marks a volume server's 404 answer that it does not hold
-// the volume, whether the read was forwarded to it or the master listed no
-// other server for the volume: the 404 says nothing about the needle.
+// the volume: the 404 says nothing about the needle. Its value tells whether
+// another server may hold the volume: VolumeNotLocalValue when this server did
+// not ask the master (a forwarded read or -readMode=local), and
+// VolumeNoLocationValue when the master listed no other server for it.
 const VolumeNotLocalHeader = "X-Volume-Not-Local"
+
+const (
+	// VolumeNotLocalValue marks a 404 from a server that does not hold the
+	// volume, but did not ask the master whether another server does: another
+	// server may still hold it.
+	VolumeNotLocalValue = "true"
+	// VolumeNoLocationValue marks a 404 for a volume the master has no other
+	// location for: no server holds it.
+	VolumeNoLocationValue = "no-location"
+)
 
 var (
 	filerSigningKey            security.SigningKey
