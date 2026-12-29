@@ -2249,6 +2249,17 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
         let mut store = self.state.store.write().unwrap();
+        if self
+            .state
+            .ec_decodes_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&vid)
+        {
+            return Err(Status::unavailable(format!(
+                "volume {vid} is being decoded from its EC shards"
+            )));
+        }
         // The copy announces its replica before its last message: deleting that
         // replica would make a failed copy bring back the one it replaced.
         refuse_during_copy(&self.state, vid)?;
@@ -20395,6 +20406,25 @@ mod tests {
             .expect_err("deleting an absent volume must fail");
         assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
         assert!(err.message().contains("not found"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn volume_delete_waits_for_a_decode_of_the_volume() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let request = || {
+            Request::new(volume_server_pb::VolumeDeleteRequest {
+                volume_id: 1,
+                only_empty: false,
+                only_garbage: false,
+                keep_remote_data: false,
+            })
+        };
+        let decodes = &service.state.ec_decodes_in_flight;
+        decodes.lock().unwrap().insert(VolumeId(1));
+        let err = service.volume_delete(request()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        decodes.lock().unwrap().remove(&VolumeId(1));
+        service.volume_delete(request()).await.unwrap();
     }
 
     #[tokio::test]
