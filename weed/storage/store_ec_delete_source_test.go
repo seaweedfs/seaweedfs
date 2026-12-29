@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -96,5 +97,37 @@ func TestDeleteVolumeBesideItsShardsAgainAfterTheIndexDiskRefused(t *testing.T) 
 	}
 	if util.FileExists(base+".dat") || util.FileExists(idx) {
 		t.Error("the source is still there")
+	}
+}
+
+// The loaded copy on one disk is not all that a delete of the volume removes.
+func TestDeleteVolumeAlsoRemovesTheSourceBesideShardsOnAnotherDisk(t *testing.T) {
+	loaded, hidden, vid := t.TempDir(), t.TempDir(), needle.VolumeId(57)
+	v, err := NewVolume(loaded, loaded, "", vid, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	base, n := writeEcVolumeFiles(t, hidden, vid)
+	store := NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{loaded, hidden}, []int32{100, 100}, []util.MinFreeSpace{{}, {}}, "",
+		NeedleMapInMemory, []types.DiskType{types.HardDriveType, types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	ecVolume, found := store.FindEcVolume(vid)
+	if !found || !store.HasVolume(vid) {
+		t.Fatal("want a loaded copy and shards")
+	}
+	if err := os.WriteFile(base+".dat", make([]byte, ecVolume.DatFileSize()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.DeleteVolume(vid, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if store.HasVolume(vid) || util.FileExists(base+".dat") {
+		t.Error("a copy of the volume is still there")
+	}
+	if err := readEcNeedleBack(t, store, vid, n); err != nil {
+		t.Errorf("read from the shards: %v", err)
 	}
 }

@@ -912,6 +912,9 @@ impl DiskLocation {
         let Some(ec_volume) = self.ec_volumes.get(&vid) else {
             return Ok(false);
         };
+        if self.volumes.contains_key(&vid) {
+            return Ok(false);
+        }
         let base = volume_file_name(&self.directory, &ec_volume.collection, vid);
         let dat_size = match fs::metadata(format!("{}.dat", base)) {
             Ok(meta) => meta.len() as i64,

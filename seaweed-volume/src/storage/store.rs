@@ -694,12 +694,16 @@ impl Store {
         only_garbage: bool,
         keep_remote_data: bool,
     ) -> Result<(), VolumeError> {
+        let mut deleted = false;
         for loc in &mut self.locations {
             if loc.find_volume(vid).is_some() {
-                return loc.delete_volume(vid, only_empty, only_garbage, keep_remote_data);
+                loc.delete_volume(vid, only_empty, only_garbage, keep_remote_data)?;
+                deleted = true;
+                break;
             }
         }
-        let mut deleted = false;
+        // Also with a loaded copy deleted: another disk can have the source of
+        // EC shards beside them.
         if !only_empty && !only_garbage {
             for loc in &self.locations {
                 deleted |= loc.delete_source_of_ec_shards(vid)?;
@@ -4392,6 +4396,29 @@ mod tests {
             let needle = ec_volume.read_ec_shard_needle(NeedleId(1)).unwrap();
             assert_eq!(needle.unwrap().data, b"encoded");
         }
+    }
+
+    /// The loaded copy on one disk is not all that a delete of the volume
+    /// removes.
+    #[test]
+    fn test_delete_volume_also_removes_the_source_beside_shards_on_another_disk() {
+        let loaded = TempDir::new().unwrap();
+        let hidden = TempDir::new().unwrap();
+        let loaded_dir = loaded.path().to_str().unwrap();
+        let hidden_dir = hidden.path().to_str().unwrap();
+        let vid = VolumeId(5);
+        make_test_store(&[loaded_dir])
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        encode_and_keep_the_source(hidden_dir, 0);
+        let dat = crate::storage::volume::volume_file_name(hidden_dir, "", vid) + ".dat";
+
+        let mut store = make_test_store(&[loaded_dir, hidden_dir]);
+        assert!(store.find_volume(vid).is_some() && store.find_ec_volume(vid).is_some());
+        store.delete_volume(vid, false, false, false).unwrap();
+        assert!(store.find_volume(vid).is_none());
+        assert!(!std::path::Path::new(&dat).exists());
+        assert!(store.find_ec_volume(vid).is_some());
     }
 
     /// The .dat stays while the index disk refuses, so that the delete can be
