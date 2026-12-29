@@ -2,6 +2,7 @@ package page_writer
 
 import (
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,6 +170,39 @@ func TestWriteBufferAccountant_LooksForIdleChunksNowAndThen(t *testing.T) {
 	acc.ReleaseSealed(evictTestChunk, round)
 	acc.Release(2 * evictTestChunk)
 	for i, done := range waiters {
+		if !reservedWithin(done, 2*time.Second) {
+			t.Fatalf("writer %d still waits", i)
+		}
+	}
+}
+
+// However many wait, one timer lets them look again: with one for each of them,
+// every one of which wakes all, they would do little else.
+func TestWriteBufferAccountant_WaitersShareATimer(t *testing.T) {
+	const writers = 100
+	acc := NewWriteBufferAccountant(4 * evictTestChunk)
+	countEvictions(acc)
+	acc.Reserve(4 * evictTestChunk)
+	round := acc.Sealed(evictTestChunk) // uploading
+	var waiters []chan struct{}
+	for range writers {
+		waiters = append(waiters, reserveInBackground(acc))
+	}
+	time.Sleep(2 * hardThrottleDelay)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	from := time.Now()
+	time.Sleep(20 * evictIdle)
+	turns := uint64(time.Since(from)/(evictIdle/2)) + 2
+	runtime.ReadMemStats(&after)
+	// A timer takes a few allocations, and nothing else here takes any.
+	if n := after.Mallocs - before.Mallocs; n > 10*turns {
+		t.Errorf("%d allocations while %d writers could look again %d times", n, writers, turns)
+	}
+	acc.ReleaseSealed(evictTestChunk, round)
+	acc.Release(3 * evictTestChunk)
+	for i, done := range waiters {
+		acc.Release(evictTestChunk)
 		if !reservedWithin(done, 2*time.Second) {
 			t.Fatalf("writer %d still waits", i)
 		}
@@ -415,7 +449,5 @@ func TestWriteBufferCap_SequentialWritersStoreWholeChunks(t *testing.T) {
 	if got := uploads.Load(); got != files*chunks {
 		t.Errorf("%d uploads for %d chunks, %d of them of less than a chunk", got, files*chunks, partial.Load())
 	}
-	if used := acc.Used(); used != 0 {
-		t.Errorf("%d bytes of the budget are still held", used)
-	}
+	waitForBudgetRelease(t, acc)
 }

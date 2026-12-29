@@ -58,6 +58,9 @@ type WriteBufferAccountant struct {
 	// notIdleAt is when it last found none.
 	moreIdle  bool
 	notIdleAt time.Time
+	// wake is due at wakeAt and lets all blocked calls of Reserve look again.
+	wake   *time.Timer
+	wakeAt time.Time
 
 	softThrottleCount atomic.Int64
 	hardThrottleCount atomic.Int64
@@ -133,6 +136,7 @@ func (a *WriteBufferAccountant) Reserve(n int64) {
 	defer func() {
 		if a.waiting -= n; a.waiting == 0 {
 			a.moreIdle = false
+			a.stopWakeLocked()
 		}
 	}()
 	for a.used+n > a.cap && a.used > 0 {
@@ -171,15 +175,30 @@ func (a *WriteBufferAccountant) Reserve(n int64) {
 	a.used += n
 }
 
-// awaitChangeLocked waits for a change to the budget, or for d.
+// awaitChangeLocked waits for a change to the budget, but no longer than d. All who
+// wait share one timer: it wakes every one of them.
 func (a *WriteBufferAccountant) awaitChangeLocked(d time.Duration) {
-	wake := time.AfterFunc(d, func() {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		a.cond.Broadcast()
-	})
-	defer wake.Stop()
+	if at := time.Now().Add(d); a.wake == nil || at.Before(a.wakeAt) {
+		a.stopWakeLocked()
+		var wake *time.Timer
+		wake = time.AfterFunc(d, func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.wake == wake {
+				a.wake = nil
+			}
+			a.cond.Broadcast()
+		})
+		a.wake, a.wakeAt = wake, at
+	}
 	a.cond.Wait()
+}
+
+func (a *WriteBufferAccountant) stopWakeLocked() {
+	if a.wake != nil {
+		a.wake.Stop()
+		a.wake = nil
+	}
 }
 
 // runEvictorLocked is called with a.mu held and !a.evicting. It drops the
