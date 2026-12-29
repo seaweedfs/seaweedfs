@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -102,7 +103,11 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 // it would pin this filer's claims forever.
 type metaLogInflight struct {
 	sync.Mutex
-	stamped     map[int64]int
+	// The stamps in flight, oldest first: each is above every one before it.
+	// Renaming a directory keeps one in flight for every entry below it, and
+	// every write, lookup and listing waits for this lock: do not walk them.
+	order       list.List
+	stamped     map[int64]*list.Element // by stamp, its place in order
 	lastStampNs int64
 	lastClaimNs int64
 	clock       logClock
@@ -118,9 +123,9 @@ func (t *metaLogInflight) stamp() int64 {
 	defer t.Unlock()
 	tsNs := t.nextLocked()
 	if t.stamped == nil {
-		t.stamped = make(map[int64]int)
+		t.stamped = make(map[int64]*list.Element)
 	}
-	t.stamped[tsNs]++
+	t.stamped[tsNs] = t.order.PushBack(tsNs)
 	return tsNs
 }
 
@@ -169,10 +174,9 @@ func (t *metaLogInflight) delivered(positionNs int64) {
 func (t *metaLogInflight) done(tsNs int64) {
 	t.Lock()
 	defer t.Unlock()
-	if t.stamped[tsNs] <= 1 {
+	if e, found := t.stamped[tsNs]; found {
+		t.order.Remove(e)
 		delete(t.stamped, tsNs)
-	} else {
-		t.stamped[tsNs]--
 	}
 }
 
@@ -181,7 +185,8 @@ func (t *metaLogInflight) done(tsNs int64) {
 func (t *metaLogInflight) inFlight(tsNs int64) bool {
 	t.Lock()
 	defer t.Unlock()
-	return t.stamped[tsNs] > 0
+	_, found := t.stamped[tsNs]
+	return found
 }
 
 // release drops a stamp whose event will never be appended.
@@ -189,26 +194,21 @@ func (t *metaLogInflight) release(tsNs int64) {
 	if tsNs == 0 {
 		return
 	}
-	t.Lock()
-	defer t.Unlock()
-	if t.stamped[tsNs] <= 1 {
-		delete(t.stamped, tsNs)
-	} else {
-		t.stamped[tsNs]--
-	}
+	t.done(tsNs)
 }
 
 // minTsNs returns the oldest in-flight stamp, or 0 when nothing is in flight.
 func (t *metaLogInflight) minTsNs() int64 {
 	t.Lock()
 	defer t.Unlock()
-	var min int64
-	for tsNs := range t.stamped {
-		if min == 0 || tsNs < min {
-			min = tsNs
-		}
+	return t.oldestLocked()
+}
+
+func (t *metaLogInflight) oldestLocked() int64 {
+	if e := t.order.Front(); e != nil {
+		return e.Value.(int64)
 	}
-	return min
+	return 0
 }
 
 // claimThrough caps a completeness claim by the oldest in-flight stamp and
@@ -219,10 +219,8 @@ func (t *metaLogInflight) claimThrough(nowNs int64) int64 {
 	t.Lock()
 	defer t.Unlock()
 	claim := nowNs
-	for tsNs := range t.stamped {
-		if tsNs-1 < claim {
-			claim = tsNs - 1
-		}
+	if oldest := t.oldestLocked(); oldest != 0 {
+		claim = min(claim, oldest-1)
 	}
 	if claim > t.lastClaimNs {
 		t.lastClaimNs = claim

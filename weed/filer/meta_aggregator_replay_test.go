@@ -86,7 +86,7 @@ func TestReplicateMetadataChangeRetriesTransientFailure(t *testing.T) {
 	peer := pb.ServerAddress("peer-transient:1")
 	f := newReplayTestFiler(store)
 
-	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil); err != nil {
+	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil, nil); err != nil {
 		t.Fatalf("replicateMetadataChange: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestReplicateMetadataChangeGivesUpLoudlyOnPermanentFailure(t *testing.T) {
 
 	before := replayFailureCount(t, peer)
 
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil, nil)
 	if err == nil {
 		t.Fatal("expected the exhausted replay error so the caller can pin the peer offset at the failed event")
 	}
@@ -390,7 +390,7 @@ func TestReplicateMetadataChangeAbortsOnStop(t *testing.T) {
 
 	stopChan := make(chan struct{})
 	close(stopChan)
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), stopChan)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), nil, stopChan)
 	if !errors.Is(err, errPeerSubscriptionStopped) {
 		t.Fatalf("err = %v, want errPeerSubscriptionStopped", err)
 	}

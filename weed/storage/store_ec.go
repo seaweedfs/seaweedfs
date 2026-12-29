@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -788,31 +789,38 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 		glog.V(0).Infof("read local ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, actualOffset, localErr)
 	}
 
-	ecVolume.ShardLocationsLock.RLock()
-	sourceDataNodes, hasShardIdLocation := ecVolume.ShardLocations[shardId]
-	readHints := ecVolume.ShardReadHints[shardId]
-	readHintsRevision := ecVolume.ShardReadHintsRevision
-	ecVolume.ShardLocationsLock.RUnlock()
+	for relocated := 0; ; relocated++ {
+		ecVolume.ShardLocationsLock.RLock()
+		known := maps.Clone(ecVolume.ShardLocations)
+		readHints := ecVolume.ShardReadHints[shardId]
+		readHintsRevision := ecVolume.ShardReadHintsRevision
+		ecVolume.ShardLocationsLock.RUnlock()
+		sourceDataNodes, hasShardIdLocation := known[shardId]
 
-	if !hasShardIdLocation && len(readHints) > 0 && s.askEcShardReadHints(needleId, ecVolume, shardId, readHints, readHintsRevision, data[:1], actualOffset) {
-		return true, nil
-	}
-
-	// try reading directly
-	if hasShardIdLocation {
-		_, is_deleted, err = s.readRemoteEcShardInterval(sourceDataNodes, needleId, ecVolume.VolumeId, shardId, data, actualOffset, ecVolume.EncodeTsNs)
-		if err == nil {
-			return
+		if !hasShardIdLocation && len(readHints) > 0 && s.askEcShardReadHints(needleId, ecVolume, shardId, readHints, readHintsRevision, data[:1], actualOffset) {
+			return true, nil
 		}
-		glog.V(0).Infof("read remote ec shard %d.%d locations: %v", ecVolume.VolumeId, shardId, err)
-		// Recovery below skips this very shard, so nothing else invalidates the
-		// location that just failed -- and a shard that has moved would otherwise
-		// be reconstructed on every read until the map's own window expires.
-		markShardLocationsStale(ecVolume)
-	}
 
-	// try reading by recovering from other shards
-	_, is_deleted, err = s.recoverOneRemoteEcShardInterval(needleId, ecVolume, shardId, data, actualOffset)
+		// try reading directly
+		if hasShardIdLocation {
+			_, is_deleted, err = s.readRemoteEcShardInterval(sourceDataNodes, needleId, ecVolume.VolumeId, shardId, data, actualOffset, ecVolume.EncodeTsNs)
+			if err == nil {
+				return
+			}
+			glog.V(0).Infof("read remote ec shard %d.%d locations: %v", ecVolume.VolumeId, shardId, err)
+			// Recovery below skips this very shard, so nothing else invalidates the
+			// location that just failed -- and a shard that has moved would otherwise
+			// be reconstructed on every read until the map's own window expires.
+			markShardLocationsStale(ecVolume)
+		}
+
+		// try reading by recovering from other shards
+		_, is_deleted, err = s.recoverOneRemoteEcShardInterval(needleId, ecVolume, shardId, data, actualOffset)
+		if err == nil || is_deleted || relocated == ecRelocateRetries || !s.relocateEcShards(ecVolume, known) {
+			break
+		}
+		glog.V(0).Infof("recover ec shard %d.%d : %v, trying its shards where they are now", ecVolume.VolumeId, shardId, err)
+	}
 	noteEcReconstructedInterval(ecVolume, needleId, shardId, err)
 	if err == nil {
 		return
@@ -1245,14 +1253,68 @@ func (s *Store) cachedLookupEcShardLocations(ecVolume *erasure_coding.EcVolume) 
 	if fresh {
 		return nil
 	}
+	return s.lookupEcShardLocations(ecVolume, ecCtx)
+}
 
+// ecRelocateRetries lets a read try what another one has just learned about the
+// shards, and then what the master answers itself.
+const ecRelocateRetries = 2
+
+// relocateEcShards finds other holders after a read could not gather enough
+// shards from those in known, in the map by now or else by asking the master
+// again, and reports whether there are any. Shards on the move, as while
+// ec.balance spreads a fresh volume, outrun the window of the cached map. Reads
+// that fail together share one lookup.
+func (s *Store) relocateEcShards(ecVolume *erasure_coding.EcVolume, known map[erasure_coding.ShardId][]pb.ServerAddress) bool {
+	failedAt := time.Now()
+	ecVolume.ShardRelocateLock.Lock()
+	defer ecVolume.ShardRelocateLock.Unlock()
+	if namesOtherEcHolders(ecVolume, known) {
+		return true
+	}
+	if startedAt := time.Now(); !ecVolume.ShardRelocateTime.After(failedAt) {
+		ecCtx := ecVolume.ECContext
+		if ecCtx == nil {
+			ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
+		}
+		ecVolume.ShardLocationsLock.Lock()
+		ecVolume.ShardLocationsStale = false
+		ecVolume.ShardLocationsLock.Unlock()
+		if err := s.lookupEcShardLocations(ecVolume, ecCtx); err != nil {
+			glog.V(0).Infof("locate moved shards of ec volume %d: %v", ecVolume.VolumeId, err)
+		}
+		ecVolume.ShardRelocateTime = startedAt
+	}
+	return namesOtherEcHolders(ecVolume, known)
+}
+
+func namesOtherEcHolders(ecVolume *erasure_coding.EcVolume, known map[erasure_coding.ShardId][]pb.ServerAddress) bool {
+	ecVolume.ShardLocationsLock.RLock()
+	defer ecVolume.ShardLocationsLock.RUnlock()
+	for shardId, holders := range ecVolume.ShardLocations {
+		for _, holder := range holders {
+			if !slices.Contains(known[shardId], holder) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ecShardLookupTimeout bounds asking the master, as in the Rust server: reads
+// wait for the answer, and can go on without one.
+var ecShardLookupTimeout = 10 * time.Second
+
+func (s *Store) lookupEcShardLocations(ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext) (err error) {
 	glog.V(3).Infof("lookup and cache ec volume %d locations", ecVolume.VolumeId)
 
-	err = operation.WithMasterServerClient(context.Background(), false, s.masterAddress(), s.grpcDialOption, func(masterClient master_pb.SeaweedClient) error {
+	ctx, cancel := context.WithTimeout(context.Background(), ecShardLookupTimeout)
+	defer cancel()
+	err = operation.WithMasterServerClient(ctx, false, s.masterAddress(), s.grpcDialOption, func(masterClient master_pb.SeaweedClient) error {
 		req := &master_pb.LookupEcVolumeRequest{
 			VolumeId: uint32(ecVolume.VolumeId),
 		}
-		resp, err := masterClient.LookupEcVolume(context.Background(), req)
+		resp, err := masterClient.LookupEcVolume(ctx, req)
 		if err != nil {
 			return fmt.Errorf("lookup ec volume %d: %v", ecVolume.VolumeId, err)
 		}

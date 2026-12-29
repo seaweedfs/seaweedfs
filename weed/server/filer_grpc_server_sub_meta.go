@@ -749,6 +749,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// learned in between returns nil and the stream goes straight to the
 	// aggregated path.
 	if fs.filer.MetaAggregator != nil {
+		fs.filer.MetaAggregator.NoteFollowed(min(req.SinceNs, fs.filer.LogFenceTsNs()))
 		if arrival := fs.filer.MetaAggregator.RemotePeerArrivedChan(); arrival != nil {
 			return fs.subscribeLocalMetadata(req, stream, arrival)
 		}
@@ -1230,7 +1231,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 
 }
 
-// StopSubscriptions ends every metadata subscription and any started later.
+// StopSubscriptions ends every metadata subscription and any started later, and
+// the streams mounts write through once what they sent is answered.
 // Shutdown calls it before gRPC GracefulStop, which waits on open streams;
 // subscribers living in this process - the filer's own MetaAggregator and an
 // in-process S3 gateway - are otherwise torn down only by the later

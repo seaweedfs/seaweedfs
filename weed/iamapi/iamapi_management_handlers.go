@@ -417,6 +417,18 @@ type IamError struct {
 	Error error
 }
 
+// checkInlinePolicy refuses, before anything is written, a document that the
+// credential store would keep without its Condition or Deny.
+func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocument) *IamError {
+	if iama.iam == nil || iama.iam.GetCredentialManager() == nil {
+		return nil
+	}
+	if err := iama.iam.GetCredentialManager().CheckInlinePolicy(document); err != nil {
+		return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	}
+	return nil
+}
+
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_PutUserPolicy.html
 func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *PutUserPolicyResponse, iamError *IamError) {
 	resp = &PutUserPolicyResponse{}
@@ -429,6 +441,9 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	if iamError = iama.checkInlinePolicy(policyDocument); iamError != nil {
+		return resp, iamError
 	}
 
 	// Verify the user exists before persisting the policy
@@ -1140,8 +1155,8 @@ func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
 		}
 		for _, resource := range statement.Resource.Strings() {
-			// Parse "arn:aws:s3:::my-bucket/shared/*"
-			res := strings.Split(resource, ":")
+			// Parse "arn:aws:s3:::my-bucket/shared/*"; the path may hold colons itself
+			res := strings.SplitN(resource, ":", 6)
 			if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 				continue
 			}

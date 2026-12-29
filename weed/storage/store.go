@@ -697,11 +697,11 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			curMaxFileKey, volumeMessage := v.ToVolumeInformationMessage(scratchMessage)
-			if volumeMessage == nil {
-				continue
-			}
 			if maxFileKey < curMaxFileKey {
 				maxFileKey = curMaxFileKey
+			}
+			if volumeMessage == nil {
+				continue
 			}
 
 			ioErr, ioCount, quarantined := v.getIoErrorState()
@@ -931,6 +931,8 @@ func (s *Store) ResetVolumeReporting() {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			v.forgetStatus()
+			// so that a volume that hangs is the only one waited for
+			v.refreshSnapshot()
 		}
 		location.volumesLock.RUnlock()
 	}

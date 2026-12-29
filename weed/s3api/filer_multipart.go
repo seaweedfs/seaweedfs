@@ -150,7 +150,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			// Don't fail the upload - this matches AWS behavior for invalid metadata
 		}
 	}); err != nil {
-		_, errorCode := handleMultipartInternalError("create multipart upload directory", err)
+		_, errorCode := handleMultipartError("create multipart upload directory", err, filerErrorToS3Error(err))
 		return nil, errorCode
 	}
 
@@ -1036,7 +1036,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			} else {
 				if err := s3a.mkFile(versionDir, versionFileName, completionState.finalParts, decorateVersionEntry); err != nil {
 					glog.Errorf("completeMultipartUpload: failed to create version %s: %v", versionId, err)
-					return s3err.ErrInternalError
+					return filerErrorToS3Error(err)
 				}
 				if err := s3a.updateLatestVersionInDirectory(*input.Bucket, *input.Key, versionId, versionFileName, versionEntryForCache); err != nil {
 					if rollbackErr := s3a.rollbackMultipartVersion(versionDir, versionFileName); rollbackErr != nil {
@@ -1135,6 +1135,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 				if errors.Is(err, errObjectPrecondition) {
 					return s3err.ErrPreconditionFailed
+				}
+				if errors.Is(err, filer_pb.ErrReadOnly) {
+					return s3err.ErrAccessDenied
 				}
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
@@ -1242,6 +1245,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, errObjectPrecondition) {
 				return s3err.ErrPreconditionFailed
+			}
+			if errors.Is(err, filer_pb.ErrReadOnly) {
+				return s3err.ErrAccessDenied
 			}
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
@@ -2419,7 +2425,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 	// If no explicit encryption headers, check bucket-default encryption
 	// This matches AWS S3 behavior and putToFiler() implementation
-	if !hasExplicitSSEKMS && !hasExplicitSSES3 {
+	if !hasExplicitSSEKMS && !hasExplicitSSES3 && !hasSSECHeaders(r.Header) {
 		encryptionConfig, err := s3a.GetBucketEncryptionConfig(bucket)
 		if err != nil {
 			// Check if this is just "no encryption configured" vs a real error

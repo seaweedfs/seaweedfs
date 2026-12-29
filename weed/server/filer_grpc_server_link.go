@@ -36,9 +36,10 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		}
 	} else {
 		var ownerResp *filer_pb.LinkEntryResponse
-		if handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(oldPath), func(owner pb.ServerAddress) error {
+		key := entryRouteKey(oldPath)
+		if handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			req.IsMoved = true
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.LinkEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e

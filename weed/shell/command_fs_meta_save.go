@@ -80,13 +80,22 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.FilerAddress().ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	// An export of a missing path would replace the backup with an empty file.
-	root, _, _, err := filer_pb.GetEntry(context.Background(), commandEnv, util.FullPath(path))
-	if err == nil && root == nil {
-		err = filer_pb.ErrNotFound
-	}
-	if err != nil {
-		return fmt.Errorf("get entry %s: %w", path, err)
+	if _, _, _, getErr := filer_pb.GetEntry(context.Background(), commandEnv, util.FullPath(path)); getErr != nil {
+		if !errors.Is(getErr, filer_pb.ErrNotFound) {
+			return fmt.Errorf("get entry %s: %w", path, getErr)
+		}
+		if path != "/" {
+			hasChild := false
+			if listErr := filer_pb.List(context.Background(), commandEnv, path, "", func(entry *filer_pb.Entry, isLast bool) error {
+				hasChild = true
+				return nil
+			}, "", false, 1); listErr != nil {
+				return fmt.Errorf("list %s: %w", path, listErr)
+			}
+			if !hasChild {
+				return fmt.Errorf("get entry %s: %w", path, filer_pb.ErrNotFound)
+			}
+		}
 	}
 
 	var cipherKey util.CipherKey
@@ -143,13 +152,19 @@ func saveMetaFile(name string, write func(io.Writer) error) error {
 func writeMetaOutput(name string, f io.Writer, write func(io.Writer) error) error {
 	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gzip") {
 		gw := gzip.NewWriter(f)
-		return errors.Join(write(gw), gw.Close())
+		// Close would end a failed export as a valid archive.
+		if err := write(gw); err != nil {
+			return err
+		}
+		return gw.Close()
 	}
 	return write(f)
 }
 
 func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, verbose bool, cipherKey util.CipherKey, dst io.Writer) error {
-	return doTraverseBfsAndSaving(commandEnv, writer, path, verbose, true, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
+	var found atomic.Bool
+	err := doTraverseBfsAndSaving(commandEnv, writer, path, verbose, true, func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
+		found.Store(true)
 		if !entry.Entry.IsDirectory {
 			ext := filepath.Ext(entry.Entry.Name)
 			if encrypted, encErr := util.Encrypt([]byte(entry.Entry.Name), cipherKey); encErr == nil {
@@ -185,6 +200,12 @@ func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, ver
 		}
 		return nil
 	})
+	// An export of a missing path would replace the backup with an empty file.
+	// A directory can have children without an entry of its own.
+	if err == nil && !found.Load() && path != "/" {
+		return fmt.Errorf("get entry %s: %w", path, filer_pb.ErrNotFound)
+	}
+	return err
 }
 
 // skipSystemLog excludes the metadata-log subtree (SystemLogDir) from the

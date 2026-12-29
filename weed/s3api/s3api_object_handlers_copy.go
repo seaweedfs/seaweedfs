@@ -1433,6 +1433,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// An SSE-C source needs its own key, as for CopyObject.
+	if IsSSECEncrypted(entry.Extended) {
+		if err := validateSSECCopyRequirements(entry.Extended, r.Header); err != nil {
+			s3err.WriteErrorResponse(w, r, MapCopyValidationError(err))
+			return
+		}
+	}
 
 	// Everything the request alone decides is validated; a long copy keeps
 	// the connection alive from here, as CopyObject does (#2705). A part
@@ -2340,6 +2347,7 @@ func (s3a *S3ApiServer) uploadTransformedChunkData(chunkData []byte, assignResul
 		MimeType:          "",
 		PairMap:           contentLocationPairMap(objectPath),
 		Jwt:               security.EncodedJwt(assignResult.Auth),
+		Reassigns:         true,
 	}
 	uploader, err := operation.NewUploader()
 	if err != nil {
@@ -2382,6 +2390,7 @@ func newChunkUploadOption(chunkData []byte, assignResult *filer_pb.AssignVolumeR
 		MimeType:          "",
 		PairMap:           contentLocationPairMap(objectPath),
 		Jwt:               security.EncodedJwt(assignResult.Auth),
+		Reassigns:         true,
 	}
 }
 

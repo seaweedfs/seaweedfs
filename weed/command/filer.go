@@ -603,7 +603,7 @@ func (fo *FilerOptions) startFiler() {
 
 	// starting grpc server
 	grpcPort := *fo.portGrpc
-	grpcL, grpcLocalL, err := util.NewIpAndLocalListeners(*fo.bindIp, grpcPort, 0, listenOnLocalhost)
+	grpcL, grpcLocalL, err := pb.NewGrpcListeners(*fo.bindIp, grpcPort, listenOnLocalhost)
 	if err != nil {
 		glog.Fatalf("failed to listen on grpc port %d: %v", grpcPort, err)
 	}
@@ -775,8 +775,8 @@ func (fo *FilerOptions) startFiler() {
 // Its buckets go to other filers first, while it can still pass requests on.
 // Then the filer leaves the lock ring: peers and S3 gateways route keys to it
 // until the ring changes, and would hit refused connections once gRPC stops.
-// Then it ends its metadata subscriptions, so gRPC GracefulStop does not wait
-// out its timeout on streams whose subscribers sit in this same process.
+// Then it ends its metadata subscriptions and the write streams of mounts, so
+// gRPC GracefulStop does not wait out its timeout on streams that stay open.
 func newFilerShutdown(flushMetadataLog, handOverBuckets, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
 	drain := newGracefulShutdown(15*time.Second, stopGrpc, shutdownFiler, httpServers...)
 	return sync.OnceFunc(func() {
