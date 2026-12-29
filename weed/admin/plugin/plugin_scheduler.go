@@ -1712,6 +1712,13 @@ func (r *Plugin) setDispatching(jobID string, ctx context.Context) {
 	}
 }
 
+// isDispatchingLocked reports whether a dispatch will still run the job. The state of a job
+// that a full worker sent back, or that is retried, is "failed" until it starts again.
+func (r *Plugin) isDispatchingLocked(jobID string) bool {
+	ctx, ok := r.dispatchingJobs[jobID]
+	return ok && ctx.Err() == nil
+}
+
 // clearWaitingJobQueue cancels the waiting jobs that are in no queue any more, such as
 // those from before a restart of the admin. A job that is still in a queue will run, so it
 // stays waiting, which keeps detection from proposing the same work again. Its dispatch
@@ -1734,15 +1741,16 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 		if strings.TrimSpace(job.JobType) != normalizedJobType {
 			continue
 		}
-		if !isWaitingTrackedJobState(job.State) {
+		waiting := isWaitingTrackedJobState(job.State)
+		if r.isDispatchingLocked(job.JobID) {
+			kept = kept || waiting || !isActiveTrackedJobState(job.State)
+			continue
+		}
+		if !waiting {
 			continue
 		}
 		jobID := strings.TrimSpace(job.JobID)
 		if jobID == "" {
-			continue
-		}
-		if ctx, ok := r.dispatchingJobs[jobID]; ok && ctx.Err() == nil {
-			kept = true
 			continue
 		}
 		if _, ok := seen[jobID]; ok {
@@ -1915,7 +1923,7 @@ func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plug
 		if strings.TrimSpace(job.JobType) != strings.TrimSpace(jobType) {
 			continue
 		}
-		if !isActiveTrackedJobState(job.State) {
+		if !isActiveTrackedJobState(job.State) && !r.isDispatchingLocked(job.JobID) {
 			continue
 		}
 

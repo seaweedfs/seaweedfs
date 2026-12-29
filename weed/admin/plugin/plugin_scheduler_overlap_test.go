@@ -264,3 +264,59 @@ func runTwoJobs(t *testing.T, p *Plugin, ctx context.Context, jobType string) <-
 	}()
 	return done
 }
+
+// A job that a full worker sent back, or that failed and is retried, says "failed" while
+// its dispatch still runs it, so its work must not be proposed again until that ends.
+func TestJobsThatRunAgainAreNotRepeated(t *testing.T) {
+	const jobType = "vacuum"
+	for _, tc := range []struct{ name, message string }{
+		{"sent back by a full worker", "executor is at capacity"},
+		{"failed and is retried", "disk error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := New(Options{})
+			require.NoError(t, err)
+			defer p.Shutdown()
+			p.registry.UpsertFromHello(&plugin_pb.WorkerHello{WorkerId: "worker-a", Capabilities: []*plugin_pb.JobTypeCapability{{
+				JobType: jobType, CanExecute: true, MaxExecutionConcurrency: 1,
+			}}})
+			session := &streamSession{workerID: "worker-a", outgoing: make(chan *plugin_pb.AdminToWorkerMessage, 1), done: make(chan struct{})}
+			p.putSession(session)
+
+			proposals := []*plugin_pb.JobProposal{{ProposalId: "work", JobType: jobType, DedupeKey: "work"}}
+			policy := overlapPolicy
+			policy.RetryLimit, policy.RetryBackoff, policy.ExecutorReserveBackoff = 1, time.Hour, time.Hour
+			ctx, endWindow := context.WithCancel(context.Background())
+			defer endWindow()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				p.dispatchScheduledProposals(ctx, jobType, proposals, &plugin_pb.ClusterContext{}, policy)
+			}()
+
+			var request *plugin_pb.AdminToWorkerMessage
+			select {
+			case request = <-session.outgoing:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for the job")
+			}
+			p.handleWorkerMessage(session, &plugin_pb.WorkerToAdminMessage{Body: &plugin_pb.WorkerToAdminMessage_JobCompleted{
+				JobCompleted: &plugin_pb.JobCompleted{
+					RequestId: request.RequestId, JobId: request.GetExecuteJobRequest().Job.JobId, JobType: jobType, ErrorMessage: tc.message,
+				},
+			}})
+			require.Len(t, p.ListTrackedJobs(jobType, StateFailed, 0), 1)
+
+			p.bringDetectionForward(jobType, 24*time.Hour)
+			require.Zero(t, p.clearWaitingJobQueue(jobType))
+			require.LessOrEqual(t, untilNextDetection(p, jobType), capacityGiveUpRedetectDelay)
+			left, _ := p.FilterProposalsWithActiveJobs(jobType, proposals)
+			require.Empty(t, left, "the work was proposed again")
+
+			endWindow()
+			await(t, "the dispatch", done)
+			left, _ = p.FilterProposalsWithActiveJobs(jobType, proposals)
+			require.Len(t, left, 1)
+		})
+	}
+}
