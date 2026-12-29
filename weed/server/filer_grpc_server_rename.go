@@ -536,9 +536,10 @@ func (fs *FilerServer) deletedAnyway(ctx context.Context, p util.FullPath) bool 
 }
 
 // writtenAnyway reports whether a write that returned an error has left entry in
-// a store without transactions, and whether writing it once more succeeded: the
-// first one may have stopped between the entry and the directory listing.
-func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, oldPath util.FullPath) (stored, complete bool) {
+// a store without transactions, and whether it could be completed: the first one
+// may have stopped between the entry and the directory listing, or before the
+// parent directories were made. Those made now are added to createdParents.
+func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, oldPath util.FullPath, createdParents *[]*filer.Entry) (stored, complete bool) {
 	if fs.filer.HasTransaction(ctx) || entry.CommitTsNs == 0 {
 		return false, false
 	}
@@ -547,7 +548,11 @@ func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, ol
 	if err != nil || current.CommitTsNs != entry.CommitTsNs {
 		return false, false
 	}
-	if err = fs.filer.Store.InsertEntry(ctx, entry); err != nil {
+	err = fs.filer.Store.InsertEntry(ctx, entry)
+	if err == nil {
+		err = fs.filer.EnsureParentDirectories(filer.WithCreatedParents(ctx, createdParents), entry, false)
+	}
+	if err != nil {
 		glog.ErrorfCtx(ctx, "%s is stored, and %s is kept: %v", entry.FullPath, oldPath, err)
 	}
 	return true, err == nil
@@ -1180,7 +1185,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		writeErr = createErr
 	}
 	if writeErr != nil {
-		stored, complete := fs.writtenAnyway(ctx, newEntry, oldPath)
+		var createdParents []*filer.Entry
+		stored, complete := fs.writtenAnyway(ctx, newEntry, oldPath, &createdParents)
+		for _, parent := range createdParents {
+			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent})
+		}
 		if !stored {
 			return writeErr
 		}

@@ -254,6 +254,34 @@ func TestRenameThatTheStoreFailsTellsFollowersWhatMoved(t *testing.T) {
 	}
 }
 
+// A rename into a directory that is not there stores the file before it makes
+// the directory. When that fails, the old name goes only once the new one has
+// its directory.
+func TestFailedRenameMakesTheDirectoryOfTheNewName(t *testing.T) {
+	// the writes are the file, then its directory
+	for _, down := range []bool{false, true} {
+		t.Run(fmt.Sprintf("down %v", down), func(t *testing.T) {
+			store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: 2, down: down}
+			checkFollowers(t, store, []*filer.Entry{newFileEntry("/d/a", 10)}, func(fs *FilerServer) error {
+				_, err := fs.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/d", OldName: "a", NewDirectory: "/d/n", NewName: "b"})
+				if err == nil {
+					t.Fatal("the rename did not notice that the directory failed")
+				}
+				return err
+			})
+			if store.entries["/d/n/b"] == nil {
+				t.Fatalf("the file is not stored: %v", slices.Sorted(maps.Keys(store.entries)))
+			}
+			if _, kept := store.entries["/d/a"]; kept != down {
+				t.Errorf("old name kept: %v", kept)
+			}
+			if _, made := store.entries["/d/n"]; made == down {
+				t.Errorf("directory made: %v", made)
+			}
+		})
+	}
+}
+
 // takenNameStore deletes an entry, but its answer is lost, and another client
 // has stored next at the name by then.
 type takenNameStore struct {
