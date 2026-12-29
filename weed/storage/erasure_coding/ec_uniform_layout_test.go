@@ -2,6 +2,7 @@ package erasure_coding
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -61,7 +62,7 @@ func encodeLayoutFixture(t *testing.T, baseFileName string, datSize int64, large
 	if err := os.WriteFile(baseFileName+".dat", data, 0o644); err != nil {
 		t.Fatalf("write .dat: %v", err)
 	}
-	if _, err := generateEcFiles(baseFileName, 256*1024, large, small, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), baseFileName, 256*1024, large, small, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 	return data
