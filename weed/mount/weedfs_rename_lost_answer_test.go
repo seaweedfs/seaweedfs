@@ -192,6 +192,17 @@ func lostRenameFile(name string, inode uint64) *filer_pb.Entry {
 	}
 }
 
+func lostRenameDir(name string, inode uint64) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name:        name,
+		IsDirectory: true,
+		Attributes: &filer_pb.FuseAttributes{
+			FileMode: uint32(os.ModeDir | 0o755), Uid: 123, Gid: 456,
+			Mtime: 100, Ctime: 100, Crtime: 100, Inode: inode,
+		},
+	}
+}
+
 // newLostRenameWFS serves the mount root, which the mount has listed, from
 // the given filers. Each entry goes to the filers' store and to the mount's
 // local view, and each name is looked up as the kernel would have, so the
@@ -280,6 +291,156 @@ func TestRenameWhoseAnswerAFilerLostSucceedsOnTheNext(t *testing.T) {
 		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 0", stalled.renames.Load(), healthy.renames.Load())
 	}
 	checkMovedLocally(t, wfs, "tmp7h5so0d3", "mesh.glb", lostRenameInode)
+}
+
+// newLostDirRename is a mount that has /tmp, /tmp/a, /tmp/sub and /tmp/sub/b
+// listed and looked up, /tmp/sub/b open, and /tmp/sub/c looked up and forgotten.
+// The first filer moves /tmp and loses the answer.
+func newLostDirRename(t *testing.T, filers int) (*WFS, *lostRenameFiler, *FileHandle) {
+	t.Helper()
+	store := newLostRenameStore()
+	served := []*lostRenameFiler{{renameRaceFiler: store, moveLost: true}}
+	served[0].lose.Store(1)
+	for len(served) < filers {
+		served = append(served, &lostRenameFiler{renameRaceFiler: store})
+	}
+	wfs := newLostRenameWFS(t, store, served, lostRenameDir("tmp", lostRenameInode))
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	ctx := context.Background()
+	for _, below := range []struct {
+		dir   string
+		entry *filer_pb.Entry
+	}{
+		{"/tmp", lostRenameFile("a", lostRenameInode+1)},
+		{"/tmp", lostRenameDir("sub", lostRenameInode+2)},
+		{"/tmp/sub", lostRenameFile("b", lostRenameInode+3)},
+		{"/tmp/sub", lostRenameFile("c", lostRenameInode+4)},
+	} {
+		path := util.NewFullPath(below.dir, below.entry.Name)
+		store.entries[path] = proto.Clone(below.entry).(*filer_pb.Entry)
+		if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry(below.dir, below.entry), 0); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+		wfs.inodeToPath.Lookup(path, below.entry.Attributes.Crtime, below.entry.IsDirectory, false, below.entry.Attributes.Inode, true)
+	}
+	wfs.inodeToPath.MarkChildrenCached("/tmp")
+	wfs.inodeToPath.MarkChildrenCached("/tmp/sub")
+	wfs.inodeToPath.Forget(lostRenameInode+4, 1, nil, nil)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, lostRenameInode+3, lostRenameFile("b", lostRenameInode+3), 0, 0)
+	return wfs, served[0], fh
+}
+
+// A directory goes with all that is below it, its old name last. Found at the
+// new name after a lost answer, it has moved, and what the mount has below it
+// moves along as with the rename's own events: the paths of its inodes, also of
+// forgotten ones, and the handles open there. The listings are made again.
+func TestDirectoryRenameWhoseAnswerWasLostSucceeds(t *testing.T) {
+	for name, filers := range map[string]int{"on the mux": 1, "on the first of two filers": 2} {
+		t.Run(name, func(t *testing.T) {
+			wfs, _, fh := newLostDirRename(t, filers)
+			if filers == 1 {
+				wfs.streamMutate = newStreamMutateMux(wfs)
+				t.Cleanup(wfs.streamMutate.Close)
+			}
+
+			if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+				t.Fatalf("rename = %v, want OK: the first attempt moved the directory", code)
+			}
+			checkMovedLocally(t, wfs, "tmp", "final", lostRenameInode)
+			for path, want := range map[util.FullPath]uint64{"/a": lostRenameInode + 1, "/sub": lostRenameInode + 2, "/sub/b": lostRenameInode + 3} {
+				if got, _ := wfs.inodeToPath.GetInode("/final" + path); got != want {
+					t.Errorf("inode of /final%s = %d, want %d", path, got, want)
+				}
+				if got, ok := wfs.inodeToPath.GetInode("/tmp" + path); ok {
+					t.Errorf("/tmp%s still maps to the inode %d", path, got)
+				}
+			}
+			if path, _ := wfs.inodeToPath.GetForgottenPath(lostRenameInode + 4); path != "/final/sub/c" {
+				t.Errorf("forgotten path = %q, want /final/sub/c", path)
+			}
+			if got := fh.FullPath(); got != "/final/sub/b" {
+				t.Errorf("the open file's path = %q, want /final/sub/b", got)
+			}
+
+			// The listings of the old names are gone, and the new ones are
+			// asked for: they find what the filer has.
+			for _, dir := range []util.FullPath{"/final", "/final/sub"} {
+				if wfs.inodeToPath.IsChildrenCached(dir) {
+					t.Errorf("%s counts as listed", dir)
+				}
+			}
+			if err := wfs.applyLocalMetadataEvent(context.Background(), metadataDeleteEvent("/", "none", false)); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []util.FullPath{"/tmp/a", "/tmp/sub", "/tmp/sub/b"} {
+				if entry, _, err := wfs.metaCache.FindEntry(context.Background(), path); err == nil && entry != nil {
+					t.Errorf("the local view still holds %s", path)
+				}
+			}
+			var out fuse.EntryOut
+			if code := wfs.Lookup(make(chan struct{}), &fuse.InHeader{NodeId: lostRenameInode + 2}, "b", &out); code != fuse.OK || out.NodeId != lostRenameInode+3 {
+				t.Errorf("lookup of b in the moved directory = %v, inode %d, want OK and %d", code, out.NodeId, lostRenameInode+3)
+			}
+		})
+	}
+}
+
+// An open file below the directory follows the move at the stamp the filer gave
+// it, not at the directory's, which is earlier: another client's rename that the
+// mount followed in between does not keep it at the old name.
+func TestDirectoryRenameReplayStampsTheFilesOpenBelow(t *testing.T) {
+	wfs, filer, fh := newLostDirRename(t, 2)
+	fh.followedRename = followedRename{to: "/tmp/sub/b", tsNs: 5500}
+	filer.onLost = func() {
+		filer.mu.Lock()
+		defer filer.mu.Unlock()
+		filer.entries["/final"].CommitTsNs = 5000
+		filer.entries["/final/sub/b"].CommitTsNs = 6000
+	}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if got := fh.renamedTsNs.Load(); got != 6000 {
+		t.Errorf("the open file counts as renamed at %d, want 6000", got)
+	}
+	if got := fh.lastKnownPath(); got != "/final/sub/b" {
+		t.Errorf("the open file's path = %q, want /final/sub/b", got)
+	}
+}
+
+// Another client takes an open file out of the directory before it moves, and
+// the mount hears of it after. The file stays at its old name until then, for
+// the event to find it, whatever has its name in the moved directory.
+func TestDirectoryRenameReplayLeavesAFileTakenOutBefore(t *testing.T) {
+	for name, another := range map[string]bool{"nothing has its name": false, "another file has its name": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs, served, fh := newLostDirRename(t, 2)
+			taken := lostRenameFile("b2", lostRenameInode+3)
+			var once sync.Once
+			served.beforeRename = func() {
+				once.Do(func() {
+					served.mu.Lock()
+					defer served.mu.Unlock()
+					delete(served.entries, "/tmp/sub/b")
+					served.entries["/b2"] = proto.Clone(taken).(*filer_pb.Entry)
+					if another {
+						served.entries["/tmp/sub/b"] = lostRenameFile("b", lostRenameInode+9)
+					}
+				})
+			}
+			if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+				t.Fatalf("rename = %v, want OK", code)
+			}
+			if got := fh.FullPath(); got != "/tmp/sub/b" {
+				t.Errorf("before the event the open file's path = %q, want /tmp/sub/b", got)
+			}
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp/sub/b", RenamedTo: "/b2", TsNs: 4000, MutationTsNs: 4000,
+				Inode: lostRenameInode + 3, Crtime: taken.Attributes.Crtime, Signatures: []int32{77}})
+			if got := fh.FullPath(); got != "/b2" {
+				t.Errorf("after the event the open file's path = %q, want /b2", got)
+			}
+		})
+	}
 }
 
 // roundRobinProxy forwards each new connection to the next backend in turn,
@@ -783,14 +944,18 @@ func TestRenameWhoseAnswerWasLostKeepsTheFailureWithoutProof(t *testing.T) {
 		moveLost: true,
 		source:   lostRenameFile("tmp", 0),
 	}, {
-		// A directory's children moved with it; one lookup cannot replay
-		// their events, so a directory keeps the failure.
-		name:     "directory",
+		name:     "inodeless directory",
 		moveLost: true,
-		source: &filer_pb.Entry{
-			Name:        "tmp",
-			IsDirectory: true,
-			Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0o755 | 1<<31), Uid: 123, Gid: 456, Crtime: 100, Inode: lostRenameInode},
+		source:   lostRenameDir("tmp", 0),
+	}, {
+		// Another client made a directory of its own at the destination.
+		name:   "another directory at the destination",
+		source: lostRenameDir("tmp", lostRenameInode),
+		onLost: func(store *renameRaceFiler) {
+			store.mu.Lock()
+			delete(store.entries, "/tmp")
+			store.entries["/final"] = lostRenameDir("final", lostRenameInode+1)
+			store.mu.Unlock()
 		},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {

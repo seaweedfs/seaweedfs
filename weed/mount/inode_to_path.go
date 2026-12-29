@@ -1136,6 +1136,27 @@ func (i *InodeToPath) MoveForgotten(sourcePath, targetPath util.FullPath, fileIn
 	return true
 }
 
+// Below returns the paths the table has below dir with their inodes, those of
+// forgotten inodes too, and which of them are directories.
+func (i *InodeToPath) Below(dir util.FullPath) (inodes map[util.FullPath]uint64, dirs []util.FullPath) {
+	i.RLock()
+	defer i.RUnlock()
+	inodes = make(map[util.FullPath]uint64)
+	for _, paths := range []map[util.FullPath]uint64{i.forgottenInodes, i.path2inode} {
+		for path, inode := range paths {
+			if path.IsUnder(dir) {
+				inodes[path] = inode
+			}
+		}
+	}
+	for path := range i.dirPaths {
+		if path.IsUnder(dir) {
+			dirs = append(dirs, path)
+		}
+	}
+	return inodes, dirs
+}
+
 // dropMovedOver drops the name a rename moved over, returning its inode, 0 if
 // the table did not map it. Requires the table lock.
 func (i *InodeToPath) dropMovedOver(targetPath util.FullPath) uint64 {
