@@ -981,8 +981,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	*/
 
 	var maybeReplicateMetadataChange func(*filer_pb.SubscribeMetadataResponse, int64, handOnFunc) error
-	var saveIdleOffset func()
-	lastPersistTime := time.Now()
+	var saveOffset func()
+	lastReportTime := time.Now()
 	lastTsNs := startFrom
 	// replayFloorTsNs is the earliest event this session gave up replaying.
 	// The persisted offset and the reconnect resume point must stay behind
@@ -1059,7 +1059,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		savedTsNs := lastTsNs
 		defer func() {
 			saveTsNs := persistableTsNs(lastTsNs)
-			if saveTsNs != savedTsNs && lastTsNs != lastPersistTime.UnixNano() {
+			if saveTsNs != savedTsNs {
 				if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err == nil {
 					glog.V(0).Infof("last sync time with %s at %v (%d)", peer, time.Unix(0, saveTsNs), saveTsNs)
 				} else {
@@ -1067,19 +1067,18 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				}
 			}
 		}()
-		var idleSaveFailedAt time.Time
-		saveIdleOffset = func() {
+		var saveFailedAt time.Time
+		saveOffset = func() {
 			saveTsNs := persistableTsNs(lastTsNs)
-			if saveTsNs == savedTsNs || time.Since(idleSaveFailedAt) < time.Second {
+			if saveTsNs == savedTsNs || time.Since(saveFailedAt) < time.Second {
 				return
 			}
 			if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err != nil {
-				idleSaveFailedAt = time.Now()
+				saveFailedAt = time.Now()
 				glog.V(0).Infof("failed to update offset for %v: %v", peer, err)
 				return
 			}
 			savedTsNs = saveTsNs
-			lastPersistTime = time.Now()
 		}
 
 		glog.V(0).Infof("follow peer: %v, last %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
@@ -1100,7 +1099,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				return nil
 			}
 			counter++
-			if lastPersistTime.Add(time.Minute).Before(time.Now()) {
+			if lastReportTime.Add(time.Minute).Before(time.Now()) {
 				if err := ma.updateOffset(f, peer, peerSignature, persistableTsNs(peerTsNs)); err == nil {
 					savedTsNs = persistableTsNs(peerTsNs)
 					if peerTsNs < time.Now().Add(-2*time.Minute).UnixNano() {
@@ -1109,7 +1108,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 						synced = true
 						glog.V(0).Infof("synced with %s", peer)
 					}
-					lastPersistTime = time.Now()
+					lastReportTime = time.Now()
 					counter = 0
 				} else {
 					glog.V(0).Infof("failed to update offset for %v: %v", peer, err)
@@ -1285,16 +1284,18 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// Idle heartbeat: a delivery claim. It advances the watermark and
 			// the re-add resume point (see peerResumeStartFrom) but not
 			// lastTsNs, so this loop's own reconnect still resumes from the
-			// last real event, whose position is saved now.
+			// last real event.
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
 				clock.claim(resp.TsNs, time.Now())
-				if saveIdleOffset != nil {
-					saveIdleOffset()
-				}
 			}
 			if resp.FlushedTsNs > 0 {
 				ma.advancePeerFlushWatermark(peer, resp.FlushedTsNs)
+			}
+			// What was applied past the saved position is applied again after a
+			// crash, and brings back the names deleted since.
+			if saveOffset != nil {
+				saveOffset()
 			}
 		}
 	})
