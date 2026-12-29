@@ -17116,7 +17116,7 @@ mod tests {
             assert!((&mut hanging).await.unwrap_err().is_cancelled());
         }
         // the disk answers from here on
-        drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+        drop(release_ecj_fifo(pipe.to_str().unwrap()));
         if !given_up {
             hanging.await.unwrap().unwrap();
         }

@@ -7050,24 +7050,17 @@ impl Volume {
         self.status_snapshot().disk_footprint
     }
 
-    /// `collect_status`, but `None` for a volume that a write holds and that no
-    /// status read has seen yet, which that one would wait for.
-    pub fn status_if_known(&self) -> Option<VolumeStatus> {
-        // another status read may wait for the write
-        let state = match self.status_state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return None,
-            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
-        };
-        if let Some(pinned) = state.commit {
-            return Some(pinned.status);
-        }
+    /// The size of the .dat for a caller that must not wait for a write: while one
+    /// holds the volume, the size that the last status read has seen, and `None`
+    /// before the first.
+    pub fn dat_file_size_if_known(&self) -> Option<u64> {
         match self.io.try_read() {
-            Ok(io) => {
-                drop(state);
-                Some(self.read_status_snapshot(io).status)
+            Ok(io) => Some(self.current_dat_file_size_io(&io).unwrap_or(0)),
+            Err(TryLockError::WouldBlock) => {
+                // another status read can wait for the write with this lock
+                let state = self.status_state.try_lock().ok()?;
+                Some(state.commit.or(state.known)?.status.dat_file_size)
             }
-            Err(TryLockError::WouldBlock) => state.known.map(|known| known.status),
             Err(TryLockError::Poisoned(e)) => panic!("{e}"),
         }
     }
@@ -8979,11 +8972,11 @@ mod tests {
         }
         // before the first status read there is nothing to report
         let io = v.io_write_for_test();
-        assert!(v.status_if_known().is_none());
+        assert!(v.dat_file_size_if_known().is_none());
         drop(io);
         let before = (v.collect_status(), v.disk_footprint());
         assert_eq!(before.0.file_count, 3);
-        assert_eq!(v.status_if_known(), Some(before.0));
+        assert_eq!(v.dat_file_size_if_known(), Some(before.0.dat_file_size));
 
         // A write in progress: the locks a write holds while it appends.
         let sync_guard = v.sync_lock_for_test();
@@ -8995,7 +8988,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the status read waited for the write in progress");
         assert_eq!(during, before, "not the volume as last read");
-        assert_eq!(v.status_if_known(), Some(before.0));
+        assert_eq!(v.dat_file_size_if_known(), Some(before.0.dat_file_size));
         drop(io);
         drop(lease);
         drop(sync_guard);

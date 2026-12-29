@@ -1099,8 +1099,8 @@ impl DiskLocation {
             // the size without waiting for a write, whose disk may hang
             .filter(|v| {
                 volume_size_limit == 0
-                    || v.status_if_known()
-                        .is_none_or(|status| status.dat_file_size < volume_size_limit)
+                    || v.dat_file_size_if_known()
+                        .is_none_or(|size| size < volume_size_limit)
             })
             .count()
     }
