@@ -152,7 +152,11 @@ func saveMetaFile(name string, write func(io.Writer) error) error {
 func writeMetaOutput(name string, f io.Writer, write func(io.Writer) error) error {
 	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gzip") {
 		gw := gzip.NewWriter(f)
-		return errors.Join(write(gw), gw.Close())
+		// Close would end a failed export as a valid archive.
+		if err := write(gw); err != nil {
+			return err
+		}
+		return gw.Close()
 	}
 	return write(f)
 }

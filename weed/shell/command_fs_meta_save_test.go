@@ -384,6 +384,13 @@ func TestFsMetaSavePreservesBackupOnFailure(t *testing.T) {
 	require.Len(t, files, 1)
 }
 
+func TestFsMetaSaveFailedExportIsNotAValidGzip(t *testing.T) {
+	failure := errors.New("traversal failed")
+	var out bytes.Buffer
+	require.ErrorIs(t, writeMetaOutput("copy.meta.gz", &out, func(io.Writer) error { return failure }), failure)
+	require.Empty(t, out.Bytes())
+}
+
 func TestFsMetaSaveReplacesGzipBackup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "copy.meta.gz")
 	require.NoError(t, os.WriteFile(path, []byte("previous"), 0644))
