@@ -47,6 +47,10 @@ type FileHandle struct {
 	// file or a fallocate that grew it reached the handle; its flushes never
 	// publish through AppendToEntry again.
 	nonAppendWrite bool
+	// interruptedCopy: the copy into the file that a signal ended while the
+	// filer made it. The filer may store it all the same, until a flush gives
+	// the file content. The mount makes the copies itself until then.
+	interruptedCopy *interruptedCopy
 	// appendUnsettled: an append went out and the entry after it could not be
 	// read; until one is adopted, no flush appends the handle's chunks again.
 	appendUnsettled bool

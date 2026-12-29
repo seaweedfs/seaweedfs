@@ -797,8 +797,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	defer wfs.lookupAnswers.change(util.NewFullPath(request.Directory, request.Entry.Name))()
 	base := fh.baseEntry.Load()
 	guard := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+	var expected *filer_pb.Entry
 	if base != nil {
-		expected := proto.Clone(base).(*filer_pb.Entry)
+		expected = proto.Clone(base).(*filer_pb.Entry)
 		wfs.mapPbIdFromLocalToFiler(expected)
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
@@ -843,6 +844,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// attempt's deadline dropped it: the walk then sends again, or ends
 		// without the verdict.
 		mayStore = mayStore || sends > 1 || sends == 1 && err != nil && !filer_pb.IsFilerVerdict(err)
+		if err == nil && filer.FileSize(request.Entry) > 0 {
+			fh.interruptedCopy = nil // the filer copies into an empty file only
+		}
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
@@ -867,6 +871,14 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		stored, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
 		if stored == nil {
 			return resp, nil, err
+		}
+		if fh.storedInterruptedCopy(expected, stored) {
+			// The program was told that nothing is copied, and what it did then
+			// is in the handle: no peer's change, publish over it.
+			glog.V(0).Infof("content flush %s/%s: the filer stored a copy that a signal had ended; publishing over it", request.Directory, request.Entry.Name)
+			publication.refused = false
+			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+			continue
 		}
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A
