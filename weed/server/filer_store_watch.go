@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -21,6 +22,10 @@ var (
 	storeSilenceLimit = 10 * time.Second
 )
 
+// storeCheckPath is what the checks read, there or not. It is not the root, which
+// a filer answers for without its store.
+const storeCheckPath = util.FullPath(filer.TopicsDir)
+
 // watchStore keeps this filer out of the lock ring while its store does not
 // answer. The ring sends it the writes to its share of the paths, and they fail
 // here, while the other filers could make them: one that is cut off from the
@@ -31,7 +36,7 @@ var (
 // under way here when it is cut off can still get through after a write of the
 // next owner, and undo it. So can one to a store that this filer has for itself.
 func (fs *FilerServer) watchStore(ctx context.Context) {
-	if !fs.filer.DefaultStoreHolds("/") || !fs.filer.RefusesConflictingCommits(ctx, util.FullPath(fs.filer.DirBucketsPath)) {
+	if !fs.filer.DefaultStoreHolds("/") || !fs.filer.RefusesConflictingCommits(ctx, storeCheckPath) {
 		return
 	}
 	ticker := time.NewTicker(storeCheckInterval)
@@ -69,7 +74,7 @@ func (fs *FilerServer) storeAnswers(ctx context.Context) bool {
 	defer cancel()
 	answer := make(chan error, 1)
 	go func() { // not every store gives up a read when ctx ends
-		_, err := fs.filer.Store.FindEntry(ctx, util.FullPath(fs.filer.DirBucketsPath))
+		_, err := fs.filer.Store.FindEntry(ctx, storeCheckPath)
 		answer <- err
 	}()
 	select {
@@ -99,7 +104,7 @@ func (fs *FilerServer) othersMayTakeOver(ctx context.Context) bool {
 	return slices.ContainsFunc(others, func(other pb.ServerAddress) bool {
 		ctx, cancel := context.WithTimeout(ctx, storeCheckInterval)
 		defer cancel()
-		dir, name := util.FullPath(fs.filer.DirBucketsPath).DirAndName()
+		dir, name := storeCheckPath.DirAndName()
 		err := pb.WithFilerClient(false, 0, other, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			_, err := filer_pb.LookupEntry(fs.peerContext(ctx), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 			return err

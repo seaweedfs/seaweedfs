@@ -83,7 +83,7 @@ func newWatchedFilers(t *testing.T, lastWins bool, other filer.FilerStore, ownSt
 			store.AddPathSpecificStore("/other", "other", other)
 		}
 		fs.filer.Store = store
-		fs.filer.DirBucketsPath = "/buckets"
+		fs.filer.DirBucketsPath = "/" // a filer answers a lookup of it without its store
 		made++
 	})
 	for _, fs := range []*FilerServer{c.fsA, c.fsB} {
