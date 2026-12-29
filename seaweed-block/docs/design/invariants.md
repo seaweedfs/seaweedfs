@@ -497,7 +497,7 @@ stateDiagram-v2
   [*] --> Refused: valid frozen request; frozen_detach_unsupported; no provider call
   Admit --> Refused: budget refused, closed, fenced, detached, base install, or lineage or lease invalid
   Admit --> PlainStop: plain detach and idle frontend lock acquired
-  PlainStop --> Quiesce: idle frontend closed; caller-bounded offline seal
+  PlainStop --> Quiesce: idle frontend closed#59; caller-bounded offline seal
   PlainStop --> RemoteProof: repeat plain seal, including after restart
   Settled --> RemoteProof: plain seal result needs a fresh filer read
   RemoteProof --> SealedReply: exact detached proof and unchanged authority
