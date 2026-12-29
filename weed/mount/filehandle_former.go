@@ -21,6 +21,10 @@ const formerLife = 5 * time.Second
 // program that asked for it has to get to run first.
 const attrReplyTime = 20 * time.Millisecond
 
+// kernelSizeUnsure is the kernelSize of a handle after an attribute reply that
+// failed: the kernel goes by the size in that one or by the size before.
+const kernelSizeUnsure = -1
+
 var errFormerGone = errors.New("the file was replaced by a shorter one, and what it held is gone")
 
 // formerContent is what a handle served until another client made its file
@@ -86,7 +90,7 @@ func (fh *FileHandle) servedSize() int64 {
 // kernelEnd returns the size the kernel goes by, or assumed when the attribute
 // replies do not tell.
 func (fh *FileHandle) kernelEnd(assumed int64) int64 {
-	if told := fh.kernelSize.Load(); told != 0 {
+	if told := fh.kernelSize.Load(); told > 0 {
 		return told - 1
 	}
 	return assumed
@@ -126,8 +130,10 @@ func (fh *FileHandle) readFormer(ctx context.Context, buff []byte, offset, n int
 	if former == nil {
 		return n, nil
 	}
-	size, end := int64(len(buff)), fh.servedSize()
-	untold := fh.kernelEnd(former.size) > end
+	size, end, told := int64(len(buff)), fh.servedSize(), fh.kernelSize.Load()
+	// A kernel that may know the end is not untold: it would take bytes of the
+	// longer file for the end of this one.
+	untold := told-1 > end || told == 0 && former.size > end
 	if (!untold || former.late.Load()) && !former.pastEnd(offset, size, end) {
 		fh.awaitKernelSize()
 		return n, nil
@@ -138,7 +144,7 @@ func (fh *FileHandle) readFormer(ctx context.Context, buff []byte, offset, n int
 	}
 	if size > int64(os.Getpagesize()) {
 		former.refused.Store(true)
-	} else if !untold && !former.refused.Load() {
+	} else if !untold && told != kernelSizeUnsure && !former.refused.Load() {
 		return 0, nil // a program trying what is past the end
 	}
 	return 0, err

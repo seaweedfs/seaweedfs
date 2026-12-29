@@ -205,6 +205,26 @@ func TestReadOfAFileMadeShorterAfterAFailedTruncate(t *testing.T) {
 	f.read("past the end", 131072, 131072, 0, bytes.Repeat([]byte{'a'}, 131072), fuse.OK)
 }
 
+// An attribute reply that fails leaves it open whether the kernel knows the new
+// size. If it does, bytes of the longer file would end up in this one, so that
+// answers only the reads which such a kernel does not send.
+func TestReadOfAFileMadeShorterAfterAFailedAttrReply(t *testing.T) {
+	const page, was, is = 4096, 300000, 100000
+	a, b := bytes.Repeat([]byte{'a'}, was), bytes.Repeat([]byte{'b'}, is)
+	f := newFormerTest(t, 'a', was)
+	f.replace('b', is)
+	f.getAttr()
+	f.wfs.distrustKernelAttr(f.inode)
+	f.read("the page of the end", is/page*page, page, 0, b[:is%page], fuse.OK)
+	f.read("up to the page of the end", 65536, 102400-65536, 0, b[:is-65536], fuse.OK)
+	f.read("across the end", 65536, 131072, 0, a[:131072], fuse.OK)
+	f.read("a page past the end", 131072, page, 0, a[:page], fuse.OK)
+	f.former().giveUp()
+	f.read("a page past the end, with the former file gone", 131072, page, 0, nil, fuse.Status(syscall.ESTALE))
+	f.getAttr()
+	f.read("the same once the kernel knows", 131072, page, 0, nil, fuse.OK)
+}
+
 // The kernel can be more than one change behind: a read for a file longer than
 // the former one is not answered short either.
 func TestFormerContentOfSeveralChanges(t *testing.T) {
