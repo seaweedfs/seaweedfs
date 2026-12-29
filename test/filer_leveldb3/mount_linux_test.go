@@ -173,8 +173,8 @@ func TestMountJobs(t *testing.T) {
 				t.Run(way, func(t *testing.T) {
 					dir := m.dir
 					if way != "direct" {
-						withoutDelegations(t)
 						dir = m.overNFS(t, way)
+						withoutDelegations(t)
 					}
 					work := filepath.Join(dir, "work"+way)
 					require.NoError(t, os.Mkdir(work, 0o755))
@@ -193,8 +193,8 @@ func TestMountJobsAsFilersGo(t *testing.T) {
 			m := c.mount("mount", "/buckets/one")
 			dir := m.dir
 			if way != "direct" {
-				withoutDelegations(t)
 				dir = m.overNFS(t, way)
+				withoutDelegations(t)
 			}
 			done := make(chan struct{})
 			going := make(chan struct{})
