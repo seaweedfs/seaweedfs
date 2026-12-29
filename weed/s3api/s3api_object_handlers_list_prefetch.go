@@ -29,11 +29,11 @@ const (
 // it reads the first window of each directory the walk will enter, nearest first in
 // walk order ("<path>/" byte order), and hands the window over when the walk gets there.
 // A directory the walk has passed is dropped. The windows held or in flight are capped
-// at ahead, which starts at the worker count and doubles up to maxAhead while the walk
-// keeps finding directories that end inside their first window; a larger directory
-// keeps the walk busy on its own, and the cap falls back so a page ending inside it
-// leaves few windows unread. A window also ends at listPrefetchBytes of entries, and
-// the walk reads the rest of that directory itself.
+// at ahead, which starts at one and doubles up to maxAhead while the walk keeps finding
+// directories that end inside their first window; a larger directory keeps the walk busy
+// on its own, and the cap falls back to one so a page ending inside it leaves hardly any
+// window unread. A window also ends at listPrefetchBytes of entries, and the walk reads
+// the rest of that directory itself.
 type listPrefetcher struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -74,7 +74,7 @@ func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.workers = min(listPrefetchWorkers, p.maxAhead)
-	p.ahead = p.workers
+	p.ahead = 1
 	p.wake = sync.NewCond(&p.mu)
 	p.streamed = sync.NewCond(&p.mu)
 	return p
@@ -177,7 +177,7 @@ func (p *listPrefetcher) take(request *filer_pb.ListEntriesRequest) (entries []*
 	}
 	p.mu.Lock()
 	if w.more {
-		p.ahead = p.workers
+		p.ahead = 1
 	} else {
 		p.ahead = min(p.ahead*2, p.maxAhead)
 		p.wake.Broadcast()
