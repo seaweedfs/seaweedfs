@@ -66,19 +66,14 @@ func validateDeleteObjectIdentifier(object ObjectIdentifier) s3err.ErrorCode {
 	return s3err.ErrNone
 }
 
-// isMissingDeleteConditionTarget normalizes missing-target detection for conditional deletes.
-// Prefer errors.Is(err, filer_pb.ErrNotFound) and errors.Is(err, ErrDeleteMarker); keep the
-// string-based fallback only as a defensive bridge for filer paths that still return plain text.
+// isMissingDeleteConditionTarget reports whether a conditional delete found no
+// current object. The error text can hold the object key, so it is not searched
+// for "not found".
 func isMissingDeleteConditionTarget(err error) bool {
-	if err == nil {
+	if errors.Is(err, errInvalidVersionID) {
 		return false
 	}
-	if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrDeleteMarker) {
-		return true
-	}
-
-	lowerErr := strings.ToLower(err.Error())
-	return strings.Contains(lowerErr, "not found")
+	return isObjectEntryMiss(err) || errors.Is(err, ErrDeleteMarker)
 }
 
 func (s3a *S3ApiServer) resolveDeleteConditionalEntry(bucket, object, versionId, versioningState string) (*filer_pb.Entry, error) {

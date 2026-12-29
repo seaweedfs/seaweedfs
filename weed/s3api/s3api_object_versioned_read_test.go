@@ -17,6 +17,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 const (
@@ -145,12 +146,13 @@ func TestVersionedReadAnswers(t *testing.T) {
 type failingOnceFiler struct {
 	*healPointerFiler
 	failPath string
+	failCode codes.Code
 }
 
 func (f *failingOnceFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if f.failPath == path.Join(req.Directory, req.Name) {
 		f.failPath = ""
-		return nil, status.Error(codes.DeadlineExceeded, "region unavailable")
+		return nil, status.Error(f.failCode, "region unavailable")
 	}
 	return f.healPointerFiler.LookupDirectoryEntry(ctx, req)
 }
@@ -164,22 +166,25 @@ func TestFailedNullVersionLookupKeepsItCurrent(t *testing.T) {
 		"no other version": {},
 	} {
 		for _, tc := range []struct {
-			method  string
-			headers map[string]string
+			method   string
+			headers  map[string]string
+			failCode codes.Code
 		}{
-			{http.MethodGet, nil},
-			{http.MethodGet, map[string]string{s3_constants.IfMatch: "*"}},
-			{http.MethodHead, nil},
-			{http.MethodHead, map[string]string{s3_constants.IfMatch: "*"}},
-			{"attributes", nil},
+			{http.MethodGet, nil, codes.DeadlineExceeded},
+			// gRPC answers Canceled when another request closed the shared connection.
+			{http.MethodGet, nil, codes.Canceled},
+			{http.MethodGet, map[string]string{s3_constants.IfMatch: "*"}, codes.DeadlineExceeded},
+			{http.MethodHead, nil, codes.DeadlineExceeded},
+			{http.MethodHead, map[string]string{s3_constants.IfMatch: "*"}, codes.DeadlineExceeded},
+			{"attributes", nil, codes.DeadlineExceeded},
 		} {
-			t.Run(name+"/"+tc.method+tc.headers[s3_constants.IfMatch], func(t *testing.T) {
+			t.Run(name+"/"+tc.method+tc.headers[s3_constants.IfMatch]+"/"+tc.failCode.String(), func(t *testing.T) {
 				entries := map[string]*filer_pb.Entry{
 					readVersionsDir: {Name: "o.versions", IsDirectory: true, Extended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}},
 					"/buckets/b/o":  versionedReadEntry("null", "null"),
 				}
 				maps.Copy(entries, versions)
-				f := &failingOnceFiler{healPointerFiler: &healPointerFiler{anonymousReadFiler: &anonymousReadFiler{entries: entries}}, failPath: "/buckets/b/o"}
+				f := &failingOnceFiler{healPointerFiler: &healPointerFiler{anonymousReadFiler: &anonymousReadFiler{entries: entries}}, failPath: "/buckets/b/o", failCode: tc.failCode}
 				s3a := newVersionedReadServer(t, s3_constants.VersioningSuspended, f)
 
 				w := serveVersionedRead(s3a, tc.method, "", tc.headers)
@@ -190,6 +195,40 @@ func TestFailedNullVersionLookupKeepsItCurrent(t *testing.T) {
 				w = serveVersionedRead(s3a, tc.method, "", tc.headers)
 				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 				assert.Equal(t, "null", w.Header().Get("x-amz-version-id"))
+				if tc.method == http.MethodGet {
+					assert.Equal(t, "null", w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// A conditional delete tells a missing object from a failed lookup, whatever the
+// object key says.
+func TestConditionalDeleteOfFailedLookup(t *testing.T) {
+	for _, key := range []string{"o", "not found.txt"} {
+		file, versionsDir := "/buckets/b/"+key, "/buckets/b/"+key+".versions"
+		current := versionedReadEntry("null", "null")
+		pointer := &filer_pb.Entry{Name: key + ".versions", IsDirectory: true, Extended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}}
+		for _, tc := range []struct {
+			name      string
+			entries   map[string]*filer_pb.Entry
+			failPath  string
+			versionId string
+			want      s3err.ErrorCode
+		}{
+			{"object is there", map[string]*filer_pb.Entry{file: current}, "", "", s3err.ErrNone},
+			{"object is missing", nil, "", "", s3err.ErrPreconditionFailed},
+			{"named version is missing", map[string]*filer_pb.Entry{file: current}, "", readOldVersion, s3err.ErrPreconditionFailed},
+			{"invalid version", nil, "", "not/valid", s3err.ErrInternalError},
+			{"null version lookup fails", map[string]*filer_pb.Entry{versionsDir: pointer, file: current}, file, "", s3err.ErrInternalError},
+			{"object lookup fails", map[string]*filer_pb.Entry{file: current}, file, "", s3err.ErrInternalError},
+		} {
+			t.Run(key+"/"+tc.name, func(t *testing.T) {
+				f := &failingOnceFiler{healPointerFiler: &healPointerFiler{anonymousReadFiler: &anonymousReadFiler{entries: tc.entries}}, failPath: tc.failPath, failCode: codes.PermissionDenied}
+				s3a := newVersionedReadServer(t, s3_constants.VersioningEnabled, f)
+				got := s3a.checkDeleteIfMatch("b", key, tc.versionId, s3_constants.VersioningEnabled, `"etag-null"`, s3err.ErrPreconditionFailed)
+				assert.Equal(t, tc.want, got)
 			})
 		}
 	}
