@@ -1149,6 +1149,7 @@ func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
 		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
 		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
+		b.GetUserName() != a.GetUserName() || !slices.Equal(b.GetGroupName(), a.GetGroupName()) ||
 		filer.FileSize(stored) != filer.FileSize(unfolded) {
 		return false
 	}
