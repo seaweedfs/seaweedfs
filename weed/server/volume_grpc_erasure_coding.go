@@ -387,9 +387,13 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	for _, location := range vs.store.Locations {
 		for _, shardId := range location.MountedEcShardIds(needle.VolumeId(req.VolumeId)) {
 			if location.IsUnavailable() {
-				// A failing disk is not touched. What was rebuilt on another
-				// one is served from there, the rest stays as it is.
-				if !slices.Contains(rebuiltShardIds, uint32(shardId)) {
+				// A failing disk is not touched. A shard with a file on a
+				// working one, from this rebuild or one that failed after
+				// writing it, is served from there, the rest stays as it is.
+				shardFile := baseFileName + erasure_coding.ToExt(int(shardId))
+				if !slices.ContainsFunc(vs.store.Locations, func(l *storage.DiskLocation) bool {
+					return !l.IsUnavailable() && util.FileExists(path.Join(l.Directory, shardFile))
+				}) {
 					continue
 				}
 			} else if _, rerr := location.ReopenEcShard(needle.VolumeId(req.VolumeId), shardId); rerr == nil {
