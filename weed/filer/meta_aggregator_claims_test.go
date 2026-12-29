@@ -85,43 +85,78 @@ func TestClaimEndsWhereACopiedPeerIs(t *testing.T) {
 func TestReplacedChangeIsNotHandedOn(t *testing.T) {
 	now := time.Now()
 	saved, theirs, ours := now.Add(-time.Hour).UnixNano(), now.Add(-time.Minute).UnixNano(), now.Add(-time.Second).UnixNano()
-	move := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: theirs, EventNotification: &filer_pb.EventNotification{
-		OldEntry: &filer_pb.Entry{Name: "ours"}, NewEntry: &filer_pb.Entry{Name: "other"}, NewParentPath: "/dir"}}
+	move := func(from, to string) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: theirs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from}, NewEntry: &filer_pb.Entry{Name: to}, NewParentPath: "/other"}}
+	}
 	for name, c := range map[string]struct {
 		event           *filer_pb.SubscribeMetadataResponse
 		claimed, logged int64
-		handedOn        bool
+		handedOn        []string
 	}{
-		"changed":                    {overwriteEvent("/dir", "ours", theirs, "theirs"), ours, 0, false},
-		"created":                    {createEvent("/dir", "ours", theirs), ours, 0, false},
-		"deleted":                    {deleteEvent("/dir", "ours", theirs), ours, 0, false},
-		"the log is past it":         {deleteEvent("/dir", "ours", theirs), 0, theirs, false},
-		"another file":               {createEvent("/dir", "other", theirs), ours, 0, true},
-		"moved to another name":      {move, ours, 0, true},
-		"changed after ours":         {overwriteEvent("/dir", "ours", ours+1, "theirs"), ours + 2, 0, true},
-		"its position is in order":   {overwriteEvent("/dir", "ours", theirs, "theirs"), theirs - 1, theirs - 1, true},
-		"a marker without any entry": {&filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: theirs, EventNotification: &filer_pb.EventNotification{}}, ours, 0, true},
+		"changed":                  {overwriteEvent("/dir", "ours", theirs, "theirs"), ours, 0, nil},
+		"created":                  {createEvent("/dir", "ours", theirs), ours, 0, nil},
+		"deleted":                  {deleteEvent("/dir", "ours", theirs), ours, 0, nil},
+		"the log is past it":       {deleteEvent("/dir", "ours", theirs), 0, theirs, nil},
+		"another file":             {createEvent("/dir", "file", theirs), ours, 0, []string{"/dir/file > /dir/file"}},
+		"moved away":               {move("ours", "file"), ours, 0, []string{"/other/file > /other/file"}},
+		"moved over ours":          {move("file", "ours"), ours, 0, []string{"/dir/file > "}},
+		"moved from ours to ours":  {move("ours", "ours"), ours, 0, nil},
+		"another file moved":       {move("file", "file"), ours, 0, []string{"/dir/file > /other/file"}},
+		"changed after ours":       {overwriteEvent("/dir", "ours", ours+1, "theirs"), ours + 2, 0, []string{"/dir/ours > /dir/ours"}},
+		"its position is in order": {overwriteEvent("/dir", "ours", theirs, "theirs"), theirs - 1, theirs - 1, []string{"/dir/ours > /dir/ours"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, _, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{c.event}}).follow(t, newStubFilerStore(), saved)
-			if err := f.Store.InsertEntry(context.Background(), &Entry{FullPath: util.NewFullPath("/dir", "ours"), Content: []byte("ours"), CommitTsNs: ours}); err != nil {
-				t.Fatalf("insert: %v", err)
+			for _, path := range []util.FullPath{"/dir/ours", "/other/ours"} {
+				if err := f.Store.InsertEntry(context.Background(), &Entry{FullPath: path, Content: []byte("ours"), CommitTsNs: ours}); err != nil {
+					t.Fatalf("insert: %v", err)
+				}
 			}
 			f.MetaAggregator.NoteFollowed(c.claimed)
 			f.MetaAggregator.MetaLogBuffer.LastTsNs.Store(c.logged)
 			if err := subscribe(make(chan struct{})); err == nil {
 				t.Fatal("the subscription did not end")
 			}
-			var got int
-			if err := f.MetaAggregator.EventsSince(1, func(*filer_pb.SubscribeMetadataResponse) { got++ }); err != nil {
+			var got []string
+			if err := f.MetaAggregator.EventsSince(1, func(event *filer_pb.SubscribeMetadataResponse) {
+				from, to := filer_pb.MetadataEventSourceFullPath(event), ""
+				if event.EventNotification.NewEntry != nil {
+					to = filer_pb.MetadataEventTargetFullPath(event)
+				}
+				got = append(got, from+" > "+to)
+				if at := eventMutationTsNs(event); at != c.event.TsNs {
+					t.Errorf("handed on with the time %d, want %d", at, c.event.TsNs)
+				}
+			}); err != nil {
 				t.Fatalf("read the events: %v", err)
 			}
-			if got != map[bool]int{true: 1}[c.handedOn] {
-				t.Fatalf("%d events handed on", got)
+			if !slices.Equal(got, c.handedOn) {
+				t.Fatalf("handed on %q, want %q", got, c.handedOn)
 			}
 			if entry, err := f.Store.FindEntry(context.Background(), "/dir/ours"); name != "changed after ours" && (err != nil || !slices.Equal(entry.Content, []byte("ours"))) {
 				t.Fatalf("the later change is gone from the store: %+v, %v", entry, err)
 			}
 		})
+	}
+}
+
+// A client starts to follow while an event of before that is on its way. Whether
+// the event lost against a newer change is asked for once its position is known.
+func TestLateChangeIsCheckedWhenItGetsItsPosition(t *testing.T) {
+	now := time.Now()
+	theirs, ours := now.Add(-time.Minute).UnixNano(), now.Add(-time.Second).UnixNano()
+	ma := newOrderTestAggregator(t)
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	event := deleteEvent("/dir", "ours", theirs)
+	if _, late, err := ma.placeCopiedEvent(event, nil, false); late || err != nil {
+		t.Fatalf("before the client: late %v, %v", late, err)
+	}
+	ma.NoteFollowed(ours)
+	if _, late, err := ma.placeCopiedEvent(event, nil, false); !late || err != nil {
+		t.Fatalf("after the client: late %v, %v", late, err)
+	}
+	if position, late, err := ma.placeCopiedEvent(event, nil, true); position <= ours || late || err != nil {
+		t.Fatalf("its position is %d (late %v, %v), want one after %d", position, late, err, ours)
 	}
 }

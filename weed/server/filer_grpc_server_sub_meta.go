@@ -735,6 +735,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// learned in between returns nil and the stream goes straight to the
 	// aggregated path.
 	if fs.filer.MetaAggregator != nil {
+		fs.filer.MetaAggregator.NoteFollowed(min(req.SinceNs, fs.filer.LogFenceTsNs()))
 		if arrival := fs.filer.MetaAggregator.RemotePeerArrivedChan(); arrival != nil {
 			return fs.subscribeLocalMetadata(req, stream, arrival)
 		}
@@ -742,7 +743,6 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		return fs.subscribeLocalMetadata(req, stream, nil)
 	}
 
-	fs.filer.MetaAggregator.NoteFollowed(min(req.SinceNs, fs.filer.LogFenceTsNs()))
 	ctx, cancelSubscription := fs.subscriptionContext(stream.Context())
 	defer cancelSubscription()
 	defer func() { err = fs.endOfSubscription(stream.Context(), err) }()

@@ -690,9 +690,10 @@ func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
 // has no horizon, unlike how long a subscriber waits for such a peer.
 //
 // A peer that was out of reach for so long that it no longer counts caps
-// nothing. What was changed there meanwhile comes once it is back, with the time
-// it was changed at. A client that takes itself to have everything up to a later
-// time would skip it, so its position is one after the claims (see addPeerEvent).
+// nothing, nor does one that has said nothing since this filer started. What was
+// changed there comes once it answers, with the time it was changed at. A client
+// that takes itself to have everything up to a later time would skip it, so its
+// position is one after the claims (see addCopiedEvent).
 func (ma *MetaAggregator) ClaimThrough(tsNs int64) int64 {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
@@ -713,14 +714,6 @@ func (ma *MetaAggregator) NoteFollowed(tsNs int64) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	ma.claimedTsNs = max(ma.claimedTsNs, tsNs)
-}
-
-// comesLate reports whether an event of tsNs gets a later position: the log is
-// past that time, or a client takes itself to have everything up to there.
-func (ma *MetaAggregator) comesLate(tsNs int64) bool {
-	ma.peerWatermarksLock.Lock()
-	defer ma.peerWatermarksLock.Unlock()
-	return tsNs <= max(ma.claimedTsNs, ma.MetaLogBuffer.LastTsNs.Load())
 }
 
 // deliveryLowWatermarkLocked is how far MetaLogBuffer is complete: as far as
@@ -1144,12 +1137,11 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		if ma.isSuperseded(peer, event) {
 			return nil
 		}
-		copied := maybeReplicateMetadataChange != nil
-		if copied && ma.comesLate(peerTsNs) && f.replacedSince(event) {
-			// The clients have the newer change, and this one would come after it.
-			return nil
+		add := ma.addPeerEvent
+		if maybeReplicateMetadataChange != nil {
+			add = ma.addCopiedEvent
 		}
-		tsNs, err := ma.addPeerEvent(event, data, copied)
+		tsNs, err := add(event, data)
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
 			return err

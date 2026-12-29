@@ -128,19 +128,40 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 	return nil
 }
 
-// replacedSince reports whether the store holds something newer at each path of a
-// peer's event, so that Replay takes nothing of it.
-func (f *Filer) replacedSince(event *filer_pb.SubscribeMetadataResponse) bool {
+// notReplaced returns what Replay takes of a peer's event: nothing if the store
+// holds something newer at each of its paths, and one half of a move if it does
+// at the other path.
+func (f *Filer) notReplaced(event *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
+	message := event.EventNotification
 	if filer_pb.IsEmpty(event) {
-		return false
+		return event
 	}
-	paths := []string{filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)}
-	for _, path := range slices.Compact(paths) {
-		if newer, err := f.replayBlockedByLocal(context.Background(), util.FullPath(path), eventMutationTsNs(event)); err != nil || !newer {
-			return false
+	replaced := func(path string) bool {
+		newer, err := f.replayBlockedByLocal(context.Background(), util.FullPath(path), eventMutationTsNs(event))
+		return err == nil && newer
+	}
+	source, target := filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)
+	sourceReplaced := replaced(source)
+	if source == target {
+		if sourceReplaced {
+			return nil
 		}
+		return event
 	}
-	return true
+	half := &filer_pb.SubscribeMetadataResponse{Directory: event.Directory, TsNs: event.TsNs, MutationTsNs: event.MutationTsNs,
+		EventNotification: &filer_pb.EventNotification{Signatures: message.Signatures, IsFromOtherCluster: message.IsFromOtherCluster}}
+	switch targetReplaced := replaced(target); {
+	case sourceReplaced && targetReplaced:
+		return nil
+	case sourceReplaced:
+		half.Directory = filer_pb.MetadataEventTargetDirectory(event)
+		half.EventNotification.NewEntry, half.EventNotification.NewParentPath = message.NewEntry, half.Directory
+	case targetReplaced:
+		half.EventNotification.OldEntry = message.OldEntry
+	default:
+		return event
+	}
+	return half
 }
 
 // eventMutationTsNs returns the mutation's commit stamp: TsNs carries the

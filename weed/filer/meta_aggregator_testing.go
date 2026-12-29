@@ -50,9 +50,13 @@ func (ma *MetaAggregator) NotePeerStoreForTesting(peer pb.ServerAddress, sharesS
 // DeliverPeerEventForTesting stands in for a peer's stream that brings an event.
 // Test support only.
 func (ma *MetaAggregator) DeliverPeerEventForTesting(peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) error {
+	add := ma.addCopiedEvent
+	if ma.SharesStore(peer) {
+		add = ma.addPeerEvent
+	}
 	data, err := proto.Marshal(event)
 	if err == nil {
-		_, err = ma.addPeerEvent(event, data, !ma.SharesStore(peer))
+		_, err = add(event, data)
 	}
 	ma.advancePeerWatermark(peer, event.TsNs)
 	return err

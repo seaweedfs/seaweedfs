@@ -85,7 +85,7 @@ func expectAppendedWhileWaiting(t *testing.T, ma *MetaAggregator, waitingTsNs in
 // deliver does what the stream of a peer does with an event.
 func deliver(t *testing.T, ma *MetaAggregator, peer pb.ServerAddress, tsNs int64) int64 {
 	t.Helper()
-	position, err := ma.addPeerEvent(deleteEvent("/dir", "file", tsNs), nil, false)
+	position, err := ma.addPeerEvent(deleteEvent("/dir", "file", tsNs), nil)
 	if err != nil {
 		t.Fatalf("add the event: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestWaitingEventsTakeLimitedMemory(t *testing.T) {
 	ma.waitingBytes = others
 	at := time.Now().UnixNano()
 	for i, want := range [][]int64{nil, {at}, {at, at + 1}} {
-		if _, err := ma.addPeerEvent(deleteEvent("/dir", "file", at+int64(i)), make([]byte, 10), false); err != nil {
+		if _, err := ma.addPeerEvent(deleteEvent("/dir", "file", at+int64(i)), make([]byte, 10)); err != nil {
 			t.Fatalf("add the event: %v", err)
 		}
 		ma.advancePeerWatermark(a, at+int64(i))
@@ -291,7 +291,7 @@ func TestAppendedMoveWakesTheSubscribersOfItsTarget(t *testing.T) {
 	at := time.Now().UnixNano()
 	move := overwriteEvent("/dir", "file", at, "moved")
 	move.EventNotification.NewParentPath = "/target"
-	if _, err := ma.addPeerEvent(move, nil, false); err != nil {
+	if _, err := ma.addPeerEvent(move, nil); err != nil {
 		t.Fatalf("add the move: %v", err)
 	}
 	if len(target) != 0 {
@@ -319,7 +319,7 @@ func TestAggregatedLogIsCompleteThroughTheLowWatermark(t *testing.T) {
 	for p, peer := range peers {
 		streams.Go(func() {
 			for i := p; i < len(all); i += len(peers) {
-				if _, err := ma.addPeerEvent(deleteEvent("/dir", "file", all[i]), nil, false); err != nil {
+				if _, err := ma.addPeerEvent(deleteEvent("/dir", "file", all[i]), nil); err != nil {
 					t.Errorf("add the event: %v", err)
 				}
 				ma.advancePeerWatermark(peer, all[i])
@@ -396,7 +396,7 @@ func TestEventsSinceHasTheWaitingOnes(t *testing.T) {
 	for _, tsNs := range []int64{now - 30, now - 20, now - 10} {
 		event := deleteEvent("/dir", "file", tsNs)
 		data, _ := proto.Marshal(event)
-		if _, err := ma.addPeerEvent(event, data, false); err != nil {
+		if _, err := ma.addPeerEvent(event, data); err != nil {
 			t.Fatal(err)
 		}
 		ma.advancePeerWatermark(a, tsNs)

@@ -67,20 +67,16 @@ const waitingEventsBatch = 256
 // would be left without the file. So an event waits until every peer has
 // delivered everything before it. That delays no subscriber: they are not given
 // an event earlier than that (see PeerLowWatermarkTsNs).
-//
-// copied is set for a peer with a store of its own. A change of it that comes
-// after clients were told that they have everything up to its time was in none of
-// their reads. Its position is one after what they were told (see ClaimThrough).
-// A change of a peer on the store of this filer was in them.
-func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse, data []byte, copied bool) (int64, error) {
+func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse, data []byte) (int64, error) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	return ma.addPeerEventLocked(event, data)
+}
+
+func (ma *MetaAggregator) addPeerEventLocked(event *filer_pb.SubscribeMetadataResponse, data []byte) (int64, error) {
 	waiting := waitingPeerEvent{tsNs: event.TsNs, dir: event.Directory, data: data}
 	if target := filer_pb.MetadataEventTargetDirectory(event); target != event.Directory {
 		waiting.target = target
-	}
-	ma.peerWatermarksLock.Lock()
-	defer ma.peerWatermarksLock.Unlock()
-	if copied && waiting.tsNs <= ma.claimedTsNs && ma.MetaLogBuffer.LastTsNs.Load() < ma.claimedTsNs {
-		ma.MetaLogBuffer.LastTsNs.Store(ma.claimedTsNs)
 	}
 	if waiting.tsNs <= ma.MetaLogBuffer.LastTsNs.Load() {
 		// Too late for its place: the log is past it.
@@ -90,6 +86,48 @@ func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse
 	ma.waitingBytes += int64(len(data))
 	ma.armWaitingReleaseLocked()
 	return waiting.tsNs, nil
+}
+
+// addCopiedEvent is addPeerEvent for a peer with a store of its own. What was
+// changed there was in no read here before the event came. If it comes after
+// clients were told that they have everything up to its time, its position is one
+// after what they were told (see ClaimThrough). By a position later than its time
+// they would also take it for newer than what it lost against, so only what the
+// store has nothing newer for is added.
+func (ma *MetaAggregator) addCopiedEvent(event *filer_pb.SubscribeMetadataResponse, data []byte) (int64, error) {
+	tsNs, late, err := ma.placeCopiedEvent(event, data, false)
+	if !late {
+		return tsNs, err
+	}
+	part := ma.filer.notReplaced(event)
+	if part == nil {
+		return event.TsNs, nil
+	}
+	if part != event {
+		if data, err = proto.Marshal(part); err != nil {
+			return 0, err
+		}
+	}
+	tsNs, _, err = ma.placeCopiedEvent(part, data, true)
+	return tsNs, err
+}
+
+// placeCopiedEvent adds the event, unless it would get a later position than its
+// time and that was not allowed: then it only reports late.
+func (ma *MetaAggregator) placeCopiedEvent(event *filer_pb.SubscribeMetadataResponse, data []byte, allowLate bool) (tsNs int64, late bool, err error) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	last := ma.MetaLogBuffer.LastTsNs.Load()
+	if event.TsNs <= max(ma.claimedTsNs, last) {
+		if !allowLate {
+			return 0, true, nil
+		}
+		if last < ma.claimedTsNs {
+			ma.MetaLogBuffer.LastTsNs.Store(ma.claimedTsNs)
+		}
+	}
+	tsNs, err = ma.addPeerEventLocked(event, data)
+	return tsNs, false, err
 }
 
 // appendWaitingEvents appends, in the order of their time, the waiting events
