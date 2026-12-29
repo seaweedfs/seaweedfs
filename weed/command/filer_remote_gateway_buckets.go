@@ -337,7 +337,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.V(2).Infof("skipping delete of internal version path: %s/%s", resp.Directory, message.OldEntry.Name)
 				return nil
 			}
-			if isSystemPath(resp.Directory, message.OldEntry.Name) || isMultipartUploadFile(resp.Directory, message.OldEntry.Name) {
+			if isSystemPath(resp.Directory, message.OldEntry.Name) {
+				return nil
+			}
+			// an entry with a RemoteEntry is an object of the remote, not a part
+			if isMultipartUploadFile(resp.Directory, message.OldEntry.Name) && message.OldEntry.RemoteEntry == nil {
 				return nil
 			}
 			bucket, remoteStorageMountLocation, remoteStorage, ok := option.detectBucketInfo(resp.Directory)

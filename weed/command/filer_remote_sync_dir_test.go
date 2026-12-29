@@ -3890,17 +3890,23 @@ func TestMultipartUploadEventsStayLocal(t *testing.T) {
 		}
 	})
 
-	// a folder of the same name deeper in the bucket holds ordinary objects
-	t.Run("an object in a nested .uploads folder is deleted", func(t *testing.T) {
-		remote := &uploadFolderRemote{}
-		resp := deleted("/buckets/gold/a/.uploads", &filer_pb.Entry{Name: "notes.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096700}})
-		const want = "delete /a/.uploads/notes.txt"
-		if err := processDeleteEvent(&stubFilerClient{}, remote, "/buckets/gold", mount, resp); err != nil || !slices.Contains(remote.calls, want) {
-			t.Errorf("err = %v, remote calls = %v, want %q", err, remote.calls, want)
-		}
-		gatewayRemote.calls = nil
-		if err := gatewayProcess(resp); err != nil || !slices.Contains(gatewayRemote.calls, want) {
-			t.Errorf("gateway err = %v, remote calls = %v, want %q", err, gatewayRemote.calls, want)
-		}
-	})
+	// a folder of the same name deeper in the bucket holds ordinary objects,
+	// also one the remote had under the name of a part
+	for dir, object := range map[string]*filer_pb.Entry{
+		"/a/.uploads":      {Name: "notes.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096700}},
+		"/a/.uploads/2025": {Name: "report.part", Attributes: &filer_pb.FuseAttributes{Mtime: 1786096700}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "uploadfolder", RemoteSize: 1}},
+	} {
+		t.Run(dir+"/"+object.Name+" is deleted", func(t *testing.T) {
+			remote := &uploadFolderRemote{}
+			resp := deleted("/buckets/gold"+dir, object)
+			want := "delete " + dir + "/" + object.Name
+			if err := processDeleteEvent(&stubFilerClient{}, remote, "/buckets/gold", mount, resp); err != nil || !slices.Contains(remote.calls, want) {
+				t.Errorf("err = %v, remote calls = %v, want %q", err, remote.calls, want)
+			}
+			gatewayRemote.calls = nil
+			if err := gatewayProcess(resp); err != nil || !slices.Contains(gatewayRemote.calls, want) {
+				t.Errorf("gateway err = %v, remote calls = %v, want %q", err, gatewayRemote.calls, want)
+			}
+		})
+	}
 }

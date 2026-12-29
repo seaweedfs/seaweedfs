@@ -761,7 +761,7 @@ func processDeleteEvent(
 		glog.V(2).Infof("skipping delete of system path: %s/%s", resp.Directory, message.OldEntry.Name)
 		return nil
 	}
-	if isMultipartUploadFile(resp.Directory, message.OldEntry.Name) {
+	if isMultipartUploadFile(resp.Directory, message.OldEntry.Name) && message.OldEntry.RemoteEntry == nil {
 		glog.V(2).Infof("skipping delete of multipart upload: %s/%s", resp.Directory, message.OldEntry.Name)
 		return nil
 	}
