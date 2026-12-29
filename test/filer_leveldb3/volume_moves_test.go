@@ -229,6 +229,7 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		}, 20*time.Second, 200*time.Millisecond, "%s", out)
 		t.Logf("round %d: whole again in %v", round, time.Since(start).Round(time.Millisecond))
 	}
+	require.NotZero(t, moves.Load(), "moves of the bucket along with its volumes")
 	require.Eventually(t, func() bool { return moves.Load() >= 6 }, time.Minute, 100*time.Millisecond, "moves of the bucket")
 	close(stop)
 	<-stopped
