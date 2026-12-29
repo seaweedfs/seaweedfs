@@ -12,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -149,6 +150,33 @@ func TestRefusedHTTPAppendCleansGeneratedManifest(t *testing.T) {
 	}
 	if got := len(stored.GetChunks()); got != filer.SmallChunkManifestBatch-1 {
 		t.Fatalf("stored chunk count = %d, want %d", got, filer.SmallChunkManifestBatch-1)
+	}
+}
+
+// A write that waits for an owner whose host is gone is refused once the ring
+// names this filer. It was never sent, so its chunks are given back to delete.
+func TestUnsentHTTPWriteGivesItsChunksBack(t *testing.T) {
+	c, _ := newHTTPForwardAuthFilers(t, false)
+	gone := newGoneFiler(t)
+	path := c.pathOfGone(t, gone)
+	// This filer grants the lock on the path itself: only the forward waits.
+	ring := c.fsA.filer.Dlm.LockRing
+	for i := 0; ring.WriteOwner(entryRouteKey(path)) != gone.addr || ring.GetPrimary(string(path)) != c.addrA; i++ {
+		path = util.FullPath(fmt.Sprintf("/unsent-%d", i))
+	}
+	seedHTTPForwardEntry(t, c, path, "offset")
+	r := httptest.NewRequest(http.MethodPut, string(path), nil)
+
+	var uncommitted []*filer_pb.FileChunk
+	saveErr := c.callWhileOwnerIsGone(t, gone, []pb.ServerAddress{c.addrA}, nil, func() (err error) {
+		_, err, uncommitted = c.fsA.saveMetaData(context.Background(), r, path.Name(), "", &operation.StorageOption{}, 4, nil, []*filer_pb.FileChunk{{FileId: "3,new", Offset: 3, Size: 3}}, 6, nil)
+		return err
+	})
+	if !filer_pb.IsNotWriteOwner(saveErr) {
+		t.Fatalf("saveMetaData error = %v, want the write refused", saveErr)
+	}
+	if len(uncommitted) != 1 || uncommitted[0].GetFileIdString() != "3,new" {
+		t.Fatalf("uncommitted chunks = %v, want only the new chunk", uncommitted)
 	}
 }
 
