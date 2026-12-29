@@ -329,6 +329,7 @@ func TestDropUnstoredOnAFullDiskDropsTheListing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mc, store, dropped, _ := newFullDiskMetaCache(t, "/dir")
+			defer mc.Shutdown()
 			created := &filer.Entry{FullPath: "/dir/f", Attr: filer.Attr{Mode: 0644, Inode: 7}}
 			if err := mc.InsertEntry(context.Background(), created, 0); err != nil {
 				t.Fatal(err)
