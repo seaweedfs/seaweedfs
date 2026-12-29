@@ -3,8 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
-	"sync"
-	"sync/atomic"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -102,21 +101,15 @@ func (p *peerClock) event(now time.Time) {
 // none of them would ever get these.
 const KvKeyMetaLogClock = "filer.metaLog.clock.v1"
 
-// keptMetaLogClock is what the saves under KvKeyMetaLogClock need.
-type keptMetaLogClock struct {
-	sync.Mutex             // a save must not land after a later one
-	ownStore   atomic.Bool // no other filer uses the store
-}
-
-// metaLogClockKeys are the keys the clock is kept under, the first one in a store
-// of its own, whatever the filer is called when it starts again. In a store that
-// others use too, or while that is not known, it is the last one. A pod that is
-// started again often has another address, but still its host name.
-func (f *Filer) metaLogClockKeys() []string {
-	if f.Dlm == nil {
-		return []string{KvKeyMetaLogClock}
+// metaLogClockKey is the key it is kept under. A local store is this filer's
+// whatever its host is called when it starts again. Another store can be one that
+// other filers use too. A pod that is started again often has another address,
+// but still its host name.
+func (f *Filer) metaLogClockKey() string {
+	if f.Dlm == nil || slices.Contains(localStores, f.Store.GetName()) {
+		return KvKeyMetaLogClock
 	}
-	return []string{KvKeyMetaLogClock, KvKeyMetaLogClock + "." + f.logWriterHost()}
+	return KvKeyMetaLogClock + "." + f.logWriterHost()
 }
 
 // loopKeepMetaLogClock saves it while the filer runs, for a start after a crash.
@@ -128,8 +121,6 @@ func (f *Filer) loopKeepMetaLogClock() {
 		case <-f.deletionQuit:
 			return
 		case <-ticker.C:
-			// the filer has met its peers by now
-			f.metaLogClock.ownStore.Store(!f.MetaAggregator.storeShared.Load())
 			f.keepMetaLogClock(LogFlushInterval)
 		}
 	}
@@ -138,17 +129,13 @@ func (f *Filer) loopKeepMetaLogClock() {
 // keepMetaLogClock saves what is reached now, and what can be reached until the
 // next save.
 func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
-	f.metaLogClock.Lock()
-	defer f.metaLogClock.Unlock()
+	f.metaLogClockSave.Lock() // a save must not land after a later one
+	defer f.metaLogClockSave.Unlock()
 	reached := f.metaLogInflight.fence()
 	value := make([]byte, 16)
 	util.Uint64toBytes(value, uint64(reached))
 	util.Uint64toBytes(value[8:], uint64(reached+int64(untilNext)))
-	keys := f.metaLogClockKeys()
-	key := keys[len(keys)-1]
-	if f.metaLogClock.ownStore.Load() {
-		key = keys[0]
-	}
+	key := f.metaLogClockKey()
 	if err := f.Store.KvPut(context.Background(), []byte(key), value); err != nil {
 		glog.Warningf("save %s: %v", key, err)
 	}
@@ -159,21 +146,20 @@ func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
 // have reached since its last save, that cannot be told from a clock that is
 // right.
 func (f *Filer) restoreMetaLogClock() {
-	var reached, end int64
-	for _, key := range f.metaLogClockKeys() {
-		var value []byte
-		if err := util.Retry("read "+key, func() (err error) {
-			if value, err = f.Store.KvGet(context.Background(), []byte(key)); errors.Is(err, ErrKvNotFound) {
-				return nil
-			}
-			return err
-		}); err != nil {
-			glog.Errorf("read %s: %v", key, err)
-		} else if len(value) == 16 {
-			reached = max(reached, int64(util.BytesToUint64(value[:8])))
-			end = max(end, int64(util.BytesToUint64(value[8:])))
+	var value []byte
+	key := f.metaLogClockKey()
+	if err := util.Retry("read "+key, func() (err error) {
+		if value, err = f.Store.KvGet(context.Background(), []byte(key)); errors.Is(err, ErrKvNotFound) {
+			return nil
 		}
+		return err
+	}); err != nil {
+		glog.Errorf("read %s: %v", key, err)
 	}
+	if len(value) != 16 {
+		return
+	}
+	reached, end := int64(util.BytesToUint64(value[:8])), int64(util.BytesToUint64(value[8:]))
 	if behind := time.Duration(reached - time.Now().UnixNano()); behind > 0 {
 		glog.Warningf("the clock is %v behind what this filer has already reported: changes are stamped after that until the clock has passed it", behind)
 		f.metaLogInflight.delivered(end)

@@ -271,10 +271,15 @@ func TestChangeAfterAFasterFilersThatIsBehindIsTheNewerOne(t *testing.T) {
 	}
 }
 
+// localStubStore is a store that only this filer can use.
+type localStubStore struct{ *stubFilerStore }
+
+func (localStubStore) GetName() string { return "leveldb2" }
+
 // The clock cannot be set back here. Instead the first run reports through a time
 // that is still to come, so the clock is behind that when the next run starts.
 func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T) {
-	store := newStubFilerStore()
+	var store FilerStore = newStubFilerStore()
 	start := func(host pb.ServerAddress) *Filer {
 		f := NewFiler(pb.ServerDiscovery{}, nil, host, "", "", "", "", 255, nil)
 		f.SetStore(store)
@@ -304,21 +309,33 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	}
 	stop(second)
 
-	// A store of its own is this filer's whatever its host is called now.
 	third := start("10.0.0.3:8888")
-	third.metaLogClock.ownStore.Store(true)
 	t.Cleanup(func() { close(third.deletionQuit) })
 	saved := third.LogFenceTsNs()
 	wantJustAbove("restarted again", saved, stamp)
 	third.keepMetaLogClock(LogFlushInterval)
 	third.LogFenceTsNs() // is lost with the crash that follows
-	if err := store.KvDelete(context.Background(), []byte(third.metaLogClockKeys()[1])); err != nil {
-		t.Fatal(err)
-	}
 
 	fourth := start("10.0.0.4:8888")
 	wantJustAbove("restarted after a crash", fourth.LogFenceTsNs(), saved+int64(LogFlushInterval))
 	stop(fourth)
+
+	// A local store is this filer's whatever its host is called now, here as the
+	// port is part of that. In another store it can be another filer's.
+	for _, c := range []struct {
+		store FilerStore
+		own   bool
+	}{{localStubStore{newStubFilerStore()}, true}, {newStubFilerStore(), false}} {
+		store = c.store
+		before := start("10.0.0.7:8888")
+		reported := before.LocalDeliveredThroughTsNs(time.Now().Add(5 * time.Minute).UnixNano())
+		stop(before)
+		renamed := start("10.0.0.7:8889")
+		if above := renamed.LogFenceTsNs() > reported; above != c.own {
+			t.Fatalf("a filer with another name in store %s goes on after what the last one reported: %v", store.GetName(), above)
+		}
+		stop(renamed)
+	}
 
 	// with the right clock a crash does not put the stamps ahead of it
 	store = newStubFilerStore()
