@@ -156,6 +156,32 @@ func TestTruncatingCreateGoesOverAFileMadeSince(t *testing.T) {
 	}
 }
 
+// An open that wrote nothing has no content to store last: it leaves what the
+// other client wrote.
+func TestTruncatingCreateWithoutContentKeepsAPeersContent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		peer *filer_pb.Entry
+		ok   bool
+	}{
+		{"chunks", peerFile(nil), false},
+		{"inline content", peerFile(func(e *filer_pb.Entry) { e.Chunks, e.Content, e.Attributes.FileSize = nil, []byte("peer"), 4 }), false},
+		{"nothing", peerFile(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 }), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, _ := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 })
+			fake.put(tc.peer)
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); (code == fuse.OK) != tc.ok {
+				t.Fatalf("flush = %v, want OK: %v", code, tc.ok)
+			}
+			if got := fake.stored(); !tc.ok && !proto.Equal(got, tc.peer) {
+				t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
+			}
+		})
+	}
+}
+
 // The other client may have renamed its file away, or changed it once more, by
 // the time this one looks or sends again.
 func TestTruncatingCreateWhileTheNameChanges(t *testing.T) {
