@@ -133,7 +133,9 @@ func TestMultiDiskECShellLifecycle(t *testing.T) {
 				}
 			}
 		}
-		return emptyVolumeId != 0
+		// ec.encode asks the shell's own copy of the locations
+		locations, _ := commandEnv.MasterClient.GetLocationsClone(emptyVolumeId)
+		return len(locations) > 0
 	}, 30*time.Second, time.Second, "the empty volume is not listed")
 
 	// ── ec.encode ──
