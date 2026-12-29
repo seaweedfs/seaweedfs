@@ -1094,6 +1094,9 @@ func (r *Plugin) executorCapacityOutlook(jobType string, policy schedulerPolicy,
 	free := false
 	r.execResMu.Lock()
 	defer r.execResMu.Unlock()
+	if r.jobTypeAtLimitLocked(jobType, policy) {
+		return true, ""
+	}
 	for _, executor := range executors {
 		if executor == nil {
 			continue
@@ -1452,6 +1455,27 @@ func (r *Plugin) executorCapacityLocked(executor *WorkerSession, jobType string,
 	return true, executorLoad{}, limit
 }
 
+// jobTypeAtLimitLocked reports whether this admin has reserved executor slots for
+// global_execution_concurrency jobs of jobType. The caller must hold r.execResMu.
+func (r *Plugin) jobTypeAtLimitLocked(jobType string, policy schedulerPolicy) bool {
+	if policy.ExecutionConcurrency <= 0 {
+		return false
+	}
+	running := 0
+	for _, res := range r.execRes {
+		if res.jobType == jobType && res.releasedAt.IsZero() {
+			running++
+		}
+	}
+	return running >= policy.ExecutionConcurrency
+}
+
+func (r *Plugin) jobTypeAtLimit(jobType string, policy schedulerPolicy) bool {
+	r.execResMu.Lock()
+	defer r.execResMu.Unlock()
+	return r.jobTypeAtLimitLocked(jobType, policy)
+}
+
 func (r *Plugin) executorHasCapacity(executor *WorkerSession, jobType string, policy schedulerPolicy) bool {
 	if executor == nil || strings.TrimSpace(executor.WorkerID) == "" {
 		return false
@@ -1474,8 +1498,9 @@ func (r *Plugin) executorWorkerLoad(executor *WorkerSession) int {
 }
 
 // reserveExecutorSlot holds a slot on the worker for jobID if one more
-// jobType job fits. The release returned gives it back; the reservation
-// is the admin's own count of the slot until then.
+// jobType job fits there and under the limit of the job type. The release
+// returned gives it back; the reservation is the admin's own count of the
+// slot until then.
 func (r *Plugin) reserveExecutorSlot(
 	executor *WorkerSession,
 	jobType string,
@@ -1488,6 +1513,9 @@ func (r *Plugin) reserveExecutorSlot(
 
 	r.execResMu.Lock()
 	defer r.execResMu.Unlock()
+	if r.jobTypeAtLimitLocked(jobType, policy) {
+		return nil, false
+	}
 	if fits, _, _ := r.executorCapacityLocked(executor, jobType, policy); !fits {
 		return nil, false
 	}
