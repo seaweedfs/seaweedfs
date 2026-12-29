@@ -36,10 +36,10 @@ type ReplicaStatus struct {
 }
 
 // GetReplicaStatus retrieves the current status of a single volume replica.
-func GetReplicaStatus(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location) ReplicaStatus {
+func GetReplicaStatus(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location) ReplicaStatus {
 	status := ReplicaStatus{Location: location}
 	err := operation.WithVolumeServerClient(false, location.ServerAddress(), grpcDialOption, func(volumeServerClient volume_server_pb.VolumeServerClient) error {
-		resp, reqErr := volumeServerClient.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{
+		resp, reqErr := volumeServerClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
 			VolumeId: uint32(vid),
 		})
 		if reqErr != nil {
@@ -65,7 +65,7 @@ func GetReplicaStatuses(grpcDialOption grpc.DialOption, vid needle.VolumeId, loc
 		wg.Add(1)
 		go func(i int, location wdclient.Location) {
 			defer wg.Done()
-			statuses[i] = GetReplicaStatus(grpcDialOption, vid, location)
+			statuses[i] = GetReplicaStatus(context.Background(), grpcDialOption, vid, location)
 		}(i, location)
 	}
 	wg.Wait()
@@ -162,7 +162,7 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 
 	// Every row counts as the best replica having the needle, a zero-offset
 	// tombstone (an EC decode writes those) included.
-	bestIndex, err := copyReplicaIndex(rub.grpcDialOption, rub.vid, rub.collection, bestLocation.ServerAddress())
+	bestIndex, err := copyReplicaIndex(context.Background(), rub.grpcDialOption, rub.vid, rub.collection, bestLocation.ServerAddress())
 	if err == nil {
 		err = bestDB.LoadFilterFromReaderAt(bytes.NewReader(bestIndex), false, false)
 	}
@@ -294,7 +294,7 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 }
 
 func (rub *unionBuilder) readIndexDatabase(db *needle_map.MemDb, server pb.ServerAddress) error {
-	return loadReplicaIndex(db, rub.grpcDialOption, rub.vid, rub.collection, server)
+	return loadReplicaIndex(context.Background(), db, rub.grpcDialOption, rub.vid, rub.collection, server)
 }
 
 // VacuumRecord reads what a volume replica's vacuums could have erased: its
@@ -317,19 +317,19 @@ func VacuumRecord(grpcDialOption grpc.DialOption, vid needle.VolumeId, server pb
 	return
 }
 
-func loadReplicaIndex(db *needle_map.MemDb, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) error {
-	data, err := copyReplicaIndex(grpcDialOption, vid, collection, server)
+func loadReplicaIndex(ctx context.Context, db *needle_map.MemDb, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) error {
+	data, err := copyReplicaIndex(ctx, grpcDialOption, vid, collection, server)
 	if err != nil {
 		return err
 	}
 	return db.LoadFilterFromReaderAt(bytes.NewReader(data), true, false)
 }
 
-func copyReplicaIndex(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) ([]byte, error) {
+func copyReplicaIndex(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) ([]byte, error) {
 	var buf bytes.Buffer
 
 	err := operation.WithVolumeServerClient(true, server, grpcDialOption, func(volumeServerClient volume_server_pb.VolumeServerClient) error {
-		copyFileClient, err := volumeServerClient.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+		copyFileClient, err := volumeServerClient.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
 			VolumeId:                 uint32(vid),
 			Ext:                      ".idx",
 			CompactionRevision:       math.MaxUint32,

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -20,7 +21,13 @@ type volumeStatusServer struct {
 	volumes map[uint32][2]uint64 // files and deleted files
 }
 
-func (s *volumeStatusServer) VolumeStatus(_ context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+const stalledVolume = 8 // its status never comes
+
+func (s *volumeStatusServer) VolumeStatus(ctx context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	if req.VolumeId == stalledVolume {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	counts, found := s.volumes[req.VolumeId]
 	if !found {
 		return nil, fmt.Errorf("not found volume id %d", req.VolumeId)
@@ -29,6 +36,9 @@ func (s *volumeStatusServer) VolumeStatus(_ context.Context, req *volume_server_
 }
 
 func TestExcludeEmptyVolumes(t *testing.T) {
+	defer func(d time.Duration) { emptyCheckTimeout = d }(emptyCheckTimeout)
+	emptyCheckTimeout = 2 * time.Second
+
 	var locations []wdclient.Location
 	for i, volumes := range []map[uint32][2]uint64{
 		{1: {3, 1}, 2: {0, 0}, 3: {5, 5}, 4: {0, 0}, 5: {0, 0}},
@@ -56,9 +66,9 @@ func TestExcludeEmptyVolumes(t *testing.T) {
 
 	for _, maxParallelization := range []int{1, 10} {
 		var out strings.Builder
-		got := ExcludeEmptyVolumes(env, &out, []needle.VolumeId{6, 5, 4, 3, 2, 1}, maxParallelization)
+		got := ExcludeEmptyVolumes(env, &out, []needle.VolumeId{8, 6, 5, 4, 3, 2, 1}, maxParallelization)
 		// 4 has a file on one replica, 5 a replica that does not answer, and 6 no location
-		if want := []needle.VolumeId{6, 5, 4, 1}; !slices.Equal(got, want) {
+		if want := []needle.VolumeId{8, 6, 5, 4, 1}; !slices.Equal(got, want) {
 			t.Errorf("maxParallelization %d: kept %v, want %v", maxParallelization, got, want)
 		}
 		if want := "skip volume 3: it has no files to encode\nskip volume 2: it has no files to encode\n"; out.String() != want {
