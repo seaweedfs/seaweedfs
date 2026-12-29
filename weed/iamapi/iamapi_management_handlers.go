@@ -417,6 +417,18 @@ type IamError struct {
 	Error error
 }
 
+// checkInlinePolicy refuses, before anything is written, a document that the
+// credential store would keep without its Condition.
+func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocument) *IamError {
+	if iama.iam == nil || iama.iam.GetCredentialManager() == nil {
+		return nil
+	}
+	if err := iama.iam.GetCredentialManager().CheckInlinePolicy(document); err != nil {
+		return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	}
+	return nil
+}
+
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_PutUserPolicy.html
 func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *PutUserPolicyResponse, iamError *IamError) {
 	resp = &PutUserPolicyResponse{}
@@ -429,6 +441,9 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	if iamError = iama.checkInlinePolicy(policyDocument); iamError != nil {
+		return resp, iamError
 	}
 
 	// Verify the user exists before persisting the policy
