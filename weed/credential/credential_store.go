@@ -23,6 +23,7 @@ var (
 	ErrGroupNotEmpty          = errors.New("group is not empty")
 	ErrUserNotInGroup         = errors.New("user is not a member of the group")
 	ErrInvalidName            = errors.New("invalid name")
+	ErrPolicyNotKept          = errors.New("the credential store does not keep inline policy documents, so a Condition or a Deny would not be applied")
 )
 
 // CredentialStoreTypeName represents the type name of a credential store
@@ -136,6 +137,18 @@ type PolicyManager interface {
 	UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	DeletePolicy(ctx context.Context, name string) error
 	GetPolicy(ctx context.Context, name string) (*policy_engine.PolicyDocument, error)
+}
+
+// unkeptPolicyError answers for a store that cannot keep an inline policy
+// document. The actions an identity gets from the document stand in for it, and
+// they hold no conditions and no denials, so a document with one must be refused.
+func unkeptPolicyError(document policy_engine.PolicyDocument) error {
+	for _, statement := range document.Statement {
+		if len(statement.Condition) > 0 || statement.Effect == policy_engine.PolicyEffectDeny {
+			return ErrPolicyNotKept
+		}
+	}
+	return nil
 }
 
 // InlinePolicyStore is an optional interface for credential stores that support
