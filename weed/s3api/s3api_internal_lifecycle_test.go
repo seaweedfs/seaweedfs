@@ -1849,3 +1849,42 @@ func TestLifecycleDelete_ExpiredDeleteMarkerWithoutLatestPointer(t *testing.T) {
 		}
 	}
 }
+
+// A null object that cannot be read may still be there. A pointer set to an older
+// version would hide it from then on.
+func TestLatestPointerIsNotRepairedWhileTheNullObjectCannotBeRead(t *testing.T) {
+	fake := &ambiguousPutFiler{
+		apply: true,
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/b/obj": {
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100, FileSize: 3},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+			},
+			"/buckets/b/obj.versions": {
+				Name:        "obj" + s3_constants.VersionsFolder,
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{},
+				Extended:    map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+			},
+			"/buckets/b/obj.versions/v_1": {
+				Name:       "v_1",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+			},
+		},
+		lookupFailKey: "/buckets/b/obj",
+		lookupErr:     status.Error(codes.Internal, "store timeout"),
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, fake))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+
+	_, err := s3a.getLatestObjectVersion("b", "obj")
+	require.Error(t, err)
+	fake.mu.Lock()
+	fake.lookupErr = nil
+	fake.mu.Unlock()
+	latest, err := s3a.getLatestObjectVersion("b", "obj")
+	require.NoError(t, err)
+	require.Equal(t, "null", string(latest.Extended[s3_constants.ExtVersionIdKey]))
+}
