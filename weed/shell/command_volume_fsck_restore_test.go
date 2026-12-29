@@ -17,7 +17,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -41,6 +40,7 @@ type restoreNode struct {
 	loses    bool // what is written to it
 	readOnly bool
 	markErr  error // the read-only mark cannot be put back
+	noMark   bool  // read-only when its index was read, and not by a mark
 	// deleted has a delete reach this one while its needle is copied, too late
 	// for the other one.
 	deleted   bool
@@ -103,6 +103,9 @@ func (s *restoreNodes) remove(rep *restoreReplica, volumeId uint32, key types.Ne
 }
 
 func (s *restoreNodes) makeWritable(rep *restoreReplica, _ uint32) (func() error, error) {
+	if s.nodes[rep.dataNodeId].noMark {
+		return nil, nil
+	}
 	s.changes = append(s.changes, rep.dataNodeId+" writable")
 	return func() error {
 		if err := s.nodes[rep.dataNodeId].markErr; err != nil {
@@ -364,6 +367,13 @@ func TestFsckRestoresAChunkThatAReplicaLacks(t *testing.T) {
 			changes:    []string{"b writable", "7,b size 100 of a to b", "7,c size 100 of a to b", "b as before"},
 			output:     writable + "RESTORED 7,b00000abc /f: to b from a, size 100\nRESTORED 7,c00000def /g: to b from a, size 100\n" + readOnlyAgain,
 		}, {
+			name:       "a replica that has space again has no mark",
+			nodes:      map[string]*restoreNode{"a": whole(), "b": {readOnly: true, noMark: true}},
+			items:      []Item{f},
+			toReadOnly: true,
+			changes:    []string{"7,b size 100 of a to b"},
+			output:     "RESTORED 7,b00000abc /f: to b from a, size 100\n",
+		}, {
 			name: "also when it does not take the chunk",
 			nodes: map[string]*restoreNode{
 				"a": whole(),
@@ -460,7 +470,7 @@ func TestFsckRestoreFailsWhenAChunkIsLost(t *testing.T) {
 // end, or it does not get its mark back.
 func TestFsckRestoreCallsHaveADeadline(t *testing.T) {
 	var calls, unbounded []string // one call at a time
-	server := &restoreVolumeServer{}
+	server := &restoreVolumeServer{canDeleteMark: true}
 	address := startRestoreVolumeServer(t, server, grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		calls = append(calls, path.Base(info.FullMethod))
 		if _, bounded := ctx.Deadline(); !bounded {
@@ -489,7 +499,7 @@ func TestFsckRestoreCallsHaveADeadline(t *testing.T) {
 			t.Errorf("remove with the answer %v: %v", c.result, err)
 		}
 	}
-	want := []string{"VolumeNeedleStatus", "ReadVolumeFileStatus", "ReadNeedleBlob", "WriteNeedleBlob", "ReadVolumeFileStatus", "VolumeMarkWritable", "VolumeStatus", "VolumeMarkReadonly",
+	want := []string{"VolumeNeedleStatus", "ReadVolumeFileStatus", "ReadNeedleBlob", "WriteNeedleBlob", "ReadVolumeFileStatus", "VacuumVolumeCheck", "VolumeMarkWritable", "VolumeMarkReadonly",
 		"BatchDelete", "BatchDelete", "BatchDelete"}
 	if !slices.Equal(calls, want) || len(unbounded) > 0 {
 		t.Errorf("calls %q, want %q; without a deadline: %q", calls, want, unbounded)
@@ -499,33 +509,40 @@ func TestFsckRestoreCallsHaveADeadline(t *testing.T) {
 	}
 }
 
-// A volume can be read-only for low disk space alone. A mark put on it after the
-// restore would keep it read-only once there is space again.
-func TestFsckRestoreLeavesNoMarkOnAVolumeThatHadNone(t *testing.T) {
-	marked := &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}
+// A volume can be read-only for low disk space, with or without a mark. A mark
+// put on one that had none would keep it read-only once there is space again,
+// and one that is lost would let writes in.
+func TestFsckRestorePutsBackTheMarkThatWasThere(t *testing.T) {
+	inVif := &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}
+	noAnswer := errors.New("no answer")
 	for _, c := range []struct {
 		name      string
 		canDelete bool
 		server    *restoreVolumeServer
-		lifted    bool
-		putBack   *volume_server_pb.VolumeMarkReadonlyRequest
+		err       string
+		changes   []string
 	}{
-		{"low disk space", true, &restoreVolumeServer{diskLow: true}, false, nil},
-		{"a mark until the restart", true, &restoreVolumeServer{}, true, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: 7, CanDelete: true}},
-		{"a mark in the .vif, and low disk space", true, &restoreVolumeServer{diskLow: true, info: marked}, true, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: 7, CanDelete: true, Persist: true}},
-		{"a mark that refuses deletes, and low disk space", false, &restoreVolumeServer{diskLow: true}, true, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: 7}},
+		{"low disk space", true, &restoreVolumeServer{diskLow: true}, errDiskSpaceLow.Error(), nil},
+		{"low disk space until now", true, &restoreVolumeServer{}, "", nil},
+		{"low disk space, or a mark", true, &restoreVolumeServer{checkErr: noAnswer}, noAnswer.Error(), nil},
+		{"a mark until the restart", true, &restoreVolumeServer{canDeleteMark: true}, "", []string{"writable", "read-only, persist false, can delete true"}},
+		{"a mark until the restart, and low disk space", true, &restoreVolumeServer{canDeleteMark: true, diskLow: true}, "", []string{"writable", "read-only, persist false, can delete true"}},
+		{"a mark in the .vif, and low disk space", true, &restoreVolumeServer{canDeleteMark: true, diskLow: true, info: inVif}, "", []string{"writable", "read-only, persist true, can delete true"}},
+		{"a mark that refuses deletes, and low disk space", false, &restoreVolumeServer{diskLow: true}, "", []string{"writable", "read-only, persist false, can delete false"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rep := &restoreReplica{vinfo: VInfo{server: startRestoreVolumeServer(t, c.server), isReadOnly: true, canDelete: c.canDelete}}
 			putBack, err := volumeServerNeedles{grpc.WithTransportCredentials(insecure.NewCredentials())}.makeWritable(rep, 7)
-			if (err == nil) != c.lifted || !c.lifted && !errors.Is(err, errStaysReadOnly) {
-				t.Fatalf("make it writable: %v", err)
+			if (err != nil) != (c.err != "") || err != nil && !strings.Contains(err.Error(), c.err) {
+				t.Fatalf("make it writable: %v, want %q", err, c.err)
 			}
-			if err := putBack(); err != nil {
-				t.Fatal(err)
+			if putBack != nil {
+				if err := putBack(); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if !proto.Equal(c.server.marked, c.putBack) {
-				t.Fatalf("marked %v, want %v", c.server.marked, c.putBack)
+			if !slices.Equal(c.server.changes, c.changes) {
+				t.Fatalf("changes %q, want %q", c.server.changes, c.changes)
 			}
 		})
 	}
@@ -550,24 +567,27 @@ type restoreVolumeServer struct {
 	deleteResult *volume_server_pb.DeleteResult
 	deleted      []string
 	info         *volume_server_pb.VolumeInfo
-	diskLow      bool // read-only with no mark, too
-	marked       *volume_server_pb.VolumeMarkReadonlyRequest
+
+	diskLow, canDeleteMark bool
+	checkErr               error
+	changes                []string // the marks it was told, one call at a time
 }
 
 func (s *restoreVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	return &volume_server_pb.ReadVolumeFileStatusResponse{Version: uint32(needle.GetCurrentVersion()), VolumeInfo: s.info}, nil
 }
 
-func (s *restoreVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
-	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.diskLow}, nil
+func (s *restoreVolumeServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
+	return &volume_server_pb.VacuumVolumeCheckResponse{DiskSpaceLow: s.diskLow && !s.canDeleteMark, CanDeleteMark: s.canDeleteMark}, s.checkErr
 }
 
 func (s *restoreVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.changes = append(s.changes, "writable")
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
 func (s *restoreVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
-	s.marked = req
+	s.changes = append(s.changes, fmt.Sprintf("read-only, persist %v, can delete %v", req.Persist, req.CanDelete))
 	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
 }
 

@@ -44,13 +44,14 @@ type replicaNeedles interface {
 	// remove deletes a needle on this replica only.
 	remove(rep *restoreReplica, volumeId uint32, key types.NeedleId, cookie types.Cookie) error
 	// makeWritable lifts the read-only mark of the replica, and returns what
-	// puts the same mark back, also when it failed half-way.
+	// puts the same mark back, also when it failed half-way. It returns nil for
+	// a replica that has no mark.
 	makeWritable(rep *restoreReplica, volumeId uint32) (putBack func() error, err error)
 }
 
 var (
 	errReplicaReadOnly = errors.New("read-only, only -restoreToReadOnly copies to it")
-	errStaysReadOnly   = errors.New("still read-only, its server may be low on disk space")
+	errDiskSpaceLow    = errors.New("its server is low on disk space")
 	errUnreferenced    = errors.New("its file does not have it any more")
 	// errManifestUnreadable leaves it open what else than its direct chunks a file has.
 	errManifestUnreadable = errors.New("its chunk manifest cannot be read")
@@ -195,9 +196,9 @@ func (r *chunkRestorer) restoreChunk(volumeId uint32, item *Item, name string, h
 			continue
 		}
 		if target.vinfo.isReadOnly && madeWritable[target] == nil {
-			fmt.Fprintf(r.writer, "volume %d on %s is made writable to copy to it\n", volumeId, target.dataNodeId)
 			putBack, err := r.needles.makeWritable(target, volumeId)
 			if putBack != nil {
+				fmt.Fprintf(r.writer, "volume %d on %s is made writable to copy to it\n", volumeId, target.dataNodeId)
 				madeWritable[target] = putBack
 			}
 			if err != nil {
@@ -316,29 +317,36 @@ func (s volumeServerNeedles) remove(rep *restoreReplica, volumeId uint32, key ty
 
 func (s volumeServerNeedles) makeWritable(rep *restoreReplica, volumeId uint32) (putBack func() error, err error) {
 	persisted := false // in the volume's .vif, where it outlives a restart
+	marked := true
 	if err := s.call(rep, func(ctx context.Context, client volume_server_pb.VolumeServerClient) error {
 		status, err := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: volumeId})
+		if err != nil {
+			return fmt.Errorf("read volume file status: %w", err)
+		}
 		persisted = status.GetVolumeInfo().GetReadOnly()
-		return err
-	}); err != nil {
-		return nil, fmt.Errorf("read volume file status: %w", err)
+		if persisted || !rep.vinfo.canDelete {
+			return nil
+		}
+		// Low disk space makes a volume read-only without a mark: one that is
+		// put on it would outlast the low space.
+		check, err := client.VacuumVolumeCheck(ctx, &volume_server_pb.VacuumVolumeCheckRequest{VolumeId: volumeId})
+		if err != nil {
+			return fmt.Errorf("check for a read-only mark: %w", err)
+		}
+		if check.DiskSpaceLow {
+			return errDiskSpaceLow
+		}
+		marked = check.CanDeleteMark
+		return nil
+	}); err != nil || !marked {
+		return nil, err
 	}
 	mark := func(writable bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), restoreCallTime)
 		defer cancel()
 		return markVolumeState(ctx, s.grpcDialOption, needle.VolumeId(volumeId), rep.vinfo.server, writable, rep.vinfo.canDelete, persisted)
 	}
-	err = mark(true)
-	if rep.vinfo.canDelete && !persisted {
-		// Low disk space makes a volume read-only without a mark: one that is
-		// put on it would outlast the low space.
-		ctx, cancel := context.WithTimeout(context.Background(), restoreCallTime)
-		defer cancel()
-		if status, statusErr := readVolumeStatus(ctx, s.grpcDialOption, rep.vinfo.server, needle.VolumeId(volumeId)); statusErr == nil && status.IsReadOnly {
-			return func() error { return nil }, errors.Join(err, errStaysReadOnly)
-		}
-	}
-	return func() error { return mark(false) }, err
+	return func() error { return mark(false) }, mark(true)
 }
 
 // restoreMissingChunks runs once the volume indexes and the references of the
