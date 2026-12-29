@@ -172,6 +172,15 @@ func TestAFilerStaysInTheRingOfAStoreThatTakesTheLastWrite(t *testing.T) {
 	}
 }
 
+// A peer that the master has removed is still in the ring for a moment. It may be
+// back by then, on another store.
+func TestAFilerDoesNotLeaveTheRingToARemovedPeer(t *testing.T) {
+	c := newWatchedFilers(t, false, nil, false)
+	c.fsA.filer.MetaAggregator.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(c.addrB)}, time.Now())
+	c.storeA.silent.Store(true)
+	require.Never(t, func() bool { return len(c.master.LockRingManager.GetServers("")) < 2 }, storeSilenceLimit+5*storeCheckInterval, time.Millisecond, "a filer left the ring")
+}
+
 // The leave of a filer can reach the master after its next registration, which
 // is on another stream.
 func TestALateLeaveKeepsTheFilerInTheRing(t *testing.T) {

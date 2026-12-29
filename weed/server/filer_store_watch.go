@@ -90,7 +90,7 @@ func (fs *FilerServer) othersMayTakeOver(ctx context.Context) bool {
 	}
 	others := slices.DeleteFunc(slices.Clone(fs.filer.Dlm.LockRing.GetSnapshot()), fs.option.Host.Equals)
 	ma := fs.filer.MetaAggregator
-	if ma == nil || slices.ContainsFunc(others, func(other pb.ServerAddress) bool { return !ma.RanOnThisStore(other) }) {
+	if ma == nil || slices.ContainsFunc(others, func(other pb.ServerAddress) bool { return !ma.SharesStore(other) }) {
 		return false
 	}
 	if len(others) > 0 && !fs.filer.MasterClient.IsRegistered() {
