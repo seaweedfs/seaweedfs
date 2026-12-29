@@ -122,6 +122,11 @@ func classifyCopySourceError(entry *filer_pb.Entry, err error) s3err.ErrorCode {
 		errors.Is(err, errInvalidVersionID) || errors.Is(err, ErrDeleteMarker) {
 		return s3err.ErrNoSuchKey
 	}
+	return failedLookupCode(err)
+}
+
+// failedLookupCode answers a lookup that did not tell whether the entry is there.
+func failedLookupCode(err error) s3err.ErrorCode {
 	if isTransientFilerError(err) {
 		return s3err.ErrServiceUnavailable
 	}
