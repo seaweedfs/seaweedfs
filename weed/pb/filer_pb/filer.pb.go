@@ -221,6 +221,9 @@ const (
 	WriteCondition_IF_CHUNKS_EQUAL          WriteCondition_Kind = 9  // fail unless the stored chunk fid multiset equals fids (absent entry = no chunks)
 	WriteCondition_IF_ENTRY_EQUAL           WriteCondition_Kind = 10 // fail unless the stored entry equals expected_entry
 	WriteCondition_IF_OBJECT_EXISTS         WriteCondition_Kind = 11 // fail if absent or a plain directory, one holding no object of its own (If-Match: * on a null version)
+	WriteCondition_IF_INODE                 WriteCondition_Kind = 12 // fail if absent or the stored inode number is not inode
+	WriteCondition_IF_EXTENDED_EXISTS       WriteCondition_Kind = 13 // fail if absent or without the attribute ext_key
+	WriteCondition_IF_EXTENDED_NOT_EXISTS   WriteCondition_Kind = 14 // fail if present with the attribute ext_key
 )
 
 // Enum value maps for WriteCondition_Kind.
@@ -238,6 +241,9 @@ var (
 		9:  "IF_CHUNKS_EQUAL",
 		10: "IF_ENTRY_EQUAL",
 		11: "IF_OBJECT_EXISTS",
+		12: "IF_INODE",
+		13: "IF_EXTENDED_EXISTS",
+		14: "IF_EXTENDED_NOT_EXISTS",
 	}
 	WriteCondition_Kind_value = map[string]int32{
 		"NONE":                     0,
@@ -252,6 +258,9 @@ var (
 		"IF_CHUNKS_EQUAL":          9,
 		"IF_ENTRY_EQUAL":           10,
 		"IF_OBJECT_EXISTS":         11,
+		"IF_INODE":                 12,
+		"IF_EXTENDED_EXISTS":       13,
+		"IF_EXTENDED_NOT_EXISTS":   14,
 	}
 )
 
@@ -8453,6 +8462,7 @@ type WriteCondition_Clause struct {
 	GateValue     string                 `protobuf:"bytes,8,opt,name=gate_value,json=gateValue,proto3" json:"gate_value,omitempty"`              // gate value (e.g. retention mode COMPLIANCE for governance bypass)
 	Fids          []string               `protobuf:"bytes,9,rep,name=fids,proto3" json:"fids,omitempty"`                                         // chunk fid strings for IF_CHUNKS_EQUAL
 	ExpectedEntry *Entry                 `protobuf:"bytes,10,opt,name=expected_entry,json=expectedEntry,proto3" json:"expected_entry,omitempty"` // whole-entry comparison for IF_ENTRY_EQUAL; one with no commit_ts_ns is compared without it
+	Inode         uint64                 `protobuf:"varint,11,opt,name=inode,proto3" json:"inode,omitempty"`                                     // for IF_INODE
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8555,6 +8565,13 @@ func (x *WriteCondition_Clause) GetExpectedEntry() *Entry {
 		return x.ExpectedEntry
 	}
 	return nil
+}
+
+func (x *WriteCondition_Clause) GetInode() uint64 {
+	if x != nil {
+		return x.Inode
+	}
+	return 0
 }
 
 type IndexInodesRequest_Item struct {
@@ -9002,9 +9019,9 @@ const file_filer_proto_rawDesc = "" +
 	"\x0flink_must_exist\x18\x0f \x01(\bR\rlinkMustExist\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9e\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf6\x05\n" +
 	"\x0eWriteCondition\x129\n" +
-	"\aclauses\x18\x01 \x03(\v2\x1f.filer_pb.WriteCondition.ClauseR\aclauses\x1a\xc9\x02\n" +
+	"\aclauses\x18\x01 \x03(\v2\x1f.filer_pb.WriteCondition.ClauseR\aclauses\x1a\xdf\x02\n" +
 	"\x06Clause\x121\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1d.filer_pb.WriteCondition.KindR\x04kind\x12\x14\n" +
 	"\x05etags\x18\x02 \x03(\tR\x05etags\x12\x1b\n" +
@@ -9018,7 +9035,8 @@ const file_filer_proto_rawDesc = "" +
 	"gate_value\x18\b \x01(\tR\tgateValue\x12\x12\n" +
 	"\x04fids\x18\t \x03(\tR\x04fids\x126\n" +
 	"\x0eexpected_entry\x18\n" +
-	" \x01(\v2\x0f.filer_pb.EntryR\rexpectedEntry\"\x84\x02\n" +
+	" \x01(\v2\x0f.filer_pb.EntryR\rexpectedEntry\x12\x14\n" +
+	"\x05inode\x18\v \x01(\x04R\x05inode\"\xc6\x02\n" +
 	"\x04Kind\x12\b\n" +
 	"\x04NONE\x10\x00\x12\x11\n" +
 	"\rIF_NOT_EXISTS\x10\x01\x12\r\n" +
@@ -9032,7 +9050,10 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fIF_CHUNKS_EQUAL\x10\t\x12\x12\n" +
 	"\x0eIF_ENTRY_EQUAL\x10\n" +
 	"\x12\x14\n" +
-	"\x10IF_OBJECT_EXISTS\x10\v\"\x8a\a\n" +
+	"\x10IF_OBJECT_EXISTS\x10\v\x12\f\n" +
+	"\bIF_INODE\x10\f\x12\x16\n" +
+	"\x12IF_EXTENDED_EXISTS\x10\r\x12\x1a\n" +
+	"\x16IF_EXTENDED_NOT_EXISTS\x10\x0e\"\x8a\a\n" +
 	"\x0eObjectMutation\x121\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1d.filer_pb.ObjectMutation.TypeR\x04type\x12\x1c\n" +
 	"\tdirectory\x18\x02 \x01(\tR\tdirectory\x12\x12\n" +
