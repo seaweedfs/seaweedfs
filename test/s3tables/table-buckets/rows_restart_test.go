@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +18,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
 )
 
+// packageDir is read at start: the in-process cluster changes the working directory.
+var packageDir, _ = os.Getwd()
+
 // weedBinary is the weed binary WEED_BINARY names, or one built for the test.
 func weedBinary(t *testing.T) string {
 	t.Helper()
@@ -27,9 +29,7 @@ func weedBinary(t *testing.T) string {
 	}
 	bin := filepath.Join(t.TempDir(), "weed")
 	build := exec.Command("go", "build", "-o", bin, "github.com/seaweedfs/seaweedfs/weed")
-	// the in-process cluster changes the working directory
-	_, source, _, _ := runtime.Caller(0)
-	build.Dir = filepath.Dir(source)
+	build.Dir = packageDir
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	require.NoError(t, build.Run(), "build weed")
 	return bin
