@@ -5829,7 +5829,7 @@ pub async fn status_handler(
     for loc in &store.locations {
         for (_vid, vol) in loc.iter_volumes() {
             // without waiting for a write, whose disk may be slow or hang
-            let status = vol.collect_status();
+            let status = vol.collect_status().unwrap_or_default();
             let mut vol_info = serde_json::Map::new();
             vol_info.insert("Id".to_string(), serde_json::Value::from(vol.id.0));
             vol_info.insert(

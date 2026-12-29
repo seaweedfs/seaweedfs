@@ -19,6 +19,7 @@ use crate::remote_storage::s3_tier::{S3TierBackend, S3TierConfig};
 use crate::storage::erasure_coding::ec_shard::EcShardDiskCheck;
 use crate::storage::store::Store;
 use crate::storage::types::{NeedleId, VolumeId};
+use crate::storage::volume::{FIRST_STATUS_WAIT, Volume};
 use crate::storage::volume_report::VolumeReportKey;
 use crate::storage::volume_report_hash::report_hash;
 
@@ -784,7 +785,7 @@ async fn do_heartbeat(
         // This master may know nothing about this server, and has not yet said
         // whether it understands digests, so start from the whole list, read
         // from the volumes.
-        state.store.read().unwrap().reset_volume_reporting();
+        await_first_statuses(state.store.read().unwrap().reset_volume_reporting());
         collect_heartbeat_with_snapshot(config, state)
     })
     .await?;
@@ -1534,6 +1535,17 @@ async fn ec_tick_pass(
     .await
 }
 
+/// Waits for the writes that hold a volume, without the store: a volume that
+/// hangs is given up on here, and the report leaves it out at once.
+fn await_first_statuses(volumes: Vec<Arc<Volume>>) {
+    for vol in &volumes {
+        vol.prepare_status();
+    }
+    for vol in &volumes {
+        vol.collect_status();
+    }
+}
+
 /// Collect volume information into a Heartbeat message.
 fn collect_heartbeat_with_snapshot(
     config: &HeartbeatConfig,
@@ -1814,7 +1826,17 @@ fn build_heartbeat_with_ec_status(
             loc.disk_free_bytes.load(Ordering::Relaxed);
 
         for (_, vol) in loc.iter_volumes() {
-            let status = vol.collect_status();
+            let Some(status) = vol.collect_status() else {
+                warn!(
+                    "Volume {}: held by a write for over {:?} - not reporting to master",
+                    vol.id.0, FIRST_STATUS_WAIT
+                );
+                // The master goes on from the largest needle id with new ones.
+                if vol.max_file_key_read() > max_file_key {
+                    max_file_key = vol.max_file_key_read();
+                }
+                continue;
+            };
             if status.max_file_key > max_file_key {
                 max_file_key = status.max_file_key;
             }
@@ -2423,6 +2445,62 @@ mod tests {
         }
         store.volume_report.reset();
         store
+    }
+
+    /// The first report to a master waits for the volumes being written, but
+    /// not for one on a disk that hangs: the server's other volumes are
+    /// reported without it.
+    #[test]
+    fn test_first_report_leaves_out_a_volume_whose_write_hangs() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::Cookie;
+        use std::time::Instant;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(reporting_store(temp_dir.path().to_str().unwrap(), 3));
+        let mut n = Needle {
+            id: NeedleId(77),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store
+            .write_volume_needle(VolumeId(2), &mut n, false)
+            .unwrap();
+        let report = |volumes: Vec<Arc<Volume>>| {
+            let (reported, heartbeat) = std::sync::mpsc::channel();
+            let store = store.clone();
+            std::thread::spawn(move || {
+                await_first_statuses(volumes);
+                let (hb, ..) =
+                    build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, true);
+                let _ = reported.send(hb);
+            });
+            let hb = heartbeat
+                .recv_timeout(Duration::from_secs(8))
+                .expect("the report waits for the write that hangs");
+            let mut ids: Vec<u32> = hb.volumes.iter().map(|v| v.id).collect();
+            ids.sort();
+            (ids, hb.max_file_key)
+        };
+        assert_eq!(report(store.reset_volume_reporting()).0, [1, 2, 3]);
+
+        let hanging = store.find_volume(VolumeId(2)).unwrap().1.clone();
+        let io = hanging.io_write_for_test();
+        let volumes = store.reset_volume_reporting();
+        hanging.end_first_status_wait_for_test();
+        assert_eq!(report(volumes), (vec![1, 3], 77));
+        drop(io);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while report(Vec::new()).0 != [1, 2, 3] {
+            assert!(
+                Instant::now() < deadline,
+                "the volume was not reported once the write was done"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     // Until the master says it compares digests it may be one that reads a

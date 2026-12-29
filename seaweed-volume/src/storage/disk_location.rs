@@ -1149,7 +1149,7 @@ impl DiskLocation {
             if vol.is_read_only() {
                 continue;
             }
-            let used = vol.disk_footprint();
+            let used = vol.disk_footprint().unwrap_or(0);
             if volume_size_limit > used {
                 unused += volume_size_limit - used;
             }
