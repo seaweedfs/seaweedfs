@@ -41,6 +41,28 @@ func (m *mockIamS3ApiConfig) PutPolicies(policies *Policies) (err error) {
 	return nil
 }
 
+func TestGroupsHaveAnArnAndPath(t *testing.T) {
+	iama := &IamApiServer{s3ApiConfig: &mockIamS3ApiConfig{}}
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "u"}}}
+	created, iamErr := iama.CreateGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	assert.Nil(t, iamErr)
+	s3cfg.Groups[0].Members = []string{"u"}
+	got, iamErr := iama.GetGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	assert.Nil(t, iamErr)
+	forUser, iamErr := iama.ListGroupsForUser(s3cfg, url.Values{"UserName": {"u"}})
+	assert.Nil(t, iamErr)
+
+	for name, group := range map[string]*iam.Group{
+		"CreateGroup":       &created.CreateGroupResult.Group,
+		"GetGroup":          &got.GetGroupResult.Group,
+		"ListGroups":        iama.ListGroups(s3cfg, url.Values{}).ListGroupsResult.Groups[0],
+		"ListGroupsForUser": forUser.ListGroupsForUserResult.Groups[0],
+	} {
+		assert.Equal(t, "arn:aws:iam::000000000000:group/g", aws.StringValue(group.Arn), name)
+		assert.Equal(t, "/", aws.StringValue(group.Path), name)
+	}
+}
+
 func TestGetActionsUserPath(t *testing.T) {
 
 	policyDocument := policy_engine.PolicyDocument{
