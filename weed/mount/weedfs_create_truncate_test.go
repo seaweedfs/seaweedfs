@@ -1,0 +1,266 @@
+package mount
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+const (
+	ifNotExists  = filer_pb.WriteCondition_IF_NOT_EXISTS
+	ifEntryEqual = filer_pb.WriteCondition_IF_ENTRY_EQUAL
+)
+
+// conditionLogFiler notes the condition each create came with. As the filer
+// does, it lets a file keep its number and creation time when it is stored over.
+type conditionLogFiler struct {
+	*lostCreateFiler
+	// looked and refused are what other clients put at the name after each
+	// lookup and each refused create, one after the other: nil for nothing.
+	looked, refused []*filer_pb.Entry
+
+	logMu sync.Mutex
+	kinds []filer_pb.WriteCondition_Kind
+}
+
+func (s *conditionLogFiler) next(states *[]*filer_pb.Entry) {
+	if len(*states) > 0 {
+		s.put((*states)[0])
+		*states = (*states)[1:]
+	}
+}
+
+func (s *conditionLogFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.logMu.Lock()
+	for _, c := range r.GetCondition().GetClauses() {
+		s.kinds = append(s.kinds, c.Kind)
+	}
+	s.logMu.Unlock()
+	if old := s.stored(); old != nil {
+		r = proto.Clone(r).(*filer_pb.CreateEntryRequest)
+		r.Entry.Attributes.Inode, r.Entry.Attributes.Crtime = old.Attributes.Inode, old.Attributes.Crtime
+	}
+	resp, err := s.lostCreateFiler.CreateEntry(ctx, r)
+	if resp.GetError() != "" {
+		s.next(&s.refused)
+	}
+	return resp, err
+}
+
+func (s *conditionLogFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	defer s.next(&s.looked)
+	return s.lostCreateFiler.LookupDirectoryEntry(ctx, r)
+}
+
+func (s *conditionLogFiler) conditions() []filer_pb.WriteCondition_Kind {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	return slices.Clone(s.kinds)
+}
+
+// newTruncatingCreate opens /file, which the filer does not have, by a create
+// with flags for user 1000 of group 20, and gives it the one chunk mine.
+func newTruncatingCreate(t *testing.T, flags uint32) (wfs *WFS, fh *FileHandle, fake *conditionLogFiler, mine []*filer_pb.FileChunk) {
+	t.Helper()
+	fake = &conditionLogFiler{lostCreateFiler: newLostCreateFiler(nil)}
+	mine = []*filer_pb.FileChunk{lostCreateChunk(1)}
+	wfs, fh = newLostCreate(t, fake, mine, nil)
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 1000, 20 })
+	fh.installCreated(fh.GetEntry().GetEntry(), true, createTruncatedBy(&fuse.CreateIn{
+		InHeader: fuse.InHeader{Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}},
+		Flags:    flags,
+	}))
+	return wfs, fh, fake, mine
+}
+
+// peerFile is what another client has made at /file since: a file of 900
+// bytes, of the user that opens /file here, who has the uid 2000 at the filer.
+func peerFile(edit func(*filer_pb.Entry)) *filer_pb.Entry {
+	e := &filer_pb.Entry{Name: "file", Chunks: []*filer_pb.FileChunk{lostCreateChunk(8), lostCreateChunk(9)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 99, Crtime: 5, Mtime: 6, FileMode: 0o644, Uid: 2000, Gid: 20, FileSize: 900}}
+	if edit != nil {
+		edit(e)
+	}
+	return e
+}
+
+// Two clients open a new file with O_CREAT|O_TRUNC, as two runs of a program
+// that writes its output do. Neither finds one, and both creates wait for the
+// close. The one that closes last stores its content, as it does where both
+// opened one file: the later open emptied it.
+func TestTruncatingCreateGoesOverAFileMadeSince(t *testing.T) {
+	const trunc = syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		peer  *filer_pb.Entry
+		ok    bool
+	}{
+		{"a file", trunc, peerFile(nil), true},
+		{"an empty file", trunc, peerFile(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 }), true},
+		{"with O_APPEND as well", trunc | syscall.O_APPEND, peerFile(nil), true},
+		{"without O_TRUNC", syscall.O_CREAT | syscall.O_WRONLY, peerFile(nil), false},
+		// With writeback, O_EXCL does not go to the filer at the open either.
+		{"with O_EXCL", trunc | syscall.O_EXCL, peerFile(nil), false},
+		{"a file of someone else", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 2001, 21 }), false},
+		// The open would have kept what this create would replace.
+		{"a file of someone else that its group may write", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.FileMode = 2001, 0o664 }), false},
+		{"a file of another group", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.Gid = 21 }), false},
+		{"a file with another mode", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), false},
+		{"a file with extended attributes", trunc, peerFile(func(e *filer_pb.Entry) { e.Extended = map[string][]byte{"xattr-user.tag": []byte("a")} }), false},
+		{"a file made read-only", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o444 }), false},
+		{"a file with another name", trunc, peerFile(func(e *filer_pb.Entry) { e.HardLinkId, e.HardLinkCounter = []byte("link"), 2 }), false},
+		{"a file with an object in remote storage", trunc, peerFile(func(e *filer_pb.Entry) { e.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "s3", RemoteSize: 900} }), false},
+		{"a symlink", trunc, peerFile(func(e *filer_pb.Entry) {
+			e.Attributes.FileMode, e.Attributes.SymlinkTarget = uint32(1<<27)|0o777, "/elsewhere"
+		}), false},
+		{"a directory", trunc, peerFile(func(e *filer_pb.Entry) { e.IsDirectory, e.Attributes.FileMode = true, uint32(1<<31)|0o755 }), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, mine := newTruncatingCreate(t, tc.flags)
+			fake.put(tc.peer)
+
+			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+			if !tc.ok {
+				if code == fuse.OK {
+					t.Fatalf("flush = OK, stored %v", fake.stored())
+				}
+				if got := fake.stored(); !proto.Equal(got, tc.peer) {
+					t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
+				}
+				return
+			}
+			if code != fuse.OK {
+				t.Fatalf("flush = %v, want OK", code)
+			}
+			if got, want := fake.conditions(), []filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual}; !slices.Equal(got, want) {
+				t.Fatalf("creates went out under %v, want %v", got, want)
+			}
+			requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, filer.TotalSize(mine))
+		})
+	}
+}
+
+// The other client may have renamed its file away, or changed it once more, by
+// the time this one looks or sends again.
+func TestTruncatingCreateWhileTheNameChanges(t *testing.T) {
+	const trunc = syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC
+	changed := func(key uint64) *filer_pb.Entry {
+		return peerFile(func(e *filer_pb.Entry) { e.Chunks[0].Fid.FileKey = key })
+	}
+	for _, tc := range []struct {
+		name            string
+		looked, refused []*filer_pb.Entry
+		want            []filer_pb.WriteCondition_Kind
+	}{
+		{"gone when it looks", nil, []*filer_pb.Entry{nil},
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists}},
+		{"gone after it looked", []*filer_pb.Entry{nil}, nil,
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifNotExists}},
+		{"changed after it looked", []*filer_pb.Entry{changed(20), changed(21)}, nil,
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifEntryEqual, ifEntryEqual}},
+		{"gone and made again", []*filer_pb.Entry{changed(20)}, []*filer_pb.Entry{nil},
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists, ifEntryEqual}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, mine := newTruncatingCreate(t, trunc)
+			fake.put(peerFile(nil))
+			fake.looked, fake.refused = tc.looked, tc.refused
+
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+				t.Fatalf("flush = %v, want OK", code)
+			}
+			if got := fake.conditions(); !slices.Equal(got, tc.want) {
+				t.Fatalf("creates went out under %v, want %v", got, tc.want)
+			}
+			requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, filer.TotalSize(mine))
+		})
+	}
+}
+
+// With the answer of a send lost, the file may be that send with a write of
+// another client since, which was acknowledged. The create does not go over it.
+func TestTruncatingCreateWhoseAnswerWasLostKeepsAPeersChange(t *testing.T) {
+	wfs, fh, fake, _ := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
+	fake.lose.Store(1)
+	var peers *filer_pb.Entry
+	fake.afterLost = func(s *lostCreateFiler) {
+		peers = s.stored()
+		peers.Chunks = append(peers.Chunks, lostCreateChunk(2))
+		peers.Attributes.FileSize = 200
+		s.put(peers)
+	}
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+		t.Fatal("flush = OK over a peer's acknowledged write")
+	}
+	if got := fake.stored(); !proto.Equal(got, peers) {
+		t.Fatalf("stored %v, want the peer's %v", got, peers)
+	}
+}
+
+// The handle goes on after a flush that went over another client's file: what
+// it writes next is stored over its own, and it stays the file at the name.
+func TestTruncatingCreateGoesOnAfterItWentOverAFile(t *testing.T) {
+	wfs, fh, fake, mine := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
+	fake.put(peerFile(nil))
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	if out := (&fuse.EntryOut{}); wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, "file", out) != fuse.OK || out.Size != 100 {
+		t.Fatalf("lookup shows %d bytes, want 100", out.Size)
+	}
+	mine = append(mine, lostCreateChunk(2))
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, mine[1])
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata.Store(true)
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("second flush = %v, want OK", code)
+	}
+	if got, want := fake.conditions(), []filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifEntryEqual}; !slices.Equal(got, want) {
+		t.Fatalf("creates went out under %v, want %v", got, want)
+	}
+	requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, 200)
+	if got := fh.FullPath(); got != util.FullPath("/file") {
+		t.Fatalf("the handle is at %q, want /file", got)
+	}
+}
+
+// The open passes on how it was made, and by whom.
+func TestCreateRemembersATruncatingOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		want  bool
+	}{
+		{"with O_TRUNC", syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC, true},
+		{"without", syscall.O_CREAT | syscall.O_WRONLY, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, _ := newCreateTestWFS(t)
+			opener := fuse.Owner{Uid: 1000, Gid: 20}
+			in := &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: opener}}, Flags: tc.flags, Mode: 0o644}
+			out := &fuse.CreateOut{}
+			if code := wfs.Create(nil, in, "new", out); code != fuse.OK {
+				t.Fatalf("create = %v", code)
+			}
+			fh := wfs.GetHandle(FileHandleId(out.Fh))
+			if fh.baseEntry.Load() != nil {
+				t.Fatal("the create is published already: the test did not run the path it models")
+			}
+			if got := fh.truncatedBy; (got != nil) != tc.want || got != nil && *got != opener {
+				t.Fatalf("the handle has %v as who truncates, want %v by %v", got, tc.want, opener)
+			}
+		})
+	}
+}

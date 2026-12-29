@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -858,17 +859,20 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// An unpublished create expects no entry at its name. One that a
 			// send of this create stored, its answer lost, is the create
 			// done: publish the handle's entry over it.
-			stored := wfs.ownLostCreate(ctx, fh, request, sent, local, fold, mayStore)
-			if stored == nil {
+			if stored := wfs.ownLostCreate(ctx, fh, request, sent, local, fold, mayStore); stored != nil {
+				glog.V(0).Infof("content flush %s/%s: a send of this create whose answer was lost stored it; publishing over it", request.Directory, request.Entry.Name)
+				guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+			} else if again := wfs.createAgain(ctx, fh, request, mayStore); again != nil {
+				guard = again
+			} else {
 				return resp, merged, err
 			}
-			glog.V(0).Infof("content flush %s/%s: a send of this create whose answer was lost stored it; publishing over it", request.Directory, request.Entry.Name)
-			// The refusal was over the create's own entry, no one else's.
+			// The refusal was over the create's own entry, or one that it
+			// replaces or that is gone.
 			publication.refused = false
-			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
 			continue
 		}
-		stored, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+		stored, _, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
 		if stored == nil {
 			return resp, nil, err
 		}
@@ -917,10 +921,58 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	}
 }
 
+// createAgain returns the condition under which to send an unpublished create
+// again that was refused over a file another client has made since, or nil to
+// let the refusal stand. An open with O_TRUNC wants the file empty whether it
+// is there or not. Had the other client's been there, the open would have
+// emptied it and this content gone into it, so it goes over that file now. By
+// now the name may be free as well: the other client renamed its file away.
+//
+// Any other create would have opened that file with what it holds, and is
+// refused. So is one with a send whose answer was lost: what is there may be
+// that send, with another client's change since (see ownLostCreate). And so is
+// one over a file whose owner, mode or extended attributes the open would have
+// kept and this create would replace.
+func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest, mayStore bool) *filer_pb.WriteCondition_Clause {
+	if fh.truncatedBy == nil || mayStore || len(fh.markSince(nil).sends) > 0 {
+		return nil
+	}
+	stored, _, free := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+	if free {
+		glog.V(1).Infof("content flush %s/%s: the file made here since the open is gone again; creating this one", request.Directory, request.Entry.Name)
+		return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+	}
+	if stored == nil || !wfs.mayTruncate(*fh.truncatedBy, stored) || !sameButContent(stored, request.Entry) {
+		return nil
+	}
+	glog.V(0).Infof("content flush %s/%s: another client made a file here since the open with O_TRUNC; publishing over it", request.Directory, request.Entry.Name)
+	return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+}
+
+// mayTruncate reports whether an open with O_TRUNC by opener would empty
+// stored, and nothing else: it is a regular file which opener may write, with
+// no other name and no object elsewhere.
+func (wfs *WFS) mayTruncate(opener fuse.Owner, stored *filer_pb.Entry) bool {
+	if stored.IsDirectory || stored.GetAttributes() == nil || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+		return false
+	}
+	held := proto.Clone(stored).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(held)
+	a := held.Attributes
+	return os.FileMode(a.FileMode).IsRegular() && hasAccess(opener.Uid, opener.Gid, a.Uid, a.Gid, a.FileMode, fuse.W_OK)
+}
+
+// sameButContent reports whether stored loses nothing but its content when sent
+// is stored over it. The filer keeps the number and the creation time.
+func sameButContent(stored, sent *filer_pb.Entry) bool {
+	was, is := stored.GetAttributes(), sent.GetAttributes()
+	return was.GetUid() == is.GetUid() && was.GetGid() == is.GetGid() && was.GetFileMode() == is.GetFileMode() && len(stored.Extended) == 0
+}
+
 // lookupRefusedEntry reads the entry a refused create ran into, with its log
 // position, within one filer call: a read that stalls must not hold or replay
-// the refusal.
-func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry, tsNs int64) {
+// the refusal. gone reports the filer's answer that nothing is there.
+func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry, tsNs int64, gone bool) {
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
 	_ = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -928,9 +980,10 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 		if err == nil {
 			stored, tsNs = found.Entry, found.LogTsNs
 		}
+		gone = errors.Is(err, filer_pb.ErrNotFound)
 		return err
 	})
-	return stored, tsNs
+	return stored, tsNs, gone
 }
 
 // ownLostCreate returns the entry that refused an unpublished create when a

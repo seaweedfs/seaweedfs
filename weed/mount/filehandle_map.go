@@ -6,7 +6,9 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -201,12 +203,12 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 // No new handle is made for an inode path does not lead to any more: an event
 // took the name off it. With the handle in the map it no longer can, unseen by
 // the handle: see moveUnopened.
-func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPath, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
-	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) bool {
+func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPath, inode uint64, entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) (*FileHandle, FileHandleId, bool, bool) {
+	return i.acquireFileHandle(wfs, inode, entry, 0, 0, in.Flags&syscall.O_APPEND != 0, nil, func(fh *FileHandle) bool {
 		if named, found := wfs.inodeToPath.GetInode(path); !found || named != inode {
 			return false
 		}
-		fh.installCreated(entry, deferred)
+		fh.installCreated(entry, deferred, createTruncatedBy(in))
 		return true
 	})
 }
