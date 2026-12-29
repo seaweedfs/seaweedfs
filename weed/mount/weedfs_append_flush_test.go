@@ -1022,6 +1022,37 @@ func TestAppendAdoptsHardLinkMadeBeforeReadback(t *testing.T) {
 	}
 }
 
+// A peer links the file between the append and its reply, which lacks the link:
+// the link's event waits for the flush, and the handle takes the link from it.
+func TestAppendReplyDoesNotUndoAHardLink(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.linkAfterAppend = true
+	delivered := make(chan bool, 1)
+	fake.afterAppend = func() {
+		linked := meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: appendLogTsNs + 1}
+		go func() {
+			handled, _, _ := wfs.invalidateOpenFileHandle(linked)
+			delivered <- handled
+		}()
+		select {
+		case <-delivered:
+			t.Error("the link's event did not wait for the flush")
+			delivered <- true
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	if !<-delivered {
+		t.Fatal("the link's event did not reach the open handle")
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	if id := string(fh.GetEntry().GetEntry().GetHardLinkId()); id != appendHardLinkId {
+		t.Fatalf("handle hard link = %q, want %q", id, appendHardLinkId)
+	}
+}
+
 // The read after the append is charged to the flush's budget: a filer that
 // does not answer it holds the handle's lock no longer than the budget, and
 // the handle is left to settle on the next flush.
