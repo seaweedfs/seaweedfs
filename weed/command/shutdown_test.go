@@ -121,10 +121,11 @@ func TestGracefulStopGrpcLeavesAnRPCThatIgnoresItsCancel(t *testing.T) {
 	t.Cleanup(func() { close(stuck) }) // before the server's own cleanup, which waits for the RPC
 
 	stopped := make(chan struct{})
+	// the wait after the cancel is no longer than the timeout
 	go func() { gracefulStopGrpc(grpcS, 50*time.Millisecond); close(stopped) }()
 	select {
 	case <-stopped:
-	case <-time.After(cancelledRequestsWait):
+	case <-time.After(cancelledRequestsWait / 2):
 		t.Fatal("an RPC that ignores its cancelled context held up the stop")
 	}
 }
