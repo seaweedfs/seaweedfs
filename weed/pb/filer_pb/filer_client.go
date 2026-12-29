@@ -75,13 +75,12 @@ func GetEntry(ctx context.Context, filerClient FilerClient, fullFilePath util.Fu
 // It comes with the lookup of "/", which is not stored. The lookup of another
 // entry tells the position of its last change if that is later, and an earlier
 // change to something else can still be on its way then. A client that may only
-// read below dir has to make do with that one. A filer that does not tell the
-// position gives 0.
+// read below dir lists dir instead: the position of a listing is not raised by
+// what it shows. A filer that does not tell the position gives 0.
 func LogPosition(ctx context.Context, client SeaweedFilerClient, dir util.FullPath) (tsNs int64, err error) {
 	resp, err := client.LookupDirectoryEntry(ctx, &LookupDirectoryEntryRequest{Directory: "/"})
 	if status.Code(err) == codes.PermissionDenied && dir != "/" {
-		parent, name := dir.DirAndName()
-		resp, err = client.LookupDirectoryEntry(ctx, &LookupDirectoryEntryRequest{Directory: parent, Name: name})
+		return DoSeaweedListWithSnapshot(ctx, client, dir, "", func(*Entry, bool) error { return nil }, "", false, 1, 0)
 	}
 	return resp.GetLogTsNs(), err
 }
