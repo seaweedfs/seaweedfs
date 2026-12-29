@@ -18368,13 +18368,20 @@ mod tests {
                 }))
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let all_wait = !read.is_finished() && !peer_read.is_finished() && !delete.is_finished();
+        // The volume and this test have the set, and so does each lookup from when it
+        // has let go of the store; the delete has it for its journal as well.
+        for _ in 0..500 {
+            if Arc::strong_count(&deleted_needles) == 6 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let lookups = Arc::strong_count(&deleted_needles);
         let store_is_free = state.store.try_write().is_ok();
         drop(disk_hangs);
 
-        assert!(all_wait);
         assert!(store_is_free, "the store waits for the disk");
+        assert_eq!(lookups, 6, "not all of them wait for the disk");
         let needle = read.await.unwrap().unwrap().unwrap();
         assert!(needle.data.starts_with(b"test data for needle 2"));
         peer_read.await.unwrap().unwrap();

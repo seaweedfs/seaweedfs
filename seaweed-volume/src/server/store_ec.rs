@@ -138,10 +138,10 @@ fn with_ec_index_entry<T>(
             };
             ecv.index()
         };
-        let entry = index.find(needle_id)?;
+        let entry = index.find(needle_id);
         let store = state.store.read().unwrap();
         match store.find_ec_volume(vid) {
-            Some(ecv) if ecv.has_index(&index) => return Ok(Some(then(ecv, entry))),
+            Some(ecv) if ecv.has_index(&index) => return Ok(Some(then(ecv, entry?))),
             Some(_) => {} // unmounted and mounted again since
             None => return Ok(None),
         }
