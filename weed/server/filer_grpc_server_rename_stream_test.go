@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -61,6 +62,70 @@ func TestStreamRenameOntoNonEmptyDirectoryEndsItsTransaction(t *testing.T) {
 	}
 	if _, err := store.FindEntry(context.Background(), "/a"); err != nil {
 		t.Fatalf("source after the refusal: %v", err)
+	}
+}
+
+// failOnceStore fails one read of the directory dir: the first lookup of it, or
+// the first listing.
+type failOnceStore struct {
+	*renameTestStore
+	dir                util.FullPath
+	failFind, failList bool
+}
+
+func (s *failOnceStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if p == s.dir && s.failFind {
+		s.failFind = false
+		return nil, errors.New("find: transient failure")
+	}
+	return s.renameTestStore.FindEntry(ctx, p)
+}
+
+func (s *failOnceStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
+	if dir == s.dir && s.failList {
+		s.failList = false
+		return "", errors.New("list: transient failure")
+	}
+	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dir, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+}
+
+// A directory is renamed over an empty one only. When the store cannot say what
+// is in the target, the rename is refused: moved into a directory with files,
+// the source's files replace those of the same names.
+func TestStreamRenameOntoADirectoryThatCannotBeReadIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail func(s *failOnceStore)
+		want string
+	}{
+		{"its listing fails", func(s *failOnceStore) { s.failList = true }, "list /b: list: transient failure"},
+		{"its lookup fails", func(s *failOnceStore) { s.failFind = true }, "look up /b: find: transient failure"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := &failOnceStore{renameTestStore: newRenameTestStore(), dir: "/b"}
+			store.strictTx = true
+			store.entries["/a"] = newDirectoryEntry("/a", 101)
+			store.entries["/a/x.txt"] = newFileEntry("/a/x.txt", 102)
+			store.entries["/b"] = newDirectoryEntry("/b", 103)
+			store.entries["/b/x.txt"] = newFileEntry("/b/x.txt", 104)
+			c.fail(store)
+
+			stream, err := streamRename(t, store, "a", "b")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("StreamRenameEntry error = %v, want %q", err, c.want)
+			}
+			if n := store.openTransactions(); n != 0 {
+				t.Errorf("%d transaction(s) left open after the refusal", n)
+			}
+			if len(stream.sent) != 0 {
+				t.Errorf("sent %d responses for a refused rename", len(stream.sent))
+			}
+			for path, inode := range map[util.FullPath]uint64{"/a": 101, "/a/x.txt": 102, "/b": 103, "/b/x.txt": 104} {
+				if entry, err := store.FindEntry(context.Background(), path); err != nil || entry.Inode != inode {
+					t.Errorf("%s after the refusal: %v, %v, want inode %d", path, entry, err, inode)
+				}
+			}
+		})
 	}
 }
 

@@ -385,12 +385,19 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			// follow https://pubs.opengroup.org/onlinepubs/000095399/functions/rename.html
 			targetDir := newParent.Child(req.NewName)
 			newEntry, err := fs.filer.FindEntry(ctx, targetDir)
+			if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return false, fmt.Errorf("look up %s: %w", targetDir, err)
+			}
 			if err == nil {
 				if !newEntry.IsDirectory() {
 					return false, fmt.Errorf("%s is not directory", targetDir)
 				}
-				if entries, _, _ := fs.filer.ListDirectoryEntries(ctx, targetDir, "", false, 1, "", "", ""); len(entries) > 0 {
+				entries, _, listErr := fs.filer.ListDirectoryEntries(ctx, targetDir, "", false, 1, "", "", "")
+				if len(entries) > 0 {
 					return false, fmt.Errorf("%s is not empty", targetDir)
+				}
+				if listErr != nil {
+					return false, fmt.Errorf("list %s: %w", targetDir, listErr)
 				}
 			}
 		}
