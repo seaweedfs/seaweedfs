@@ -2918,6 +2918,8 @@ func TestIsRetryableSourceError(t *testing.T) {
 	}{
 		{"503 refusal", wrapped(http.StatusServiceUnavailable, "http://unavailable.example:8080/5617,01abc: 503 Service Unavailable: retry later"), true},
 		{"429 refusal", wrapped(http.StatusTooManyRequests, "http://127.0.0.1:8080/5617,01abc: 429 Too Many Requests"), true},
+		{"502 of a proxy", wrapped(http.StatusBadGateway, "http://127.0.0.1:8080/5617,01abc: 502 Bad Gateway"), true},
+		{"504 of a proxy", wrapped(http.StatusGatewayTimeout, "http://127.0.0.1:8080/5617,01abc: 504 Gateway Timeout"), true},
 		{"500 with transient message", wrapped(http.StatusInternalServerError, "http://127.0.0.1:8080/5617,01abc: 500 Internal Server Error: service unavailable"), false},
 		{"500 behind transient hostname", wrapped(http.StatusInternalServerError, "http://unavailable.example:8080/5617,01abc: 500 Internal Server Error"), false},
 		{"404", wrapped(http.StatusNotFound, "http://unavailable.example:8080/5617,01abc: 404 Not Found"), false},

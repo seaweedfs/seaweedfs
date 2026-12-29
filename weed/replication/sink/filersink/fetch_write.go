@@ -708,12 +708,17 @@ func isRetryableUploadError(err error) bool {
 // error text also carries the source URL, so a host name containing a transient
 // keyword (such as "unavailable") must not turn a persistent answer like a 500
 // into an endless retry. 429 and 503 are the refusals a volume server sends
-// while it is short of capacity, so those stay retryable. Upload failures use
-// the same rule for the target host name.
+// while it is short of capacity, and 502 and 504 come from a proxy that does
+// not reach it, so those stay retryable. Upload failures use the same rule for
+// the target host name.
 func isRetryableSourceError(err error) bool {
 	var statusErr *util_http.HTTPStatusError
 	if errors.As(err, &statusErr) {
-		return statusErr.StatusCode == http.StatusTooManyRequests || statusErr.StatusCode == http.StatusServiceUnavailable
+		switch statusErr.StatusCode {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
 	}
 	return isRetryableUploadError(err)
 }
