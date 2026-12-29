@@ -26,11 +26,22 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 }
 
 // isRetryableFilerCall decides whether withFilerClient tries a failed call
-// again. A filer verdict, such as a read-only path, and a consumer that
+// again. A filer's answer, such as a read-only path, and a consumer that
 // stopped following are final whatever their message says, and the path or
 // cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+	return !filerAnswered(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+}
+
+// filerAnswered reports whether err is what a filer said about the entry, which
+// another filer would say too: a verdict, no entry there, or an entry that is
+// not the one the request expects. An update answers the last two with a status.
+func filerAnswered(err error) bool {
+	if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) {
+		return true
+	}
+	st, answered := util.ServerStatus(err)
+	return answered && (st.Code() == codes.NotFound || st.Code() == codes.FailedPrecondition)
 }
 
 // endsFollowAttempt reports a metadata follow its consumer ended, for good or
@@ -82,12 +93,11 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 
 			if err != nil {
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
-				// A verdict or a missing entry is the filer's answer, and
-				// another filer would give the same one. Stop here, so that a
-				// later filer's transport error cannot replace it and turn it
-				// into a retry. A consumer that stopped following, or asked to
-				// resubscribe, is done with this attempt on every filer.
-				if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) || endsFollowAttempt(err) {
+				// Stop at a filer's answer, so that a later filer's transport
+				// error cannot replace it and turn it into a retry. A consumer
+				// that stopped following, or asked to resubscribe, is done with
+				// this attempt on every filer.
+				if filerAnswered(err) || endsFollowAttempt(err) {
 					atomic.StoreInt32(&wfs.option.filerIndex, answered)
 					return err
 				}
