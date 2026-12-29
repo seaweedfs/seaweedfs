@@ -344,12 +344,9 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	if out.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return
 	}
-	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
-		if told := int64(out.Size) + 1; fh.kernelSize.Load() != told {
-			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
-			fh.kernelSize.Store(told)
-		}
-	}
+	// After the record is written and unlocked: a handle that is being made takes
+	// the size from there, or is found.
+	defer wfs.noteKernelSize(inode, out.Size)
 	sent := kernelAttr{size: out.Size, mtime: out.Mtime, mtimensec: out.Mtimensec}
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
@@ -368,6 +365,17 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	}
 	wfs.makeKernelAttrRoom(now)
 	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies})
+}
+
+// noteKernelSize has the open handle of a file go by the size of an attribute
+// reply.
+func (wfs *WFS) noteKernelSize(inode, size uint64) {
+	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+		if told := int64(size) + 1; fh.kernelSize.Load() != told {
+			fh.kernelSizeSince.Store(time.Now()) // first: who sees the size goes by it
+			fh.kernelSize.Store(told)
+		}
+	}
 }
 
 // makeKernelAttrRoom frees a slot of a full kernelAttrs, under openMtimeMu:
