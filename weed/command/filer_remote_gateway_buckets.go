@@ -207,9 +207,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					// comes to it, so a table without it from then on has it
 					// unmounted.
 					had, has := replaced.Mappings[bucket], newMappings.Mappings[bucket]
-					if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() == mount.MountedAtNs || !beforeMount(resp, mount) {
+					if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || !beforeMount(resp, mount) {
 						delete(later, bucket)
-					} else if has == nil {
+					} else {
+						// Also in place of an earlier mount of the bucket.
 						newMappings.Mappings[bucket] = mount
 					}
 				}

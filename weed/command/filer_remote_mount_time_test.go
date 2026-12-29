@@ -106,14 +106,18 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 	require.NoError(t, err)
 	withBucket, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}})
 	require.NoError(t, err)
+	earlier, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+		bucket: {Name: "cloud", Bucket: "gold", Path: "/", MountedAtNs: 30}}})
+	require.NoError(t, err)
 	type table struct {
 		content []byte
 		time    int64
 		mounted bool
 	}
 	for name, tables := range map[string][]table{
-		"a table from before the mount": {{content, 90, true}, {content, 99, true}, {withBucket, 99, true}},
-		"a table from after an unmount": {{content, 101, false}},
+		"a table from before the mount":             {{content, 90, true}, {content, 99, true}, {withBucket, 99, true}},
+		"a table from after an unmount":             {{content, 101, false}},
+		"a table of an earlier mount of the bucket": {{earlier, 40, true}, {content, 50, true}, {withBucket, 99, true}},
 		// The time of a mount is a little ahead, so the next change can seem older.
 		"unmounted right after the mount": {{withBucket, 98, true}, {content, 99, false}},
 	} {
@@ -127,6 +131,9 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 				old = table.content
 				_, mounted := option.mappings.Mappings[bucket]
 				require.Equal(t, table.mounted, mounted, "at %d", table.time)
+				if mounted {
+					require.Equal(t, mount.MountedAtNs, option.mappings.Mappings[bucket].MountedAtNs, "at %d", table.time)
+				}
 			}
 		})
 	}
