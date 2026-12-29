@@ -20,11 +20,6 @@ func render(t *testing.T, settings ...string) (string, []map[string]interface{})
 	for _, setting := range settings {
 		args = append(args, "--set", setting)
 	}
-	return renderManifests(t, args...)
-}
-
-func renderManifests(t *testing.T, args ...string) (string, []map[string]interface{}) {
-	t.Helper()
 	output, err := exec.Command("helm", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm: %v\n%s", err, output)
