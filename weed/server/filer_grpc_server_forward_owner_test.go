@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -277,5 +279,138 @@ func TestForwardedConditionalUpdateAppliedOnceRingsAgree(t *testing.T) {
 	}
 	if got := c.stored(t, p); got != "via-A" {
 		t.Fatalf("stored %q after the losing update, want via-A", got)
+	}
+}
+
+// ownerThatStarts is A and B while B starts: A's ring has B, and B's ring has
+// only a third filer. B does not know A then, so a request that A passes on
+// looks to B like one whose client set is_moved. learn gives B the ring of both.
+func ownerThatStarts(t *testing.T) (c *twoFilers, p util.FullPath, learn func()) {
+	t.Helper()
+	c = newTwoFilers(t, func(fs *FilerServer) { fs.posixLocks = posixlock.NewManager() })
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrB})
+	both := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsB, 0, both)
+	p = c.keyOwnedBy(t, c.addrB, c.addrB)
+	setRing(c.fsB, 0, []pb.ServerAddress{"192.0.2.1:8888"})
+	return c, p, func() { c.fsB.filer.Dlm.LockRing.SetSnapshot(slices.Clone(both), 2) }
+}
+
+// An owner that does not know the filer yet that passes a write on to it refuses
+// the write, as it refuses any marker that a client set. The client did not set
+// it: its write is made once the owner has heard of the filer, and is refused
+// as not made, not as not allowed, when that takes too long.
+func TestForwardedWriteWaitsUntilTheOwnerKnowsThisFiler(t *testing.T) {
+	writes := []struct {
+		name string
+		send func(c *twoFilers, p util.FullPath, stored *filer_pb.Entry) error
+	}{
+		{"exclusive create", func(c *twoFilers, p util.FullPath, _ *filer_pb.Entry) error {
+			dir, name := p.DirAndName()
+			return pb.WithFilerClient(false, 0, c.addrA, c.dial, func(client filer_pb.SeaweedFilerClient) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+					Directory: dir, OExcl: true, SkipCheckParentDirectory: true,
+					Entry: &filer_pb.Entry{
+						Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Inode: 9},
+						Extended: map[string][]byte{"v": []byte("via-A")},
+					},
+				})
+				if err == nil && resp.Error != "" {
+					err = errors.New(resp.Error)
+				}
+				return err
+			})
+		}},
+		{"conditional update", func(c *twoFilers, p util.FullPath, stored *filer_pb.Entry) error {
+			return c.update(c.addrA, p, stored, "via-A")
+		}},
+		{"transaction", func(c *twoFilers, p util.FullPath, _ *filer_pb.Entry) error {
+			dir, name := p.DirAndName()
+			return pb.WithFilerClient(false, 0, c.addrA, c.dial, func(client filer_pb.SeaweedFilerClient) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+					LockKey: string(p), RouteKey: entryRouteKey(p),
+					Mutations: []*filer_pb.ObjectMutation{{
+						Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: dir, Name: name,
+						SetExtended: map[string][]byte{"v": []byte("via-A")},
+					}},
+				})
+				if err == nil && resp.Error != "" {
+					err = errors.New(resp.Error)
+				}
+				return err
+			})
+		}},
+	}
+	for _, write := range writes {
+		create := write.name == "exclusive create"
+		t.Run(write.name, func(t *testing.T) {
+			c, p, learn := ownerThatStarts(t)
+			var stored *filer_pb.Entry
+			if !create {
+				stored = c.seed(t, p)
+			}
+			timer := time.AfterFunc(200*time.Millisecond, learn)
+			defer timer.Stop()
+			if err := write.send(c, p, stored); err != nil {
+				t.Fatalf("a write passed on before the owner knew the filer: %v", err)
+			}
+			if got := c.stored(t, p); got != "via-A" {
+				t.Fatalf("stored %q, want via-A", got)
+			}
+		})
+		t.Run(write.name+", owner does not hear of the filer", func(t *testing.T) {
+			slack := notWriteOwnerRetrySlack
+			notWriteOwnerRetrySlack = 200 * time.Millisecond
+			t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+			c, p, _ := ownerThatStarts(t)
+			var stored *filer_pb.Entry
+			if !create {
+				stored = c.seed(t, p)
+			}
+			if err := write.send(c, p, stored); !filer_pb.IsNotWriteOwner(err) {
+				t.Fatalf("a write that the owner did not take: %v, want NOT_WRITE_OWNER", err)
+			}
+			if create && !c.absent(t, p) {
+				t.Fatal("a refused create left an entry")
+			}
+			if !create && c.stored(t, p) != "seed" {
+				t.Fatalf("stored %q after a refused write, want seed", c.stored(t, p))
+			}
+		})
+	}
+}
+
+// A lock is asked for again by the client, which goes by the status.
+func TestForwardedLockToAnOwnerThatDoesNotKnowThisFiler(t *testing.T) {
+	c, _, learn := ownerThatStarts(t)
+	var key string
+	for i := 0; key == "" && i < 4000; i++ {
+		ring := lock_manager.NewLockRing(0)
+		ring.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 1)
+		if k := fmt.Sprintf("s3.fuse.lock:/x%d", i); ring.GetPrimary(k) == c.addrB {
+			key = k
+		}
+	}
+	lock := func() (resp *filer_pb.PosixLockResponse, err error) {
+		err = pb.WithFilerClient(false, 0, c.addrA, c.dial, func(client filer_pb.SeaweedFilerClient) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			resp, err = client.PosixLock(ctx, &filer_pb.PosixLockRequest{
+				Key: key, Op: filer_pb.PosixLockOp_TRY_LOCK, Lock: pbLock(0, 99, posixlock.Write, 1, 1, 7, false),
+			})
+			return err
+		})
+		return resp, err
+	}
+	if _, err := lock(); !filer_pb.IsLockUnsettled(err) {
+		t.Fatalf("lock before the owner knew the filer: %v, want lock unsettled", err)
+	}
+	learn()
+	if resp, err := lock(); err != nil || !resp.GetGranted() {
+		t.Fatalf("lock once the owner knew the filer: granted %v, error %v", resp.GetGranted(), err)
 	}
 }
