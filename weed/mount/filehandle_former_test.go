@@ -180,12 +180,13 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		apart time.Duration
-		fails bool
+		fails string // before or after the open
 		want  int64
 	}{
-		{"one that came alone", time.Minute, false, is + 1},
-		{"one that fails", time.Minute, true, kernelSizeUnsure},
-		{"two at a time", 0, false, kernelSizeUnsure},
+		{"one that came alone", time.Minute, "", is + 1},
+		{"one that fails", time.Minute, "after", kernelSizeUnsure},
+		{"one that has failed", time.Minute, "before", kernelSizeUnsure},
+		{"two at a time", 0, "", kernelSizeUnsure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFormerTest(t, 'a', was)
@@ -196,8 +197,11 @@ func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
 			f.advance(tc.apart)
 			began := f.wfs.kernelAttrClock()
 			reply(is)
+			if tc.fails == "before" {
+				f.wfs.distrustKernelReply(f.inode, began)
+			}
 			f.openFile()
-			if tc.fails {
+			if tc.fails == "after" {
 				f.wfs.distrustKernelReply(f.inode, began)
 			}
 			if told := f.wfs.GetHandle(FileHandleId(f.fh)).kernelSize.Load(); told != tc.want {

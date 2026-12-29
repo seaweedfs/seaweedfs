@@ -203,7 +203,7 @@ func (wfs *WFS) invalidateOpenMtimeCache(inode uint64) {
 	wfs.openMtimeMu.Lock()
 	delete(wfs.openMtimeCache, inode)
 	if record := wfs.kernelAttrRecordOf(inode); record != nil {
-		record.unknown = true
+		record.unknown, record.failed = true, false
 	}
 	wfs.openMtimeMu.Unlock()
 }
@@ -221,7 +221,12 @@ func (wfs *WFS) distrustKernelAttr(inode uint64) {
 // distrustKernelReply is distrustKernelAttr for a request that began then,
 // recorded its reply, and has failed or still can.
 func (wfs *WFS) distrustKernelReply(inode uint64, began time.Time) {
-	wfs.distrustKernelAttr(inode)
+	wfs.openMtimeMu.Lock()
+	if record := wfs.kernelAttrRecordOf(inode); record != nil {
+		record.unknown = true
+		record.failed = record.failed || !record.at.Before(began)
+	}
+	wfs.openMtimeMu.Unlock()
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 		// Without another size since, the kernel goes by the one it had.
 		if since, ok := fh.kernelSizeSince.Load().(time.Time); ok && !since.Before(began) {
@@ -237,11 +242,11 @@ func (wfs *WFS) takeKernelSize(fh *FileHandle) {
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
 	record := wfs.kernelAttrRecordOf(fh.inode)
-	if record == nil || record.unknown {
+	if record == nil || record.unknown && !record.failed {
 		return
 	}
 	size := int64(record.size) + 1
-	if record.mixed {
+	if record.mixed || record.failed {
 		size = kernelSizeUnsure
 	}
 	fh.kernelSizeSince.Store(record.at)
@@ -298,6 +303,8 @@ type kernelAttrRecord struct {
 	// its way (not with lateAttrReplies). The kernel may hold its attributes
 	// all the same, so an open refreshes; a reply starts over.
 	unknown bool
+	// failed: the last reply did, so the kernel may go by the one before.
+	failed bool
 	// lateAt is when the last reply was sent that a notify was meant to retire
 	// and need not have (lateAttrReplies). While the kernel may trust it, an
 	// open sends the notify again, whatever was replied since.
