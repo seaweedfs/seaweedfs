@@ -363,6 +363,9 @@ func TestJSONSchemaDecoder_InferRecordTypeIsStable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if len(recordType.Fields) != 4 {
+			t.Fatalf("got %d fields, want 4", len(recordType.Fields))
+		}
 		for i, field := range recordType.Fields {
 			if want := string(rune('a' + i)); field.Name != want || field.FieldIndex != int32(i) {
 				t.Fatalf("field %d is %s with index %d, want %s", i, field.Name, field.FieldIndex, want)
