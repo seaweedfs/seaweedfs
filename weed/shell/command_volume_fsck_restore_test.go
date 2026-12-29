@@ -17,6 +17,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -460,23 +461,15 @@ func TestFsckRestoreFailsWhenAChunkIsLost(t *testing.T) {
 func TestFsckRestoreCallsHaveADeadline(t *testing.T) {
 	var calls, unbounded []string // one call at a time
 	server := &restoreVolumeServer{}
-	srv := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	address := startRestoreVolumeServer(t, server, grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		calls = append(calls, path.Base(info.FullMethod))
 		if _, bounded := ctx.Deadline(); !bounded {
 			unbounded = append(unbounded, path.Base(info.FullMethod))
 		}
 		return handler(ctx, req)
 	}))
-	volume_server_pb.RegisterVolumeServerServer(srv, server)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
-	pb.InvalidateGrpcConnection(lis.Addr().String())
 
-	rep := &restoreReplica{vinfo: VInfo{server: pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port))}}
+	rep := &restoreReplica{vinfo: VInfo{server: address, canDelete: true}}
 	s := volumeServerNeedles{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	s.cookie(rep, 7, 0xb)
 	s.read(rep, 7, stored(0xb, 1))
@@ -496,7 +489,7 @@ func TestFsckRestoreCallsHaveADeadline(t *testing.T) {
 			t.Errorf("remove with the answer %v: %v", c.result, err)
 		}
 	}
-	want := []string{"VolumeNeedleStatus", "ReadVolumeFileStatus", "ReadNeedleBlob", "WriteNeedleBlob", "ReadVolumeFileStatus", "VolumeMarkWritable", "VolumeMarkReadonly",
+	want := []string{"VolumeNeedleStatus", "ReadVolumeFileStatus", "ReadNeedleBlob", "WriteNeedleBlob", "ReadVolumeFileStatus", "VolumeMarkWritable", "VolumeStatus", "VolumeMarkReadonly",
 		"BatchDelete", "BatchDelete", "BatchDelete"}
 	if !slices.Equal(calls, want) || len(unbounded) > 0 {
 		t.Errorf("calls %q, want %q; without a deadline: %q", calls, want, unbounded)
@@ -506,14 +499,76 @@ func TestFsckRestoreCallsHaveADeadline(t *testing.T) {
 	}
 }
 
+// A volume can be read-only for low disk space alone. A mark put on it after the
+// restore would keep it read-only once there is space again.
+func TestFsckRestoreLeavesNoMarkOnAVolumeThatHadNone(t *testing.T) {
+	marked := &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}
+	for _, c := range []struct {
+		name      string
+		canDelete bool
+		server    *restoreVolumeServer
+		lifted    bool
+		putBack   *volume_server_pb.VolumeMarkReadonlyRequest
+	}{
+		{"low disk space", true, &restoreVolumeServer{diskLow: true}, false, nil},
+		{"a mark until the restart", true, &restoreVolumeServer{}, true, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: 7, CanDelete: true}},
+		{"a mark in the .vif, and low disk space", true, &restoreVolumeServer{diskLow: true, info: marked}, true, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: 7, CanDelete: true, Persist: true}},
+		{"a mark that refuses deletes, and low disk space", false, &restoreVolumeServer{diskLow: true}, true, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: 7}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rep := &restoreReplica{vinfo: VInfo{server: startRestoreVolumeServer(t, c.server), isReadOnly: true, canDelete: c.canDelete}}
+			putBack, err := volumeServerNeedles{grpc.WithTransportCredentials(insecure.NewCredentials())}.makeWritable(rep, 7)
+			if (err == nil) != c.lifted || !c.lifted && !errors.Is(err, errStaysReadOnly) {
+				t.Fatalf("make it writable: %v", err)
+			}
+			if err := putBack(); err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(c.server.marked, c.putBack) {
+				t.Fatalf("marked %v, want %v", c.server.marked, c.putBack)
+			}
+		})
+	}
+}
+
+func startRestoreVolumeServer(t *testing.T, server *restoreVolumeServer, opts ...grpc.ServerOption) pb.ServerAddress {
+	t.Helper()
+	srv := grpc.NewServer(opts...)
+	volume_server_pb.RegisterVolumeServerServer(srv, server)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	pb.InvalidateGrpcConnection(lis.Addr().String())
+	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port))
+}
+
 type restoreVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	deleteResult *volume_server_pb.DeleteResult
 	deleted      []string
+	info         *volume_server_pb.VolumeInfo
+	diskLow      bool // read-only with no mark, too
+	marked       *volume_server_pb.VolumeMarkReadonlyRequest
 }
 
 func (s *restoreVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
-	return &volume_server_pb.ReadVolumeFileStatusResponse{Version: uint32(needle.GetCurrentVersion())}, nil
+	return &volume_server_pb.ReadVolumeFileStatusResponse{Version: uint32(needle.GetCurrentVersion()), VolumeInfo: s.info}, nil
+}
+
+func (s *restoreVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.diskLow}, nil
+}
+
+func (s *restoreVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+func (s *restoreVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.marked = req
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
 }
 
 func (s *restoreVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {

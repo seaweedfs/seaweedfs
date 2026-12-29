@@ -50,6 +50,7 @@ type replicaNeedles interface {
 
 var (
 	errReplicaReadOnly = errors.New("read-only, only -restoreToReadOnly copies to it")
+	errStaysReadOnly   = errors.New("still read-only, its server may be low on disk space")
 	errUnreferenced    = errors.New("its file does not have it any more")
 	// errManifestUnreadable leaves it open what else than its direct chunks a file has.
 	errManifestUnreadable = errors.New("its chunk manifest cannot be read")
@@ -327,7 +328,17 @@ func (s volumeServerNeedles) makeWritable(rep *restoreReplica, volumeId uint32) 
 		defer cancel()
 		return markVolumeState(ctx, s.grpcDialOption, needle.VolumeId(volumeId), rep.vinfo.server, writable, rep.vinfo.canDelete, persisted)
 	}
-	return func() error { return mark(false) }, mark(true)
+	err = mark(true)
+	if rep.vinfo.canDelete && !persisted {
+		// Low disk space makes a volume read-only without a mark: one that is
+		// put on it would outlast the low space.
+		ctx, cancel := context.WithTimeout(context.Background(), restoreCallTime)
+		defer cancel()
+		if status, statusErr := readVolumeStatus(ctx, s.grpcDialOption, rep.vinfo.server, needle.VolumeId(volumeId)); statusErr == nil && status.IsReadOnly {
+			return func() error { return nil }, errors.Join(err, errStaysReadOnly)
+		}
+	}
+	return func() error { return mark(false) }, err
 }
 
 // restoreMissingChunks runs once the volume indexes and the references of the
