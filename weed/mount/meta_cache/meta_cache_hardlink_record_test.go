@@ -492,6 +492,14 @@ func TestLinkRefreshDuringARebuild(t *testing.T) {
 		"after a failed lookup, listed after a later link": {250, 300, 4, 4, func(mc *MetaCache) error {
 			return mc.UpdateHardLinkCount(ctx, "/d2/f", linkedFileId, 3, time.Unix(50, 0), 200)
 		}},
+		"after a failed lookup, listed after a later delete": {150, 300, 2, 2, func(mc *MetaCache) error {
+			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+				Directory: "/d1", TsNs: 250, EventNotification: &filer_pb.EventNotification{OldEntry: linkedName("/d1/g", linkedFileId, 24, 3).ToProtoEntry()},
+			}, SubscriberMetadataResponseApplyOptions); err != nil {
+				return err
+			}
+			return mc.UpdateHardLinkCount(ctx, "/d2/f", linkedFileId, 3, time.Unix(50, 0), 200)
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mc, expire := newLinkedFile(t)

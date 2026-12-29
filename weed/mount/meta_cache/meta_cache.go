@@ -669,7 +669,7 @@ func (mc *MetaCache) UpdateHardLinkCount(ctx context.Context, path util.FullPath
 }
 
 func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, versionTsNs int64) error {
-	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, hardLinkId) > versionTsNs {
+	if versionTsNs != 0 && mc.linksCountedSinceLocked(ctx, hardLinkId, versionTsNs+1) {
 		return nil
 	}
 	row, err := mc.leveldbStore.FindEntry(ctx, path)
