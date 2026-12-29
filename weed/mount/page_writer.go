@@ -107,8 +107,8 @@ func (pw *PageWriter) Destroy() {
 	pw.randomWriter.Destroy()
 }
 
-func (pw *PageWriter) EvictOneWritableChunk() bool {
-	return pw.randomWriter.EvictOneWritableChunk()
+func (pw *PageWriter) EvictOneWritableChunk(inUse bool) bool {
+	return pw.randomWriter.EvictOneWritableChunk(inUse)
 }
 
 func (pw *PageWriter) ProactiveFlush(nowNs, idleThresholdNs, maxHoldNs, fillRatio int64, frontierLag int, isSequential bool) bool {
