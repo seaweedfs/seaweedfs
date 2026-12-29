@@ -187,7 +187,11 @@ func TestStopSubscriptionsEndsWriteStreams(t *testing.T) {
 	require.NoError(t, writing.Send(&filer_pb.StreamMutateEntryRequest{RequestId: 7, Request: &filer_pb.StreamMutateEntryRequest_CreateRequest{
 		CreateRequest: &filer_pb.CreateEntryRequest{Directory: "/d", Entry: &filer_pb.Entry{Name: "slow", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}},
 	}}))
-	<-storing
+	select {
+	case <-storing:
+	case <-ctx.Done():
+		t.Fatal("the create did not reach the store")
+	}
 
 	fs.StopSubscriptions()
 	_, err = idle.Recv()
