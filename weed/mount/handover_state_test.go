@@ -1013,6 +1013,7 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 // its own start time and miss what happened in between.
 func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src := newHandoverWFS(t)
+	startFakeFiler(t, src, &positionFiler{})
 	before := time.Now().UnixNano()
 	started := src.metadataFollowStart().UnixNano()
 	if started < before {

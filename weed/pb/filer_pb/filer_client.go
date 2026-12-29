@@ -62,6 +62,22 @@ func GetEntry(ctx context.Context, filerClient FilerClient, fullFilePath util.Fu
 	return
 }
 
+// LogPosition returns how far into the metadata log the filer's reads go: they
+// show every change up to there, and what they do not show yet comes after it.
+// A client that keeps what it reads follows the log from the position it took
+// before its first read. The time on its own clock is no such position: the
+// clock can be ahead of the filer's, and the filer can still be behind other
+// filers, whose changes keep the time they were made at. fullpath is looked up
+// for it and has to exist. A filer that does not tell gives 0.
+func LogPosition(ctx context.Context, client SeaweedFilerClient, fullpath util.FullPath) (tsNs int64, err error) {
+	dir, name := fullpath.DirAndName()
+	resp, err := LookupEntry(ctx, client, &LookupDirectoryEntryRequest{Directory: dir, Name: name})
+	if err != nil {
+		return 0, err
+	}
+	return resp.LogTsNs, nil
+}
+
 // ListSnapshotTsNsTrailerKey carries the listing snapshot in the ListEntries
 // stream trailer, so empty listings can convey it without a response older
 // consumers would mistake for an entry.

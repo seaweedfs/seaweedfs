@@ -681,6 +681,8 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		go wfs.loopRenewPosixLeases()
 	}
 
+	// Before the first read that the subscription keeps current.
+	followStart := wfs.metadataFollowStart()
 	if err := wfs.PrepareBackgroundTasks(); err != nil {
 		return err
 	}
@@ -706,7 +708,7 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	wfs.metaFollowMu.Lock()
 	follower := wfs.metaFollower
 	wfs.metaFollowMu.Unlock()
-	wfs.followMetadataUpdates(wfs.metadataFollowStart(), follower)
+	wfs.followMetadataUpdates(followStart, follower)
 	go wfs.loopCheckQuota()
 	go wfs.loopFlushDirtyMetadata()
 	go wfs.loopEvictIdleDirCache()
@@ -737,11 +739,12 @@ func (wfs *WFS) PrepareBackgroundTasks() error {
 	return nil
 }
 
-// metadataFollowStart is where the metadata subscription starts: now, or the
-// position a predecessor process handed over. It is also recorded as the
-// subscription's position, so a mount that hands over before its first event
-// passes on where it started rather than nothing: its successor would
-// otherwise start at its own start time and miss the events in between.
+// metadataFollowStart is where the metadata subscription starts: how far the
+// reads of the filer go now, or the position a predecessor process handed over.
+// It is also recorded as the subscription's position, so a mount that hands
+// over before its first event passes on where it started rather than nothing:
+// its successor would otherwise start where it starts itself and miss the
+// events in between.
 func (wfs *WFS) metadataFollowStart() time.Time {
 	startTime := time.Now()
 	if wfs.handoverMetaTsNs > 0 {
@@ -751,9 +754,22 @@ func (wfs *WFS) metadataFollowStart() time.Time {
 		// replaces a subscription only for a higher epoch. Seconds since the
 		// epoch grow with every generation and every reconnect adds only one.
 		wfs.metaCache.SetSubscriptionEpoch(time.Now().Unix())
+	} else if tsNs, err := wfs.filerLogPosition(); err != nil {
+		glog.Warningf("the filer does not say where to follow its changes from, starting at the time here: %v", err)
+	} else if tsNs > 0 {
+		startTime = time.Unix(0, tsNs)
 	}
 	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
 	return startTime
+}
+
+// filerLogPosition is filer_pb.LogPosition of the mount's filer.
+func (wfs *WFS) filerLogPosition() (tsNs int64, err error) {
+	err = wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) (callErr error) {
+		tsNs, callErr = filer_pb.LogPosition(ctx, client, util.FullPath(wfs.option.FilerMountRootPath))
+		return callErr
+	})
+	return tsNs, err
 }
 
 // followMetadataUpdates starts the subscription that keeps the meta cache
