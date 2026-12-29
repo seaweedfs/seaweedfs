@@ -395,7 +395,13 @@ impl CompactNeedleMap {
     /// increments deletion counter, even if needle doesn't exist or is
     /// already deleted (important for replication).
     pub fn delete(&mut self, key: NeedleId, offset: Offset) -> io::Result<Option<Size>> {
-        // Go unconditionally calls nm.m.Delete(), nm.logDelete(), nm.appendToIndexFile()
+        // The .idx row goes first, as in put: a needle only the map dropped is
+        // back after a restart.
+        self.append_to_index_file(key, offset, TOMBSTONE_FILE_SIZE)?;
+        if self.idx_file.is_some() {
+            self.idx_file_offset += NEEDLE_MAP_ENTRY_SIZE as u64;
+        }
+
         let deleted_bytes = self.map.delete(key).unwrap_or(Size(0));
 
         // Match Go's logDelete -> LogDeletionCounter: only increment when oldSize > 0.
@@ -406,12 +412,6 @@ impl CompactNeedleMap {
             self.metric
                 .deletion_byte_count
                 .fetch_add(deleted_bytes.0 as u64, Ordering::Relaxed);
-        }
-
-        // Always write tombstone to idx file (matching Go)
-        self.append_to_index_file(key, offset, TOMBSTONE_FILE_SIZE)?;
-        if self.idx_file.is_some() {
-            self.idx_file_offset += NEEDLE_MAP_ENTRY_SIZE as u64;
         }
 
         if deleted_bytes.0 > 0 {
