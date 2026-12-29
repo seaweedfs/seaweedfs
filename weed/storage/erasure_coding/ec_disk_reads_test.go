@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,7 +16,7 @@ import (
 func TestEcReadsAreReadsOfTheirDisk(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(dir+"/7.ec00", make([]byte, 16), 0o644))
-	require.NoError(t, os.WriteFile(dir+"/7.ecx", make([]byte, 16), 0o644))
+	require.NoError(t, os.WriteFile(dir+"/7.ecx", make([]byte, types.NeedleMapEntrySize), 0o644))
 	shard, err := NewEcVolumeShard("", dir, "", 7, 0)
 	require.NoError(t, err)
 	defer shard.Close()
@@ -23,7 +24,7 @@ func TestEcReadsAreReadsOfTheirDisk(t *testing.T) {
 	require.NoError(t, err)
 	defer ecx.Close()
 
-	ev := &EcVolume{ecxFile: ecx, ecxFileSize: 16, ecxActualDir: dir}
+	ev := &EcVolume{ecxFile: ecx, ecxFileSize: types.NeedleMapEntrySize, ecxActualDir: dir}
 
 	reads := backend.DiskReadsOf(dir)
 	for range backend.MaxDiskReads {

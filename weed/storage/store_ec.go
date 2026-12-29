@@ -662,10 +662,14 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 			offset, size, intervals, err := localEcVolume.LocateEcShardNeedle(n.Id, localEcVolume.Version)
 			if err != nil {
 				indexErr = fmt.Errorf("locate in local ec volume: %w", err)
-				if errors.Is(err, backend.ErrDiskHangs) {
-					continue // another disk can have the index as well
+				if !errors.Is(err, backend.ErrDiskHangs) {
+					return 0, indexErr
 				}
-				return 0, indexErr
+				// Another disk can have the index as well, but not every delete.
+				if localEcVolume.IsNeedleDeleted(n.Id) {
+					return 0, ErrorDeleted
+				}
+				continue
 			}
 			if size.IsDeleted() {
 				return 0, ErrorDeleted

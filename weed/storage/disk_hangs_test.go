@@ -47,6 +47,11 @@ func TestReadEcShardNeedleWhileADiskHangs(t *testing.T) {
 
 	hangDisk(t, hanging)
 	require.NoError(t, readWrittenEcNeedle(t, store, vid, n))
+
+	// a delete that only the disk that hangs has recorded
+	ev, _ := store.Locations[0].FindEcVolume(vid)
+	require.NoError(t, ev.DeleteNeedleFromEcx(n.Id))
+	require.ErrorIs(t, readWrittenEcNeedle(t, store, vid, n), ErrorDeleted)
 }
 
 // The index of a read-only volume is on its disk: a read that is refused there
