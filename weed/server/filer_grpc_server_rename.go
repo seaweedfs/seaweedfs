@@ -550,14 +550,18 @@ func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, ol
 	if err != nil || current.CommitTsNs != entry.CommitTsNs {
 		return false, false
 	}
-	listed := false
+	// A store that lists in another order (Elasticsearch) has no listing apart
+	// from its entries, so what is stored there is listed.
 	dir, name := entry.FullPath.DirAndName()
-	_, err = fs.filer.Store.ListDirectoryEntries(ctx, util.FullPath(dir), name, true, 1, func(first *filer.Entry) (bool, error) {
-		listed = first.FullPath == entry.FullPath
-		return false, nil
-	})
-	if err == nil && !listed {
-		err = errors.New("its directory does not list it")
+	if fs.filer.ListsInNameOrder(util.FullPath(dir)) {
+		listed := false
+		_, err = fs.filer.Store.ListDirectoryEntries(ctx, util.FullPath(dir), name, true, 1, func(first *filer.Entry) (bool, error) {
+			listed = first.FullPath == entry.FullPath
+			return false, nil
+		})
+		if err == nil && !listed {
+			err = errors.New("its directory does not list it")
+		}
 	}
 	if err == nil {
 		err = fs.filer.EnsureParentDirectories(filer.WithCreatedParents(ctx, createdParents), entry, false)

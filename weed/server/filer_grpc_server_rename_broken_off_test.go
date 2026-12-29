@@ -34,9 +34,16 @@ type brokenOffStore struct {
 	// as Redis stores an entry before it lists it
 	unlisted bool
 	hidden   util.FullPath
+	// with unordered, a listing is not by name and always starts at its beginning
+	unordered bool
 }
 
+func (s *brokenOffStore) ListsUnordered() bool { return s.unordered }
+
 func (s *brokenOffStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
+	if s.unordered {
+		startFileName = ""
+	}
 	return s.renameTestStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, func(entry *filer.Entry) (bool, error) {
 		if entry.FullPath == s.hidden {
 			return true, nil
@@ -336,6 +343,16 @@ func TestRenameTellsOfADirectoryStoredDespiteAnError(t *testing.T) {
 				t.Fatalf("after %d writes: %v", store.writes, slices.Sorted(maps.Keys(store.entries)))
 			}
 		})
+	}
+}
+
+// Elasticsearch lists a directory from its beginning, whatever name it is asked
+// to start at: the first name there says nothing about the one looked for.
+func TestFailedRenameWhereListingsAreNotByName(t *testing.T) {
+	store := &brokenOffStore{renameTestStore: newRenameTestStore(), failAt: 1, takesEffect: true, unordered: true}
+	checkFollowers(t, store, []*filer.Entry{newFileEntry("/d/a", 10)}, atomicAToB)
+	if store.entries["/d/a"] != nil || store.entries["/d/b"] == nil {
+		t.Errorf("the store has %v, want the new name only", slices.Sorted(maps.Keys(store.entries)))
 	}
 }
 
