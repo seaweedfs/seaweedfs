@@ -341,7 +341,11 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 	if err != nil {
 		return "", nil, err
 	}
-	uploadOption.Reassigns = true
+	// Reassigns holds for this call, not for what the caller does with its
+	// option afterwards.
+	option := *uploadOption
+	option.Reassigns = true
+	uploadOption = &option
 	doUploadFunc := func() error {
 		var host string
 		var auth security.EncodedJwt

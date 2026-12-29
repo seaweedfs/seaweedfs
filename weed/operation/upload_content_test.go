@@ -2058,6 +2058,27 @@ func TestUploadToOneVolumeAsksAServerThatDidNotAnswerAgain(t *testing.T) {
 	}
 }
 
+// An option that went through uploadWithRetryData is as the caller made it: a
+// later upload to one URL asks a server that did not answer again.
+func TestUploadWithRetryDataLeavesTheOptionToItsCaller(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+
+	option := &UploadOption{}
+	if _, _, err := newUploader(http.DefaultClient).uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+		return "1,deadbeef", strings.TrimPrefix(server.URL, "http://"), "", false, nil
+	}, option, []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if option.Reassigns {
+		t.Error("the option of the caller says that it reassigns")
+	}
+}
+
 // What the headers of an answer said is kept when ctx ends while its body is
 // read, counted from the answer, and the failure is still ctx's.
 func TestUploadKeepsAnAnswerCutInItsBody(t *testing.T) {
