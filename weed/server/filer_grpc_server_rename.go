@@ -214,7 +214,8 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	effects, err := fs.runRenameTransaction(ctx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
-			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
+			// nothing is done yet, so a conflict here may run again
+			return true, renameSourceLookupError(oldParent.Child(req.OldName), err)
 		}
 		if check != nil {
 			if err := check(ctx, oldEntry); err != nil {
@@ -246,7 +247,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			if _, findErr := fs.filer.FindEntry(ctx, newParent.Child(req.NewName)); findErr == nil {
 				return false, fmt.Errorf("%s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrEntryAlreadyExists)
 			} else if findErr != filer_pb.ErrNotFound {
-				return false, findErr
+				return true, findErr
 			}
 		}
 
@@ -351,7 +352,8 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		held = nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
-			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
+			// nothing is done yet, so a conflict here may run again
+			return true, renameSourceLookupError(oldParent.Child(req.OldName), err)
 		}
 		if req.FailIfTargetExists {
 			// Under the rename's path locks and inside its transaction, so no
@@ -362,7 +364,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			if _, err := fs.filer.FindEntry(ctx, target); err == nil {
 				return false, status.Errorf(codes.AlreadyExists, "%s: %v", target, filer_pb.ErrEntryAlreadyExists)
 			} else if err != filer_pb.ErrNotFound {
-				return false, err
+				return true, err
 			}
 		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
