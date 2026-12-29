@@ -102,6 +102,15 @@ func (c *commandVolumeFsck) Help() string {
 	that any of its shard holders has journaled as deleted. The command fails
 	when one of them cannot be read.
 
+	With -findMissingChunksInFiler -restoreMissingFromReplica, a chunk that a
+	file references and a replica's index does not know is copied to it from a
+	replica that has it, once -applyRestore is given. The reference tells a write
+	that the replica missed from a delete that a vacuum erased, so this repairs
+	what volume.check.disk -resurrectMissingNeedles has to leave alone. A chunk
+	that a replica has deleted is only reported, and a read-only replica is
+	written to only with -restoreToReadOnly. -restoreFromList checks the chunks
+	listed in a file instead of reading the whole filer.
+
 	-cutoffTimeAgo is used to only check chunks older than the cutoff time.
 	This is important because:
 		Chunks are uploaded to volume servers before metadata is committed to filer.
@@ -151,9 +160,28 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	cutoffTimeAgo := fsckCommand.Duration("cutoffTimeAgo", 5*time.Hour, "only include entries on volume servers before this cutoff time to check orphan chunks")
 	modifyTimeAgo := fsckCommand.Duration("modifyTimeAgo", 0, "only include entries after this modify time to check orphan chunks")
 	c.verifyNeedle = fsckCommand.Bool("verifyNeedles", false, "check needles status from volume server")
+	restoreMissing := fsckCommand.Bool("restoreMissingFromReplica", false, "with -findMissingChunksInFiler, find the chunks that one replica lacks and another has; needs no lock without -applyRestore")
+	applyRestore := fsckCommand.Bool("applyRestore", false, "with -restoreMissingFromReplica, copy these chunks to the replicas that lack them")
+	restoreToReadOnly := fsckCommand.Bool("restoreToReadOnly", false, "with -restoreMissingFromReplica -applyRestore, copy to read-only replicas as well: they are writable while the chunks of their volume are copied")
+	restoreFromList := fsckCommand.String("restoreFromList", "", "with -restoreMissingFromReplica, a file with a \"<fid> <path>\" per line: check only these chunks, those that the file at the path still references")
 
 	if err = fsckCommand.Parse(args); err != nil {
 		return err
+	}
+	if !*restoreMissing && (*applyRestore || *restoreToReadOnly || *restoreFromList != "") {
+		return errors.New("-applyRestore, -restoreToReadOnly and -restoreFromList need -restoreMissingFromReplica")
+	}
+	if *restoreMissing && (!*c.findMissingChunksInFiler || *applyPurging || *purgeAbsent) {
+		return errors.New("-restoreMissingFromReplica needs -findMissingChunksInFiler, and neither -reallyDeleteFromVolume nor -reallyDeleteFilerEntries")
+	}
+	var listedChunks []listedChunk
+	if *restoreFromList != "" {
+		if *volumeIds != "" {
+			return errors.New("-restoreFromList names the volumes itself, without -volumeId")
+		}
+		if listedChunks, err = readChunkListFile(util.ResolvePath(*restoreFromList)); err != nil {
+			return err
+		}
 	}
 
 	// The command struct is a singleton registered in init(), so any state
@@ -165,10 +193,16 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.pastSpanChunks.Clear()
 	c.purgedDirs = make(map[util.FullPath]struct{})
 
-	if err = commandEnv.confirmIsLocked(args); err != nil {
-		return
+	// Looking for chunks to restore only reads.
+	if !*restoreMissing || *applyRestore {
+		if err = commandEnv.confirmIsLocked(args); err != nil {
+			return
+		}
 	}
 	c.volumeIds = make(map[uint32]bool)
+	for _, chunk := range listedChunks {
+		c.volumeIds[uint32(chunk.fid.VolumeId)] = true
+	}
 	if *volumeIds != "" {
 		for _, volumeIdStr := range strings.Split(*volumeIds, ",") {
 			volumeIdStr = strings.TrimSpace(volumeIdStr)
@@ -296,8 +330,15 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 			queuePurge, finishPurge = startPurgeWorkers(*c.purgeConcurrency, c.httpDelete)
 		}
 		err = func() error {
-			if err := c.collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo, *purgeAbsent, queuePurge, collectModifyFromAtNs, collectCutoffFromAtNs); err != nil {
+			if len(listedChunks) > 0 {
+				if err := c.collectListedFileIds(listedChunks, dataNodeVolumeIdToVInfo); err != nil {
+					return fmt.Errorf("collectListedFileIds: %w", err)
+				}
+			} else if err := c.collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo, *purgeAbsent, queuePurge, collectModifyFromAtNs, collectCutoffFromAtNs); err != nil {
 				return fmt.Errorf("collectFilerFileIdAndPaths: %w", err)
+			}
+			if *restoreMissing {
+				return c.restoreMissingChunks(dataNodeVolumeIdToVInfo, *applyRestore, *restoreToReadOnly)
 			}
 			for dataNodeId, volumeIdToVInfo := range dataNodeVolumeIdToVInfo {
 				// for each volume, check filer file ids
@@ -498,20 +539,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			for item := range outputChan {
 				i := item.(*Item)
 				if w, ok := writers[i.vid]; ok {
-					util.Uint64toBytes(buffer, i.fileKey)
-					util.Uint32toBytes(buffer[8:], i.cookie)
-					util.Uint32toBytes(buffer[12:], uint32(len(i.path)))
-					if _, err := w.Write(buffer); err != nil {
-						return err
-					}
-					if _, err := w.Write([]byte(i.path)); err != nil {
-						return err
-					}
-					util.Uint32toBytes(buffer[:4], uint32(len(i.hardLinkId)))
-					if _, err := w.Write(buffer[:4]); err != nil {
-						return err
-					}
-					if _, err := w.Write(i.hardLinkId); err != nil {
+					if err := i.writeTo(w, buffer); err != nil {
 						return err
 					}
 				} else if *c.findMissingChunksInFiler {
@@ -805,6 +833,26 @@ type Item struct {
 	purgePath  bool
 }
 
+// writeTo writes the item as readFilerFileIdItems reads it. buffer has
+// readbufferSize bytes.
+func (i *Item) writeTo(w io.Writer, buffer []byte) error {
+	util.Uint64toBytes(buffer, i.fileKey)
+	util.Uint32toBytes(buffer[8:], i.cookie)
+	util.Uint32toBytes(buffer[12:], uint32(len(i.path)))
+	if _, err := w.Write(buffer); err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte(i.path)); err != nil {
+		return err
+	}
+	util.Uint32toBytes(buffer[:4], uint32(len(i.hardLinkId)))
+	if _, err := w.Write(buffer[:4]); err != nil {
+		return err
+	}
+	_, err := w.Write(i.hardLinkId)
+	return err
+}
+
 // lockedWriter serializes concurrent writers — the traversal, the consumer,
 // and the purge workers all log through c.writer at the same time.
 type lockedWriter struct {
@@ -819,6 +867,14 @@ func (lw *lockedWriter) Write(p []byte) (int, error) {
 }
 
 func (c *commandVolumeFsck) readFilerFileIdFile(volumeId uint32, fn func(needleId types.NeedleId, itemPath util.FullPath, hardLinkId []byte)) error {
+	return c.readFilerFileIdItems(volumeId, func(item *Item) {
+		fn(types.NeedleId(item.fileKey), item.path, item.hardLinkId)
+	})
+}
+
+// readFilerFileIdItems calls fn with each chunk of the volume that a file
+// references. The item is used again for the next one.
+func (c *commandVolumeFsck) readFilerFileIdItems(volumeId uint32, fn func(item *Item)) error {
 	fp, err := os.Open(getFilerFileIdFile(c.tempFolder, volumeId))
 	if err != nil {
 		return err
@@ -866,8 +922,7 @@ func (c *commandVolumeFsck) readFilerFileIdFile(volumeId uint32, fn func(needleI
 				return fmt.Errorf("read fid hard link id for volume %d,%x%08x: %w", volumeId, item.fileKey, item.cookie, err)
 			}
 		}
-		needleId := types.NeedleId(item.fileKey)
-		fn(needleId, item.path, item.hardLinkId)
+		fn(item)
 	}
 	return nil
 }
@@ -1218,6 +1273,7 @@ type VInfo struct {
 	collection string
 	isEcVolume bool
 	isReadOnly bool
+	canDelete  bool // read-only, but it takes deletes
 	// ecHolders are the servers holding shards of an EC volume, on the one
 	// entry that stands for it.
 	ecHolders []pb.ServerAddress
@@ -1293,6 +1349,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 					collection: vi.Collection,
 					isEcVolume: false,
 					isReadOnly: vi.ReadOnly,
+					canDelete:  vi.ReadOnlyCanDelete,
 				}
 			}
 		}
