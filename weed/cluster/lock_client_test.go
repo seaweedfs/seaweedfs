@@ -89,6 +89,30 @@ func TestLockClientSetRingVersionGuard(t *testing.T) {
 	}
 }
 
+// A filer is dropped from when the masters take it out of the ring until they put it
+// back. One that never was in the ring is not dropped: the seed filer may be given by a
+// name that the masters do not use.
+func TestLockClientRingDropped(t *testing.T) {
+	lc := NewLockClient(nil, "seed:8888")
+	check := func(want ...bool) {
+		t.Helper()
+		for i, filer := range []pb.ServerAddress{"filer-a:8888.18888", "filer-b:8888", "seed:8888"} {
+			if got := lc.ringDropped(filer); got != want[i] {
+				t.Errorf("%s: dropped=%v, want %v", filer, got, want[i])
+			}
+		}
+	}
+	check(false, false, false)
+	lc.SetRing([]pb.ServerAddress{"filer-a:8888", "filer-b:8888"}, 1)
+	check(false, false, false)
+	lc.SetRing([]pb.ServerAddress{"filer-b:8888"}, 2)
+	check(true, false, false)
+	lc.SetRing([]pb.ServerAddress{"filer-c:8888"}, 3)
+	check(true, true, false)
+	lc.SetRing([]pb.ServerAddress{"filer-a:8888", "filer-c:8888"}, 4)
+	check(false, true, false)
+}
+
 // PrimaryForKey returns "" before any ring is received (so a route-by-key
 // caller falls back to the distributed lock) and the ring owner afterwards,
 // unlike hostForKey which falls back to the seed.
@@ -546,6 +570,139 @@ func TestNewShortLivedLockFallsBackToSeedOnHangingPrimary(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("lock acquisition took %v, expected it bounded by the per-route window", elapsed)
+	}
+}
+
+// goneFilerAddress is the address of a filer whose host is gone. As far as gRPC can
+// tell, a connection to it is made and never hears a word.
+func goneFilerAddress(t *testing.T) pb.ServerAddress {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	address := pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port)
+	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+	return address
+}
+
+// The masters take a filer whose host is gone out of the ring. A lock that waits for
+// that filer goes on with the one that the ring names next, and its lease counts from
+// there.
+func TestLockLeavesGoneFilerWithTheRing(t *testing.T) {
+	const lease = 2 * time.Second
+	lc := newGrantingLockClient(t)
+	next, gone := lc.seedFiler, goneFilerAddress(t)
+	lc.seedFiler = gone
+	lc.SetRing([]pb.ServerAddress{gone}, 1)
+	time.AfterFunc(lease+200*time.Millisecond, func() { lc.SetRing([]pb.ServerAddress{next}, 2) })
+
+	start := time.Now()
+	lock := lc.NewShortLivedLock("test-key", "test-owner", lease)
+	if lock == nil || !lock.hostFiler.Equals(next) {
+		t.Fatalf("no lock from %s after %v: %+v", next, time.Since(start), lock)
+	}
+	if !lock.IsLocked() {
+		t.Fatal("the lease ran out while the lock waited for the filer that is gone")
+	}
+	if elapsed := time.Since(start); elapsed > lc.lockRpcTimeout/2 {
+		t.Fatalf("lock granted after %v", elapsed)
+	}
+}
+
+// The same when the connection still looks fine and the request is lost.
+func TestLockFollowsTheRingAfterFailedAttempt(t *testing.T) {
+	lc := newGrantingLockClient(t)
+	next, silent := lc.seedFiler, newLockClientOf(t, &hangingLockFiler{}).seedFiler
+	silent = pb.ServerAddress(strings.Replace(string(silent), ":0.", ":2.", 1)) // Equals compares the http port
+	lc.seedFiler, lc.lockRpcTimeout = silent, 500*time.Millisecond
+	lc.SetRing([]pb.ServerAddress{silent}, 1)
+	time.AfterFunc(200*time.Millisecond, func() { lc.SetRing([]pb.ServerAddress{next}, 2) })
+
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
+	if lock == nil || !lock.hostFiler.Equals(next) {
+		t.Fatalf("no lock from %s: %+v", next, lock)
+	}
+}
+
+// An acquisition that was given up while it waited for the filer that is gone takes no
+// lock from the next one.
+func TestCancelledLockDoesNotFollowTheRing(t *testing.T) {
+	filer := &countingLockFiler{}
+	lc := newLockClientOf(t, filer)
+	next, gone := lc.seedFiler, goneFilerAddress(t)
+	lc.seedFiler = gone
+	lc.SetRing([]pb.ServerAddress{gone}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, func() {
+		cancel()
+		lc.SetRing([]pb.ServerAddress{next}, 2)
+	})
+
+	lock, err := lc.NewBlockingLongLivedLockContext(ctx, "test-key", "test-owner", 0, 0)
+	if lock != nil {
+		lock.Stop()
+	}
+	if !errors.Is(err, context.Canceled) || filer.locks.Load() != 0 {
+		t.Fatalf("lock %+v, err %v, %d requests at the next filer", lock, err, filer.locks.Load())
+	}
+}
+
+// The filer that comes next on the ring has a copy of each lease: a held lock is
+// renewed and released there once the filer that granted it is gone.
+func TestHeldLockFollowsTheRing(t *testing.T) {
+	filer := &countingLockFiler{}
+	lc := newLockClientOf(t, filer)
+	next, gone := lc.seedFiler, goneFilerAddress(t)
+	lc.seedFiler = gone
+	lc.SetRing([]pb.ServerAddress{gone}, 1)
+	lock := &LiveLock{key: "test-key", self: "test-owner", hostFiler: gone, renewToken: "tok", isLocked: 1, grpcDialOption: lc.grpcDialOption, lc: lc}
+	lc.SetRing([]pb.ServerAddress{next}, 2)
+
+	start := time.Now()
+	if err := lock.AttemptToLock(5 * time.Second); err != nil {
+		t.Fatalf("renewal: %v", err)
+	}
+	lock.hostFiler = gone
+	if err := lock.StopShortLivedLock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	if locks, unlocks := filer.locks.Load(), filer.unlocks.Load(); locks != 1 || unlocks != 1 {
+		t.Fatalf("%d renewals and %d unlocks at the next filer", locks, unlocks)
+	}
+	if elapsed := time.Since(start); elapsed > lc.lockRpcTimeout/2 {
+		t.Fatalf("renewed and released after %v", elapsed)
+	}
+}
+
+// laggingLockFiler is a filer that gets a ring update later than its client: until it
+// has the update, it cannot pass a request on to the primary of the old ring.
+type laggingLockFiler struct {
+	countingLockFiler
+	oldPrimary pb.ServerAddress
+	behind     atomic.Int32 // requests until the update
+}
+
+func (f *laggingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	if f.behind.Add(-1) >= 0 {
+		return &filer_pb.LockResponse{RenewToken: req.RenewToken, Error: "connection refused", LockHostMovedTo: string(f.oldPrimary)}, nil
+	}
+	return f.countingLockFiler.DistributedLock(ctx, req)
+}
+
+// Such a filer sends its client back to the one that is gone. The client knows better.
+func TestLockIsNotSentBackToGoneFiler(t *testing.T) {
+	filer := &laggingLockFiler{oldPrimary: goneFilerAddress(t)}
+	filer.behind.Store(1)
+	lc := newLockClientOf(t, filer)
+	lc.SetRing([]pb.ServerAddress{filer.oldPrimary}, 1)
+	lc.SetRing([]pb.ServerAddress{lc.seedFiler}, 2)
+
+	start := time.Now()
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
+	if elapsed := time.Since(start); lock == nil || filer.locks.Load() != 1 || elapsed > lc.lockRpcTimeout/2 {
+		t.Fatalf("after %v: lock %+v, %d grants", elapsed, lock, filer.locks.Load())
 	}
 }
 

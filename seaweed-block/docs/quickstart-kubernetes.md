@@ -91,15 +91,18 @@ iscsiadm: No active sessions.
 > **v1.1.0 is affected: do not use it for this procedure.** Its generated
 > blockvolume pod cannot start: it cannot create `/run/sw-block` as uid 65532,
 > and its node TLS Secret must also be found in the app's namespace. Use the
-> first release that contains both fixes; its release notes name them. This
-> procedure was validated on that release, v1.1.1; the later release the
-> example below names has not been run through it.
+> first release that contains both fixes, or a later one; its release notes name
+> them. This procedure was validated on that release, v1.1.1. With the published
+> v1.2.1, which the example below names, steps 0 to 3 were run on one node (the
+> first volume is iSCSI); separately, one volume over iSCSI and one over NVMe/TCP
+> were written, their pods restarted, and read back. Step 4, the step with your
+> own PVC, the cleanup and the uninstall were not run with v1.2.1.
 
 Run everything from a checkout of the **release tag** you install, so the chart,
 the scripts and the images match. Set `TAG` to that release:
 
 ```bash
-TAG=v1.1.4                         # not v1.1.0, see above; for v1.1.1 see below
+TAG=v1.2.1                         # not v1.1.0, see above; for v1.1.1 see below
 git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 ```
 
@@ -115,7 +118,7 @@ export PATH="$PWD:$PATH"
 sw-block --version
 ```
 
-**v1.1.1**, the release this procedure was validated on, is in the standalone repository. For it, run this instead of
+**v1.1.1**, the release the whole procedure was validated on, is in the standalone repository. For it, run this instead of
 both blocks above:
 
 ```bash
@@ -283,7 +286,7 @@ pvc=sw-block-example-pvc
 pvc_phase=Bound
 writer_verified=true
 reader_verified=true
-inventory_status=unhealthy
+inventory_status=ok
 status_evidence=status/cluster-evidence.json,status/inventory
 cluster_evidence=status/cluster-evidence.json
 inventory_bundle=status/inventory
@@ -293,7 +296,7 @@ cleanup_status=ok
 ```
 
 `cleanup_status=ok` means the helper deleted the example pods, PVC and
-StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
+StorageClass. The volume itself may stay: up to v1.2.1, deleting a provisioned
 volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
 known limitation; see [Cleanup](#cleanup)).
 
@@ -444,7 +447,7 @@ The reader then runs on the writer's node. The helper in Step 3 does not choose
 nodes either.
 
 When you are done with the example, delete its pods and its PVC before you
-uninstall (see [Cleanup](#cleanup); in v1.1.x the volume itself may stay):
+uninstall (see [Cleanup](#cleanup); up to v1.2.1 the volume itself may stay):
 
 ```bash
 kubectl delete -f examples/kubernetes/basic-app/writer-pod.yaml -f examples/kubernetes/basic-app/reader-pod.yaml --ignore-not-found
@@ -556,7 +559,7 @@ If a query fails, nothing is shown about absence: fix access and run it
 again. If a PV is listed, `kubectl describe pv <pv>` shows whether its delete
 is pending (below).
 
-The PV and the generated Deployment may stay: in v1.1.x a provisioned volume's
+The PV and the generated Deployment may stay: up to v1.2.1 a provisioned volume's
 PVC delete can answer `delete pending` (its generated blockvolume pod has
 claimed the volume, which can happen before any app pod mounts it), and the PV
 then stays `Released`. See [Cleanup](#cleanup).
@@ -579,13 +582,13 @@ kubectl -n kube-system get secret -o name | grep '^secret/sw-block-node-tls-' | 
 bash scripts/verify-helm-cleanup.sh
 ```
 
-**Volumes that stay (v1.1.x).** A provisioned volume may outlive its PVC: the
+**Volumes that stay (up to v1.2.1).** A provisioned volume may outlive its PVC: the
 PVC delete answers `delete pending` and the PV stays `Released`. After
 `helm uninstall` its generated blockvolume Deployment keeps running with no
 blockmaster left, and the verifier reports `k8s_residue_count` and
-`process_residue_count` above 0. v1.1.x has no command that removes such a
-volume. Removing one by hand discards its data: do it one volume at a time,
-and only after each check below passes.
+`process_residue_count` above 0. No release up to v1.2.1 has a command that
+removes such a volume. Removing one by hand discards its data: do it one volume
+at a time, and only after each check below passes.
 
 1. The release is uninstalled: `kubectl -n kube-system get deploy sw-blockmaster`
    answers `NotFound`.

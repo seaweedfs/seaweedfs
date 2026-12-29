@@ -585,12 +585,12 @@ func TestPeerEventInvalidatesKernelAttr(t *testing.T) {
 		}
 		defer k.wfs.ReleaseHandle(FileHandleId(out.Fh))
 		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
-		k.wantNoNotify("peer event for a file with an open handle")
+		k.wantAttrNotify("peer event for a file with an open handle")
 	})
 }
 
 func TestKernelAttrRecordIsBounded(t *testing.T) {
-	wfs := &WFS{}
+	wfs := &WFS{fhMap: NewFileHandleToInode()}
 	attr := &fuse.Attr{Mode: syscall.S_IFREG | 0o644, Size: 1}
 	for inode := uint64(1); inode <= kernelAttrsMaxSize+100; inode++ {
 		wfs.noteKernelAttr(inode, attr)
@@ -608,7 +608,7 @@ func TestKernelAttrRecordIsBounded(t *testing.T) {
 // still trusts, and only the latter counts as an eviction.
 func TestKernelAttrRecordEvictsExpiredFirst(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	wfs := &WFS{attrValidSec: 1, kernelAttrNow: func() time.Time { return now }}
+	wfs := &WFS{fhMap: NewFileHandleToInode(), attrValidSec: 1, kernelAttrNow: func() time.Time { return now }}
 	const half = kernelAttrsMaxSize / 2
 	inode := uint64(0)
 	note := func(count int) (first, last uint64) {
@@ -679,7 +679,7 @@ func TestKernelAttrRecordEvictsExpiredFirst(t *testing.T) {
 // last reply: the ones sent between its two replies go before it does.
 func TestKernelAttrRecordEvictsOldestReply(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	wfs := &WFS{attrValidSec: 1, kernelAttrNow: func() time.Time { return now }}
+	wfs := &WFS{fhMap: NewFileHandleToInode(), attrValidSec: 1, kernelAttrNow: func() time.Time { return now }}
 	note := func(inode uint64) {
 		now = now.Add(time.Microsecond)
 		wfs.noteKernelAttr(inode, kernelAttrTestReply)
@@ -1356,7 +1356,7 @@ func TestKernelTakesLateAttrReply(t *testing.T) {
 			t.Errorf("kernelTakesLateAttrReply(%d) = %t, want %t", minor, got, want)
 		}
 	}
-	wfs := &WFS{}
+	wfs := &WFS{fhMap: NewFileHandleToInode()}
 	wfs.Init(&fuse.Server{}) // answers with version 7.0
 	if want := runtime.GOOS != "windows"; wfs.lateAttrReplies != want {
 		t.Errorf("Init set lateAttrReplies %t, want %t", wfs.lateAttrReplies, want)
@@ -1381,7 +1381,7 @@ func BenchmarkNoteKernelAttrNewFiles(b *testing.B) {
 		b.Run(fmt.Sprintf("perSec=%d", rate), func(b *testing.B) {
 			now := time.Unix(1_700_000_000, 0)
 			step := time.Second / time.Duration(rate)
-			wfs := &WFS{attrValidSec: 1}
+			wfs := &WFS{fhMap: NewFileHandleToInode(), attrValidSec: 1}
 			wfs.kernelAttrNow = func() time.Time { return now }
 			attr := &fuse.Attr{Mode: syscall.S_IFREG}
 			for i := 0; i < 3*rate+20000; i++ {

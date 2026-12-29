@@ -1348,6 +1348,11 @@ When the store is full, a serving volume can go on locally. Check `Chunk.Stats.L
 see [What is not yet in the store](#what-is-not-yet-in-the-store)) and add capacity. The timer tries again where it
 is on (every 5 minutes by default); a checkpoint started by hand does not: start it again.
 
+**Alarm well before the store is full, and add capacity then.** In current SeaweedFS releases a filer whose cluster
+stays full stops answering creates, renames and deletes after about a quarter of an hour
+([#14809](https://github.com/seaweedfs/seaweedfs/pull/14809)). Deleting files does not make room any more at that
+point. Checkpoints, starts and deletes of volumes wait, and the data on the hosts' disks goes on growing.
+
 ### Room on the host
 
 A full host disk stalls every volume on it. If it stays full for some minutes, the guest gets I/O errors and its
@@ -1357,8 +1362,17 @@ deadline; the writes that had been acknowledged were kept).
 If a write or sync of the local store failed or may have failed, follow
 [after a local write or sync error](#after-a-local-write-or-sync-error) first, and do not open the volume again in
 this host boot. That no failure was reported does not clear it: guest I/O errors are a warning sign of that case
-too, and a failure while serving can come without an `io_error` status. Only when the cause is lack of space alone:
+too, and a failure while serving can come without an `io_error` status. On v1.2.1 a full disk can also end in
+`LocalWrites.State` `failed`, which does not clear when there is room again: then follow
+[after a local write or sync error](#after-a-local-write-or-sync-error). Only when the cause is lack of space alone:
 free space on the host, and mount the guest's file system again if it went read-only.
+
+**File system of the data directory.** Use XFS. On ext4, any write or sync error of the disk under it, also one that
+only another file met, counts for every volume on that file system. Before you restart a volume or the host, follow
+[after a local write or sync error](#after-a-local-write-or-sync-error) for all of them together. First check whether
+any of them may have reopened in the same host boot: if so, or if you are unsure, do not restart the host, and do what
+that section says for this case. Otherwise do steps 1 to 4 for every volume, then restart the host once (step 5), then
+do steps 6 and 7 for each volume.
 
 ## 10. Typed errors and what to do
 

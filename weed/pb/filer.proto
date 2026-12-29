@@ -686,6 +686,10 @@ message AppendToEntryResponse {
     bool conditions_checked = 1;
     int64 log_ts_ns = 2; // filer log position of the append's event
     bool resend_checked = 3;
+    // The entry as the append stored it, so that the caller need not look it
+    // up. Not set when the append stored nothing, nor by earlier filers.
+    Entry entry = 4;
+    int32 log_signature = 5; // filer whose clock stamped log_ts_ns
 }
 
 message DeleteEntryRequest {

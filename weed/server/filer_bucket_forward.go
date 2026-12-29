@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -21,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -62,7 +65,7 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		resp = answer
 		var header metadata.MD
 		err = pb.WithGrpcClient(sendCtx, false, 0, func(conn *grpc.ClientConn) error {
-			return conn.Invoke(sendCtx, info.FullMethod, req, answer, grpc.Header(&header))
+			return ownerConn{conn}.Invoke(sendCtx, info.FullMethod, req, answer, grpc.Header(&header))
 		}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
 		if named := header.Get(pb.BucketOwnerKey); len(named) > 0 {
 			grpc.SetHeader(ctx, metadata.MD{pb.BucketOwnerKey: named})
@@ -76,6 +79,36 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		return err
 	})
 	return resp, err
+}
+
+// unlessSent marks the error of a call that got no connection to the owner:
+// gRPC names the peer of every other one.
+func unlessSent(err error, sentTo *peer.Peer) error {
+	if sentTo.Addr != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errNotSent, err)
+}
+
+// ownerConn is a connection to the owner of a bucket that marks the errors of
+// the calls which did not get there.
+type ownerConn struct {
+	grpc.ClientConnInterface
+}
+
+func (c ownerConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	var sentTo peer.Peer
+	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, append(opts, grpc.Peer(&sentTo))...)
+	if err != nil {
+		return unlessSent(err, &sentTo)
+	}
+	return nil
+}
+
+func (fs *FilerServer) withBucketOwner(owner pb.ServerAddress, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+		return fn(filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(ownerConn{conn}, nil)))
+	}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
 }
 
 // callAtBucketOwner makes a call that came inside another one, as the
@@ -155,12 +188,13 @@ func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.Server
 			ctx = metadata.AppendToOutgoingContext(ctx, filer_pb.TraverseModeHeaderKey, mode[0])
 		}
 		return pb.WithGrpcClient(ctx, true, 0, func(conn *grpc.ClientConn) error {
-			forwarded, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, fullMethod)
+			var sentTo peer.Peer
+			forwarded, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, fullMethod, grpc.Peer(&sentTo))
 			if err != nil {
-				return err
+				return unlessSent(err, &sentTo)
 			}
 			if err := forwarded.SendMsg(req); err != nil && err != io.EOF {
-				return err
+				return unlessSent(err, &sentTo)
 			}
 			if err := forwarded.CloseSend(); err != nil {
 				return err
@@ -171,7 +205,10 @@ func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.Server
 					return err
 				}
 				err = forwarded.RecvMsg(resp)
-				if filer_pb.IsNotWriteOwner(err) {
+				if err != nil && err != io.EOF && first {
+					err = unlessSent(err, &sentTo)
+				}
+				if filer_pb.IsNotWriteOwner(err) || errors.Is(err, errNotSent) {
 					return err
 				}
 				if first {
@@ -289,7 +326,17 @@ func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owne
 			}
 			return nil
 		},
-		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, proxyErr error) { err = proxyErr },
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, proxyErr error) {
+			var opErr *net.OpError
+			if err = proxyErr; errors.As(err, &opErr) && opErr.Op == "dial" {
+				err = fmt.Errorf("%w: %w", errNotSent, err)
+			}
+		},
+	}
+	if r.ContentLength != 0 && r.Body != nil {
+		// left open for the next owner if this one can not be reached
+		r = r.WithContext(r.Context())
+		r.Body = io.NopCloser(r.Body)
 	}
 	proxy.ServeHTTP(w, r)
 	return err

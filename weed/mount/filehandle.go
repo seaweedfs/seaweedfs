@@ -39,6 +39,18 @@ type FileHandle struct {
 	entryChunkGroup *filer.ChunkGroup
 	inode           uint64
 	wfs             *WFS
+	// former is what the handle served before another client made the file
+	// shorter, replaced under the handle lock.
+	former atomic.Pointer[formerContent]
+	// kernelSize is one more than the size the last attribute reply gave the
+	// kernel for the file. Zero: there was none since the handle was made or the
+	// file was written here. kernelSizeUnsure: the one with that size failed.
+	kernelSize atomic.Int64
+	// kernelSizeSince is when kernelSize last changed, a time.Time.
+	kernelSizeSince atomic.Value
+	// kernelSizeReply numbers the last attribute reply kernelSize accounts for,
+	// under openMtimeMu.
+	kernelSizeReply uint64
 
 	// cache file has been written to
 	pendingAppend       bool
@@ -318,6 +330,7 @@ func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64
 	if !provablyOtherClock && versionTsNs <= fh.entryVersionTsNs.Load() {
 		return
 	}
+	fh.keepFormer(entry)
 	fh.SetEntry(entry)
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 	fh.advanceEntryVersion(versionTsNs, signature)
@@ -975,6 +988,7 @@ func (fh *FileHandle) ReleaseHandle() {
 	if fh.sseStage != nil || fh.sseCreate != nil {
 		fh.wfs.dropCSIStageLocked(fh)
 	}
+	fh.dropFormer()
 	if fh.entryChunkGroup != nil {
 		_ = fh.entryChunkGroup.Close()
 	}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -27,8 +28,10 @@ type clients struct {
 	stop  chan struct{}
 	done  sync.WaitGroup
 	began time.Time
+	web   http.Client
 
 	mu      sync.Mutex
+	again   []string // writes that were answered with 503
 	written map[string]bool
 	failed  map[string][]string
 	longest map[string]time.Duration
@@ -36,24 +39,12 @@ type clients struct {
 
 func (c *cluster) startClients(phase string, buckets ...string) *clients {
 	l := &clients{c: c, stop: make(chan struct{}), began: time.Now(), written: make(map[string]bool), failed: make(map[string][]string), longest: make(map[string]time.Duration)}
-	web := &http.Client{Timeout: 40 * time.Second}
+	l.web.Timeout = 40 * time.Second
 	for _, bucket := range buckets {
 		dir := "/buckets/" + bucket + "/" + phase
 		l.run("write "+bucket, func(n *filerNode, i int) error {
 			path := fmt.Sprintf("%s/%d", dir, i)
-			req, err := http.NewRequest(http.MethodPut, "http://"+n.address+path, strings.NewReader(path))
-			if err != nil {
-				return err
-			}
-			resp, err := web.Do(req)
-			if err != nil {
-				return err
-			}
-			data, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode >= 300 {
-				err = fmt.Errorf("%s: %s", resp.Status, data)
-			}
+			_, err := l.send(n, http.MethodPut, path, path)
 			if err == nil {
 				l.mu.Lock()
 				l.written[path] = true
@@ -62,15 +53,7 @@ func (c *cluster) startClients(phase string, buckets ...string) *clients {
 			return err
 		})
 		l.run("read "+bucket, func(n *filerNode, i int) error {
-			resp, err := web.Get("http://" + n.address + "/buckets/" + bucket + "/before")
-			if err != nil {
-				return err
-			}
-			defer resp.Body.Close()
-			if data, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK || string(data) != bucket {
-				return fmt.Errorf("%s: %q %v", resp.Status, data, err)
-			}
-			return nil
+			return l.expect(n, "/buckets/"+bucket+"/before", bucket)
 		})
 		l.run("mkdir "+bucket, func(n *filerNode, i int) error { // needs no volume, so no master
 			name := fmt.Sprint("dir", i)
@@ -83,11 +66,46 @@ func (c *cluster) startClients(phase string, buckets ...string) *clients {
 	return l
 }
 
+func (l *clients) send(n *filerNode, method, path, data string) (string, error) {
+	for tries := 0; ; tries++ {
+		req, err := http.NewRequest(method, "http://"+n.address+path, strings.NewReader(data))
+		if err != nil {
+			return "", err
+		}
+		resp, err := l.web.Do(req)
+		if err != nil {
+			return "", err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil && (resp.StatusCode >= 300 || method == http.MethodGet && resp.StatusCode != http.StatusOK) {
+			err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, body)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable || method != http.MethodPut || !l.c.retries || tries == 10 {
+			return string(body), err
+		}
+		l.mu.Lock()
+		l.again = append(l.again, fmt.Sprintf("at %v by %s: %v", time.Since(l.began).Round(time.Millisecond), n.name, err))
+		l.mu.Unlock()
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (l *clients) expect(n *filerNode, path, data string) error {
+	got, err := l.send(n, http.MethodGet, path, "")
+	if err == nil && got != data {
+		err = fmt.Errorf("%s: %d bytes that are not the %d written, %.40q", path, len(got), len(data), got)
+	}
+	return err
+}
+
 func (l *clients) run(what string, do func(n *filerNode, i int) error) {
 	l.done.Go(func() {
 		for i := 0; ; i++ {
 			select {
 			case <-l.stop:
+				return
+			case <-l.c.t.Context().Done():
 				return
 			case <-time.After(20 * time.Millisecond):
 			}
@@ -158,6 +176,27 @@ func TestFilersOfAGroupRestartInTurn(t *testing.T) {
 		for i := range l.c.filers {
 			l.restartFiler(len(l.c.filers) - 1 - i)
 		}
+	})
+}
+
+// stopLeader leaves the cluster without the master that leads for longer than a
+// filer keeps its buckets when it hears from none.
+func (l *clients) stopLeader(signal os.Signal) {
+	var n *masterNode
+	require.Eventually(l.c.t, func() bool { n = l.c.leader(); return n != nil }, time.Minute, 20*time.Millisecond)
+	start := time.Now()
+	n.stop(signal)
+	require.Eventually(l.c.t, func() bool { return l.c.leader() != nil }, time.Minute, 20*time.Millisecond)
+	l.c.t.Logf("%s led and got %v, another leader after %v", n.name, signal, time.Since(start).Round(time.Millisecond))
+	time.Sleep(20 * time.Second)
+	l.c.startMaster(n)
+	time.Sleep(3 * time.Second)
+}
+
+func TestMasterThatLeadsStaysDown(t *testing.T) {
+	testRestartsInTurn(t, func(l *clients) {
+		l.stopLeader(syscall.SIGTERM)
+		l.stopLeader(os.Kill)
 	})
 }
 

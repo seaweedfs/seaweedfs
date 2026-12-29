@@ -2,6 +2,7 @@ package filer
 
 import (
 	"context"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -10,8 +11,8 @@ import (
 )
 
 // TestMetaLogInflightFloor pins the in-flight stamp bookkeeping backing
-// Filer.LocalFlushedThroughTsNs: the floor is the oldest outstanding stamp,
-// duplicate stamps are reference-counted, and a cleared registry reports zero.
+// Filer.LocalFlushedThroughTsNs: the floor is the oldest outstanding stamp, and
+// a cleared registry reports zero.
 func TestMetaLogInflightFloor(t *testing.T) {
 	var inflight metaLogInflight
 	if got := inflight.minTsNs(); got != 0 {
@@ -32,6 +33,86 @@ func TestMetaLogInflightFloor(t *testing.T) {
 	inflight.done(ts2)
 	if got := inflight.minTsNs(); got != 0 {
 		t.Fatalf("cleared registry: floor=%d want 0", got)
+	}
+}
+
+// The oldest stamp in flight is the floor and caps every claim, in whatever
+// order the events behind the stamps are appended or given up.
+func TestMetaLogInflightOldestInAnyOrder(t *testing.T) {
+	var inflight metaLogInflight
+	rng := rand.New(rand.NewSource(1))
+	var open []int64 // in flight, in no order
+	for step := 0; step < 20000; step++ {
+		switch op := rng.Intn(20); {
+		case op < 9 || len(open) == 0:
+			open = append(open, inflight.stamp())
+		case op < 18:
+			i := rng.Intn(len(open))
+			tsNs := open[i]
+			open[i] = open[len(open)-1]
+			open = open[:len(open)-1]
+			if op%2 == 0 {
+				inflight.done(tsNs)
+			} else {
+				inflight.release(tsNs)
+			}
+			inflight.done(tsNs) // a second time changes nothing
+			if inflight.inFlight(tsNs) {
+				t.Fatalf("step %d: %d still in flight", step, tsNs)
+			}
+		case op == 18:
+			inflight.delivered(inflight.fence() + rng.Int63n(int64(time.Second)))
+		default:
+			inflight.release(0)
+			inflight.done(inflight.fence()) // never in flight
+		}
+
+		var oldest int64
+		for _, tsNs := range open {
+			if oldest == 0 || tsNs < oldest {
+				oldest = tsNs
+			}
+		}
+		if got := inflight.minTsNs(); got != oldest {
+			t.Fatalf("step %d: floor=%d want %d of %d in flight", step, got, oldest, len(open))
+		}
+		now := time.Now().UnixNano()
+		want := now
+		if oldest != 0 && oldest-1 < now {
+			want = oldest - 1
+		}
+		if got := inflight.claimThrough(now); got != want {
+			t.Fatalf("step %d: claim=%d want %d", step, got, want)
+		}
+		if tsNs := inflight.fence(); tsNs <= want {
+			t.Fatalf("step %d: fence %d not above the claim %d", step, tsNs, want)
+		}
+		if len(open) > 0 && !inflight.inFlight(open[rng.Intn(len(open))]) {
+			t.Fatalf("step %d: a stamp was lost", step)
+		}
+	}
+	for _, tsNs := range open {
+		inflight.done(tsNs)
+	}
+	if got := inflight.minTsNs(); got != 0 || len(inflight.stamped) != 0 {
+		t.Fatalf("registry not drained: floor=%d, %d stamps", got, len(inflight.stamped))
+	}
+}
+
+// Every follower of the local stream claims several times a second, and every
+// write waits for the same lock: with one stamp in flight for each entry of a
+// directory being renamed, claims that walk them leave the writes no turn.
+func TestMetaLogInflightClaimDoesNotWalkStamps(t *testing.T) {
+	var inflight metaLogInflight
+	for i := 0; i < 200000; i++ {
+		inflight.stamp()
+	}
+	start := time.Now()
+	for i := 0; i < 5000; i++ {
+		inflight.claimThrough(time.Now().UnixNano())
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("5000 claims over 200000 stamps in flight took %v", took)
 	}
 }
 

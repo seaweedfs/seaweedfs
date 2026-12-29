@@ -105,8 +105,17 @@ func TestTopologyCanHold(t *testing.T) {
 func TestFindDegradedSlots(t *testing.T) {
 	vg := NewDefaultVolumeGrowth()
 	option := &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "200")}
+	// CanGrowDegraded answers the same without taking the slots.
+	expect := func(topo *Topology, option *VolumeGrowOption, want bool) {
+		t.Helper()
+		if got := topo.CanGrowDegraded(option); got != want {
+			t.Errorf("CanGrowDegraded(%s) = %v, want %v", option.ReplicaPlacement, got, want)
+		}
+	}
 
 	down := setup(topologyLayoutOneDataCenterDown)
+	expect(down, option, true)
+	expect(down, &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "100")}, false)
 	servers, reservation, rp, ok := vg.findDegradedSlots(down, option)
 	if !ok {
 		t.Fatal("expected degraded slots with one data center down")
@@ -120,6 +129,7 @@ func TestFindDegradedSlots(t *testing.T) {
 	}
 
 	left := setup(topologyLayoutOneDataCenterLeft)
+	expect(left, option, true)
 	servers, reservation, rp, ok = vg.findDegradedSlots(left, option)
 	if !ok {
 		t.Fatal("expected two copies in the one data center left")
@@ -130,6 +140,8 @@ func TestFindDegradedSlots(t *testing.T) {
 	}
 
 	full := setup(topologyLayoutOneDataCenterFull)
+	expect(full, option, false)
+	expect(full, &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "210")}, false)
 	if _, _, _, ok := vg.findDegradedSlots(full, option); ok {
 		t.Error("lack of free space must not degrade the placement")
 	}
@@ -143,6 +155,7 @@ func TestFindDegradedSlots(t *testing.T) {
 	// many copies and fits dc1.
 	split := setup(topologyLayoutRacksSplit)
 	inDc1 := &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "011"), DataCenter: "dc1"}
+	expect(split, inDc1, true)
 	servers, reservation, rp, ok = vg.findDegradedSlots(split, inDc1)
 	if !ok {
 		t.Fatal("expected an equal-copy alternative in the requested data center")

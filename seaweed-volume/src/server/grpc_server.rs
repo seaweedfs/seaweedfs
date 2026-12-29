@@ -26,6 +26,7 @@ use crate::storage::volume::{
 };
 use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
 
+use super::disk_io;
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
@@ -1206,17 +1207,11 @@ pub(crate) async fn wait_ec_decode_tail(state: &Arc<VolumeServerState>, vid: Vol
     }
 }
 
-#[tonic::async_trait]
-impl VolumeServer for VolumeGrpcService {
-    // ---- Core volume operations ----
-
-    async fn batch_delete(
-        &self,
-        request: Request<volume_server_pb::BatchDeleteRequest>,
-    ) -> Result<Response<volume_server_pb::BatchDeleteResponse>, Status> {
-        self.check_grpc_admin_auth(&request)?;
-        self.state.check_maintenance()?;
-        let req = request.into_inner();
+impl VolumeGrpcService {
+    async fn batch_delete_files(
+        self,
+        req: volume_server_pb::BatchDeleteRequest,
+    ) -> volume_server_pb::BatchDeleteResponse {
         let mut results = Vec::new();
         let mut replica_errs: std::collections::HashMap<u32, Result<(), String>> =
             std::collections::HashMap::new();
@@ -1275,17 +1270,12 @@ impl VolumeServer for VolumeGrpcService {
             if !req.skip_cookie_check || is_ec_volume {
                 let original_cookie = n.cookie;
                 if !is_ec_volume {
-                    use crate::server::handlers::delete_read_option;
+                    use crate::server::handlers::read_for_delete;
                     let vol = {
                         let store = self.state.store.read().unwrap();
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
-                    let mut found = vol
-                        .as_ref()
-                        .ok_or(crate::storage::volume::VolumeError::NotFound)
-                        .and_then(|vol| {
-                            vol.read_needle_with_option(&mut n, &mut delete_read_option())
-                        });
+                    let mut found = read_for_delete(vol.as_ref(), &mut n).await;
                     if (found.is_err() || n.cookie != original_cookie)
                         && let Some(vol) = &vol
                     {
@@ -1303,7 +1293,7 @@ impl VolumeServer for VolumeGrpcService {
                         // the write this delete undoes can still be queued here
                         vol.cancel_pending_writes(file_id.key, original_cookie);
                         n.id = file_id.key; // a failed read can have found another needle
-                        found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+                        found = read_for_delete(Some(vol), &mut n).await;
                     }
                     match found {
                         Ok(_) => {}
@@ -1432,7 +1422,7 @@ impl VolumeServer for VolumeGrpcService {
                     Some(vol) if vol.is_no_write_or_delete() => {
                         Err(crate::storage::volume::VolumeError::ReadOnly(file_id.volume_id))
                     }
-                    Some(vol) => vol.delete_needle(&mut n, req.fsync),
+                    Some(vol) => crate::server::handlers::delete_needle(vol, n, req.fsync).await,
                 };
                 match delete_result {
                     Ok(size) => {
@@ -1560,9 +1550,29 @@ impl VolumeServer for VolumeGrpcService {
             }
         }
 
-        Ok(Response::new(volume_server_pb::BatchDeleteResponse {
-            results,
-        }))
+        volume_server_pb::BatchDeleteResponse { results }
+    }
+}
+
+#[tonic::async_trait]
+impl VolumeServer for VolumeGrpcService {
+    // ---- Core volume operations ----
+
+    /// Goes on when the client gives up, as in Go.
+    async fn batch_delete(
+        &self,
+        request: Request<volume_server_pb::BatchDeleteRequest>,
+    ) -> Result<Response<volume_server_pb::BatchDeleteResponse>, Status> {
+        self.check_grpc_admin_auth(&request)?;
+        self.state.check_maintenance()?;
+        let service = VolumeGrpcService {
+            state: self.state.clone(),
+        };
+        let delete = service.batch_delete_files(request.into_inner());
+        super::request_id::spawn_with_request_id(delete)
+            .await
+            .map(Response::new)
+            .map_err(|e| Status::internal(format!("batch delete: {e}")))
     }
 
     async fn vacuum_volume_check(
@@ -1781,25 +1791,53 @@ impl VolumeServer for VolumeGrpcService {
             crate::storage::types::Version::current()
         };
 
-        // Same window as volume_mount: add_volume registers the volume, and a
-        // copy in flight clears or rewrites the files it would open.
-        let _copy_claim = claim_volume_against_copy(&self.state, vid)?;
+        // Same window as volume_mount: add_created_volume registers the volume,
+        // and a copy in flight clears or rewrites the files it would open.
+        let copy_claim = claim_volume_against_copy(&self.state, vid)?;
 
-        let mut store = self.state.store.write().unwrap();
-        store
-            .add_volume(
-                vid,
-                disk_type,
-                &VolumeSpec {
-                    collection: &req.collection,
-                    replica_placement: Some(rp),
-                    ttl,
-                    preallocate: req.preallocate as u64,
-                    version,
-                },
-            )
-            .map_err(|e| Status::internal(e.to_string()))?;
-        self.state.volume_state_notify.notify_one();
+        // A disk that hangs holds up neither a runtime worker nor the store,
+        // where the volumes of the other disks are. The master gives a creation
+        // up after a while, which drops this call: a volume that is done after
+        // that is discarded, since its collection may be deleted by then.
+        let call = Arc::new(());
+        let asked_for = Arc::downgrade(&call);
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _copy_claim = copy_claim;
+            let spec = VolumeSpec {
+                collection: &req.collection,
+                replica_placement: Some(rp),
+                ttl,
+                preallocate: req.preallocate as u64,
+                version,
+            };
+            let stamps = state.store.read().unwrap().vid_stamps.clone();
+            stamps.update(vid.0, "");
+            let place = state
+                .store
+                .write()
+                .unwrap()
+                .place_volume(vid, disk_type, &spec)?;
+            let found_files = place.has_files(vid, &spec);
+            let volume = place.create(vid, &spec)?;
+            let mut store = state.store.write().unwrap();
+            if asked_for.strong_count() == 0 {
+                drop(store);
+                tracing::warn!(volume_id = vid.0, "created too late, discarded");
+                if !found_files && let Err(e) = volume.destroy(true, false, true) {
+                    tracing::warn!(volume_id = vid.0, "discard: {e}");
+                }
+                return Ok(());
+            }
+            store.add_created_volume(place, vid, volume)?;
+            drop(store);
+            state.volume_state_notify.notify_one();
+            Ok(())
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e: VolumeError| Status::internal(e.to_string()))?;
+        drop(call);
 
         Ok(Response::new(volume_server_pb::AllocateVolumeResponse {}))
     }
@@ -2249,6 +2287,17 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
         let mut store = self.state.store.write().unwrap();
+        if self
+            .state
+            .ec_decodes_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&vid)
+        {
+            return Err(Status::unavailable(format!(
+                "volume {vid} is being decoded from its EC shards"
+            )));
+        }
         // The copy announces its replica before its last message: deleting that
         // replica would make a failed copy bring back the one it replaced.
         refuse_during_copy(&self.state, vid)?;
@@ -3174,8 +3223,7 @@ impl VolumeServer for VolumeGrpcService {
             return Err(failed_read(Status::invalid_argument(msg)));
         }
 
-        let store = self.store_read();
-        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+        let (_, vol) = self.store_read().find_volume(vid).ok_or_else(|| {
             failed_read(Status::not_found(format!("not found volume id {}", vid)))
         })?;
 
@@ -3196,7 +3244,8 @@ impl VolumeServer for VolumeGrpcService {
             ))));
         }
 
-        let blob = vol.read_needle_blob(offset, size).map_err(|e| {
+        let read = disk_io::run(move || vol.read_needle_blob(offset, size)).await;
+        let blob = read.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
             failed_read(Status::internal(format!(
                 "read needle blob offset {} size {}: {}",
                 offset, size.0, e
@@ -3216,8 +3265,7 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let needle_id = NeedleId(req.needle_id);
 
-        let store = self.state.store.read().unwrap();
-        let (_, vol) = store.find_volume(vid).ok_or_else(|| {
+        let (_, vol) = self.store_read().find_volume(vid).ok_or_else(|| {
             failed_read(Status::not_found(format!(
                 "not found volume id {} and read needle metadata at ec shards is not supported",
                 vid
@@ -3232,7 +3280,10 @@ impl VolumeServer for VolumeGrpcService {
             flags: 0x08,
             ..Needle::default()
         };
-        vol.read_needle_meta_at(&mut n, offset, size)
+        let read = disk_io::run(move || vol.read_needle_meta_at(&mut n, offset, size).map(|_| n));
+        let n = read
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
             .map_err(|e| failed_read(Status::internal(format!("read needle meta: {}", e))))?;
 
         let ttl_str = n.ttl.as_ref().map_or(String::new(), |t| t.to_string());
@@ -3266,13 +3317,14 @@ impl VolumeServer for VolumeGrpcService {
             vol
         };
 
-        vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size)
-            .map_err(|e| {
-                failed_write(Status::internal(format!(
-                    "write blob needle {} size {}: {}",
-                    needle_id.0, size.0, e
-                )))
-            })?;
+        let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
+        let written = disk_io::append(write).await;
+        written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
+            failed_write(Status::internal(format!(
+                "write blob needle {} size {}: {}",
+                needle_id.0, size.0, e
+            )))
+        })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
     }
@@ -17017,6 +17069,92 @@ mod tests {
         assert!(err.message().contains("is being copied"), "{}", err.message());
     }
 
+    /// A pipe that nobody writes to stands in for a file on a disk that hangs: the
+    /// store stays free, and other volumes can be created meanwhile. The volume is
+    /// taken in once the disk answers, unless the master has given it up. Then its
+    /// files go as well, but not those that an unmounted volume left.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_allocate_volume_on_a_disk_that_hangs_does_not_hold_the_store() {
+        for (given_up, unmounted_before) in [(false, false), (true, false), (true, true)] {
+            allocate_volume_on_a_disk_that_hangs(given_up, unmounted_before).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn allocate_volume_on_a_disk_that_hangs(given_up: bool, unmounted_before: bool) {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = service.state.clone();
+        if unmounted_before {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(VolumeId(7), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            assert!(store.unmount_volume(VolumeId(7)).unwrap());
+            std::fs::remove_file(tmp.path().join("7.vif")).unwrap();
+        }
+        let allocate = |vid: u32| {
+            let service = VolumeGrpcService {
+                state: state.clone(),
+            };
+            tokio::spawn(async move {
+                service
+                    .allocate_volume(Request::new(volume_server_pb::AllocateVolumeRequest {
+                        volume_id: vid,
+                        ..Default::default()
+                    }))
+                    .await
+            })
+        };
+        let pipe = tmp.path().join("7.vif");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        let mut hanging = allocate(7);
+        let mut in_creation = false;
+        for _ in 0..500 {
+            in_creation = state
+                .store
+                .try_read()
+                .is_ok_and(|store| store.locations[0].volumes_in_creation() == 1);
+            if in_creation {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let other = allocate(8);
+        let created = tokio::time::timeout(std::time::Duration::from_secs(10), other).await;
+        if given_up {
+            hanging.abort();
+            assert!((&mut hanging).await.unwrap_err().is_cancelled());
+        }
+        // the disk answers from here on
+        drop(release_ecj_fifo(pipe.to_str().unwrap()));
+        if !given_up {
+            hanging.await.unwrap().unwrap();
+        }
+        for _ in 0..500 {
+            if state.store.read().unwrap().locations[0].volumes_in_creation() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(in_creation, "the creation holds the store");
+        created
+            .expect("the creation of another volume waits for the disk that hangs")
+            .unwrap()
+            .unwrap();
+        let store = state.store.read().unwrap();
+        assert!(store.has_volume(VolumeId(8)));
+        assert_eq!(store.locations[0].volumes_in_creation(), 0);
+        assert_eq!(store.has_volume(VolumeId(7)), !given_up);
+        assert_eq!(
+            tmp.path().join("7.dat").exists(),
+            !given_up || unmounted_before
+        );
+    }
+
     #[tokio::test]
     async fn test_handlers_reject_a_collection_that_leaves_the_volume_dir() {
         use volume_server_pb::*;
@@ -18124,6 +18262,46 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The cached map names holders every shard has left, too few to rebuild
+    /// anything from: the read asks the master where they are now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_read_follows_shards_that_moved() {
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let want = needle_status(&service, 11).await.unwrap();
+        generate_and_mount_ec_1(&service, vec![1]).await;
+        let (peer_addr, _peer_tmp, _shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, (0..14).collect(), false).await;
+        {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+            let left = || vec!["127.0.0.1:255.1".to_string()];
+            store
+                .find_ec_volume(VolumeId(1))
+                .unwrap()
+                .merge_shard_locations((0u8..14).map(|sid| (sid, left())).collect());
+        }
+        needle_status(&service, 11)
+            .await
+            .expect_err("no master to ask, and no holder answers");
+
+        let port: u32 = peer_addr.rsplit('.').next().unwrap().parse().unwrap();
+        let holders = (0..14).map(|shard_id| EcShardIdLocation {
+            shard_id,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+        let got = needle_status(&service, 11)
+            .await
+            .expect("the shards are on a reachable peer");
+        assert_eq!(got, want);
+    }
+
     /// Needle meta answers carry the crc in Go's form, so callers comparing a
     /// needle across Go and Rust servers see the same value.
     #[tokio::test]
@@ -18822,6 +19000,56 @@ mod tests {
             "a batch delete must not read the needle's payload ({} bytes): {reads:?}",
             data.len()
         );
+    }
+
+    /// Go does not look at the context of the request, so the rest of the files is
+    /// deleted as well when the client gives up.
+    #[tokio::test]
+    async fn batch_delete_goes_on_when_its_client_leaves() {
+        const FIRST_ID: u64 = 0x6e7a_0b10;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let mut file_ids = Vec::new();
+        for id in FIRST_ID..FIRST_ID + 3 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x3344),
+                data: b"data".to_vec(),
+                data_size: 4,
+                ..Needle::default()
+            };
+            let mut store = service.state.store.write().unwrap();
+            store.write_volume_needle(VolumeId(1), &mut n, false).unwrap();
+            file_ids.push(needle::FileId::new(VolumeId(1), n.id, n.cookie).to_string());
+        }
+        let left = || {
+            let store = service.state.store.read().unwrap();
+            let live = |id: &u64| {
+                let mut n = Needle {
+                    id: NeedleId(*id),
+                    ..Needle::default()
+                };
+                store.read_volume_needle(VolumeId(1), &mut n).is_ok()
+            };
+            (FIRST_ID..FIRST_ID + 3).filter(live).count()
+        };
+        assert_eq!(left(), 3);
+
+        let mut call = service.batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+            file_ids,
+            skip_cookie_check: false,
+            fsync: false,
+            skip_replica_check: true,
+        }));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        drop(call);
+
+        for _ in 0..500 {
+            if left() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(left(), 0);
     }
 
     #[tokio::test]
@@ -20395,6 +20623,25 @@ mod tests {
             .expect_err("deleting an absent volume must fail");
         assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
         assert!(err.message().contains("not found"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn volume_delete_waits_for_a_decode_of_the_volume() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let request = || {
+            Request::new(volume_server_pb::VolumeDeleteRequest {
+                volume_id: 1,
+                only_empty: false,
+                only_garbage: false,
+                keep_remote_data: false,
+            })
+        };
+        let decodes = &service.state.ec_decodes_in_flight;
+        decodes.lock().unwrap().insert(VolumeId(1));
+        let err = service.volume_delete(request()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        decodes.lock().unwrap().remove(&VolumeId(1));
+        service.volume_delete(request()).await.unwrap();
     }
 
     #[tokio::test]

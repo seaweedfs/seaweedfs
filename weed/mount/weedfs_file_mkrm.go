@@ -298,6 +298,7 @@ func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bo
 		held, _, _ := fh.fileIdentity()
 		return held != 0 && held == entry.Attributes.Inode
 	}
+	fh.changedHere()
 	fh.SetEntry(entry)
 	fh.installCreated(entry, deferred, createTruncatedBy(in))
 	return true
@@ -1313,6 +1314,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 	number := truncated.GetAttributes().GetInode()
 	if held, _, _ := fh.fileIdentity(); held == 0 || number == 0 || held == number {
 		fh.ResetDirtyPages()
+		fh.changedHere()
 		fh.SetEntry(truncated)
 		fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
 	}

@@ -634,8 +634,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	var dbErr error
 	routed := false
 	if isAppend || isOffsetWrite {
-		routed, dbErr = fs.forwardToWriteOwner(ctx, entryRouteKey(util.FullPath(path)), func(owner pb.ServerAddress) error {
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		key := entryRouteKey(util.FullPath(path))
+		routed, dbErr = fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				dir, _ := entry.FullPath.DirAndName()
 				forwardCtx := fs.withHTTPForwardAuthContext(context.WithoutCancel(ctx), r)
 				return filer_pb.CreateEntry(forwardCtx, client, &filer_pb.CreateEntryRequest{
