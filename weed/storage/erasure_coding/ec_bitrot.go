@@ -565,13 +565,18 @@ func (ev *EcVolume) loadActiveBitrotSidecar(additionalDirs ...string) error {
 func (ev *EcVolume) loadBitrotForGeneration(generation uint32, additionalDirs ...string) error {
 	ev.bitrotLock.Lock()
 	defer ev.bitrotLock.Unlock()
-	ev.bitrot = nil
-	ev.bitrotStatus = BitrotOff
 
-	if ev.ECContext == nil {
+	path := ""
+	if ev.ECContext != nil {
+		path = findBitrotSidecar(generation, ev.DataBaseFileName(), ev.IndexBaseFileName(), additionalDirs...)
+	}
+	// What was loaded stays when no sidecar can be found any more: the disk
+	// that has it may have stopped answering.
+	if path == "" && ev.bitrotStatus == BitrotOn {
 		return nil
 	}
-	path := findBitrotSidecar(generation, ev.DataBaseFileName(), ev.IndexBaseFileName(), additionalDirs...)
+	ev.bitrot = nil
+	ev.bitrotStatus = BitrotOff
 	if path == "" {
 		return nil
 	}
