@@ -17,6 +17,8 @@ type CompileInput struct {
 	Bucket    string
 	Rules     []*s3lifecycle.Rule
 	Versioned bool
+	// ObjectLock: a version a rule must remove may be locked when it comes due.
+	ObjectLock bool
 }
 
 // PriorState carries durable per-action state into Compile. Missing keys
@@ -49,7 +51,7 @@ func (e *Engine) Compile(inputs []CompileInput, opts CompileOptions) *Snapshot {
 	}
 
 	for _, in := range inputs {
-		bi := &BucketIndex{bucket: in.Bucket, versioned: in.Versioned}
+		bi := &BucketIndex{bucket: in.Bucket, versioned: in.Versioned, objectLock: in.ObjectLock}
 		snap.buckets[in.Bucket] = bi
 
 		for _, rule := range in.Rules {

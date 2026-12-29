@@ -442,6 +442,7 @@ type Inode struct {
 	Extra         []string               `protobuf:"bytes,4,rep,name=extra,proto3" json:"extra,omitempty"` // other names of a hard link
 	IsDir         bool                   `protobuf:"varint,5,opt,name=is_dir,json=isDir,proto3" json:"is_dir,omitempty"`
 	Subdirs       int32                  `protobuf:"varint,6,opt,name=subdirs,proto3" json:"subdirs,omitempty"`
+	LostName      *LostName              `protobuf:"bytes,7,opt,name=lost_name,json=lostName,proto3" json:"lost_name,omitempty"` // set if another client just took a name from it
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -518,6 +519,111 @@ func (x *Inode) GetSubdirs() int32 {
 	return 0
 }
 
+func (x *Inode) GetLostName() *LostName {
+	if x != nil {
+		return x.LostName
+	}
+	return nil
+}
+
+// The kernel may still resolve a path by the lost name, and is told once per
+// thread to look it up again. These threads were told.
+type LostName struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Told          []*LostNameUser        `protobuf:"bytes,1,rep,name=told,proto3" json:"told,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LostName) Reset() {
+	*x = LostName{}
+	mi := &file_mount_handover_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LostName) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LostName) ProtoMessage() {}
+
+func (x *LostName) ProtoReflect() protoreflect.Message {
+	mi := &file_mount_handover_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LostName.ProtoReflect.Descriptor instead.
+func (*LostName) Descriptor() ([]byte, []int) {
+	return file_mount_handover_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *LostName) GetTold() []*LostNameUser {
+	if x != nil {
+		return x.Told
+	}
+	return nil
+}
+
+type LostNameUser struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Pid           uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"` // what it wants in the directory, if its pid is not known
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LostNameUser) Reset() {
+	*x = LostNameUser{}
+	mi := &file_mount_handover_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LostNameUser) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LostNameUser) ProtoMessage() {}
+
+func (x *LostNameUser) ProtoReflect() protoreflect.Message {
+	mi := &file_mount_handover_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LostNameUser.ProtoReflect.Descriptor instead.
+func (*LostNameUser) Descriptor() ([]byte, []int) {
+	return file_mount_handover_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *LostNameUser) GetPid() uint32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *LostNameUser) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
 type NameFixup struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
@@ -528,7 +634,7 @@ type NameFixup struct {
 
 func (x *NameFixup) Reset() {
 	*x = NameFixup{}
-	mi := &file_mount_handover_proto_msgTypes[3]
+	mi := &file_mount_handover_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -540,7 +646,7 @@ func (x *NameFixup) String() string {
 func (*NameFixup) ProtoMessage() {}
 
 func (x *NameFixup) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[3]
+	mi := &file_mount_handover_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -553,7 +659,7 @@ func (x *NameFixup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NameFixup.ProtoReflect.Descriptor instead.
 func (*NameFixup) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{3}
+	return file_mount_handover_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *NameFixup) GetPath() string {
@@ -580,7 +686,7 @@ type Forgotten struct {
 
 func (x *Forgotten) Reset() {
 	*x = Forgotten{}
-	mi := &file_mount_handover_proto_msgTypes[4]
+	mi := &file_mount_handover_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -592,7 +698,7 @@ func (x *Forgotten) String() string {
 func (*Forgotten) ProtoMessage() {}
 
 func (x *Forgotten) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[4]
+	mi := &file_mount_handover_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -605,7 +711,7 @@ func (x *Forgotten) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Forgotten.ProtoReflect.Descriptor instead.
 func (*Forgotten) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{4}
+	return file_mount_handover_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Forgotten) GetInode() uint64 {
@@ -632,7 +738,7 @@ type OpenFh struct {
 
 func (x *OpenFh) Reset() {
 	*x = OpenFh{}
-	mi := &file_mount_handover_proto_msgTypes[5]
+	mi := &file_mount_handover_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -644,7 +750,7 @@ func (x *OpenFh) String() string {
 func (*OpenFh) ProtoMessage() {}
 
 func (x *OpenFh) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[5]
+	mi := &file_mount_handover_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -657,7 +763,7 @@ func (x *OpenFh) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenFh.ProtoReflect.Descriptor instead.
 func (*OpenFh) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{5}
+	return file_mount_handover_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *OpenFh) GetFh() uint64 {
@@ -684,7 +790,7 @@ type BaseMark struct {
 
 func (x *BaseMark) Reset() {
 	*x = BaseMark{}
-	mi := &file_mount_handover_proto_msgTypes[6]
+	mi := &file_mount_handover_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -696,7 +802,7 @@ func (x *BaseMark) String() string {
 func (*BaseMark) ProtoMessage() {}
 
 func (x *BaseMark) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[6]
+	mi := &file_mount_handover_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -709,7 +815,7 @@ func (x *BaseMark) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BaseMark.ProtoReflect.Descriptor instead.
 func (*BaseMark) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{6}
+	return file_mount_handover_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *BaseMark) GetTruncatedTo() int64 {
@@ -765,7 +871,7 @@ type FileHandle struct {
 
 func (x *FileHandle) Reset() {
 	*x = FileHandle{}
-	mi := &file_mount_handover_proto_msgTypes[7]
+	mi := &file_mount_handover_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -777,7 +883,7 @@ func (x *FileHandle) String() string {
 func (*FileHandle) ProtoMessage() {}
 
 func (x *FileHandle) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[7]
+	mi := &file_mount_handover_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -790,7 +896,7 @@ func (x *FileHandle) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileHandle.ProtoReflect.Descriptor instead.
 func (*FileHandle) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{7}
+	return file_mount_handover_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *FileHandle) GetFh() uint64 {
@@ -971,7 +1077,7 @@ type StreamEntry struct {
 
 func (x *StreamEntry) Reset() {
 	*x = StreamEntry{}
-	mi := &file_mount_handover_proto_msgTypes[8]
+	mi := &file_mount_handover_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -983,7 +1089,7 @@ func (x *StreamEntry) String() string {
 func (*StreamEntry) ProtoMessage() {}
 
 func (x *StreamEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[8]
+	mi := &file_mount_handover_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -996,7 +1102,7 @@ func (x *StreamEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEntry.ProtoReflect.Descriptor instead.
 func (*StreamEntry) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{8}
+	return file_mount_handover_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StreamEntry) GetDir() string {
@@ -1027,7 +1133,7 @@ type DirHandle struct {
 
 func (x *DirHandle) Reset() {
 	*x = DirHandle{}
-	mi := &file_mount_handover_proto_msgTypes[9]
+	mi := &file_mount_handover_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1039,7 +1145,7 @@ func (x *DirHandle) String() string {
 func (*DirHandle) ProtoMessage() {}
 
 func (x *DirHandle) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[9]
+	mi := &file_mount_handover_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1052,7 +1158,7 @@ func (x *DirHandle) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirHandle.ProtoReflect.Descriptor instead.
 func (*DirHandle) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{9}
+	return file_mount_handover_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *DirHandle) GetFh() uint64 {
@@ -1111,7 +1217,7 @@ type Lock struct {
 
 func (x *Lock) Reset() {
 	*x = Lock{}
-	mi := &file_mount_handover_proto_msgTypes[10]
+	mi := &file_mount_handover_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1123,7 +1229,7 @@ func (x *Lock) String() string {
 func (*Lock) ProtoMessage() {}
 
 func (x *Lock) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[10]
+	mi := &file_mount_handover_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1136,7 +1242,7 @@ func (x *Lock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Lock.ProtoReflect.Descriptor instead.
 func (*Lock) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{10}
+	return file_mount_handover_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Lock) GetStart() uint64 {
@@ -1191,7 +1297,7 @@ type LockSet struct {
 
 func (x *LockSet) Reset() {
 	*x = LockSet{}
-	mi := &file_mount_handover_proto_msgTypes[11]
+	mi := &file_mount_handover_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1203,7 +1309,7 @@ func (x *LockSet) String() string {
 func (*LockSet) ProtoMessage() {}
 
 func (x *LockSet) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[11]
+	mi := &file_mount_handover_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1216,7 +1322,7 @@ func (x *LockSet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LockSet.ProtoReflect.Descriptor instead.
 func (*LockSet) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{11}
+	return file_mount_handover_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *LockSet) GetInode() uint64 {
@@ -1244,7 +1350,7 @@ type LockOwners struct {
 
 func (x *LockOwners) Reset() {
 	*x = LockOwners{}
-	mi := &file_mount_handover_proto_msgTypes[12]
+	mi := &file_mount_handover_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1256,7 +1362,7 @@ func (x *LockOwners) String() string {
 func (*LockOwners) ProtoMessage() {}
 
 func (x *LockOwners) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[12]
+	mi := &file_mount_handover_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1269,7 +1375,7 @@ func (x *LockOwners) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LockOwners.ProtoReflect.Descriptor instead.
 func (*LockOwners) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{12}
+	return file_mount_handover_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *LockOwners) GetKey() uint64 {
@@ -1302,7 +1408,7 @@ type RoutedRange struct {
 
 func (x *RoutedRange) Reset() {
 	*x = RoutedRange{}
-	mi := &file_mount_handover_proto_msgTypes[13]
+	mi := &file_mount_handover_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1314,7 +1420,7 @@ func (x *RoutedRange) String() string {
 func (*RoutedRange) ProtoMessage() {}
 
 func (x *RoutedRange) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[13]
+	mi := &file_mount_handover_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1327,7 +1433,7 @@ func (x *RoutedRange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutedRange.ProtoReflect.Descriptor instead.
 func (*RoutedRange) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{13}
+	return file_mount_handover_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RoutedRange) GetStart() uint64 {
@@ -1396,7 +1502,7 @@ type RoutedKey struct {
 
 func (x *RoutedKey) Reset() {
 	*x = RoutedKey{}
-	mi := &file_mount_handover_proto_msgTypes[14]
+	mi := &file_mount_handover_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1408,7 +1514,7 @@ func (x *RoutedKey) String() string {
 func (*RoutedKey) ProtoMessage() {}
 
 func (x *RoutedKey) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[14]
+	mi := &file_mount_handover_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1421,7 +1527,7 @@ func (x *RoutedKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutedKey.ProtoReflect.Descriptor instead.
 func (*RoutedKey) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{14}
+	return file_mount_handover_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *RoutedKey) GetKey() string {
@@ -1451,7 +1557,7 @@ type NfsRecord struct {
 
 func (x *NfsRecord) Reset() {
 	*x = NfsRecord{}
-	mi := &file_mount_handover_proto_msgTypes[15]
+	mi := &file_mount_handover_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1463,7 +1569,7 @@ func (x *NfsRecord) String() string {
 func (*NfsRecord) ProtoMessage() {}
 
 func (x *NfsRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[15]
+	mi := &file_mount_handover_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1476,7 +1582,7 @@ func (x *NfsRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NfsRecord.ProtoReflect.Descriptor instead.
 func (*NfsRecord) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{15}
+	return file_mount_handover_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *NfsRecord) GetInode() uint64 {
@@ -1524,7 +1630,7 @@ type InodeTime struct {
 
 func (x *InodeTime) Reset() {
 	*x = InodeTime{}
-	mi := &file_mount_handover_proto_msgTypes[16]
+	mi := &file_mount_handover_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1536,7 +1642,7 @@ func (x *InodeTime) String() string {
 func (*InodeTime) ProtoMessage() {}
 
 func (x *InodeTime) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[16]
+	mi := &file_mount_handover_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1549,7 +1655,7 @@ func (x *InodeTime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InodeTime.ProtoReflect.Descriptor instead.
 func (*InodeTime) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{16}
+	return file_mount_handover_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *InodeTime) GetInode() uint64 {
@@ -1576,7 +1682,7 @@ type RemovedDir struct {
 
 func (x *RemovedDir) Reset() {
 	*x = RemovedDir{}
-	mi := &file_mount_handover_proto_msgTypes[17]
+	mi := &file_mount_handover_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1588,7 +1694,7 @@ func (x *RemovedDir) String() string {
 func (*RemovedDir) ProtoMessage() {}
 
 func (x *RemovedDir) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[17]
+	mi := &file_mount_handover_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1601,7 +1707,7 @@ func (x *RemovedDir) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemovedDir.ProtoReflect.Descriptor instead.
 func (*RemovedDir) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{17}
+	return file_mount_handover_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RemovedDir) GetInode() uint64 {
@@ -1627,7 +1733,7 @@ type ContentError struct {
 
 func (x *ContentError) Reset() {
 	*x = ContentError{}
-	mi := &file_mount_handover_proto_msgTypes[18]
+	mi := &file_mount_handover_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1639,7 +1745,7 @@ func (x *ContentError) String() string {
 func (*ContentError) ProtoMessage() {}
 
 func (x *ContentError) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[18]
+	mi := &file_mount_handover_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1652,7 +1758,7 @@ func (x *ContentError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContentError.ProtoReflect.Descriptor instead.
 func (*ContentError) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{18}
+	return file_mount_handover_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ContentError) GetInode() uint64 {
@@ -1672,7 +1778,7 @@ type End struct {
 
 func (x *End) Reset() {
 	*x = End{}
-	mi := &file_mount_handover_proto_msgTypes[19]
+	mi := &file_mount_handover_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1684,7 +1790,7 @@ func (x *End) String() string {
 func (*End) ProtoMessage() {}
 
 func (x *End) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[19]
+	mi := &file_mount_handover_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1697,7 +1803,7 @@ func (x *End) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use End.ProtoReflect.Descriptor instead.
 func (*End) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{19}
+	return file_mount_handover_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *End) GetCrc32() uint32 {
@@ -1754,14 +1860,20 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\tposix_sid\x18\x05 \x01(\x04R\bposixSid\x12)\n" +
 	"\x11meta_resume_ts_ns\x18\x06 \x01(\x03R\x0emetaResumeTsNs\x12!\n" +
 	"\frouted_locks\x18\a \x01(\bR\vroutedLocks\x12\x1b\n" +
-	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\"\x92\x01\n" +
+	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\"\xcc\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +
 	"\x04path\x18\x03 \x01(\tR\x04path\x12\x14\n" +
 	"\x05extra\x18\x04 \x03(\tR\x05extra\x12\x15\n" +
 	"\x06is_dir\x18\x05 \x01(\bR\x05isDir\x12\x18\n" +
-	"\asubdirs\x18\x06 \x01(\x05R\asubdirs\"5\n" +
+	"\asubdirs\x18\x06 \x01(\x05R\asubdirs\x128\n" +
+	"\tlost_name\x18\a \x01(\v2\x1b.mount_handover_pb.LostNameR\blostName\"?\n" +
+	"\bLostName\x123\n" +
+	"\x04told\x18\x01 \x03(\v2\x1f.mount_handover_pb.LostNameUserR\x04told\"4\n" +
+	"\fLostNameUser\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"5\n" +
 	"\tNameFixup\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"5\n" +
@@ -1875,61 +1987,65 @@ func file_mount_handover_proto_rawDescGZIP() []byte {
 	return file_mount_handover_proto_rawDescData
 }
 
-var file_mount_handover_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_mount_handover_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_mount_handover_proto_goTypes = []any{
 	(*HandoverFrame)(nil),  // 0: mount_handover_pb.HandoverFrame
 	(*Identity)(nil),       // 1: mount_handover_pb.Identity
 	(*Inode)(nil),          // 2: mount_handover_pb.Inode
-	(*NameFixup)(nil),      // 3: mount_handover_pb.NameFixup
-	(*Forgotten)(nil),      // 4: mount_handover_pb.Forgotten
-	(*OpenFh)(nil),         // 5: mount_handover_pb.OpenFh
-	(*BaseMark)(nil),       // 6: mount_handover_pb.BaseMark
-	(*FileHandle)(nil),     // 7: mount_handover_pb.FileHandle
-	(*StreamEntry)(nil),    // 8: mount_handover_pb.StreamEntry
-	(*DirHandle)(nil),      // 9: mount_handover_pb.DirHandle
-	(*Lock)(nil),           // 10: mount_handover_pb.Lock
-	(*LockSet)(nil),        // 11: mount_handover_pb.LockSet
-	(*LockOwners)(nil),     // 12: mount_handover_pb.LockOwners
-	(*RoutedRange)(nil),    // 13: mount_handover_pb.RoutedRange
-	(*RoutedKey)(nil),      // 14: mount_handover_pb.RoutedKey
-	(*NfsRecord)(nil),      // 15: mount_handover_pb.NfsRecord
-	(*InodeTime)(nil),      // 16: mount_handover_pb.InodeTime
-	(*RemovedDir)(nil),     // 17: mount_handover_pb.RemovedDir
-	(*ContentError)(nil),   // 18: mount_handover_pb.ContentError
-	(*End)(nil),            // 19: mount_handover_pb.End
-	(*filer_pb.Entry)(nil), // 20: filer_pb.Entry
+	(*LostName)(nil),       // 3: mount_handover_pb.LostName
+	(*LostNameUser)(nil),   // 4: mount_handover_pb.LostNameUser
+	(*NameFixup)(nil),      // 5: mount_handover_pb.NameFixup
+	(*Forgotten)(nil),      // 6: mount_handover_pb.Forgotten
+	(*OpenFh)(nil),         // 7: mount_handover_pb.OpenFh
+	(*BaseMark)(nil),       // 8: mount_handover_pb.BaseMark
+	(*FileHandle)(nil),     // 9: mount_handover_pb.FileHandle
+	(*StreamEntry)(nil),    // 10: mount_handover_pb.StreamEntry
+	(*DirHandle)(nil),      // 11: mount_handover_pb.DirHandle
+	(*Lock)(nil),           // 12: mount_handover_pb.Lock
+	(*LockSet)(nil),        // 13: mount_handover_pb.LockSet
+	(*LockOwners)(nil),     // 14: mount_handover_pb.LockOwners
+	(*RoutedRange)(nil),    // 15: mount_handover_pb.RoutedRange
+	(*RoutedKey)(nil),      // 16: mount_handover_pb.RoutedKey
+	(*NfsRecord)(nil),      // 17: mount_handover_pb.NfsRecord
+	(*InodeTime)(nil),      // 18: mount_handover_pb.InodeTime
+	(*RemovedDir)(nil),     // 19: mount_handover_pb.RemovedDir
+	(*ContentError)(nil),   // 20: mount_handover_pb.ContentError
+	(*End)(nil),            // 21: mount_handover_pb.End
+	(*filer_pb.Entry)(nil), // 22: filer_pb.Entry
 }
 var file_mount_handover_proto_depIdxs = []int32{
 	1,  // 0: mount_handover_pb.HandoverFrame.identity:type_name -> mount_handover_pb.Identity
 	2,  // 1: mount_handover_pb.HandoverFrame.inode:type_name -> mount_handover_pb.Inode
-	3,  // 2: mount_handover_pb.HandoverFrame.name_fixup:type_name -> mount_handover_pb.NameFixup
-	4,  // 3: mount_handover_pb.HandoverFrame.forgotten:type_name -> mount_handover_pb.Forgotten
-	7,  // 4: mount_handover_pb.HandoverFrame.file_handle:type_name -> mount_handover_pb.FileHandle
-	9,  // 5: mount_handover_pb.HandoverFrame.dir_handle:type_name -> mount_handover_pb.DirHandle
-	11, // 6: mount_handover_pb.HandoverFrame.lock_set:type_name -> mount_handover_pb.LockSet
-	12, // 7: mount_handover_pb.HandoverFrame.fh_lock_owners:type_name -> mount_handover_pb.LockOwners
-	12, // 8: mount_handover_pb.HandoverFrame.lock_hint:type_name -> mount_handover_pb.LockOwners
-	14, // 9: mount_handover_pb.HandoverFrame.routed_key:type_name -> mount_handover_pb.RoutedKey
-	15, // 10: mount_handover_pb.HandoverFrame.nfs_record:type_name -> mount_handover_pb.NfsRecord
-	16, // 11: mount_handover_pb.HandoverFrame.atime:type_name -> mount_handover_pb.InodeTime
-	16, // 12: mount_handover_pb.HandoverFrame.dir_mtime:type_name -> mount_handover_pb.InodeTime
-	17, // 13: mount_handover_pb.HandoverFrame.removed_dir:type_name -> mount_handover_pb.RemovedDir
-	18, // 14: mount_handover_pb.HandoverFrame.content_error:type_name -> mount_handover_pb.ContentError
-	19, // 15: mount_handover_pb.HandoverFrame.end:type_name -> mount_handover_pb.End
-	5,  // 16: mount_handover_pb.FileHandle.opens:type_name -> mount_handover_pb.OpenFh
-	20, // 17: mount_handover_pb.FileHandle.entry:type_name -> filer_pb.Entry
-	20, // 18: mount_handover_pb.FileHandle.base:type_name -> filer_pb.Entry
-	6,  // 19: mount_handover_pb.FileHandle.mark:type_name -> mount_handover_pb.BaseMark
-	20, // 20: mount_handover_pb.StreamEntry.entry:type_name -> filer_pb.Entry
-	8,  // 21: mount_handover_pb.DirHandle.entries:type_name -> mount_handover_pb.StreamEntry
-	10, // 22: mount_handover_pb.LockSet.locks:type_name -> mount_handover_pb.Lock
-	13, // 23: mount_handover_pb.RoutedKey.ranges:type_name -> mount_handover_pb.RoutedRange
-	20, // 24: mount_handover_pb.RemovedDir.entry:type_name -> filer_pb.Entry
-	25, // [25:25] is the sub-list for method output_type
-	25, // [25:25] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	5,  // 2: mount_handover_pb.HandoverFrame.name_fixup:type_name -> mount_handover_pb.NameFixup
+	6,  // 3: mount_handover_pb.HandoverFrame.forgotten:type_name -> mount_handover_pb.Forgotten
+	9,  // 4: mount_handover_pb.HandoverFrame.file_handle:type_name -> mount_handover_pb.FileHandle
+	11, // 5: mount_handover_pb.HandoverFrame.dir_handle:type_name -> mount_handover_pb.DirHandle
+	13, // 6: mount_handover_pb.HandoverFrame.lock_set:type_name -> mount_handover_pb.LockSet
+	14, // 7: mount_handover_pb.HandoverFrame.fh_lock_owners:type_name -> mount_handover_pb.LockOwners
+	14, // 8: mount_handover_pb.HandoverFrame.lock_hint:type_name -> mount_handover_pb.LockOwners
+	16, // 9: mount_handover_pb.HandoverFrame.routed_key:type_name -> mount_handover_pb.RoutedKey
+	17, // 10: mount_handover_pb.HandoverFrame.nfs_record:type_name -> mount_handover_pb.NfsRecord
+	18, // 11: mount_handover_pb.HandoverFrame.atime:type_name -> mount_handover_pb.InodeTime
+	18, // 12: mount_handover_pb.HandoverFrame.dir_mtime:type_name -> mount_handover_pb.InodeTime
+	19, // 13: mount_handover_pb.HandoverFrame.removed_dir:type_name -> mount_handover_pb.RemovedDir
+	20, // 14: mount_handover_pb.HandoverFrame.content_error:type_name -> mount_handover_pb.ContentError
+	21, // 15: mount_handover_pb.HandoverFrame.end:type_name -> mount_handover_pb.End
+	3,  // 16: mount_handover_pb.Inode.lost_name:type_name -> mount_handover_pb.LostName
+	4,  // 17: mount_handover_pb.LostName.told:type_name -> mount_handover_pb.LostNameUser
+	7,  // 18: mount_handover_pb.FileHandle.opens:type_name -> mount_handover_pb.OpenFh
+	22, // 19: mount_handover_pb.FileHandle.entry:type_name -> filer_pb.Entry
+	22, // 20: mount_handover_pb.FileHandle.base:type_name -> filer_pb.Entry
+	8,  // 21: mount_handover_pb.FileHandle.mark:type_name -> mount_handover_pb.BaseMark
+	22, // 22: mount_handover_pb.StreamEntry.entry:type_name -> filer_pb.Entry
+	10, // 23: mount_handover_pb.DirHandle.entries:type_name -> mount_handover_pb.StreamEntry
+	12, // 24: mount_handover_pb.LockSet.locks:type_name -> mount_handover_pb.Lock
+	15, // 25: mount_handover_pb.RoutedKey.ranges:type_name -> mount_handover_pb.RoutedRange
+	22, // 26: mount_handover_pb.RemovedDir.entry:type_name -> filer_pb.Entry
+	27, // [27:27] is the sub-list for method output_type
+	27, // [27:27] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_mount_handover_proto_init() }
@@ -1961,7 +2077,7 @@ func file_mount_handover_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_mount_handover_proto_rawDesc), len(file_mount_handover_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

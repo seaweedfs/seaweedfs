@@ -100,6 +100,7 @@ func (at *ActiveTopology) UpdateTopology(topologyInfo *master_pb.TopologyInfo) e
 	// Rebuild structured topology
 	at.nodes = make(map[string]*activeNode)
 	at.disks = make(map[string]*activeDisk)
+	at.slotsReported = false
 
 	for _, dc := range topologyInfo.DataCenterInfos {
 		for _, rack := range dc.RackInfos {
@@ -137,6 +138,7 @@ func (at *ActiveTopology) UpdateTopology(topologyInfo *master_pb.TopologyInfo) e
 							diskKey, nodeInfo.Id, perDisk.DiskId, diskType, nodeInfo.Address, nodeInfo.GrpcPort, perDisk.VolumeCount, perDisk.MaxVolumeCount)
 						node.disks[perDisk.DiskId] = disk
 						at.disks[diskKey] = disk
+						at.slotsReported = at.slotsReported || perDisk.MaxVolumeCount > 0
 					}
 				}
 

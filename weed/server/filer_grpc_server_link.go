@@ -118,9 +118,44 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 			// owner has a store of its own, and has not heard of the link yet.
 			continue
 		}
+		if created.LogSignature != fs.filer.Signature {
+			if counted := fs.publishLinkCount(ctx, req, created); counted != nil {
+				source = counted
+			}
+		}
 		return &filer_pb.LinkEntryResponse{Source: source, Created: created}, nil
 	}
 	return nil, status.Errorf(codes.Aborted, "%s keeps changing", oldPath)
+}
+
+// publishLinkCount logs the file once more when the event of its new name counts
+// too few. A filer with a store of its own made the name, and may not have heard
+// of the names before it. Its event is the newest of the file, so a mount would
+// go on showing that count. This filer has replayed it by now and has them all.
+func (fs *FilerServer) publishLinkCount(ctx context.Context, req *filer_pb.LinkEntryRequest, created *filer_pb.CreateEntryResponse) *filer_pb.UpdateEntryResponse {
+	name := created.GetMetadataEvent().GetEventNotification().GetNewEntry()
+	oldPath := util.NewFullPath(req.OldDirectory, req.OldName)
+	stored, err := fs.fileToLink(ctx, oldPath, req.Inode)
+	if err != nil || name == nil || !bytes.Equal(stored.HardLinkId, name.HardLinkId) || stored.HardLinkCounter <= name.HardLinkCounter {
+		return nil
+	}
+	linked := proto.Clone(stored).(*filer_pb.Entry)
+	now := time.Now()
+	linked.Attributes.Ctime, linked.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+	// Without the client's signature: a mount may skip the events that have it.
+	counted, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+		Directory: req.OldDirectory,
+		Entry:     linked,
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}}},
+	})
+	if err != nil {
+		// Refused, the file has changed since, and that event has the count.
+		if status.Code(err) != codes.FailedPrecondition {
+			glog.WarningfCtx(ctx, "publish the link count of %s: %v", oldPath, err)
+		}
+		return nil
+	}
+	return counted
 }
 
 // fileToLink returns the file at path, with the content of a remote object

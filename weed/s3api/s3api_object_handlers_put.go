@@ -479,21 +479,22 @@ type putFinalize struct {
 	lockKey     string
 	mutations   func() []*filer_pb.ObjectMutation
 	afterCreate func(entry *filer_pb.Entry) s3err.ErrorCode
-	// conditionAltKey names the entry a routed WriteCondition falls back to
-	// when the write path is absent — a suspended-versioning write points it
-	// at the latest version so check and write stay under the filer lock
+	// conditionAltKey is the .versions directory of a suspended-versioning
+	// write. Its pointer names the current version, unless that is the entry at
+	// the write path, so check and write stay under the filer lock
 	conditionAltKey string
 	// newVersion re-mints a versioned write's id at commit time, so the
 	// version orders after every write committed during its upload or lock
 	// wait. It renames entry and returns the new write path.
 	newVersion func(entry *filer_pb.Entry) string
-	// latestGuard reads the .versions entry before the id is minted and
-	// returns the condition the routed version PUT carries on it: a version
-	// committed in between may order after the new id, so the PUT re-mints.
+	// latestGuard returns the condition the routed version PUT carries on
+	// the .versions entry read before the id is minted: a version committed
+	// in between may order after the new id, so the PUT re-mints.
 	latestGuard func() (string, *filer_pb.WriteCondition)
 }
 
-const maxLatestGuardAttempts = 3
+// maxLatestGuardAttempts counts the one with the entry read before the upload.
+const maxLatestGuardAttempts = 4
 
 const (
 	// defaultUploadChunkSizeMB applies when the filer reports no -maxMB.
@@ -1327,9 +1328,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			return nil
 		}
-		// A conditional create must not be replayed once possibly sent: a lost
-		// commit followed by a delete lets the replayed IF_NOT_EXISTS pass and
-		// recreates an entry whose chunks the delete already reclaimed.
+		// A create must not be replayed once possibly sent: a lost commit followed
+		// by a delete or another write leaves an entry whose chunks are already
+		// reclaimed, and the replay would store it again.
 		if cond != nil && owner != "" {
 			// The condition and the routed write serialize on the owner's
 			// per-path lock. Failover cannot preserve that: another filer's lock
@@ -1345,7 +1346,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		} else if upload, ok := multipartPartUpload(r); ok && cond == nil {
 			createErr = upload.WithFilerClient(false, create)
 		} else if s3a.filerClient != nil {
-			createErr = s3a.withFilerClientFailover(context.Background(), "", false, cond == nil, create)
+			createErr = s3a.withFilerClientFailover(context.Background(), "", false, false, create)
 		} else {
 			createErr = s3a.withFilerClient(context.Background(), false, create)
 		}
@@ -1372,6 +1373,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	var createCode s3err.ErrorCode
 	routed := false
 	routedAmbiguous := false
+	answerLost := false
 	condAltKey := ""
 	if finalize != nil {
 		condAltKey = finalize.conditionAltKey
@@ -1400,7 +1402,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					guardKey, guard = finalize.latestGuard()
 				}
 				remintVersion()
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, guard, guardKey, finalizeMutations)
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, condAltKey != "", guard, guardKey, finalizeMutations)
 				if guard == nil || err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
 					break
 				}
@@ -1421,7 +1423,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			switch {
 			case err != nil:
-				routedAmbiguous = true
+				routedAmbiguous, answerLost = true, true
 				glog.Warningf("putToFiler: routed PUT to %s failed for %s, falling back to lock: %v", owner, filePath, err)
 			case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 				createCode, routed = s3err.ErrPreconditionFailed, true
@@ -1455,14 +1457,20 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			lockCond, _ = routeWriteCondition(r, uniqueWritePath)
 			lockCond = withMountSSES3Precondition(lockCond, mountBase)
 		}
+		createAgain := func() s3err.ErrorCode {
+			return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, answerLost, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
+		}
 		createFn := func() s3err.ErrorCode {
 			remintVersion()
-			return createUnderLock(lockCond)
+			code := createUnderLock(lockCond)
+			if lockCond == nil && object != "" && expectedCollection == "" && filerAnswerLost(createErr) {
+				answerLost = true
+				code = createAgain()
+			}
+			return code
 		}
 		if routedAmbiguous {
-			createFn = func() s3err.ErrorCode {
-				return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
-			}
+			createFn = createAgain
 		}
 		createCode = s3a.withObjectWriteLock(bucket, object, preconditionFn, createFn)
 	}
@@ -1556,7 +1564,7 @@ const createLookupTimeout = 10 * time.Second
 // verifiably-live chunks or a directory conflict with them falls through to
 // the normal create — an empty upload has nothing to verify, so neither the
 // absent nor the lookalike-entry outcome is provable for it.
-func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object string, owner pb.ServerAddress, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize, entryCreated *bool, commitLogTsNs *int64, chunksExist func(ctx context.Context, chunks []*filer_pb.FileChunk) bool, createUnderLock func(cond *filer_pb.WriteCondition) s3err.ErrorCode) s3err.ErrorCode {
+func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object string, owner pb.ServerAddress, answerLost bool, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize, entryCreated *bool, commitLogTsNs *int64, chunksExist func(ctx context.Context, chunks []*filer_pb.FileChunk) bool, createUnderLock func(cond *filer_pb.WriteCondition) s3err.ErrorCode) s3err.ErrorCode {
 	dir, name := path.Dir(filePath), path.Base(filePath)
 	lookupCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 	defer cancel()
@@ -1574,7 +1582,10 @@ func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object strin
 				glog.Warningf("putToFiler: ambiguous routed PUT for %s matches an entry but a filer could not be checked; not recovering", filePath)
 				return s3err.ErrServiceUnavailable
 			}
-			if existing.IsDirectory {
+			// An object on a directory is compared like any other when the answer
+			// was lost. A filer that did answer has refused to replace it, and
+			// createUnderLock does.
+			if existing.IsDirectory && !(answerLost && existing.IsPrefixObject()) {
 				// The directory can postdate this PUT's commit: the route may
 				// have stored the file entry, a delete removed it, and a nested
 				// write recreated the directory before recovery took the lock.
@@ -2496,10 +2507,11 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 	// transaction. Only once the write has committed: retiring the marker for a write
 	// that then fails leaves the pointer naming a marker that is gone, and the read
 	// path heals that by promoting an older version, republishing the deleted key.
-	// A conditional suspended write checks "the null slot if present, else the
-	// latest version". Naming the pointed-at version as the fallback lets the
-	// routed transaction evaluate that rule under the filer lock instead of
-	// splitting check and write across a gateway lock that routed writes skip.
+	// A conditional suspended write is checked on the current version: the one
+	// the latest pointer names, or else the null slot. Naming the directory that
+	// holds the pointer lets the routed transaction evaluate that rule under the
+	// filer lock instead of splitting check and write across a gateway lock that
+	// routed writes skip.
 	conditionAltKey := ""
 	if headers, headersErr := parseConditionalHeaders(r); headersErr == s3err.ErrNone && headers.isSet {
 		// The filer resolves the latest pointer under the same lock that
@@ -2648,7 +2660,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	normalizedObject := removeDuplicateSlashes(object)
 
 	// Check if .versions directory exists to determine format
-	useInvertedFormat, err := s3a.getVersionIdFormat(bucket, normalizedObject)
+	useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(bucket, normalizedObject)
 	if err != nil {
 		glog.Errorf("putVersionedObject: %v", err)
 		return "", "", s3err.ErrInternalError, SSEResponseMetadata{}
@@ -2714,7 +2726,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	// directly — versioned objects sit on regular volumes and the
 	// lifecycle worker handles their expiration.
 	etag, errCode, sseMetadata = s3a.putToFiler(r, versionFilePath, body, bucket, normalizedObject, 1, 0,
-		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat), true, "")
+		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
 	if errCode != s3err.ErrNone {
 		glog.Errorf("putVersionedObject: failed to upload version: %v", errCode)
 		return "", "", errCode, SSEResponseMetadata{}

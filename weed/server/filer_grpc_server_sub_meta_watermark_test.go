@@ -161,25 +161,28 @@ func (m *aheadMaster) Ping(context.Context, *master_pb.PingRequest) (*master_pb.
 	return &master_pb.PingResponse{StartTimeNs: time.Now().Add(m.ahead).UnixNano()}, nil
 }
 
-// TestIdleHeartbeatGoesByTheTimeOfMost: the claims of a filer whose host's clock is
-// far behind would hold back the changes of all filers.
-func TestIdleHeartbeatGoesByTheTimeOfMost(t *testing.T) {
-	const ahead = 140 * time.Second
+// setTimeOfMost has the filer ask two masters for the time, whose clock is this far
+// ahead of the host's.
+func setTimeOfMost(t *testing.T, f *filer.Filer, ahead time.Duration) {
 	masters := make(map[string]pb.ServerAddress)
 	for range 2 {
 		port := serveGrpc(t, func(s *grpc.Server) { master_pb.RegisterSeaweedServer(s, &aheadMaster{ahead: ahead}) })
 		address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", port)
 		masters[string(address)] = address
 	}
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.MasterClient = wdclient.NewMasterClient(f.GrpcDialOption, "", cluster.FilerType, "self:8888", "", "", *pb.NewServiceDiscoveryFromMap(masters))
+	f.StartClock("self:8888", nil)
+}
+
+// TestIdleHeartbeatGoesByTheTimeOfMost: the claims of a filer whose host's clock is
+// far behind would hold back the changes of all filers.
+func TestIdleHeartbeatGoesByTheTimeOfMost(t *testing.T) {
+	const ahead = 140 * time.Second
 	lb := log_buffer.NewLogBuffer("hb-clock-test", time.Minute, nil, nil, nil)
 	defer lb.ShutdownLogBuffer()
-	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
-	f := &filer.Filer{
-		LocalMetaLogBuffer: lb,
-		GrpcDialOption:     dialOption,
-		MasterClient:       wdclient.NewMasterClient(dialOption, "", cluster.FilerType, "self:8888", "", "", *pb.NewServiceDiscoveryFromMap(masters)),
-	}
-	f.StartClock("self:8888", nil)
+	f := &filer.Filer{LocalMetaLogBuffer: lb}
+	setTimeOfMost(t, f, ahead)
 	fs := &FilerServer{filer: f}
 	req := &filer_pb.SubscribeMetadataRequest{ClientSupportsIdleHeartbeat: true}
 
@@ -250,6 +253,49 @@ func TestResolveAggReadHoldTsNs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLocalReaderLeavesStampsToTheTimeOfMost: stamps stay above what a reader of the
+// local log was told is flushed, so it is told by the clock that gives the stamps.
+func TestLocalReaderLeavesStampsToTheTimeOfMost(t *testing.T) {
+	const ahead = -time.Hour
+	h := newSubscribeHarness(t)
+	setTimeOfMost(t, h.f, ahead)
+	first := h.f.Now().UnixNano()
+	r := h.subscribe(first-1, nil)
+	h.append(first)
+	waitForEvents(t, r, []int64{first}, 5*time.Second)
+
+	stamp := h.f.StampMetaLogInflightForTest()
+	h.f.DoneMetaLogInflightForTest(stamp)
+	if got := time.Until(time.Unix(0, stamp)); (got - ahead).Abs() > time.Second {
+		t.Errorf("a change is stamped %v ahead of the host's clock, want %v", got, ahead)
+	}
+}
+
+// Asking for the hold takes a lock that all subscribers and all peer streams
+// share, so it is not done for an entry that the last answer lets through. An
+// entry is never held on an old answer.
+func TestLastKnownHoldAsksOnlyForLaterEntries(t *testing.T) {
+	watermark, asked := int64(100), 0
+	hold := lastKnownHold(func() int64 { asked++; return watermark })
+	check := func(entryTsNs int64, wantHeld bool, wantAsked int) {
+		t.Helper()
+		if held := entryTsNs > hold(entryTsNs); held != wantHeld || asked != wantAsked {
+			t.Fatalf("entry %d with the watermark at %d: held %v after asking %d times, want %v after %d", entryTsNs, watermark, held, asked, wantHeld, wantAsked)
+		}
+	}
+	for entryTsNs := int64(1); entryTsNs <= 100; entryTsNs++ {
+		check(entryTsNs, false, 1)
+	}
+	check(101, true, 2)
+	check(101, true, 3)
+	watermark = 200
+	check(101, false, 4)
+	check(200, false, 4)
+	watermark = 0 // a peer joins: what was complete through 200 still is
+	check(150, false, 4)
+	check(201, true, 5)
 }
 
 func TestPreviousMinuteEndTsNs(t *testing.T) {

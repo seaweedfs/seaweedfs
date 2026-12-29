@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ type shardMaster struct {
 	leaseMs int64
 	refuse  bool
 	down    bool
+	hangs   atomic.Bool
 
 	term             uint64
 	copies, upToDate []string
@@ -53,7 +55,11 @@ func (m *shardMaster) ListClusterNodes(context.Context, *master_pb.ListClusterNo
 	return resp, nil
 }
 
-func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
+func (m *shardMaster) LeaseBucketShards(ctx context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
+	if m.hangs.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.down {
@@ -176,6 +182,27 @@ func TestRequestsFollowTheOwnerOfABucket(t *testing.T) {
 	by, err = servedBy(b, ctx)
 	require.NoError(t, err)
 	require.Same(t, b, by, "the bucket has no owner any more")
+}
+
+func TestRequestsAreNotSentAfterTheRetryLimit(t *testing.T) {
+	limit := notWriteOwnerRetryLimit
+	notWriteOwnerRetryLimit = 500 * time.Millisecond
+	t.Cleanup(func() { notWriteOwnerRetryLimit = limit })
+	master := &shardMaster{leaseMs: 10_000}
+	fs := newShardTestFiler(t, startFakeMasterServerForLeaderLookup(t, master))
+	master.set(5, "127.0.0.1:2.2", 10_000)
+	require.NoError(t, fs.renewBucketLease(context.Background()))
+	master.hangs.Store(true)
+
+	start, sent := time.Now(), 0
+	err := fs.atBucketOwner(context.Background(), "/buckets/b/f", func() error { return nil }, func(context.Context, pb.ServerAddress) error {
+		sent++
+		require.Less(t, time.Since(start), notWriteOwnerRetryLimit)
+		return errNotSent
+	})
+	require.ErrorIs(t, err, errNotSent)
+	require.NotZero(t, sent)
+	require.Less(t, time.Since(start), bucketLeaseRenewTimeout/2)
 }
 
 func TestNoBucketIsServedWhileTheMasterRefuses(t *testing.T) {

@@ -435,7 +435,7 @@ func (uploader *Uploader) deleteAbandonedChunk(chunkUrl string, jwt security.Enc
 		return
 	}
 	if jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
+		req.Header.Set("Authorization", security.AuthorizationValue(jwt))
 	}
 	resp, err := uploader.httpClient.Do(req)
 	if err != nil {
@@ -887,7 +887,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 		req.Header.Set(needle.ContentCrc32cHeader, option.ContentCrc32c)
 	}
 	if option.Jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+string(option.Jwt))
+		req.Header.Set("Authorization", security.AuthorizationValue(option.Jwt))
 	}
 
 	request_id.InjectToRequest(ctx, req)

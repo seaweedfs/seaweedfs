@@ -1,7 +1,10 @@
 package ec
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -652,4 +655,158 @@ func TestVerifyEcShardsBeforeDeletePlacement(t *testing.T) {
 	err := verifyEcShardsBeforeDelete(envWith(topologyWith(map[string]uint32{"n1:8080": 0x3FFF})), []needle.VolumeId{vid}, types.HardDriveType, false, rp)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "does not meet the requested replica placement limits")
+
+	// 12 of 14 shards within a cap of 4 per node: losing the node with 4 leaves 8,
+	// too few to rebuild, so the source volume stays.
+	fourPerNode := &super_block.ReplicaPlacement{SameRackCount: 4}
+	degraded := map[string]uint32{"n0:8080": 0xF}
+	for i := 4; i < 12; i++ {
+		degraded[fmt.Sprintf("n%d:8080", i)] = 1 << i
+	}
+	err = verifyEcShardsBeforeDelete(envWith(topologyWith(degraded)), []needle.VolumeId{vid}, types.HardDriveType, false, fourPerNode)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "as few as 8 left")
+
+	// The same 12 shards one per node survive the loss of any node.
+	spread := map[string]uint32{}
+	for i := 0; i < 12; i++ {
+		spread[fmt.Sprintf("n%d:8080", i)] = 1 << i
+	}
+	assert.NoError(t, verifyEcShardsBeforeDelete(envWith(topologyWith(spread)), []needle.VolumeId{vid}, types.HardDriveType, false, fourPerNode))
+
+	// A cap of 2 per node promises the loss of two nodes: 13 shards with 2 on each
+	// of two nodes lose 4 with them, leaving 9.
+	twoPerNode := &super_block.ReplicaPlacement{SameRackCount: 2}
+	pairs := map[string]uint32{"n0:8080": 0x3, "n1:8080": 0xC}
+	for i := 4; i < 13; i++ {
+		pairs[fmt.Sprintf("n%d:8080", i)] = 1 << i
+	}
+	err = verifyEcShardsBeforeDelete(envWith(topologyWith(pairs)), []needle.VolumeId{vid}, types.HardDriveType, false, twoPerNode)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "as few as 9 left")
+}
+
+// The master's default placement holds only where the volume servers that can take
+// a volume's shards hold them under it; a requested one is taken as it is. Each
+// case is then checked with the shards placed under the result, as far as it goes.
+func TestEncodeReplicaPlacement(t *testing.T) {
+	oldAttempts := verifyEcShardAttempts
+	verifyEcShardAttempts = 1
+	t.Cleanup(func() { verifyEcShardAttempts = oldAttempts })
+
+	const vid = needle.VolumeId(1)
+	type server struct {
+		disk         *master_pb.DiskInfo
+		rack, shards int
+	}
+	// racks holds the number of servers in each rack. The first ssdOnly of them
+	// have no hdd disk, the last full ones have room for 2 shards.
+	cluster := func(racks []int, ssdOnly, full int) (*master_pb.TopologyInfo, []*server) {
+		total := 0
+		for _, size := range racks {
+			total += size
+		}
+		dc := &master_pb.DataCenterInfo{Id: "dc1"}
+		var hdd []*server
+		id := 0
+		for r, size := range racks {
+			rack := &master_pb.RackInfo{Id: fmt.Sprintf("rack%d", r)}
+			for range size {
+				disk, diskType := &master_pb.DiskInfo{MaxVolumeCount: 100}, ""
+				if id >= total-full {
+					// 10 slots, 8 of them taken by another volume.
+					disk = &master_pb.DiskInfo{MaxVolumeCount: 1, EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 2, EcIndexBits: 1<<8 - 1}}}
+				}
+				if id < ssdOnly {
+					diskType = "ssd"
+				} else {
+					hdd = append(hdd, &server{disk: disk, rack: r})
+				}
+				rack.DataNodeInfos = append(rack.DataNodeInfos, &master_pb.DataNodeInfo{
+					Id:        fmt.Sprintf("n%d:8080", id),
+					DiskInfos: map[string]*master_pb.DiskInfo{diskType: disk},
+				})
+				id++
+			}
+			dc.RackInfos = append(dc.RackInfos, rack)
+		}
+		return &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{dc}}, hdd
+	}
+	// place spreads the shards of vid over racks, then servers, under rp while it can.
+	place := func(hdd []*server, rp *super_block.ReplicaPlacement) {
+		inRack := make(map[int]int)
+		over := func(s *server) int {
+			if rp.SameRackCount > 0 && s.shards >= rp.SameRackCount || rp.DiffRackCount > 0 && inRack[s.rack] >= rp.DiffRackCount {
+				return 1
+			}
+			return 0
+		}
+		for shard := range erasure_coding.TotalShardsCount {
+			s := slices.MinFunc(hdd, func(a, b *server) int {
+				return cmp.Or(over(a)-over(b), inRack[a.rack]-inRack[b.rack], a.shards-b.shards)
+			})
+			if s.shards == 0 {
+				s.disk.EcShardInfos = append(s.disk.EcShardInfos, &master_pb.VolumeEcShardInformationMessage{Id: uint32(vid), EncodeTsNs: 1})
+			}
+			s.disk.EcShardInfos[len(s.disk.EcShardInfos)-1].EcIndexBits |= 1 << shard
+			s.shards++
+			inRack[s.rack]++
+		}
+	}
+	ones := func(n int) []int { return slices.Repeat([]int{1}, n) }
+
+	for _, tc := range []struct {
+		name        string
+		replication string
+		requested   bool
+		racks       []int
+		ssdOnly     int
+		full        int
+		want        string // "" for the replication as it is
+		refused     bool
+	}{
+		{name: "000", replication: "000", racks: []int{2, 2, 2, 1}},
+		{name: "001 on 14 servers", replication: "001", racks: []int{4, 4, 4, 2}},
+		{name: "001 on 14 servers, one without hdd", replication: "001", racks: []int{4, 4, 4, 2}, ssdOnly: 1, want: "004"},
+		{name: "001 on 7 servers", replication: "001", racks: []int{2, 2, 2, 1}, want: "004"},
+		{name: "001 on 4 servers", replication: "001", racks: []int{2, 2}, want: "004"},
+		{name: "001 on 4 servers, 3 of them nearly full", replication: "001", racks: []int{2, 2}, full: 3, refused: true},
+		{name: "001 on 3 servers", replication: "001", racks: []int{2, 1}, refused: true},
+		{name: "001 requested on 7 servers", replication: "001", requested: true, racks: []int{2, 2, 2, 1}, refused: true},
+		{name: "010 on 14 racks", replication: "010", racks: ones(14)},
+		{name: "010 on 4 racks", replication: "010", racks: []int{4, 4, 4, 2}, want: "040"},
+		{name: "010 on 3 racks", replication: "010", racks: []int{4, 4, 4}, refused: true},
+		// A volume with two more copies can lose two servers, and so can one with
+		// no more than 2 shards on a server.
+		{name: "002 on 7 servers", replication: "002", racks: []int{4, 3}},
+		{name: "002 on 6 servers", replication: "002", racks: []int{3, 3}, refused: true},
+		{name: "012 on 8 servers in 4 racks", replication: "012", racks: []int{3, 2, 2, 1}, refused: true},
+		{name: "012 on 14 servers in 4 racks", replication: "012", racks: []int{4, 4, 4, 2}, want: "041"},
+		{name: "020 on 6 racks", replication: "020", racks: []int{2, 2, 2, 2, 2, 2}, refused: true},
+		{name: "011 on 14 servers in 4 racks", replication: "011", racks: []int{4, 4, 4, 2}, want: "041"},
+		{name: "011 on 16 servers in 4 racks", replication: "011", racks: []int{5, 5, 5, 1}, want: "042"},
+		{name: "011 on 7 servers in 4 racks", replication: "011", racks: []int{2, 2, 2, 1}, want: "042"},
+		{name: "011 on 6 servers in 4 racks", replication: "011", racks: []int{2, 2, 1, 1}, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, err := super_block.NewReplicaPlacementFromString(tc.replication)
+			assert.NoError(t, err)
+
+			var out strings.Builder
+			topo, hdd := cluster(tc.racks, tc.ssdOnly, tc.full)
+			got := EncodeReplicaPlacement(&out, topo, types.HardDriveType, rp, tc.requested)
+			if tc.want == "" {
+				assert.Same(t, rp, got)
+				assert.Empty(t, out.String())
+			} else {
+				assert.Equal(t, tc.want, got.String())
+				assert.Contains(t, out.String(), fmt.Sprintf("master default replication %s: using %s, ", tc.replication, tc.want))
+			}
+
+			place(hdd, got)
+			env := &Env{FetchTopology: func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topo, 0, nil }}
+			err = verifyEcShardsBeforeDelete(env, []needle.VolumeId{vid}, types.HardDriveType, false, got)
+			assert.Equal(t, tc.refused, err != nil, "check before delete: %v", err)
+		})
+	}
 }

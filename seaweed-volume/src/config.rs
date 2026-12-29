@@ -223,7 +223,7 @@ pub struct Cli {
     #[arg(long = "minFreeSpacePercent", default_value = "1")]
     pub min_free_space_percent: String,
 
-    /// Min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB).
+    /// Min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB), at most 1% on the disk of --dir.idx.
     /// Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.
     #[arg(long = "minFreeSpace", default_value = "")]
     pub min_free_space: String,
@@ -470,6 +470,15 @@ impl MinFreeSpace {
             MinFreeSpace::Bytes(min) => {
                 free_bytes < min.saturating_add(total_bytes / 100 * Self::RELEASE_MARGIN_PERCENT)
             }
+        }
+    }
+
+    /// Mirrors Go's MinFreeSpace.ForIndexDisk: the limit for the disk of
+    /// -dir.idx, at most 1% of it.
+    pub fn for_index_disk(&self, total_bytes: u64) -> Self {
+        match self {
+            MinFreeSpace::Percent(pct) => MinFreeSpace::Percent(pct.min(1.0)),
+            MinFreeSpace::Bytes(min) => MinFreeSpace::Bytes((*min).min(total_bytes / 100)),
         }
     }
 
