@@ -155,6 +155,9 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > createLookupTimeout/2 {
 			t.Fatalf("refused after %v", elapsed)
 		}
+		if _, err := s3a.lookupEntryOnFiler(context.Background(), goneAddr, "/buckets/b", "o"); !isTransientFilerError(err) {
+			t.Fatalf("a client is not told to try again after %v", err)
+		}
 	})
 
 	t.Run("entry proven absent, chunks alive — conditional create proceeds", func(t *testing.T) {
