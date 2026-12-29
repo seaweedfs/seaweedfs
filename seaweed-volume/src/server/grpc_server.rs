@@ -4884,77 +4884,92 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
 
-        let (index, ec_shard_infos, ec_shard_config) = {
-            let store = self.state.store.read().unwrap();
-            let ec_vol = store.find_ec_volume(vid).ok_or_else(|| {
-                Status::not_found(format!("ec volume {} not found", req.volume_id))
-            })?;
+        loop {
+            let (index, ec_shard_infos, ec_shard_config) = {
+                let store = self.state.store.read().unwrap();
+                let ec_vol = store.find_ec_volume(vid).ok_or_else(|| {
+                    Status::not_found(format!("ec volume {} not found", req.volume_id))
+                })?;
 
-            // Every local disk's mounted shards, each id once, as Go reports them.
-            let mut shard_infos = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for ecv in store.find_all_ec_volumes(vid) {
-                for (i, shard) in ecv.shards.iter().enumerate() {
-                    if let Some(s) = shard
-                        && seen.insert(i)
-                    {
-                        shard_infos.push(volume_server_pb::EcShardInfo {
-                            shard_id: i as u32,
-                            size: s.file_size(),
-                            collection: ecv.collection.clone(),
-                            volume_id: req.volume_id,
-                        });
+                // Every local disk's mounted shards, each id once, as Go reports them.
+                let mut shard_infos = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for ecv in store.find_all_ec_volumes(vid) {
+                    for (i, shard) in ecv.shards.iter().enumerate() {
+                        if let Some(s) = shard
+                            && seen.insert(i)
+                        {
+                            shard_infos.push(volume_server_pb::EcShardInfo {
+                                shard_id: i as u32,
+                                size: s.file_size(),
+                                collection: ecv.collection.clone(),
+                                volume_id: req.volume_id,
+                            });
+                        }
                     }
                 }
-            }
 
-            // The layout this holder serves reads through, as Go reports it: a
-            // coordinator cannot otherwise tell a holder that understands the
-            // uniform block layout from one that dropped the unknown .vif field
-            // and mounted the volume as legacy.
-            let mut served_run = 0i64;
-            for ecv in store
-                .find_all_ec_volumes(vid)
-                .into_iter()
-                .filter(|ecv| ecv.encode_ts_ns != 0 && ecv.shards.iter().any(|s| s.is_some()))
-            {
-                if served_run == 0 {
-                    served_run = ecv.encode_ts_ns;
-                } else if served_run != ecv.encode_ts_ns {
-                    served_run = crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS;
+                // The layout this holder serves reads through, as Go reports it: a
+                // coordinator cannot otherwise tell a holder that understands the
+                // uniform block layout from one that dropped the unknown .vif field
+                // and mounted the volume as legacy.
+                let mut served_run = 0i64;
+                for ecv in store
+                    .find_all_ec_volumes(vid)
+                    .into_iter()
+                    .filter(|ecv| ecv.encode_ts_ns != 0 && ecv.shards.iter().any(|s| s.is_some()))
+                {
+                    if served_run == 0 {
+                        served_run = ecv.encode_ts_ns;
+                    } else if served_run != ecv.encode_ts_ns {
+                        served_run = crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS;
+                    }
                 }
+                let encode_ts_ns =
+                    if served_run == crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS {
+                        served_run
+                    } else {
+                        ec_vol.encode_ts_ns
+                    };
+                let ec_shard_config = Some(volume_server_pb::EcShardConfig {
+                    data_shards: ec_vol.data_shards,
+                    parity_shards: ec_vol.parity_shards,
+                    encode_ts_ns,
+                    block_size: ec_vol.block_size,
+                });
+                (ec_vol.index(), shard_infos, ec_shard_config)
+            };
+
+            // Walk .ecx index to compute file counts and total size (matching Go's WalkIndex)
+            let (index, stats) = tokio::task::spawn_blocking(move || {
+                let stats = index.walk_ecx_stats();
+                (index, stats)
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+            // The index of a volume unmounted since can be rewritten during the walk.
+            let still_mounted = {
+                let store = self.state.store.read().unwrap();
+                store
+                    .find_ec_volume(vid)
+                    .is_some_and(|ecv| ecv.has_index(&index))
+            };
+            if !still_mounted {
+                continue;
             }
-            let encode_ts_ns =
-                if served_run == crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS {
-                    served_run
-                } else {
-                    ec_vol.encode_ts_ns
-                };
-            let ec_shard_config = Some(volume_server_pb::EcShardConfig {
-                data_shards: ec_vol.data_shards,
-                parity_shards: ec_vol.parity_shards,
-                encode_ts_ns,
-                block_size: ec_vol.block_size,
-            });
-            (ec_vol.index(), shard_infos, ec_shard_config)
-        };
+            let (file_count, file_deleted_count, volume_size) =
+                stats.map_err(|e| Status::internal(e.to_string()))?;
 
-        // Walk .ecx index to compute file counts and total size (matching Go's WalkIndex)
-        let (file_count, file_deleted_count, volume_size) =
-            tokio::task::spawn_blocking(move || index.walk_ecx_stats())
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?
-                .map_err(|e| Status::internal(e.to_string()))?;
-
-        Ok(Response::new(
-            volume_server_pb::VolumeEcShardsInfoResponse {
-                ec_shard_infos,
-                volume_size,
-                file_count,
-                file_deleted_count,
-                ec_shard_config,
-            },
-        ))
+            return Ok(Response::new(
+                volume_server_pb::VolumeEcShardsInfoResponse {
+                    ec_shard_infos,
+                    volume_size,
+                    file_count,
+                    file_deleted_count,
+                    ec_shard_config,
+                },
+            ));
+        }
     }
 
     // ---- Tiered storage ----
@@ -18419,6 +18434,55 @@ mod tests {
             holder.await.unwrap().unwrap();
             let info = info.await.unwrap().into_inner();
             assert_eq!((info.file_count, info.ec_shard_infos.len()), (8, 14));
+        });
+    }
+
+    /// The index of an EC volume can be rewritten once the volume is closed. A walk
+    /// that still reads it then counts the volume mounted since, or finds none.
+    #[test]
+    fn test_ec_shards_info_of_a_volume_closed_during_the_walk() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for mounted_again in [true, false] {
+                let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let holder = tokio::task::spawn_blocking(move || held.recv());
+                let mut info = service.volume_ec_shards_info(Request::new(
+                    volume_server_pb::VolumeEcShardsInfoRequest { volume_id: 1 },
+                ));
+                assert!(futures::poll!(&mut info).is_pending());
+                {
+                    let mut store = service.state.store.write().unwrap();
+                    for shard_id in 0..14 {
+                        store.unmount_ec_shard(VolumeId(1), shard_id, 0).unwrap();
+                    }
+                    let ecx = |disk| tmp.path().join(disk).join("1.ecx");
+                    let index = std::fs::read(ecx("data1")).unwrap();
+                    for disk in ["data0", "data1"] {
+                        std::fs::write(ecx(disk), &index[..index.len() / 2]).unwrap();
+                    }
+                    if mounted_again {
+                        store.mount_ec_shard(VolumeId(1), "", 0, "").unwrap();
+                    }
+                }
+                release.send(()).unwrap();
+                holder.await.unwrap().unwrap();
+                match info.await {
+                    Ok(info) => {
+                        let info = info.into_inner();
+                        assert!(mounted_again);
+                        assert_eq!((info.file_count, info.ec_shard_infos.len()), (4, 1));
+                    }
+                    Err(e) => {
+                        assert!(!mounted_again, "{e}");
+                        assert_eq!(e.code(), tonic::Code::NotFound);
+                    }
+                }
+            }
         });
     }
 
