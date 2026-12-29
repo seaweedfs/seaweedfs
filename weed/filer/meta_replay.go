@@ -33,9 +33,20 @@ import (
 // The check and the mutation run under the same per-path entry lock the
 // filer server's local writes hold, so they cannot be split by a concurrent
 // local update or by another peer's replay.
-func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
+func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) error {
+	return f.replay(resp, nil)
+}
+
+// handOnFunc adds an event to the log that clients follow and returns its
+// position there.
+type handOnFunc func(event *filer_pb.SubscribeMetadataResponse) (tsNs int64, err error)
+
+// replay is Replay. handOn, if not nil, gets what is taken of the event, while no
+// write here can come in between.
+func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFunc) (err error) {
 	inBucket := util.FullPath(resp.Directory)
-	if f.bucketLogHas(inBucket, eventMutationTsNs(resp)) {
+	inBucketLog := f.bucketLogHas(inBucket, eventMutationTsNs(resp))
+	if inBucketLog && handOn == nil {
 		return nil
 	}
 	defer func() {
@@ -60,6 +71,26 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 
 	unlock := f.lockReplayPaths(oldPath, newPath)
 	defer unlock()
+
+	if handOn != nil {
+		taken, err := f.notReplaced(ctx, resp)
+		if err != nil {
+			return err
+		}
+		if taken != nil {
+			tsNs, err := handOn(taken)
+			if err != nil {
+				return err
+			}
+			resp.TsNs = tsNs
+			if taken.EventNotification.OldEntry != nil {
+				handOn = nil // what is below a folder goes with it
+			}
+		}
+		if inBucketLog {
+			return nil
+		}
+	}
 
 	samePath := oldPath != "" && oldPath == newPath
 	if samePath {
@@ -96,7 +127,7 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 			keepDir := false
 			if message.OldEntry.IsDirectory {
 				var err error
-				keepDir, err = f.deleteReplayedFolderChildren(ctx, oldPath, message, mutationTsNs, resp.TsNs)
+				keepDir, err = f.deleteReplayedFolderChildren(ctx, oldPath, message, mutationTsNs, resp.TsNs, handOn)
 				if err != nil {
 					return err
 				}
@@ -128,45 +159,47 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 	return nil
 }
 
-// notReplaced returns what Replay takes of a peer's event: nothing if the store
-// holds something newer at each of its paths, and one half of a move if it does
-// at the other path. Something newer in a folder keeps the folder too.
-func (f *Filer) notReplaced(event *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
+// notReplaced returns what Replay takes of an event: nothing if the store holds
+// something newer at each of its paths, and one half of a move if it does at the
+// other path. Something newer in a folder keeps the folder too.
+func (f *Filer) notReplaced(ctx context.Context, event *filer_pb.SubscribeMetadataResponse) (*filer_pb.SubscribeMetadataResponse, error) {
 	message := event.EventNotification
 	if filer_pb.IsEmpty(event) {
-		return event
+		return event, nil
 	}
-	ctx, mutationTsNs := context.Background(), eventMutationTsNs(event)
-	replaced := func(path string) bool {
-		newer, err := f.replayBlockedByLocal(ctx, util.FullPath(path), mutationTsNs)
-		return err == nil && newer
-	}
+	mutationTsNs := eventMutationTsNs(event)
 	source, target := filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)
-	sourceReplaced := replaced(source)
-	if !sourceReplaced && message.OldEntry.GetIsDirectory() && (source != target || message.NewEntry == nil) {
-		kept, err := f.holdsNewer(ctx, util.FullPath(source), mutationTsNs)
-		sourceReplaced = err == nil && kept
+	sourceReplaced, err := f.replayBlockedByLocal(ctx, util.FullPath(source), mutationTsNs)
+	if err == nil && !sourceReplaced && message.OldEntry.GetIsDirectory() && (source != target || message.NewEntry == nil) {
+		sourceReplaced, err = f.holdsNewer(ctx, util.FullPath(source), mutationTsNs)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if source == target {
 		if sourceReplaced {
-			return nil
+			return nil, nil
 		}
-		return event
+		return event, nil
+	}
+	targetReplaced, err := f.replayBlockedByLocal(ctx, util.FullPath(target), mutationTsNs)
+	if err != nil {
+		return nil, err
 	}
 	half := &filer_pb.SubscribeMetadataResponse{Directory: event.Directory, TsNs: event.TsNs, MutationTsNs: event.MutationTsNs,
 		EventNotification: &filer_pb.EventNotification{Signatures: message.Signatures, IsFromOtherCluster: message.IsFromOtherCluster}}
-	switch targetReplaced := replaced(target); {
+	switch {
 	case sourceReplaced && targetReplaced:
-		return nil
+		return nil, nil
 	case sourceReplaced:
 		half.Directory = filer_pb.MetadataEventTargetDirectory(event)
 		half.EventNotification.NewEntry, half.EventNotification.NewParentPath = message.NewEntry, half.Directory
 	case targetReplaced:
 		half.EventNotification.OldEntry = message.OldEntry
 	default:
-		return event
+		return event, nil
 	}
-	return half
+	return half, nil
 }
 
 // holdsNewer reports whether anything below dir was committed after tsNs.
@@ -178,7 +211,8 @@ func (f *Filer) holdsNewer(ctx context.Context, dir util.FullPath, tsNs int64) (
 			return false, fmt.Errorf("list folder %s: %w", dir, err)
 		}
 		for _, sub := range entries {
-			lastFileName = sub.Name()
+			// the name as it is stored: Name() may differ, and come before it
+			lastFileName = string(sub.FullPath)[strings.LastIndexByte(string(sub.FullPath), '/')+1:]
 			newer, err := f.replayBlockedByLocal(ctx, sub.FullPath, tsNs)
 			if err == nil && !newer && sub.IsDirectory() {
 				newer, err = f.holdsNewer(ctx, sub.FullPath, tsNs)
@@ -258,12 +292,13 @@ func (f *Filer) updateExistingEntry(ctx context.Context, path util.FullPath, new
 // deleteReplayedFolderChildren removes local entries under dir, and queues
 // the chunks of removed files for deletion. Children this filer committed
 // after the event stay — a newer local write wins over a delayed delete —
-// along with the directories that hold them.
-func (f *Filer) deleteReplayedFolderChildren(ctx context.Context, dir util.FullPath, message *filer_pb.EventNotification, commitTsNs, streamTsNs int64) (bool, error) {
+// along with the directories that hold them. handOn, if not nil, gets the
+// removal of each child.
+func (f *Filer) deleteReplayedFolderChildren(ctx context.Context, dir util.FullPath, message *filer_pb.EventNotification, commitTsNs, streamTsNs int64, handOn handOnFunc) (bool, error) {
 	if f.followsBucketLog(dir) { // the owner has deleted the chunks
 		return false, f.Store.DeleteFolderChildren(ctx, dir)
 	}
-	sweep := &folderSweep{chunksByPath: make(map[util.FullPath][]*filer_pb.FileChunk)}
+	sweep := &folderSweep{chunksByPath: make(map[util.FullPath][]*filer_pb.FileChunk), handOn: handOn}
 	kept, err := f.sweepReplayedFolder(ctx, dir, message, commitTsNs, streamTsNs, sweep)
 	// Flush what was collected even on error: the entries already deleted
 	// cannot be listed again on retry, so their chunks must be queued now.
@@ -280,6 +315,7 @@ func (f *Filer) deleteReplayedFolderChildren(ctx context.Context, dir util.FullP
 type folderSweep struct {
 	chunksByPath map[util.FullPath][]*filer_pb.FileChunk
 	count        int
+	handOn       handOnFunc
 }
 
 const folderSweepChunkBatch = 4096
@@ -384,6 +420,16 @@ func (f *Filer) deleteSweptChild(ctx context.Context, sub *Entry, message *filer
 		!proto.Equal(current.ToProtoEntry(), sub.ToProtoEntry()) {
 		glog.V(0).InfofCtx(ctx, "keep %s: a remote-only entry has taken the path since the listing", sub.FullPath)
 		return true, nil
+	}
+	if sweep.handOn != nil {
+		removed := sub
+		if keepRemote {
+			removed = deleteEventEntry(WithKeepRemoteObject(ctx), sub)
+		}
+		var err error
+		if streamTsNs, err = sweep.handOn(f.newMetadataEvent(removed, nil, message.DeleteChunks, message.IsFromOtherCluster, message.Signatures, commitTsNs)); err != nil {
+			return false, err
+		}
 	}
 	if !keepRemote && f.RemoteStorage != nil && f.remoteTombstones != nil {
 		if _, remoteLoc := f.RemoteStorage.FindMountDirectory(sub.FullPath); remoteLoc != nil {

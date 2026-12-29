@@ -2,8 +2,11 @@ package filer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,9 +45,13 @@ func TestLateChangeOfACopiedPeerComesAfterTheClaims(t *testing.T) {
 			c.claim(ma) // while the peer is not followed
 			ma.TrackPeerForTesting(c.peer)
 			ma.NotePeerStoreForTesting(c.peer, c.peer == shared)
-			for _, at := range c.at {
-				if err := ma.DeliverPeerEventForTesting(c.peer, deleteEvent("/dir", "file", at)); err != nil {
+			for i, at := range c.at {
+				event := deleteEvent("/dir", "file", at)
+				if err := ma.DeliverPeerEventForTesting(c.peer, event); err != nil {
 					t.Fatalf("deliver: %v", err)
+				}
+				if event.TsNs != c.want[i] {
+					t.Errorf("the event of %d goes on as one at %d, want %d", at, event.TsNs, c.want[i])
 				}
 			}
 			expectAppended(t, ma, "after the peer is back", c.want...)
@@ -114,19 +121,20 @@ func TestReplacedChangeIsNotHandedOn(t *testing.T) {
 		"a folder with ours in it": {folder(deleteEvent("/", "dir", theirs)), ours, 0, nil},
 		"that folder moved":        {folder(&filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: theirs, EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "dir"}, NewEntry: &filer_pb.Entry{Name: "moved"}, NewParentPath: "/"}}), ours, 0, []string{"/moved > /moved"}},
 		"an older folder":          {folder(deleteEvent("/", "older", theirs)), ours, 0, []string{"/older > "}},
+		"older files beside ours":  {folder(deleteEvent("/", "mixed", theirs)), ours, 0, []string{"/mixed/old > ", "/mixed/sub/file > ", "/mixed/sub > "}},
 		"changed after ours":       {overwriteEvent("/dir", "ours", ours+1, "theirs"), ours + 2, 0, []string{"/dir/ours > /dir/ours"}},
 		"its position is in order": {overwriteEvent("/dir", "ours", theirs, "theirs"), theirs - 1, theirs - 1, []string{"/dir/ours > /dir/ours"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, _, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{c.event}}).follow(t, newStubFilerStore(), saved)
-			for _, path := range []util.FullPath{"/dir/ours", "/other/ours"} {
+			for _, path := range []util.FullPath{"/dir/ours", "/other/ours", "/mixed/ours"} {
 				if err := f.Store.InsertEntry(context.Background(), &Entry{FullPath: path, Content: []byte("ours"), CommitTsNs: ours}); err != nil {
 					t.Fatalf("insert: %v", err)
 				}
 			}
-			for _, path := range []util.FullPath{"/dir", "/older", "/older/sub", "/older/sub/file"} {
+			for _, path := range []util.FullPath{"/dir", "/older", "/older/sub", "/older/sub/file", "/mixed", "/mixed/old", "/mixed/sub", "/mixed/sub/file"} {
 				mode := os.ModeDir | 0755
-				if path == "/older/sub/file" {
+				if name := path.Name(); name == "file" || name == "old" {
 					mode = 0644
 				}
 				if err := f.Store.InsertEntry(context.Background(), &Entry{FullPath: path, Attr: Attr{Mode: mode}, CommitTsNs: saved}); err != nil {
@@ -157,26 +165,87 @@ func TestReplacedChangeIsNotHandedOn(t *testing.T) {
 			if entry, err := f.Store.FindEntry(context.Background(), "/dir/ours"); name != "changed after ours" && (err != nil || !slices.Equal(entry.Content, []byte("ours"))) {
 				t.Fatalf("the later change is gone from the store: %+v, %v", entry, err)
 			}
+			if _, err := f.Store.FindEntry(context.Background(), "/mixed/ours"); err != nil {
+				t.Fatalf("the later file is gone from its folder: %v", err)
+			}
 		})
 	}
 }
 
+// flakyListStore fails its first listing.
+type flakyListStore struct {
+	*stubFilerStore
+	listed atomic.Bool
+}
+
+func (s *flakyListStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (string, error) {
+	if !s.listed.Swap(true) {
+		return "", errors.New("i/o timeout talking to store")
+	}
+	return s.stubFilerStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+}
+
+// What the store takes of an event is not guessed when it can not be read, and
+// does not change until the event has its position.
+func TestLateChangeIsHandedOnAsTheStoreTakesIt(t *testing.T) {
+	now := time.Now()
+	saved, theirs, ours := now.Add(-time.Hour).UnixNano(), now.Add(-time.Minute).UnixNano(), now.Add(-time.Second).UnixNano()
+	store := &flakyListStore{stubFilerStore: newStubFilerStore()}
+	f := newReplayTestFiler(store)
+	for path, at := range map[util.FullPath]int64{"/dir": saved, "/dir/old": saved, "/dir/ours": ours} {
+		entry := &Entry{FullPath: path, CommitTsNs: at}
+		if path == "/dir" {
+			entry.Mode = os.ModeDir | 0755
+		}
+		if err := f.Store.InsertEntry(context.Background(), entry); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	event := deleteEvent("/", "dir", theirs)
+	event.EventNotification.OldEntry.IsDirectory = true
+	var handedOn []string
+	err := replicateMetadataChange(f, "peer:1", event, func(event *filer_pb.SubscribeMetadataResponse) (int64, error) {
+		handedOn = append(handedOn, filer_pb.MetadataEventSourceFullPath(event))
+		if _, free := f.EntryLockTable.TryAcquireLock("test", "/dir", util.SharedLock); free {
+			t.Error("a write in the folder could come in between")
+		}
+		return now.UnixNano(), nil
+	}, nil)
+	if err != nil || !slices.Equal(handedOn, []string{"/dir/old"}) {
+		t.Fatalf("handed on the removal of %q, want that of /dir/old (%v)", handedOn, err)
+	}
+}
+
+// A store pages by the bytes of a name, also where they are no valid text.
+func TestHoldsNewerPagesByTheStoredNames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f := newReplayTestFiler(newStubFilerStore())
+	for i := range PaginationSize + 1 {
+		if err := f.Store.InsertEntry(ctx, &Entry{FullPath: util.FullPath(fmt.Sprintf("/dir/\xfe%d", i)), CommitTsNs: 1}); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	if newer, err := f.holdsNewer(ctx, "/dir", 2); newer || err != nil {
+		t.Fatalf("holds something newer: %v, %v", newer, err)
+	}
+}
+
 // A client starts to follow while an event of before that is on its way. Whether
-// the event lost against a newer change is asked for once its position is known.
-func TestLateChangeIsCheckedWhenItGetsItsPosition(t *testing.T) {
+// the event is late is known once its position is asked for.
+func TestLateChangeIsNoticedWhenItGetsItsPosition(t *testing.T) {
 	now := time.Now()
 	theirs, ours := now.Add(-time.Minute).UnixNano(), now.Add(-time.Second).UnixNano()
 	ma := newOrderTestAggregator(t)
-	ma.filer = newReplayTestFiler(newStubFilerStore())
 	event := deleteEvent("/dir", "ours", theirs)
-	if _, late, err := ma.placeCopiedEvent(event, nil, false); late || err != nil {
+	if _, late, err := ma.addCopiedEvent(event, nil); late || err != nil {
 		t.Fatalf("before the client: late %v, %v", late, err)
 	}
 	ma.NoteFollowed(ours)
-	if _, late, err := ma.placeCopiedEvent(event, nil, false); !late || err != nil {
+	if _, late, err := ma.addCopiedEvent(event, nil); !late || err != nil {
 		t.Fatalf("after the client: late %v, %v", late, err)
 	}
-	if position, late, err := ma.placeCopiedEvent(event, nil, true); position <= ours || late || err != nil {
-		t.Fatalf("its position is %d (late %v, %v), want one after %d", position, late, err, ours)
+	if position, err := ma.addLateEvent(event); position <= ours || err != nil {
+		t.Fatalf("its position is %d (%v), want one after %d", position, err, ours)
 	}
 }
