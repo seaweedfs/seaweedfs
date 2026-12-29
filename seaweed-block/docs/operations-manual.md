@@ -1362,12 +1362,14 @@ deadline; the writes that had been acknowledged were kept).
 If a write or sync of the local store failed or may have failed, follow
 [after a local write or sync error](#after-a-local-write-or-sync-error) first, and do not open the volume again in
 this host boot. That no failure was reported does not clear it: guest I/O errors are a warning sign of that case
-too, and a failure while serving can come without an `io_error` status. Only when the cause is lack of space alone:
+too, and a failure while serving can come without an `io_error` status. On v1.2.1 a full disk can also end in
+`LocalWrites.State` `failed`, which does not clear when there is room again: then follow
+[after a local write or sync error](#after-a-local-write-or-sync-error). Only when the cause is lack of space alone:
 free space on the host, and mount the guest's file system again if it went read-only.
 
-**File system of the data directory.** Use XFS. On ext4, after any write or sync error of the disk under it, also one
-that only another file met: stop every volume on that file system, restart the host, and only then check the volumes
-or restore them. Follow [after a local write or sync error](#after-a-local-write-or-sync-error).
+**File system of the data directory.** Use XFS. On ext4, any write or sync error of the disk under it, also one that
+only another file met, counts for every volume on that file system. Before you restart a volume or the host, follow
+[after a local write or sync error](#after-a-local-write-or-sync-error) for each of them.
 
 ## 10. Typed errors and what to do
 
