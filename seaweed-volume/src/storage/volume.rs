@@ -5719,13 +5719,14 @@ impl Volume {
             Ok(v) => v,
             Err(msgs) => return Ok((0, msgs)),
         };
+        let version = self.version();
         if !SCRUB_HOLDS_LOCK {
             drop(guard.take());
         }
         Ok(crate::storage::idx::check_index_file(
             &mut FileHead::new(&idx_file, idx_file_size as u64),
             idx_file_size,
-            self.version(),
+            version,
         ))
     }
 
