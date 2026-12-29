@@ -1541,7 +1541,7 @@ impl Filesystem for SeaweedFs {
         }
     }
 
-    fn getattr(&mut self, req: &Request<'_>, ino: u64, reply: ReplyAttr) {
+    fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
         if ino == ROOT_INO {
             reply.attr(&TTL, &self.root_attr());
             return;
@@ -1568,7 +1568,7 @@ impl Filesystem for SeaweedFs {
 
         match self.rt.block_on(self.client.lookup_entry(dir, name)) {
             Ok(Some(entry)) if self.lost_name(ino, &path, &entry) => {
-                self.getattr(req, ino, reply);
+                self.getattr(req, ino, fh, reply);
             }
             Ok(Some(entry)) => reply.attr(&TTL, &self.inflight_attr(ino, &entry)),
             Ok(None) => match self.open_handle_attr(ino) {

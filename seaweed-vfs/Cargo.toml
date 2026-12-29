@@ -21,7 +21,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # FUSE_AUTO_INVAL_DATA + FOPEN_KEEP_CACHE (page-cache reuse across opens),
 # FUSE_DO_READDIRPLUS (readdir primes the attr cache), and FUSE_MAX_PAGES auto-
 # negotiation (so set_max_write(1 MiB) is honored, not clamped to 128 KiB).
-fuser = { version = "0.14", features = ["abi-7-31"] }
+fuser = { version = "0.16", features = ["abi-7-31"] }
 # CLI + logging + errors
 clap = { version = "4", features = ["derive"] }
 log = "0.4"

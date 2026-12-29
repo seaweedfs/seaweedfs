@@ -47,7 +47,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/microsoft-prod.list
-          sudo docker/apt-install protobuf-compiler fuse3 libfuse3-dev pkg-config attr autoconf nfs-kernel-server "linux-headers-$(uname -r)"
+          sudo docker/apt-install protobuf-compiler fuse3 attr autoconf nfs-kernel-server "linux-headers-$(uname -r)"
           echo 'user_allow_other' | sudo tee -a /etc/fuse.conf
 
       - name: Repair the fusermount3 setuid bit
