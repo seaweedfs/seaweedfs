@@ -298,6 +298,7 @@ func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bo
 		held, _, _ := fh.fileIdentity()
 		return held != 0 && held == entry.Attributes.Inode
 	}
+	fh.changedHere()
 	fh.SetEntry(entry)
 	fh.installCreated(entry, deferred)
 	return true

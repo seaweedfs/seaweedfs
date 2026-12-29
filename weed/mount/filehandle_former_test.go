@@ -240,6 +240,28 @@ func TestReadOfAFileMadeShorterAndWrittenHere(t *testing.T) {
 	f.read("the page written", page, page, 0, append(mine, bytes.Repeat([]byte{'b'}, is-page-len(mine))...), fuse.OK)
 }
 
+// So is a file the filer copied over it, or one created in its place.
+func TestReadOfAFileMadeShorterAndReplacedHere(t *testing.T) {
+	const page, is = 4096, 5000
+	for name, replace := range map[string]func(*formerTest, *FileHandle, *filer_pb.Entry){
+		"copy": func(f *formerTest, fh *FileHandle, entry *filer_pb.Entry) {
+			f.wfs.applyServerSideWholeFileCopyResult(fh, fh, "/dir/file", entry, entryVersion{}, is)
+		},
+		"create": func(f *formerTest, fh *FileHandle, entry *filer_pb.Entry) {
+			if !f.wfs.installOverHandle(fh, "/dir/file", false, entry, false) {
+				f.t.Fatal("the handle was not taken over")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFormerTest(t, 'a', 300000)
+			f.replace('b', 0)
+			replace(f, f.wfs.GetHandle(FileHandleId(f.fh)), formerTestEntry('m', is, f.mtime+1))
+			f.read("the page of the end", page, page, 0, bytes.Repeat([]byte{'m'}, is-page), fuse.OK)
+		})
+	}
+}
+
 // A truncate that fails leaves the file as it is, for the kernel too.
 func TestReadOfAFileMadeShorterAfterAFailedTruncate(t *testing.T) {
 	f := newFormerTest(t, 'a', 300000)

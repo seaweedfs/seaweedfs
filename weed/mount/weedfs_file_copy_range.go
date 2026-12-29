@@ -318,6 +318,7 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 		return
 	}
 
+	fhOut.changedHere()
 	fhOut.SetEntry(entry)
 	// Enroll the install in the versioned-base protocol: the copy's own
 	// event must read as a no-op against this base, not as a foreign change
