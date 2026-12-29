@@ -934,7 +934,8 @@ func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 // transactedMutation returns the transaction's mutation when it is the only one
 // and writes lock_key, the entry the request's condition is checked on: a PUT
 // or DELETE under the request's condition, or a PATCH_EXTENDED with or without
-// one. It returns nil otherwise. checked is the entry the condition held on.
+// one, or with its own on the same entry. It returns nil otherwise. checked is
+// the entry the condition held on.
 // A delete of a directory lists or deletes its children, and one of a
 // remote-backed file or under a remote mount deletes the remote object unless it
 // keeps it, so those keep their path, as does a patch under a remote mount,
@@ -944,10 +945,10 @@ func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest
 		return nil
 	}
 	m := req.Mutations[0]
-	if conditionIsSet(m.Condition) {
+	lockPath := util.FullPath(req.LockKey)
+	if conditionIsSet(m.Condition) && (m.Type != filer_pb.ObjectMutation_PATCH_EXTENDED || (m.ConditionKey != "" && m.ConditionKey != req.LockKey)) {
 		return nil
 	}
-	lockPath := util.FullPath(req.LockKey)
 	switch m.Type {
 	case filer_pb.ObjectMutation_PUT:
 		if conditionIsSet(req.Condition) && m.Entry != nil && util.NewFullPath(m.Directory, m.Entry.Name) == lockPath {
@@ -1070,15 +1071,16 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 // transaction with the read it merges into, retried while the store refuses
 // the commit for a concurrent write, so another filer's write committed since
 // the read is merged into instead of being reverted, and fails the request's
-// condition, if any, that no longer holds. Nothing there is nothing to patch,
-// as before. The event waits for the commit.
+// condition, or its own, that no longer holds. Nothing there is nothing to
+// patch, as before. The event waits for the commit.
 func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	var oldEntry, newEntry *filer.Entry
 	var stamp int64
+	var patchRefused bool
 	uncertain, err := fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
-		stamp, oldEntry, newEntry = 0, nil, nil
+		stamp, oldEntry, newEntry, patchRefused = 0, nil, nil, false
 		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			entry = nil
@@ -1087,6 +1089,10 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
 			return fmt.Errorf("%s: %w", fullpath, filer_pb.ErrPreconditionFailed)
+		}
+		if conditionIsSet(m.Condition) && !writeConditionSatisfied(m.Condition, entry) {
+			patchRefused = true
+			return filer_pb.ErrPreconditionFailed
 		}
 		if entry == nil {
 			return nil
@@ -1107,6 +1113,9 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 		// The transaction's lookup keeps an expired S3 entry; this one removes
 		// it, as the lookup of a patch outside a transaction does.
 		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
+	}
+	if patchRefused {
+		return failedMutation(0, err), nil
 	}
 	return fs.transactionAnswer(ctx, req, uncertain, err)
 }
