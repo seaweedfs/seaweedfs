@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -367,9 +368,10 @@ const movedBelowLookups = 16
 // listings, which are made again when they are asked for.
 //
 // What is there goes along when the filer has it at its new name, as with the
-// event. One that is not there stays: another client took it out of the
-// directory before the move, and the event of that is still to come and finds
-// it by the old name. What no filer answers for counts as moved.
+// event. One that is not there stays: another client took it out, and the event
+// of that is still to come. It names the old name if that was before the move,
+// and else the new one, which is noted to lead to it. What no filer answers for
+// counts as moved, and its old name is noted.
 func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPath, newPathLock **cluster.LiveLock) {
 	below, dirs := wfs.inodeToPath.Below(oldDir)
 	var mu sync.Mutex
@@ -407,12 +409,16 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 		if fh, open := wfs.fhMap.FindFileHandle(known.inode); open {
 			held, _, heldLink = fh.fileIdentity()
 		}
+		// The number here is most often the stored one, but does not prove it.
+		fileInode := cmp.Or(held, known.inode)
 		entry, answered := stored[path]
 		if answered && (entry == nil || anotherFile(meta_cache.EntryInvalidation{
 			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId}, held, heldLink)) {
+			wfs.inodeToPath.NoteElsewhere(newPath, path, known.inode, fileInode)
 			continue
 		}
 		if !answered {
+			wfs.inodeToPath.NoteElsewhere(path, newPath, known.inode, fileInode)
 			entry = &filer_pb.Entry{}
 		}
 		wfs.moveRenamedLocally(path, newPath, &filer_pb.EventNotification{NewEntry: entry}, known.inode, newDir, newPathLock, entry.GetCommitTsNs())

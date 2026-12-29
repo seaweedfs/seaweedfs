@@ -26,6 +26,7 @@ import (
 //	lostNames, lostNamesSwept               dropped: what is noted there matters for a second.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
+//	elsewhere                               dropped: the events it waits for are due at once.
 //	inodes                                  rebuilt: the new process counts from its own start.
 //	cacheMetaTtlSec                         configuration of the new process.
 

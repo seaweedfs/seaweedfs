@@ -1508,6 +1508,16 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
+	if invalidation.RenamedTo == "" && !invalidation.Deleted {
+		return
+	}
+	// A directory rename replayed here left what the event is about at another
+	// name.
+	if path, found := wfs.inodeToPath.TakeElsewhere(invalidation.Path, invalidation.Inode); found && path != invalidation.RenamedTo {
+		wfs.invalidateKernelEntry(invalidation.Path)
+		invalidation.Path = path
+		wfs.onEntryInvalidation(invalidation)
+	}
 }
 
 // renameUnhandled runs when the event of a rename has found nothing open at the

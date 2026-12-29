@@ -496,6 +496,71 @@ func takenOut(from, to util.FullPath, inode uint64, dir bool) meta_cache.EntryIn
 		Inode: inode, Crtime: 100, WasDirectory: dir, Signatures: []int32{77}}
 }
 
+// Another client takes files and directories out of the moved directory before
+// the mount looks for them there. Its events name them there, where the mount
+// never had them, and lead to them all the same.
+func TestDirectoryRenameReplayFollowsWhatWasTakenOutSince(t *testing.T) {
+	for name, another := range map[string]bool{"nothing has the names": false, "others have the names": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs, served, fh := newLostDirRename(t, 2)
+			served.onLost = func() {
+				served.mu.Lock()
+				defer served.mu.Unlock()
+				for from, to := range map[util.FullPath]util.FullPath{"/final/sub/b": "/sub2/b", "/final/sub/c": "/sub2/c", "/final/sub": "/sub2"} {
+					entry := served.entries[from]
+					delete(served.entries, from)
+					entry.Name = to.Name()
+					served.entries[to] = entry
+				}
+				if another {
+					served.entries["/final/sub"] = lostRenameDir("sub", lostRenameInode+8)
+					served.entries["/final/sub/b"] = lostRenameFile("b", lostRenameInode+9)
+				}
+				delete(served.entries, "/final/a")
+			}
+			if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+				t.Fatalf("rename = %v, want OK", code)
+			}
+			wfs.onEntryInvalidation(takenOut("/final/sub", "/sub2", lostRenameInode+2, true))
+			wfs.onEntryInvalidation(takenOut("/final/sub/b", "/sub2/b", lostRenameInode+3, false))
+			wfs.onEntryInvalidation(takenOut("/final/sub/c", "/sub2/c", lostRenameInode+4, false))
+			if got, _ := wfs.inodeToPath.GetPath(lostRenameInode + 2); got != "/sub2" {
+				t.Errorf("the directory's path = %q, want /sub2", got)
+			}
+			if got := fh.FullPath(); got != "/sub2/b" || fh.lastKnownPath() != got {
+				t.Errorf("the open file's path = %q, last known %q, want /sub2/b", got, fh.lastKnownPath())
+			}
+			if got, _ := wfs.inodeToPath.GetForgottenPath(lostRenameInode + 4); got != "/sub2/c" {
+				t.Errorf("forgotten path = %q, want /sub2/c", got)
+			}
+		})
+	}
+}
+
+// So does its removal of an open file: what is written to that goes nowhere.
+func TestDirectoryRenameReplayLearnsOfARemovalSince(t *testing.T) {
+	wfs, served, fh := newLostDirRename(t, 2)
+	served.onLost = func() {
+		served.mu.Lock()
+		defer served.mu.Unlock()
+		delete(served.entries, "/final/sub/b")
+	}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	removal := meta_cache.EntryInvalidation{Path: "/final/sub/b", Deleted: true, TsNs: 4000, MutationTsNs: 4000,
+		Inode: lostRenameInode + 9, Crtime: 100, Signatures: []int32{77}}
+	wfs.onEntryInvalidation(removal)
+	if wfs.handleDeleted(fh) {
+		t.Error("the removal of another file at the name counts as the open one's")
+	}
+	removal.Inode = lostRenameInode + 3
+	wfs.onEntryInvalidation(removal)
+	if !wfs.handleDeleted(fh) {
+		t.Error("the open file does not count as removed")
+	}
+}
+
 // Another client moves a directory out and makes one of the same name before the
 // rename. The mount's own stays at its old name for the event of that.
 func TestDirectoryRenameReplayLeavesADirectoryReplacedBefore(t *testing.T) {
@@ -522,7 +587,7 @@ func TestDirectoryRenameReplayLeavesADirectoryReplacedBefore(t *testing.T) {
 }
 
 // The filer fails one lookup below the directory. That does not end the others,
-// and what it was about counts as moved.
+// and what it was about counts as moved until an event says otherwise.
 func TestDirectoryRenameReplayFinishesItsLookupsAfterAFailure(t *testing.T) {
 	wfs, served, fh := newLostDirRename(t, 1)
 	wfs.streamMutate = newStreamMutateMux(wfs)
@@ -555,6 +620,10 @@ func TestDirectoryRenameReplayFinishesItsLookupsAfterAFailure(t *testing.T) {
 	}
 	if got, _ := wfs.inodeToPath.GetPath(lostRenameInode + 1); got != "/final/a" {
 		t.Errorf("the path of a = %q, want /final/a", got)
+	}
+	wfs.onEntryInvalidation(takenOut("/tmp/a", "/a2", lostRenameInode+1, false))
+	if got, _ := wfs.inodeToPath.GetPath(lostRenameInode + 1); got != "/a2" {
+		t.Errorf("after the event the path of a = %q, want /a2", got)
 	}
 }
 
