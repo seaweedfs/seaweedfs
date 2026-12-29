@@ -85,6 +85,7 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Empty(t, bundle.Policies)
 
 	identities := s3api.NewIdentityAccessManagementWithStore(&s3api.S3ApiServerOption{}, nil, "memory")
+	t.Cleanup(identities.Shutdown)
 	identities.GetCredentialManager().Store = actionsOnlyStore{store}
 	saver := &mockIamS3ApiConfig{}
 	iama := &IamApiServer{s3ApiConfig: saver, iam: identities}
