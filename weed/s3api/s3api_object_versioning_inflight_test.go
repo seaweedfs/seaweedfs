@@ -273,7 +273,7 @@ func TestHealPointerlessKeepsEmptyDirWhenJustStored(t *testing.T) {
 type nullDeleteFiler struct {
 	*ambiguousPutFiler
 	repointFails   bool
-	meanwhile      string // "stored", "marked" or "child"
+	meanwhile      string // "stored", "marked", "child", "object" or "pointed"
 	deletes        atomic.Int32
 	mostWithDelete atomic.Int32
 }
@@ -295,6 +295,18 @@ func (f *nullDeleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.O
 	if i >= 0 && f.meanwhile == "child" { // a key below this one makes it a directory
 		f.mu.Lock()
 		f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+		f.mu.Unlock()
+	}
+	if i >= 0 && f.meanwhile == "object" { // the directory becomes a prefix object
+		f.mu.Lock()
+		f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}}
+		f.mu.Unlock()
+	}
+	if i >= 0 && f.meanwhile == "pointed" { // a numbered version is made latest
+		f.mu.Lock()
+		f.entries["/buckets/b/k.versions"] = &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + nullDeleteOlder)}}
 		f.mu.Unlock()
 	}
 	if i < 0 || !f.repointFails {
@@ -338,7 +350,10 @@ func (f *nullDeleteFiler) mark() {
 	f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_null")
 }
 
-const nullDeleteNewest = "67127da000000000000000000000000a"
+const (
+	nullDeleteOlder  = "67127da8ee8502364d1a8a3dc0e500e4"
+	nullDeleteNewest = "67127da000000000000000000000000a"
+)
 
 // newNullDeleteServer holds key k with two versions under a current null one.
 func newNullDeleteServer(t *testing.T, routed bool) (*S3ApiServer, *nullDeleteFiler) {
@@ -348,7 +363,7 @@ func newNullDeleteServer(t *testing.T, routed bool) (*S3ApiServer, *nullDeleteFi
 		"/buckets/b/k.versions": {Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
 			Extended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}},
 	}}}
-	for _, id := range []string{"67127da8ee8502364d1a8a3dc0e500e4", nullDeleteNewest} {
+	for _, id := range []string{nullDeleteOlder, nullDeleteNewest} {
 		f.entries["/buckets/b/k.versions/v_"+id] = &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{},
 			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
 	}
@@ -433,19 +448,24 @@ func TestNullVersionDeleteAndRepointAreSeparate(t *testing.T) {
 // unless the null version is current.
 func TestHealVersionsPointerRepairsAnEmptyPointer(t *testing.T) {
 	const newest = "v_" + nullDeleteNewest
+	directory := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 	for _, tc := range []struct {
-		name string
-		at   *filer_pb.Entry // the key
-		want string
+		name      string
+		at        *filer_pb.Entry // the key
+		meanwhile string
+		want      string
 	}{
-		{"nothing", nil, newest},
-		{"a directory of other keys", &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, newest},
-		{"a null version", &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}, ""},
+		{name: "nothing", want: newest},
+		{name: "a directory of other keys", at: directory, want: newest},
+		{name: "a null version", at: &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}},
 		// written through a mount or the filer, so it has no version id
-		{"an empty file", &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}}, ""},
+		{name: "an empty file", at: &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}}},
+		{name: "a directory made an object meanwhile", at: directory, meanwhile: "object"},
+		{name: "a version made latest meanwhile", meanwhile: "pointed", want: "v_" + nullDeleteOlder},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s3a, f := newNullDeleteServer(t, true)
+			f.meanwhile = tc.meanwhile
 			f.entries["/buckets/b/k"] = tc.at
 			if tc.at == nil {
 				delete(f.entries, "/buckets/b/k")

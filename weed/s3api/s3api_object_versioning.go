@@ -1647,9 +1647,9 @@ func (s3a *S3ApiServer) repointAfterNullVersionDelete(bucket, object string) {
 }
 
 // repointEmptyLatestPointer makes the newest version latest where a key has
-// history, an empty pointer and no null object. The write owner checks that
-// under the key's lock, so a null version stored meanwhile stays current, as
-// does a null delete marker written meanwhile, which sorts as the oldest.
+// history, an empty pointer and no null object. The write owner repoints under
+// the key's lock, and only while the key and the .versions directory are still
+// as seen, so what was written meanwhile stays current.
 func (s3a *S3ApiServer) repointEmptyLatestPointer(bucket, object string) error {
 	for range 3 {
 		if changed, err := s3a.tryRepointEmptyLatestPointer(bucket, object); !changed {
@@ -1673,17 +1673,14 @@ func (s3a *S3ApiServer) tryRepointEmptyLatestPointer(bucket, object string) (cha
 		if isNullVersionObject(entry, object) {
 			return false, nil
 		}
-		condition = []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
-			{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtVersionIdKey, ExtValue: "null"},
-		}
+		condition = []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry}}
 	} else if !isFilerNotFound(err) {
 		return false, err
 	}
 	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)
 	recompute.ConditionKey = s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	recompute.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtLatestVersionFileNameKey, ExtValue: s3a.getVersionFileName("null")},
+		{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry},
 	}}
 	resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
 		LockKey:   s3a.toFilerPath(bucket, object),
