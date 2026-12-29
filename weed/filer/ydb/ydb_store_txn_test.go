@@ -8,15 +8,18 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
+	"github.com/ydb-platform/ydb-go-sdk/v3"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestTransactionsOnYdb(t *testing.T) {
@@ -27,7 +30,15 @@ func TestTransactionsOnYdb(t *testing.T) {
 	store := &YdbStore{}
 	require.NoError(t, store.initialize("/buckets", dsn, "seaweedfs_txn_test", true, 10, 50, true, 200, true, 5, 1000, 2000))
 	defer store.Shutdown()
-	require.NoError(t, store.DeleteFolderChildren(context.Background(), "/buckets/x/dir"))
+	clean := func() {
+		ctx := context.Background()
+		require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/x/dir"))
+		for _, p := range []util.FullPath{"/buckets/x/read", "/buckets/x/unread", "/buckets/y/other"} {
+			require.NoError(t, store.DeleteEntry(ctx, p))
+		}
+	}
+	clean()
+	defer clean()
 	store_test.TestFilerStoreTransactions(t, store)
 }
 
@@ -63,12 +74,12 @@ func (s *transactionService) ExecuteQuery(req *Ydb_Query.ExecuteQueryRequest, st
 	return s.queryService.ExecuteQuery(req, stream)
 }
 
-func newTransactionTestStore(t *testing.T) (*YdbStore, *transactionService) {
+func newTransactionTestStore(t *testing.T, opts ...ydb.Option) (*YdbStore, *transactionService) {
 	service := &transactionService{
 		queryService: queryService{statuses: make(chan Ydb.StatusIds_StatusCode, 1)},
 		queries:      make(chan string, 100), ends: make(chan string, 100), commitStatus: Ydb.StatusIds_SUCCESS,
 	}
-	return openTestStore(t, service), service
+	return openTestStore(t, service, opts...), service
 }
 
 func TestTransactionCoversEntriesAndKv(t *testing.T) {
@@ -113,9 +124,12 @@ func TestTransactionCoversEntriesAndKv(t *testing.T) {
 }
 
 func TestTransactionGivesItsSessionBack(t *testing.T) {
-	store, service := newTransactionTestStore(t)
+	// a session kept by each transaction leaves the third without one
+	store, service := newTransactionTestStore(t, ydb.WithSessionPoolSizeLimit(2))
+	bounded, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for i := 1; i <= 20; i++ {
-		ctx, err := store.BeginTransaction(context.Background())
+		ctx, err := store.BeginTransaction(bounded)
 		require.NoError(t, err)
 		if i%2 == 0 {
 			require.NoError(t, store.CommitTransaction(ctx))
@@ -125,8 +139,7 @@ func TestTransactionGivesItsSessionBack(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("rollback tx%d", i), <-service.ends)
 		}
 	}
-	// the next can begin before the last one has given its session back
-	require.LessOrEqual(t, service.sessions.Load(), int32(3), "sessions for 20 transactions")
+	require.LessOrEqual(t, service.sessions.Load(), int32(2), "sessions for 20 transactions")
 }
 
 func TestRefusedCommitIsAConflict(t *testing.T) {

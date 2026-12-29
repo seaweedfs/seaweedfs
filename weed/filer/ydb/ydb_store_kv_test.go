@@ -63,7 +63,7 @@ func newKvTestStore(t *testing.T, value string) (*YdbStore, *queryService) {
 	return openTestStore(t, service), service
 }
 
-func openTestStore(t *testing.T, service Ydb_Query_V1.QueryServiceServer) *YdbStore {
+func openTestStore(t *testing.T, service Ydb_Query_V1.QueryServiceServer, opts ...ydb.Option) *YdbStore {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -73,7 +73,7 @@ func openTestStore(t *testing.T, service Ydb_Query_V1.QueryServiceServer) *YdbSt
 	t.Cleanup(server.Stop)
 
 	ctx := context.Background()
-	db, err := ydb.Open(ctx, "grpc://"+listener.Addr().String()+"/local", ydb.WithBalancer(balancers.SingleConn()))
+	db, err := ydb.Open(ctx, "grpc://"+listener.Addr().String()+"/local", append(opts, ydb.WithBalancer(balancers.SingleConn()))...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close(ctx) })
 	return &YdbStore{DB: db, tablePathPrefix: "/local/seaweedfs", maxListChunk: 10}
