@@ -314,7 +314,8 @@ impl Store {
 
     /// Find the location with the fewest writable volumes of `collection`, so
     /// they do not share one disk's write bandwidth, then the most free slots
-    /// (load-balance) of the given disk type. Matches Go's FindFreeLocation:
+    /// (load-balance) of the given disk type. A stalled disk is the last choice.
+    /// Matches Go's FindFreeLocation:
     /// accounts for EC shards when computing free slots.
     fn find_free_location(
         &self,
@@ -325,7 +326,7 @@ impl Store {
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
 
         let volume_size_limit = self.volume_size_limit.load(Ordering::Relaxed);
-        let mut best: Option<(usize, usize, i64)> = None; // (index, writable, effective_free)
+        let mut best = None; // (index, (stalled, writable, -effective_free))
         for (i, loc) in self.locations.iter().enumerate() {
             if &loc.disk_type != disk_type {
                 continue;
@@ -355,14 +356,19 @@ impl Store {
             ) {
                 continue;
             }
-            let writable = loc.writable_collection_volumes_len(collection, volume_size_limit);
-            if best.is_none_or(|(_, min_writable, max_free)| {
-                writable < min_writable || (writable == min_writable && effective_free > max_free)
-            }) {
-                best = Some((i, writable, effective_free));
+            // Counting the writable volumes of a stalled disk could wait for it.
+            let stalled = loc.write_stalled.load(Ordering::Relaxed);
+            let writable = if stalled {
+                0
+            } else {
+                loc.writable_collection_volumes_len(collection, volume_size_limit)
+            };
+            let load = (stalled, writable, -effective_free);
+            if best.is_none_or(|(_, lowest)| load < lowest) {
+                best = Some((i, load));
             }
         }
-        best.map(|(i, _, _)| i)
+        best.map(|(i, _)| i)
     }
 
     /// Find a free location matching a predicate.

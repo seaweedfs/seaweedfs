@@ -1710,6 +1710,15 @@ fn collect_location_metadata(
                 .get(disk_id)
                 .copied()
                 .unwrap_or_else(|| loc.max_volume_count.load(Ordering::Relaxed));
+            let write_stalled = loc.iter_volumes().any(|(_, v)| v.write_stalled());
+            if loc.write_stalled.swap(write_stalled, Ordering::Relaxed) != write_stalled {
+                warn!(
+                    "disk {} stalled (a write running for over {:?}): {}",
+                    loc.directory,
+                    crate::storage::volume::STALLED_WRITE_TIME,
+                    write_stalled
+                );
+            }
             master_pb::DiskTag {
                 disk_id: disk_id as u32,
                 tags: loc.tags.clone(),
@@ -1717,7 +1726,7 @@ fn collect_location_metadata(
                 max_volume_count: max_volume_count as i64,
                 total_bytes: loc.disk_total_bytes.load(Ordering::Relaxed),
                 free_bytes: loc.disk_free_bytes.load(Ordering::Relaxed),
-                write_stalled: false,
+                write_stalled,
             }
         })
         .collect();
@@ -2292,6 +2301,99 @@ mod tests {
             DiskType::HardDrive.to_string()
         );
         assert_eq!(heartbeat.disk_tags[0].max_volume_count, 3);
+    }
+
+    /// A heartbeat names a disk on which a write does not finish, and until it
+    /// does a new volume goes to another disk. Mirrors Go's
+    /// TestHeartbeatNamesAStalledDisk.
+    #[test]
+    fn test_heartbeat_names_a_stalled_disk() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::volume::Volume;
+
+        let needle = || Needle {
+            id: NeedleId(1),
+            data: b"data".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        type Mutation = fn(&Volume, Needle);
+        let mutations: [(&str, Mutation); 4] = [
+            ("write", |v, mut n| {
+                v.write_needle(&mut n, true, false).unwrap();
+            }),
+            ("durable write", |v, mut n| {
+                v.write_needle(&mut n, true, true).unwrap();
+            }),
+            ("unsynced write", |v, mut n| {
+                v.write_needle_unsynced_or_refused(&mut n).unwrap().unwrap();
+            }),
+            ("delete", |v, mut n| {
+                v.delete_needle(&mut n, false).unwrap();
+            }),
+        ];
+        for (name, mutate) in mutations {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            for dir in &dirs {
+                let dir = dir.path().to_str().unwrap();
+                store
+                    .add_location(
+                        dir,
+                        dir,
+                        100,
+                        DiskType::HardDrive,
+                        MinFreeSpace::Percent(1.0),
+                        vec![],
+                    )
+                    .unwrap();
+            }
+            // the disk the volume went to
+            let add = |store: &mut Store, vid: u32| {
+                store
+                    .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                    .unwrap();
+                store
+                    .locations
+                    .iter()
+                    .position(|loc| loc.find_volume(VolumeId(vid)).is_some())
+                    .unwrap() as u32
+            };
+            let stalled = |store: &mut Store| -> Vec<u32> {
+                build_heartbeat(&test_config(), store)
+                    .disk_tags
+                    .iter()
+                    .filter(|disk| disk.write_stalled)
+                    .map(|disk| disk.disk_id)
+                    .collect()
+            };
+            let first = add(&mut store, 1);
+            assert!(stalled(&mut store).is_empty(), "{name}: before it");
+
+            let volume = store.locations[first as usize]
+                .iter_volumes()
+                .next()
+                .unwrap()
+                .1
+                .clone();
+            let access = volume.instance();
+            let lease = access.read_lock(); // the write waits for this
+            let writer = std::thread::spawn({
+                let volume = volume.clone();
+                let needle = needle();
+                move || mutate(&volume, needle)
+            });
+            volume.age_write_for_test();
+            assert_eq!(stalled(&mut store), [first], "{name}: while it runs");
+            for vid in 2..=4 {
+                assert_ne!(add(&mut store, vid), first, "{name}: volume {vid}");
+            }
+
+            drop(lease);
+            writer.join().unwrap();
+            assert!(stalled(&mut store).is_empty(), "{name}: once it is done");
+            assert_eq!(add(&mut store, 5), first, "{name}: the emptier disk");
+        }
     }
 
     #[test]
