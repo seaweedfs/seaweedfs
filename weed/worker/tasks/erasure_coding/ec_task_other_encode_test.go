@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -91,6 +92,9 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 			{shards: shardRange(0, 1), ratio: [2]uint32{6, 3}},
 			{shards: shardRange(0, 5), generation: otherEncode, ratio: [2]uint32{5, 5}},
 		}, refused: "5 of 10 EC shards"},
+		{name: "two encodes on the disks of one server, which reports one ratio", holders: []*fakeEcTeardownServer{
+			{shards: shardRange(0, 5), generation: erasure_coding.MixedEncodeRuns, ratio: [2]uint32{6, 3}}, {},
+		}, refused: "more than one encode"},
 		{name: "two encodes of different ratios, neither enough", holders: []*fakeEcTeardownServer{
 			{shards: shardRange(0, 5), generation: ownEncode, ratio: [2]uint32{6, 3}},
 			{shards: shardRange(5, 9), generation: otherEncode, ratio: [2]uint32{5, 5}},

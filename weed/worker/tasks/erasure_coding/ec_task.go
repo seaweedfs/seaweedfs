@@ -1436,8 +1436,8 @@ func (t *ErasureCodingTask) hasNoEcShards(err error) bool {
 // ec.encode in weed shell.
 //
 // Nothing is cleared either while lookupErr leaves other holders unknown, or a node
-// does not say which shards it has, because it does not answer or cannot read their
-// index.
+// does not say which shards it has, because it does not answer, cannot read their
+// index, or has those of several encodes and reports the ratio of only one.
 func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string, lookupErr error) error {
 	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, nodes, t.grpcDialOption)
 	gap := lookupErr
@@ -1454,10 +1454,13 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 		}
 		return a
 	}
-	encodes := make(map[int64]encode)
+	encodes := make(map[int64]encode) // under 0 what a node does not report the encode of
+	hint := fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
 	for node, inventory := range perServer {
-		// 0 if the node does not report the encode, or serves shards of several
-		id := max(inventory.EncodeTsNs, 0)
+		if inventory.EncodeTsNs == erasure_coding.MixedEncodeRuns {
+			return fmt.Errorf("%s has EC shards of volume %d from more than one encode; refusing to clear them%s", node, t.volumeID, hint)
+		}
+		id := inventory.EncodeTsNs
 		encodes[id] = merge(encodes[id], encode{inventory.Bits, inventory.DataShards, inventory.TotalShards})
 		if err := inventory.QueryError; err != nil && !t.hasNoEcShards(err) {
 			gap = fmt.Errorf("%s: %w", node, err)
@@ -1478,9 +1481,8 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 		if count < e.data {
 			continue
 		}
-		hint := ""
-		if count < e.total {
-			hint = fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
+		if count >= e.total {
+			hint = ""
 		}
 		return fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
 			count, e.total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer), hint)
