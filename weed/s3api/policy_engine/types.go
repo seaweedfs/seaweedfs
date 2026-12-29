@@ -317,6 +317,7 @@ func (v *conditionValue) UnmarshalJSON(data []byte) error {
 // PolicyDocument represents an AWS S3 bucket policy document
 type PolicyDocument struct {
 	Version   string            `json:"Version"`
+	Id        string            `json:"Id,omitempty"`
 	Statement []PolicyStatement `json:"Statement"`
 }
 
