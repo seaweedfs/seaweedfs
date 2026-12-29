@@ -561,6 +561,7 @@ func TestAtomicRenameEntryOverwriteEmitsDeleteThenRename(t *testing.T) {
 func TestAtomicRenameEntryDoesNotEmitEventOnDeleteFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.deleteErr = errors.New("delete failed")
 
 	queue := &captureQueue{}
@@ -585,6 +586,7 @@ func TestAtomicRenameEntryDoesNotEmitEventOnDeleteFailure(t *testing.T) {
 func TestAtomicRenameEntryDoesNotEmitEventOnCommitFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.commitErr = errors.New("commit failed")
 
 	queue := &captureQueue{}
@@ -820,6 +822,7 @@ func TestAtomicRenameEntryAnnouncesPromotedParent(t *testing.T) {
 func TestAtomicRenameReleasesCreatedParentStampsOnCommitFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.commitErr = errors.New("commit failed")
 
 	queue := &captureQueue{}

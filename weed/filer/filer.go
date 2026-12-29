@@ -609,6 +609,14 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
+// HasTransaction reports whether the store began a transaction for ctx, which is
+// from BeginTransaction. A store without transactions keeps what is written under
+// ctx, also when that is rolled back.
+func (f *Filer) HasTransaction(ctx context.Context) bool {
+	begun, _ := ctx.Value(transactionBegunKey{}).(bool)
+	return begun
+}
+
 // RefusesConflictingCommits reports whether a store transaction begun under ctx
 // that reads the entry at path and writes it is refused when another writer
 // commits that entry meanwhile: the default store holds the entry and says
