@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"cmp"
 	"context"
 
 	weediam "github.com/seaweedfs/seaweedfs/weed/iam"
@@ -11,8 +12,7 @@ import (
 
 // rolePrincipalArns returns the ARN of each role as stored: an OIDC role mapping
 // is written against it, and it need not have the form a new role gets (see
-// integration.PrepareRoleDefinition). That form stands in for a role that
-// cannot be read.
+// integration.PrepareRoleDefinition). A role that cannot be read is left out.
 func rolePrincipalArns(ctx context.Context, store integration.RoleStore, filerAddress string) ([]string, error) {
 	roleNames, err := store.ListRoles(ctx, filerAddress)
 	if err != nil {
@@ -20,13 +20,12 @@ func rolePrincipalArns(ctx context.Context, store integration.RoleStore, filerAd
 	}
 	arns := make([]string, 0, len(roleNames))
 	for _, roleName := range roleNames {
-		arn := "arn:aws:iam:::role/" + roleName
-		if role, err := store.GetRole(ctx, filerAddress, roleName); err != nil {
+		role, err := store.GetRole(ctx, filerAddress, roleName)
+		if err != nil {
 			glog.Warningf("GetPrincipalSuggestions: failed to read role %s: %v", roleName, err)
-		} else if role.RoleArn != "" {
-			arn = role.RoleArn
+			continue
 		}
-		arns = append(arns, arn)
+		arns = append(arns, cmp.Or(role.RoleArn, "arn:aws:iam:::role/"+roleName))
 	}
 	return arns, nil
 }
