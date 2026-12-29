@@ -76,9 +76,10 @@ func isSourceChunkMissing(err error) bool {
 // produce, so a lookup race or a restarting volume server is waited out while a
 // vacuumed one is written off instead of retried forever. A volume that is gone
 // took every file it held with it, so its wait is kept per volume on the sink;
-// a 404 is one needle's answer, so its wait is kept per file id instead — a
-// sibling needle succeeding must not restart it, and a different needle must get
-// its own full wait.
+// an ambiguous 404 is one needle's answer, so its wait is kept per file id
+// instead — a sibling needle succeeding must not restart it, and a different
+// needle must get its own full wait. A confirmed missing-chunk answer keeps its
+// own per-needle clock too: an earlier ambiguous 404 must not shorten its grace.
 type missingSourceChunkGate struct {
 	sink     *FilerSink
 	volumeId string
@@ -91,7 +92,9 @@ func (g *missingSourceChunkGate) isPermanent(err error) bool {
 	switch {
 	case errors.Is(err, source.ErrVolumeNotFound):
 		since = g.sink.sourceVolumeMissingSince(g.volumeId)
-	case errors.Is(err, source.ErrChunkNotFound), errors.Is(err, util_http.ErrNotFound):
+	case errors.Is(err, source.ErrChunkNotFound):
+		since = g.sink.sourceConfirmedChunkMissingSince(g.fileId)
+	case errors.Is(err, util_http.ErrNotFound):
 		since = g.sink.sourceNeedleMissingSince(g.fileId)
 	default:
 		return false
@@ -720,6 +723,13 @@ func (fs *FilerSink) sourceNeedleMissingSince(fileId string) time.Time {
 	return since.(time.Time)
 }
 
+// sourceConfirmedChunkMissingSince returns when fileId first came back
+// confirmed missing, recording now on the first sighting.
+func (fs *FilerSink) sourceConfirmedChunkMissingSince(fileId string) time.Time {
+	since, _ := fs.confirmedMissingNeedles.LoadOrStore(fileId, time.Now())
+	return since.(time.Time)
+}
+
 // maxServedProbes bounds the probes kept. They are of different volumes, so
 // the volume of the newest one being down does not decide alone.
 const maxServedProbes = 8
@@ -731,6 +741,7 @@ func (fs *FilerSink) sourceServed(fileId string) {
 	fs.rememberServed(fileId)
 	fs.missingVolumes.Delete(filer.VolumeId(fileId))
 	fs.missingNeedles.Delete(fileId)
+	fs.confirmedMissingNeedles.Delete(fileId)
 }
 
 // rememberServed makes fileId the newest probe, in place of an older one of

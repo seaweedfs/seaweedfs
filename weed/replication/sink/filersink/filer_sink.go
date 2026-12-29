@@ -79,6 +79,11 @@ type FilerSink struct {
 	// answering volume: only that needle serving again resets it, so a live
 	// volume's other needles neither shorten nor restart the wait.
 	missingNeedles sync.Map // source file id -> time.Time first answered not-found
+	// confirmedMissingNeedles records when each file id first came back
+	// confirmed missing (source.ErrChunkNotFound). It is kept apart from
+	// missingNeedles so the short confirmed grace starts at the first confirmed
+	// answer instead of inheriting the age of an earlier ambiguous 404.
+	confirmedMissingNeedles sync.Map // source file id -> time.Time first confirmed missing
 	// targetCipher is the target filer's -encryptVolumeData, nil until it answered
 	targetCipher atomic.Pointer[bool]
 	linkLocks    *util.LockTable[string] // by source link id

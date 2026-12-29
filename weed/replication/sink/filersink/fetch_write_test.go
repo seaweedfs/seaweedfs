@@ -1014,8 +1014,8 @@ func TestMissingSourceChunkGateConfirmedNotFound(t *testing.T) {
 	if gate.isPermanent(confirmed) {
 		t.Fatal("a first 404 must allow a brief recovery window")
 	}
-	// Only the short needle grace has elapsed, not the volume recovery grace.
-	fs.missingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
+	// Only the short confirmed-missing grace has elapsed, not the volume recovery grace.
+	fs.confirmedMissingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
 	if gate.isPermanent(util_http.ErrNotFound) {
 		t.Fatal("an ambiguous 404 must retain the volume recovery grace")
 	}
@@ -1035,6 +1035,42 @@ func TestMissingSourceChunkGateConfirmedNotFound(t *testing.T) {
 	fs.sourceServed("5617,01abc")
 	if fs.newMissingSourceChunkGate("5617,01abc").isPermanent(confirmed) {
 		t.Fatal("serving the missing needle must reset its recovery window")
+	}
+}
+
+// A confirmed missing-chunk answer must get its own grace: an ambiguous 404
+// for the same needle recorded earlier must not make the confirmed answer
+// permanent on sight.
+func TestMissingSourceChunkGateConfirmedGraceStartsOnConfirmedAnswer(t *testing.T) {
+	confirmed := fmt.Errorf("read part 5617,01abc: 404 Not Found: %w: %w", source.ErrChunkNotFound, util_http.ErrNotFound)
+	ambiguous := fmt.Errorf("read part 5617,01abc: 404 Not Found: %w", util_http.ErrNotFound)
+
+	fs := &FilerSink{}
+	gate := fs.newMissingSourceChunkGate("5617,01abc")
+	// The ambiguous 404 was first seen longer ago than the confirmed grace,
+	// though still inside the volume recovery grace.
+	fs.missingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
+	if gate.isPermanent(ambiguous) {
+		t.Fatal("an ambiguous 404 must keep the volume recovery grace")
+	}
+	if gate.isPermanent(confirmed) {
+		t.Fatal("a confirmed missing needle must start its own grace, not inherit an older ambiguous 404")
+	}
+	if _, found := fs.confirmedMissingNeedles.Load("5617,01abc"); !found {
+		t.Fatal("a confirmed missing needle must record when it was first confirmed missing")
+	}
+	// The confirmed clock started on the confirmed answer: once its own grace
+	// has elapsed, it is permanent.
+	fs.confirmedMissingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
+	if !gate.isPermanent(confirmed) {
+		t.Fatal("confirmed missing needle must expire after its own grace")
+	}
+	fs.sourceServed("5617,01abc")
+	if _, found := fs.confirmedMissingNeedles.Load("5617,01abc"); found {
+		t.Fatal("serving the needle must clear its confirmed wait")
+	}
+	if fs.newMissingSourceChunkGate("5617,01abc").isPermanent(confirmed) {
+		t.Fatal("serving the needle must reset its confirmed grace")
 	}
 }
 
@@ -1149,8 +1185,7 @@ func TestCreateEntryProxiedUnmarked404UsesShortGraceWithoutProbe(t *testing.T) {
 		executor:       util.NewLimitedConcurrentExecutor(1),
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
-	served := probeFid
-	fs.lastServedFileId.Store(&served)
+	fs.rememberServed(probeFid)
 
 	done := make(chan error, 1)
 	go func() {
