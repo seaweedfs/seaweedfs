@@ -803,7 +803,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses",

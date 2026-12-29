@@ -250,3 +250,45 @@ func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
 		})
 	}
 }
+
+// A peer's next-day directory says nothing about this filer's unflushed
+// events before midnight. A bounded local stream must deliver them before
+// returning, even if there is nothing for this filer on disk.
+func TestSubscribeLoop_PeerNextDayDoesNotSkipLocalTail(t *testing.T) {
+	h := newSubscribeHarness(t)
+	h.f.Dlm.Host = testSelfAddress
+	h.startAggregator()
+	since := time.Date(2026, 3, 8, 0, 0, 0, 0, time.UTC)
+	h.f.ShareStoreForTesting(since.UnixNano() - 1)
+	midnight := since.Add(24 * time.Hour)
+	own := midnight.Add(-time.Second).UnixNano()
+	h.blockFlushes()
+	h.append(own)
+
+	data, err := proto.Marshal(testEvent(midnight.UnixNano(), "peer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := make([]byte, 4)
+	util.Uint32toBytes(size, uint32(len(data)))
+	h.appendLogFile(testPeerFilerIdSuffix, midnight, append(size, data...))
+
+	for i, chunks := range []bool{false, true} {
+		r := h.subscribe(since.UnixNano(), func(req *filer_pb.SubscribeMetadataRequest) {
+			req.ClientEpoch = int64(i + 1)
+			req.ClientSupportsMetadataChunks = chunks
+			req.UntilNs = midnight.Add(time.Second).UnixNano()
+		})
+		select {
+		case err := <-r.done:
+			if err != nil {
+				t.Fatalf("chunks=%v: %v", chunks, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("chunks=%v: bounded subscription did not terminate", chunks)
+		}
+		if got := eventTimestamps(r.stream.snapshot()); len(got) != 1 || got[0] != own {
+			t.Errorf("chunks=%v: delivered %v, want [%d]", chunks, got, own)
+		}
+	}
+}

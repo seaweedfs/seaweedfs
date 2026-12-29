@@ -84,8 +84,8 @@ func TestStringFunctionsCountCharacters(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LEFT failed: %v", err)
 		}
-		if got := result.GetStringValue(); got != "caf\xc3" {
-			t.Errorf("LEFT of bytes = %q, want %q", got, "caf\xc3")
+		if got, want := result.GetStringValue(), string(raw.GetBytesValue()[:4]); got != want {
+			t.Errorf("LEFT of bytes = %q, want %q", got, want)
 		}
 	})
 

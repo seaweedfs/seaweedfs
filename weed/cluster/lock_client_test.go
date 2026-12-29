@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -214,7 +215,7 @@ func TestNewShortLivedLockFailsFastOnNoLockServer(t *testing.T) {
 	lc.noLockServerRetryPeriod = 200 * time.Millisecond
 
 	start := time.Now()
-	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	elapsed := time.Since(start)
 
 	if lock != nil {
@@ -259,7 +260,7 @@ func TestNewShortLivedLockWaitsOutContention(t *testing.T) {
 
 	done := make(chan *LiveLock, 1)
 	go func() {
-		done <- lc.NewShortLivedLock("test-key", "test-owner")
+		done <- lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	}()
 	select {
 	case <-done:
@@ -303,7 +304,7 @@ func TestNewShortLivedLockFailsFastOnUnreachableFiler(t *testing.T) {
 	lc.noLockServerRetryPeriod = 200 * time.Millisecond
 
 	start := time.Now()
-	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	elapsed := time.Since(start)
 
 	if lock != nil {
@@ -405,7 +406,7 @@ func TestLockClientResolvesFilerTokenForEachAttempt(t *testing.T) {
 		return security.GenJwtForFilerAdmin(keys[(n-1)%uint64(len(keys))], 60), nil
 	}
 
-	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	if lock == nil {
 		t.Fatal("expected the lock to be acquired")
 	}
@@ -477,7 +478,7 @@ func TestLockClientNilTokenSourcePreservesRequestContext(t *testing.T) {
 	lc.RequestContext = func(ctx context.Context) context.Context {
 		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer caller-identity")
 	}
-	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	if lock == nil {
 		t.Fatal("expected the existing caller identity to acquire the lock")
 	}
@@ -534,7 +535,7 @@ func TestNewShortLivedLockFallsBackToSeedOnHangingPrimary(t *testing.T) {
 	lc.SetRing([]pb.ServerAddress{primaryAddr}, 1)
 
 	start := time.Now()
-	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	elapsed := time.Since(start)
 
 	if lock == nil {
@@ -598,7 +599,7 @@ func TestNewShortLivedLockBoundsSeedRedirectCycle(t *testing.T) {
 	lc.noLockServerRetryPeriod = 200 * time.Millisecond
 
 	start := time.Now()
-	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	lock := lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	elapsed := time.Since(start)
 
 	if lock != nil {
@@ -659,7 +660,7 @@ func TestNewShortLivedLockBoundsCleanRedirectCycle(t *testing.T) {
 
 	done := make(chan *LiveLock, 1)
 	go func() {
-		done <- lc.NewShortLivedLock("test-key", "test-owner")
+		done <- lc.NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	}()
 	select {
 	case lock := <-done:
@@ -777,12 +778,17 @@ func TestLiveLockGenerationIsAligned(t *testing.T) {
 
 func newGrantingLockClient(t *testing.T) *LockClient {
 	t.Helper()
+	return newLockClientOf(t, &grantingLockFiler{})
+}
+
+func newLockClientOf(t *testing.T, filer filer_pb.SeaweedFilerServer) *LockClient {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, &grantingLockFiler{})
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
 	go grpcServer.Serve(listener)
 	t.Cleanup(grpcServer.Stop)
 
@@ -793,11 +799,37 @@ func newGrantingLockClient(t *testing.T) *LockClient {
 	return NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress(fmt.Sprintf("%s:0.%s", host, port)))
 }
 
+type recordingLockFiler struct {
+	grantingLockFiler
+	mu       sync.Mutex
+	requests []*filer_pb.LockRequest
+}
+
+func (s *recordingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	s.mu.Lock()
+	s.requests = append(s.requests, req)
+	s.mu.Unlock()
+	return s.grantingLockFiler.DistributedLock(ctx, req)
+}
+
+// An uncontended lock takes one request, which names its whole duration.
+func TestNewShortLivedLockAsksOnceForItsDuration(t *testing.T) {
+	filer := &recordingLockFiler{}
+	if lock := newLockClientOf(t, filer).NewShortLivedLock("test-key", "test-owner", 15*time.Second); lock == nil || !lock.IsLocked() {
+		t.Fatal("lock not granted")
+	}
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	if len(filer.requests) != 1 || filer.requests[0].SecondsToLock != 15 {
+		t.Fatalf("lock requests %v, want one for 15 seconds", filer.requests)
+	}
+}
+
 // A holder whose renewal stalled past the lease is not locked anymore, even
 // before a failed renewal clears it: the server may have granted the key to
 // someone else by then.
 func TestLiveLockIsLockedOnlyWithinLease(t *testing.T) {
-	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	if lock == nil {
 		t.Fatal("lock not granted")
 	}
@@ -823,7 +855,7 @@ func TestLiveLockIsLockedOnlyWithinLease(t *testing.T) {
 
 // Other goroutines read the owner while renewals rewrite it.
 func TestLiveLockOwnerReadDuringRenewal(t *testing.T) {
-	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	if lock == nil {
 		t.Fatal("lock not granted")
 	}
@@ -850,7 +882,7 @@ func TestLiveLockOwnerReadDuringRenewal(t *testing.T) {
 // A holder reads the token for its lock-checked writes while the renewal
 // goroutine rotates it.
 func TestLiveLockTokenReadDuringRenewal(t *testing.T) {
-	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner", 5*time.Second)
 	if lock == nil {
 		t.Fatal("lock not granted")
 	}

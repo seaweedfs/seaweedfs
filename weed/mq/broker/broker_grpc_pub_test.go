@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // publishStream feeds PublishMessage its requests and keeps what it answers.
@@ -78,5 +79,108 @@ func TestCloseMarkerIsAckedNotLogged(t *testing.T) {
 	}
 	if hwm := lp.LogBuffer.GetHighWaterMark(); hwm != 3 {
 		t.Fatalf("log holds offsets up to %d, want the three messages", hwm)
+	}
+}
+
+// slowFollower answers only once it holds count entries, and is lost right after with lost set.
+type slowFollower struct {
+	mq_pb.UnimplementedSeaweedMessagingServer
+	count int64
+	lost  bool
+}
+
+func (f slowFollower) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollowMeServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil || req.GetClose() != nil {
+			return nil
+		}
+		if entry := req.GetEntry(); entry != nil && entry.Offset+1 == f.count {
+			if err := stream.Send(&mq_pb.PublishFollowMeResponse{AckOffset: entry.Offset}); err != nil || f.lost {
+				return err
+			}
+		}
+	}
+}
+
+// publishToPair publishes messages to a partition led by this broker, and waits for as many answers
+// as wanted before it closes the stream. A refusal is the last one, and ends the stream.
+func publishToPair(t *testing.T, follower mq_pb.SeaweedMessagingServer, messages, wanted int) (answers []*mq_pb.PublishMessageResponse) {
+	t.Helper()
+	const leader = "127.0.0.1:17777"
+	followerAddr, _ := startFollower(t, follower)
+	f, b := newBalancer(t, leader, followerAddr)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	f.put(topicConfPath, topicConfEntry(&mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{
+		Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leader, FollowerBroker: followerAddr, Epoch: 1,
+	}}}))
+	leaderAddr, _ := startFollower(t, b)
+	conn, err := grpc.NewClient(leaderAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	stream, err := mq_pb.NewSeaweedMessagingClient(conn).PublishMessage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Send(&mq_pb.PublishMessageRequest{Message: &mq_pb.PublishMessageRequest_Init{Init: &mq_pb.PublishMessageRequest_InitMessage{
+		Topic: fenceTestTopic.ToPbTopic(), Partition: fenceTestPartition.ToPbPartition(), PublisherName: "p",
+	}}})
+	for i := 0; i < messages; i++ {
+		stream.Send(&mq_pb.PublishMessageRequest{Message: &mq_pb.PublishMessageRequest_Data{Data: &mq_pb.DataMessage{Value: []byte("v"), TsNs: time.Now().UnixNano()}}})
+	}
+	if hello, err := stream.Recv(); err != nil || hello.Error != "" {
+		t.Fatalf("init answered %v, %v", hello, err)
+	}
+	for len(answers) < wanted {
+		answer, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("answers %v, then %v", answers, err)
+		}
+		answers = append(answers, answer)
+	}
+	if last := answers[len(answers)-1]; last.Error != "" {
+		// the broker ends the stream, though the publisher neither sends nor closes
+		if answer, err := stream.Recv(); err != io.EOF {
+			t.Fatalf("after the refusal %v: %v, %v", last, answer, err)
+		}
+	}
+	return answers
+}
+
+// One round trip to the follower acks every message that arrived meanwhile.
+func TestPublishTakesMessagesWhileTheFollowerIsBehind(t *testing.T) {
+	for i, answer := range publishToPair(t, slowFollower{count: 50}, 50, 50) {
+		if answer.Error != "" || answer.AssignedOffset != int64(i) {
+			t.Fatalf("message %d answered %v", i, answer)
+		}
+	}
+}
+
+func TestPublishRefusesWhatALostFollowerDidNotHold(t *testing.T) {
+	answers := publishToPair(t, slowFollower{count: 3, lost: true}, 5, 4)
+	for i, answer := range answers[:3] {
+		if answer.Error != "" || answer.AssignedOffset != int64(i) {
+			t.Fatalf("message %d, which the follower holds, answered %v", i, answer)
+		}
+	}
+	if answers[3].ErrorCode != BrokerErrorGenerationEnded {
+		t.Fatalf("the first message the follower did not hold answered %v", answers[3])
+	}
+}
+
+// The follower is lost after it held every message, and the publisher is idle.
+func TestPublishEndsAnIdleStreamWhenTheFollowerIsLost(t *testing.T) {
+	answers := publishToPair(t, slowFollower{count: 3, lost: true}, 3, 4)
+	for i, answer := range answers[:3] {
+		if answer.Error != "" || answer.AssignedOffset != int64(i) {
+			t.Fatalf("message %d, which the follower holds, answered %v", i, answer)
+		}
+	}
+	if answers[3].ErrorCode != BrokerErrorGenerationEnded {
+		t.Fatalf("the idle stream ended with %v", answers[3])
 	}
 }

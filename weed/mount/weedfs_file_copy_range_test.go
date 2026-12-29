@@ -6,16 +6,19 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestWholeFileServerCopyCandidate(t *testing.T) {
@@ -453,6 +456,228 @@ func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
 	}
 	if !dstHandle.dirtyContent || !dstHandle.dirtyMetadata.Load() {
 		t.Fatal("the buffered prefix must leave the destination dirty")
+	}
+}
+
+// interruptingDirtyPages has a signal reach the caller while a page is buffered.
+type interruptingDirtyPages struct {
+	page_writer.DirtyPages
+	interrupt func()
+}
+
+func (p *interruptingDirtyPages) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) (int, error) {
+	p.interrupt()
+	return p.DirtyPages.AddPage(offset, data, isSequential, tsNs)
+}
+
+// A signal ends a copy with what is copied by then, so that a program which gets
+// one after another still comes to the end. Before anything is copied, it fails
+// the call.
+func TestInterruptedStreamingCopyReturnsWhatIsCopied(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	wfs.option.ConcurrentWriters = 1
+	wfs.option.ChunkSizeLimit = 4096 // more than the copy, so that nothing is uploaded
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 2500, Inode: srcInode},
+		Content:    bytes.Repeat([]byte{'s'}, 2500),
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+	var interrupt func()
+	dstHandle.dirtyPages.randomWriter = &interruptingDirtyPages{DirtyPages: dstHandle.dirtyPages.randomWriter, interrupt: func() { interrupt() }}
+
+	// The copy leaves out the first bytes, or the filer would do it. It goes by
+	// 1024 bytes, and each of these steps is interrupted.
+	const skip = 100
+	var offset uint64
+	for _, want := range []uint32{1024, 1024, 2500 - skip - 2048} {
+		cancel := make(chan struct{})
+		interrupt = func() { close(cancel) }
+		written, status := wfs.CopyFileRange(cancel, &fuse.CopyFileRangeIn{
+			FhIn:   uint64(srcHandle.fh),
+			FhOut:  uint64(dstHandle.fh),
+			OffIn:  skip + offset,
+			OffOut: offset,
+			Len:    2500 - skip - offset,
+		})
+		if status != fuse.OK || written != want {
+			t.Fatalf("CopyFileRange at %d = %d, %v; want %d", offset, written, status, want)
+		}
+		offset += uint64(written)
+		if size := dstHandle.GetEntry().GetEntry().GetAttributes().GetFileSize(); size != offset || !dstHandle.dirtyMetadata.Load() {
+			t.Fatalf("destination size = %d, dirty = %v, want %d to be stored", size, dstHandle.dirtyMetadata.Load(), offset)
+		}
+	}
+
+	cancel := make(chan struct{})
+	close(cancel)
+	if written, status := wfs.CopyFileRange(cancel, &fuse.CopyFileRangeIn{FhIn: uint64(srcHandle.fh), FhOut: uint64(dstHandle.fh), OffIn: skip, Len: 2500 - skip}); status != fuse.EINTR || written != 0 {
+		t.Fatalf("CopyFileRange interrupted before it began = %d, %v; want EINTR", written, status)
+	}
+}
+
+// A signal that ends the filer's copy fails the call with EINTR, and the mount
+// makes the copy when the program calls again.
+func TestCopyFileRangeInterruptedAtTheFiler(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: srcInode},
+		Content:    []byte("hello"),
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+
+	originalCopy := performServerSideWholeFileCopy
+	t.Cleanup(func() { performServerSideWholeFileCopy = originalCopy })
+	interrupted := make(chan struct{})
+	copies := 0
+	performServerSideWholeFileCopy = func(<-chan struct{}, *WFS, wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+		copies++
+		close(interrupted)
+		return nil, entryVersion{}, serverSideWholeFileCopyAmbiguous, context.Canceled
+	}
+	in := &fuse.CopyFileRangeIn{FhIn: uint64(srcHandle.fh), FhOut: uint64(dstHandle.fh), Len: 8}
+	if written, status := wfs.CopyFileRange(interrupted, in); status != fuse.EINTR || written != 0 {
+		t.Fatalf("interrupted CopyFileRange = %d, %v; want EINTR", written, status)
+	}
+	if written, status := wfs.CopyFileRange(make(chan struct{}), in); status != fuse.OK || written != 5 {
+		t.Fatalf("CopyFileRange called again = %d, %v; want 5", written, status)
+	}
+	if copies != 1 || !dstHandle.dirtyContent {
+		t.Fatalf("the filer was asked %d times, buffered here = %v; want the mount to copy the second time", copies, dstHandle.dirtyContent)
+	}
+}
+
+// A copy of manifests that a signal ended cannot be told apart from a peer's
+// at the flush, so it fails as before, and the mount does not copy it again.
+func TestCopyFileRangeOfManifestsInterruptedAtTheFiler(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: srcInode},
+		Chunks:     []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: 5, IsChunkManifest: true}},
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+
+	originalCopy := performServerSideWholeFileCopy
+	t.Cleanup(func() { performServerSideWholeFileCopy = originalCopy })
+	interrupted := make(chan struct{})
+	performServerSideWholeFileCopy = func(<-chan struct{}, *WFS, wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+		close(interrupted)
+		return nil, entryVersion{}, serverSideWholeFileCopyAmbiguous, context.Canceled
+	}
+	in := &fuse.CopyFileRangeIn{FhIn: uint64(srcHandle.fh), FhOut: uint64(dstHandle.fh), Len: 8}
+	if written, status := wfs.CopyFileRange(interrupted, in); status != fuse.EIO || written != 0 {
+		t.Fatalf("interrupted CopyFileRange = %d, %v; want EIO", written, status)
+	}
+	if dstHandle.interruptedCopy != nil {
+		t.Fatal("a copy of manifests was kept to go over at the flush")
+	}
+}
+
+// The filer may be storing the copy when a signal ends it. The program copies
+// again, and its flush goes over that copy, but over no other change.
+func TestFlushAfterAnInterruptedCopy(t *testing.T) {
+	source, copied, written := flushConditionEntry(5, 6, 7), flushConditionEntry(8, 9, 10), flushConditionEntry(8, 9, 10)
+	for i, c := range source.Chunks {
+		copied.Chunks[i].ModifiedTsNs = c.ModifiedTsNs
+	}
+	inline := func(content string) *filer_pb.Entry {
+		e := flushConditionEntry()
+		e.Content = []byte(content)
+		return e
+	}
+	chmodded, xattred := proto.Clone(copied).(*filer_pb.Entry), proto.Clone(copied).(*filer_pb.Entry)
+	chmodded.Attributes.FileMode = 0600
+	xattred.Extended = map[string][]byte{"xattr-user.note": []byte("x")}
+	for _, tc := range []struct {
+		name      string
+		source    *filer_pb.Entry
+		interrupt bool
+		base      *filer_pb.Entry // what the handle's file was at the filer
+		stored    *filer_pb.Entry // what it is at the flush
+		want      fuse.Status
+	}{
+		{"the copy was stored", source, true, nil, copied, fuse.OK},
+		{"the copy was stored inside the entry", inline("abc"), true, nil, inline("abc"), fuse.OK},
+		{"a peer wrote as much", source, true, nil, written, fuse.EIO},
+		{"a peer wrote as much inside the entry", inline("abc"), true, nil, inline("xyz"), fuse.EIO},
+		{"the file had content since", source, true, flushConditionEntry(1), copied, fuse.EIO},
+		{"a peer changed the mode since", source, true, nil, chmodded, fuse.EIO},
+		{"a peer set an xattr since", source, true, nil, xattred, fuse.EIO},
+		{"nothing was interrupted", source, false, nil, copied, fuse.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			fake := &contentFlushConditionFiler{entry: proto.Clone(tc.stored).(*filer_pb.Entry)}
+			startFakeFiler(t, wfs, fake)
+			srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src"), 1, false, false, 0, true)
+			src := proto.Clone(tc.source).(*filer_pb.Entry)
+			src.Name, src.Attributes.Inode = "src", srcInode
+			srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, src, 0, 0)
+			empty := flushConditionEntry()
+			empty.Attributes.FileSize = 0
+			wfs.mapPbIdFromFilerToLocal(empty)
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 42, empty, 0, 0)
+			t.Cleanup(fh.dirtyPages.Destroy)
+			fh.RememberPath(util.FullPath("/dir/file"))
+
+			if tc.interrupt {
+				originalCopy := performServerSideWholeFileCopy
+				t.Cleanup(func() { performServerSideWholeFileCopy = originalCopy })
+				interrupted := make(chan struct{})
+				performServerSideWholeFileCopy = func(<-chan struct{}, *WFS, wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+					close(interrupted)
+					return nil, entryVersion{}, serverSideWholeFileCopyAmbiguous, context.Canceled
+				}
+				if _, status := wfs.CopyFileRange(interrupted, &fuse.CopyFileRangeIn{FhIn: uint64(srcHandle.fh), FhOut: uint64(fh.fh), Len: 3}); status != fuse.EINTR {
+					t.Fatalf("interrupted CopyFileRange = %v, want EINTR", status)
+				}
+			}
+			if tc.base != nil {
+				wfs.mapPbIdFromFilerToLocal(tc.base)
+				fh.baseEntry.Store(tc.base)
+			}
+			fh.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks = flushConditionEntry(1).Chunks
+				e.Attributes.FileSize = 3
+			})
+			fh.dirtyMetadata.Store(true)
+
+			if status := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); status != tc.want {
+				t.Fatalf("flush = %v, want %v", status, tc.want)
+			}
+			want := []uint64{1}
+			if tc.want != fuse.OK {
+				want = chunkFileKeys(tc.stored)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if got := chunkFileKeys(fake.entry); !slices.Equal(got, want) || tc.want != fuse.OK && !bytes.Equal(fake.entry.Content, tc.stored.Content) {
+				t.Fatalf("the filer holds chunks %v and %q, want %v", got, fake.entry.Content, want)
+			}
+			if tc.want == fuse.OK && fh.interruptedCopy != nil {
+				t.Fatal("the handle still expects the copy, though its file has content now")
+			}
+		})
 	}
 }
 

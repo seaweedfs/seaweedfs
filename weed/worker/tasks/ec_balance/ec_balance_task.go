@@ -105,7 +105,7 @@ func (t *ECBalanceTask) Execute(ctx context.Context, params *worker_pb.TaskParam
 		// evidence. The topology can name a location that holds nothing, and
 		// deleting on that basis removes the last copy. Confirm the keep node
 		// has it before deleting here.
-		if err := t.verifyShardsOnKeepNode(ctx, params.VolumeId, ecParams.GetDedupKeepNode(), source.ShardIds); err != nil {
+		if err := t.verifyShardsOnKeepNode(ctx, params.VolumeId, ecParams.GetDedupKeepNode(), sourceAddr, source.ShardIds); err != nil {
 			return err
 		}
 		t.reportProgress(25.0, "Removing duplicate EC shard")
@@ -151,9 +151,13 @@ func (t *ECBalanceTask) Execute(ctx context.Context, params *worker_pb.TaskParam
 
 // verifyShardsOnKeepNode confirms the node the plan wants to keep the shard on
 // actually has every shard about to be deleted elsewhere, for this collection.
-func (t *ECBalanceTask) verifyShardsOnKeepNode(ctx context.Context, volumeID uint32, keepNode string, shardIDs []uint32) error {
+func (t *ECBalanceTask) verifyShardsOnKeepNode(ctx context.Context, volumeID uint32, keepNode string, source pb.ServerAddress, shardIDs []uint32) error {
 	if keepNode == "" {
 		return fmt.Errorf("refusing dedup delete of volume %d shard(s) %v: no keep node recorded, so no surviving copy can be confirmed", volumeID, shardIDs)
+	}
+	// Two node ids can share one address; the keep check would then find the copy about to be deleted.
+	if pb.ServerAddress(keepNode).ToGrpcAddress() == source.ToGrpcAddress() {
+		return fmt.Errorf("refusing dedup delete of volume %d shard(s) %v: keep node %s is the server they would be removed from", volumeID, shardIDs, keepNode)
 	}
 	if err := erasure_coding.VerifyShardsOnServer(ctx, t.collection, volumeID,
 		string(pb.ServerAddress(keepNode)), shardIDs, t.grpcDialOption); err != nil {

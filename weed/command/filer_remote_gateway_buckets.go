@@ -264,7 +264,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				}
 				return nil
 			}
-			if !filer.HasData(message.NewEntry) {
+			if !filer.HasData(message.NewEntry) && !isWholeEmptyFile(message.NewEntry) {
 				return nil
 			}
 			bucket, remoteStorageMountLocation, remoteStorage, ok := option.detectBucketInfo(message.NewParentPath)
