@@ -63,6 +63,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 
 		var files int64
 		var serrs []error
+		generation := v.LoadGeneration()
 		switch m := req.GetMode(); m {
 		case volume_server_pb.VolumeScrubMode_INDEX:
 			files, serrs = v.ScrubIndex()
@@ -76,9 +77,9 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			return nil, fmt.Errorf("unsupported volume scrub mode %d", m)
 		}
 
-		if len(serrs) != 0 && vs.store.GetVolume(vid) != v {
-			// what was found is not of the volume that is here now
-			details = append(details, fmt.Sprintf("volume %d was unmounted or replaced during the scrub; skipped", vid))
+		if len(serrs) != 0 && (vs.store.GetVolume(vid) != v || v.LoadGeneration() != generation) {
+			// what was found is not of the files that are here now
+			details = append(details, fmt.Sprintf("volume %d was vacuumed, unmounted or replaced during the scrub; skipped", vid))
 			continue
 		}
 		totalVolumes += 1

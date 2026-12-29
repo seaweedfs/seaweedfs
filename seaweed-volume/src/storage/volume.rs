@@ -5698,6 +5698,11 @@ impl Volume {
         Ok((idx_file, idx_file_size))
     }
 
+    /// Changes when the volume's files are replaced or read again, as by a vacuum.
+    pub fn load_generation(&self) -> u64 {
+        self.load_generation.load(Ordering::Relaxed)
+    }
+
     /// Scrub the volume index: verify the on-disk .idx for overlapping needles
     /// and a size that is a whole number of entries. Mirrors Go's Volume.ScrubIndex
     /// → idx.CheckIndexFile. Index-only; does not read the .dat.

@@ -99,7 +99,9 @@ func (v *Volume) openScrub() (*volumeScrub, error) {
 			s.idxFile.Close()
 			return nil, fmt.Errorf("failed to open data file for volume %d: %w", v.Id, err)
 		}
-		s.dataBackend = backend.NewDiskFile(s.dataFile)
+		dataBackend := backend.NewDiskFile(s.dataFile)
+		dataBackend.UseDatReadMode(v.IsReadOnly)
+		s.dataBackend = dataBackend
 	}
 	return s, nil
 }
@@ -107,7 +109,7 @@ func (v *Volume) openScrub() (*volumeScrub, error) {
 func (s *volumeScrub) close() {
 	s.idxFile.Close()
 	if s.dataFile != nil {
-		s.dataFile.Close()
+		s.dataBackend.Close()
 	}
 }
 

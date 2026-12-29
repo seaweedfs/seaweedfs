@@ -604,6 +604,7 @@ impl VolumeGrpcService {
                 }
                 continue;
             };
+            let generation = vol.load_generation();
             let scanned = vol.clone();
             let scan = tokio::task::spawn_blocking(move || {
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
@@ -621,10 +622,12 @@ impl VolumeGrpcService {
             let file_count = vol.file_count();
             if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty()) {
                 let now = self.state.store.read().unwrap().find_volume(*vid);
-                if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, &vol)) {
-                    // what was found is not of the volume that is here now
+                if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, &vol))
+                    || vol.load_generation() != generation
+                {
+                    // what was found is not of the files that are here now
                     details.push(format!(
-                        "volume {} was unmounted or replaced during the scrub; skipped",
+                        "volume {} was vacuumed, unmounted or replaced during the scrub; skipped",
                         vid.0
                     ));
                     continue;
@@ -17806,48 +17809,118 @@ mod tests {
         );
     }
 
-    /// The scan of a volume takes minutes. Neither the volume nor the store, which
-    /// every request needs, may wait for it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_scrub_holds_neither_the_volume_nor_the_store() {
-        use crate::storage::volume::needle_read_hook;
-        const ID: u64 = 0x6e7a_2101;
-        let (service, _tmp) = make_local_service_with_volume("", None);
-        let state = service.state.clone();
-        let vol = state.store.read().unwrap().find_volume(VolumeId(1));
-        let vol = vol.unwrap().1;
-        let needle = |id| Needle {
-            id: NeedleId(id),
-            data: b"data".to_vec(),
-            ..Needle::default()
+    /// Starts a full scrub of volume 1 that stops at the needle `id` until the
+    /// sender is dropped, and waits until it is there.
+    async fn start_scrub_that_stops_at(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        crate::storage::volume::needle_read_hook::Registration,
+        tokio::task::JoinHandle<volume_server_pb::ScrubVolumeResponse>,
+    ) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        // only for the scrub: a vacuum reads the needle as well
+        let released = std::sync::Mutex::new(Some(released));
+        let hook =
+            crate::storage::volume::needle_read_hook::register(NeedleId(id), move |_| {
+                let released = released.lock().unwrap().take();
+                if let Some(released) = released {
+                    let _ = reached_tx.send(());
+                    let _ = released.recv();
+                }
+            });
+        let service = VolumeGrpcService {
+            state: state.clone(),
         };
-        vol.write_needle(&mut needle(ID), true, false).unwrap();
-
-        let disk = Arc::new(std::sync::RwLock::new(()));
-        let disk_reads = disk.write().unwrap();
-        let read_from = disk.clone();
-        let _hook = needle_read_hook::register(NeedleId(ID), move |_| drop(read_from.read()));
         let scrub = tokio::spawn(async move {
             let req = volume_server_pb::ScrubVolumeRequest {
                 mode: 2,
                 ..Default::default()
             };
-            service.scrub_volumes(&req, vec![VolumeId(1)], true).await
+            let resp = service.scrub_volumes(&req, vec![VolumeId(1)], true).await;
+            resp.unwrap().into_inner()
         });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let scans = !scrub.is_finished();
+        let at_the_needle =
+            tokio::time::timeout(std::time::Duration::from_secs(10), reached.recv()).await;
+        assert_eq!(at_the_needle, Ok(Some(())), "the scrub never got there");
+        (release, hook, scrub)
+    }
+
+    fn scrub_test_needle(id: u64) -> Needle {
+        Needle {
+            id: NeedleId(id),
+            data: b"data".to_vec(),
+            ..Needle::default()
+        }
+    }
+
+    /// The scan of a volume takes minutes. Neither the volume nor the store, which
+    /// every request needs, may wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_holds_neither_the_volume_nor_the_store() {
+        const ID: u64 = 0x6e7a_2101;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let state = service.state;
+        let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+        let vol = vol.unwrap().1;
+        vol.write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+
+        let (release, _hook, scrub) = start_scrub_that_stops_at(&state, ID).await;
         let store_is_free = state.store.try_write().is_ok();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(vol.write_needle(&mut needle(ID + 1), true, false)));
+        std::thread::spawn(move || {
+            tx.send(vol.write_needle(&mut scrub_test_needle(ID + 1), true, false))
+        });
         let written = rx.recv_timeout(std::time::Duration::from_secs(5));
-        drop(disk_reads);
+        drop(release);
 
-        assert!(scans);
         assert!(store_is_free, "the store waits for the scan");
         written.expect("a write waits for the scan").unwrap();
-        let resp = scrub.await.unwrap().unwrap().into_inner();
+        let resp = scrub.await.unwrap();
         assert_eq!(resp.total_volumes, 1);
         assert_eq!(resp.broken_volume_ids, Vec::<u32>::new());
+    }
+
+    /// What a scrub found in files that a vacuum has replaced since is not reported
+    /// for the volume, which would be marked read-only for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_does_not_report_files_that_a_vacuum_replaced() {
+        const DAMAGED: u64 = 0x6e7a_2111;
+        const ID: u64 = DAMAGED + 1;
+        for vacuum in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            let state = service.state;
+            let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+            let vol = vol.unwrap().1;
+            let (offset, _, _) = vol
+                .write_needle(&mut scrub_test_needle(DAMAGED), true, false)
+                .unwrap();
+            vol.write_needle(&mut scrub_test_needle(ID), true, false)
+                .unwrap();
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let dat = tmp.path().join("1.dat");
+                let mut dat = std::fs::OpenOptions::new().write(true).open(dat).unwrap();
+                let data = offset + NEEDLE_HEADER_SIZE as u64 + DATA_SIZE_SIZE as u64;
+                dat.seek(SeekFrom::Start(data)).unwrap();
+                dat.write_all(b"X").unwrap();
+            }
+
+            let (release, _hook, scrub) = start_scrub_that_stops_at(&state, ID).await;
+            if vacuum {
+                vol.delete_needle(&mut scrub_test_needle(DAMAGED), false)
+                    .unwrap();
+                vol.compact_by_index(0, 0, |_| true).unwrap();
+                vol.commit_compact().unwrap();
+            }
+            drop(release);
+            let resp = scrub.await.unwrap();
+            let broken = if vacuum { vec![] } else { vec![1] };
+            assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
+        }
     }
 
     /// A caller who NAMES a volume that is not here is making a mistake, not
