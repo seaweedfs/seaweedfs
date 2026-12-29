@@ -442,6 +442,21 @@ func TestAuthorizeIamActionRenameNeedsBothNames(t *testing.T) {
 	}
 }
 
+// The S3 gateway takes policy/team/read for the policy "read", and weed iam for
+// "team/read". A grant or a denial for one of them must not pass for the other.
+func TestAuthorizeIamActionOnAPolicyWithAPath(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	for _, name := range []string{"read", "team/read"} {
+		arn := "arn:aws:iam:::policy/" + name
+		require.NoError(t, iam.PutPolicy("only "+name, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"`+arn+`"}]}`))
+		require.NoError(t, iam.PutPolicy("not "+name, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"`+arn+`"}]}`))
+	}
+	for _, policyName := range []string{"only read", "only team/read", "not read", "not team/read"} {
+		r := iamFormRequest(t, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/team/read"}})
+		assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{policyName}}, "CreatePolicyVersion", ""), policyName)
+	}
+}
+
 // ListUserPolicies without a user name lists the caller's, so a policy for the caller covers it.
 func TestAuthorizeIamActionOnTheCallerWithoutAName(t *testing.T) {
 	iam := newIamAuthzTestIam(t)

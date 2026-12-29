@@ -2896,13 +2896,15 @@ func iamActsOnCaller(action string) bool {
 	return iamSelfServiceActions[action] || action == "ListUserPolicies"
 }
 
-// iamActionResource is the ARN an action is authorized against: the user, group or
-// policy it names, as in AWS, so that a policy can say which ones a grant or a
-// denial is for (arn:aws:iam:::user/team-parent). The account segment stays empty
-// so existing arn:aws:iam:::* wildcard grants keep matching. An action that names
-// none of them is authorized against the wildcard.
-func iamActionResource(action, targetUserName string, form url.Values) string {
-	kind, name := "", ""
+// iamActionResources are the ARNs an action is authorized against, all of them: the
+// user, group or policy it names, as in AWS, so that a policy can say which ones a
+// grant or a denial is for (arn:aws:iam:::user/team-parent), and the name a rename
+// gives. The account segment stays empty so existing arn:aws:iam:::* wildcard
+// grants keep matching. An action that names none of them is authorized against the
+// wildcard.
+func iamActionResources(action, targetUserName string, form url.Values) []string {
+	var kind string
+	var names []string
 	switch action {
 	case "CreateUser", "GetUser", "UpdateUser", "DeleteUser", "SetUserStatus",
 		"TagUser", "UntagUser", "ListUserTags",
@@ -2910,38 +2912,38 @@ func iamActionResource(action, targetUserName string, form url.Values) string {
 		"PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy", "ListUserPolicies",
 		"AttachUserPolicy", "DetachUserPolicy", "ListAttachedUserPolicies",
 		"ListGroupsForUser", "CreateServiceAccount":
-		kind, name = "user/", targetUserName
+		kind, names = "user/", []string{targetUserName}
+		if action == "UpdateUser" {
+			names = append(names, form.Get("NewUserName"))
+		}
 	case "CreateGroup", "GetGroup", "UpdateGroup", "DeleteGroup",
 		"AddUserToGroup", "RemoveUserFromGroup",
 		"PutGroupPolicy", "GetGroupPolicy", "DeleteGroupPolicy", "ListGroupPolicies",
 		"AttachGroupPolicy", "DetachGroupPolicy", "ListAttachedGroupPolicies":
-		kind, name = "group/", form.Get("GroupName")
+		kind, names = "group/", []string{form.Get("GroupName")}
+		if action == "UpdateGroup" {
+			names = append(names, form.Get("NewGroupName"))
+		}
 	case "CreatePolicy":
-		kind, name = "policy/", form.Get("PolicyName")
+		kind, names = "policy/", []string{form.Get("PolicyName")}
 	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
 		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions":
-		kind = "policy/"
-		name, _ = iamPolicyNameFromArn(form.Get("PolicyArn"))
+		// weed iam goes by the whole name after policy/, the S3 gateway leaves
+		// out a path before it
+		_, name, _ := strings.Cut(form.Get("PolicyArn"), ":policy/")
+		withoutPath, _ := iamPolicyNameFromArn(form.Get("PolicyArn"))
+		kind, names = "policy/", []string{name, withoutPath}
 	}
-	if name == "" {
-		return "arn:aws:iam:::*"
+	var resources []string
+	for _, name := range names {
+		if name != "" {
+			resources = append(resources, "arn:aws:iam:::"+kind+name)
+		}
 	}
-	return "arn:aws:iam:::" + kind + name
-}
-
-// iamRenamedResource is the ARN a user or group gets with the request, or "".
-func iamRenamedResource(action string, form url.Values) string {
-	kind, name := "", ""
-	switch action {
-	case "UpdateUser":
-		kind, name = "user/", form.Get("NewUserName")
-	case "UpdateGroup":
-		kind, name = "group/", form.Get("NewGroupName")
+	if len(resources) == 0 {
+		return []string{"arn:aws:iam:::*"}
 	}
-	if name == "" {
-		return ""
-	}
-	return "arn:aws:iam:::" + kind + name
+	return slices.Compact(resources)
 }
 
 func iamRequestNamesTags(values url.Values) bool {
@@ -3018,12 +3020,12 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if targetUserName == "" && iamActsOnCaller(action) {
 		targetUserName = identity.Name
 	}
-	errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, iamActionResource(action, targetUserName, r.PostForm))
-	// As in AWS, a rename also takes the grant for the new name.
-	if renamed := iamRenamedResource(action, r.PostForm); renamed != "" && errCode == s3err.ErrNone {
-		errCode = iam.authorizeIamActionOn(r, identity, action, targetUserName, renamed)
+	for _, resource := range iamActionResources(action, targetUserName, r.PostForm) {
+		if errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, resource); errCode != s3err.ErrNone {
+			return errCode
+		}
 	}
-	return errCode
+	return s3err.ErrNone
 }
 
 // authorizeIamActionOn is AuthorizeIamAction for one resource.
