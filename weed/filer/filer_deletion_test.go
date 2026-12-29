@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 )
 
 func TestDeletionRetryQueue_AddAndRetrieve(t *testing.T) {
@@ -191,6 +192,7 @@ func TestIsRetryableError(t *testing.T) {
 		{"write /data/9.dat: no space left on device", true, "disk full"},
 		{"No space left on device (os error 28)", true, "disk full (rust)"},
 		{"rpc error: code = Unknown desc = volume server 10.0.0.2:8080 is in maintenance mode", true, "maintenance mode"},
+		{backend.ErrDiskHangs.Error(), true, "disk that hangs"},
 		{"not found", false, "not found (not retryable)"},
 		{"invalid file id", false, "invalid input (not retryable)"},
 		{"", false, "empty error"},

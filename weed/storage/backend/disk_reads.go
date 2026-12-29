@@ -20,8 +20,9 @@ const MaxDiskReads = 512
 var DiskHangTime = 10 * time.Second
 
 // ErrDiskHangs refuses a read, so that the client asks another replica, or the
-// server other EC shards, at once.
-var ErrDiskHangs = errors.New("the disk does not answer")
+// server other EC shards, at once. The filer repeats a delete that is told to try
+// again, and gives up on others.
+var ErrDiskHangs = errors.New("the disk does not answer, try again later")
 
 // DiskReads counts the reads of one disk.
 type DiskReads struct {
