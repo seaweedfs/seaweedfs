@@ -1786,7 +1786,11 @@ impl VolumeServer for VolumeGrpcService {
         let copy_claim = claim_volume_against_copy(&self.state, vid)?;
 
         // A disk that hangs holds up neither a runtime worker nor the store,
-        // where the volumes of the other disks are.
+        // where the volumes of the other disks are. The master gives a creation
+        // up after a while, which drops this call: a volume that is done after
+        // that is discarded, since its collection may be deleted by then.
+        let call = Arc::new(());
+        let asked_for = Arc::downgrade(&call);
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
             let _copy_claim = copy_claim;
@@ -1798,23 +1802,28 @@ impl VolumeServer for VolumeGrpcService {
                 version,
             };
             let stamps = state.store.read().unwrap().vid_stamps.clone();
-            stamps.update_max_volume_id_seen(vid.0);
+            stamps.update(vid.0, "");
             let place = state
-                .store
-                .read()
-                .unwrap()
-                .place_volume(vid, disk_type, &spec)?;
-            let volume = place.create(vid, &spec)?;
-            state
                 .store
                 .write()
                 .unwrap()
-                .add_created_volume(place, vid, volume)
+                .place_volume(vid, disk_type, &spec)?;
+            let volume = place.create(vid, &spec)?;
+            let mut store = state.store.write().unwrap();
+            if asked_for.strong_count() == 0 {
+                drop(store);
+                tracing::warn!(volume_id = vid.0, "created too late, discarded");
+                return volume.destroy(false, false, false);
+            }
+            store.add_created_volume(place, vid, volume)?;
+            drop(store);
+            state.volume_state_notify.notify_one();
+            Ok(())
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?
         .map_err(|e: VolumeError| Status::internal(e.to_string()))?;
-        self.state.volume_state_notify.notify_one();
+        drop(call);
 
         Ok(Response::new(volume_server_pb::AllocateVolumeResponse {}))
     }
@@ -17044,10 +17053,18 @@ mod tests {
     }
 
     /// A pipe that nobody writes to stands in for a file on a disk that hangs: the
-    /// store stays free, and other volumes can be created meanwhile.
+    /// store stays free, and other volumes can be created meanwhile. The volume is
+    /// taken in once the disk answers, unless the master has given it up.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_allocate_volume_on_a_disk_that_hangs_does_not_hold_the_store() {
+        for given_up in [false, true] {
+            allocate_volume_on_a_disk_that_hangs(given_up).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn allocate_volume_on_a_disk_that_hangs(given_up: bool) {
         let (service, tmp) = make_local_service_with_volume("", None);
         let state = service.state.clone();
         let allocate = |vid: u32| {
@@ -17067,7 +17084,7 @@ mod tests {
         let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
         // SAFETY: `path` is a NUL-terminated string that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
-        let hanging = allocate(7);
+        let mut hanging = allocate(7);
         let mut in_creation = false;
         for _ in 0..500 {
             in_creation = state
@@ -17081,9 +17098,21 @@ mod tests {
         }
         let other = allocate(8);
         let created = tokio::time::timeout(std::time::Duration::from_secs(10), other).await;
+        if given_up {
+            hanging.abort();
+            assert!((&mut hanging).await.unwrap_err().is_cancelled());
+        }
         // the disk answers from here on
         drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
-        let _ = hanging.await.unwrap();
+        if !given_up {
+            hanging.await.unwrap().unwrap();
+        }
+        for _ in 0..500 {
+            if state.store.read().unwrap().locations[0].volumes_in_creation() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         assert!(in_creation, "the creation holds the store");
         created
@@ -17093,6 +17122,8 @@ mod tests {
         let store = state.store.read().unwrap();
         assert!(store.has_volume(VolumeId(8)));
         assert_eq!(store.locations[0].volumes_in_creation(), 0);
+        assert_eq!(store.has_volume(VolumeId(7)), !given_up);
+        assert_eq!(tmp.path().join("7.dat").exists(), !given_up);
     }
 
     #[tokio::test]

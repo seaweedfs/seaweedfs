@@ -79,19 +79,16 @@ impl VidStamps {
         self.state.lock().unwrap().topology_id.clone()
     }
 
-    pub fn update_max_volume_id_seen(self: &Arc<Self>, vid: u32) {
+    /// Raises the bound to `vid`, takes the topology id unless it is empty, and
+    /// writes the stamp to the disks that do not have it yet.
+    pub fn update(self: &Arc<Self>, vid: u32, topology_id: &str) {
         {
             let mut state = self.state.lock().unwrap();
             state.max_volume_id = state.max_volume_id.max(vid);
+            if !topology_id.is_empty() {
+                state.topology_id = topology_id.to_string();
+            }
         }
-        self.save();
-    }
-
-    pub fn update_last_seen_topology_id(self: &Arc<Self>, id: &str) {
-        if id.is_empty() {
-            return;
-        }
-        self.state.lock().unwrap().topology_id = id.to_string();
         self.save();
     }
 
@@ -196,16 +193,14 @@ impl Store {
             .map(|vid| vid.0)
             .fold(stamp.max_volume_id, u32::max);
         self.vid_stamps.add_disk(&loc.directory);
-        self.vid_stamps
-            .update_last_seen_topology_id(&stamp.topology_id);
-        self.vid_stamps.update_max_volume_id_seen(max_vid);
+        self.vid_stamps.update(max_vid, &stamp.topology_id);
     }
 
     /// Stamps the volume id of a newly created volume or EC shard set. Called
     /// from `Store::add_volume` / `Store::mount_ec_shards*` so the bound covers
     /// ids before their files exist.
     pub(crate) fn stamp_allocated_vid(&self, vid: VolumeId) {
-        self.vid_stamps.update_max_volume_id_seen(vid.0);
+        self.vid_stamps.update(vid.0, "");
     }
 }
 
@@ -251,7 +246,7 @@ mod tests {
         let dir = tmp.path().to_str().unwrap();
         let store = make_store(dir);
 
-        store.vid_stamps.update_max_volume_id_seen(42);
+        store.vid_stamps.update(42, "");
 
         let stamp = read_vid_stamp(tmp.path()).unwrap();
         assert_eq!(stamp.max_volume_id, 42);
@@ -263,8 +258,7 @@ mod tests {
         let dir = tmp.path().to_str().unwrap();
 
         let store = make_store(dir);
-        store.vid_stamps.update_max_volume_id_seen(42);
-        store.vid_stamps.update_last_seen_topology_id("cluster-a");
+        store.vid_stamps.update(42, "cluster-a");
         drop(store);
 
         let restarted = make_store(dir);
@@ -298,7 +292,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        store.vid_stamps.update_max_volume_id_seen(100);
+        store.vid_stamps.update(100, "");
         store
             .add_location(
                 tmp2.path().to_str().unwrap(),
@@ -314,15 +308,46 @@ mod tests {
         assert_eq!(stamp2.max_volume_id, 100);
     }
 
-    /// A pipe that nobody reads stands in for the file on a disk that hangs.
+    /// Puts a pipe in the place of the file that the next stamp is written to. The
+    /// write waits until it is read, as on a disk that hangs.
+    #[cfg(unix)]
+    fn hold_next_stamp(dir: &Path) -> std::path::PathBuf {
+        let pipe = dir.join(format!("{}.tmp", VID_STAMP_FILE_NAME));
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        pipe
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_does_not_lower_the_stamp() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        make_store(dir).vid_stamps.update(100, "cluster-a");
+
+        let pipe = hold_next_stamp(tmp.path());
+        let first = std::thread::spawn(move || fs::read(pipe).unwrap());
+        let loc = crate::storage::disk_location::DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        Store::new(NeedleMapKind::InMemory).fold_location_into_vid_stamp(&loc);
+        let first: VidStamp = serde_json::from_slice(&first.join().unwrap()).unwrap();
+        assert_eq!(first.max_volume_id, 100);
+        assert_eq!(first.topology_id, "cluster-a");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_disk_that_hangs_is_not_waited_for() {
         let (good, hanging) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let pipe = hanging.path().join(format!("{}.tmp", VID_STAMP_FILE_NAME));
-        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
-        // SAFETY: `path` is a NUL-terminated string that outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        let pipe = hold_next_stamp(hanging.path());
         let stamps = Arc::new(VidStamps::default());
         stamps.add_disk(good.path().to_str().unwrap());
         stamps.add_disk(hanging.path().to_str().unwrap());
@@ -330,9 +355,9 @@ mod tests {
         let updates = std::thread::spawn({
             let stamps = stamps.clone();
             move || {
-                stamps.update_max_volume_id_seen(7);
+                stamps.update(7, "");
                 let second = std::time::Instant::now();
-                stamps.update_max_volume_id_seen(8);
+                stamps.update(8, "");
                 second.elapsed()
             }
         });
@@ -355,7 +380,7 @@ mod tests {
         );
         assert_eq!(read_vid_stamp(good.path()).unwrap().max_volume_id, 8);
         for _ in 0..500 {
-            stamps.update_max_volume_id_seen(9);
+            stamps.update(9, "");
             if read_vid_stamp(hanging.path()).is_ok_and(|stamp| stamp.max_volume_id == 9) {
                 return;
             }
@@ -370,8 +395,8 @@ mod tests {
         let dir = tmp.path().to_str().unwrap();
         let store = make_store(dir);
 
-        store.vid_stamps.update_max_volume_id_seen(10);
-        store.vid_stamps.update_max_volume_id_seen(5);
+        store.vid_stamps.update(10, "");
+        store.vid_stamps.update(5, "");
         assert_eq!(store.max_volume_id_seen(), 10);
     }
 }

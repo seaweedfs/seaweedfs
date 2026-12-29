@@ -54,7 +54,7 @@ pub struct DiskLocation {
     /// Headroom promised to in-flight copies that statfs cannot see yet.
     /// Probes keep it out of available_space so they cannot re-spend it; a
     /// copy that lands ends its charge, one that fails removes only its own.
-    pub reserved_space: AtomicU64,
+    pub reserved_space: Arc<AtomicU64>,
     // Physical filesystem capacity from the latest check_disk_space probe, reported
     // to the master so balancing can see real disk fullness, not just slot counts.
     pub disk_total_bytes: AtomicU64,
@@ -85,12 +85,15 @@ impl Drop for LoadClaim {
     }
 }
 
-/// A slot on a disk for a volume that is being created.
+/// A slot on a disk for a volume that is being created, and the space that is
+/// preallocated for it.
 pub struct VolumePlace {
     directory: String,
     idx_directory: String,
     needle_map_kind: NeedleMapKind,
+    preallocate: u64,
     in_creation: Arc<AtomicUsize>,
+    reserved_space: Arc<AtomicU64>,
 }
 
 impl VolumePlace {
@@ -114,6 +117,8 @@ impl VolumePlace {
 impl Drop for VolumePlace {
     fn drop(&mut self) {
         self.in_creation.fetch_sub(1, Ordering::Relaxed);
+        self.reserved_space
+            .fetch_sub(self.preallocate, Ordering::Relaxed);
     }
 }
 
@@ -175,7 +180,7 @@ impl DiskLocation {
             low_verdict: AtomicBool::new(false),
             index_low_verdict: AtomicBool::new(false),
             available_space: AtomicU64::new(0),
-            reserved_space: AtomicU64::new(0),
+            reserved_space: Arc::default(),
             disk_total_bytes: AtomicU64::new(0),
             disk_free_bytes: AtomicU64::new(0),
             min_free_space,
@@ -875,19 +880,28 @@ impl DiskLocation {
         needle_map_kind: NeedleMapKind,
         spec: &VolumeSpec<'_>,
     ) -> Result<(), VolumeError> {
-        let volume = self.place_volume(needle_map_kind).create(vid, spec)?;
+        let place = self.place_volume(needle_map_kind, spec.preallocate);
+        let volume = place.create(vid, spec)?;
         self.add_created_volume(vid, volume);
         Ok(())
     }
 
-    /// Takes a slot for a volume that is about to be created here.
-    pub(crate) fn place_volume(&self, needle_map_kind: NeedleMapKind) -> VolumePlace {
+    /// Takes a slot, and the space, for a volume that is about to be created here.
+    pub(crate) fn place_volume(
+        &self,
+        needle_map_kind: NeedleMapKind,
+        preallocate: u64,
+    ) -> VolumePlace {
         self.volumes_in_creation.fetch_add(1, Ordering::Relaxed);
+        self.reserved_space
+            .fetch_add(preallocate, Ordering::Relaxed);
         VolumePlace {
             directory: self.directory.clone(),
             idx_directory: self.idx_directory.clone(),
             needle_map_kind,
+            preallocate,
             in_creation: self.volumes_in_creation.clone(),
+            reserved_space: self.reserved_space.clone(),
         }
     }
 

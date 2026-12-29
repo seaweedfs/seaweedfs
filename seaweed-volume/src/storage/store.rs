@@ -673,9 +673,10 @@ impl Store {
 
     /// Picks the disk for a new volume. `VolumePlace::create` makes the files
     /// without the store, and `add_created_volume` takes the volume in: a disk
-    /// that hangs would keep the lock on the store for as long.
+    /// that hangs would keep the lock on the store for as long. With `&mut self`
+    /// two volumes cannot both take the last slot.
     pub fn place_volume(
-        &self,
+        &mut self,
         vid: VolumeId,
         disk_type: DiskType,
         spec: &VolumeSpec<'_>,
@@ -691,7 +692,7 @@ impl Store {
                     disk_type
                 )))
             })?;
-        Ok(self.locations[loc_idx].place_volume(self.needle_map_kind))
+        Ok(self.locations[loc_idx].place_volume(self.needle_map_kind, spec.preallocate))
     }
 
     pub fn add_created_volume(
@@ -2511,6 +2512,33 @@ mod tests {
                 .is_err()
         );
         assert!(!store.has_volume(VolumeId(1)));
+    }
+
+    /// A volume in creation has not taken its space from the disk yet.
+    #[test]
+    fn test_place_volume_leaves_the_space_of_a_creation_in_progress() {
+        let _g = FAKE_DISK_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let floor = 1000 * MIB;
+        let mut store = headroom_store(tmp.path().to_str().unwrap(), floor + 20 * MIB, floor);
+
+        let spec = VolumeSpec {
+            preallocate: 8 * MIB,
+            ..VolumeSpec::default()
+        };
+        let in_creation = store.place_volume(VolumeId(1), DiskType::HardDrive, &spec);
+        assert!(in_creation.is_ok());
+        assert!(
+            store
+                .place_volume(VolumeId(2), DiskType::HardDrive, &spec)
+                .is_err()
+        );
+        drop(in_creation);
+        assert!(
+            store
+                .place_volume(VolumeId(2), DiskType::HardDrive, &spec)
+                .is_ok()
+        );
     }
 
     // Mirrors Go's TestAddVolumeAllowsPreallocationWhereUnsupported: where

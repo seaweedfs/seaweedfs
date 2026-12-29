@@ -903,8 +903,7 @@ async fn do_heartbeat(
                             .during(async {
                                 off_runtime(config, state, move |_, state| {
                                     let stamps = state.store.read().unwrap().vid_stamps.clone();
-                                    stamps.update_max_volume_id_seen(echo_max_volume_id);
-                                    stamps.update_last_seen_topology_id(&echo_topology_id);
+                                    stamps.update(echo_max_volume_id, &echo_topology_id);
                                 })
                                 .await?;
                                 if !volume_options_pass(config, state, &hb_resp).await?
