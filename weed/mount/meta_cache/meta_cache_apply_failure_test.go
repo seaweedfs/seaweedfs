@@ -299,3 +299,48 @@ func TestRefusedEventIsHandledInTheApplyStepThatRefusedIt(t *testing.T) {
 		t.Errorf("kernel invalidations from the apply: %v, want /d/x and /e/x", got)
 	}
 }
+
+// tombstoneRefusingStore takes everything but the records of removed names.
+type tombstoneRefusingStore struct {
+	filer.VirtualFilerStore
+}
+
+func (s tombstoneRefusingStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if len(value) > 8 && value[8] == entryVersionTombstone {
+		return errCacheDiskFull
+	}
+	return s.VirtualFilerStore.KvPut(ctx, key, value)
+}
+
+// The cache disk is full when a file whose create was never stored is to go. A
+// cached listing would go on naming the file, or call the name free although the
+// filer may have it: it goes, and the filer is asked.
+func TestDropUnstoredOnAFullDiskDropsTheListing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fill func(mc *MetaCache, store *fullDiskStore)
+		want []util.FullPath
+	}{
+		{"room", func(*MetaCache, *fullDiskStore) {}, nil},
+		{"no room to delete the entry", func(_ *MetaCache, store *fullDiskStore) { store.full.Store(true) }, []util.FullPath{"/dir"}},
+		{"no room for the record of its removal", func(mc *MetaCache, _ *fullDiskStore) {
+			mc.localStore = tombstoneRefusingStore{mc.localStore}
+		}, []util.FullPath{"/dir"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc, store, dropped, _ := newFullDiskMetaCache(t, "/dir")
+			defer mc.Shutdown()
+			created := &filer.Entry{FullPath: "/dir/f", Attr: filer.Attr{Mode: 0644, Inode: 7}}
+			if err := mc.InsertEntry(context.Background(), created, 0); err != nil {
+				t.Fatal(err)
+			}
+			tc.fill(mc, store)
+			if !mc.DropUnstored(context.Background(), "/dir/f", 7) {
+				t.Fatal("the entry of the create was not found")
+			}
+			if got := dropped(); !sameDirs(got, tc.want) {
+				t.Fatalf("dropped the listings %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

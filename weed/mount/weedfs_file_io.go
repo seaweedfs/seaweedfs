@@ -502,6 +502,33 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	wfs.ReleaseHandle(FileHandleId(in.Fh))
 }
 
+// dropUnstoredCreate takes a file out of the metadata cache whose create no
+// filer has stored, when the last close could not store it either. A cached
+// directory would go on answering with that entry, and every later open took
+// it for the filer's: its flush, a change of an entry the filer does not have,
+// was refused, however well the filer was by then. From here on the name is
+// free, and an open with O_CREAT creates the file.
+func (wfs *WFS) dropUnstoredCreate(fh *FileHandle) {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("dropUnstoredCreate", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if !fh.unpublishedCreate() || fh.isDeleted {
+		return
+	}
+	path := fh.FullPath()
+	if wfs.metaCache.DropUnstored(context.Background(), path, fh.inode) {
+		glog.V(0).Infof("%s was never stored, no longer listing it", path)
+	}
+	dir, _ := path.DirAndName()
+	if len(fh.markSince(nil).sends) > 0 {
+		// The filer may have stored the file, and sends this mount no event of
+		// its own create: the listing is read again.
+		wfs.metaCache.DropListing(util.FullPath(dir))
+	}
+	// The kernel's listing can name the file as well. Not waited for, as in
+	// invalidateKernelEntrySoon.
+	go wfs.invalidateKernelDirListing(util.FullPath(dir))
+}
+
 // encryptedOpenFlags decides an open of an S3-encrypted file. Reading needs
 // the gateway (-sseS3Read, SSE-S3 only). Any open bypasses the page cache:
 // the gateway authorizes each read, including on a reopened inode, and each

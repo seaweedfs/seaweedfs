@@ -296,10 +296,14 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	// pending-flush registration.  Lock ordering: pendingAsyncFlushMu → fhMap.
 	wfs.pendingAsyncFlushMu.Lock()
 	fhToRelease := wfs.fhMap.ReleaseByHandle(handleId)
+	workLeft := false
 	if fhToRelease != nil {
 		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
+		// The map goes on with a handle that has something left to do.
+		kept, _ := wfs.fhMap.FindFileHandle(fhToRelease.inode)
+		workLeft = kept == fhToRelease
 	}
-	if fhToRelease != nil && (fhToRelease.asyncFlushPending.Load() || wfs.option.SSES3CSIWrite) {
+	if workLeft {
 		done := make(chan struct{})
 		if wfs.pendingAsyncFlush == nil {
 			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
@@ -310,6 +314,7 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 			// holding the map mutex or delaying unrelated opens. The
 			// deletion itself joins the shutdown drain before its RPC.
 			wfs.pendingAsyncFlushMu.Unlock()
+			wfs.dropUnstoredCreate(fhToRelease)
 			fhToRelease.ReleaseHandle()
 			wfs.pendingAsyncFlushMu.Lock()
 			wfs.fhMap.RemoveFileHandle(fhToRelease.fh, fhToRelease.inode)
