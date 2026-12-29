@@ -5386,10 +5386,7 @@ pub async fn delete_handler(
     request: Request<Body>,
 ) -> Response {
     let delete = delete_needle_and_replicas(state, request);
-    let task = match super::request_id::current_request_id() {
-        Some(id) => tokio::spawn(super::request_id::scope_request_id(id, delete)),
-        None => tokio::spawn(delete),
-    };
+    let task = super::request_id::spawn_with_request_id(delete);
     task.await.unwrap_or_else(|e| {
         write_failure(
             StatusCode::INTERNAL_SERVER_ERROR,

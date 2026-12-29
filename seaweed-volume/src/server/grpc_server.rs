@@ -1207,17 +1207,11 @@ pub(crate) async fn wait_ec_decode_tail(state: &Arc<VolumeServerState>, vid: Vol
     }
 }
 
-#[tonic::async_trait]
-impl VolumeServer for VolumeGrpcService {
-    // ---- Core volume operations ----
-
-    async fn batch_delete(
-        &self,
-        request: Request<volume_server_pb::BatchDeleteRequest>,
-    ) -> Result<Response<volume_server_pb::BatchDeleteResponse>, Status> {
-        self.check_grpc_admin_auth(&request)?;
-        self.state.check_maintenance()?;
-        let req = request.into_inner();
+impl VolumeGrpcService {
+    async fn batch_delete_files(
+        self,
+        req: volume_server_pb::BatchDeleteRequest,
+    ) -> volume_server_pb::BatchDeleteResponse {
         let mut results = Vec::new();
         let mut replica_errs: std::collections::HashMap<u32, Result<(), String>> =
             std::collections::HashMap::new();
@@ -1556,9 +1550,29 @@ impl VolumeServer for VolumeGrpcService {
             }
         }
 
-        Ok(Response::new(volume_server_pb::BatchDeleteResponse {
-            results,
-        }))
+        volume_server_pb::BatchDeleteResponse { results }
+    }
+}
+
+#[tonic::async_trait]
+impl VolumeServer for VolumeGrpcService {
+    // ---- Core volume operations ----
+
+    /// Goes on when the client gives up, as in Go.
+    async fn batch_delete(
+        &self,
+        request: Request<volume_server_pb::BatchDeleteRequest>,
+    ) -> Result<Response<volume_server_pb::BatchDeleteResponse>, Status> {
+        self.check_grpc_admin_auth(&request)?;
+        self.state.check_maintenance()?;
+        let service = VolumeGrpcService {
+            state: self.state.clone(),
+        };
+        let delete = service.batch_delete_files(request.into_inner());
+        super::request_id::spawn_with_request_id(delete)
+            .await
+            .map(Response::new)
+            .map_err(|e| Status::internal(format!("batch delete: {e}")))
     }
 
     async fn vacuum_volume_check(
@@ -18832,6 +18846,56 @@ mod tests {
             "a batch delete must not read the needle's payload ({} bytes): {reads:?}",
             data.len()
         );
+    }
+
+    /// Go does not look at the context of the request, so the rest of the files is
+    /// deleted as well when the client gives up.
+    #[tokio::test]
+    async fn batch_delete_goes_on_when_its_client_leaves() {
+        const FIRST_ID: u64 = 0x6e7a_0b10;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let mut file_ids = Vec::new();
+        for id in FIRST_ID..FIRST_ID + 3 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x3344),
+                data: b"data".to_vec(),
+                data_size: 4,
+                ..Needle::default()
+            };
+            let mut store = service.state.store.write().unwrap();
+            store.write_volume_needle(VolumeId(1), &mut n, false).unwrap();
+            file_ids.push(needle::FileId::new(VolumeId(1), n.id, n.cookie).to_string());
+        }
+        let left = || {
+            let store = service.state.store.read().unwrap();
+            let live = |id: &u64| {
+                let mut n = Needle {
+                    id: NeedleId(*id),
+                    ..Needle::default()
+                };
+                store.read_volume_needle(VolumeId(1), &mut n).is_ok()
+            };
+            (FIRST_ID..FIRST_ID + 3).filter(live).count()
+        };
+        assert_eq!(left(), 3);
+
+        let mut call = service.batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+            file_ids,
+            skip_cookie_check: false,
+            fsync: false,
+            skip_replica_check: true,
+        }));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        drop(call);
+
+        for _ in 0..500 {
+            if left() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(left(), 0);
     }
 
     #[tokio::test]

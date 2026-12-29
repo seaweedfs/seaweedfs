@@ -74,6 +74,17 @@ where
     CURRENT_REQUEST_ID.scope(request_id, future).await
 }
 
+/// Runs `future` in a task of its own, which goes on when the request is dropped.
+pub fn spawn_with_request_id<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future<Output: Send> + Send + 'static,
+{
+    match current_request_id() {
+        Some(id) => tokio::spawn(scope_request_id(id, future)),
+        None => tokio::spawn(future),
+    }
+}
+
 pub fn current_request_id() -> Option<String> {
     CURRENT_REQUEST_ID.try_with(Clone::clone).ok()
 }
