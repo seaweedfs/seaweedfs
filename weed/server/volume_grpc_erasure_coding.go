@@ -295,8 +295,14 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	// The only sidecar may be on a disk left out above. The volume mounted from
 	// that disk still has it in memory: put it beside the rebuilt shards.
 	restoredSidecar := ""
-	if len(unavailable) > 0 && !req.UnsafeIgnoreSidecar && erasure_coding.FindBitrotSidecar(0, dataBaseFileName, dataBaseFileName, additionalDirs...) == "" {
+	// A sidecar that cannot be looked at is not one the rebuild can read.
+	_, sidecarErr := os.Stat(erasure_coding.FindBitrotSidecar(0, dataBaseFileName, dataBaseFileName, additionalDirs...))
+	if len(unavailable) > 0 && !req.UnsafeIgnoreSidecar && sidecarErr != nil {
 		prot, bitrotStatus := erasure_coding.SelectBitrotProtection(vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)))
+		if bitrotStatus == erasure_coding.BitrotInvalid {
+			recordEcRebuild("failure", time.Since(start))
+			return nil, fmt.Errorf("bitrot sidecar of ec volume %d is malformed/unverifiable; refusing to rebuild (pass unsafeIgnoreSidecar to override)", req.VolumeId)
+		}
 		if bitrotStatus == erasure_coding.BitrotOn && prot.Generation == 0 {
 			restoredSidecar = erasure_coding.BitrotSidecarPath(dataBaseFileName, 0)
 			if err := erasure_coding.SaveBitrotSidecar(restoredSidecar, prot); err != nil {
