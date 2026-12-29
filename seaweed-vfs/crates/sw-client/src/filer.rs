@@ -347,6 +347,9 @@ impl From<GetFilerConfigurationResponse> for FilerConfig {
 /// `IF_EXTENDED_EXISTS` and `IF_EXTENDED_NOT_EXISTS`.
 const CAPABILITY_INODE_CONDITION: &str = "inode-condition";
 
+/// What the filers put before a path to find the filer its writes go to.
+const WRITE_ROUTE_KEY_PREFIX: &str = "s3.object.write:";
+
 /// Refuse a filer that does not know the conditions our writes carry: it would
 /// refuse every one of them.
 pub fn enforce_inode_condition(config: &FilerConfig) -> Result<()> {
@@ -1269,8 +1272,11 @@ fn patch_request(
         }
         None => mutation.delete_extended.push(key.to_string()),
     }
+    let path = format!("{}/{name}", directory.trim_end_matches('/'));
     ObjectTransactionRequest {
-        lock_key: format!("{}/{name}", directory.trim_end_matches('/')),
+        // The filer that serializes the other writes of this path applies it.
+        route_key: format!("{WRITE_ROUTE_KEY_PREFIX}{path}"),
+        lock_key: path,
         condition: same_inode(expected_inode),
         signatures: vec![signature],
         mutations: vec![mutation],
@@ -1527,6 +1533,7 @@ mod tests {
         // An entry stored without a number can only be asked to be there.
         let req = patch_request("/d", "f", 5, 0, "k", None, Some(XattrMust::Exist));
         assert_eq!(req.lock_key, "/d/f");
+        assert_eq!(req.route_key, "s3.object.write:/d/f");
         assert_eq!(
             kind(&req.condition),
             Some((Kind::IfExists, 0, String::new()))
