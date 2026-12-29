@@ -607,7 +607,7 @@ impl VolumeGrpcService {
         // scrub_ec_volume the INDEX, LOCAL and CHECKSUM arms snapshot a plan and
         // scan with the guard released; FULL/READS releases it across the index
         // walk but still re-takes it per needle, in
-        // store_ec::scrub_snapshot. The same treatment here needs
+        // store_ec::scrub_snapshot_under_lock. The same treatment here needs
         // Volume to expose an equivalent plan and is left as a follow-up.
         for vid in &vids {
             // Re-resolve under a fresh guard each iteration; the volume set can
