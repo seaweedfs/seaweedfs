@@ -75,7 +75,7 @@ func (c *cluster) own(bucket string, n *filerNode) {
 }
 
 func (c *cluster) shell(command string, flags ...string) string {
-	cmd := exec.Command(c.weed, append([]string{"shell", "-master=" + c.master}, flags...)...)
+	cmd := exec.CommandContext(c.t.Context(), c.weed, append([]string{"shell", "-master=" + c.master}, flags...)...)
 	cmd.Dir, cmd.Stdin = c.dir, strings.NewReader(command+"\n")
 	out, _ := cmd.CombinedOutput() // has the error of the command as well
 	return string(out)
