@@ -5379,8 +5379,28 @@ async fn delete_manifest_chunks(
     Ok(Some(manifest.size as i64))
 }
 
+/// The delete goes on when the client disconnects, as in Go: a replica must not
+/// keep what is gone here.
 pub async fn delete_handler(
     State(state): State<Arc<VolumeServerState>>,
+    request: Request<Body>,
+) -> Response {
+    let delete = delete_needle_and_replicas(state, request);
+    let task = match super::request_id::current_request_id() {
+        Some(id) => tokio::spawn(super::request_id::scope_request_id(id, delete)),
+        None => tokio::spawn(delete),
+    };
+    task.await.unwrap_or_else(|e| {
+        write_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Deletion Failed: {}", e),
+            None,
+        )
+    })
+}
+
+async fn delete_needle_and_replicas(
+    state: Arc<VolumeServerState>,
     request: Request<Body>,
 ) -> Response {
     let raw_path = request.uri().path().to_string();
@@ -14825,6 +14845,60 @@ pub(crate) mod tests {
 
         assert_eq!(send_delete(&state, &path).await, StatusCode::NOT_FOUND);
         assert!(!live(&peer_volume));
+        peer_server.abort();
+    }
+
+    /// The handler of a client that disconnects is dropped. The delete reaches
+    /// both copies all the same.
+    #[tokio::test]
+    async fn test_delete_goes_on_when_its_client_leaves() {
+        use crate::storage::super_block::ReplicaPlacement;
+
+        let id = 0x6e7a_0c50u64;
+        let live = |state: &VolumeServerState| {
+            let store = state.store.read().unwrap();
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            store.read_volume_needle(VolumeId(1), &mut n).is_ok()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+        let path = put_test_needle(&state, id, b"replicated delete");
+        let volume = state.store.read().unwrap().find_volume(VolumeId(1));
+        let two_copies = ReplicaPlacement::from_string("001").unwrap();
+        volume
+            .unwrap()
+            .1
+            .set_replica_placement(two_copies)
+            .unwrap();
+        let peer_tmp = tempfile::TempDir::new().unwrap();
+        let peer = volume_test_state(&peer_tmp);
+        put_test_needle(&peer, id, b"replicated delete");
+        let app = super::super::volume_server::build_admin_router(peer.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri(&path)
+            .body(Body::empty())
+            .unwrap();
+        let mut handler = Box::pin(delete_handler(State(state.clone()), request));
+        assert!(futures::poll!(handler.as_mut()).is_pending());
+        drop(handler);
+
+        let gone = async {
+            while live(&state) || live(&peer) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(10), gone).await;
+        assert!(gone.is_ok(), "{} {}", live(&state), live(&peer));
         peer_server.abort();
     }
 
