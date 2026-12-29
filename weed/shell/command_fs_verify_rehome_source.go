@@ -102,7 +102,7 @@ func (s *liveNeedleSource) readIndexedNeedle(vid needle.VolumeId, c *liveVolumeC
 	if !found {
 		return nil, errNotInRestoreSource
 	}
-	n, err := s.readCopyBlob(vid, c, loc)
+	n, err := s.readCopyBlob(vid, c, key, loc)
 	if err != nil {
 		err = fmt.Errorf("volume %d on %s at %d: %w", vid, c.server, loc.offset.ToActualOffset(), err)
 		if errors.Is(err, needle.ErrorCorrupted) || errors.Is(err, needle.ErrorSizeMismatch) {
@@ -121,28 +121,32 @@ func (s *liveNeedleSource) readIndexedNeedle(vid needle.VolumeId, c *liveVolumeC
 
 // readCopyBlob parses the record like needle.ReadData, including its retry
 // past the 32GB wrap of 4-byte offsets.
-func (s *liveNeedleSource) readCopyBlob(vid needle.VolumeId, c *liveVolumeCopy, loc restoreNeedleLocation) (*needle.Needle, error) {
+func (s *liveNeedleSource) readCopyBlob(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, loc restoreNeedleLocation) (*needle.Needle, error) {
 	var n *needle.Needle
 	err := operation.WithVolumeServerClient(false, c.server, s.grpcDialOption, func(client volume_server_pb.VolumeServerClient) (err error) {
-		_, n, err = readNeedleRecord(client, uint32(vid), loc.offset, loc.size, c.version)
+		_, n, err = readNeedleRecord(context.Background(), client, uint32(vid), key, loc.offset, loc.size, c.version)
 		return err
 	})
 	return n, err
 }
 
 // readNeedleRecord reads a needle's record as it is stored, and the needle that
-// is in it once the checksum was found to match.
-func readNeedleRecord(client volume_server_pb.VolumeServerClient, volumeId uint32, at types.Offset, size types.Size, version needle.Version) ([]byte, *needle.Needle, error) {
+// is in it once the checksum was found to match. Another needle than key of the
+// same size can lie at the offset as well when that has wrapped.
+func readNeedleRecord(ctx context.Context, client volume_server_pb.VolumeServerClient, volumeId uint32, key types.NeedleId, at types.Offset, size types.Size, version needle.Version) ([]byte, *needle.Needle, error) {
 	offset := at.ToActualOffset()
-	record, n, err := readNeedleRecordAt(client, volumeId, offset, size, version)
-	if errors.Is(err, needle.ErrorSizeMismatch) && types.OffsetSize == 4 {
-		record, n, err = readNeedleRecordAt(client, volumeId, offset+int64(types.MaxPossibleVolumeSize), size, version)
+	record, n, err := readNeedleRecordAt(ctx, client, volumeId, offset, size, version)
+	if types.OffsetSize == 4 && (errors.Is(err, needle.ErrorSizeMismatch) || err == nil && n.Id != key) {
+		wrapped, there, wrappedErr := readNeedleRecordAt(ctx, client, volumeId, offset+int64(types.MaxPossibleVolumeSize), size, version)
+		if err != nil || wrappedErr == nil && there.Id == key {
+			return wrapped, there, wrappedErr
+		}
 	}
 	return record, n, err
 }
 
-func readNeedleRecordAt(client volume_server_pb.VolumeServerClient, volumeId uint32, offset int64, size types.Size, version needle.Version) ([]byte, *needle.Needle, error) {
-	resp, err := client.ReadNeedleBlob(context.Background(), &volume_server_pb.ReadNeedleBlobRequest{
+func readNeedleRecordAt(ctx context.Context, client volume_server_pb.VolumeServerClient, volumeId uint32, offset int64, size types.Size, version needle.Version) ([]byte, *needle.Needle, error) {
+	resp, err := client.ReadNeedleBlob(ctx, &volume_server_pb.ReadNeedleBlobRequest{
 		VolumeId: volumeId,
 		Offset:   offset,
 		Size:     int32(size),

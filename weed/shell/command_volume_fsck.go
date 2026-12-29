@@ -75,6 +75,9 @@ type commandVolumeFsck struct {
 	purgedDirs                map[util.FullPath]struct{}
 	// filer chunks -cutoffTimeAgo left out of the missing-chunk check
 	chunksNewerThanCutoff atomic.Int64
+	// uncheckedChunks counts the chunks a restore was to look at and could not:
+	// their volume is not known to the master, for one.
+	uncheckedChunks atomic.Int64
 }
 
 func (c *commandVolumeFsck) Name() string {
@@ -162,7 +165,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.verifyNeedle = fsckCommand.Bool("verifyNeedles", false, "check needles status from volume server")
 	restoreMissing := fsckCommand.Bool("restoreMissingFromReplica", false, "with -findMissingChunksInFiler, find the chunks that one replica lacks and another has; needs no lock without -applyRestore")
 	applyRestore := fsckCommand.Bool("applyRestore", false, "with -restoreMissingFromReplica, copy these chunks to the replicas that lack them")
-	restoreToReadOnly := fsckCommand.Bool("restoreToReadOnly", false, "with -restoreMissingFromReplica -applyRestore, copy to read-only replicas as well: they are writable while the chunks of their volume are copied")
+	restoreToReadOnly := fsckCommand.Bool("restoreToReadOnly", false, "with -restoreMissingFromReplica -applyRestore, copy to read-only replicas as well: they are writable while the chunks of their volume are copied. Should the command be stopped meanwhile, volume.mark -readonly puts the mark back")
 	restoreFromList := fsckCommand.String("restoreFromList", "", "with -restoreMissingFromReplica, a file with a \"<fid> <path>\" per line: check only these chunks, those that the file at the path still references")
 
 	if err = fsckCommand.Parse(args); err != nil {
@@ -190,6 +193,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	// suppress -reallyDeleteFromVolume in this session.
 	c.unresolvedManifestEntries.Store(0)
 	c.chunksNewerThanCutoff.Store(0)
+	c.uncheckedChunks.Store(0)
 	c.pastSpanChunks.Clear()
 	c.purgedDirs = make(map[util.FullPath]struct{})
 
@@ -555,6 +559,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 						continue
 					}
 					fmt.Fprintf(c.writer, "%d,%x%08x %s volume not found\n", i.vid, i.fileKey, i.cookie, i.path)
+					c.uncheckedChunks.Add(1)
 					if purgeAbsent && i.purgePath {
 						fmt.Fprintf(c.writer, "deleting path %s after volume not found\n", i.path)
 						queuePurge(purgeItem{path: i.path, hardLinkId: i.hardLinkId})
