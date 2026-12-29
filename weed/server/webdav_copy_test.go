@@ -239,3 +239,46 @@ func TestWebDavCopySourceSwappedKeepsDestination(t *testing.T) {
 	}
 	assert.Len(t, outcomes, 2, "the swaps must land on both sides of the copy's own look at the source")
 }
+
+// fileTurnedCollectionFiler has the file f become a collection from its
+// swapAt-th lookup on
+type fileTurnedCollectionFiler struct {
+	copyFiler
+	swapAt  int32
+	lookups atomic.Int32
+}
+
+func (f *fileTurnedCollectionFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if (req.Directory == "/buckets/b" && req.Name == "f" || req.Directory == "/buckets/b/f" && req.Name == "") && f.lookups.Add(1) >= f.swapAt {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "f", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}}, nil
+	}
+	return f.copyFiler.LookupDirectoryEntry(ctx, req)
+}
+
+// The X-OC-Mtime of a COPY is for a file: a source that turns into a
+// collection during the request neither applies nor accepts it.
+func TestCopyOCMtimeOnlyForFile(t *testing.T) {
+	outcomes := map[bool]bool{}
+	for swapAt := int32(1); swapAt <= 8; swapAt++ {
+		t.Run(strconv.Itoa(int(swapAt)), func(t *testing.T) {
+			fs, fake := newCopyFS(t)
+			fake.entries["/buckets/b/f"] = &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+			fs.option.Filer = startFakeWebDavFiler(t, &fileTurnedCollectionFiler{copyFiler: copyFiler{fake}, swapAt: swapAt})
+			rec := serveDav(davHandler(fs), "COPY", "/buckets/b/f", map[string]string{
+				"Destination": "http://x/buckets/b/new", "X-OC-Mtime": "1577836800",
+			})
+			collection := false
+			for _, create := range fake.creates {
+				collection = collection || create.Entry.IsDirectory
+			}
+			if collection {
+				assert.NotEqual(t, "accepted", rec.Header().Get("X-OC-Mtime"))
+				for _, create := range fake.creates {
+					assert.NotEqual(t, int64(1577836800), create.Entry.GetAttributes().GetMtime(), create.Entry.Name)
+				}
+			}
+			outcomes[collection] = true
+		})
+	}
+	assert.Len(t, outcomes, 2, "the swaps must land on both sides of the copy's own look at the source")
+}

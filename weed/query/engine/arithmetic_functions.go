@@ -28,6 +28,12 @@ func (e *SQLEngine) EvaluateArithmeticExpression(left, right *schema_pb.Value, o
 		return nil, fmt.Errorf("arithmetic operation requires non-null operands")
 	}
 
+	// Integer operands stay in int64: float64 holds integers exactly only up
+	// to 2^53, so larger values such as nanosecond timestamps would be rounded.
+	if e.isIntegerValue(left) && e.isIntegerValue(right) && operator != OpDiv {
+		return e.evaluateIntegerArithmetic(left, right, operator)
+	}
+
 	// Convert values to numeric types for calculation
 	leftNum, err := e.valueToFloat64(left)
 	if err != nil {
@@ -67,18 +73,50 @@ func (e *SQLEngine) EvaluateArithmeticExpression(left, right *schema_pb.Value, o
 		return nil, resultErr
 	}
 
-	// Convert result back to appropriate schema value type
-	// If both operands were integers and operation doesn't produce decimal, return integer
-	if e.isIntegerValue(left) && e.isIntegerValue(right) &&
-		(operator == OpAdd || operator == OpSub || operator == OpMul || operator == OpMod) {
-		return &schema_pb.Value{
-			Kind: &schema_pb.Value_Int64Value{Int64Value: int64(result)},
-		}, nil
-	}
-
-	// Otherwise return as double/float
+	// Return as double
 	return &schema_pb.Value{
 		Kind: &schema_pb.Value_DoubleValue{DoubleValue: result},
+	}, nil
+}
+
+// evaluateIntegerArithmetic applies +, -, * or % to two integer values,
+// reporting an error instead of wrapping around on int64 overflow.
+func (e *SQLEngine) evaluateIntegerArithmetic(left, right *schema_pb.Value, operator ArithmeticOperator) (*schema_pb.Value, error) {
+	a, err := e.valueToInt64(left)
+	if err != nil {
+		return nil, fmt.Errorf("left operand conversion error: %v", err)
+	}
+	b, err := e.valueToInt64(right)
+	if err != nil {
+		return nil, fmt.Errorf("right operand conversion error: %v", err)
+	}
+
+	var result int64
+	overflow := false
+	switch operator {
+	case OpAdd:
+		result = a + b
+		overflow = (b > 0 && result < a) || (b < 0 && result > a)
+	case OpSub:
+		result = a - b
+		overflow = (b > 0 && result > a) || (b < 0 && result < a)
+	case OpMul:
+		result = a * b
+		overflow = a != 0 && (result/a != b || (a == -1 && b == math.MinInt64))
+	case OpMod:
+		if b == 0 {
+			return nil, fmt.Errorf("modulo by zero")
+		}
+		result = a % b
+	default:
+		return nil, fmt.Errorf("unsupported arithmetic operator: %s", operator)
+	}
+	if overflow {
+		return nil, fmt.Errorf("integer out of range: %d %s %d", a, operator, b)
+	}
+
+	return &schema_pb.Value{
+		Kind: &schema_pb.Value_Int64Value{Int64Value: result},
 	}, nil
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
 )
 
 func openLevelDB3(t *testing.T, dir string) *LevelDB3Store {
@@ -30,86 +31,7 @@ func namedFile(path util.FullPath, size uint64) *filer.Entry {
 
 func TestLevelDB3Conformance(t *testing.T) {
 	store_test.TestFilerStoreConformance(t, openLevelDB3(t, t.TempDir()))
-}
-
-func TestTransactionReadsItsOwnWrites(t *testing.T) {
-	store := openLevelDB3(t, t.TempDir())
-	ctx := context.Background()
-	for _, name := range []string{"b", "d", "f"} {
-		require.NoError(t, store.InsertEntry(ctx, namedFile(util.FullPath("/buckets/x/dir/"+name), 1)))
-	}
-	list := func(ctx context.Context, start string, limit int64) (names []string) {
-		_, err := store.ListDirectoryEntries(ctx, "/buckets/x/dir", start, false, limit, func(e *filer.Entry) (bool, error) {
-			names = append(names, fmt.Sprintf("%s%d", e.Name(), e.FileSize))
-			return true, nil
-		})
-		require.NoError(t, err)
-		return names
-	}
-
-	txCtx, err := store.BeginTransaction(ctx)
-	require.NoError(t, err)
-	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/a", 2)))
-	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/d", 2)))
-	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/g", 2)))
-	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/dir/b"))
-	require.Equal(t, []string{"a2", "d2", "f1", "g2"}, list(txCtx, "", 10))
-	require.Equal(t, []string{"d2", "f1"}, list(txCtx, "a", 2))
-	require.Equal(t, []string{"b1", "d1", "f1"}, list(ctx, "", 10))
-	_, err = store.FindEntry(txCtx, "/buckets/x/dir/b")
-	require.ErrorIs(t, err, filer_pb.ErrNotFound)
-
-	require.NoError(t, store.CommitTransaction(txCtx))
-	require.Equal(t, []string{"a2", "d2", "f1", "g2"}, list(ctx, "", 10))
-
-	txCtx, err = store.BeginTransaction(ctx)
-	require.NoError(t, err)
-	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/z", 3)))
-	require.NoError(t, store.DeleteFolderChildren(txCtx, "/buckets/x/dir"))
-	require.Empty(t, list(txCtx, "", 10))
-	require.NoError(t, store.RollbackTransaction(txCtx))
-	require.Error(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/late", 1)))
-	require.Equal(t, []string{"a2", "d2", "f1", "g2"}, list(ctx, "", 10))
-}
-
-func TestCommitRefusedAfterAnotherWrite(t *testing.T) {
-	store := openLevelDB3(t, t.TempDir())
-	ctx := context.Background()
-	const read, unread, other = util.FullPath("/buckets/x/read"), util.FullPath("/buckets/x/unread"), util.FullPath("/buckets/y/other")
-	require.NoError(t, store.InsertEntry(ctx, namedFile(read, 1)))
-
-	begin := func(paths ...util.FullPath) context.Context {
-		txCtx, err := store.BeginTransaction(ctx)
-		require.NoError(t, err)
-		for _, p := range paths {
-			if _, err = store.FindEntry(txCtx, p); err != nil {
-				require.ErrorIs(t, err, filer_pb.ErrNotFound)
-			}
-			require.NoError(t, store.InsertEntry(txCtx, namedFile(p, 5)))
-		}
-		return txCtx
-	}
-
-	txCtx := begin(read, other)
-	require.NoError(t, store.InsertEntry(ctx, namedFile(read, 2)))
-	require.ErrorIs(t, store.CommitTransaction(txCtx), filer.ErrTransactionConflict)
-	entry, err := store.FindEntry(ctx, read)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), entry.FileSize)
-	_, err = store.FindEntry(ctx, other)
-	require.ErrorIs(t, err, filer_pb.ErrNotFound, "nothing of a refused commit is stored")
-
-	txCtx = begin(other)
-	require.NoError(t, store.InsertEntry(ctx, namedFile(other, 1)))
-	require.ErrorIs(t, store.CommitTransaction(txCtx), filer.ErrTransactionConflict, "a key found missing")
-
-	txCtx = begin()
-	require.NoError(t, store.InsertEntry(txCtx, namedFile(unread, 3)))
-	require.NoError(t, store.InsertEntry(ctx, namedFile(unread, 1)))
-	require.NoError(t, store.CommitTransaction(txCtx), "a key written without a read")
-
-	txCtx = begin(read, other)
-	require.NoError(t, store.CommitTransaction(txCtx))
+	store_test.TestFilerStoreTransactions(t, openLevelDB3(t, t.TempDir()))
 }
 
 func newLinkingFiler(t *testing.T, store filer.FilerStore) *filer.Filer {
@@ -140,13 +62,19 @@ func TestLinkRecordsLiveInTheBucket(t *testing.T) {
 	record, err := f.Store.KvGet(ctx, id)
 	require.NoError(t, err, "a mount asks by the id alone")
 	require.NotEmpty(t, record)
-	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId())
+	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId(), false)
 	require.NoError(t, err)
 	require.True(t, unknown, "a restored name brings its record along")
 	for path, want := range map[util.FullPath]bool{"/buckets/x/c": true, "/buckets/y/c": false, "/c": false} {
-		ok, err := f.CanAddLink(ctx, path, id)
+		ok, err := f.CanAddLink(ctx, path, id, false)
 		require.NoError(t, err)
 		require.Equal(t, want, ok, path)
+	}
+	f.FindBucketOwner = func(util.FullPath) (pb.ServerAddress, bool) { return "owner:8888", true }
+	for _, isFirst := range []bool{true, false} {
+		ok, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId(), isFirst)
+		require.NoError(t, err)
+		require.Equal(t, isFirst, ok, "a linked file not found here may be with another owner")
 	}
 
 	store.Shutdown()
@@ -234,7 +162,7 @@ func TestOldLinkRecordsStayInTheDefaultDB(t *testing.T) {
 		require.NoError(t, store.InsertEntry(ctx, linkedName(name, id, 2)))
 	}
 
-	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id)
+	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/z/c", id, 3)))
@@ -272,7 +200,7 @@ func TestLinkRecordsWithAnotherBucketsFolder(t *testing.T) {
 	require.NoError(t, f.Store.InsertEntry(context.Background(), linkedName("/buckets/x/a", id, 1)))
 	_, err := store.dbs[DEFAULT].Get(id, nil)
 	require.NoError(t, err)
-	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id)
+	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 }
@@ -351,7 +279,7 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	require.Equal(t, int32(1), entry.HardLinkCounter)
 
 	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/c", id, 2)))
-	for _, key := range [][]byte{id, filer.LinkNamesKey(id)} {
+	for _, key := range filer.LinkKeys(id) {
 		_, err = store.dbs["x"].Get(key, nil)
 		require.Error(t, err, "%s", key)
 	}
@@ -366,9 +294,8 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	require.Equal(t, int32(1), entry.HardLinkCounter)
 }
 
-// Writes that go to a bucket, elsewhere and to the bucket again are stored in
-// that order: an old name removed after its new one is kept when the new one
-// could not be stored.
+// Writes that go to a bucket, elsewhere and to the bucket again are not stored
+// at all when a db they go to was closed before the commit.
 func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	store := openLevelDB3(t, t.TempDir())
 	ctx := context.Background()
@@ -380,26 +307,10 @@ func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/moved", 1)))
 	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
 	require.NoError(t, store.dbs[DEFAULT].Close())
-	require.Error(t, store.CommitTransaction(txCtx))
+	require.ErrorIs(t, store.CommitTransaction(txCtx), filer.ErrTransactionConflict)
 
 	_, err = store.dbs["x"].Get(genKey("/", "a"), nil)
 	require.NoError(t, err)
 	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
-	require.NoError(t, err)
-}
-
-func TestRunKeepsTheLastValueOfAKey(t *testing.T) {
-	store := openLevelDB3(t, t.TempDir())
-	ctx, err := store.BeginTransaction(context.Background())
-	require.NoError(t, err)
-	for size := range uint64(10) {
-		require.NoError(t, store.InsertEntry(ctx, namedFile("/buckets/x/a", size)))
-	}
-	runs := store.txnOf(ctx).runs
-	require.Len(t, runs, 1)
-	require.Len(t, runs[0].writes, 1)
-	require.NoError(t, store.CommitTransaction(ctx))
-	entry, err := store.FindEntry(context.Background(), "/buckets/x/a")
-	require.NoError(t, err)
-	require.Equal(t, uint64(9), entry.FileSize)
+	require.ErrorIs(t, err, leveldb.ErrNotFound)
 }

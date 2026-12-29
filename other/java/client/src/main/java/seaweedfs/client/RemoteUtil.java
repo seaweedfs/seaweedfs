@@ -18,6 +18,6 @@ public class RemoteUtil {
                 .cacheRemoteObjectToLocalCluster(FilerProto.CacheRemoteObjectToLocalClusterRequest.newBuilder()
                 .setDirectory(dir).setName(name).build());
 
-        return response.getEntry();
+        return FilerClient.afterEntryDeserialization(response.getEntry());
     }
 }

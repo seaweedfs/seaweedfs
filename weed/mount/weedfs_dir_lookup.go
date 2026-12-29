@@ -31,6 +31,9 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 
+	if name == "." || name == ".." {
+		defer func() { code = handleStatus(code) }()
+	}
 	var fullFilePath, dirPath util.FullPath
 	var possibleInode uint64
 	if name == "." || name == ".." {
@@ -61,6 +64,17 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		fullFilePath = dirPath.Child(name)
 		localEntry, version, status = wfs.lookupEntry(ctx, fullFilePath)
 	}
+	var stale util.FullPath
+	if name == "." && (status == fuse.ENOENT || status == fuse.OK && !sameFile(possibleInode, fullFilePath, localEntry)) {
+		// the name the mount remembers can be gone in a rename it did not see
+		if _, retained := wfs.inodeToPath.GetForgottenPath(possibleInode); retained {
+			stale = fullFilePath
+			if fullFilePath, code = wfs.exportedPath(ctx, possibleInode); code != fuse.OK {
+				return code
+			}
+			localEntry, version, status = wfs.lookupEntry(ctx, fullFilePath)
+		}
+	}
 	if status != fuse.OK {
 		if status == fuse.ENOENT && name == "." {
 			return fuse.Status(syscall.ESTALE)
@@ -72,12 +86,13 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		if !sameFile(inode, fullFilePath, localEntry) {
 			return fuse.Status(syscall.ESTALE)
 		}
-		wfs.inodeToPath.RememberForgotten(inode, fullFilePath)
+		wfs.inodeToPath.RememberForgotten(inode, fullFilePath, stale)
 		if !wfs.inodeToPath.LookupHandle(fullFilePath, inode, localEntry.IsDirectory()) {
 			return fuse.Status(syscall.ESTALE)
 		}
 	} else {
 		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true)
+		wfs.indexInode(ctx, fullFilePath, localEntry)
 	}
 
 	fh, open := wfs.fhMap.FindFileHandle(inode)
@@ -133,6 +148,17 @@ func linkIdInode(hardLinkId []byte) uint64 {
 	return util.NormalizeInode(uint64(util.HashStringToLong(string(hardLinkId))))
 }
 
+// handleStatus gives a failure to find a file by its handle the one status that
+// the kernel's NFS server has its clients try again on. It passes any other on
+// as ESTALE, and they give the file up.
+func handleStatus(status fuse.Status) fuse.Status {
+	switch status {
+	case fuse.OK, fuse.ENOENT, fuse.Status(syscall.ESTALE):
+		return status
+	}
+	return fuse.Status(syscall.ETIMEDOUT)
+}
+
 // resolveDotName answers the lookups the kernel sends to decode a file
 // handle: "." on the handle's node id, which it may have forgotten, or which
 // an earlier mount had open, and ".." for a directory's parent. "." keeps the
@@ -142,7 +168,7 @@ func (wfs *WFS) resolveDotName(ctx context.Context, nodeId uint64, name string) 
 	if code != fuse.OK {
 		forgotten, found := wfs.inodeToPath.GetForgottenPath(nodeId)
 		if !found {
-			if forgotten, code = wfs.exportedHandles.GetPath(ctx, nodeId, util.FullPath(wfs.option.FilerMountRootPath)); code != fuse.OK {
+			if forgotten, code = wfs.exportedPath(ctx, nodeId); code != fuse.OK {
 				return "", 0, code
 			}
 		}

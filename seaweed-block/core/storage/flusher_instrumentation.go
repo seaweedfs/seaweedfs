@@ -84,6 +84,7 @@ type flusherInstrumentation struct {
 	cycleStartNanos      atomic.Int64  // the cycle in progress (0: none)
 	cycleExtentBytes     atomic.Uint64 // extent bytes the cycle in progress wrote
 	lastExtentWriteNanos atomic.Int64
+	localWrites          atomic.Pointer[LocalWriteStatus] // the run loop's latest cycle failed (nil: it did not)
 
 	checkpointSuccesses             atomic.Uint64
 	checkpointRefusals              atomic.Uint64

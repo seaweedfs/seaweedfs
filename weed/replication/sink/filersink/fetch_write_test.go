@@ -20,7 +20,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -29,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 func TestMain(m *testing.M) {
@@ -629,7 +632,7 @@ func startSourceFilerWithEntry(t *testing.T, entry *filer_pb.Entry, volumeUrl st
 	return startSourceFilerServer(t, &sourceFilerServer{volumeUrl: volumeUrl, resolvable: resolvable, entry: entry})
 }
 
-func startSourceFilerServer(t *testing.T, impl *sourceFilerServer) *source.FilerSource {
+func startSourceFilerServer(t *testing.T, impl filer_pb.SeaweedFilerServer) *source.FilerSource {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -659,6 +662,11 @@ type recordingFilerServer struct {
 	renames    atomic.Int32
 	lastCreate atomic.Pointer[filer_pb.Entry]
 	lastUpdate atomic.Pointer[filer_pb.Entry]
+	// lastSignatures are the signatures of the last create or update
+	lastSignatures atomic.Pointer[[]int32]
+	lastCondition  atomic.Pointer[filer_pb.WriteCondition]
+	// updateCode, when not OK, is the code UpdateEntry refuses with
+	updateCode atomic.Uint32
 }
 
 func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -671,12 +679,18 @@ func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *fi
 func (s *recordingFilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.creates.Add(1)
 	s.lastCreate.Store(req.Entry)
+	s.lastSignatures.Store(&req.Signatures)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 func (s *recordingFilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.updates.Add(1)
 	s.lastUpdate.Store(req.Entry)
+	s.lastSignatures.Store(&req.Signatures)
+	s.lastCondition.Store(req.Condition)
+	if code := codes.Code(s.updateCode.Load()); code != codes.OK {
+		return nil, status.Error(code, "refused")
+	}
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
@@ -2058,6 +2072,51 @@ func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
 	}
 }
 
+// A create that was superseded already brought the destination the newer
+// version. The update that follows must not copy the same chunk a second time.
+func TestUpdateEntryCopiesAHeldChunkOnce(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,03637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// every read answers with the manifest, so copying a data chunk fails on its size
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer volume.Close()
+
+	first := &filer_pb.FileChunk{FileId: "5,01637037d6", Size: 10}
+	for name, added := range map[string]*filer_pb.FileChunk{
+		"data chunk": {FileId: "5,02637037d6", Offset: 10, Size: 10},
+		"manifest":   {FileId: "6,03637037d6", Offset: 10, Size: 10, IsChunkManifest: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 100}, Chunks: []*filer_pb.FileChunk{first}}
+			after := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 200}, Chunks: []*filer_pb.FileChunk{first, added}}
+			existing := &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: 200}, Chunks: []*filer_pb.FileChunk{
+				{FileId: "7,0c1", SourceFileId: first.FileId, Size: 10},
+				{FileId: "7,0c2", SourceFileId: added.FileId, Offset: 10, Size: 10, IsChunkManifest: added.IsChunkManifest},
+			}}
+			dst, dstAddr := startRecordingFiler(t, existing)
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, after, strings.TrimPrefix(volume.URL, "http://"), "5", "6"),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+				t.Fatalf("UpdateEntry: %v", err)
+			}
+			if updated := dst.lastUpdate.Load(); updated == nil || len(updated.GetChunks()) != 2 {
+				t.Fatalf("the destination must keep its two copies, got %+v", updated.GetChunks())
+			}
+		})
+	}
+}
+
 func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
 	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{
 		{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true},
@@ -2193,6 +2252,35 @@ func TestCompareChunksCopiesChunksOfTruncatedManifest(t *testing.T) {
 	}
 }
 
+// An append can fold a file's chunks into a manifest. The destination drops its
+// flat copies and copies the manifest, which brings the new chunk with it.
+func TestCompareChunksCopiesFoldedChunksWithTheirManifest(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}, {FileId: "5,02637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer server.Close()
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{server.URL + "/" + fileId}, nil
+	}
+
+	before := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}}}
+	after := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0].FileId != "5,01637037d6" {
+		t.Errorf("deleted %v, want the folded chunk", deleted)
+	}
+	if len(added) != 1 || !added[0].IsChunkManifest {
+		t.Errorf("to copy %v, want only the manifest", added)
+	}
+}
+
 // A rename carries whatever version the destination happened to hold. When the
 // preceding content update was skipped — the source had already moved to the
 // new name — the moved entry keeps the old bytes. MoveEntry must reconcile the
@@ -2295,6 +2383,11 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		t.Fatal(err)
 	}
 	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var viaSourceClient atomic.Int32
+	filerSrc.SetHttpClient(&util_http_client.HTTPClient{Client: &http.Client{Transport: sourceRoundTrip(func(r *http.Request) (*http.Response, error) {
+		viaSourceClient.Add(1)
+		return http.DefaultTransport.RoundTrip(r)
+	})}})
 
 	dst, dstAddr := startRecordingFiler(t, existing)
 	fs := &FilerSink{
@@ -2314,6 +2407,9 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	if proxied.Load() == 0 {
 		t.Error("the manifest was not read through the source filer")
 	}
+	if viaSourceClient.Load() != proxied.Load() {
+		t.Errorf("%d of %d manifest reads used the source side's HTTP client", viaSourceClient.Load(), proxied.Load())
+	}
 	_, volumeWaits := fs.missingVolumes.Load("6")
 	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
 	if volumeWaits || needleWaits {
@@ -2324,6 +2420,10 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		t.Fatalf("the destination must keep its copy and take the new attributes, got %+v", updated)
 	}
 }
+
+type sourceRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f sourceRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // An update that replaced the old entry's manifests leaves them to be deleted at
 // the source, so replaying it later finds them gone. The incoming entry is the

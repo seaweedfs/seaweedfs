@@ -341,7 +341,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	fullpath := newEntry.FullPath
 	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
 	defer unlock()
-	defer fs.lockLinkWrite("CreateEntry", req.Entry.HardLinkId)()
+	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "CreateEntry", req.Entry.HardLinkId, fullpath)
+	if err != nil {
+		return &filer_pb.CreateEntryResponse{}, err
+	}
+	defer unlockLink()
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
 	// no listing would show the entry.
@@ -446,7 +450,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
 	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
-		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId); linkErr != nil {
+		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId, req.Entry.HardLinkCounter == 1); linkErr != nil {
 			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, linkErr)
 		} else if !ok {
 			return &filer_pb.CreateEntryResponse{}, status.Errorf(codes.PermissionDenied, "%s: the linked file is not in this bucket", fullpath)
@@ -456,7 +460,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		// Another name for a hard-linked file. Its record keeps the chunks it
 		// has, so of those sent none is folded and none is garbage. A caller
 		// that demands something of the entry it sends has that one stored.
-		ctx = filer.WithAddedLink(ctx)
+		ctx = filer.WithAddedLink(ctx, req.LinkMustExist)
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
 	}
@@ -499,9 +503,12 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		if replaced := resp.MetadataEvent.GetEventNotification().GetOldEntry(); replaced != nil {
 			garbage = fs.filer.KeepHardLinkedChunks(ctx, filer.FromPbEntry(req.Directory, replaced), newEntry, garbage)
 		}
-		fs.filer.DeleteChunksNotRecursive(garbage)
+		fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 	} else {
 		glog.V(3).InfofCtx(ctx, "CreateEntry %s: %v", filepath.Join(req.Directory, req.Entry.Name), createErr)
+		if errors.Is(createErr, filer.ErrFollowsLog) {
+			return nil, createErr // bucketUnary sends it to the new owner
+		}
 		resp.Error = createErr.Error()
 		resp.ErrorCode = filerErrorCode(createErr)
 	}
@@ -804,12 +811,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				current, findErr = nil, filer_pb.ErrNotFound
 			}
 		}
-		// The caller can name a fallback evaluated when the primary is absent —
-		// a suspended-versioning write checks "the null slot if present, else
-		// the latest version" atomically under this lock. condition_alt_key is
-		// the object's .versions directory, and the latest it resolves to is
-		// read from the pointer maintained by the same lock, so a concurrent
-		// version delete cannot move which entry the condition sees.
+		// condition_alt_key is the object's .versions directory, checked when
+		// the primary is absent, or first with condition_prefer_alt. The latest
+		// it resolves to is read from the pointer maintained by the same lock,
+		// so a concurrent version delete cannot move which entry the condition
+		// sees.
 		if req.ConditionAltKey != "" {
 			altEntry, altPath, altErr := fs.latestVersionedConditionEntry(ctx, util.FullPath(req.ConditionAltKey))
 			if req.ConditionPreferAlt {
@@ -821,6 +827,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				case altErr == nil:
 					current, conditionPath, findErr = altEntry, altPath, nil
 				case errors.Is(altErr, filer_pb.ErrNotFound):
+				case errors.Is(altErr, errNoLatestVersionPointer) && findErr == nil && current != nil:
+					// An S3 read takes the null object as the current one here.
 				default:
 					record = false
 					return nil, fmt.Errorf("ObjectTransaction condition %s: %w", conditionPath, altErr)
@@ -892,6 +900,10 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		cleanup, err := fs.applyObjectMutation(ctx, m, req.IsFromOtherCluster, req.Signatures)
 		if cleanup != nil {
 			afterUnlock = append(afterUnlock, cleanup)
+		}
+		if i == 0 && errors.Is(err, filer.ErrFollowsLog) {
+			record = false // the new owner of the bucket can run all of it
+			return nil, err
 		}
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
@@ -1316,14 +1328,17 @@ func (fs *FilerServer) rememberObjectTxn(requestID string, lockPath util.FullPat
 	}
 }
 
+var errNoLatestVersionPointer = errors.New("no latest-version pointer")
+
 // latestVersionedConditionEntry resolves the object a conditional write should
 // be checked against inside a .versions directory: the entry the latest-version
 // pointer names, or nothing when the pointer names a delete marker — a
 // tombstone is not a current version. A suspended-versioning write clears the
 // pointer and stamps null-version-is-latest instead, which reports not-found so
-// the regular path's null object decides. Any other missing pointer, or a
-// pointer to a file that is gone, means the metadata cannot answer the
-// question, which reports an error rather than guessing at either branch.
+// the regular path's null object decides. Any other missing pointer
+// (errNoLatestVersionPointer), or a pointer to a file that is gone, means the
+// metadata cannot answer the question, which reports an error rather than
+// guessing at either branch.
 func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versionsDir util.FullPath) (*filer.Entry, util.FullPath, error) {
 	versionsEntry, err := fs.filer.FindEntry(ctx, versionsDir)
 	if err != nil {
@@ -1337,7 +1352,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
 		}
-		return nil, versionsDir, fmt.Errorf("%s has no latest-version pointer", versionsDir)
+		return nil, versionsDir, fmt.Errorf("%s: %w", versionsDir, errNoLatestVersionPointer)
 	}
 	latestPath := util.NewFullPath(string(versionsDir), latestName)
 	entry, err := fs.filer.FindEntry(ctx, latestPath)
@@ -1375,7 +1390,7 @@ func (fs *FilerServer) ObjectTransactionBatch(ctx context.Context, req *filer_pb
 			resp.Responses = append(resp.Responses, &filer_pb.ObjectTransactionResponse{Error: "nil transaction"})
 			continue
 		}
-		one, err := fs.ObjectTransaction(ctx, txn)
+		one, err := callAtBucketOwner(fs, ctx, "ObjectTransaction", txn, fs.ObjectTransaction)
 		if err != nil {
 			// A transport-level error on one transaction is surfaced as that
 			// transaction's error; the batch RPC itself still succeeds.
@@ -1500,6 +1515,9 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 	}
 	if m.TouchMtime {
 		newEntry.Attr.Mtime = time.Now()
+	}
+	if m.WormEnforcedAtTsNs != 0 {
+		newEntry.WORMEnforcedAtTsNs = m.WormEnforcedAtTsNs
 	}
 	return newEntry
 }
@@ -1822,7 +1840,11 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	lockPath := util.FullPath(fullpath)
 	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
 	defer unlock()
-	defer fs.lockLinkWrite("UpdateEntry", req.Entry.HardLinkId)()
+	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "UpdateEntry", req.Entry.HardLinkId, lockPath)
+	if err != nil {
+		return &filer_pb.UpdateEntryResponse{}, err
+	}
+	defer unlockLink()
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.
@@ -1891,6 +1913,14 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeHardLinkWrite(ctx, entry, req.Entry); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	// filer.sync makes a file another name of a linked one, a mount only gives a file its first link
+	if link := req.Entry.HardLinkId; len(link) > 0 && req.IsFromOtherCluster && req.Entry.HardLinkCounter > 1 && !bytes.Equal(link, entry.HardLinkId) {
+		if ok, linkErr := fs.filer.CanAddLink(ctx, lockPath, link, false); linkErr != nil {
+			return &filer_pb.UpdateEntryResponse{}, fmt.Errorf("UpdateEntry %s: %w", fullpath, linkErr)
+		} else if !ok {
+			return &filer_pb.UpdateEntryResponse{}, status.Errorf(codes.PermissionDenied, "%s: the linked file is not in this bucket", fullpath)
+		}
+	}
 	manifests := fs.newScopeManifestReader()
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
@@ -1955,7 +1985,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// an update that is not the same hard link as entry dropped entry's
 	// link; the file's other names still read entry's chunks
 	garbage = fs.filer.KeepHardLinkedChunks(ctx, entry, newEntry, garbage)
-	fs.filer.DeleteChunksNotRecursive(garbage)
+	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
@@ -2487,7 +2517,7 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
-	} else if len(req.ExpectedExtended) > 0 {
+	} else if len(req.ExpectedExtended) > 0 || req.IsDeleteData && !req.IsRecursive && fs.deletesAtOwner(ctx, fullpath) {
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
 		}
@@ -2570,6 +2600,9 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	resp = &filer_pb.DeleteEntryResponse{}
 	if refusal := lockRefusalStatus(err); refusal != err {
 		return resp, refusal
+	}
+	if errors.Is(err, filer.ErrFollowsLog) {
+		return nil, err
 	}
 	if err != nil && err != filer_pb.ErrNotFound {
 		resp.Error = err.Error()

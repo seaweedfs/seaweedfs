@@ -190,6 +190,13 @@
             <scope>test</scope>
             <type>test-jar</type>
         </dependency>
+        <!-- the contract tests in the jar above call a method that newer versions do not have -->
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <version>3.12.2</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
 </project>

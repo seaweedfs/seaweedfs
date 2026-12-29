@@ -27,6 +27,7 @@ cancellation is `canceled`, not a remote outage.
 |---|---|---|---|
 | `remote_unavailable` | true | 75 | Restore connectivity, then repeat the same operation/request ID. |
 | volume-delete Reserve refused by a live holder, even with a dated horizon | false | 1 | Stop the volume first; a serving holder can keep renewing that horizon. |
+| volume-delete Reserve refused after a clean stop that blockmaster saw (from v1.1.2) | true | 75 | Retry the same `--request-id` after the printed horizon. |
 | volume-delete final lease barrier after reservation committed, with a valid horizon | true | 75 | Retry the same `--request-id` after the printed horizon. |
 | volume-delete `not_admitted`: restart required | false | 1 | Restart the authority to settle uncertain persistence; preserve the request ID when resuming. |
 | volume-delete `not_admitted`: authority records skipped | false | 1 | Recover the skipped authority records before resuming; lease absence is unknown. |

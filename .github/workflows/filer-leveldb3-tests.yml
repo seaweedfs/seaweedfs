@@ -5,14 +5,24 @@ on:
     branches: [ master ]
     paths:
       - 'weed/filer/**'
+      - 'weed/mount/**'
       - 'weed/server/filer_*'
+      - 'weed/server/master_*bucket*'
+      - 'weed/topology/bucket_shards.go'
+      - 'weed/wdclient/**'
+      - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
   pull_request:
     branches: [ master ]
     paths:
       - 'weed/filer/**'
+      - 'weed/mount/**'
       - 'weed/server/filer_*'
+      - 'weed/server/master_*bucket*'
+      - 'weed/topology/bucket_shards.go'
+      - 'weed/wdclient/**'
+      - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
 
@@ -25,9 +35,25 @@ permissions:
 
 jobs:
   filer-leveldb3-integration:
-    name: Filer LevelDB3 Integration Tests
+    name: Filer LevelDB3 Integration Tests (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: owners change
+            tests: -test.run '^Test(Bucket|Cop|Filers|Master|Owner)' -test.skip '(RestartInTurn|StaysDown)$'
+          - name: restarts
+            tests: -test.run '(RestartInTurn|StaysDown)$'
+          - name: operations
+            tests: -test.skip '^Test(Bucket|Cop|Filers|Master|Owner|Mount|NFS|Volumes)'
+          - name: mounts and NFS
+            tests: -test.run '^Test(Mount|NFS)'
+            as: sudo env "PATH=$PATH"
+          - name: volumes move
+            tests: -test.run '^TestVolumes'
+            rust: true
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -38,7 +64,45 @@ jobs:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
 
+    - name: Start an NFS server
+      if: matrix.as
+      run: |
+        sudo mkdir -p /etc/nfs.conf.d
+        printf '[nfsd]\ngrace-time=10\nlease-time=10\n' | sudo tee /etc/nfs.conf.d/test.conf
+        sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/microsoft-prod.list
+        sudo docker/apt-install nfs-kernel-server fuse3
+        sudo systemctl restart nfs-server
+        sudo cat /proc/fs/nfsd/versions
+
+    - name: Install Rust toolchain
+      if: matrix.rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Fingerprint build toolchain
+      if: matrix.rust
+      id: toolchain
+      run: echo "fingerprint=$(getconf GNU_LIBC_VERSION | tr ' ' '-')-rustc-$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+    - name: Cache cargo registry and target
+      if: matrix.rust && runner.environment == 'github-hosted'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          seaweed-volume/target
+        key: rust-4byte-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('seaweed-volume/Cargo.lock', 'seaweed-common/Cargo.lock') }}
+
+    # weed is built without 5BytesOffset below, and volumes move between the two
+    - name: Build Rust volume server
+      if: matrix.rust
+      run: cd seaweed-volume && cargo build --release --no-default-features
+
     - name: Run tests
+      env:
+        RUST_VOLUME_BINARY: ${{ github.workspace }}/seaweed-volume/target/release/weed-volume
       run: |
         go build -o "$RUNNER_TEMP/weed" ./weed
-        WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=10m ./test/filer_leveldb3
+        go test -c -o "$RUNNER_TEMP/filer.test" ./test/filer_leveldb3
+        cd test/filer_leveldb3
+        ${{ matrix.as }} WEED_BINARY="$RUNNER_TEMP/weed" "$RUNNER_TEMP/filer.test" -test.v -test.timeout=25m ${{ matrix.tests }}

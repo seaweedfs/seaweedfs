@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
@@ -32,6 +34,75 @@ func timeOrderedLogs(from, to int64) logReader {
 // noParquet is a partition without compacted parquet, read as the parquet reader does.
 func noParquet(log_buffer.MessagePosition, int64, int64, log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 	return log_buffer.NewMessagePosition(0, -2), false, nil
+}
+
+// A time read returns the rows an offset read does when compacted rows have lost their log file and
+// newer logs exist, each once, the rows still in a log included
+func TestTimeReadKeepsCompactedHistory(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(minutes int) int64 { return base.Add(time.Duration(minutes) * time.Minute).UnixNano() }
+	removeLog := func(name string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		delete(f.entries, topic.PartitionDir(compactionTopic, compactionPartition)+"/"+name)
+	}
+	f.putLogFile(t, base, 0, at(0), at(1))
+	f.putLogFile(t, base.Add(2*time.Minute), 2, at(2))
+	compactSchemaless(t, client)
+	removeLog(topic.LogFileName(base, 0))
+	f.putLogFile(t, base.Add(3*time.Minute), 3, at(3))
+
+	read := GenMergedReadFunc(client, filer.NewFilerChunkLocator(client), compactionTopic, compactionPartition, nil)
+	// rows reads from start to stopTsNs, and no more than most rows
+	rows := func(start log_buffer.MessagePosition, stopTsNs int64, most int) (keys []string, next log_buffer.MessagePosition) {
+		t.Helper()
+		next, _, err := read(start, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+			keys = append(keys, string(entry.Key))
+			return len(keys) == most, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keys, next
+	}
+	all := []string{"k0", "k1", "k2", "k3"}
+	for _, c := range []struct {
+		name     string
+		start    log_buffer.MessagePosition
+		stopTsNs int64
+		want     []string
+	}{
+		{"by offset", log_buffer.NewMessagePositionFromOffset(0), 0, all},
+		{"from the earliest", log_buffer.NewMessagePosition(1, -3), 0, all},
+		{"after the first row's time", log_buffer.NewMessagePosition(at(0), -2), 0, all[1:]},
+		{"up to the second row's time", log_buffer.NewMessagePosition(1, -2), at(1), all[:2]},
+	} {
+		if got, _ := rows(c.start, c.stopTsNs, 100); !slices.Equal(got, c.want) {
+			t.Errorf("%s: read %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	var got []string
+	for next := log_buffer.NewMessagePosition(1, -2); len(got) <= len(all); {
+		keys, position := rows(next, 0, 1)
+		if len(keys) == 0 {
+			break
+		}
+		got, next = append(got, keys...), position
+	}
+	if !slices.Equal(got, all) {
+		t.Errorf("one row at a time, each read from where the last ended: %v, want %v", got, all)
+	}
+
+	// rows of a file without offsets are still read after the logs
+	f.putLegacyLogFile(t, base.Add(time.Hour), 100, at(60))
+	compactSchemaless(t, client)
+	removeLog(base.Add(time.Hour).Format(topic.TIME_FORMAT))
+	if got, _ := rows(log_buffer.NewMessagePosition(1, -2), 0, 100); !slices.Equal(got, append(all, "k100")) {
+		t.Errorf("with a file without offsets: read %v", got)
+	}
 }
 
 // A time read with nothing on disk after its position keeps the position.

@@ -100,7 +100,7 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 			return nil, fmt.Errorf("chunkstore: filer %s TLS: %w", cfg.FilerGRPC, err)
 		}
 	}
-	conn, err := link.DialSeaweedFS(cfg.FilerGRPC, tls,
+	conn, err := link.DialSeaweedFS(cfg.FilerGRPC, tls, link.FilerReconnect(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: dial filer %s: %w", cfg.FilerGRPC, err)

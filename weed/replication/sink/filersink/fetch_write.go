@@ -240,8 +240,9 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 	var resolvedChunks []*filer_pb.FileChunk
 	resolveName := fmt.Sprintf("resolve manifest %s", sourceChunk.GetFileIdString())
 	missingGate := fs.newMissingSourceChunkGate(sourceChunk.GetFileIdString())
+	sourceCtx := util_http.WithHttpClient(ctx, fs.filerSource.HttpClient())
 	err := util.RetryUntil(resolveName, func() error {
-		rc, e := filer.ResolveOneChunkManifestWithFilerJwt(ctx, fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), sourceChunk, nil)
+		rc, e := filer.ResolveOneChunkManifestWithFilerJwt(sourceCtx, fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), sourceChunk, nil)
 		if e != nil {
 			return e
 		}
@@ -761,7 +762,7 @@ func (fs *FilerSink) sourceDroppedChunk(targetPath string, fileId string, replay
 	if !ok {
 		return false
 	}
-	live, err := fs.sourceEntry(sourcePath)
+	live, _, err := fs.sourceFile(sourcePath, replayed)
 	if err != nil || live == nil || committedBefore(live, replayed) {
 		return false
 	}

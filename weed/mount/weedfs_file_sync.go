@@ -268,6 +268,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	cut := overQuotaCutFrom(ctx)
 	isOverQuota := cut == nil && wfs.IsOverQuotaWithUncommitted()
 	if cut == nil && !isOverQuota {
+		defer fh.growth.owe(publication)()
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
 			return writeErrorToFuseStatus(err)
@@ -567,6 +568,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		return err
 	}
 
+	if err := fh.storeInlineContent(); err != nil {
+		return &pageUploadError{err: err}
+	}
+
 	entry := fh.GetEntry()
 	entry.Name = name // this flush may be just after a rename operation
 
@@ -655,8 +660,16 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	// Lookup can observe filer-side uid/gid on the file handle entry and return it
 	// to the kernel, which caches it and then rejects opens by the local user.
 	// Uploads attach chunks without the handle lock, so clone under the entry lock.
+	//
+	// A write that landed after the pages were flushed goes out with the next
+	// flush. The chunks that were there before it are what this one is for.
+	unstored := fh.unstoredRanges()
 	var requestEntry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { requestEntry = proto.Clone(e).(*filer_pb.Entry) })
+	// A write since then went over bytes that read as they were, also where
+	// the file grew before it.
+	from := max(int64(filer.TotalSize(snapshot)), publication.grown.Load())
+	endEntryAt(requestEntry, fh.storedEnd(unstored, requestEntry.Chunks, from))
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
@@ -784,8 +797,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	defer wfs.lookupAnswers.change(util.NewFullPath(request.Directory, request.Entry.Name))()
 	base := fh.baseEntry.Load()
 	guard := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+	var expected *filer_pb.Entry
 	if base != nil {
-		expected := proto.Clone(base).(*filer_pb.Entry)
+		expected = proto.Clone(base).(*filer_pb.Entry)
 		wfs.mapPbIdFromLocalToFiler(expected)
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
@@ -830,6 +844,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// attempt's deadline dropped it: the walk then sends again, or ends
 		// without the verdict.
 		mayStore = mayStore || sends > 1 || sends == 1 && err != nil && !filer_pb.IsFilerVerdict(err)
+		if err == nil && filer.FileSize(request.Entry) > 0 {
+			fh.interruptedCopy = nil // the filer copies into an empty file only
+		}
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
@@ -854,6 +871,14 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		stored, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
 		if stored == nil {
 			return resp, nil, err
+		}
+		if fh.storedInterruptedCopy(expected, stored) {
+			// The program was told that nothing is copied, and what it did then
+			// is in the handle: no peer's change, publish over it.
+			glog.V(0).Infof("content flush %s/%s: the filer stored a copy that a signal had ended; publishing over it", request.Directory, request.Entry.Name)
+			publication.refused = false
+			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+			continue
 		}
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A

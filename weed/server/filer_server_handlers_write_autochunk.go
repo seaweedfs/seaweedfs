@@ -254,7 +254,7 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 		return false, nil
 	}
 
-	entry, err := fs.filer.FindEntry(ctx, util.FullPath(fullPath))
+	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(fullPath))
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return false, nil
@@ -511,6 +511,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			newChunks = append(append([]*filer_pb.FileChunk(nil), entry.GetChunks()...), fileChunks...)
 		}
+		// the new chunks are on volumes with this TTL, so the file gets it too
+		if entry.TtlSec == 0 && len(fileChunks) > 0 {
+			entry.ApplyStorageTtl(so.TtlSeconds)
+		}
 
 	} else {
 		if isAppend && !so.SaveInside && content != nil {
@@ -650,6 +654,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 	if !routed {
 		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		if errors.Is(dbErr, filer.ErrFollowsLog) && !isAppend && !isOffsetWrite {
+			// the bucket was handed over during the upload
+			routed = true
+			dbErr = fs.createEntryAtOwner(context.WithValue(context.WithoutCancel(ctx), servedBucketKey{}, nil), entry, so.MaxFileNameLength)
+		}
 	}
 	if dbErr != nil {
 		replyerr = dbErr

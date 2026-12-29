@@ -238,6 +238,35 @@ func TestRunMovesLetsAMoveIntoANodeWaitForTheMoveLeavingIt(t *testing.T) {
 	}
 }
 
+func TestRunMovesLetsAMoveIntoAMachineWaitForTheMoveLeavingIt(t *testing.T) {
+	moves := []ecbalancer.Move{
+		{VolumeID: 8, ShardID: 0, SourceNode: "10.0.0.9:8080", TargetNode: "10.0.0.3:8080"},
+		{VolumeID: 7, ShardID: 0, SourceNode: "10.0.0.1:8080", TargetNode: "10.0.0.3:8080"},
+		{VolumeID: 7, ShardID: 5, SourceNode: "10.0.0.2:8080", TargetNode: "10.0.0.1:8081"},
+	}
+	boom := errors.New("copy failed")
+	var mu sync.Mutex
+	var seen []string
+	run := func(m ecbalancer.Move) error {
+		mu.Lock()
+		seen = append(seen, fmt.Sprintf("%d.%d", m.VolumeID, m.ShardID))
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		if m.VolumeID == 7 && m.ShardID == 0 {
+			return boom
+		}
+		return nil
+	}
+
+	if err := runMovesSpreadingTargets(2, moves, run); !errors.Is(err, boom) {
+		t.Fatalf("error %v, want %v", err, boom)
+	}
+
+	if slices.Contains(seen, "7.5") {
+		t.Fatalf("moves ran as %v: 7.5 landed on machine 10.0.0.1 though 7.0 never left it", seen)
+	}
+}
+
 func TestRunMovesJoinsTheErrorsOfEveryFailedVolume(t *testing.T) {
 	moves := lockstepMoves(3, 2)
 	first, second := errors.New("volume 100 failed"), errors.New("volume 102 failed")

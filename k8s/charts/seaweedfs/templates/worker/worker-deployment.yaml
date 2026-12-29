@@ -3,6 +3,20 @@
 {{- if and (not .Values.worker.adminServer) (not .Values.admin.enabled) }}
 {{- fail "worker.adminServer must be set if admin.enabled is false within the same release" -}}
 {{- end }}
+{{- if not .Values.worker.metricsPort }}
+{{- $conflicts := list }}
+{{- range $name := list "livenessProbe" "readinessProbe" }}
+  {{- $probe := index $.Values.worker $name }}
+  {{- $handler := ternary "tcpSocket" "httpGet" (empty $probe.httpGet) }}
+  {{- $action := index $probe $handler }}
+  {{- if and $probe.enabled $action (eq (toString $action.port) "metrics") }}
+    {{- $conflicts = append $conflicts (printf "worker.%s.%s.port" $name $handler) }}
+  {{- end }}
+{{- end }}
+{{- if $conflicts }}
+{{- fail (printf "worker.metricsPort is disabled but the following values use 'metrics': %s. Set worker.metricsPort to a positive port (default 9327), disable the affected probes, or point them to a valid port." (join ", " $conflicts)) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -52,7 +52,7 @@ security settings:
 //   - No limit configured → return true (proceed normally)
 //   - Within limit → return true (proceed normally)
 //   - Over limit, a GET without its needle's cookie → 404, return false (see readCookieMatches)
-//   - Over limit + has replicas + readMode not local → proxy to replica, return false (already handled)
+//   - Over limit + a replica answers + readMode not local → proxy to replica, return false (already handled)
 //   - Over limit otherwise → wait with timeout:
 //   - Timeout → send 429 response, return false (already handled)
 //   - Cancelled → send 499 response, return false (already handled)
@@ -84,8 +84,9 @@ func (vs *VolumeServer) checkDownloadLimit(w http.ResponseWriter, r *http.Reques
 
 // tryProxyToReplica attempts to proxy the request to a replica server if the volume has replication.
 // Returns:
-//   - true:  Request was handled (either proxied successfully or failed with error response)
-//   - false: No proxy available (readMode is local, volume has no replicas, or request already proxied)
+//   - true:  Request was handled
+//   - false: No proxy available (readMode is local, volume has no replicas, request already proxied,
+//     or no replica answers): the volume is here, so the request waits for its turn
 func (vs *VolumeServer) tryProxyToReplica(w http.ResponseWriter, r *http.Request) bool {
 	if vs.ReadMode == "local" || r.URL.Query().Get(reqIsProxied) == "true" {
 		return false
@@ -101,8 +102,8 @@ func (vs *VolumeServer) tryProxyToReplica(w http.ResponseWriter, r *http.Request
 
 	volume := vs.store.GetVolume(volumeId)
 	if volume != nil && volume.ReplicaPlacement != nil && volume.ReplicaPlacement.HasReplication() {
-		vs.proxyReqToTargetServer(w, r)
-		return true // handled by proxy
+		answered, _ := vs.forwardRead(w, r, volumeId)
+		return answered
 	}
 	return false // no proxy available
 }

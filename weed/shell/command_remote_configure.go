@@ -333,6 +333,14 @@ func (c *commandRemoteConfigure) listExistingRemoteStorages(commandEnv *CommandE
 }
 
 func (c *commandRemoteConfigure) deleteRemoteStorage(commandEnv *CommandEnv, writer io.Writer, storageName string) error {
+	// the filer's delete succeeds for a file that is not there
+	found, err := filer_pb.Exists(context.Background(), commandEnv, filer.DirectoryEtcRemote, storageName+filer.REMOTE_STORAGE_CONF_SUFFIX, false)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("remote storage %s not found", storageName)
+	}
 
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 

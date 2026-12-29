@@ -3,6 +3,7 @@ package ec_balance
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -55,53 +56,88 @@ func Detection(
 		return nil, false, err
 	}
 
-	topo, nodeCount, volumeRatio := buildBalancerTopology(topoInfo, ecConfig, allowedCollections)
-	if nodeCount < ecConfig.MinServerCount {
-		glog.V(1).Infof("EC balance: only %d servers, need at least %d", nodeCount, ecConfig.MinServerCount)
-		return nil, false, nil
-	}
-
 	replicaPlacement := resolveReplicaPlacement(ecConfig, clusterInfo)
 
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
+	// Each disk type is balanced on its own, so a shard stays on the type it is
+	// on.
+	var perType [][]ecbalancer.Move
+	moveDiskType := make(map[ecbalancer.Move]string)
+	globalCap := globalMaxMovesPerRack(ecConfig, maxResults)
+	globalMoves := make(map[string]int) // rack -> global moves of the run
+	for _, diskType := range diskTypesToBalance(topoInfo, ecConfig.DiskType) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+
+		typeConfig := *ecConfig
+		typeConfig.DiskType = diskType
+		topo, nodeCount, volumeRatio := buildBalancerTopology(topoInfo, &typeConfig, allowedCollections)
+		if nodeCount < ecConfig.MinServerCount {
+			glog.V(1).Infof("EC balance: only %d %s servers, need at least %d", nodeCount, diskType, ecConfig.MinServerCount)
+			continue
+		}
+
+		typeMoves := ecbalancer.Plan(topo, ecbalancer.Options{
+			// "hdd" -> "" (HardDriveType), matching the topology's disk keys.
+			DiskType:           storagetypes.ToDiskType(diskType).String(),
+			ImbalanceThreshold: ecConfig.ImbalanceThreshold,
+			ReplicaPlacement:   replicaPlacement,
+			Ratio: func(collection string) (int, int) {
+				return resolveECRatio(clusterInfo, collection)
+			},
+			// Prefer each volume's own heartbeat-reported ratio over the collection
+			// default so a mixed-ratio collection is spread per volume; 0 defers to
+			// resolveECRatio (and is the always-0 OSS case).
+			VolumeRatio: volumeRatio,
+			// Move incrementally across detection cycles rather than draining a rack
+			// in one batch; the scheduler re-evaluates each cycle.
+			GlobalMaxMovesPerRack: globalCap,
+			// Balance heterogeneous-capacity racks by fractional fullness.
+			GlobalUtilizationBased: true,
+			RackTotalCapRaised: func(collection string, vid uint32, rackCap, evenCap int) {
+				glog.Warningf("EC volume %d (collection %q): rack-total-cap raised to %d shards per rack, above the even %d: the racks lack room for an even spread", vid, collection, rackCap, evenCap)
+			},
+		})
+		var kept []ecbalancer.Move
+		for _, m := range typeMoves {
+			// The cap holds for the run, not for each disk type. A global move
+			// stays in its rack and ends the plan, so a rack's surplus can wait
+			// for the next run.
+			if m.Phase == "global" {
+				if globalMoves[m.SourceRack] >= globalCap {
+					continue
+				}
+				globalMoves[m.SourceRack]++
+			}
+			moveDiskType[m] = diskType
+			kept = append(kept, m)
+		}
+		// The global phase is capped per rack while the per-volume phases are not,
+		// so order it ahead of the within-rack moves: otherwise a long within-rack
+		// backlog pushes every global move past the detection cap, and a server that
+		// holds far more shards than its peers never drains.
+		if len(kept) > 0 {
+			sortMovesByPhase(kept)
+			perType = append(perType, kept)
 		}
 	}
-
-	// Canonical disk type for placement/execution: "hdd" -> "" (HardDriveType),
-	// matching the topology's disk keys and the volume server's move RPCs.
-	normalizedDiskType := storagetypes.ToDiskType(ecConfig.DiskType).String()
-
-	moves := ecbalancer.Plan(topo, ecbalancer.Options{
-		DiskType:           normalizedDiskType,
-		ImbalanceThreshold: ecConfig.ImbalanceThreshold,
-		ReplicaPlacement:   replicaPlacement,
-		Ratio: func(collection string) (int, int) {
-			return resolveECRatio(clusterInfo, collection)
-		},
-		// Prefer each volume's own heartbeat-reported ratio over the collection
-		// default so a mixed-ratio collection is spread per volume; 0 defers to
-		// resolveECRatio (and is the always-0 OSS case).
-		VolumeRatio: volumeRatio,
-		// Move incrementally across detection cycles rather than draining a rack
-		// in one batch; the scheduler re-evaluates each cycle.
-		GlobalMaxMovesPerRack: globalMaxMovesPerRack(ecConfig, maxResults),
-		// Balance heterogeneous-capacity racks by fractional fullness.
-		GlobalUtilizationBased: true,
-		RackTotalCapRaised: func(collection string, vid uint32, rackCap, evenCap int) {
-			glog.Warningf("EC volume %d (collection %q): rack-total-cap raised to %d shards per rack, above the even %d: the racks lack room for an even spread", vid, collection, rackCap, evenCap)
-		},
-	})
+	// The disk types take turns, so the backlog of one does not fill a capped run.
+	var moves []ecbalancer.Move
+	for i := 0; len(perType) > 0; i++ {
+		remaining := perType[:0]
+		for _, typeMoves := range perType {
+			moves = append(moves, typeMoves[i])
+			if i+1 < len(typeMoves) {
+				remaining = append(remaining, typeMoves)
+			}
+		}
+		perType = remaining
+	}
 	if len(moves) == 0 {
 		return nil, false, nil
 	}
-
-	// The global phase is capped per rack while the per-volume phases are not,
-	// so order it ahead of the within-rack moves: otherwise a long within-rack
-	// backlog pushes every global move past the detection cap, and a server that
-	// holds far more shards than its peers never drains.
-	sortMovesByPhase(moves)
 
 	hasMore := false
 	if maxResults > 0 && len(moves) > maxResults {
@@ -109,9 +145,17 @@ func Detection(
 		hasMore = true
 	}
 
+	// The task dials these, and a node id is not an address when the volume
+	// server runs with -id.
+	addresses := make(map[string]string)
+	for nodeID, node := range clusterInfo.ActiveTopology.GetAllNodes() {
+		addresses[nodeID] = string(pb.NewServerAddressFromDataNode(node))
+	}
+
 	now := time.Now()
 	results := make([]*types.TaskDetectionResult, 0, len(moves))
 	for i, m := range moves {
+		m.KeepNode = addresses[m.KeepNode]
 		taskID := fmt.Sprintf("ec_balance_%d_%d_%d_%d", m.VolumeID, m.ShardID, now.UnixNano(), i)
 		results = append(results, &types.TaskDetectionResult{
 			TaskID:     taskID,
@@ -128,20 +172,20 @@ func Detection(
 				VolumeId:   m.VolumeID,
 				Collection: m.Collection,
 				Sources: []*worker_pb.TaskSource{{
-					Node:     m.SourceNode,
+					Node:     addresses[m.SourceNode],
 					DiskId:   m.SourceDisk,
 					Rack:     m.SourceRack,
 					ShardIds: []uint32{uint32(m.ShardID)},
 				}},
 				Targets: []*worker_pb.TaskTarget{{
-					Node:     m.TargetNode,
+					Node:     addresses[m.TargetNode],
 					DiskId:   m.TargetDisk,
 					Rack:     m.TargetRack,
 					ShardIds: []uint32{uint32(m.ShardID)},
 				}},
 				TaskParams: &worker_pb.TaskParams_EcBalanceParams{
 					EcBalanceParams: &worker_pb.EcBalanceTaskParams{
-						DiskType:        normalizedDiskType,
+						DiskType:        moveDiskType[m],
 						DedupKeepNode:   m.KeepNode,
 						TimeoutSeconds:  600,
 						IoBytePerSecond: ecConfig.IoBytePerSecond,
@@ -153,6 +197,27 @@ func Detection(
 
 	glog.V(1).Infof("EC balance detection: %d moves proposed", len(results))
 	return results, hasMore, nil
+}
+
+// diskTypesToBalance is the configured disk type, or else every disk type that
+// holds EC shards.
+func diskTypesToBalance(topoInfo *master_pb.TopologyInfo, configured string) []string {
+	if configured != "" {
+		return []string{storagetypes.ToDiskType(configured).ReadableString()}
+	}
+	found := make(map[string]bool)
+	for _, dc := range topoInfo.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, dn := range rack.GetDataNodeInfos() {
+				for diskType, diskInfo := range dn.GetDiskInfos() {
+					if len(diskInfo.GetEcShardInfos()) > 0 {
+						found[storagetypes.ToDiskType(diskType).ReadableString()] = true
+					}
+				}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
 }
 
 // buildBalancerTopology builds an ecbalancer.Topology from the master topology,
@@ -173,6 +238,7 @@ func buildBalancerTopology(topoInfo *master_pb.TopologyInfo, config *Config, all
 	volRatios := make(map[volRatioKey][2]int)
 	emptyIndex := emptyIndexEcVolumes(topoInfo)
 	plainVolumes := plainReplicaVolumes(topoInfo)
+	splitVolumes := multiDiskTypeEcVolumes(topoInfo)
 
 	// Normalize the disk-type filter: "hdd" (and the default "") map to the
 	// HardDriveType, which the topology reports under the empty-string key. Keep a
@@ -297,7 +363,7 @@ func buildBalancerTopology(topoInfo *master_pb.TopologyInfo, config *Config, all
 						}
 						node.AddShards(eci.Id, eci.Collection, eci.DiskId, erasure_coding.ShardBits(eci.EcIndexBits))
 						node.SetEncodeTs(eci.Id, eci.Collection, eci.DiskId, eci.EncodeTsNs)
-						if plainVolumes[ecVolumeKey{eci.Collection, eci.Id}] {
+						if k := (ecVolumeKey{eci.Collection, eci.Id}); plainVolumes[k] || splitVolumes[k] {
 							node.Freeze(eci.Id, eci.Collection)
 						}
 						if d, p := ecbalancer.VolumeShardRatio(eci); d > 0 || p > 0 {
@@ -370,6 +436,31 @@ func plainReplicaVolumes(topoInfo *master_pb.TopologyInfo) map[ecVolumeKey]bool 
 		}
 	}
 	return plain
+}
+
+// multiDiskTypeEcVolumes are the EC volumes with shards on more than one disk
+// type. A plan for one type does not see the copies on another, and a shard
+// delete removes every copy on a server, so these volumes are left as they are.
+func multiDiskTypeEcVolumes(topoInfo *master_pb.TopologyInfo) map[ecVolumeKey]bool {
+	seenOn := make(map[ecVolumeKey]storagetypes.DiskType)
+	multi := make(map[ecVolumeKey]bool)
+	for _, dc := range topoInfo.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, dn := range rack.GetDataNodeInfos() {
+				for name, diskInfo := range dn.GetDiskInfos() {
+					diskType := storagetypes.ToDiskType(name)
+					for _, eci := range diskInfo.GetEcShardInfos() {
+						k := ecVolumeKey{eci.Collection, eci.Id}
+						if other, ok := seenOn[k]; ok && other != diskType {
+							multi[k] = true
+						}
+						seenOn[k] = diskType
+					}
+				}
+			}
+		}
+	}
+	return multi
 }
 
 // resolveECRatio returns the (dataShards, parityShards) for a collection from the

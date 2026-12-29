@@ -111,6 +111,7 @@ func (c *commandRemoteMount) Do(args []string, commandEnv *CommandEnv, writer io
 	if strategy != MetadataCacheLazy && strategy != MetadataCacheEager {
 		return fmt.Errorf("metadataStrategy must be %s or %s, got %q", MetadataCacheLazy, MetadataCacheEager, *metadataStrategy)
 	}
+	remoteStorageLocation.LazyMetadata = strategy == MetadataCacheLazy
 
 	if err = ensureMountDirectory(commandEnv, *dir, *nonEmpty, remoteConf); err != nil {
 		return fmt.Errorf("mount setup: %w", err)

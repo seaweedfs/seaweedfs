@@ -16,9 +16,10 @@ const (
 	VolumeStateFull   VolumeState = "FULL"
 )
 
-// FilterMetricsByVolumeState filters volume metrics by state.
-// "ACTIVE" keeps volumes with FullnessRatio < 1.01 (writable, below size limit).
-// "FULL" keeps volumes with FullnessRatio >= 1.01 (read-only, above size limit).
+// FilterMetricsByVolumeState filters volume metrics by state, as shell
+// volume.balance -volumeBy does.
+// "ACTIVE" keeps volumes below 1/1.01 of the size limit: FullnessRatio*1.01 < 1.
+// "FULL" keeps the others: FullnessRatio*1.01 >= 1.
 // "ALL" or any other value returns all metrics unfiltered.
 func FilterMetricsByVolumeState(metrics []*workertypes.VolumeHealthMetrics, state VolumeState) []*workertypes.VolumeHealthMetrics {
 	const fullnessThreshold = 1.01
@@ -27,11 +28,11 @@ func FilterMetricsByVolumeState(metrics []*workertypes.VolumeHealthMetrics, stat
 	switch state {
 	case VolumeStateActive:
 		predicate = func(m *workertypes.VolumeHealthMetrics) bool {
-			return m.FullnessRatio < fullnessThreshold
+			return m.FullnessRatio*fullnessThreshold < 1
 		}
 	case VolumeStateFull:
 		predicate = func(m *workertypes.VolumeHealthMetrics) bool {
-			return m.FullnessRatio >= fullnessThreshold
+			return m.FullnessRatio*fullnessThreshold >= 1
 		}
 	default:
 		return metrics

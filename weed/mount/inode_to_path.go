@@ -15,7 +15,7 @@ const nfsExportForgottenInodes = 1 << 16
 
 type InodeToPath struct {
 	sync.RWMutex
-	nextInodeId     uint64
+	inodes          util.InodeRun
 	forgotten       *lru.Cache[uint64, util.FullPath]
 	forgottenInodes map[util.FullPath]uint64
 	cacheMetaTtlSec time.Duration
@@ -42,6 +42,7 @@ type InodeToPath struct {
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
 	lostNamesSwept time.Time
+	lostNamesKept  bool // see KeepLostNames
 }
 
 // lostNameWait is how long a request the kernel resolved by a name before it
@@ -232,11 +233,12 @@ func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath, fileIn
 }
 
 // RememberForgotten retains path as that of a forgotten inode, one an earlier
-// mount handed out, unless the table already knows the inode or the path.
-func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
+// mount handed out, unless the table already knows the inode or the path. An
+// inode still retained at stale, a name it was renamed away from, moves to path.
+func (i *InodeToPath) RememberForgotten(inode uint64, path, stale util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
-	if i.forgotten == nil || i.forgotten.Contains(inode) {
+	if i.forgotten == nil {
 		return
 	}
 	if _, live := i.inode2path[inode]; live {
@@ -244,6 +246,17 @@ func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
 	}
 	if _, taken := i.forgottenInodes[path]; taken {
 		return
+	}
+	if _, held := i.path2inode[path]; held {
+		return
+	}
+	if retained, found := i.forgotten.Peek(inode); found {
+		if retained != stale {
+			return
+		}
+		if i.forgottenInodes[stale] == inode {
+			delete(i.forgottenInodes, stale)
+		}
 	}
 	i.forgotten.Add(inode, path)
 	i.forgottenInodes[path] = inode
@@ -401,22 +414,17 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-// AllocateInode picks the inode number of a file about to be created at path.
-// It is stored with the file, and mounts tell files apart by it, so createdNs
-// is the time in nanoseconds: a number that came from the second would be given
-// again to a file created at the path within that second, on another mount or
-// once this one no longer holds the first.
-func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
-	if path == "/" {
-		return 1
+// AllocateInode picks the inode number of a file about to be created. It is
+// stored with the file, and mounts tell files apart by it.
+func (i *InodeToPath) AllocateInode() uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	for {
+		inode := i.inodes.Next()
+		if _, found := i.inode2path[inode]; !found {
+			return inode
+		}
 	}
-	i.Lock()
-	defer i.Unlock()
-	inode := path.AsInode(createdNs)
-	for _, found := i.inode2path[inode]; found; inode++ {
-		_, found = i.inode2path[inode+1]
-	}
-	return inode
 }
 
 func (i *InodeToPath) GetInode(path util.FullPath) (uint64, bool) {
@@ -845,9 +853,8 @@ func (i *InodeToPath) LoseName(inodes ...uint64) {
 // loseName requires the table lock.
 func (i *InodeToPath) loseName(inodes ...uint64) {
 	now := time.Now()
-	if now.Sub(i.lostNamesSwept) > lostNameWait {
-		maps.DeleteFunc(i.lostNames, func(_ uint64, lost lostName) bool { return now.Sub(lost.at) > lostNameWait })
-		i.lostNamesSwept = now
+	if !i.lostNamesKept && now.Sub(i.lostNamesSwept) > lostNameWait {
+		i.sweepLostNames(now)
 	}
 	for _, inode := range inodes {
 		lost, found := i.lostNames[inode]
@@ -857,6 +864,28 @@ func (i *InodeToPath) loseName(inodes ...uint64) {
 		// a thread already told is not told again
 		i.lostNames[inode] = lostName{now, lost.refused}
 	}
+}
+
+// sweepLostNames requires the table lock.
+func (i *InodeToPath) sweepLostNames(now time.Time) {
+	maps.DeleteFunc(i.lostNames, func(_ uint64, lost lostName) bool { return now.Sub(lost.at) > lostNameWait })
+	i.lostNamesSwept = now
+}
+
+// KeepLostNames has the notes wait while a handover serves no request. What
+// matters no more is dropped before, and lostNameWait begins anew afterwards.
+func (i *InodeToPath) KeepLostNames(keep bool) {
+	i.Lock()
+	defer i.Unlock()
+	now := time.Now()
+	if keep {
+		i.sweepLostNames(now)
+	} else {
+		for inode, lost := range i.lostNames {
+			i.lostNames[inode] = lostName{now, lost.refused}
+		}
+	}
+	i.lostNamesKept = keep
 }
 
 // KeepName takes the note off the inode that has path.

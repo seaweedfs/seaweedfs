@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
@@ -155,19 +156,11 @@ func (h *FastMockHandler) CreateTopicWithSchemas(name string, partitions int32, 
 	return fmt.Errorf("not implemented")
 }
 
-func (h *FastMockHandler) DeleteTopic(name string) error {
-	return fmt.Errorf("not implemented")
-}
-
 func (h *FastMockHandler) GetTopicInfo(name string) (*integration.KafkaTopicInfo, bool) {
 	return nil, false
 }
 
-func (h *FastMockHandler) ProduceRecord(ctx context.Context, topicName string, partitionID int32, key, value []byte) (int64, error) {
-	return 0, fmt.Errorf("not implemented")
-}
-
-func (h *FastMockHandler) ProduceRecordValue(ctx context.Context, topicName string, partitionID int32, key []byte, recordValueBytes []byte) (int64, error) {
+func (h *FastMockHandler) ProduceRecords(ctx context.Context, topicName string, partitionID int32, records []*mq_pb.DataMessage) (int64, error) {
 	return 0, fmt.Errorf("not implemented")
 }
 
@@ -230,19 +223,11 @@ func (h *BlockingMockHandler) CreateTopicWithSchemas(name string, partitions int
 	return fmt.Errorf("not implemented")
 }
 
-func (h *BlockingMockHandler) DeleteTopic(name string) error {
-	return fmt.Errorf("not implemented")
-}
-
 func (h *BlockingMockHandler) GetTopicInfo(name string) (*integration.KafkaTopicInfo, bool) {
 	return nil, false
 }
 
-func (h *BlockingMockHandler) ProduceRecord(ctx context.Context, topicName string, partitionID int32, key, value []byte) (int64, error) {
-	return 0, fmt.Errorf("not implemented")
-}
-
-func (h *BlockingMockHandler) ProduceRecordValue(ctx context.Context, topicName string, partitionID int32, key []byte, recordValueBytes []byte) (int64, error) {
+func (h *BlockingMockHandler) ProduceRecords(ctx context.Context, topicName string, partitionID int32, records []*mq_pb.DataMessage) (int64, error) {
 	return 0, fmt.Errorf("not implemented")
 }
 
@@ -320,19 +305,11 @@ func (h *TimeoutAwareMockHandler) CreateTopicWithSchemas(name string, partitions
 	return fmt.Errorf("not implemented")
 }
 
-func (h *TimeoutAwareMockHandler) DeleteTopic(name string) error {
-	return fmt.Errorf("not implemented")
-}
-
 func (h *TimeoutAwareMockHandler) GetTopicInfo(name string) (*integration.KafkaTopicInfo, bool) {
 	return nil, false
 }
 
-func (h *TimeoutAwareMockHandler) ProduceRecord(ctx context.Context, topicName string, partitionID int32, key, value []byte) (int64, error) {
-	return 0, fmt.Errorf("not implemented")
-}
-
-func (h *TimeoutAwareMockHandler) ProduceRecordValue(ctx context.Context, topicName string, partitionID int32, key []byte, recordValueBytes []byte) (int64, error) {
+func (h *TimeoutAwareMockHandler) ProduceRecords(ctx context.Context, topicName string, partitionID int32, records []*mq_pb.DataMessage) (int64, error) {
 	return 0, fmt.Errorf("not implemented")
 }
 

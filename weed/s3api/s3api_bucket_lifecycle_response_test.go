@@ -175,6 +175,7 @@ func TestValidateLifecycleRules(t *testing.T) {
 		{"empty rule prefix beside a filter prefix", filtered(`<Prefix/><Filter><Prefix>logs/</Prefix></Filter>`), s3err.ErrNone},
 		{"rule prefix beside a filter prefix", filtered(`<Prefix>logs/a/</Prefix><Filter><Prefix>a/</Prefix></Filter>`), s3err.ErrMalformedXML},
 		{"rule prefix beside a tag filter", filtered(`<Prefix>logs/</Prefix><Filter>` + tagA + `</Filter>`), s3err.ErrMalformedXML},
+		{"rule prefix beside a lower bound of 0", filtered(`<Prefix>logs/</Prefix><Filter><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></Filter>`), s3err.ErrMalformedXML},
 		{"two prefixes in and", filtered(`<Filter><And><Prefix>logs/</Prefix><Prefix></Prefix></And></Filter>`), s3err.ErrMalformedXML},
 		{"two lower bounds in and", filtered(`<Filter><And><ObjectSizeGreaterThan>9</ObjectSizeGreaterThan><ObjectSizeGreaterThan>1</ObjectSizeGreaterThan></And></Filter>`), s3err.ErrMalformedXML},
 		{"two upper bounds in and", filtered(`<Filter><And><ObjectSizeLessThan>9</ObjectSizeLessThan><ObjectSizeLessThan>99</ObjectSizeLessThan></And></Filter>`), s3err.ErrMalformedXML},
@@ -197,6 +198,8 @@ func TestValidateLifecycleRulesTakesCanonicalFilters(t *testing.T) {
 		"everything":  {Prefix: "logs/", FilterTags: map[string]string{"a": "1", "b": "2"}, FilterSizeGreaterThan: 1, FilterSizeLessThan: 9},
 		"size range":  {FilterSizeGreaterThan: 1, FilterSizeLessThan: 9},
 		"prefix, tag": {Prefix: "logs/", FilterTags: map[string]string{"a": "1"}},
+		"no empties":  {FilterSizeGreaterThanZero: true},
+		"and empties": {Prefix: "logs/", FilterSizeGreaterThanZero: true},
 	} {
 		rule.ID, rule.Status, rule.ExpirationDays = "r", s3lifecycle.StatusEnabled, 1
 		body, err := lifecycle_xml.MarshalCanonical([]*s3lifecycle.Rule{&rule})

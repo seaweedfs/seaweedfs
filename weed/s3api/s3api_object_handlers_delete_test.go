@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -447,7 +450,12 @@ func TestVersionIdConditionalDeleteGuardsOnOwner(t *testing.T) {
 
 func batchDelete(t *testing.T, s3a *S3ApiServer, key, versionId string) DeleteObjectsResponse {
 	t.Helper()
-	body, err := xml.Marshal(DeleteObjectsRequest{Objects: []ObjectIdentifier{{Key: key, VersionId: versionId}}})
+	return batchDeleteObjects(t, s3a, ObjectIdentifier{Key: key, VersionId: versionId})
+}
+
+func batchDeleteObjects(t *testing.T, s3a *S3ApiServer, objects ...ObjectIdentifier) DeleteObjectsResponse {
+	t.Helper()
+	body, err := xml.Marshal(DeleteObjectsRequest{Objects: objects})
 	require.NoError(t, err)
 	r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(string(body)))
 	w := httptest.NewRecorder()
@@ -456,6 +464,103 @@ func batchDelete(t *testing.T, s3a *S3ApiServer, key, versionId string) DeleteOb
 	var response DeleteObjectsResponse
 	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &response), w.Body.String())
 	return response
+}
+
+func batchDeleteServer(t *testing.T, keys ...string) (*S3ApiServer, *ambiguousPutFiler) {
+	t.Helper()
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	for _, key := range keys {
+		f.entries["/buckets/b/"+key] = &filer_pb.Entry{Name: path.Base(key), IsDirectory: strings.HasSuffix(key, "dir"), Attributes: &filer_pb.FuseAttributes{Mtime: 784111777, Md5: []byte("0123456789abcdef")}}
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	return s3a, f
+}
+
+// A delete does not wait for the one before it, and the answer names the keys in the order of the request.
+func TestBatchDeleteDeletesKeysSideBySide(t *testing.T) {
+	keys := []string{"d", "a", "c", "b"}
+	s3a, f := batchDeleteServer(t, keys...)
+	var arrived atomic.Int32
+	all := make(chan struct{})
+	f.afterTxn = func(*filer_pb.ObjectTransactionRequest) {
+		if int(arrived.Add(1)) == len(keys) {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+			t.Error("a key waited for the delete of another one")
+		}
+	}
+	var objects []ObjectIdentifier
+	for _, key := range keys {
+		objects = append(objects, ObjectIdentifier{Key: key})
+	}
+	response := batchDeleteObjects(t, s3a, objects...)
+	require.Empty(t, response.Errors)
+	require.Equal(t, objects, response.DeletedObjects)
+	require.Len(t, f.entries, 1)
+}
+
+// A key named twice is deleted once, and a directory marker goes after the keys in its directory,
+// which is then empty and removed with it.
+func TestBatchDeleteKeepsDependentKeysInOrder(t *testing.T) {
+	const etag = `"30313233343536373839616263646566"`
+	s3a, f := batchDeleteServer(t, "k", "dir", "dir/a")
+	response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "dir/"}, ObjectIdentifier{Key: "k", ETag: etag}, ObjectIdentifier{Key: "k", ETag: etag}, ObjectIdentifier{Key: "dir/a"})
+	require.Equal(t, []ObjectIdentifier{{Key: "dir/"}, {Key: "k"}, {Key: "dir/a"}}, response.DeletedObjects)
+	require.Len(t, response.Errors, 1)
+	require.Equal(t, "NoSuchKey", response.Errors[0].Code)
+	require.Len(t, f.entries, 1, "only the bucket is left")
+}
+
+// A marker in the directory of another goes first, so both directories are empty when removed.
+func TestBatchDeleteRemovesNestedMarkersDeepestFirst(t *testing.T) {
+	s3a, f := batchDeleteServer(t, "dir", "dir/subdir")
+	var mu sync.Mutex
+	childDone, parentFirst := false, false
+	s3a.newObjectWriteLock = func(_, object string) (objectWriteLock, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if object == "dir/" {
+			parentFirst = !childDone
+			return noopObjectWriteLock{}, nil
+		}
+		return releaseObjectWriteLock(func() {
+			mu.Lock()
+			childDone = true
+			mu.Unlock()
+		}), nil
+	}
+	response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "dir/"}, ObjectIdentifier{Key: "dir/subdir/"})
+	require.False(t, parentFirst, "dir/ was deleted before dir/subdir/")
+	require.Empty(t, response.Errors)
+	require.Equal(t, []ObjectIdentifier{{Key: "dir/"}, {Key: "dir/subdir/"}}, response.DeletedObjects)
+	require.Len(t, f.entries, 1, "only the bucket is left")
+}
+
+// Like DeleteObject, the keys go to their write owner without the write lock, whose three round
+// trips are more than the delete itself takes.
+func TestBatchDeleteStaysOffTheWriteLock(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled} {
+		s3a, f := batchDeleteServer(t, "a", "b")
+		owner := s3a.filerClient.GetCurrentFiler()
+		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+		s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+		s3a.newObjectWriteLock = func(_, object string) (objectWriteLock, error) {
+			t.Errorf("versioning %q: took the write lock of %s", versioning, object)
+			return nil, nil
+		}
+		response := batchDeleteObjects(t, s3a, ObjectIdentifier{Key: "a"}, ObjectIdentifier{Key: "b"})
+		require.Empty(t, response.Errors)
+		require.Len(t, response.DeletedObjects, 2)
+		require.Equal(t, versioning != "", response.DeletedObjects[0].DeleteMarker)
+		require.Equal(t, versioning != "", f.entries["/buckets/b/a"] != nil)
+	}
 }
 
 // A bucket that never had versioning holds the current object only, which a
@@ -670,4 +775,98 @@ func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {
 	require.Equal(t, "v", string(stored.Extended[s3_constants.AmzObjectTagging+"-k"]), "concurrent tag write lost")
 	_, stale := stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]
 	require.False(t, stale, "NoncurrentSinceNs not cleared after the retry")
+}
+
+// suspendedDeleteServer is a gateway whose key b/k is owned by a filer with a
+// store of its own. The bucket is suspended, the key's null object is current
+// and a version is older.
+func suspendedDeleteServer(t *testing.T) (s3a *S3ApiServer, atOwner, atDefault *ambiguousPutFiler) {
+	t.Helper()
+	earlier := generateVersionId(true)
+	stored := func() *ambiguousPutFiler {
+		return &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/buckets/b/k": {Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}},
+			"/buckets/b/k.versions": {Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtNullVersionIsLatestKey: []byte("true"),
+			}},
+			"/buckets/b/k.versions/v_" + earlier: {Name: "v_" + earlier, Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(earlier)}},
+		}}
+	}
+	atOwner, atDefault = stored(), stored()
+	owner := startFakeFiler(t, atOwner)
+	s3a = newPutTestServer(t, startFakeFiler(t, atDefault))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+	return s3a, atOwner, atDefault
+}
+
+// A delete in a suspended bucket commits on the key's write owner, where reads
+// look: with the marker on another filer, a read after the delete would answer
+// with the version before it.
+func TestSuspendedDeleteCommitsOnTheWriteOwner(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
+		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
+	}
+	latest, err := s3a.getLatestObjectVersion("b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+		t.Errorf("a read after the delete finds %s", latest.Name)
+	}
+	if atOwner.txnCount != 1 {
+		t.Errorf("the delete took %d transactions, want 1", atOwner.txnCount)
+	}
+	if atDefault.entries["/buckets/b/k.versions/v_null"] != nil {
+		t.Error("the marker is on the default filer")
+	}
+}
+
+// A delete whose answer is lost may have committed. Sent to the owner again, it
+// would delete what another request has written since.
+func TestSuspendedDeleteIsNotRepeatedOnTheWriteOwner(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	later := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 2}}
+	atOwner.supersede, atOwner.txnErr = later, errors.New("the answer is lost")
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
+		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
+	}
+	// Any filer hands a transaction to the owner.
+	if sent := atOwner.txnCount + atDefault.txnCount; sent != 1 {
+		t.Errorf("the delete was sent %d times", sent)
+	}
+	if atOwner.entries["/buckets/b/k"] != later {
+		t.Error("the delete took the object written after it")
+	}
+	if atDefault.entries["/buckets/b/k.versions/v_null"] == nil {
+		t.Error("no delete marker on the default filer")
+	}
+}
+
+// A delete that removed the null version but could not write the marker fails,
+// for the client to send it again: the steps on the default filer would delete a null
+// version that a PUT has written there since.
+func TestSuspendedDeleteFailsOnceTheNullVersionIsGone(t *testing.T) {
+	s3a, atOwner, atDefault := suspendedDeleteServer(t)
+	failed := int32(1)
+	atOwner.txnResp = &filer_pb.ObjectTransactionResponse{Error: "mutation 1: store unavailable", FailedMutation: &failed}
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, ""); code != s3err.ErrInternalError {
+		t.Errorf("delete = %v, want InternalError", code)
+	}
+	if atDefault.entries["/buckets/b/k"] == nil {
+		t.Error("the null version on the default filer is gone")
+	}
 }
