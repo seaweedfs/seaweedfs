@@ -111,10 +111,10 @@ stateDiagram-v2
   [*] --> Opened: OpenWALStore / CreateWALStore
   [*] --> CreateRefused: CreateWALStore without local headroom (free < size + WAL)
   [*] --> CreateRefused: chunk volume, create mode: geometry flags disagree with the volume record, or the record is not read
-  [*] --> Opened: half-fence marked map integrity failure, same-incarnation other slot valid unmarked and intact; restart legacy recovery
+  [*] --> Opened: half-fence marked map integrity failure, same-incarnation other slot valid unmarked and intact#59; restart legacy recovery
   [*] --> OpenRefused: a removed experimental engine's volume (SWAW, or SWPW in either header slot), any selector
   Opened --> Recovering: RecoverVolume
-  Recovering --> Serving: Recover ok, backend operational; workspace primary: lease held, then HEAD claim, then frontends listen, then ready
+  Recovering --> Serving: Recover ok, backend operational#59; workspace primary: lease held, then HEAD claim, then frontends listen, then ready
   Serving --> Closed: runtime HEAD fence, exit 78 head_fenced
   Recovering --> Serving: v1.1 attach of an unmarked store, the upgrade: whole local chunks HP with HEAD's hash when the clean-stop proof holds (lineage, synced position), else U
   Recovering --> RecoveryFailed: Recover error (typed reason)
@@ -458,7 +458,7 @@ stateDiagram-v2
     Cooling --> Holder: configured window elapsed (zero for single filer), exact HEAD reread
     Cooling --> HolderFenced: publication displaced
     Claiming --> HolderFenced: HEAD epoch higher, or another holder at this epoch
-    Claiming --> Detached: same epoch/holder already sealed; refuse before preparation
+    Claiming --> Detached: same epoch/holder already sealed#59; refuse before preparation
     Holder --> Detached: Detach final cut, state detached
     Holder --> HolderFenced: a superseding HEAD is seen
   }
@@ -493,24 +493,24 @@ A cut publishes the local image at a quiesced, synced LSN H as the next HEAD. Th
 ```mermaid
 stateDiagram-v2
   [*] --> Admit
-  [*] --> Refused: invalid frozen request; invalid_freeze_budget; no provider mutation
-  [*] --> Refused: valid frozen request; frozen_detach_unsupported; no provider call
+  [*] --> Refused: invalid frozen request#59; invalid_freeze_budget#59; no provider mutation
+  [*] --> Refused: valid frozen request#59; frozen_detach_unsupported#59; no provider call
   Admit --> Refused: budget refused, closed, fenced, detached, base install, or lineage or lease invalid
   Admit --> PlainStop: plain detach and idle frontend lock acquired
   PlainStop --> Quiesce: idle frontend closed#59; caller-bounded offline seal
   PlainStop --> RemoteProof: repeat plain seal, including after restart
   Settled --> RemoteProof: plain seal result needs a fresh filer read
   RemoteProof --> SealedReply: exact detached proof and unchanged authority
-  RemoteProof --> Refused: unreadable, foreign or malformed proof; never use memory
+  RemoteProof --> Refused: unreadable, foreign or malformed proof#59; never use memory
   Admit --> FrozenForecast: guest already frozen with an explicit origin
   FrozenForecast --> Refused: unknown or non-fitting remaining budget
-  FrozenForecast --> Quiesce: plausible estimate or explicit final override; skip staging
-  Admit --> Stage: ordinary cut; budget admitted, earlier unknown CAS settled
+  FrozenForecast --> Quiesce: plausible estimate or explicit final override#59; skip staging
+  Admit --> Stage: ordinary cut#59; budget admitted, earlier unknown CAS settled
   Stage --> Quiesce: spill-budget remainder reached or no shrink
-  Quiesce --> Refused: guest-frozen budget recheck failed; no payload upload
+  Quiesce --> Refused: guest-frozen budget recheck failed#59; no payload upload
   Quiesce --> FinalFreeze: measured admission or explicit frozen final override
   FinalFreeze --> OpenWindow: admission stays closed through detached settlement
-  Quiesce --> OpenWindow: ordinary round; Sync H and D fixed under barrier; release all held admission
+  Quiesce --> OpenWindow: ordinary round#59; Sync H and D fixed under barrier#59; release all held admission
   OpenWindow --> Copy: release barrier
   Copy --> Upload: local entry released, session begun first
   Upload --> Copy: next unsent candidate
@@ -730,7 +730,7 @@ A library, `core/frontend/chunkstore/layout`, with no production caller yet. A v
 
 ```mermaid
 stateDiagram-v2
-  [*] --> idle: master mints durable layout id; HEAD created outside this package
+  [*] --> idle: master mints durable layout id#59; HEAD created outside this package
   idle --> snap: Begin(s)
   snap --> idle: Abort(s)
   snap --> idle: Commit(s, root)
@@ -745,10 +745,10 @@ stateDiagram-v2
   snap --> snap: PublishList (durable session pages, base CAS)
   idle --> idle: DeleteSnapshotWithIntent (adoption chunk-conditioned when the guard is on, pages read again, one CAS)
   snap --> snap: DeleteSnapshotWithIntent (adoption chunk-conditioned when the guard is on, pages read again, one CAS)
-  idle --> idle: RetireSnapshotAt (retention, the planned generation only; another generation is ErrSnapshotReplaced, no write)
-  snap --> snap: RetireSnapshotAt (as from idle; the activity unchanged)
-  clean --> clean: RetireSnapshotAt (as from idle; the activity unchanged)
-  detached --> detached: RetireSnapshotAt (as from idle; the activity unchanged)
+  idle --> idle: RetireSnapshotAt (retention, the planned generation only#59; another generation is ErrSnapshotReplaced, no write)
+  snap --> snap: RetireSnapshotAt (as from idle#59; the activity unchanged)
+  clean --> clean: RetireSnapshotAt (as from idle#59; the activity unchanged)
+  detached --> detached: RetireSnapshotAt (as from idle#59; the activity unchanged)
   clean --> clean: AdvanceList (effects then cursor CAS)
   clean --> clean: roots, segments, chunk shards and unreached list pages (mark chunk-conditioned when the guard is on, conditional removal)
   idle --> deleting: MarkDeleting (no holder, no dependents)
