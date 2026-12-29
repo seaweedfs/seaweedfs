@@ -1461,15 +1461,21 @@ func (r *Plugin) executorCapacityLocked(executor *WorkerSession, jobType string,
 	return true, executorLoad{}, limit
 }
 
-// jobTypeAtLimitLocked reports whether this admin has reserved executor slots for
-// global_execution_concurrency jobs of jobType. The caller must hold r.execResMu.
+// jobTypeAtLimitLocked reports whether global_execution_concurrency jobs of jobType that
+// this admin gave to workers are still running. A canceled job may need time to stop, so
+// it counts for up to completedJobEchoGrace while its worker lists it as running. The
+// caller must hold r.execResMu.
 func (r *Plugin) jobTypeAtLimitLocked(jobType string, policy schedulerPolicy) bool {
 	if policy.ExecutionConcurrency <= 0 {
 		return false
 	}
 	running := 0
 	for _, res := range r.execRes {
-		if res.jobType == jobType && res.releasedAt.IsZero() {
+		if res.jobType != jobType {
+			continue
+		}
+		if res.releasedAt.IsZero() ||
+			time.Since(res.releasedAt) < completedJobEchoGrace && r.registry.listsExecution(res.workerID, res.jobID) {
 			running++
 		}
 	}

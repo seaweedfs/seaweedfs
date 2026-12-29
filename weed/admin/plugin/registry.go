@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -122,6 +123,19 @@ func (r *Registry) List() []*WorkerSession {
 		return out[i].WorkerID < out[j].WorkerID
 	})
 	return out
+}
+
+// listsExecution reports whether the last heartbeat of the worker lists the job as running.
+func (r *Registry) listsExecution(workerID, jobID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	session := r.sessions[workerID]
+	if session == nil {
+		return false
+	}
+	return slices.ContainsFunc(session.Heartbeat.GetRunningWork(), func(work *plugin_pb.RunningWork) bool {
+		return work.GetKind() == plugin_pb.WorkKind_WORK_KIND_EXECUTION && work.GetWorkId() == jobID
+	})
 }
 
 // HasCapableWorker checks if any non-stale worker session has a capability for the given job type.

@@ -3,6 +3,9 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,13 +23,28 @@ type heldJobs struct {
 }
 
 // serveHeldJobs connects a worker that proposes detected jobs and runs what it is given.
+// It lists its running jobs in heartbeats and ignores cancel requests.
 func (h *heldJobs) serveHeldJobs(p *Plugin, workerID string, detected int) {
 	p.registry.UpsertFromHello(&plugin_pb.WorkerHello{WorkerId: workerID, Capabilities: []*plugin_pb.JobTypeCapability{{
 		JobType: limitTestJobType, CanDetect: true, CanExecute: true, MaxDetectionConcurrency: 1, MaxExecutionConcurrency: 4,
 	}}})
 	session := &streamSession{workerID: workerID, outgoing: make(chan *plugin_pb.AdminToWorkerMessage, 64), done: make(chan struct{})}
 	p.putSession(session)
+	var mu sync.Mutex
+	listed := make(map[string]*plugin_pb.RunningWork)
+	list := func(jobID string, work *plugin_pb.RunningWork) {
+		mu.Lock()
+		defer mu.Unlock()
+		if listed[jobID] = work; work == nil {
+			delete(listed, jobID)
+		}
+		p.handleWorkerMessage(session, &plugin_pb.WorkerToAdminMessage{Body: &plugin_pb.WorkerToAdminMessage_Heartbeat{
+			Heartbeat: &plugin_pb.WorkerHeartbeat{WorkerId: workerID, RunningWork: slices.Collect(maps.Values(listed))},
+		}})
+	}
 	run := func(requestID, jobID string) {
+		list(jobID, &plugin_pb.RunningWork{WorkId: jobID, Kind: plugin_pb.WorkKind_WORK_KIND_EXECUTION, JobType: limitTestJobType})
+		defer list(jobID, nil)
 		running := h.running.Add(1)
 		for peak := h.peak.Load(); running > peak && !h.peak.CompareAndSwap(peak, running); peak = h.peak.Load() {
 		}
@@ -177,4 +195,31 @@ func TestGlobalConcurrencyWaitDoesNotUseUpTheOrphanGrace(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the dispatch did not end")
 	}
+}
+
+// A canceled job that has not stopped yet counts toward the limit, so that the next job does
+// not start on another worker.
+func TestGlobalConcurrencyCountsACanceledJobUntilItStops(t *testing.T) {
+	p, policy := newLimitTestPlugin(t, 1, 1)
+	policy.ExecutionTimeout, policy.RetryLimit = 50*time.Millisecond, 0
+	jobs := &heldJobs{finish: make(chan struct{})}
+	jobs.serveHeldJobs(p, "worker-a", 0)
+	jobs.serveHeldJobs(p, "worker-b", 0)
+
+	ended := make(chan struct{})
+	go func() {
+		p.dispatchScheduledProposals(context.Background(), limitTestJobType, limitTestProposals("job", 2), &plugin_pb.ClusterContext{}, policy)
+		close(ended)
+	}()
+	require.Eventually(t, func() bool { return len(p.ListTrackedJobs(limitTestJobType, string(StateCanceled), 0)) == 1 }, 10*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return jobs.peak.Load() > 1 }, 100*time.Millisecond, 5*time.Millisecond)
+
+	close(jobs.finish)
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the dispatch did not go on after the canceled job stopped")
+	}
+	require.Len(t, p.ListTrackedJobs(limitTestJobType, string(StateSucceeded), 0), 1)
+	require.EqualValues(t, 1, jobs.peak.Load())
 }
