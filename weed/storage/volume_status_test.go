@@ -577,10 +577,10 @@ func TestFirstReportOfAStreamWaitsForTheVolume(t *testing.T) {
 		t.Fatalf("write 2: %v", err)
 	}
 
-	s.ResetVolumeReporting()
 	v.dataFileAccessLock.Lock()
 	endWrite := sync.OnceFunc(v.dataFileAccessLock.Unlock)
 	defer endWrite()
+	s.ResetVolumeReporting()
 	reported := make(chan *master_pb.VolumeInformationMessage, 1)
 	go func() {
 		_, m := v.ToVolumeInformationMessage(nil)
