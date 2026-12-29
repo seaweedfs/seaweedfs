@@ -509,7 +509,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 							continue
 						}
 					}
-					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
+					if len(sub.HardLinkId) == 0 {
+						f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
+					}
 					subRule := f.FilerConf.MatchStorageRule(string(sub.FullPath))
 					subChunksToDelete := &chunksToDelete
 					if shouldDeleteChunks && subRule.GetFsync() {
@@ -518,7 +520,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if len(sub.HardLinkId) != 0 {
 						// it goes now, the way a single delete takes it;
 						// DeleteFolderChildren below takes the other children
-						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks)
+						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks, isFromOtherCluster)
 					} else {
 						noteIndexed(sub)
 						if shouldDeleteChunks && !subRule.DisableChunkDeletion {
@@ -763,7 +765,10 @@ func (f *Filer) hardLinkIsOrphaned(ctx context.Context, entry *Entry) bool {
 // that was the file's last link (lastLinkDropped). Left to DeleteFolderChildren,
 // the name would go without its link dropped, and a store that deletes in
 // batches and fails part way would leave the names it did delete counted.
-func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteChunks bool) error {
+//
+// It announces the name with the count of now: another name in the folder can
+// have gone since the listing.
+func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteChunks, isFromOtherCluster bool) error {
 	// the count listed with sub may be a page old
 	entry, err := f.Store.FindEntry(ctx, sub.FullPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
@@ -772,6 +777,7 @@ func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteCh
 	if err != nil {
 		return err
 	}
+	f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, nil)
 	if err := f.deleteStoredEntry(ctx, entry); err != nil {
 		return err
 	}
