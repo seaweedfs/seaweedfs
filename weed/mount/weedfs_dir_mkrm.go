@@ -218,7 +218,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		IgnoreRecursiveError: true, // ignore recursion error since the OS should manage it
 		Signatures:           []int32{wfs.signature},
 	}
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq, nil)
+	resp, replaced, err := wfs.streamDeleteEntry(context.Background(), deleteReq, targetEntry, new(atomic.Bool))
 	if err != nil {
 		glog.V(1).Infof("remove %s: %v", entryFullPath, err)
 		if filer.IsNonEmptyFolderError(err) {
@@ -237,6 +237,10 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 	}
 	if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 		glog.Warningf("rmdir %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
+		replaced = true
+	}
+	if replaced {
+		// The filer has something else at the name than the cache.
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 	}
 	// The filer serialized the delete against concurrent updates and returned
