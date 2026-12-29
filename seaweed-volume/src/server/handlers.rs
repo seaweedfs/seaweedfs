@@ -14869,11 +14869,7 @@ pub(crate) mod tests {
         let path = put_test_needle(&state, id, b"replicated delete");
         let volume = state.store.read().unwrap().find_volume(VolumeId(1));
         let two_copies = ReplicaPlacement::from_string("001").unwrap();
-        volume
-            .unwrap()
-            .1
-            .set_replica_placement(two_copies)
-            .unwrap();
+        volume.unwrap().1.set_replica_placement(two_copies).unwrap();
         let peer_tmp = tempfile::TempDir::new().unwrap();
         let peer = volume_test_state(&peer_tmp);
         put_test_needle(&peer, id, b"replicated delete");
