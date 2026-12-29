@@ -278,6 +278,12 @@ func ShouldReassignUpload(err error) bool {
 	if errors.As(err, &se) {
 		return se.StatusCode == 0 || se.StatusCode >= 500 || se.StatusCode == http.StatusTooManyRequests || (se.StatusCode == http.StatusConflict && se.refusedBeforeAppend) || (se.StatusCode == http.StatusUnauthorized && se.expiredBeforeAppend)
 	}
+	// An assign that got no answer. Not every such error names the transport:
+	// not that of a filer that went away with the request, nor that of a
+	// connection another caller closed.
+	if _, ok := util.ServerStatus(err); ok && util.IsTransientError(err) {
+		return true
+	}
 	return strings.Contains(err.Error(), "transport")
 }
 

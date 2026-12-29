@@ -26,6 +26,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type scriptedHTTPResponse struct {
@@ -82,6 +84,10 @@ func TestShouldReassignUpload(t *testing.T) {
 		{name: "400 bad request", err: &uploadStatusError{StatusCode: 400, err: fmt.Errorf("bad needle")}, want: false},
 		{name: "401 unauthorized", err: &uploadStatusError{StatusCode: 401, err: fmt.Errorf("wrong jwt")}, want: false},
 		{name: "assign rpc transport", err: fmt.Errorf("assign volume: transport is closing"), want: true},
+		{name: "assign on a connection another caller closed", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "grpc: the client connection is closing")), want: true},
+		{name: "assign whose filer went away", err: fmt.Errorf("assign volume: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), want: true},
+		{name: "assign its caller gave up", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "context canceled")), want: false},
+		{name: "assign refused, path mentions unavailable", err: fmt.Errorf("assign volume /buckets/b/unavailable: %w", status.Error(codes.PermissionDenied, "not allowed")), want: false},
 		{name: "other permanent", err: fmt.Errorf("mismatching cookie"), want: false},
 		// A read-only path is the filer's verdict for any volume, unlike a read-only volume above.
 		{
@@ -1951,6 +1957,40 @@ func TestUploadWithRetryReturnsProofOfFinalAssignment(t *testing.T) {
 				t.Fatalf("assignment proof = %q, want %q", result.AssignAuth, tc.secondProof)
 			}
 		})
+	}
+}
+
+// failFirstAssign fails the first call with err, as before it reached a filer.
+type failFirstAssign struct {
+	assignSequenceClient
+	err error
+}
+
+func (c *failFirstAssign) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if err := c.err; err != nil {
+		c.err = nil
+		return err
+	}
+	return c.assignSequenceClient.WithFilerClient(streamingMode, fn)
+}
+
+// Callers share a connection to the filer, and one that finds the filer gone
+// closes it for all. An upload whose assign was cut short by that asks again, as
+// the caller that closed it does.
+func TestUploadWithRetryAsksAgainOnAClosedConnection(t *testing.T) {
+	httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
+		"http://volume-a/1,first": {{status: http.StatusCreated, body: `{"size":3}`}},
+	}}
+	client := &failFirstAssign{
+		err: status.Error(codes.Canceled, "grpc: the client connection is closing"),
+		assignSequenceClient: assignSequenceClient{responses: []*filer_pb.AssignVolumeResponse{
+			{FileId: "1,first", Count: 1, Location: &filer_pb.Location{Url: "volume-a"}},
+		}},
+	}
+	fileID, _, err, _ := newUploader(httpClient).UploadWithRetry(client,
+		&filer_pb.AssignVolumeRequest{Count: 1, Path: "/dir/file"}, &UploadOption{}, strings.NewReader("abc"))
+	if err != nil || fileID != "1,first" {
+		t.Fatalf("file id %q, error %v, want 1,first", fileID, err)
 	}
 }
 
