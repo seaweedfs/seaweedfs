@@ -2,6 +2,7 @@ package ecbalancer
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -254,7 +255,7 @@ func TestPlanRackTotalCap(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			racks, held := build(tc.free, tc.held)
-			if got := planRackTotalCap(capTestVk, racks, held, erasure_coding.TotalShardsCount, nil); got != tc.want {
+			if got := planRackTotalCap(capTestVk, racks, held, erasure_coding.TotalShardsCount, "", nil); got != tc.want {
 				t.Errorf("planRackTotalCap = %d, want %d", got, tc.want)
 			}
 		})
@@ -310,5 +311,165 @@ func TestPlanTotalCapCountsSameRackCount(t *testing.T) {
 	Plan(topo, Options{ReplicaPlacement: rp, Ratio: ratio(10, 4), RackTotalCapRaised: raised.record})
 	if want := "c1/1 cap=7 even=2"; len(raised) != 1 || raised[0] != want {
 		t.Errorf("raised-cap reports = %v, want [%s]", raised, want)
+	}
+}
+
+// addMachines adds the volume servers of racks[r][m] machines to the topology, in
+// order, with room for all shards.
+func addMachines(topo *Topology, racks [][]int) []*Node {
+	var nodes []*Node
+	for r, machines := range racks {
+		for m, servers := range machines {
+			for i := 0; i < servers; i++ {
+				n := addCapNode(topo, fmt.Sprintf("n%d-%02d-%d", r, m, i), fmt.Sprintf("dc1:rack%d", r), 100)
+				n.SetHost(fmt.Sprintf("host%d-%02d", r, m))
+				nodes = append(nodes, n)
+			}
+		}
+	}
+	return nodes
+}
+
+// TestPlanKeepsAMachineWithinParity: spreading by racks hands a rack of few
+// machines more shards than the volume can lose. Without a SameRackCount every
+// machine ends within parity, as long as the machines can hold the volume that way.
+func TestPlanKeepsAMachineWithinParity(t *testing.T) {
+	cases := []struct {
+		name          string
+		racks         [][]int // volume servers on each machine of each rack
+		source        int     // the server holding every shard at the start
+		data, parity  int
+		maxPerMachine int
+		raised        string
+	}{
+		{name: "4 and 1, all on the lone server", racks: [][]int{{1, 1, 1, 1}, {1}}, source: 4, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "4 and 1", racks: [][]int{{1, 1, 1, 1}, {1}}, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "6 and 1", racks: [][]int{{1, 1, 1, 1, 1, 1}, {1}}, source: 6, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "5, 1 and 1", racks: [][]int{{1, 1, 1, 1, 1}, {1}, {1}}, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=6 even=5"},
+		{name: "3 and 1", racks: [][]int{{1, 1, 1}, {1}}, source: 3, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "2 and 2", racks: [][]int{{1, 1}, {1, 1}}, data: 10, parity: 4, maxPerMachine: 4},
+		{name: "3 and 1, 4+2", racks: [][]int{{1, 1, 1}, {1}}, source: 3, data: 4, parity: 2, maxPerMachine: 2, raised: "c1/1 cap=4 even=3"},
+		{name: "a rack of one machine with 4 servers", racks: [][]int{{1, 1, 1}, {4}}, source: 3, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "machines of 1 to 3 servers", racks: [][]int{{3, 1, 2}, {1}}, source: 6, data: 10, parity: 4, maxPerMachine: 4, raised: "c1/1 cap=10 even=7"},
+		{name: "3 machines cannot hold 10+4 within parity", racks: [][]int{{2, 2}, {1}}, source: 4, data: 10, parity: 4, maxPerMachine: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forEachThreshold(t, func(t *testing.T, th float64) {
+				topo := NewTopology()
+				nodes := addMachines(topo, tc.racks)
+				ids := make([]int, tc.data+tc.parity)
+				for i := range ids {
+					ids[i] = i
+				}
+				putShards(nodes[tc.source], ids...)
+
+				var raised raisedCaps
+				opts := Options{ImbalanceThreshold: th, Ratio: ratio(tc.data, tc.parity), GlobalUtilizationBased: true, RackTotalCapRaised: raised.record}
+				Plan(topo, opts)
+				sum := 0
+				for host, count := range countShardsByHost(capTestVk, topo.nodes) {
+					sum += count
+					if count > tc.maxPerMachine {
+						t.Errorf("machine %s holds %d shards, want at most %d", host, count, tc.maxPerMachine)
+					}
+				}
+				if sum != len(ids) {
+					t.Errorf("%d shards placed, want %d", sum, len(ids))
+				}
+				if got := strings.Join(raised, ", "); got != tc.raised {
+					t.Errorf("raised-cap report = %q, want %q", got, tc.raised)
+				}
+				if again := Plan(topo, opts); len(again) != 0 {
+					t.Errorf("second Plan is not a no-op: %+v", again)
+				}
+			})
+		})
+	}
+}
+
+// TestPlanMachineLimitKeepsDiffRackCount: where the requested DiffRackCount
+// leaves no room to hold every machine within parity, the racks are spread as
+// without that limit.
+func TestPlanMachineLimitKeepsDiffRackCount(t *testing.T) {
+	for diffRackCount, want := range map[int][2]int{10: {10, 4}, 9: {7, 7}} {
+		topo := NewTopology()
+		nodes := addMachines(topo, [][]int{{1, 1, 1, 1}, {1}})
+		putShards(nodes[4], 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+
+		Plan(topo, Options{ReplicaPlacement: &super_block.ReplicaPlacement{DiffRackCount: diffRackCount}, Ratio: ratio(10, 4)})
+
+		if totals := shardTotalsPerRack(topo); totals["dc1:rack0"] != want[0] || totals["dc1:rack1"] != want[1] {
+			t.Errorf("DiffRackCount %d: total shards per rack = %v, want %v", diffRackCount, totals, want)
+		}
+	}
+}
+
+// TestPlanMovesExcessShardsFirst: rack b has one shard too many. Taken from b1,
+// which is over its limit, the last free slot of a1 brings every machine within
+// parity. b2 receives no shards, so one taken from it would leave a slot that
+// nothing can use.
+func TestPlanMovesExcessShardsFirst(t *testing.T) {
+	topo := NewTopology()
+	add := func(id string, free int, held ...int) *Node {
+		n := addCapNode(topo, id, "dc1:rack"+id[:1], free+len(held))
+		putShards(n, held...)
+		return n
+	}
+	add("a0", 20, 0, 3, 7, 8)
+	add("a1", 1, 1, 6)
+	add("b1", 2, 2, 4, 5, 9, 12)
+	add("b2", 20, 10, 11, 13).SetNoReceive()
+
+	Plan(topo, Options{Ratio: ratio(10, 4), GlobalUtilizationBased: true})
+
+	for id, n := range topo.nodes {
+		if count := volumeShardCount(n, capTestVk); count > 4 {
+			t.Errorf("%s holds %d shards, want at most 4", id, count)
+		}
+	}
+}
+
+// TestPlanMachineLimitSettlesInOnePlan: the limit is used while the racks are
+// spread, not only enforced afterwards, so one Plan is enough.
+func TestPlanMachineLimitSettlesInOnePlan(t *testing.T) {
+	cases := []struct {
+		name         string
+		racks        [][]int
+		data, parity int
+		held         map[int][]int // server index to the shards it starts with
+		maxPerRack   int
+	}{
+		// The rack of one machine holds the fewest data shards but the machine is
+		// full, so the shards it would get go to another rack.
+		{name: "full rack is passed over", racks: [][]int{{1, 1, 1}, {1, 1, 1}, {1}}, data: 12, parity: 4,
+			held: map[int][]int{1: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}, maxPerRack: 6},
+		{name: "one rack, uneven start", racks: [][]int{{1, 1, 1, 1}}, data: 9, parity: 3,
+			held: map[int][]int{0: {4, 10}, 1: {0, 3, 7, 11}, 2: {1, 5, 6, 8, 9}, 3: {2}}, maxPerRack: 12},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := NewTopology()
+			nodes := addMachines(topo, tc.racks)
+			for i, ids := range tc.held {
+				putShards(nodes[i], ids...)
+			}
+
+			opts := Options{Ratio: ratio(tc.data, tc.parity), GlobalUtilizationBased: true}
+			Plan(topo, opts)
+			for host, count := range countShardsByHost(capTestVk, topo.nodes) {
+				if count > tc.parity {
+					t.Errorf("machine %s holds %d shards, want at most %d", host, count, tc.parity)
+				}
+			}
+			for rk, count := range shardTotalsPerRack(topo) {
+				if count > tc.maxPerRack {
+					t.Errorf("rack %s holds %d shards, want at most %d", rk, count, tc.maxPerRack)
+				}
+			}
+			if again := Plan(topo, opts); len(again) != 0 {
+				t.Errorf("second Plan is not a no-op: %+v", again)
+			}
+		})
 	}
 }

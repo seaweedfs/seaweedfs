@@ -2687,44 +2687,14 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 		_, err := s3a.conditionalUpdateEntry(context.Background(), directory, entry, expected)
 		return err
 	}
-	setExtended := make(map[string][]byte)
-	for k, v := range entry.Extended {
-		if ev, ok := expected.Extended[k]; !ok || !bytes.Equal(ev, v) {
-			setExtended[k] = v
-		}
-	}
-	var deleteExtended []string
-	for k := range expected.Extended {
-		if _, ok := entry.Extended[k]; !ok {
-			deleteExtended = append(deleteExtended, k)
-		}
-	}
-	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+	_, err := patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
 		LockKey:      s3a.toFilerPath(bucket, object),
 		RouteKey:     s3a.objectRouteKey(bucket, object),
 		ConditionKey: string(util.NewFullPath(directory, entry.Name)),
-		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
-			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-			ExpectedEntry: expected,
-		}}},
-		Mutations: []*filer_pb.ObjectMutation{{
-			Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
-			Directory:      directory,
-			Name:           entry.Name,
-			SetExtended:    setExtended,
-			DeleteExtended: deleteExtended,
-		}},
-	})
-	if err != nil {
-		return err
-	}
-	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
-		return status.Error(codes.FailedPrecondition, resp.Error)
-	}
-	if resp.Error != "" {
-		return errors.New(resp.Error)
-	}
-	return nil
+		Condition:    entryUnchanged(expected),
+		Mutations:    []*filer_pb.ObjectMutation{extendedPatch(directory, expected, entry)},
+	}))
+	return err
 }
 
 // conditionalUpdateEntry persists entry only while the stored image still

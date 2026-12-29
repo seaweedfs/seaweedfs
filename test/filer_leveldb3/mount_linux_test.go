@@ -86,6 +86,8 @@ func (m *mount) overNFS(t *testing.T, version string) (dir string) {
 	if exports, _ := os.ReadFile("/var/lib/nfs/etab"); len(exports) > 0 {
 		t.Skip("the NFS server of this host is in use")
 	}
+	kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+	t.Logf("NFS %s on Linux %s", version, bytes.TrimSpace(kernel))
 	m.export(t)
 	t.Cleanup(m.unexport)
 	dir = m.dir + ".nfs" + version
@@ -257,20 +259,18 @@ func testNFSHandlesOutliveTheMount(t *testing.T, root string) {
 	require.NoError(t, os.Rename(filepath.Join(dir, "file"), filepath.Join(dir, "renamed")))
 
 	// the server keeps what its clients have open open in the mount
-	const threads = "/proc/fs/nfsd/threads"
-	running, err := os.ReadFile(threads)
+	running, err := os.ReadFile("/proc/fs/nfsd/threads")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(threads, []byte("0"), 0o600))
-	require.NoError(t, os.WriteFile("/proc/fs/nfsd/nfsv4gracetime", []byte("10"), 0o600))
-	startServer := sync.OnceValue(func() error { return os.WriteFile(threads, running, 0o600) })
-	t.Cleanup(func() { startServer() })
+	run(t, "rpc.nfsd", "0")
+	startServer := sync.OnceFunc(func() { run(t, "rpc.nfsd", "-G", "10", strings.TrimSpace(string(running))) })
+	t.Cleanup(startServer)
 	m.unexport()
 	m.stop(syscall.SIGTERM)
 	c.filers[1].stop(os.Kill)
 	c.takenOver("one", c.filers[1])
 	m.start()
 	m.export(t)
-	require.NoError(t, startServer())
+	startServer()
 
 	info, err := closed.Stat()
 	require.NoError(t, err)
@@ -296,4 +296,40 @@ func testNFSHandlesOutliveTheMount(t *testing.T, root string) {
 	require.NoError(t, os.Remove(filepath.Join(dir, "renamed")))
 	_, err = os.Stat(filepath.Join(dir, "renamed"))
 	require.True(t, errors.Is(err, os.ErrNotExist), err)
+}
+
+// The times of a file nobody changes stay: an NFS client gives its delegation
+// back, and the server closes the file, some time after the last write.
+func TestNFSKeepsTheTimesOfFiles(t *testing.T) {
+	m := bucketOnOwner(t, "leveldb3", 1).mount("mount", "/buckets/one")
+	dir := m.overNFS(t, "4.2")
+	times := func(name string) string {
+		var stat unix.Stat_t
+		require.NoError(t, unix.Stat(name, &stat))
+		return fmt.Sprintf("inode %d size %d mtime %d.%09d ctime %d.%09d", stat.Ino, stat.Size, stat.Mtim.Sec, stat.Mtim.Nsec, stat.Ctim.Sec, stat.Ctim.Nsec)
+	}
+	const files = 20
+	was := map[string]string{}
+	for i := range files {
+		name := filepath.Join(dir, fmt.Sprint("file", i))
+		for range 1 + i%2 {
+			require.NoError(t, os.WriteFile(name, []byte("content"), 0o644))
+		}
+		was[name] = times(name)
+	}
+	changed := 0
+	for began := time.Now(); time.Since(began) < 40*time.Second; time.Sleep(time.Second) {
+		for i := range files {
+			for _, name := range []string{filepath.Join(dir, fmt.Sprint("file", i)), filepath.Join(m.dir, fmt.Sprint("file", i))} {
+				if is := times(name); is != was[name] {
+					if was[name] != "" {
+						changed++
+						t.Logf("after %v: %s was %s, is %s", time.Since(began).Round(time.Second), name, was[name], is)
+					}
+					was[name] = is
+				}
+			}
+		}
+	}
+	require.Zero(t, changed)
 }

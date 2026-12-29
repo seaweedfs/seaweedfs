@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -534,6 +535,26 @@ func TestServiceAccountActionsLimitParent(t *testing.T) {
 	s3a.iam.RemoveIdentity("parent")
 	_, _, found = s3a.iam.LookupByAccessKey("AKSERVICE")
 	assert.False(t, found)
+}
+
+// The IAM API takes no actions for a service account, so its key follows the
+// parent, also to what the parent is granted later.
+func TestCreateServiceAccountFollowsItsParent(t *testing.T) {
+	parent := &iam_pb.Identity{Name: "parent", Actions: []string{"Read:bucket"}}
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{parent}}
+	s3a := newTestS3ApiServerWithMemoryIAM(t, config.Identities)
+	created, iamErr := (&EmbeddedIamApi{iam: s3a.iam}).CreateServiceAccount(config, url.Values{"ParentUser": {"parent"}}, "admin")
+	require.Nil(t, iamErr)
+
+	writeRequest, err := http.NewRequest(http.MethodPut, "http://s3/bucket/object", nil)
+	require.NoError(t, err)
+	for _, want := range []s3err.ErrorCode{s3err.ErrAccessDenied, s3err.ErrNone} {
+		require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(config))
+		key, _, found := s3a.iam.LookupByAccessKey(created.CreateServiceAccountResult.ServiceAccount.AccessKeyId)
+		require.True(t, found)
+		assert.Equal(t, want, s3a.iam.VerifyActionPermission(writeRequest, key, s3_constants.ACTION_WRITE, "bucket", "object"))
+		parent.Actions = append(parent.Actions, "Write:bucket")
+	}
 }
 
 func TestServiceAccountActionsAllowScopedUploadListing(t *testing.T) {
