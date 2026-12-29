@@ -256,6 +256,19 @@ func IsUploadResponseInterrupted(err error) bool {
 	return errors.As(err, &se) && se.responseInterrupted
 }
 
+// responseBodyInterrupted reports whether a response body read failed because
+// the transport was interrupted or truncated, as opposed to a deterministic
+// decoding error such as an invalid gzip stream.
+func responseBodyInterrupted(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.As(err, &netErr) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || util.IsTransientError(err)
+}
+
 // IsUploadUnanswered reports whether a failed upload was sent whole and the
 // volume server did not answer within the transport's response header timeout.
 func IsUploadUnanswered(err error) bool {
@@ -1194,7 +1207,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	replicaBehind = max(replicaBehind-time.Since(answeredAt), 0)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, responseInterrupted: true, retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, responseInterrupted: responseBodyInterrupted(ra_err), retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
 	}
 
 	unmarshal_err := json.Unmarshal(resp_body, &ret)

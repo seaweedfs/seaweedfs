@@ -2897,6 +2897,35 @@ func TestInterruptedSuccessReplyRemainsRetryableUploadError(t *testing.T) {
 	}
 }
 
+// A deterministic decoding failure from a complete compressed reply is not a
+// transport interruption and must not bypass the attempt bound.
+func TestInvalidCompressedReplyIsNotRetryable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("not-gzip", 4)))
+	}))
+	defer server.Close()
+
+	uploader := operation.NewUploaderWithHttpClient(&http.Client{})
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   server.URL + "/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the invalid compressed reply")
+	}
+	if !operation.IsUploadAnswered(err) {
+		t.Fatalf("expected a 200 reply to count as answered, got %v", err)
+	}
+	if operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("deterministic gzip failure must not count as interrupted, got %v", err)
+	}
+	if isRetryableUploadError(err) {
+		t.Fatalf("deterministic gzip failure must not bypass the attempt bound, got %v", err)
+	}
+}
+
 // A complete reply with an invalid payload is an answered non-network failure,
 // even when the target host name contains a word matching the transient matcher.
 func TestMalformedReplyCannotBypassAttemptBoundByHostname(t *testing.T) {
