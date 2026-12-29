@@ -1222,17 +1222,11 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 			chunks = append(chunks, chunk)
 		}
 	}
-	if len(ownManifests) > 0 {
-		lookup := filer.LookupFn(fs)
-		if fs.writeChunkByFiler {
-			lookup = func(ctx context.Context, fileId string) ([]string, error) {
-				return []string{util_http.ProxyChunkUrl(fs.address, fileId)}, nil
-			}
-		}
-		folded, _, err := filer.ResolveChunkManifestWithFilerJwt(util_http.WithHttpClient(ctx, fs.httpClient), lookup, fs.jwtForFiler, ownManifests, 0, math.MaxInt64, nil, true)
-		if errors.Is(err, util_http.ErrNotFound) {
-			// gone for good: a retry would hold up the sync for ever
-			glog.Warningf("%s: moved as it is, a manifest on the target is lost: %v", existing.Name, err)
+	for _, manifest := range ownManifests {
+		folded, err := fs.resolveOwnManifest(ctx, manifest)
+		if errors.Is(err, errTargetManifestLost) {
+			// a retry would hold up the sync for ever
+			glog.Warningf("%s: moved as it is: %v", existing.Name, err)
 			return updateSkip, nil
 		}
 		if err != nil {
@@ -1261,6 +1255,46 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 		return updateNormal, nil // only the attributes are behind
 	}
 	return updateRepair, nil
+}
+
+// errTargetManifestLost reports a manifest the target could not produce for as
+// long as a missing source chunk is waited for.
+var errTargetManifestLost = errors.New("target manifest lost")
+
+// resolveOwnManifest returns the chunks in a manifest the target made itself. One
+// that is missing is waited for here: a volume server that restarts and a proxy
+// that asked a stale replica look the same, and a failed event can come back on a
+// new sink that knows nothing of the wait.
+func (fs *FilerSink) resolveOwnManifest(ctx context.Context, manifest *filer_pb.FileChunk) (chunks []*filer_pb.FileChunk, err error) {
+	ctx = util_http.WithHttpClient(ctx, fs.httpClient)
+	// the source can have a volume of the same id
+	gate := fs.newMissingSourceChunkGate("target:" + manifest.GetFileIdString())
+	err = util.RetryUntil("resolve target manifest "+manifest.GetFileIdString(), func() (err error) {
+		locate := filer.LookupFn(fs)
+		lookup := func(ctx context.Context, fileId string) ([]string, error) {
+			urls, err := locate(ctx, fileId)
+			if err != nil && source.IsVolumeNotFoundAnswer(err, filer.VolumeId(fileId)) {
+				return nil, fmt.Errorf("%w: %w", source.ErrVolumeNotFound, err)
+			}
+			if err == nil && fs.writeChunkByFiler {
+				urls = []string{util_http.ProxyChunkUrl(fs.address, fileId)}
+			}
+			return urls, err
+		}
+		chunks, _, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, fs.jwtForFiler, []*filer_pb.FileChunk{manifest}, 0, math.MaxInt64, nil, true)
+		if errors.Is(err, util_http.ErrNotFound) && !fs.writeChunkByFiler {
+			err = fmt.Errorf("%w: %w", source.ErrChunkNotFound, err) // by every replica
+		}
+		return err
+	}, func(err error) bool {
+		return isSourceChunkMissing(err) && !gate.isPermanent(err)
+	})
+	if gate.gaveUp {
+		return nil, fmt.Errorf("%w: %w", errTargetManifestLost, err)
+	}
+	fs.missingVolumes.Delete(gate.volumeId)
+	fs.missingNeedles.Delete(gate.fileId)
+	return chunks, err
 }
 
 // destinationHoldsContent reports whether the destination already holds exactly

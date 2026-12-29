@@ -44,6 +44,14 @@ type moveCluster struct {
 	failNext string
 	// onCopy runs once, when the first chunk is copied
 	onCopy func()
+	// misses tells whether a lookup of a volume id, or a read of a file id, finds nothing
+	misses func(id string) bool
+}
+
+func (c *moveCluster) missesNow(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.misses != nil && c.misses(id)
 }
 
 func (c *moveCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,14 +60,15 @@ func (c *moveCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"size":10}`)
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	fileId := r.URL.Query().Get("proxyChunkId")
 	if fileId == "" {
 		fileId = strings.TrimPrefix(r.URL.Path, "/")
 	}
+	missed := c.missesNow(fileId)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	data, found := c.needles[fileId]
-	if !found {
+	if !found || missed {
 		http.NotFound(w, r)
 		return
 	}
@@ -73,6 +82,9 @@ func (c *moveCluster) GetFilerConfiguration(context.Context, *filer_pb.GetFilerC
 func (c *moveCluster) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
 	locations := make(map[string]*filer_pb.Locations)
 	for _, vid := range req.VolumeIds {
+		if c.missesNow(vid) {
+			return nil, fmt.Errorf("provider lookup failed: master volume lookup errors: volume %s: volume id %s not found", vid, vid)
+		}
 		locations[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: c.volume, PublicUrl: c.volume}}}
 	}
 	return &filer_pb.LookupVolumeResponse{LocationsMap: locations}, nil
@@ -387,15 +399,50 @@ func TestMoveEntryComparesCopies(t *testing.T) {
 		require.Error(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil), "the event must be retried")
 		require.NotNil(t, target.at("/dst/.m.tmp"))
 	})
+}
 
-	t.Run("lost", func(t *testing.T) {
-		target, fs := newMoveCluster(t, liveAt(renamed))
-		target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
-		delete(target.needles, "8,01637037d6")
-		require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil), "a retry would find it lost again")
-		require.Zero(t, target.copied)
-		require.NotNil(t, target.at("/dst/m"))
-	})
+// A manifest of the target's own that is missing can be back in a moment: a
+// volume server restarted, or a proxying filer asked a stale replica. It is
+// waited for, but not for ever.
+func TestMoveEntryWaitsForMissingManifest(t *testing.T) {
+	prevGrace, prevConfirmedGrace := sourceRecoveryGrace, confirmedChunkMissingGrace
+	t.Cleanup(func() { sourceRecoveryGrace, confirmedChunkMissingGrace = prevGrace, prevConfirmedGrace })
+
+	for _, missing := range []string{"8", "8,01637037d6"} {
+		for _, proxied := range []bool{false, true} {
+			start := func(t *testing.T) (*moveCluster, *FilerSink) {
+				target, fs := newMoveCluster(t, liveAt(renamed))
+				if proxied {
+					fs.address, fs.writeChunkByFiler = target.volume, true
+				}
+				target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
+				return target, fs
+			}
+			name := fmt.Sprintf("%s, proxied %v", missing, proxied)
+			t.Run(name+", back", func(t *testing.T) {
+				sourceRecoveryGrace, confirmedChunkMissingGrace = time.Minute, time.Minute
+				target, fs := start(t)
+				asked := 0
+				target.misses = func(id string) bool {
+					if id == missing {
+						asked++
+					}
+					return id == missing && asked == 1
+				}
+				require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
+				require.Greater(t, asked, 1)
+				requireFinished(t, target)
+			})
+			t.Run(name+", lost", func(t *testing.T) {
+				sourceRecoveryGrace, confirmedChunkMissingGrace = 500*time.Millisecond, 500*time.Millisecond
+				target, fs := start(t)
+				target.misses = func(id string) bool { return id == missing }
+				require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
+				require.Zero(t, target.copied)
+				require.Equal(t, "8,01637037d6", target.at("/dst/m").Chunks[0].GetFileIdString())
+			})
+		}
+	}
 }
 
 // In a two-way sync the newer entry can be a change made on the target itself.
