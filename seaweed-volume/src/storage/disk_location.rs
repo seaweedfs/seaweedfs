@@ -51,8 +51,10 @@ pub struct DiskLocation {
     /// Go's `DiskLocation.turnedReadOnly`: the filesystem of dir or idx_dir
     /// became read-only while the server runs, as Linux does when it finds an
     /// error in one. The volumes are read as before and take no writes or
-    /// deletes.
-    pub turned_read_only: Arc<AtomicBool>,
+    /// deletes. It counts how often that was found since the disk last took
+    /// writes, so that a check does not clear what was found after it had
+    /// looked.
+    pub turned_read_only: Arc<AtomicU64>,
     pub available_space: AtomicU64,
     /// Headroom promised to in-flight copies that statfs cannot see yet.
     /// Probes keep it out of available_space so they cannot re-spend it; a
@@ -120,7 +122,7 @@ impl DiskLocation {
             directory: directory.to_string(),
             idx_directory: idx_dir,
             read_only_mount,
-            turned_read_only: Arc::new(AtomicBool::new(false)),
+            turned_read_only: Arc::new(AtomicU64::new(0)),
             directory_uuid,
             disk_type,
             tags,
@@ -1087,7 +1089,7 @@ impl DiskLocation {
 
     /// Whether the filesystem of the location takes no writes.
     pub fn is_read_only(&self) -> bool {
-        self.read_only_mount || self.turned_read_only.load(Ordering::Relaxed)
+        self.read_only_mount || self.turned_read_only.load(Ordering::Relaxed) > 0
     }
 
     /// Look whether a filesystem turned read-only, or back. On newer kernels
@@ -1097,23 +1099,43 @@ impl DiskLocation {
         if self.read_only_mount {
             return;
         }
-        let on = if is_read_only_mount(&self.directory) || is_read_only_mount(&self.idx_directory) {
-            true
-        } else if write_failed || self.turned_read_only.load(Ordering::Relaxed) {
-            !takes_new_files(&self.directory) || !takes_new_files(&self.idx_directory)
-        } else {
-            return;
-        };
-        if self.turned_read_only.swap(on, Ordering::Relaxed) == on {
+        if is_read_only_mount(&self.directory) || is_read_only_mount(&self.idx_directory) {
+            self.found_read_only();
             return;
         }
-        if on {
+        let seen = self.turned_read_only.load(Ordering::Relaxed);
+        if write_failed || seen > 0 {
+            let tried =
+                try_new_file(&self.directory).and_then(|()| try_new_file(&self.idx_directory));
+            self.settle_read_only(seen, tried);
+        }
+    }
+
+    /// Take in what trying has shown. Only a file that could be created clears
+    /// the mark, and only if nothing has found the disk read-only since `seen`,
+    /// before the try. Another error tells neither way.
+    fn settle_read_only(&self, seen: u64, tried: io::Result<()>) {
+        match tried {
+            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => self.found_read_only(),
+            Ok(())
+                if seen > 0
+                    && self
+                        .turned_read_only
+                        .compare_exchange(seen, 0, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok() =>
+            {
+                info!("{} takes writes again", self.directory);
+            }
+            _ => {}
+        }
+    }
+
+    fn found_read_only(&self) {
+        if self.turned_read_only.fetch_add(1, Ordering::Relaxed) == 0 {
             error!(
                 "{} turned read-only: its volumes take no writes, and no new volumes go there",
                 self.directory
             );
-        } else {
-            info!("{} takes writes again", self.directory);
         }
     }
 
@@ -1678,15 +1700,24 @@ pub(crate) fn is_read_only_mount(_path: &str) -> bool {
     false
 }
 
-/// False only for a filesystem that refuses all writes. Go's `takesNewFiles`.
-fn takes_new_files(dir: &str) -> bool {
+/// Create a file in dir and remove it. A full disk takes writes again once
+/// there is room, so that is no failure. Go's `tryNewFile`.
+fn try_new_file(dir: &str) -> io::Result<()> {
     let path = std::path::Path::new(dir).join(format!(".takes_writes_{}", uuid::Uuid::new_v4()));
     match fs::File::create_new(&path) {
         Ok(_) => {
             let _ = fs::remove_file(&path);
-            true
+            Ok(())
         }
-        Err(e) => e.kind() != io::ErrorKind::ReadOnlyFilesystem,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -2014,6 +2045,33 @@ fn parse_volume_filename(filename: &str) -> Option<(String, VolumeId)> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_only_a_later_success_clears_a_read_only_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.found_read_only();
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        loc.found_read_only();
+        loc.settle_read_only(seen, Ok(()));
+        assert!(loc.is_read_only(), "found read-only after the try");
+
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        loc.settle_read_only(seen, Err(io::Error::other("input/output error")));
+        assert!(loc.is_read_only(), "no file could be created");
+
+        loc.settle_read_only(seen, Ok(()));
+        assert!(!loc.is_read_only());
+    }
 
     #[test]
     fn test_staging_file_target() {

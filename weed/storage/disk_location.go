@@ -87,8 +87,10 @@ type DiskLocation struct {
 	readOnlyMount bool
 	// turnedReadOnly: the filesystem of dir or idxDir became read-only while the
 	// server runs, as Linux does when it finds an error in one. The volumes are
-	// read as before and take no writes or deletes.
-	turnedReadOnly atomic.Bool
+	// read as before and take no writes or deletes. It counts how often that
+	// was found since the disk last took writes, so that a check does not clear
+	// what was found after it had looked.
+	turnedReadOnly atomic.Uint64
 	syncBatch      SyncBatchOption
 	closeCh        chan struct{}
 }
@@ -964,7 +966,7 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 
 // isReadOnly reports whether the filesystem of the location takes no writes.
 func (l *DiskLocation) isReadOnly() bool {
-	return l.readOnlyMount || l.turnedReadOnly.Load()
+	return l.readOnlyMount || l.turnedReadOnly.Load() > 0
 }
 
 // checkReadOnly looks whether a filesystem turned read-only, or back. On newer
@@ -975,30 +977,40 @@ func (l *DiskLocation) checkReadOnly(writeFailed bool) {
 		return
 	}
 	if util.IsReadOnlyMount(l.Directory) || util.IsReadOnlyMount(l.IdxDirectory) {
-		l.setTurnedReadOnly(true)
-	} else if writeFailed || l.turnedReadOnly.Load() {
-		l.setTurnedReadOnly(!takesNewFiles(l.Directory) || !takesNewFiles(l.IdxDirectory))
+		l.foundReadOnly()
+	} else if seen := l.turnedReadOnly.Load(); writeFailed || seen > 0 {
+		l.settleReadOnly(seen, errors.Join(tryNewFile(l.Directory), tryNewFile(l.IdxDirectory)))
 	}
 }
 
-// takesNewFiles is false only for a filesystem that refuses all writes.
-func takesNewFiles(dir string) bool {
+// tryNewFile creates a file in dir and removes it. A full disk takes writes
+// again once there is room, so that is no failure.
+func tryNewFile(dir string) error {
 	f, err := os.CreateTemp(dir, ".takes_writes_*")
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return nil
+	}
 	if err != nil {
-		return !errors.Is(err, syscall.EROFS)
+		return err
 	}
 	f.Close()
 	os.Remove(f.Name())
-	return true
+	return nil
 }
 
-func (l *DiskLocation) setTurnedReadOnly(on bool) {
-	if l.turnedReadOnly.Swap(on) == on {
-		return
-	}
-	if on {
-		glog.Errorf("%s turned read-only: its volumes take no writes, and no new volumes go there", l.Directory)
-	} else {
+// settleReadOnly takes in what trying has shown. Only a file that could be
+// created clears the mark, and only if nothing has found the disk read-only
+// since seen, before the try. Another error tells neither way.
+func (l *DiskLocation) settleReadOnly(seen uint64, tried error) {
+	if errors.Is(tried, syscall.EROFS) {
+		l.foundReadOnly()
+	} else if tried == nil && seen > 0 && l.turnedReadOnly.CompareAndSwap(seen, 0) {
 		glog.V(0).Infof("%s takes writes again", l.Directory)
+	}
+}
+
+func (l *DiskLocation) foundReadOnly() {
+	if l.turnedReadOnly.Add(1) == 1 {
+		glog.Errorf("%s turned read-only: its volumes take no writes, and no new volumes go there", l.Directory)
 	}
 }

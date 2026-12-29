@@ -2095,7 +2095,7 @@ pub struct Volume {
     pub location_disk_space_low: Arc<AtomicBool>,
     /// Shared flag from the parent DiskLocation: its filesystem turned
     /// read-only. Go's `v.location.turnedReadOnly`.
-    pub location_read_only: Arc<AtomicBool>,
+    pub location_read_only: Arc<AtomicU64>,
 
     last_modified_ts_seconds: AtomicU64,
     pub last_disk_check_ns: Arc<std::sync::atomic::AtomicI64>, // for phantom volume detection cache
@@ -2374,7 +2374,7 @@ impl Volume {
             writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
-            location_read_only: Arc::new(AtomicBool::new(false)),
+            location_read_only: Arc::new(AtomicU64::new(0)),
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
@@ -2439,7 +2439,7 @@ impl Volume {
             writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
-            location_read_only: Arc::new(AtomicBool::new(false)),
+            location_read_only: Arc::new(AtomicU64::new(0)),
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
@@ -4982,7 +4982,7 @@ impl Volume {
             || self.writes_stopped.load(Ordering::Acquire)
             || self.io_unavailable.is_set()
             || self.location_disk_space_low.load(Ordering::Relaxed)
-            || self.location_read_only.load(Ordering::Relaxed)
+            || self.location_read_only.load(Ordering::Relaxed) > 0
     }
 
     /// Mirrors Go's ReadOnlyReasons: `no_write_or_delete` already covers the
@@ -4993,7 +4993,7 @@ impl Volume {
         let no_write_or_delete = flag_or_delete
             || self.writes_stopped.load(Ordering::Acquire)
             || self.io_unavailable.is_set()
-            || self.location_read_only.load(Ordering::Relaxed);
+            || self.location_read_only.load(Ordering::Relaxed) > 0;
         let disk_space_low = self.location_disk_space_low.load(Ordering::Relaxed);
         (
             no_write_or_delete || no_write_can_delete || disk_space_low,
@@ -8078,7 +8078,7 @@ impl Volume {
     /// read-only. Go's `Volume.checkReadOnlyDisk`.
     fn check_read_only_disk(&self, e: &io::Error) {
         if e.kind() == io::ErrorKind::ReadOnlyFilesystem
-            && !self.location_read_only.swap(true, Ordering::Relaxed)
+            && self.location_read_only.fetch_add(1, Ordering::Relaxed) == 0
         {
             error!(
                 volume_id = self.id.0,
@@ -8918,7 +8918,7 @@ mod tests {
                 let mut other = batch_needle(2, 0xbb, b"not-indexed");
                 v.write_needle(&mut other, true, false).unwrap_err();
             }
-            assert!(v.location_read_only.load(Ordering::Relaxed));
+            assert!(v.location_read_only.load(Ordering::Relaxed) > 0);
         }
     }
 

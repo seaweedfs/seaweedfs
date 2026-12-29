@@ -845,7 +845,7 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	// The location is attached when the volume joins a disk location, which is
 	// after NewVolume hands it back.
 	diskSpaceLow = v.location != nil && v.location.isDiskSpaceLow.Load()
-	noWriteOrDelete = noWriteOrDelete || v.location != nil && v.location.turnedReadOnly.Load()
+	noWriteOrDelete = noWriteOrDelete || v.location != nil && v.location.turnedReadOnly.Load() > 0
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
 }
 
@@ -866,7 +866,7 @@ func (v *Volume) checkReadWriteError(err error) {
 // the filesystem read-only.
 func (v *Volume) checkReadOnlyDisk(err error) {
 	if errors.Is(err, syscall.EROFS) && v.location != nil {
-		v.location.setTurnedReadOnly(true)
+		v.location.foundReadOnly()
 	}
 }
 

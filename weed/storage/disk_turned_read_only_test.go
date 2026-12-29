@@ -146,3 +146,21 @@ func TestIndexThatTurnsReadOnlyStopsTheWrites(t *testing.T) {
 		})
 	}
 }
+
+// The check tries out whether the disk takes writes. A write can find it
+// read-only between that and the check saying so, and the disk may answer the
+// try with another error.
+func TestOnlyALaterSuccessClearsAReadOnlyMark(t *testing.T) {
+	l := &DiskLocation{}
+	l.foundReadOnly()
+	seen := l.turnedReadOnly.Load()
+	l.foundReadOnly()
+	l.settleReadOnly(seen, nil)
+	require.True(t, l.isReadOnly(), "a write found the disk read-only after the try")
+
+	l.settleReadOnly(l.turnedReadOnly.Load(), &os.PathError{Op: "open", Path: "x", Err: syscall.EIO})
+	require.True(t, l.isReadOnly(), "a file that could not be created says nothing good")
+
+	l.settleReadOnly(l.turnedReadOnly.Load(), nil)
+	require.False(t, l.isReadOnly())
+}
