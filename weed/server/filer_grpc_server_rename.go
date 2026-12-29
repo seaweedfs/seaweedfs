@@ -1120,7 +1120,8 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	if existingTarget != nil {
 		replaced := existingTarget
-		if !replaced.IsDirectory() {
+		// no event is sent of a rename out of the folder of the metadata log
+		if !replaced.IsDirectory() && !strings.HasPrefix(string(oldPath), filer.SystemLogDir) {
 			replaced = filer.MarkedForEvent(replaced, filer.ExtReplacedByRenameKey)
 		}
 		*metadataEvents = append(*metadataEvents, metadataEvent{
