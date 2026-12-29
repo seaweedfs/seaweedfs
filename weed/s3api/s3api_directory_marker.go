@@ -263,8 +263,8 @@ const directoryMarkerRemoveAttempts = 3
 
 // busyKeyDeleteTimeout bounds how long the delete of a key goes on, once it holds
 // the object write lock, while other clients keep writing the key. A routed write
-// does not take that lock. The pauses in between also count towards what the
-// request may wait for all its keys (see withFilerRetryBudget).
+// does not take that lock. It is also what one request may pause for all its busy
+// keys together (see withFilerRetryBudget).
 var busyKeyDeleteTimeout = 5 * time.Second
 
 // errDirectoryMarkerChanged answers a removal whose guard failed: the entry is no
@@ -487,7 +487,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 		if attempt >= directoryMarkerRemoveAttempts {
 			pause, goOn := time.Duration(min(attempt, 50))*time.Millisecond, locked && time.Now().Before(giveUpAt)
 			if budget := filerRetryBudgetFrom(ctx); goOn && budget != nil {
-				pause, goOn = budget.take(pause) // the keys of one request share it
+				pause, goOn = budget.takeFrom(&budget.busyKeys, pause) // the keys of one request share it
 			}
 			if !goOn {
 				return 0, errDirectoryMarkerChanged

@@ -1803,12 +1803,14 @@ type filerRetryBudgetKey struct{}
 type filerRetryBudget struct {
 	mu        sync.Mutex
 	remaining time.Duration
+	// what the request may pause for keys that other clients keep writing
+	busyKeys time.Duration
 }
 
 // withFilerRetryBudget hands every retryFilerOp reached through ctx one shared
 // allowance, so per-key backoff no longer multiplies by the number of keys.
 func withFilerRetryBudget(ctx context.Context, total time.Duration) context.Context {
-	return context.WithValue(ctx, filerRetryBudgetKey{}, &filerRetryBudget{remaining: total})
+	return context.WithValue(ctx, filerRetryBudgetKey{}, &filerRetryBudget{remaining: total, busyKeys: busyKeyDeleteTimeout})
 }
 
 func filerRetryBudgetFrom(ctx context.Context) *filerRetryBudget {
@@ -1818,15 +1820,19 @@ func filerRetryBudgetFrom(ctx context.Context) *filerRetryBudget {
 
 // take reserves up to d of what is left, reporting false once nothing is.
 func (b *filerRetryBudget) take(d time.Duration) (time.Duration, bool) {
+	return b.takeFrom(&b.remaining, d)
+}
+
+func (b *filerRetryBudget) takeFrom(left *time.Duration, d time.Duration) (time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.remaining <= 0 {
+	if *left <= 0 {
 		return 0, false
 	}
-	if d > b.remaining {
-		d = b.remaining
+	if d > *left {
+		d = *left
 	}
-	b.remaining -= d
+	*left -= d
 	return d, true
 }
 

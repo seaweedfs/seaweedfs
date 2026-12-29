@@ -312,8 +312,10 @@ func newBusyKeyServer(t *testing.T, writes int) (*S3ApiServer, *ambiguousPutFile
 // object is no longer the one it had read. It goes on until it gets one, for as
 // long as a client can be left waiting.
 func TestDeleteObjectGoesOnWhileTheKeyIsWritten(t *testing.T) {
-	timeout := busyKeyDeleteTimeout
-	t.Cleanup(func() { busyKeyDeleteTimeout = timeout })
+	timeout, budget := busyKeyDeleteTimeout, filerRetryRequestBudget
+	t.Cleanup(func() { busyKeyDeleteTimeout, filerRetryRequestBudget = timeout, budget })
+	// the pauses for a busy key are not taken from those for a failing filer
+	filerRetryRequestBudget = 10 * time.Millisecond
 	for _, tt := range []struct {
 		name    string
 		writes  int
@@ -344,9 +346,9 @@ func TestDeleteObjectGoesOnWhileTheKeyIsWritten(t *testing.T) {
 // A request may name busy keys as often as it likes: it does not wait for each of
 // them anew.
 func TestDeleteObjectsWaitsOnceForBusyKeys(t *testing.T) {
-	budget := filerRetryRequestBudget
-	t.Cleanup(func() { filerRetryRequestBudget = budget })
-	filerRetryRequestBudget = 100 * time.Millisecond
+	timeout := busyKeyDeleteTimeout
+	t.Cleanup(func() { busyKeyDeleteTimeout = timeout })
+	busyKeyDeleteTimeout = 100 * time.Millisecond
 	s3a, _ := newBusyKeyServer(t, math.MaxInt)
 	const deletes = 20
 	body := "<Delete>" + strings.Repeat("<Object><Key>k</Key></Object>", deletes) + "</Delete>"
