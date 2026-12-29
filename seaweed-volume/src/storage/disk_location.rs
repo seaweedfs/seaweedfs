@@ -1073,6 +1073,11 @@ impl DiskLocation {
         self.volumes_in_creation.load(Ordering::Relaxed)
     }
 
+    /// Slots that volumes have, including those that are being created.
+    pub fn slots_taken(&self) -> usize {
+        self.volumes_len() + self.volumes_in_creation()
+    }
+
     /// Number of local volumes of `collection` that still take writes: not
     /// read-only and, when `volume_size_limit` is known (non zero), with a .dat
     /// below it. The .dat size is what the master compares with the limit to

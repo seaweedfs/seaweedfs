@@ -322,7 +322,6 @@ impl Store {
             if &loc.disk_type != disk_type {
                 continue;
             }
-            let in_creation = loc.volumes_in_creation();
             // Go treats MaxVolumeCount == 0 as unlimited (hasFreeDiskLocation)
             let max = loc.max_volume_count.load(Ordering::Relaxed) as i64;
             let effective_free = if max == 0 {
@@ -330,9 +329,8 @@ impl Store {
             } else {
                 // Go formula: currentFreeCount = (MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()
                 //             currentFreeCount /= DataShardsCount
-                let taken = loc.volumes_len() + in_creation;
-                let free_count =
-                    (max - taken as i64) * DATA_SHARDS_COUNT as i64 - loc.ec_shard_count() as i64;
+                let free_count = (max - loc.slots_taken() as i64) * DATA_SHARDS_COUNT as i64
+                    - loc.ec_shard_count() as i64;
                 free_count / DATA_SHARDS_COUNT as i64
             };
             if effective_free <= 0 {
@@ -350,7 +348,7 @@ impl Store {
                 continue;
             }
             let load = (
-                in_creation,
+                loc.volumes_in_creation(),
                 loc.writable_collection_volumes_len(collection, volume_size_limit),
             );
             if best.is_none_or(|(_, min_load, max_free)| {
@@ -387,7 +385,7 @@ impl Store {
             let effective_free = if max == 0 {
                 i64::MAX
             } else {
-                let mut free_slots = max - loc.volumes_len() as i64;
+                let mut free_slots = max - loc.slots_taken() as i64;
                 if replace_vid.is_some_and(|vid| loc.find_volume(vid).is_some()) {
                     free_slots += 1;
                 }
@@ -2249,12 +2247,12 @@ fn ec_free_shard_count(loc: &DiskLocation, data_shard_count: u32) -> i64 {
         // the less-loaded one. Clamp to ≥ 1 so the disk stays eligible
         // for placement no matter how loaded it is.
         const UNLIMITED_FREE: i64 = 1 << 60;
-        let used = (loc.volumes_len() as i64)
+        let used = (loc.slots_taken() as i64)
             .saturating_mul(dsc)
             .saturating_add(loc.ec_shard_count() as i64);
         return UNLIMITED_FREE.saturating_sub(used).max(1);
     }
-    let mut free = (max - loc.volumes_len() as i64) * dsc;
+    let mut free = (max - loc.slots_taken() as i64) * dsc;
     free -= loc.ec_shard_count() as i64;
     if free < 0 {
         return 0;
@@ -2539,6 +2537,40 @@ mod tests {
                 .place_volume(VolumeId(2), DiskType::HardDrive, &spec)
                 .is_ok()
         );
+    }
+
+    /// The slot of a volume that is being created is taken for copies and EC shards
+    /// as well.
+    #[test]
+    fn test_a_creation_in_progress_takes_its_slot() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                1,
+                DiskType::HardDrive,
+                MinFreeSpace::Bytes(0),
+                Vec::new(),
+            )
+            .unwrap();
+        let free = |store: &Store| {
+            (
+                store.find_free_location_predicate(|_| true, None),
+                ec_free_shard_count(&store.locations[0], 10),
+            )
+        };
+
+        let spec = VolumeSpec::default();
+        let in_creation = store.place_volume(VolumeId(1), DiskType::HardDrive, &spec);
+        assert!(in_creation.is_ok());
+        assert_eq!(free(&store), (None, 0));
+        let second = store.place_volume(VolumeId(2), DiskType::HardDrive, &spec);
+        assert!(second.is_err());
+        drop(in_creation);
+        assert_eq!(free(&store), (Some(0), 10));
     }
 
     // Mirrors Go's TestAddVolumeAllowsPreallocationWhereUnsupported: where

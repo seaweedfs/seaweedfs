@@ -1813,7 +1813,8 @@ impl VolumeServer for VolumeGrpcService {
             if asked_for.strong_count() == 0 {
                 drop(store);
                 tracing::warn!(volume_id = vid.0, "created too late, discarded");
-                return volume.destroy(false, false, false);
+                // only if empty: it can have opened files that an unmount left
+                return volume.destroy(true, false, true);
             }
             store.add_created_volume(place, vid, volume)?;
             drop(store);
@@ -17054,19 +17055,36 @@ mod tests {
 
     /// A pipe that nobody writes to stands in for a file on a disk that hangs: the
     /// store stays free, and other volumes can be created meanwhile. The volume is
-    /// taken in once the disk answers, unless the master has given it up.
+    /// taken in once the disk answers, unless the master has given it up. Then its
+    /// files go as well, but not those that an unmounted volume left.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_allocate_volume_on_a_disk_that_hangs_does_not_hold_the_store() {
-        for given_up in [false, true] {
-            allocate_volume_on_a_disk_that_hangs(given_up).await;
+        for (given_up, unmounted_before) in [(false, false), (true, false), (true, true)] {
+            allocate_volume_on_a_disk_that_hangs(given_up, unmounted_before).await;
         }
     }
 
     #[cfg(unix)]
-    async fn allocate_volume_on_a_disk_that_hangs(given_up: bool) {
+    async fn allocate_volume_on_a_disk_that_hangs(given_up: bool, unmounted_before: bool) {
         let (service, tmp) = make_local_service_with_volume("", None);
         let state = service.state.clone();
+        if unmounted_before {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(VolumeId(7), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let (_, volume) = store.find_volume(VolumeId(7)).unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                data: b"data".to_vec(),
+                ..Needle::default()
+            };
+            volume.write_needle(&mut n, true, false).unwrap();
+            drop(volume);
+            assert!(store.unmount_volume(VolumeId(7)).unwrap());
+            std::fs::remove_file(tmp.path().join("7.vif")).unwrap();
+        }
         let allocate = |vid: u32| {
             let service = VolumeGrpcService {
                 state: state.clone(),
@@ -17123,7 +17141,10 @@ mod tests {
         assert!(store.has_volume(VolumeId(8)));
         assert_eq!(store.locations[0].volumes_in_creation(), 0);
         assert_eq!(store.has_volume(VolumeId(7)), !given_up);
-        assert_eq!(tmp.path().join("7.dat").exists(), !given_up);
+        assert_eq!(
+            tmp.path().join("7.dat").exists(),
+            !given_up || unmounted_before
+        );
     }
 
     #[tokio::test]
