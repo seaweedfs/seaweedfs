@@ -244,15 +244,13 @@ public class SeaweedFileSystem extends FileSystem {
 
         path = qualify(path);
 
-        FilerProto.Entry entry = seaweedFileSystemStore.lookupEntry(path);
-
-        if (entry == null) {
-            return true;
+        // false says that nothing was deleted
+        if (path.isRoot() || seaweedFileSystemStore.lookupEntry(path) == null) {
+            return false;
         }
 
-        FileStatus fileStatus = getFileStatus(path);
-
-        return seaweedFileSystemStore.deleteEntries(path, fileStatus.isDirectory(), recursive);
+        seaweedFileSystemStore.deleteEntry(path, recursive);
+        return true;
 
     }
 
@@ -351,6 +349,20 @@ public class SeaweedFileSystem extends FileSystem {
         path = qualify(path);
 
         seaweedFileSystemStore.setPermission(path, permission);
+    }
+
+    /**
+     * Set the modification and the access time of a path.
+     *
+     * @param path  The path
+     * @param mtime The modification time in milliseconds, or -1 to leave it as it is
+     * @param atime The access time in milliseconds, or -1 to leave it as it is
+     */
+    @Override
+    public void setTimes(Path path, long mtime, long atime) throws IOException {
+        LOG.debug("setTimes path: {}", path);
+
+        seaweedFileSystemStore.setTimes(qualify(path), mtime, atime);
     }
 
     Path qualify(Path path) {

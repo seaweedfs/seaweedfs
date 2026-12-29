@@ -19,7 +19,7 @@ This document audits the advertised API versions in `handleApiVersions()` agains
 | 10 | FindCoordinator | v0-v3 | v0-v3 | v0-v3 | ✅ Match |
 | 11 | JoinGroup | v0-v6 | v0-v6 | v0-v6 | ✅ Match |
 | 14 | SyncGroup | v0-v5 | v0-v5 | v0-v5 | ✅ Match |
-| 8 | OffsetCommit | v0-v2 | v0-v2 | v0-v2 | ✅ Match |
+| 8 | OffsetCommit | v2 | v2 | v2 | ✅ Match |
 | 9 | OffsetFetch | v0-v5 | v0-v5 | v0-v5 | ✅ Match |
 | 12 | Heartbeat | v0-v4 | v0-v4 | v0-v4 | ✅ Match |
 | 13 | LeaveGroup | v0-v4 | v0-v4 | v0-v4 | ✅ Match |
@@ -43,7 +43,7 @@ This document audits the advertised API versions in `handleApiVersions()` agains
 - **SyncGroup (v0-v5)**: Full consumer group protocol support
 - **Heartbeat (v0-v4)**: Consumer group session management
 - **LeaveGroup (v0-v4)**: Clean consumer group exit
-- **OffsetCommit (v0-v2)**: Consumer offset persistence
+- **OffsetCommit (v2)**: Consumer offset persistence. v0 and v1 are not offered, as in Kafka 4.0
 - **OffsetFetch (v0-v5)**: v3+ includes throttle_time_ms, v5+ includes leader_epoch
 
 ### Topic Management

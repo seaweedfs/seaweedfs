@@ -78,6 +78,10 @@ func (fs *FilerSource) SetHttpClient(client *util_http_client.HTTPClient) {
 	fs.httpClient = client
 }
 
+func (fs *FilerSource) HttpClient() *util_http_client.HTTPClient {
+	return fs.httpClient
+}
+
 func (fs *FilerSource) SetFilerJwtProvider(provider security.FilerJwtProvider) {
 	fs.jwtForFiler = provider
 }
@@ -104,6 +108,9 @@ func (fs *FilerSource) ProxyByFiler() bool {
 }
 
 func (fs *FilerSource) FilerJwt() security.FilerJwtProvider {
+	if fs == nil {
+		return nil
+	}
 	return fs.jwtForFiler
 }
 

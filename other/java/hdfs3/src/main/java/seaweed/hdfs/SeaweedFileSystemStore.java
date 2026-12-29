@@ -1,12 +1,17 @@
 package seaweed.hdfs;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSInputStream;
 import org.apache.hadoop.fs.FileAlreadyExistsException;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.ParentNotDirectoryException;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.PathIsNotEmptyDirectoryException;
 import org.apache.hadoop.fs.permission.FsPermission;
+import org.apache.hadoop.fs.permission.FsCreateModes;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +23,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BiConsumer;
 
 import static seaweed.hdfs.SeaweedFileSystem.*;
 
@@ -66,16 +72,20 @@ public class SeaweedFileSystemStore {
     }
 
     public boolean createDirectory(final Path path, UserGroupInformation currentUser,
-            final FsPermission permission, final FsPermission umask) {
+            final FsPermission permission, final FsPermission umask) throws IOException {
 
         LOG.debug("createDirectory path: {} permission: {} umask: {}",
                 path,
                 permission,
                 umask);
 
+        if (isBelowFile(path)) {
+            throw new ParentNotDirectoryException(path + " is below a file");
+        }
+
         return filerClient.mkdirs(
                 path.toUri().getPath(),
-                permissionToMode(permission, true),
+                permissionToMode(FsCreateModes.applyUMask(permission, umask), true),
                 currentUser.getUserName(),
                 currentUser.getGroupNames());
     }
@@ -125,24 +135,27 @@ public class SeaweedFileSystemStore {
         return fileStatus;
     }
 
-    public boolean deleteEntries(final Path path, boolean isDirectory, boolean recursive) {
-        LOG.debug("deleteEntries path: {} isDirectory {} recursive: {}",
-                path,
-                String.valueOf(isDirectory),
-                String.valueOf(recursive));
+    /** Deletes an existing path other than the root, or throws. */
+    public void deleteEntry(final Path path, boolean recursive) throws IOException {
+        LOG.debug("deleteEntry path: {} recursive: {}", path, recursive);
 
-        if (path.isRoot()) {
-            return true;
+        String error;
+        try {
+            error = filerClient.getBlockingStub().deleteEntry(FilerProto.DeleteEntryRequest.newBuilder()
+                    .setDirectory(getParentDirectory(path))
+                    .setName(path.getName())
+                    .setIsDeleteData(true)
+                    .setIsRecursive(recursive)
+                    .build()).getError();
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to delete " + path + ": " + e.getMessage(), e);
         }
-
-        if (recursive && isDirectory) {
-            List<FilerProto.Entry> entries = filerClient.listEntries(path.toUri().getPath());
-            for (FilerProto.Entry entry : entries) {
-                deleteEntries(new Path(path, entry.getName()), entry.getIsDirectory(), true);
-            }
+        if (error.startsWith("fail to delete non-empty folder")) {
+            throw new PathIsNotEmptyDirectoryException(path.toString());
         }
-
-        return filerClient.deleteEntry(getParentDirectory(path), path.getName(), true, recursive, true);
+        if (!error.isEmpty()) {
+            throw new IOException("Failed to delete " + path + ": " + error);
+        }
     }
 
     private FileStatus doGetFileStatus(Path path, FilerProto.Entry entry) {
@@ -151,8 +164,8 @@ public class SeaweedFileSystemStore {
         boolean isDir = entry.getIsDirectory();
         int block_replication = 1;
         int blocksize = this.conf.getInt(FS_SEAWEED_BUFFER_SIZE, FS_SEAWEED_DEFAULT_BUFFER_SIZE);
-        long modification_time = attributes.getMtime() * 1000; // milliseconds
-        long access_time = 0;
+        long modification_time = attributes.getMtime() * 1000 + attributes.getMtimeNs() / 1000000; // milliseconds
+        long access_time = attributes.getAtime() * 1000 + attributes.getAtimeNs() / 1000000;
         FsPermission permission = FsPermission.createImmutable((short) attributes.getFileMode());
         String owner = attributes.getUserName();
         String group = attributes.getGroupNameCount() > 0 ? attributes.getGroupName(0) : "";
@@ -308,28 +321,15 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setOwner path:{} owner:{} group:{}", path, owner, group);
 
-        FilerProto.Entry entry = lookupEntry(path);
-        if (entry == null) {
-            LOG.debug("setOwner path:{} entry:{}", path, entry);
-            return;
-        }
-
-        FilerProto.Entry.Builder entryBuilder = entry.toBuilder();
-        FilerProto.FuseAttributes.Builder attributesBuilder = entry.getAttributes().toBuilder();
-
-        if (owner != null) {
-            attributesBuilder.setUserName(owner);
-        }
-        if (group != null) {
-            attributesBuilder.clearGroupName();
-            attributesBuilder.addGroupName(group);
-        }
-
-        entryBuilder.setAttributes(attributesBuilder);
-
-        LOG.debug("setOwner path:{} entry:{}", path, entryBuilder);
-
-        filerClient.updateEntry(getParentDirectory(path), entryBuilder.build());
+        changeAttributes(path, (attributes, isDirectory) -> {
+            if (owner != null) {
+                attributes.setUserName(owner);
+            }
+            if (group != null) {
+                attributes.clearGroupName();
+                attributes.addGroupName(group);
+            }
+        });
 
     }
 
@@ -337,23 +337,59 @@ public class SeaweedFileSystemStore {
 
         LOG.debug("setPermission path:{} permission:{}", path, permission);
 
-        FilerProto.Entry entry = lookupEntry(path);
-        if (entry == null) {
-            LOG.debug("setPermission path:{} entry:{}", path, entry);
-            return;
+        changeAttributes(path, (attributes, isDirectory) ->
+                attributes.setFileMode(permissionToMode(permission, isDirectory)));
+
+    }
+
+    /** Sets the times in milliseconds; a negative one stays as it is. */
+    public void setTimes(Path path, long mtime, long atime) throws IOException {
+
+        LOG.debug("setTimes path:{} mtime:{} atime:{}", path, mtime, atime);
+
+        changeAttributes(path, (attributes, isDirectory) -> {
+            if (mtime >= 0) {
+                attributes.setMtime(mtime / 1000).setMtimeNs((int) (mtime % 1000) * 1000000);
+            }
+            if (atime >= 0) {
+                attributes.setAtime(atime / 1000).setAtimeNs((int) (atime % 1000) * 1000000);
+            }
+        });
+
+    }
+
+    /**
+     * Changes attributes of an existing path. The filer takes the entry back only if it is still the one read
+     * here, so what another client writes at the same time is not lost.
+     */
+    private void changeAttributes(Path path, BiConsumer<FilerProto.FuseAttributes.Builder, Boolean> change)
+            throws IOException {
+        String directory = getParentDirectory(path);
+        for (int attempt = 1;; attempt++) {
+            try {
+                FilerProto.Entry entry = filerClient.getBlockingStub().lookupDirectoryEntry(
+                        FilerProto.LookupDirectoryEntryRequest.newBuilder()
+                                .setDirectory(directory).setName(path.getName()).build()).getEntry();
+                FilerProto.Entry.Builder changed = entry.toBuilder();
+                change.accept(changed.getAttributesBuilder(), entry.getIsDirectory());
+                filerClient.getBlockingStub().updateEntry(FilerProto.UpdateEntryRequest.newBuilder()
+                        .setDirectory(directory)
+                        .setEntry(changed)
+                        .setCondition(FilerProto.WriteCondition.newBuilder()
+                                .addClauses(FilerProto.WriteCondition.Clause.newBuilder()
+                                        .setKind(FilerProto.WriteCondition.Kind.IF_ENTRY_EQUAL)
+                                        .setExpectedEntry(entry)))
+                        .build());
+                return;
+            } catch (StatusRuntimeException e) {
+                if (lookupEntry(path) == null) {
+                    throw new FileNotFoundException("File does not exist: " + path);
+                }
+                if (e.getStatus().getCode() != Status.Code.FAILED_PRECONDITION || attempt == 100) {
+                    throw new IOException("Failed to update " + path + ": " + e.getMessage(), e);
+                }
+            }
         }
-
-        FilerProto.Entry.Builder entryBuilder = entry.toBuilder();
-        FilerProto.FuseAttributes.Builder attributesBuilder = entry.getAttributes().toBuilder();
-
-        attributesBuilder.setFileMode(permissionToMode(permission, entry.getIsDirectory()));
-
-        entryBuilder.setAttributes(attributesBuilder);
-
-        LOG.debug("setPermission path:{} entry:{}", path, entryBuilder);
-
-        filerClient.updateEntry(getParentDirectory(path), entryBuilder.build());
-
     }
 
 }

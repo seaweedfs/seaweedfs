@@ -284,3 +284,28 @@ func TestLoadSecurityConfigurationOrErrorRefusesACandidateItCannotCheck(t *testi
 		t.Fatalf("configuration directory that is a file: %v", err)
 	}
 }
+
+// A list given in a WEED_ environment variable is split at commas as well as
+// spaces; a list from a file keeps its elements.
+func TestGetStringSliceSplitsEnvironmentListsAtCommas(t *testing.T) {
+	v := viper.New()
+	setEnvOverrides(v)
+	v.SetConfigType("toml")
+	assert.NoError(t, v.ReadConfig(strings.NewReader("[redis2]\nsuperLargeDirectories = [\"/a\", \"/b,c\"]\n")))
+	p := NewViperProxy(v)
+	for value, want := range map[string][]string{
+		"host1:6379,host2:6379":   {"host1:6379", "host2:6379"},
+		"host1:6379, host2:6379,": {"host1:6379", "host2:6379"},
+		"host1:6379 host2:6379":   {"host1:6379", "host2:6379"},
+		"host1:6379":              {"host1:6379"},
+		"":                        nil,
+	} {
+		t.Setenv("WEED_REDIS_CLUSTER2_ADDRESSES", value)
+		assert.Equal(t, want, p.GetStringSlice("redis_cluster2.addresses"), "%q", value)
+	}
+	assert.Equal(t, []string{"/a", "/b,c"}, p.GetStringSlice("redis2.superLargeDirectories"))
+
+	// data stored in another layout must not be read in the one of a super large directory
+	t.Setenv("WEED_CASSANDRA_SUPERLARGEDIRECTORIES", "/a,/b")
+	assert.Equal(t, []string{"/a,/b"}, p.GetStringSlice("cassandra.superLargeDirectories"))
+}

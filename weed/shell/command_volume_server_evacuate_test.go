@@ -32,6 +32,22 @@ func TestEvacuatePrefersLowerVolumeRatio(t *testing.T) {
 	}
 }
 
+func TestEvacuateSkipsServersInMaintenance(t *testing.T) {
+	volumes := mkByteVolumes(1, 1, 1)
+	source := makeByteNode("source", 10, 0, 0, volumes)
+	maintenance := makeByteNode("maintenance", 10, 0, 0, nil)
+	maintenance.info.Maintenance = true
+	other := makeByteNode("other", 10, 0, 0, mkByteVolumes(10, 4, 1))
+
+	moved, err := moveAwayOneNormalVolume(nil, nil, volumes[0], source, []*Node{maintenance, other}, false)
+	if err != nil || !moved {
+		t.Fatalf("evacuate: moved=%v, err=%v", moved, err)
+	}
+	if _, found := other.selectedVolumes[volumes[0].Id]; !found {
+		t.Fatal("expected the volume on the server not in maintenance")
+	}
+}
+
 func TestVolumeServerEvacuate(t *testing.T) {
 	targetServer := ""
 	volumeRack := "rack1"
@@ -145,6 +161,98 @@ func TestVolumeServerEvacuateEcPlansEveryShard(t *testing.T) {
 		if strings.HasPrefix(line, "moving ec volume") && strings.Fields(line)[6] == volumeServer {
 			t.Fatalf("a shard is planned onto the evacuated server: %s", line)
 		}
+	}
+}
+
+// Every rack and machine starts with no more shards of the volume than it can
+// lose, and has room for the shards of the evacuated server, the first one. The
+// servers that must not get them have the most free slots.
+func TestVolumeServerEvacuateEcKeepsRacksAndMachinesWithinParity(t *testing.T) {
+	type server struct {
+		id, rack string
+		volumes  int64 // slots for volumes
+		shards   []int // how many shards of the volume each disk holds
+	}
+	for name, servers := range map[string][]server{
+		"a rack with one shard per server": {
+			{"10.0.1.1:8080", "r1", 10, []int{2}}, {"10.0.1.2:8080", "r1", 10, []int{2}},
+			{"10.0.2.1:8080", "r2", 100, []int{1}}, {"10.0.2.2:8080", "r2", 100, []int{1}},
+			{"10.0.2.3:8080", "r2", 100, []int{1}}, {"10.0.2.4:8080", "r2", 100, []int{1}},
+			{"10.0.3.1:8080", "r3", 10, []int{2}}, {"10.0.3.2:8080", "r3", 10, []int{1}},
+			{"10.0.4.1:8080", "r4", 10, []int{2}}, {"10.0.4.2:8080", "r4", 10, []int{1}},
+		},
+		"a machine with one shard per server": {
+			{"10.0.0.1:8080", "r1", 10, []int{2}},
+			{"10.0.0.2:8080", "r1", 100, []int{1}}, {"10.0.0.2:8081", "r1", 100, []int{1}},
+			{"10.0.0.2:8082", "r1", 100, []int{1}}, {"10.0.0.2:8083", "r1", 100, []int{1}},
+			{"10.0.0.3:8080", "r1", 10, []int{3}}, {"10.0.0.4:8080", "r1", 10, []int{3}}, {"10.0.0.5:8080", "r1", 10, []int{2}},
+		},
+		"a server with shards on two disks": {
+			{"10.0.0.1:8080", "r1", 10, []int{2}},
+			{"10.0.0.2:8080", "r1", 100, []int{1, 3}},
+			{"10.0.0.3:8080", "r1", 10, []int{3}}, {"10.0.0.4:8080", "r1", 10, []int{3}}, {"10.0.0.5:8080", "r1", 10, []int{2}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			racks := make(map[string]*master_pb.RackInfo)
+			dc := &master_pb.DataCenterInfo{Id: "dc1"}
+			shard := 0
+			for _, srv := range servers {
+				disk := &master_pb.DiskInfo{MaxVolumeCount: srv.volumes}
+				for diskId, count := range srv.shards {
+					bits := uint32(1<<count-1) << shard
+					shard += count
+					disk.EcShardInfos = append(disk.EcShardInfos, &master_pb.VolumeEcShardInformationMessage{Id: 1, DiskId: uint32(diskId), EcIndexBits: bits})
+				}
+				if racks[srv.rack] == nil {
+					racks[srv.rack] = &master_pb.RackInfo{Id: srv.rack}
+					dc.RackInfos = append(dc.RackInfos, racks[srv.rack])
+				}
+				racks[srv.rack].DataNodeInfos = append(racks[srv.rack].DataNodeInfos, &master_pb.DataNodeInfo{Id: srv.id, DiskInfos: map[string]*master_pb.DiskInfo{"": disk}})
+			}
+			c := newEvacuateCommandForTest(0)
+			c.topologyInfo = &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{dc}}
+
+			if err := c.evacuateEcVolumes(nil, servers[0].id, false, false, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+
+			total, held := 0, make(map[string]int)
+			for _, srv := range servers {
+				count := ecShardCount(c.topologyInfo, srv.id)
+				total += count
+				host, _, _ := strings.Cut(srv.id, ":")
+				held["machine "+host] += count
+				if len(racks) > 1 {
+					held["rack "+srv.rack] += count
+				}
+			}
+			if left := ecShardCount(c.topologyInfo, servers[0].id); left != 0 || total != erasure_coding.TotalShardsCount {
+				t.Errorf("%d shards left on the evacuated server, %d in all", left, total)
+			}
+			for where, count := range held {
+				if count > erasure_coding.ParityShardsCount {
+					t.Errorf("%s has %d shards after the evacuation", where, count)
+				}
+			}
+		})
+	}
+}
+
+// A shard with copies on two disks of a server is lost once with it.
+func TestSortByEcShardsOfVolumeCountsACopyOnce(t *testing.T) {
+	node := func(id, rack string, disks ...uint32) *EcNode {
+		disk := &master_pb.DiskInfo{}
+		for diskId, bits := range disks {
+			disk.EcShardInfos = append(disk.EcShardInfos, &master_pb.VolumeEcShardInformationMessage{Id: 1, DiskId: uint32(diskId), EcIndexBits: bits})
+		}
+		return &EcNode{Info: &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"": disk}}, DC: "dc1", Rack: RackId(rack), FreeEcSlot: 10}
+	}
+	// three shards in the first rack, one of them twice, and four in the second
+	nodes := []*EcNode{node("10.0.2.1:8080", "r2", 0b110000), node("10.0.2.2:8080", "r2", 0b11000000), node("10.0.1.1:8080", "r1", 0b10, 0b1110)}
+	sortByEcShardsOfVolume(nodes, &master_pb.VolumeEcShardInformationMessage{Id: 1, EcIndexBits: 1})
+	if first := nodes[0].Info.Id; first != "10.0.1.1:8080" {
+		t.Errorf("the shard goes to %s first, want the rack with three", first)
 	}
 }
 

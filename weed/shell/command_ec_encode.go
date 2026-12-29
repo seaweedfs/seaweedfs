@@ -10,7 +10,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
 	"github.com/seaweedfs/seaweedfs/weed/ec"
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -136,7 +135,7 @@ func (c *commandEcEncode) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 			nodeCount++
 		})
 		if nodeCount < erasure_coding.ParityShardsCount {
-			glog.V(0).Infof("skip erasure coding with %d nodes, less than recommended %d nodes", nodeCount, erasure_coding.ParityShardsCount)
+			fmt.Fprintf(writer, "skip erasure coding with %d nodes, less than recommended %d nodes; use -force to encode anyway\n", nodeCount, erasure_coding.ParityShardsCount)
 			return nil
 		}
 	}
@@ -167,6 +166,12 @@ func (c *commandEcEncode) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 	}
 	if *batchSize < 0 {
 		return fmt.Errorf("-batchSize must be >= 0")
+	}
+
+	// The master default limits the shards only where the cluster can meet it.
+	// Without a rebalance nothing spreads them, so it stays.
+	if *applyBalancing {
+		rp = ec.EncodeReplicaPlacement(writer, topologyInfo, diskType, rp, *shardReplicaPlacement != "")
 	}
 
 	batches := ec.ChunkVolumeIds(volumeIds, *batchSize)
@@ -215,7 +220,7 @@ func newEcEncodeFlagSet(name string) (*flag.FlagSet, *ecEncodeFlags) {
 		maxParallelization:    fs.Int("maxParallelization", DefaultMaxParallelization, "run up to X tasks in parallel, whenever possible"),
 		batchSize:             fs.Int("batchSize", DefaultEcBatchSize, "encode/re-balance/verify/delete up to this many volumes at a time (0 = all in one batch)"),
 		forceChanges:          fs.Bool("force", false, "force the encoding even if the cluster has less than recommended 4 nodes"),
-		shardReplicaPlacement: fs.String("shardReplicaPlacement", "", "replica placement for EC shards, or master default if empty"),
+		shardReplicaPlacement: fs.String("shardReplicaPlacement", "", "replica placement for EC shards, or master default if empty, eased where the cluster cannot meet it"),
 		sourceDiskTypeStr:     fs.String("sourceDiskType", "", "filter source volumes by disk type (hdd, ssd, or empty for all)"),
 		diskTypeStr:           fs.String("diskType", "", "target disk type for EC shards (hdd, ssd, or empty for default hdd)"),
 		applyBalancing:        fs.Bool("rebalance", true, "re-balance EC shards after creation (default: true)"),

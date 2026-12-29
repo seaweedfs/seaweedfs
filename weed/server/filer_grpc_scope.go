@@ -803,7 +803,7 @@ func (fs *FilerServer) scopeCollection(ctx context.Context, p string) (string, e
 
 // scopeFindEntry implements scopeBackend on the filer.
 func (fs *FilerServer) scopeFindEntry(ctx context.Context, p string) (*filer_pb.Entry, error) {
-	entry, err := fs.filer.FindEntry(ctx, util.FullPath(p))
+	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
 	if err == filer_pb.ErrNotFound {
 		return nil, nil
 	}
@@ -815,7 +815,7 @@ func (fs *FilerServer) scopeFindEntry(ctx context.Context, p string) (*filer_pb.
 
 // scopeKvGet implements scopeBackend on the filer.
 func (fs *FilerServer) scopeKvGet(ctx context.Context, key []byte) ([]byte, error) {
-	value, err := fs.filer.Store.KvGet(ctx, key)
+	value, err := fs.linkRecordAtOwner(ctx, key)
 	if err == filer.ErrKvNotFound {
 		return nil, nil
 	}

@@ -12,6 +12,7 @@ import org.apache.http.util.EntityUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.*;
@@ -38,7 +39,7 @@ public class SeaweedRead {
             if (startOffset < chunkView.logicOffset) {
                 long gap = chunkView.logicOffset - startOffset;
                 LOG.debug("zero [{},{})", startOffset, startOffset + gap);
-                buf.position(buf.position() + (int) gap);
+                putZeros(buf, gap);
                 readCount += gap;
                 startOffset += gap;
             }
@@ -62,7 +63,7 @@ public class SeaweedRead {
         if (startOffset < limit) {
             long gap = limit - startOffset;
             LOG.debug("zero2 [{},{})", startOffset, startOffset + gap);
-            buf.position(buf.position() + (int) gap);
+            putZeros(buf, gap);
             readCount += gap;
             startOffset += gap;
         }
@@ -119,6 +120,19 @@ public class SeaweedRead {
         buf.put(chunkData, srcOffset, len);
 
         return len;
+    }
+
+    // EntityUtils.toByteArray copies a body twice, in pieces of 4 KB. One of a known length is read into its array.
+    private static byte[] toByteArray(HttpEntity entity) throws IOException {
+        long length = entity.getContentLength();
+        if (length < 0 || length > Integer.MAX_VALUE) {
+            return EntityUtils.toByteArray(entity);
+        }
+        byte[] data = new byte[(int) length];
+        try (DataInputStream content = new DataInputStream(entity.getContent())) {
+            content.readFully(data);
+        }
+        return data;
     }
 
     public static byte[] doFetchFullChunkData(FilerClient filerClient, ChunkView chunkView,
@@ -216,7 +230,7 @@ public class SeaweedRead {
                 }
             }
 
-            data = EntityUtils.toByteArray(entity);
+            data = toByteArray(entity);
 
             EntityUtils.consume(entity);
 
@@ -241,6 +255,15 @@ public class SeaweedRead {
 
         return data;
 
+    }
+
+    private static final byte[] ZEROS = new byte[64 * 1024];
+
+    // the buffer may hold what an earlier read left in it
+    private static void putZeros(ByteBuffer buf, long count) {
+        for (; count > 0; count -= ZEROS.length) {
+            buf.put(ZEROS, 0, (int) Math.min(count, ZEROS.length));
+        }
     }
 
     protected static List<ChunkView> viewFromVisibles(List<VisibleInterval> visibleIntervals, long offset, long size) {

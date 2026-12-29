@@ -85,6 +85,16 @@ func (store *FilerEtcStore) deleteServiceAccount(ctx context.Context, saId strin
 		return err
 	}
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		// the filer's delete succeeds for a file that is not there
+		if _, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: filer.IamConfigDirectory + "/" + IamServiceAccountsDirectory,
+			Name:      saId + ".json",
+		}); err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				return credential.ErrServiceAccountNotFound
+			}
+			return err
+		}
 		resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
 			Directory: filer.IamConfigDirectory + "/" + IamServiceAccountsDirectory,
 			Name:      saId + ".json",

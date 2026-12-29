@@ -357,13 +357,17 @@ public class FilerClient extends FilerGrpcClient {
 
     public boolean deleteEntry(String parent, String entryName, boolean isDeleteFileChunk, boolean isRecursive, boolean ignoreRecusiveError) {
         try {
-            this.getBlockingStub().deleteEntry(FilerProto.DeleteEntryRequest.newBuilder()
+            FilerProto.DeleteEntryResponse response = this.getBlockingStub().deleteEntry(FilerProto.DeleteEntryRequest.newBuilder()
                     .setDirectory(parent)
                     .setName(entryName)
                     .setIsDeleteData(isDeleteFileChunk)
                     .setIsRecursive(isRecursive)
                     .setIgnoreRecursiveError(ignoreRecusiveError)
                     .build());
+            if (!response.getError().isEmpty()) {
+                LOG.warn("deleteEntry {}/{} error: {}", parent, entryName, response.getError());
+                return false;
+            }
         } catch (Exception e) {
             LOG.warn("deleteEntry {}/{}: {}", parent, entryName, e);
             return false;

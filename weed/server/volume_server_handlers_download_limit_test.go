@@ -4,20 +4,28 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
-func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
+// newDownloadLimitedServer has file 1,0123456789abcdef in a volume of
+// replication 001, and is over its download limit.
+func newDownloadLimitedServer(t *testing.T) *VolumeServer {
+	t.Helper()
 	dir := t.TempDir()
 	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
 		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}}, "",
@@ -46,7 +54,7 @@ func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
 	_, err := store.WriteVolumeNeedle(1, n, true, false)
 	require.NoError(t, err)
 
-	vs := &VolumeServer{
+	return &VolumeServer{
 		store:                         store,
 		ReadMode:                      "local",
 		concurrentDownloadLimit:       1,
@@ -54,6 +62,10 @@ func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
 		inflightDownloadDataTimeout:   50 * time.Millisecond,
 		inFlightDownloadDataLimitCond: sync.NewCond(new(sync.Mutex)),
 	}
+}
+
+func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
+	vs := newDownloadLimitedServer(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -62,6 +74,31 @@ func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
 
 	require.False(t, vs.checkDownloadLimit(w, r))
 	require.Equal(t, http.StatusTooManyRequests, w.Code)
+}
+
+// A read over the limit goes to a replica. When there is none, or it does not
+// answer, the read waits here like one of a volume without replicas: this server
+// has the file.
+func TestCheckDownloadLimitWaitsWhenNoReplicaAnswers(t *testing.T) {
+	down := newProxyTestHTTPServer(t, http.NotFoundHandler())
+	down.Close()
+	for name, replicas := range map[string][]*master_pb.Location{
+		"no replica left":   {{Url: "localhost:8080"}},
+		"a replica is down": {{Url: "localhost:8080"}, {Url: strings.TrimPrefix(down.URL, "http://")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			vs := newDownloadLimitedServer(t)
+			vs.ReadMode = "proxy"
+			vs.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+			vs.setCurrentMaster(newProxyTestMaster(t, replicas, nil))
+			operation.InvalidateVolumeIdLocationCache("1")
+			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache("1") })
+
+			w := httptest.NewRecorder()
+			require.False(t, vs.checkDownloadLimit(w, httptest.NewRequest(http.MethodGet, "/1,0123456789abcdef", nil)))
+			require.Equal(t, http.StatusTooManyRequests, w.Code)
+		})
+	}
 }
 
 func TestWaitForDownloadSlotSeesReleaseBeforeWaiting(t *testing.T) {

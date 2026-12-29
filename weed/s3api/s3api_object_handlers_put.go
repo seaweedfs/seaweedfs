@@ -479,21 +479,22 @@ type putFinalize struct {
 	lockKey     string
 	mutations   func() []*filer_pb.ObjectMutation
 	afterCreate func(entry *filer_pb.Entry) s3err.ErrorCode
-	// conditionAltKey names the entry a routed WriteCondition falls back to
-	// when the write path is absent — a suspended-versioning write points it
-	// at the latest version so check and write stay under the filer lock
+	// conditionAltKey is the .versions directory of a suspended-versioning
+	// write. Its pointer names the current version, unless that is the entry at
+	// the write path, so check and write stay under the filer lock
 	conditionAltKey string
 	// newVersion re-mints a versioned write's id at commit time, so the
 	// version orders after every write committed during its upload or lock
 	// wait. It renames entry and returns the new write path.
 	newVersion func(entry *filer_pb.Entry) string
-	// latestGuard reads the .versions entry before the id is minted and
-	// returns the condition the routed version PUT carries on it: a version
-	// committed in between may order after the new id, so the PUT re-mints.
+	// latestGuard returns the condition the routed version PUT carries on
+	// the .versions entry read before the id is minted: a version committed
+	// in between may order after the new id, so the PUT re-mints.
 	latestGuard func() (string, *filer_pb.WriteCondition)
 }
 
-const maxLatestGuardAttempts = 3
+// maxLatestGuardAttempts counts the one with the entry read before the upload.
+const maxLatestGuardAttempts = 4
 
 const (
 	// defaultUploadChunkSizeMB applies when the filer reports no -maxMB.
@@ -1400,7 +1401,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					guardKey, guard = finalize.latestGuard()
 				}
 				remintVersion()
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, guard, guardKey, finalizeMutations)
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, condAltKey != "", guard, guardKey, finalizeMutations)
 				if guard == nil || err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
 					break
 				}
@@ -2496,10 +2497,11 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 	// transaction. Only once the write has committed: retiring the marker for a write
 	// that then fails leaves the pointer naming a marker that is gone, and the read
 	// path heals that by promoting an older version, republishing the deleted key.
-	// A conditional suspended write checks "the null slot if present, else the
-	// latest version". Naming the pointed-at version as the fallback lets the
-	// routed transaction evaluate that rule under the filer lock instead of
-	// splitting check and write across a gateway lock that routed writes skip.
+	// A conditional suspended write is checked on the current version: the one
+	// the latest pointer names, or else the null slot. Naming the directory that
+	// holds the pointer lets the routed transaction evaluate that rule under the
+	// filer lock instead of splitting check and write across a gateway lock that
+	// routed writes skip.
 	conditionAltKey := ""
 	if headers, headersErr := parseConditionalHeaders(r); headersErr == s3err.ErrNone && headers.isSet {
 		// The filer resolves the latest pointer under the same lock that
@@ -2648,7 +2650,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	normalizedObject := removeDuplicateSlashes(object)
 
 	// Check if .versions directory exists to determine format
-	useInvertedFormat, err := s3a.getVersionIdFormat(bucket, normalizedObject)
+	useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(bucket, normalizedObject)
 	if err != nil {
 		glog.Errorf("putVersionedObject: %v", err)
 		return "", "", s3err.ErrInternalError, SSEResponseMetadata{}
@@ -2714,7 +2716,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	// directly — versioned objects sit on regular volumes and the
 	// lifecycle worker handles their expiration.
 	etag, errCode, sseMetadata = s3a.putToFiler(r, versionFilePath, body, bucket, normalizedObject, 1, 0,
-		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat), true, "")
+		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
 	if errCode != s3err.ErrNone {
 		glog.Errorf("putVersionedObject: failed to upload version: %v", errCode)
 		return "", "", errCode, SSEResponseMetadata{}
