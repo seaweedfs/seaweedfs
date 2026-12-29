@@ -292,16 +292,35 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	// and corrupt ones are regenerated; unsafe_ignore_sidecar bypasses the guard.
 	start := time.Now()
 	dataBaseFileName := path.Join(rebuildDataDir, baseFileName)
+	// The only sidecar may be on a disk left out above. The volume mounted from
+	// that disk still has it in memory: put it beside the rebuilt shards.
+	restoredSidecar := ""
+	if len(unavailable) > 0 && !req.UnsafeIgnoreSidecar && erasure_coding.FindBitrotSidecar(0, dataBaseFileName, dataBaseFileName, additionalDirs...) == "" {
+		prot, bitrotStatus := erasure_coding.SelectBitrotProtection(vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)))
+		if bitrotStatus == erasure_coding.BitrotOn && prot.Generation == 0 {
+			restoredSidecar = erasure_coding.BitrotSidecarPath(dataBaseFileName, 0)
+			if err := erasure_coding.SaveBitrotSidecar(restoredSidecar, prot); err != nil {
+				recordEcRebuild("failure", time.Since(start))
+				return nil, fmt.Errorf("restore bitrot sidecar: %w", err)
+			}
+		}
+	}
 	// Resolve the layout ONCE and use that same answer for the rebuild and for
 	// the backfill below: a manifest describing these shards has to record the
 	// geometry they were actually reconstructed with.
 	rebuildCtx, resolveErr := erasure_coding.ResolveRebuildECContext(dataBaseFileName, erasure_coding.BackgroundECContext(), additionalDirs)
 	if resolveErr != nil {
+		if restoredSidecar != "" {
+			os.Remove(restoredSidecar)
+		}
 		recordEcRebuild("failure", time.Since(start))
 		return nil, fmt.Errorf("resolve rebuild layout for %s: %v", dataBaseFileName, resolveErr)
 	}
 	generatedShardIds, err := erasure_coding.RebuildEcFiles(dataBaseFileName, rebuildCtx, req.UnsafeIgnoreSidecar, additionalDirs...)
 	if err != nil {
+		if restoredSidecar != "" {
+			os.Remove(restoredSidecar) // it may be what the shards disagree with
+		}
 		recordEcRebuild("failure", time.Since(start))
 		return nil, fmt.Errorf("RebuildEcFiles %s: %v", dataBaseFileName, err)
 	}

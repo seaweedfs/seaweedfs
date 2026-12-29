@@ -18,29 +18,34 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-// The shard of a failing disk is rebuilt and served from another disk of the
-// same server, which reads nothing from the failing one.
-func TestVolumeEcShardsRebuild_LeavesOutAnUnavailableDisk(t *testing.T) {
+func newServerWithAFailingAndAWorkingDisk(t *testing.T) (vs *VolumeServer, store *storage.Store, failing, working string) {
 	tempDir := t.TempDir()
-	failing, working := filepath.Join(tempDir, "failing"), filepath.Join(tempDir, "working")
+	failing, working = filepath.Join(tempDir, "failing"), filepath.Join(tempDir, "working")
 	require.NoError(t, os.MkdirAll(failing, 0o755))
 	require.NoError(t, os.MkdirAll(working, 0o755))
-	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+	store = storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
 		[]string{failing, working}, []int32{100, 100}, []util.MinFreeSpace{{}, {}}, "",
 		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType, types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
 	t.Cleanup(store.Close)
 	st, err := storage.NewState(t.TempDir())
 	require.NoError(t, err)
 	store.State = st
-	vs := &VolumeServer{store: store}
+	return &VolumeServer{store: store}, store, failing, working
+}
+
+// The shard of a failing disk is rebuilt and served from another disk of the
+// same server, which reads nothing from the failing one.
+func TestVolumeEcShardsRebuild_LeavesOutAnUnavailableDisk(t *testing.T) {
+	vs, store, failing, working := newServerWithAFailingAndAWorkingDisk(t)
 
 	const collection, vid = "col", needle.VolumeId(42)
 	onFailing := erasure_coding.EcShardFileName(collection, failing, int(vid))
 	onWorking := erasure_coding.EcShardFileName(collection, working, int(vid))
 	dat := make([]byte, 7000)
-	_, err = rand.Read(dat)
+	_, err := rand.Read(dat)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(onWorking+".dat", dat, 0o644))
 	prot, err := erasure_coding.WriteEcFiles(onWorking, nil)
@@ -95,24 +100,13 @@ func TestVolumeEcShardsRebuild_LeavesOutAnUnavailableDisk(t *testing.T) {
 // A sidecar on a failing disk is not read, so the rebuild cannot tell that the
 // volume has none and must not write a new one over it.
 func TestVolumeEcShardsRebuild_NoBitrotBackfillPastAnUnavailableDisk(t *testing.T) {
-	tempDir := t.TempDir()
-	failing, working := filepath.Join(tempDir, "failing"), filepath.Join(tempDir, "working")
-	require.NoError(t, os.MkdirAll(failing, 0o755))
-	require.NoError(t, os.MkdirAll(working, 0o755))
-	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
-		[]string{failing, working}, []int32{100, 100}, []util.MinFreeSpace{{}, {}}, "",
-		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType, types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
-	t.Cleanup(store.Close)
-	st, err := storage.NewState(t.TempDir())
-	require.NoError(t, err)
-	store.State = st
-	vs := &VolumeServer{store: store}
+	vs, store, failing, working := newServerWithAFailingAndAWorkingDisk(t)
 
 	const collection, vid = "col", needle.VolumeId(43)
 	onFailing := erasure_coding.EcShardFileName(collection, failing, int(vid))
 	onWorking := erasure_coding.EcShardFileName(collection, working, int(vid))
 	dat := make([]byte, 7000)
-	_, err = rand.Read(dat)
+	_, err := rand.Read(dat)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(onWorking+".dat", dat, 0o644))
 	prot, err := erasure_coding.WriteEcFiles(onWorking, nil)
@@ -134,4 +128,68 @@ func TestVolumeEcShardsRebuild_NoBitrotBackfillPastAnUnavailableDisk(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, []uint32{0}, resp.RebuiltShardIds)
 	require.NoFileExists(t, erasure_coding.BitrotSidecarPath(onWorking, 0))
+}
+
+// The rebuild checks its inputs against a sidecar that only the failing disk
+// had, as the volume mounted from that disk has it in memory.
+func TestVolumeEcShardsRebuild_ChecksAgainstTheSidecarOfAnUnavailableDisk(t *testing.T) {
+	vs, store, failing, working := newServerWithAFailingAndAWorkingDisk(t)
+
+	const collection, vid = "col", needle.VolumeId(44)
+	onFailing := erasure_coding.EcShardFileName(collection, failing, int(vid))
+	onWorking := erasure_coding.EcShardFileName(collection, working, int(vid))
+	dat := make([]byte, 7000)
+	_, err := rand.Read(dat)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(onWorking+".dat", dat, 0o644))
+	prot, err := erasure_coding.WriteEcFiles(onWorking, nil)
+	require.NoError(t, err)
+	require.NoError(t, erasure_coding.SaveBitrotSidecar(erasure_coding.BitrotSidecarPath(onFailing, 0), prot))
+	for _, base := range []string{onFailing, onWorking} {
+		require.NoError(t, os.WriteFile(base+".ecx", make([]byte, 16), 0o644))
+	}
+	var originals [2][]byte
+	for i := range originals {
+		originals[i], err = os.ReadFile(onWorking + erasure_coding.ToExt(i))
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.Rename(onWorking+erasure_coding.ToExt(0), onFailing+erasure_coding.ToExt(0)))
+	require.NoError(t, store.MountEcShards(collection, vid, 0, ""))
+
+	require.NoError(t, os.Rename(failing, failing+".gone"))
+	store.Locations[0].CheckDiskSpace(stats.DiskIOProbeConfig{MaxStatFailures: 1})
+	require.True(t, store.Locations[0].IsUnavailable())
+	rebuild := func() error {
+		_, err := vs.VolumeEcShardsRebuild(context.Background(), &volume_server_pb.VolumeEcShardsRebuildRequest{
+			VolumeId: uint32(vid), Collection: collection,
+		})
+		return err
+	}
+	corrupt := func(shardId int) {
+		name := onWorking + erasure_coding.ToExt(shardId)
+		shard, err := os.ReadFile(name)
+		require.NoError(t, err)
+		shard[0] ^= 0xff
+		require.NoError(t, os.WriteFile(name, shard, 0o644))
+	}
+
+	// More shards disagree with the sidecar than can be corrupt: it is not kept.
+	for shardId := 1; shardId <= 5; shardId++ {
+		corrupt(shardId)
+	}
+	require.ErrorContains(t, rebuild(), "suspect")
+	require.NoFileExists(t, erasure_coding.BitrotSidecarPath(onWorking, 0))
+	for shardId := 2; shardId <= 5; shardId++ {
+		corrupt(shardId) // back to what it was
+	}
+
+	require.NoError(t, rebuild())
+	for i, original := range originals {
+		rebuilt, err := os.ReadFile(onWorking + erasure_coding.ToExt(i))
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(original, rebuilt), "shard %d", i)
+	}
+	kept, err := erasure_coding.LoadBitrotSidecar(erasure_coding.BitrotSidecarPath(onWorking, 0))
+	require.NoError(t, err)
+	require.True(t, proto.Equal(prot, kept))
 }
