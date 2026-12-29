@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -572,22 +573,29 @@ func (s3a *S3ApiServer) lifecycleAbortMPU(ctx context.Context, req *s3_lifecycle
 	return retryLater("TRANSPORT_ERROR: removeUploadDir: " + s3err.GetAPIError(code).Code), nil
 }
 
+// pendingLatestPointerAge is the age up to which a delete marker can still be
+// waiting for its writer to set the latest pointer.
+const pendingLatestPointerAge = time.Minute
+
 // checkSoleSurvivorMarker returns nil to proceed with the delete, or a
 // terminal response when state has drifted: count != 1, the surviving
 // entry is a different version, the .versions/ directory's latest
 // pointer doesn't name versionId, or a bare null-version exists outside
-// .versions/. Pointer missing while a marker is present is treated as
-// retry-later — the create races with the directory metadata update.
+// .versions/. A pointer missing next to a new marker is treated as
+// retry-later — the create races with the directory metadata update. Next to
+// an older one it was lost or cleared, and the latest is what a read takes.
 func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, object, versionId string) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsDir := bucketDir + "/" + object + s3_constants.VersionsFolder
 	count := 0
 	var firstName string
+	var markerAge time.Duration
 	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.SeaweedList(ctx, client, versionsDir, "", func(entry *filer_pb.Entry, _ bool) error {
 			count++
 			if count == 1 && entry != nil {
 				firstName = entry.Name
+				markerAge = time.Since(time.Unix(entry.GetAttributes().GetMtime(), 0))
 			}
 			return nil
 		}, "", false, 2)
@@ -632,11 +640,21 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 	if versionsEntry == nil {
 		return noopResolved("NOT_FOUND"), nil
 	}
-	latest, hasPointer := versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey]
-	if !hasPointer || len(latest) == 0 {
-		return retryLater("PENDING_LATEST_POINTER"), nil
+	latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
+	if latest == "" {
+		if markerAge < pendingLatestPointerAge {
+			return retryLater("PENDING_LATEST_POINTER"), nil
+		}
+		current, err := s3a.getLatestObjectVersion(bucket, object)
+		if err != nil {
+			if isObjectEntryMiss(err) {
+				return noopResolved("NOT_FOUND"), nil
+			}
+			return retryLater("TRANSPORT_ERROR: latest-version lookup: " + err.Error()), nil
+		}
+		latest = versionIdOrNull(current)
 	}
-	if string(latest) != versionId {
+	if latest != versionId {
 		return noopResolved("MARKER_NOT_LATEST"), nil
 	}
 	// Null-version check: pre-versioning objects survive as the bare
