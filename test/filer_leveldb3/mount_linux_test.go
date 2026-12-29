@@ -101,6 +101,18 @@ func (m *mount) overNFS(t *testing.T, version string) (dir string) {
 	return dir
 }
 
+// withoutDelegations has the NFS server of this host give out no delegations.
+// Linux 7.0 sets the times of a file anew when one is returned, which git takes
+// for a change of the file.
+func withoutDelegations(t *testing.T) {
+	t.Helper()
+	const leases = "/proc/sys/fs/leases-enable"
+	was, err := os.ReadFile(leases)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(leases, []byte("0"), 0o644))
+	t.Cleanup(func() { _ = os.WriteFile(leases, was, 0o644) })
+}
+
 // runJobs runs all jobs side by side in dir, each in a new directory.
 func runJobs(t *testing.T, dir string) {
 	t.Helper()
@@ -161,6 +173,7 @@ func TestMountJobs(t *testing.T) {
 				t.Run(way, func(t *testing.T) {
 					dir := m.dir
 					if way != "direct" {
+						withoutDelegations(t)
 						dir = m.overNFS(t, way)
 					}
 					work := filepath.Join(dir, "work"+way)
@@ -180,6 +193,7 @@ func TestMountJobsAsFilersGo(t *testing.T) {
 			m := c.mount("mount", "/buckets/one")
 			dir := m.dir
 			if way != "direct" {
+				withoutDelegations(t)
 				dir = m.overNFS(t, way)
 			}
 			done := make(chan struct{})
