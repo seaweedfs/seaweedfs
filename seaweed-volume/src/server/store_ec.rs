@@ -728,8 +728,8 @@ pub(crate) fn ec_journals(store: &Store, vid: VolumeId) -> Vec<(EcIndex, EcJourn
 
 /// The journals that a delete of the needle goes to: those of the runtimes that
 /// have it live. `None` when the first one does not know it. Reads the indexes. A
-/// runtime closed meanwhile, whose index can be rewritten, gives `NotFound` as
-/// `journal_delete` does.
+/// runtime closed meanwhile, whose index can be rewritten, gives `NotFound`:
+/// here when it does not have the needle live, else in `journal_delete`.
 pub(crate) fn journals_of_live_needle(
     journals: Vec<(EcIndex, EcJournalAppender)>,
     needle_id: NeedleId,
@@ -737,7 +737,8 @@ pub(crate) fn journals_of_live_needle(
     let mut appenders = Vec::new();
     for (i, (index, appender)) in journals.into_iter().enumerate() {
         let entry = index.find(needle_id);
-        if entry.is_err() && appender.is_closed() {
+        let live = matches!(&entry, Ok(Some((_, size))) if !size.is_deleted());
+        if !live && appender.is_closed() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "ec volume closed during the lookup",
@@ -745,7 +746,7 @@ pub(crate) fn journals_of_live_needle(
         }
         match entry? {
             None if i == 0 => return Ok(None),
-            Some((_, size)) if !size.is_deleted() => appenders.push(appender),
+            _ if live => appenders.push(appender),
             _ => {}
         }
     }
