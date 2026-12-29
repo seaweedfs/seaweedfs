@@ -94,13 +94,21 @@ func ExcludeEmptyVolumes(env *Env, writer io.Writer, volumeIds []needle.VolumeId
 	return kept
 }
 
-// mayHoldFiles reports whether a replica has a live file, or cannot tell.
+// mayHoldFiles reports whether a replica has a live file, or cannot tell. The
+// counts of a volume loaded read-only are estimates that can miss a live file,
+// so the index has the last word.
 func mayHoldFiles(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location) bool {
 	status := volume_replica.GetReplicaStatus(ctx, grpcDialOption, vid, location)
 	if status.Error != nil || status.FileCount > status.FileDeletedCount {
 		return true
 	}
-	return false
+	index, err := volume_replica.ReadReplicaIndex(ctx, grpcDialOption, vid, "", location.ServerAddress())
+	if err != nil {
+		return true
+	}
+	defer index.Close()
+	live, err := volume_replica.LiveNeedlesFromIndex(index)
+	return err != nil || len(live) > 0
 }
 
 func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeId, rp *super_block.ReplicaPlacement, diskType types.DiskType, maxParallelization int, applyBalancing bool, collectionForMessage string) (err error) {
