@@ -836,8 +836,8 @@ func TestRenameOutcomeStaysWithinItsBound(t *testing.T) {
 		filer func(t *testing.T) pb.ServerAddress
 		bound time.Duration
 	}{
-		// Nothing listens on port 1: every attempt fails at once, so the
-		// three take no time at all.
+		// Nothing listens on port 1: every attempt is turned away at once, and
+		// asking again ends soon after a quarter of the call bound.
 		{"refused", func(t *testing.T) pb.ServerAddress { return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1) }, 500 * time.Millisecond},
 		{"stalled", func(t *testing.T) pb.ServerAddress {
 			return listenFiler(t, &lostRenameFiler{renameRaceFiler: newLostRenameStore(), stallLookups: true})
