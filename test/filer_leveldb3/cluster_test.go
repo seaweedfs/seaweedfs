@@ -52,7 +52,7 @@ type cluster struct {
 	filers  []*filerNode
 	next    *atomic.Uint32
 	spare   []int // ports for more volume servers
-	retries bool  // clients send again what is answered with 503
+	retries bool  // clients send again a write that is answered with 503
 	client  filer_pb.SeaweedFilerClient
 	s3      *s3.Client
 }

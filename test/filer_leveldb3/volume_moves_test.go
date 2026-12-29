@@ -222,7 +222,7 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 	close(stop)
 	<-stopped
 	written := l.end(t)
-	t.Logf("the bucket moved %d times, %d files written, %d requests sent again", moves.Load(), len(written), len(l.again))
+	t.Logf("the bucket moved %d times, %d files written, %d writes sent again", moves.Load(), len(written), len(l.again))
 	for _, again := range l.again {
 		t.Log(again)
 	}

@@ -31,7 +31,7 @@ type clients struct {
 	web   http.Client
 
 	mu      sync.Mutex
-	again   []string // requests that were answered with 503
+	again   []string // writes that were answered with 503
 	written map[string]bool
 	failed  map[string][]string
 	longest map[string]time.Duration
@@ -81,7 +81,7 @@ func (l *clients) send(n *filerNode, method, path, data string) (string, error) 
 		if err == nil && resp.StatusCode >= 300 {
 			err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, body)
 		}
-		if resp.StatusCode != http.StatusServiceUnavailable || !l.c.retries || tries == 10 {
+		if resp.StatusCode != http.StatusServiceUnavailable || method != http.MethodPut || !l.c.retries || tries == 10 {
 			return string(body), err
 		}
 		l.mu.Lock()
