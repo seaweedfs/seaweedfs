@@ -447,17 +447,34 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 		})
 		return value, err
 	}
-	for {
+	deadline := time.Now().Add(notWriteOwnerRetryLimit)
+	retryCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		value, err = fs.linkRecordElsewhere(withForwardedShardVersion(ctx, version), key, fs.bucketShards.owners())
 		if len(value) > 0 {
 			return value, nil
 		}
-		if !filer_pb.IsNotWriteOwner(err) || fs.renewBucketLease(ctx) != nil {
+		isWaiting := false // for the next owner of a bucket that may have it
+		if errors.Is(err, errNotSent) && time.Now().Add(wait).Before(deadline) {
+			_, localErr := fs.filer.Store.KvGet(ctx, key)
+			isWaiting = errors.Is(localErr, filer.ErrKvNotFound)
+		}
+		if !isWaiting && !filer_pb.IsNotWriteOwner(err) {
 			break
 		}
+		renewErr := fs.renewBucketLease(retryCtx)
 		asked := version
-		if _, _, version = fs.bucketShards.get(bucket); version == asked {
+		if _, _, version = fs.bucketShards.get(bucket); renewErr == nil && version != asked {
+			continue
+		}
+		if !isWaiting {
 			break
+		}
+		select {
+		case <-retryCtx.Done():
+			return nil, cmp.Or(ctx.Err(), err)
+		case <-time.After(wait):
 		}
 	}
 	value, localErr := fs.filer.Store.KvGet(ctx, key)
