@@ -87,7 +87,7 @@ func TestShouldReassignUpload(t *testing.T) {
 		{name: "assign on a connection another caller closed", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "grpc: the client connection is closing")), want: true},
 		{name: "assign whose filer went away", err: fmt.Errorf("assign volume: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), want: true},
 		{name: "assign its caller gave up", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "context canceled")), want: false},
-		{name: "assign refused, path mentions unavailable", err: fmt.Errorf("assign volume /buckets/b/unavailable: %w", status.Error(codes.PermissionDenied, "not allowed")), want: false},
+		{name: "assign refused, path mentions unavailable", err: fmt.Errorf("assign volume /buckets/b/unavailable: %w", status.Error(codes.PermissionDenied, "not allowed: /buckets/b/unavailable")), want: false},
 		{name: "other permanent", err: fmt.Errorf("mismatching cookie"), want: false},
 		// A read-only path is the filer's verdict for any volume, unlike a read-only volume above.
 		{
