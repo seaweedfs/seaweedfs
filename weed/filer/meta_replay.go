@@ -27,8 +27,8 @@ import (
 // which is not client-controllable the way entry mtime is — a mounted client
 // can set mtime into the future, and a rename keeps the source file's mtime on
 // the destination entry. Entries written before stamping existed fall back to
-// their mtime. A delete leaves no stamp, so a late create of a path deleted
-// since is applied.
+// their mtime. The stamp of a peer's delete is kept in memory until every peer
+// has delivered what is older (meta_replay_deletes.go).
 //
 // The check and the mutation run under the same per-path entry lock the
 // filer server's local writes hold, so they cannot be split by a concurrent
@@ -116,6 +116,11 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 	}
 
 	if message.OldEntry != nil {
+		var lowTsNs int64
+		if f.MetaAggregator != nil {
+			lowTsNs = f.MetaAggregator.RemoteLowWatermarkTsNs()
+		}
+		f.replayedDeletes.add(oldPath, message.OldEntry.IsDirectory, mutationTsNs, lowTsNs)
 		newer, err := f.replayBlockedByLocal(ctx, oldPath, mutationTsNs)
 		if err != nil {
 			return err
@@ -463,13 +468,17 @@ func (f *Filer) deleteSweptChild(ctx context.Context, sub *Entry, message *filer
 }
 
 // replayBlockedByLocal reports whether the local store already holds a
-// version of path committed after the event's timestamp. Lookup failures are
+// version of path committed after the event's timestamp, or a peer has deleted
+// the path after it. Lookup failures are
 // propagated: a replayed change must not be applied on the guess that the
 // path was simply absent, or a transient read error could let a stale event
 // overwrite a newer entry past the point of no return.
 func (f *Filer) replayBlockedByLocal(ctx context.Context, path util.FullPath, tsNs int64) (bool, error) {
 	if tsNs <= 0 {
 		return false, nil
+	}
+	if f.replayedDeletes.after(path, tsNs) {
+		return true, nil
 	}
 	localTsNs, err := f.localCommitTsNs(ctx, path)
 	if err != nil {

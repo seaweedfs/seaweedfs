@@ -732,10 +732,9 @@ func TestReplayDirectoryDeleteKeepsNewerChildren(t *testing.T) {
 	}
 }
 
-// A directory kept for newer descendants records no delete — tombstones are
-// gone — so a stale create replayed later for another child resurrects
-// under it. This documents the accepted tradeoff.
-func TestReplayKeptDirectoryDeleteAllowsStaleCreates(t *testing.T) {
+// A directory kept for newer descendants was deleted all the same, so a create
+// from before that, replayed later for another child, does not land under it.
+func TestReplayKeptDirectoryDeleteBlocksStaleCreates(t *testing.T) {
 	store := newStubFilerStore()
 	f := newReplayTestFiler(store)
 	ctx := context.Background()
@@ -779,8 +778,8 @@ func TestReplayKeptDirectoryDeleteAllowsStaleCreates(t *testing.T) {
 	if err := f.Replay(stale); err != nil {
 		t.Fatalf("replay stale create: %v", err)
 	}
-	if _, err := store.FindEntry(ctx, "/d/late.txt"); err != nil {
-		t.Fatalf("no tombstone exists, so the stale create lands: %v", err)
+	if _, err := store.FindEntry(ctx, "/d/late.txt"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the stale create landed under the kept directory: %v", err)
 	}
 }
 

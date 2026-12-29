@@ -120,6 +120,7 @@ type Filer struct {
 	metaLogInflight               metaLogInflight
 	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
+	replayedDeletes               replayedDeletes
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta
 	// aggregator across a replayed peer change's check-and-apply, so the two
