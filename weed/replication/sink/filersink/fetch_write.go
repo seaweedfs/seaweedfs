@@ -122,6 +122,31 @@ func (g *missingSourceChunkGate) wrap(err error) error {
 	return fmt.Errorf("%w: %w", errSourceChunkMissing, err)
 }
 
+// lastingErrorGate decides when a chunk error goes back to a caller that does
+// not retry the entry. Other callers replay their whole stream after an error,
+// so for them the chunk is retried here.
+type lastingErrorGate struct {
+	sink  *FilerSink
+	since time.Time
+}
+
+func (g *lastingErrorGate) isLasting(err error) bool {
+	if !g.sink.disableErrorRetry || isSourceChunkMissing(err) {
+		return false
+	}
+	if isRetryableSourceError(err) || operation.IsUploadBackpressure(err) {
+		g.since = time.Time{}
+		return false
+	}
+	if operation.IsUploadRejected(err) {
+		return true
+	}
+	if g.since.IsZero() {
+		g.since = time.Now()
+	}
+	return time.Since(g.since) >= sourceRecoveryGrace
+}
+
 // topLevelId anchors nested chunks to the entry-level chunk that contains them:
 // supersession is judged by whether the live entry still lists that chunk, since
 // a manifest's id is the identity of its contents.
@@ -308,6 +333,7 @@ const maxUnverifiableResolveAttempts = 3
 // here forever.
 func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.Entry, chunkName string, missingGate *missingSourceChunkGate) func(error) bool {
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
+	lastingGate := &lastingErrorGate{sink: fs}
 	attempts := 0
 	return func(resolveErr error) (shouldContinue bool) {
 		if fs.sourceMovedOn(path, replayed) {
@@ -333,6 +359,10 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 			glog.V(0).Infof("resolve manifest %s for %s: supersession unverifiable, propagating after %d attempts: %v", chunkName, path, attempts, resolveErr)
 			return false
 		}
+		if lastingGate.isLasting(resolveErr) {
+			glog.Errorf("giving up on manifest %s for %s: %v", chunkName, path, resolveErr)
+			return false
+		}
 		glog.V(0).Infof("resolve manifest %s for %s: %v", chunkName, path, resolveErr)
 		return true
 	}
@@ -354,12 +384,6 @@ func isTransientResolveError(err error) bool {
 		(strings.Contains(errStr, "volume id") && strings.Contains(errStr, "not found"))
 }
 
-// maxNonNetworkFetchAttempts bounds retries for failures that are not network
-// interruptions, such as a source answering 500 or a malformed response.
-// Retrying those forever pins filer.sync and filer.backup on one entry; after
-// this many attempts the error is returned so the caller's retry policy applies.
-const maxNonNetworkFetchAttempts = 3
-
 // uploadManifestChunk returns the chunk as stored: its file id, and how it is
 // encoded if the sink encrypted it.
 func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, sourceFileId string, manifestData []byte) (stored *filer_pb.FileChunk, err error) {
@@ -370,7 +394,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 	}
 
 	retryName := fmt.Sprintf("replicate manifest chunk %s", sourceFileId)
-	nonNetworkAttempts := 0
+	lastingGate := &lastingErrorGate{sink: fs}
 	err = util.RetryUntil(retryName, func() error {
 		cipher, err := fs.targetEncrypts()
 		if err != nil {
@@ -419,23 +443,9 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 			glog.V(1).Infof("skip retrying stale source manifest %s for %s: %v", sourceFileId, path, uploadErr)
 			return false
 		}
-		if operation.IsUploadRejected(uploadErr) {
-			glog.V(0).Infof("target rejected manifest %s for %s: %v", sourceFileId, path, uploadErr)
+		if lastingGate.isLasting(uploadErr) {
+			glog.Errorf("giving up on manifest %s for %s: %v", sourceFileId, path, uploadErr)
 			return false
-		}
-		if operation.IsUploadBackpressure(uploadErr) {
-			// A busy target clearing up is not a failure the attempt bound may
-			// spend: keep waiting for capacity like the retry loop always did.
-			glog.V(0).Infof("replicate manifest %s for %s: target busy, retrying: %v", sourceFileId, path, uploadErr)
-			return true
-		}
-		if !isRetryableUploadError(uploadErr) {
-			nonNetworkAttempts++
-			if nonNetworkAttempts >= maxNonNetworkFetchAttempts {
-				glog.Errorf("giving up replicating manifest %s for %s after %d attempts: %v",
-					sourceFileId, path, nonNetworkAttempts, uploadErr)
-				return false
-			}
 		}
 		glog.V(0).Infof("replicate manifest %s for %s: %v", sourceFileId, path, uploadErr)
 		return true
@@ -467,9 +477,9 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 	defer fs.activeTransfers.Delete(sourceChunk.GetFileIdString())
 
 	transientBackoff := time.Duration(0)
-	nonNetworkAttempts := 0
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
 	missingGate := fs.newMissingSourceChunkGate(sourceChunk.GetFileIdString())
+	lastingGate := &lastingErrorGate{sink: fs}
 	var partialData []byte
 	var savedFilename string
 	var savedHeader http.Header
@@ -608,49 +618,24 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 				sourceChunk.GetFileIdString(), path, missingGate.gracePeriod(retryErr), retryErr)
 			return false
 		}
-		if operation.IsUploadRejected(retryErr) {
-			glog.V(0).Infof("target rejected %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
+		if lastingGate.isLasting(retryErr) {
+			glog.Errorf("giving up on %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
 			return false
 		}
-		if isSourceChunkMissing(retryErr) {
-			// Wait out the recovery grace for a chunk the source may serve again.
-			return true
-		}
-		if operation.IsUploadBackpressure(retryErr) {
-			// A busy target clearing up is not a failure the attempt bound may
-			// spend: keep waiting for capacity like the retry loop always did,
-			// and keep its escalating wait so repeated refusals are paced.
-			transientBackoff = nextTransientBackoff(transientBackoff)
-			transferStatus.mu.Lock()
-			transferStatus.Status = fmt.Sprintf("waiting %v", transientBackoff)
-			transferStatus.mu.Unlock()
-			glog.V(0).Infof("target busy replicating %s for %s, backing off %v: %v",
-				sourceChunk.GetFileIdString(), path, transientBackoff, retryErr)
-			transientBackoffSleep(transientBackoff)
-			transferStatus.mu.Lock()
-			transferStatus.Status = "downloading"
-			transferStatus.mu.Unlock()
-		} else if isRetryableSourceError(retryErr) {
+		if isRetryableSourceError(retryErr) || operation.IsUploadBackpressure(retryErr) {
 			transientBackoff = nextTransientBackoff(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.BytesReceived = int64(len(partialData))
 			transferStatus.Status = fmt.Sprintf("waiting %v", transientBackoff)
 			transferStatus.mu.Unlock()
-			glog.V(0).Infof("connection interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
+			glog.V(0).Infof("interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
 				sourceChunk.GetFileIdString(), path, len(partialData), transientBackoff, retryErr)
 			transientBackoffSleep(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.Status = "downloading"
 			transferStatus.mu.Unlock()
 		} else {
-			nonNetworkAttempts++
-			if nonNetworkAttempts >= maxNonNetworkFetchAttempts {
-				glog.Errorf("giving up replicating %s for %s after %d non-network attempts: %v",
-					sourceChunk.GetFileIdString(), path, nonNetworkAttempts, retryErr)
-				return false
-			}
-			glog.V(0).Infof("replicate %s for %s (attempt %d/%d): %v",
-				sourceChunk.GetFileIdString(), path, nonNetworkAttempts, maxNonNetworkFetchAttempts, retryErr)
+			glog.V(0).Infof("replicate %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
 		}
 		return true
 	})
@@ -702,9 +687,8 @@ func isRetryableNetworkError(err error) bool {
 // transport interruption worth backing off on. An HTTP failure status the target
 // answered with (4xx or 5xx) and a complete but malformed reply are not network
 // failures, whatever words their formatted errors (which carry the target URL)
-// might match; the attempt bound handles them. An interrupted success reply is
-// still a transport failure, so it stays retryable. Backpressure and permanent
-// rejections are classified before this check.
+// might match. An interrupted success reply is still a transport failure, so it
+// stays retryable.
 func isRetryableUploadError(err error) bool {
 	if operation.IsUploadAnsweredFailure(err) {
 		return false
@@ -725,7 +709,7 @@ func isRetryableUploadError(err error) bool {
 // keyword (such as "unavailable") must not turn a persistent answer like a 500
 // into an endless retry. 429 and 503 are the refusals a volume server sends
 // while it is short of capacity, so those stay retryable. Upload failures use
-// the same rule so a target host name cannot bypass the attempt bound either.
+// the same rule for the target host name.
 func isRetryableSourceError(err error) bool {
 	var statusErr *util_http.HTTPStatusError
 	if errors.As(err, &statusErr) {

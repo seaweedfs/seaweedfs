@@ -2745,7 +2745,7 @@ func TestUpdateEntryKeepsFailingOnUnreadableManifest(t *testing.T) {
 
 // A target that refuses an upload with a 4xx verdict (such as the configured
 // file size limit) will refuse the same bytes on every attempt. fetchAndWrite
-// must return that error instead of retrying the chunk forever.
+// must return that error to a caller that logs it and moves on.
 func TestFetchAndWriteStopsOnPermanentUploadRejection(t *testing.T) {
 	var sourceHits atomic.Int32
 	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2785,6 +2785,7 @@ func TestFetchAndWriteStopsOnPermanentUploadRejection(t *testing.T) {
 		executor:       util.NewLimitedConcurrentExecutor(1),
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.SetDisableErrorRetry(true)
 
 	done := make(chan error, 1)
 	go func() {
@@ -2813,53 +2814,10 @@ func TestFetchAndWriteStopsOnPermanentUploadRejection(t *testing.T) {
 	}
 }
 
-// A non-network source failure such as an HTTP 500 cannot heal by repeating
-// forever. After a bounded number of attempts fetchAndWrite must return it so
-// filer.sync can retry the event and filer.backup can move on.
-func TestFetchAndWriteBoundsNonNetworkReadFailures(t *testing.T) {
-	var sourceHits atomic.Int32
-	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sourceHits.Add(1)
-		http.Error(w, "internal failure", http.StatusInternalServerError)
-	}))
-	defer sourceVolume.Close()
-
-	live := &filer_pb.Entry{
-		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
-		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: 10}},
-	}
-	fs := &FilerSink{
-		filerSource: startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
-		dir:         "/dst",
-		executor:    util.NewLimitedConcurrentExecutor(1),
-	}
-	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
-
-	done := make(chan error, 1)
-	go func() {
-		_, fetchErr := fs.fetchAndWrite(&filer_pb.FileChunk{FileId: "5617,01abc", Size: 10}, "/dst/x.bin", live, "")
-		done <- fetchErr
-	}()
-	select {
-	case fetchErr := <-done:
-		if fetchErr == nil {
-			t.Fatal("expected the source 500 to propagate")
-		}
-		if !strings.Contains(fetchErr.Error(), "500") {
-			t.Fatalf("error lost the source status: %v", fetchErr)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("fetchAndWrite kept retrying a non-network source failure")
-	}
-	if got := sourceHits.Load(); got != maxNonNetworkFetchAttempts {
-		t.Fatalf("source was read %d times, want %d", got, maxNonNetworkFetchAttempts)
-	}
-}
-
 // A target that is briefly out of upload capacity answers with backpressure
 // (503 or 429). That answer says "retry later", not "this chunk can never be
-// written", so the non-network attempt bound must not give up on it: the sink
-// keeps waiting for capacity and replication resumes once the target clears.
+// written": the sink keeps waiting for capacity and replication resumes once the
+// target clears.
 func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
 	prevRetryWaitTime := util.RetryWaitTime
 	util.RetryWaitTime = time.Millisecond // one upload attempt per sink attempt; the sink loop's wait paces the test
@@ -2875,7 +2833,7 @@ func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
 	defer sourceVolume.Close()
 
 	var uploadHits atomic.Int32
-	const busyAnswers = maxNonNetworkFetchAttempts
+	const busyAnswers = 3
 	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			w.WriteHeader(http.StatusNoContent)
@@ -2944,9 +2902,8 @@ func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
 // The transient classifier matches keywords in the whole error text, and a
 // source read error carries the source URL and the server's message. A
 // persistent HTTP status must be classified by its status code, so neither a
-// hostname containing "unavailable" nor a 500 whose message says so turns a
-// bounded failure back into an endless retry. Backpressure refusals stay
-// retryable.
+// hostname containing "unavailable" nor a 500 whose message says so counts as a
+// network error. Backpressure refusals stay retryable.
 func TestIsRetryableSourceError(t *testing.T) {
 	wrapped := func(status int, text string) error {
 		return fmt.Errorf("read part 5617,01abc: %w", &util_http.HTTPStatusError{
@@ -2980,9 +2937,13 @@ func TestIsRetryableSourceError(t *testing.T) {
 }
 
 // A source answering 500 with a message that names a transient keyword is
-// still a persistent answer: it must be bounded like any other non-network
+// still a persistent answer: it must come back like any other non-network
 // source failure instead of retrying forever through the keyword matcher.
 func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
+	prevGrace := sourceRecoveryGrace
+	sourceRecoveryGrace = 0
+	t.Cleanup(func() { sourceRecoveryGrace = prevGrace })
+
 	var sourceHits atomic.Int32
 	sourceListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -3022,6 +2983,7 @@ func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
 		executor:    util.NewLimitedConcurrentExecutor(1),
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.SetDisableErrorRetry(true)
 
 	done := make(chan error, 1)
 	go func() {
@@ -3039,14 +3001,14 @@ func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("fetchAndWrite kept retrying a persistent source status with a transient keyword")
 	}
-	if got := sourceHits.Load(); got != maxNonNetworkFetchAttempts {
-		t.Fatalf("source was read %d times, want %d", got, maxNonNetworkFetchAttempts)
+	if got := sourceHits.Load(); got != 1 {
+		t.Fatalf("source was read %d times, want 1", got)
 	}
 }
 
 // A 201 response whose body is cut off is still an interrupted transport
 // reply, not an answered upload failure: it must stay retryable so temporary
-// connection errors cannot exhaust the non-network attempt bound.
+// connection errors are waited out.
 func TestInterruptedSuccessReplyRemainsRetryableUploadError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
@@ -3112,7 +3074,7 @@ func TestHTTP2StreamResetRemainsRetryableUploadError(t *testing.T) {
 }
 
 // A deterministic decoding failure from a complete compressed reply is not a
-// transport interruption and must not bypass the attempt bound.
+// transport interruption and must not be waited out as one.
 func TestInvalidCompressedReplyIsNotRetryable(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Encoding", "gzip")
@@ -3136,7 +3098,7 @@ func TestInvalidCompressedReplyIsNotRetryable(t *testing.T) {
 		t.Fatalf("deterministic gzip failure must not count as interrupted, got %v", err)
 	}
 	if isRetryableUploadError(err) {
-		t.Fatalf("deterministic gzip failure must not bypass the attempt bound, got %v", err)
+		t.Fatalf("deterministic gzip failure must not count as a network error, got %v", err)
 	}
 }
 
@@ -3171,7 +3133,7 @@ func TestMalformedReplyCannotBypassAttemptBoundByHostname(t *testing.T) {
 		t.Fatalf("complete malformed reply must not count as interrupted, got %v", err)
 	}
 	if isRetryableUploadError(err) {
-		t.Fatalf("malformed reply must not bypass the attempt bound via its host name, got %v", err)
+		t.Fatalf("malformed reply must not count as a network error via its host name, got %v", err)
 	}
 }
 
@@ -3181,9 +3143,9 @@ func TestMalformedReplyCannotBypassAttemptBoundByHostname(t *testing.T) {
 // 409 without the refused-before-append marker so the uploader returns it
 // without its own long reassignment loop, keeping this regression test fast.
 func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
-	prevRetryWaitTime := util.RetryWaitTime
-	util.RetryWaitTime = time.Millisecond
-	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+	prevRetryWaitTime, prevGrace := util.RetryWaitTime, sourceRecoveryGrace
+	util.RetryWaitTime, sourceRecoveryGrace = time.Millisecond, 0
+	t.Cleanup(func() { util.RetryWaitTime, sourceRecoveryGrace = prevRetryWaitTime, prevGrace })
 
 	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("chunk bytes"))
@@ -3238,6 +3200,7 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 			executor:       util.NewLimitedConcurrentExecutor(1),
 		}
 		fs.SetUploader(operation.NewUploaderWithHttpClient(uploadClient))
+		fs.SetDisableErrorRetry(true)
 
 		done := make(chan error, 1)
 		go func() {
@@ -3268,6 +3231,7 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 			executor:       util.NewLimitedConcurrentExecutor(1),
 		}
 		fs.SetUploader(operation.NewUploaderWithHttpClient(uploadClient))
+		fs.SetDisableErrorRetry(true)
 
 		done := make(chan error, 1)
 		go func() {
@@ -3285,16 +3249,15 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 	})
 }
 
-// The manifest upload loop shares the same attempt bound, so a busy target
-// (503 backpressure) must not use up its attempts either: the manifest is
-// uploaded once capacity returns.
+// A busy target (503 backpressure) does not end the manifest upload either: the
+// manifest is uploaded once capacity returns.
 func TestUploadManifestChunkKeepsRetryingTargetBackpressure(t *testing.T) {
 	prevRetryWaitTime := util.RetryWaitTime
 	util.RetryWaitTime = time.Millisecond
 	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
 
 	var uploadHits atomic.Int32
-	const busyAnswers = maxNonNetworkFetchAttempts
+	const busyAnswers = 3
 	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			w.WriteHeader(http.StatusNoContent)
