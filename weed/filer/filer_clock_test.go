@@ -270,3 +270,56 @@ func TestChangeAfterAFasterFilersThatIsBehindIsTheNewerOne(t *testing.T) {
 		claimed = claimed || err == nil
 	}
 }
+
+// The clock cannot be set back here. Instead the first run reports through a time
+// that is still to come, so the clock is behind that when the next run starts.
+func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T) {
+	store := newStubFilerStore()
+	start := func(host pb.ServerAddress) *Filer {
+		f := NewFiler(pb.ServerDiscovery{}, nil, host, "", "", "", "", 255, nil)
+		f.SetStore(store)
+		return f
+	}
+	stop := func(f *Filer) {
+		f.flushCancel() // there is no master to flush the log to
+		f.Shutdown()
+	}
+	wantJustAbove := func(when string, stamp, reached int64) {
+		t.Helper()
+		if ahead := time.Duration(stamp - reached); ahead <= 0 || ahead > time.Second {
+			t.Fatalf("%s: the stamp is %v above what was reported", when, ahead)
+		}
+	}
+
+	first := start("10.0.0.1:8888")
+	reported := first.LocalDeliveredThroughTsNs(time.Now().Add(5 * time.Minute).UnixNano())
+	stop(first)
+
+	second := start("10.0.0.2:8888") // a pod has another address
+	stamp := second.LogFenceTsNs()
+	wantJustAbove("restarted", stamp, reported)
+	stop(second)
+
+	third := start("10.0.0.3:8888")
+	t.Cleanup(func() { close(third.deletionQuit) })
+	saved := third.LogFenceTsNs()
+	wantJustAbove("restarted again", saved, stamp)
+	third.keepMetaLogClock(LogFlushInterval)
+	third.LogFenceTsNs() // is lost with the crash that follows
+
+	fourth := start("10.0.0.4:8888")
+	wantJustAbove("restarted after a crash", fourth.LogFenceTsNs(), saved+int64(LogFlushInterval))
+	stop(fourth)
+
+	// with the right clock a crash does not put the stamps ahead of it
+	store = newStubFilerStore()
+	fifth := start("10.0.0.5:8888")
+	t.Cleanup(func() { close(fifth.deletionQuit) })
+	fifth.LogFenceTsNs()
+	fifth.keepMetaLogClock(LogFlushInterval)
+	sixth := start("10.0.0.6:8888")
+	if ahead := time.Duration(sixth.LogFenceTsNs() - time.Now().UnixNano()); ahead > 0 {
+		t.Fatalf("the stamps start %v ahead of a clock that is right", ahead)
+	}
+	stop(sixth)
+}

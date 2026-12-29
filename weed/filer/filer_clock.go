@@ -1,10 +1,13 @@
 package filer
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // maxClockLead is the largest lead of a peer's clock that stamps follow. A
@@ -88,4 +91,60 @@ func (p *peerClock) event(now time.Time) {
 	}
 	p.noted = now
 	p.inflight.followClock(max(p.lead.current, p.lead.previous), now)
+}
+
+// KvKeyMetaLogClock keeps in the filer store how far the stamps and claims of the
+// metadata log have come. They do not go back while a filer runs, and must not
+// over a restart either: peers and subscribers go on after what they have read. A
+// filer that starts with its clock behind would stamp its changes below that, and
+// none of them would ever get these.
+const KvKeyMetaLogClock = "filer.metaLog.clock.v1"
+
+// loopKeepMetaLogClock saves it while the filer runs, for a start after a crash.
+func (f *Filer) loopKeepMetaLogClock() {
+	ticker := time.NewTicker(LogFlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-f.deletionQuit:
+			return
+		case <-ticker.C:
+			f.keepMetaLogClock(LogFlushInterval)
+		}
+	}
+}
+
+// keepMetaLogClock saves what is reached now, and what can be reached until the
+// next save.
+func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
+	reached := f.metaLogInflight.reached()
+	if reached == 0 {
+		return
+	}
+	value := make([]byte, 16)
+	util.Uint64toBytes(value, uint64(reached))
+	util.Uint64toBytes(value[8:], uint64(reached+int64(untilNext)))
+	key := f.metaLogKey(KvKeyMetaLogClock)
+	if err := f.Store.KvPut(context.Background(), []byte(key), value); err != nil {
+		glog.Warningf("save %s: %v", key, err)
+	}
+}
+
+// restoreMetaLogClock goes on from what the last run had reached if the clock is
+// behind that.
+func (f *Filer) restoreMetaLogClock() {
+	var reached, end int64
+	for _, key := range f.metaLogKeys(KvKeyMetaLogClock) {
+		value, err := f.Store.KvGet(context.Background(), []byte(key))
+		if err == nil && len(value) == 16 {
+			reached = max(reached, int64(util.BytesToUint64(value[:8])))
+			end = max(end, int64(util.BytesToUint64(value[8:])))
+		} else if !errors.Is(err, ErrKvNotFound) {
+			glog.Warningf("read %s: %d bytes, %v", key, len(value), err)
+		}
+	}
+	if behind := time.Duration(reached - time.Now().UnixNano()); behind > 0 {
+		glog.Warningf("the clock is %v behind what this filer has already reported: changes are stamped after that until the clock has passed it", behind)
+		f.metaLogInflight.delivered(end)
+	}
 }

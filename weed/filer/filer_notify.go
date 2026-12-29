@@ -164,6 +164,13 @@ func (t *metaLogInflight) delivered(positionNs int64) {
 	}
 }
 
+// reached returns the highest stamp or claim issued so far.
+func (t *metaLogInflight) reached() int64 {
+	t.Lock()
+	defer t.Unlock()
+	return max(t.lastStampNs, t.lastClaimNs)
+}
+
 // done removes a stamp once the event has been appended to the buffer.
 func (t *metaLogInflight) done(tsNs int64) {
 	t.Lock()
@@ -425,7 +432,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 	whole := buf
 	for len(buf) > 0 {
 		piece := nextLogPiece(buf, limit)
-		if err := f.appendToFile(ctx, targetFile, piece); err != nil {
+		if err := f.appendToFile(ctx, targetFile, piece, stopTime.UnixNano()); err != nil {
 			glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
 			if reported := volumeFileSizeLimit(err); reported > 0 && reported < limit {
 				glog.V(0).Infof("metadata log upload limit lowered to %d bytes", reported)

@@ -18,12 +18,16 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte) error {
+func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte, lastTsNs int64) error {
 
 	chunk, ttlSec, err := f.assignAndUpload(ctx, targetFile, data)
 	if err != nil {
 		return err
 	}
+
+	// A reader skips the chunk when its position is past this time, which can be
+	// before the records after the clock was set back.
+	chunk.ModifiedTsNs = max(chunk.ModifiedTsNs, lastTsNs)
 
 	// The piece is already uploaded; commit it on a detached context so an
 	// expired shutdown deadline does not strand the chunk.
@@ -66,7 +70,7 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 			Attr: Attr{
 				// The volume counts the chunk's TTL from its append, so the
 				// row's must not start later.
-				Crtime: time.Unix(0, chunk.ModifiedTsNs),
+				Crtime: time.Unix(0, min(chunk.ModifiedTsNs, time.Now().UnixNano())),
 				Mtime:  time.Now(),
 				Mode:   os.FileMode(0644),
 				Uid:    OS_UID,
