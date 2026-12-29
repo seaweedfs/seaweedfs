@@ -161,6 +161,15 @@ func TestFsMetaSaveMissingNonRootPreservesExistingBackup(t *testing.T) {
 	assertOnlyExpectedFiles(t, tmpDir, "copy.meta.gz")
 }
 
+func TestFsMetaSaveMissingPathIsFoundBeforeOpeningOutput(t *testing.T) {
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, &fsMetaSaveTestFilerServer{})
+	defer cleanup()
+
+	outPath := filepath.Join(t.TempDir(), "missing", "copy.meta.gz")
+	err := (&commandFsMetaSave{}).Do([]string{"-o", outPath, "/buckets/typo-directory"}, commandEnv, io.Discard)
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+}
+
 func TestFsMetaSaveExistingEmptyDirectorySucceeds(t *testing.T) {
 	filerServer := &fsMetaSaveTestFilerServer{
 		entries: map[string]*filer_pb.Entry{
