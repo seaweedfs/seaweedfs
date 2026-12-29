@@ -1369,7 +1369,10 @@ free space on the host, and mount the guest's file system again if it went read-
 
 **File system of the data directory.** Use XFS. On ext4, any write or sync error of the disk under it, also one that
 only another file met, counts for every volume on that file system. Before you restart a volume or the host, follow
-[after a local write or sync error](#after-a-local-write-or-sync-error) for each of them.
+[after a local write or sync error](#after-a-local-write-or-sync-error) for all of them together. First check whether
+any of them may have reopened in the same host boot: if so, or if you are unsure, do not restart the host, and do what
+that section says for this case. Otherwise do steps 1 to 4 for every volume, then restart the host once (step 5), then
+do steps 6 and 7 for each volume.
 
 ## 10. Typed errors and what to do
 
