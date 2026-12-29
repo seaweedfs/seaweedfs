@@ -14,7 +14,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -40,6 +42,8 @@ type moveCluster struct {
 	moved []*filer_pb.Entry
 	// failNext fails the next "update" or "rename", or the "reply" to a rename done
 	failNext string
+	// onCopy runs once, when the first chunk is copied
+	onCopy func()
 }
 
 func (c *moveCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +80,13 @@ func (c *moveCluster) LookupVolume(_ context.Context, req *filer_pb.LookupVolume
 
 func (c *moveCluster) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	c.mu.Lock()
+	onCopy := c.onCopy
+	c.onCopy = nil
+	c.mu.Unlock()
+	if onCopy != nil {
+		onCopy()
+	}
+	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.copied++
 	return &filer_pb.AssignVolumeResponse{
@@ -106,8 +117,14 @@ func (c *moveCluster) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRe
 	if c.fails("update") {
 		return nil, errors.New("update refused")
 	}
-	if c.at(req.Directory+"/"+req.Entry.Name) == nil {
+	current := c.at(req.Directory + "/" + req.Entry.Name)
+	if current == nil {
 		return nil, filer_pb.ErrNotFound
+	}
+	for _, clause := range req.GetCondition().GetClauses() {
+		if clause.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current, clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "entry changed")
+		}
 	}
 	c.put(req.Directory, req.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -407,6 +424,20 @@ func TestMoveEntryKeepsLocalChange(t *testing.T) {
 	}
 }
 
+// The target can also be written while the sink copies the file again. That
+// write fails the update, and the retried event finds it.
+func TestMoveEntryKeepsLocalChangeMadeMeanwhile(t *testing.T) {
+	target, fs := newMoveCluster(t, liveAt(renamed))
+	target.put("/dst", copyOf(unfinished))
+	local := sourceFile(".m.tmp", 300, 300, "")
+	local.Content = []byte("local")
+	target.onCopy = func() { target.put("/dst", local) }
+	require.Error(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
+	require.Equal(t, local.Content, target.at("/dst/.m.tmp").Content)
+	require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
+	require.Equal(t, local.Content, target.at("/dst/m").Content)
+}
+
 // The source can have moved on from the new name before the sink gets to the
 // rename, or not answer for it.
 func TestMoveEntryOfUnfinishedCopyFollowsSource(t *testing.T) {
@@ -437,7 +468,7 @@ func TestMoveEntryOfUnfinishedCopyFollowsSource(t *testing.T) {
 
 // A file the source hard-linked meanwhile is linked and completed under the old
 // name, the only one the target has before the rename. The target can have the
-// linked file already, unfinished as well, under another name.
+// linked file already, under another name.
 func TestMoveEntryLinksUnfinishedCopy(t *testing.T) {
 	linkId := filer.NewHardLinkId()
 	linked := func(entry *filer_pb.Entry) *filer_pb.Entry {
@@ -445,23 +476,41 @@ func TestMoveEntryLinksUnfinishedCopy(t *testing.T) {
 		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
 		return entry
 	}
-	for _, already := range []bool{false, true} {
-		t.Run(fmt.Sprintf("linked already %v", already), func(t *testing.T) {
-			target, fs := newMoveCluster(t, liveAt(linked(renamed)))
+	local := sourceFile("m", 400, 400, "")
+	local.Content = []byte("local")
+	rewritten := sourceFile("m", 300, 300, "x")
+
+	for name, test := range map[string]struct {
+		record, live *filer_pb.Entry
+		copied       int
+	}{
+		"not linked yet":            {nil, renamed, 3},
+		"linked, unfinished":        {copyOf(unfinished), renamed, 3},
+		"linked, only mtime behind": {copyOf(written), renamed, 0},
+		"linked, written on the target since the source moved on": {local, rewritten, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, fs := newMoveCluster(t, liveAt(linked(test.live)))
 			target.put("/dst", copyOf(unfinished))
-			if already {
-				record := copyOf(unfinished)
+			if test.record != nil {
+				record := proto.Clone(test.record).(*filer_pb.Entry)
 				filer_pb.BeforeEntrySerialization(record.Chunks) // as filers store it
 				value, err := filer.FromPbEntry("/dst", record).EncodeAttributesAndChunks()
 				require.NoError(t, err)
 				target.links[string(fs.targetLinkId(linkId))] = value
 			}
 			require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated), linked(renamed), nil))
-			require.Equal(t, 3, target.copied)
+			require.Equal(t, test.copied, target.copied)
+			moved := target.at("/dst/m")
+			require.Equal(t, fs.targetLinkId(linkId), moved.HardLinkId)
+			require.Nil(t, target.at("/dst/.m.tmp"))
+			if test.record == local {
+				require.Equal(t, local.Content, moved.Content)
+				return
+			}
 			require.Len(t, target.sourcesAt("/dst/m"), 3)
 			require.Len(t, target.moved[0].Chunks, 3)
-			require.Equal(t, fs.targetLinkId(linkId), target.at("/dst/m").HardLinkId)
-			require.Nil(t, target.at("/dst/.m.tmp"))
+			require.Equal(t, renamed.Attributes.Mtime, moved.Attributes.Mtime)
 		})
 	}
 }

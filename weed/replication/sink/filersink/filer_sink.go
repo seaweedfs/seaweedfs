@@ -676,6 +676,14 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	if err != nil {
 		return true, fmt.Errorf("inspect %s: %w", key, err)
 	}
+	// An entry newer than the renamed file is replaced only as inspected: a write
+	// made on the target since fails the update, and the retried event decides again.
+	var condition *filer_pb.WriteCondition
+	if movingTo != "" && action != updateSkip && getEntryMtimeNs(existingEntry) > getEntryMtimeNs(newEntry) {
+		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(existingEntry).(*filer_pb.Entry)},
+		}}
+	}
 	isLive, isNewer := false, action == updateSkip
 	// The name became another file, whatever the mtime of the one it leaves.
 	unlinked := len(newEntry.HardLinkId) == 0 && len(oldEntry.GetHardLinkId()) > 0 && fs.sameLink(existingEntry, oldEntry)
@@ -758,10 +766,15 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			if err != nil {
 				return true, fmt.Errorf("inspect %s: %w", key, err)
 			}
-			if linkedAction == updateSkip && !isLive && !unlinked || destinationHoldsContent(linked, newEntry) {
+			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || destinationHoldsContent(linked, newEntry) {
 				return true, nil
 			}
-			existingEntry, sameFile, linkCount, action = linked, linked, linked.HardLinkCounter, updateRepair
+			action = updateRepair
+			if linkedAction == updateNormal && stale(linked) {
+				action = updateNormal // a move found all the chunks in it
+			}
+			existingEntry, sameFile, linkCount = linked, linked, linked.HardLinkCounter
+			condition = nil // the link itself changed the entry
 		case len(linkId) == 0 && len(existingEntry.HardLinkId) == 0:
 			// refused: it stays the file it is
 		case isNewer && !isLive && !unlinked:
@@ -851,6 +864,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			Entry:              existingEntry,
 			IsFromOtherCluster: true,
 			Signatures:         signatures,
+			Condition:          condition,
 		}
 
 		if _, err := client.UpdateEntry(context.Background(), request); err != nil {
