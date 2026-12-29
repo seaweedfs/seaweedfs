@@ -358,6 +358,10 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// charge nothing; the growth is counted here or the quota never
 		// sees it. Matches Write and Fallocate.
 		wfs.AddUncommittedBytes(int64(grown))
+		if fh != nil {
+			cut.former = fh.former.Swap(nil)
+			fh.changedHere()
+		}
 	}
 
 	modeBefore := entry.GetAttributes().GetFileMode()
@@ -468,9 +472,6 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 	}
 	if size > oldFileSize && fh != nil {
 		fh.noteGrow()
-	}
-	if fh != nil {
-		fh.changedHere()
 	}
 	truncNow := time.Now()
 	entry.Attributes.Mtime = truncNow.Unix()
