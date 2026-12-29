@@ -763,8 +763,16 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			uploadPath = util.NewFullPath(m.Directory, m.Name)
 		}
 	}
+	// A recompute under a condition writes the pointer entry it was checked on:
+	// lock that too, or a plain write of it lands between check and write.
+	var pointerPath util.FullPath
+	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_RECOMPUTE_LATEST && conditionIsSet(m.Condition) {
+			pointerPath = util.JoinPath(m.Directory, m.Name)
+		}
+	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey))
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath)
 	defer unlock()
 
 	// Under the same lock the first application committed with, a failover
