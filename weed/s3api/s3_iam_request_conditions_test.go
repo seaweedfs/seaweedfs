@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
@@ -92,8 +93,17 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 	identity, errCode := authenticateSessionToken(t, s3iam, response.Credentials.SessionToken)
 	require.Equal(t, s3err.ErrNone, errCode)
 
+	// "kms" is an upload created with aws:kms, any other one without encryption
+	s3iam.multipartSSELookup = func(_, _, uploadID string) string {
+		if uploadID == "kms" {
+			return "aws:kms"
+		}
+		return ""
+	}
+
 	tests := []struct {
 		name    string
+		method  string
 		bucket  string
 		query   string
 		headers map[string]string
@@ -112,10 +122,20 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		{name: "no encryption", bucket: "kms-bucket", want: s3err.ErrAccessDenied},
 		{name: "insecure transport", bucket: "tls-bucket", want: s3err.ErrAccessDenied},
 		{name: "secure transport", bucket: "tls-bucket", secure: true, want: s3err.ErrNone},
+		{name: "part of an encrypted upload", bucket: "kms-bucket", query: "?partNumber=1&uploadId=kms", want: s3err.ErrNone},
+		{name: "completion of an encrypted upload", method: http.MethodPost, bucket: "kms-bucket", query: "?uploadId=kms", want: s3err.ErrNone},
+		{name: "part of a plain upload", bucket: "kms-bucket", query: "?partNumber=1&uploadId=plain", want: s3err.ErrAccessDenied},
+		{name: "completion of a plain upload", method: http.MethodPost, bucket: "kms-bucket", query: "?uploadId=plain", want: s3err.ErrAccessDenied},
+		{name: "upload id on a plain put", bucket: "kms-bucket", query: "?uploadId=kms", want: s3err.ErrAccessDenied},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPut, "/"+tt.bucket+"/file.txt"+tt.query, http.NoBody)
+			method := tt.method
+			if method == "" {
+				method = http.MethodPut
+			}
+			req := httptest.NewRequest(method, "/"+tt.bucket+"/file.txt"+tt.query, http.NoBody)
+			req = mux.SetURLVars(req, map[string]string{"bucket": tt.bucket, "object": "file.txt"})
 			if tt.query == "" {
 				req.Header.Set("Authorization", "Bearer "+identity.SessionToken)
 			}
