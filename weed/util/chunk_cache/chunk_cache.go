@@ -67,8 +67,8 @@ var giveBackInterval = 5 * time.Second
 // is under it.
 func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
 
-	// Asked before the files open: another process that opens the same directory
-	// notes the boot once those that it got are empty.
+	unlock := lockDir(dir)
+	defer unlock()
 	earlierBoot := hasEarlierBoot(dir)
 	c := &TieredChunkCache{
 		memCache:  NewChunkCacheInMemory(memoryBytes),
