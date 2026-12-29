@@ -245,7 +245,7 @@ func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entr
 		}
 		return fs.awaitCopied(ctx, entry.FullPath)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
-		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		return fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
 			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
 		})
@@ -393,7 +393,7 @@ func (fs *FilerServer) fencedFindEntryAtOwner(ctx context.Context, path util.Ful
 }
 
 func (fs *FilerServer) lookupEntryAt(ctx context.Context, owner pb.ServerAddress, path util.FullPath) (entry *filer.Entry, err error) {
-	err = pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err = fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 		dir, name := path.DirAndName()
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err == nil {
@@ -447,17 +447,34 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 		})
 		return value, err
 	}
-	for {
+	deadline := time.Now().Add(notWriteOwnerRetryLimit)
+	retryCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		value, err = fs.linkRecordElsewhere(withForwardedShardVersion(ctx, version), key, fs.bucketShards.owners())
 		if len(value) > 0 {
 			return value, nil
 		}
-		if !filer_pb.IsNotWriteOwner(err) || fs.renewBucketLease(ctx) != nil {
+		isWaiting := false // for the next owner of a bucket that may have it
+		if errors.Is(err, errNotSent) && time.Now().Add(wait).Before(deadline) {
+			_, localErr := fs.filer.Store.KvGet(ctx, key)
+			isWaiting = errors.Is(localErr, filer.ErrKvNotFound)
+		}
+		if !isWaiting && !filer_pb.IsNotWriteOwner(err) {
 			break
 		}
+		renewErr := fs.renewBucketLease(retryCtx)
 		asked := version
-		if _, _, version = fs.bucketShards.get(bucket); version == asked {
+		if _, _, version = fs.bucketShards.get(bucket); renewErr == nil && version != asked {
+			continue
+		}
+		if !isWaiting {
 			break
+		}
+		select {
+		case <-retryCtx.Done():
+			return nil, cmp.Or(ctx.Err(), err)
+		case <-time.After(wait):
 		}
 	}
 	value, localErr := fs.filer.Store.KvGet(ctx, key)
@@ -475,7 +492,7 @@ func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte, owne
 		if owner.Equals(fs.option.Host) {
 			continue
 		}
-		askErr := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		askErr := fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.KvGet(fs.peerContext(ctx), &filer_pb.KvGetRequest{Key: key})
 			value = resp.GetValue()
 			if err == nil && resp.GetError() != "" {

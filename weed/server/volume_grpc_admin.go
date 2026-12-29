@@ -260,6 +260,10 @@ func (vs *VolumeServer) VolumeDelete(ctx context.Context, req *volume_server_pb.
 	if guard.copying {
 		return resp, status.Errorf(codes.Unavailable, "volume %d is being copied", req.VolumeId)
 	}
+	if _, decoding := vs.ecDecodesInFlight.LoadOrStore(req.VolumeId, struct{}{}); decoding {
+		return resp, status.Errorf(codes.Unavailable, "volume %d is being decoded from its EC shards", req.VolumeId)
+	}
+	defer vs.ecDecodesInFlight.Delete(req.VolumeId)
 	// Match the Rust server, which drops a cancelled RPC before it runs.
 	if err := ctx.Err(); err != nil {
 		glog.Warningf("volume delete %v not started: %v", req, err)

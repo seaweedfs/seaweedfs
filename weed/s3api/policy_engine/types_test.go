@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCloneStringOrStringSliceCopiesBackingSlice(t *testing.T) {
@@ -23,4 +24,33 @@ func TestPolicyDocumentRejectsNull(t *testing.T) {
 
 	_, err := ParsePolicy("null")
 	assert.Error(t, err)
+}
+
+// AWS takes numbers and booleans as condition values beside strings, and tools
+// such as terraform's jsonencode write them so.
+func TestPolicyConditionsTakeNumbersAndBooleans(t *testing.T) {
+	policy := func(values string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/*","Condition":{"StringEquals":{"s3:x":` + values + `}}}]}`
+	}
+	for values, want := range map[string][]string{
+		`false`:           {"false"},
+		`[true]`:          {"true"},
+		`10`:              {"10"},
+		`-1.50`:           {"-1.50"},
+		`[1, "two", 3e2]`: {"1", "two", "3e2"},
+		`"text"`:          {"text"},
+	} {
+		parsed, err := ParsePolicy(policy(values))
+		require.NoError(t, err, values)
+		got := parsed.Statement[0].Condition["StringEquals"]["s3:x"]
+		assert.Equal(t, want, got.Strings(), values)
+	}
+	for _, values := range []string{`{"a":"b"}`, `[[1]]`} {
+		_, err := ParsePolicy(policy(values))
+		assert.Error(t, err, values)
+	}
+
+	engine := newEngineWithPolicy(t, `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/*","Condition":{"Bool":{"aws:SecureTransport":false}}}]}`)
+	assert.Equal(t, PolicyResultDeny, engine.EvaluatePolicy("test-bucket", evalArgs("s3:GetObject", map[string][]string{"aws:SecureTransport": {"false"}})))
+	assert.Equal(t, PolicyResultIndeterminate, engine.EvaluatePolicy("test-bucket", evalArgs("s3:GetObject", map[string][]string{"aws:SecureTransport": {"true"}})))
 }

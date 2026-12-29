@@ -317,9 +317,11 @@ func filerTTLSeconds(value string) (int32, error) {
 
 func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCollection, qReplication string, ttlSeconds int32, diskType, dataCenter, rack, dataNode string) (*operation.StorageOption, error) {
 
-	rule := fs.filer.FilerConf.MatchStorageRule(requestURI)
+	rules := fs.filer.FilerConf.Snapshot()
+	rule := rules.MatchStorageRule(requestURI)
 
-	if rule.ReadOnly {
+	quotaRule, _ := ctx.Value(pastQuotaKey{}).(string)
+	if rule.ReadOnly && (quotaRule == "" || !rules.ReadOnlyOnlyAt(requestURI, quotaRule)) {
 		// Name the read-only prefix so the caller knows which path is locked and why.
 		// MatchStorageRule leaves LocationPrefix empty when several rules merge; fall back to the request path.
 		prefix := rule.LocationPrefix
