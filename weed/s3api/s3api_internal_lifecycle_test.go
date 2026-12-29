@@ -1619,6 +1619,53 @@ func TestLifecycleDelete_ObjectLockCheckTransportErrorRetries(t *testing.T) {
 	require.Contains(t, fake.entries, versionKey)
 }
 
+// The history of a folder object is checked the same way.
+func TestLifecycleDelete_FolderHistoryLockCheckErrorRetries(t *testing.T) {
+	marker := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: s3_constants.FolderMimeType}}
+	versionKey := "/buckets/b/dir/.versions/v_m1"
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		outcome   s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{name: "failed check", lookupErr: status.Error(codes.Unavailable, "filer unavailable"), outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER},
+		{name: "no lock", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/dir": marker,
+				"/buckets/b/dir/.versions": {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				}},
+				versionKey: {Name: "v_m1", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("m1"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				}},
+			}}
+			fake.lookupFailKey = versionKey
+			fake.lookupErr = tc.lookupErr
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return nil, nil }
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "dir/",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(marker),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+		})
+	}
+}
+
 // A worker retries a request whose reply it lost; the replay must resolve
 // against what the first attempt already did.
 func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {

@@ -149,6 +149,9 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 					continue
 				}
 				if err := s3a.enforceObjectLockProtections(r, bucket, object, string(versionId), governanceBypassAllowed); err != nil {
+					if !isObjectLocked(err) {
+						return s3err.ErrInternalError
+					}
 					glog.V(2).Infof("deleteDirectoryMarker: version %s of %s/%s is locked: %v", versionId, bucket, object, err)
 					return s3err.ErrAccessDenied
 				}
