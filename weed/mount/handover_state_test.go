@@ -1030,6 +1030,9 @@ func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	if got, skipped := dst.metadataFollowStart(); got.UnixNano() != started || skipped {
 		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got.UnixNano(), started)
 	}
+	if !dst.handoverMetaIsStreamPosition {
+		t.Fatal("the successor may leave out what comes after the predecessor's position")
+	}
 
 	// An event moves the position on, and it never moves back.
 	src.metaCache.NoteSubscribedTsNs(started + 1000)

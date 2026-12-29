@@ -13,19 +13,22 @@ import (
 )
 
 // A process that takes a mount over follows the metadata log from the position
-// it is handed, but maxHandoverReplay back at most: an older one is a position
-// the mount had no event since, not one it is behind. In case it was behind
-// after all, the kernel gives up the listings it kept, which only an event
-// would drop.
+// it is handed. From an older build that is maxHandoverReplay back at most: a
+// position before that is one the mount had no event since, not one it is
+// behind. In case it was behind after all, the kernel gives up the listings it
+// kept, which only an event would drop.
 func TestTakeoverFollowsTheLogFromAFewMinutesBackAtMost(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		back time.Duration // of the position handed over, 0 for a mount that takes nothing over
-		want time.Duration
+		// the predecessor says that its stream would resume there
+		streamPosition bool
+		want           time.Duration
 	}{
-		{"a mount that starts", 0, 0},
-		{"from a predecessor with recent events", maxHandoverReplay - time.Minute, maxHandoverReplay - time.Minute},
-		{"from a predecessor without events for days", 72 * time.Hour, maxHandoverReplay},
+		{"a mount that starts", 0, false, 0},
+		{"from a predecessor with recent events", maxHandoverReplay - time.Minute, false, maxHandoverReplay - time.Minute},
+		{"from a predecessor without events for days", 72 * time.Hour, false, maxHandoverReplay},
+		{"from a predecessor that is behind", time.Hour, true, time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, _ := newMetaSubscriberMount(t)
@@ -43,6 +46,7 @@ func TestTakeoverFollowsTheLogFromAFewMinutesBackAtMost(t *testing.T) {
 			before := time.Now()
 			if tc.back > 0 {
 				wfs.handoverMetaTsNs = before.Add(-tc.back).UnixNano()
+				wfs.handoverMetaIsStreamPosition = tc.streamPosition
 				wfs.metaCache.NoteSubscribedTsNs(wfs.handoverMetaTsNs) // as the import does
 			}
 			wfs.startMetadataFollow(&meta_cache.MetadataFollower{
@@ -64,7 +68,7 @@ func TestTakeoverFollowsTheLogFromAFewMinutesBackAtMost(t *testing.T) {
 			dropped := notifies.since(0)
 			slices.Sort(dropped)
 			slices.Sort(dirs)
-			if tc.back <= maxHandoverReplay {
+			if tc.back == tc.want {
 				dirs = nil
 			}
 			if !slices.Equal(dropped, dirs) {

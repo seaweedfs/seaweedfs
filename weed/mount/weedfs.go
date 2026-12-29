@@ -246,6 +246,9 @@ type WFS struct {
 	// and asyncCreating has the inode numbers of their files.
 	asyncCreates  atomic.Int64
 	asyncCreating sync.Map
+	// handoverMetaIsStreamPosition: the predecessor says that its stream would
+	// resume there, so nothing after it may be left out.
+	handoverMetaIsStreamPosition bool
 	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
 	// metadata subscription resumes from instead of the start time.
 	handoverMetaTsNs  int64
@@ -737,25 +740,26 @@ func (wfs *WFS) PrepareBackgroundTasks() error {
 	return nil
 }
 
-// maxHandoverReplay is how far back a successor follows the metadata log at
-// most. Builds before #13946 hand over the last event under their mount root.
-// A mount gets no event of its own changes, so where nobody else writes, that
-// is its start, days or weeks back with nothing missed since, and the filer
-// reads the log of the whole cluster from there on. A predecessor that really
-// is behind waits at its filer for log files to be complete, a few minutes.
+// maxHandoverReplay is how far back a successor of an older build follows the
+// metadata log at most. Some of those hand over the last event under their
+// mount root. A mount gets no event of its own changes, so where nobody else
+// writes, that is its start, days or weeks back with nothing missed since, and
+// the filer reads the log of the whole cluster from there on. A predecessor
+// that really is behind waits at its filer for log files to be complete, a few
+// minutes.
 const maxHandoverReplay = 5 * time.Minute
 
 // metadataFollowStart is where the metadata subscription starts: now, or the
-// position a predecessor process handed over, or maxHandoverReplay back if that
-// is older, which skipped tells. It is also recorded as the subscription's
-// position, so a mount that hands over before its first event passes on where
-// it started rather than nothing: its successor would otherwise start at its
-// own start time and miss the events in between.
+// position a predecessor process handed over, or maxHandoverReplay back if an
+// older build handed over one before that, which skipped tells. It is also
+// recorded as the subscription's position, so a mount that hands over before
+// its first event passes on where it started rather than nothing: its successor
+// would otherwise start at its own start time and miss the events in between.
 func (wfs *WFS) metadataFollowStart() (startTime time.Time, skipped bool) {
 	startTime = time.Now()
 	if wfs.handoverMetaTsNs > 0 {
 		handedOver, earliest := time.Unix(0, wfs.handoverMetaTsNs), startTime.Add(-maxHandoverReplay)
-		if skipped = handedOver.Before(earliest); skipped {
+		if skipped = !wfs.handoverMetaIsStreamPosition && handedOver.Before(earliest); skipped {
 			glog.V(0).Infof("handover: following metadata changes from %v on, not from the position handed over, %v", earliest, handedOver)
 			startTime = earliest
 		} else {
