@@ -633,6 +633,11 @@ func (lock *LiveLock) callHost(timeout time.Duration, fn func(context.Context, f
 		if err == nil || !lock.lc.ringDropped(lock.hostFiler) {
 			return err
 		}
+		select {
+		case <-lock.acquireDone:
+			return err // nobody waits for this acquisition any more
+		default:
+		}
 		host := lock.lc.hostForKey(lock.key)
 		if host.Equals(lock.hostFiler) {
 			return err

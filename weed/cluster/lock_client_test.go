@@ -626,6 +626,29 @@ func TestLockFollowsTheRingAfterFailedAttempt(t *testing.T) {
 	}
 }
 
+// An acquisition that was given up while it waited for the filer that is gone takes no
+// lock from the next one.
+func TestCancelledLockDoesNotFollowTheRing(t *testing.T) {
+	filer := &countingLockFiler{}
+	lc := newLockClientOf(t, filer)
+	next, gone := lc.seedFiler, goneFilerAddress(t)
+	lc.seedFiler = gone
+	lc.SetRing([]pb.ServerAddress{gone}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, func() {
+		cancel()
+		lc.SetRing([]pb.ServerAddress{next}, 2)
+	})
+
+	lock, err := lc.NewBlockingLongLivedLockContext(ctx, "test-key", "test-owner", 0, 0)
+	if lock != nil {
+		lock.Stop()
+	}
+	if !errors.Is(err, context.Canceled) || filer.locks.Load() != 0 {
+		t.Fatalf("lock %+v, err %v, %d requests at the next filer", lock, err, filer.locks.Load())
+	}
+}
+
 // The filer that comes next on the ring has a copy of each lease: a held lock is
 // renewed and released there once the filer that granted it is gone.
 func TestHeldLockFollowsTheRing(t *testing.T) {
