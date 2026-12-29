@@ -56,3 +56,42 @@ func TestRefusedReadKeepsTheIoErrorsOfAnEcVolume(t *testing.T) {
 	_, count, _ := ev.GetIoErrorState()
 	require.EqualValues(t, 1, count)
 }
+
+// ec.rebuild deletes the shards that a checksum scrub reports as broken.
+func TestChecksumScrubDoesNotBlameShardsOfADiskThatHangs(t *testing.T) {
+	hangTime := backend.DiskHangTime
+	backend.DiskHangTime = 20 * time.Millisecond
+	defer func() { backend.DiskHangTime = hangTime }()
+	hanging, good := t.TempDir(), t.TempDir()
+	writeRandomDat(t, good+"/7", 1024*1024)
+	ctx := &ECContext{DataShards: 10, ParityShards: 4}
+	prot, err := WriteEcFiles(good+"/7", ctx)
+	require.NoError(t, err)
+	ev := &EcVolume{VolumeId: 7, ECContext: ctx, bitrot: prot, bitrotStatus: BitrotOn}
+	for id := ShardId(0); id < TotalShardsCount; id++ {
+		dir, ext := good, ToExt(int(id))
+		if id == 0 {
+			dir = hanging
+			require.NoError(t, os.Rename(good+"/7"+ext, hanging+"/7"+ext))
+		}
+		shard, err := NewEcVolumeShard("", dir, "", 7, id)
+		require.NoError(t, err)
+		defer shard.Close()
+		ev.Shards = append(ev.Shards, shard)
+	}
+	reads := backend.DiskReadsOf(hanging)
+	for range backend.MaxDiskReads {
+		require.NoError(t, reads.Begin())
+		defer reads.End()
+	}
+
+	_, broken, errs := ev.ChecksumScrub()
+	require.Empty(t, broken)
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], backend.ErrDiskHangs)
+
+	corruptOneByte(t, good+"/7"+ToExt(5))
+	_, broken, _ = ev.ChecksumScrub()
+	require.Len(t, broken, 1)
+	require.EqualValues(t, 5, broken[0].ShardId)
+}

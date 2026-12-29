@@ -73,9 +73,10 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 			n, rerr := shard.ReadAt(buf[:toRead], offset)
 			cacheDropper.Done(offset, int64(n))
 			if rerr != nil || int64(n) != toRead {
-				errs = append(errs, fmt.Errorf("ec volume %d shard %d: read block %d at %d: %v (got %d/%d)",
+				errs = append(errs, fmt.Errorf("ec volume %d shard %d: read block %d at %d: %w (got %d/%d)",
 					ecv.VolumeId, shard.ShardId, i, offset, rerr, n, toRead))
-				shardBad = true
+				// a refused read says nothing about the shard, which ec.rebuild would delete
+				shardBad = shardBad || !errors.Is(rerr, backend.ErrDiskHangs)
 				break
 			}
 			if uint32(needle.NewCRC(buf[:n])) != want[i] {
