@@ -706,7 +706,7 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	wfs.metaFollowMu.Lock()
 	follower := wfs.metaFollower
 	wfs.metaFollowMu.Unlock()
-	wfs.followMetadataUpdates(wfs.metadataFollowStart(), follower)
+	wfs.startMetadataFollow(follower)
 	go wfs.loopCheckQuota()
 	go wfs.loopFlushDirtyMetadata()
 	go wfs.loopEvictIdleDirCache()
@@ -737,15 +737,30 @@ func (wfs *WFS) PrepareBackgroundTasks() error {
 	return nil
 }
 
+// maxHandoverReplay is how far back a successor follows the metadata log at
+// most. Builds before #13946 hand over the last event under their mount root.
+// A mount gets no event of its own changes, so where nobody else writes, that
+// is its start, days or weeks back with nothing missed since, and the filer
+// reads the log of the whole cluster from there on. A predecessor that really
+// is behind waits at its filer for log files to be complete, a few minutes.
+const maxHandoverReplay = 5 * time.Minute
+
 // metadataFollowStart is where the metadata subscription starts: now, or the
-// position a predecessor process handed over. It is also recorded as the
-// subscription's position, so a mount that hands over before its first event
-// passes on where it started rather than nothing: its successor would
-// otherwise start at its own start time and miss the events in between.
-func (wfs *WFS) metadataFollowStart() time.Time {
-	startTime := time.Now()
+// position a predecessor process handed over, or maxHandoverReplay back if that
+// is older, which skipped tells. It is also recorded as the subscription's
+// position, so a mount that hands over before its first event passes on where
+// it started rather than nothing: its successor would otherwise start at its
+// own start time and miss the events in between.
+func (wfs *WFS) metadataFollowStart() (startTime time.Time, skipped bool) {
+	startTime = time.Now()
 	if wfs.handoverMetaTsNs > 0 {
-		startTime = time.Unix(0, wfs.handoverMetaTsNs)
+		handedOver, earliest := time.Unix(0, wfs.handoverMetaTsNs), startTime.Add(-maxHandoverReplay)
+		if skipped = handedOver.Before(earliest); skipped {
+			glog.V(0).Infof("handover: following metadata changes from %v on, not from the position handed over, %v", earliest, handedOver)
+			startTime = earliest
+		} else {
+			startTime = handedOver
+		}
 		// The client id is the predecessor's too (the signature crossed): its
 		// subscription may not be gone from the filer yet, and the filer
 		// replaces a subscription only for a higher epoch. Seconds since the
@@ -753,7 +768,20 @@ func (wfs *WFS) metadataFollowStart() time.Time {
 		wfs.metaCache.SetSubscriptionEpoch(time.Now().Unix())
 	}
 	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
-	return startTime
+	return startTime, skipped
+}
+
+// startMetadataFollow starts the subscription of a mount that begins to serve.
+// Should a successor that leaves out part of the log miss a change in it after
+// all, only the listings the kernel keeps would go on without it: lookups and
+// attributes expire within seconds, and its own cache starts empty. So the
+// kernel drops them, before this mount can be handed over in turn.
+func (wfs *WFS) startMetadataFollow(follower *meta_cache.MetadataFollower) {
+	startTime, skipped := wfs.metadataFollowStart()
+	wfs.followMetadataUpdates(startTime, follower)
+	if skipped {
+		wfs.invalidateKernelListings()
+	}
 }
 
 // followMetadataUpdates starts the subscription that keeps the meta cache

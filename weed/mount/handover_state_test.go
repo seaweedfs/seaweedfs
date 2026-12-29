@@ -1014,7 +1014,8 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src := newHandoverWFS(t)
 	before := time.Now().UnixNano()
-	started := src.metadataFollowStart().UnixNano()
+	startTime, _ := src.metadataFollowStart()
+	started := startTime.UnixNano()
 	if started < before {
 		t.Fatalf("subscription start %d is before now %d", started, before)
 	}
@@ -1026,8 +1027,8 @@ func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
 		t.Fatal(err)
 	}
-	if got := dst.metadataFollowStart().UnixNano(); got != started {
-		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got, started)
+	if got, skipped := dst.metadataFollowStart(); got.UnixNano() != started || skipped {
+		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got.UnixNano(), started)
 	}
 
 	// An event moves the position on, and it never moves back.
