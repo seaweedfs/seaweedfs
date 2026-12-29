@@ -219,7 +219,7 @@ func (wfs *WFS) distrustKernelAttr(inode uint64) {
 	}
 	wfs.openMtimeMu.Unlock()
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
-		fh.kernelSize.Store(0)
+		fh.kernelSize.Store(kernelSizeUnsure)
 	}
 }
 

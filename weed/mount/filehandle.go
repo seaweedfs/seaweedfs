@@ -43,7 +43,8 @@ type FileHandle struct {
 	// shorter, replaced under the handle lock.
 	former atomic.Pointer[formerContent]
 	// kernelSize is one more than the size the last attribute reply gave the
-	// kernel for the file. Zero: not known, or written here since.
+	// kernel for the file. Zero: there was none since the handle was made or the
+	// file was written here. kernelSizeUnsure: the last one failed.
 	kernelSize atomic.Int64
 	// kernelSizeSince is when kernelSize last changed, a time.Time.
 	kernelSizeSince atomic.Value
