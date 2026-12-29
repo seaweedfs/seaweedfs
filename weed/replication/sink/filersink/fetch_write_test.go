@@ -2889,8 +2889,46 @@ func TestInterruptedSuccessReplyRemainsRetryableUploadError(t *testing.T) {
 	if operation.IsUploadAnsweredFailure(err) {
 		t.Fatalf("truncated 201 reply must not count as an answered failure, got %v", err)
 	}
+	if !operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("truncated 201 reply should count as interrupted, got %v", err)
+	}
 	if !isRetryableUploadError(err) {
 		t.Fatalf("truncated 201 reply should remain a retryable upload error, got %v", err)
+	}
+}
+
+// A complete reply with an invalid payload is an answered non-network failure,
+// even when the target host name contains a word matching the transient matcher.
+func TestMalformedReplyCannotBypassAttemptBoundByHostname(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{not json"))
+	}))
+	defer server.Close()
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(server.URL, "http://"))
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	uploader := operation.NewUploaderWithHttpClient(&http.Client{Transport: transport})
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   "http://transport-volume.example/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the malformed 200 reply")
+	}
+	if !operation.IsUploadAnswered(err) {
+		t.Fatalf("expected a 200 reply to count as answered, got %v", err)
+	}
+	if operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("complete malformed reply must not count as interrupted, got %v", err)
+	}
+	if isRetryableUploadError(err) {
+		t.Fatalf("malformed reply must not bypass the attempt bound via its host name, got %v", err)
 	}
 }
 

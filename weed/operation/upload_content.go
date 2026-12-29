@@ -156,6 +156,7 @@ type uploadStatusError struct {
 	deadlineCut         bool          // the body deadline, not the watchdog, made that cut
 	noProgress          bool          // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
 	unanswered          bool          // the request was sent, and no answer came within the transport's response header timeout
+	responseInterrupted bool          // response headers arrived, but reading the response body failed
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	replicaBehind       time.Duration // how long the response said the server is behind on writes
 	fileIdTaken         bool          // the response said another needle has the file id
@@ -245,6 +246,14 @@ func IsUploadAnswered(err error) bool {
 // got no answer or a success status whose response body was interrupted.
 func IsUploadAnsweredFailure(err error) bool {
 	return answeredFailure(err)
+}
+
+// IsUploadResponseInterrupted reports whether the volume server answered with
+// headers, but reading its response body failed. A complete reply with a
+// malformed payload is not interrupted.
+func IsUploadResponseInterrupted(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.responseInterrupted
 }
 
 // IsUploadUnanswered reports whether a failed upload was sent whole and the
@@ -1185,7 +1194,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	replicaBehind = max(replicaBehind-time.Since(answeredAt), 0)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, responseInterrupted: true, retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
 	}
 
 	unmarshal_err := json.Unmarshal(resp_body, &ret)
