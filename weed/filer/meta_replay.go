@@ -13,9 +13,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Replay applies the delete and the insert as separate, non-transactional
-// store calls, so retrying it after a partial failure is not atomic; both
-// operations are idempotent and the timestamp check tolerates re-delivery.
+// Replay applies the delete and the insert of a move as separate,
+// non-transactional store calls, so retrying it after a partial failure is not
+// atomic; both operations are idempotent and the timestamp check tolerates
+// re-delivery. A change of the entry in place is one store call, see
+// updateExistingEntry.
 //
 // A replayed event can be older than local state: a peer resuming from a
 // stale offset replays everything since the offset, and two writes through
@@ -69,19 +71,8 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 		}
 		newEntry := FromPbEntry(dir, message.NewEntry)
 		newEntry.CommitTsNs = mutationTsNs
-		if message.OldEntry.IsDirectory {
-			glog.V(4).Infof("updating %v", newPath)
-			return f.updateExistingEntry(ctx, oldPath, newEntry)
-		}
-		glog.V(4).Infof("deleting %v", oldPath)
-		if err := f.Store.DeleteEntry(ctx, oldPath); err != nil {
-			return err
-		}
-		glog.V(4).Infof("creating %v", newPath)
-		if err := f.Store.InsertEntry(ctx, newEntry); err != nil {
-			return err
-		}
-		return nil
+		glog.V(4).Infof("updating %v", newPath)
+		return f.updateExistingEntry(ctx, oldPath, newEntry)
 	}
 
 	if message.OldEntry != nil {
@@ -139,12 +130,12 @@ func eventMutationTsNs(event *filer_pb.SubscribeMetadataResponse) int64 {
 }
 
 // updateExistingEntry applies a same-path update without deleting the row in
-// between: the path never sits absent, so a failed retry cannot leave it
-// unordered — a tombstone would instead read as a subtree delete that
-// suppresses a directory's children. UpdateEntry goes on a present row and
-// InsertEntry on an absent one (InsertEntry is not an upsert on stores
-// configured without upsert support, and UpdateEntry touches no row that is
-// not there).
+// between: the path never sits absent, so no reader is told that the entry does
+// not exist, and a failed retry cannot leave it unordered — a tombstone would
+// instead read as a subtree delete that suppresses a directory's children.
+// UpdateEntry goes on a present row and InsertEntry on an absent one
+// (InsertEntry is not an upsert on stores configured without upsert support, and
+// UpdateEntry touches no row that is not there).
 //
 // A peer filer sharing the store can still delete the row between the find
 // and the update — the UPDATE then changes zero rows yet reports success,

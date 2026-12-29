@@ -195,6 +195,24 @@ func TestReplayAppliesEventNewerThanLocalEntry(t *testing.T) {
 	}
 }
 
+// Between a delete and an insert of the entry, a reader is told that a file does
+// not exist which was only changed.
+func TestReplayedChangeOfAFileDoesNotRemoveItInBetween(t *testing.T) {
+	store := newStubFilerStore()
+	f := newReplayTestFiler(store)
+	path := util.NewFullPath("/dir", "file")
+	store.entries[string(path)] = &Entry{FullPath: path, Content: []byte("before")}
+	store.deleteErrByPath[string(path)] = errors.New("the entry is deleted")
+
+	if err := f.Replay(overwriteEvent("/dir", "file", time.Now().UnixNano(), "after")); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil || string(entry.Content) != "after" {
+		t.Fatalf("entry %v after the replay, %v", entry, err)
+	}
+}
+
 // A delayed peer write is delivered under its bumped stream position, which
 // sorts after a newer local commit; Replay must order on MutationTsNs so the
 // older mutation cannot overwrite the newer local entry.
