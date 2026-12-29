@@ -811,12 +811,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				current, findErr = nil, filer_pb.ErrNotFound
 			}
 		}
-		// The caller can name a fallback evaluated when the primary is absent —
-		// a suspended-versioning write checks "the null slot if present, else
-		// the latest version" atomically under this lock. condition_alt_key is
-		// the object's .versions directory, and the latest it resolves to is
-		// read from the pointer maintained by the same lock, so a concurrent
-		// version delete cannot move which entry the condition sees.
+		// condition_alt_key is the object's .versions directory, checked when
+		// the primary is absent, or first with condition_prefer_alt. The latest
+		// it resolves to is read from the pointer maintained by the same lock,
+		// so a concurrent version delete cannot move which entry the condition
+		// sees.
 		if req.ConditionAltKey != "" {
 			altEntry, altPath, altErr := fs.latestVersionedConditionEntry(ctx, util.FullPath(req.ConditionAltKey))
 			if req.ConditionPreferAlt {
@@ -828,6 +827,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				case altErr == nil:
 					current, conditionPath, findErr = altEntry, altPath, nil
 				case errors.Is(altErr, filer_pb.ErrNotFound):
+				case errors.Is(altErr, errNoLatestVersionPointer) && findErr == nil && current != nil:
+					// An S3 read takes the null object as the current one here.
 				default:
 					record = false
 					return nil, fmt.Errorf("ObjectTransaction condition %s: %w", conditionPath, altErr)
@@ -1327,14 +1328,17 @@ func (fs *FilerServer) rememberObjectTxn(requestID string, lockPath util.FullPat
 	}
 }
 
+var errNoLatestVersionPointer = errors.New("no latest-version pointer")
+
 // latestVersionedConditionEntry resolves the object a conditional write should
 // be checked against inside a .versions directory: the entry the latest-version
 // pointer names, or nothing when the pointer names a delete marker — a
 // tombstone is not a current version. A suspended-versioning write clears the
 // pointer and stamps null-version-is-latest instead, which reports not-found so
-// the regular path's null object decides. Any other missing pointer, or a
-// pointer to a file that is gone, means the metadata cannot answer the
-// question, which reports an error rather than guessing at either branch.
+// the regular path's null object decides. Any other missing pointer
+// (errNoLatestVersionPointer), or a pointer to a file that is gone, means the
+// metadata cannot answer the question, which reports an error rather than
+// guessing at either branch.
 func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versionsDir util.FullPath) (*filer.Entry, util.FullPath, error) {
 	versionsEntry, err := fs.filer.FindEntry(ctx, versionsDir)
 	if err != nil {
@@ -1348,7 +1352,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
 		}
-		return nil, versionsDir, fmt.Errorf("%s has no latest-version pointer", versionsDir)
+		return nil, versionsDir, fmt.Errorf("%s: %w", versionsDir, errNoLatestVersionPointer)
 	}
 	latestPath := util.NewFullPath(string(versionsDir), latestName)
 	entry, err := fs.filer.FindEntry(ctx, latestPath)
@@ -1511,6 +1515,9 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 	}
 	if m.TouchMtime {
 		newEntry.Attr.Mtime = time.Now()
+	}
+	if m.WormEnforcedAtTsNs != 0 {
+		newEntry.WORMEnforcedAtTsNs = m.WormEnforcedAtTsNs
 	}
 	return newEntry
 }

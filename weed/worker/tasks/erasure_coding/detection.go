@@ -752,9 +752,15 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 	deleted := 0
 	var deleteErrors []string
 	now := time.Now()
+	// A node id is not an address when the volume server runs with -id.
+	addresses := buildNodeAddressMap(clusterInfo.ActiveTopology)
 	for _, replica := range replicas {
-		serverAddress := replica.ServerID
-		sighting := orphanSourceKey{volumeID: metric.VolumeID, collection: metric.Collection, server: serverAddress}
+		serverAddress, found := addresses[replica.ServerID]
+		if !found {
+			glog.V(1).Infof("EC Detection: source replica for volume %d on %s: the node has left the topology", metric.VolumeID, replica.ServerID)
+			continue
+		}
+		sighting := orphanSourceKey{volumeID: metric.VolumeID, collection: metric.Collection, server: replica.ServerID}
 		if sat := now.Sub(sightOrphanSource(sighting, expectedShards, now)); sat < minOrphanSourceCoexistence {
 			glog.V(1).Infof("EC Detection: source replica for volume %d on %s has sat beside the EC shards for %v; waiting %v before treating it as orphaned",
 				metric.VolumeID, serverAddress, sat.Truncate(time.Second), minOrphanSourceCoexistence)

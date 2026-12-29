@@ -30,7 +30,11 @@ echo changed >> big1
 git stash -q
 git stash pop -q
 git commit -q -a -m "from the stash"
-git push -q origin main topic
+git push -q origin main topic || {
+	cd ../origin
+	for f in $(git diff-files --name-only | head -4); do git ls-files --debug "$f"; stat "$f"; done
+	exit 1
+}
 git gc -q --prune=now
 git repack -q -a -d -f
 git worktree remove ../worktree

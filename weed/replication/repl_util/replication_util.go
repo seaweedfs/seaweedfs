@@ -4,12 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -31,6 +35,17 @@ func CopyInlineContent(entry *filer_pb.Entry, writeFunc func([]byte) error) erro
 	return nil
 }
 
+// ViewFromChunks is filer.ViewFromChunks over the first size bytes of a
+// source file, resolving its manifests with the source filer's credential.
+func ViewFromChunks(filerSource *source.FilerSource, chunks []*filer_pb.FileChunk, size int64) (*filer.IntervalList[*filer.ChunkView], error) {
+	ctx := context.Background()
+	chunks, _, err := filer.ResolveChunkManifestWithFilerJwt(ctx, filerSource.LookupFileId, filerSource.FilerJwt(), chunks, 0, size, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	return filer.ViewFromChunks(ctx, nil, chunks, 0, size)
+}
+
 // CopyFromChunkViews copies chunk data with optional SSE decryption.
 // If entry has SSE-encrypted chunks, data is decrypted before writing.
 func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerSource *source.FilerSource, writeFunc func(data []byte) error, entry *filer_pb.Entry) error {
@@ -47,7 +62,7 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 			return nil
 		}
 	}
-	return copyChunkViews(chunkViews, filerSource.LookupFileId, writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
+	return copyChunkViews(chunkViews, filerSource.LookupFileId, filerSource.FilerJwt(), writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
 }
 
 // SkipRemoteOnly reports, with a warning, a file whose data is only in remote
@@ -69,6 +84,14 @@ func SkipRemoteOnly(key string, entry *filer_pb.Entry) (bool, error) {
 }
 
 func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, writeFunc func(data []byte) error) error {
+	if filer.HasChunkManifest(entry.GetChunks()) {
+		chunks, _, err := filer.ResolveChunkManifestWithFilerJwt(context.Background(), filerSource.LookupFileId, filerSource.FilerJwt(), entry.GetChunks(), 0, math.MaxInt64, nil, true)
+		if err != nil {
+			return fmt.Errorf("resolve chunk manifests: %w", err)
+		}
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.Chunks = chunks
+	}
 	reader := filer.NewFileReader(filerSource, entry)
 	decrypted, err := MaybeDecryptReader(reader, entry, filerSource.LookupFileId)
 	if err != nil {
@@ -93,13 +116,16 @@ func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, 
 	}
 }
 
-func copyChunkFromReplicas(chunk *filer.ChunkView, fileUrls []string, writeFunc func([]byte) error) error {
+func copyChunkFromReplicas(chunk *filer.ChunkView, fileUrls []string, filerJwt security.FilerJwtProvider, writeFunc func([]byte) error) error {
 	if len(fileUrls) == 0 {
 		return fmt.Errorf("no locations for chunk %s", chunk.FileId)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	jwt := filer.ChunkReadJwt(fileUrls, chunk.FileId)
+	if filerJwt != nil && util_http.IsProxyChunkUrl(fileUrls[0]) {
+		jwt = string(filerJwt(false))
+	}
 	var lastErr error
 	for _, fileURL := range fileUrls {
 		var written uint64
@@ -151,7 +177,7 @@ func CloseMaybeDecryptedReader(original, decrypted io.Reader) {
 	}
 }
 
-func copyChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], lookupFileId wdclient.LookupFileIdFunctionType, writeFunc func(data []byte) error, fileSize int64) error {
+func copyChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], lookupFileId wdclient.LookupFileIdFunctionType, filerJwt security.FilerJwtProvider, writeFunc func(data []byte) error, fileSize int64) error {
 
 	var offset int64
 	for x := chunkViews.Front(); x != nil; x = x.Next {
@@ -169,7 +195,7 @@ func copyChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], lookupFile
 			return err
 		}
 
-		if err := copyChunkFromReplicas(chunk, fileUrls, writeFunc); err != nil {
+		if err := copyChunkFromReplicas(chunk, fileUrls, filerJwt, writeFunc); err != nil {
 			return err
 		}
 	}

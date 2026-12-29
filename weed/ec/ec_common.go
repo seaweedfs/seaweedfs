@@ -1266,11 +1266,12 @@ func (ecb *ecBalancer) executePhase(byID map[string]*EcNode, moves []ecbalancer.
 // runMovesSpreadingTargets runs up to maxParallelization moves at once, never
 // two of the same volume: concurrent moves of one volume to a node can race on
 // its shared .ecx/.ecj/.vif sidecar files. A move waits for the earlier moves of
-// its volume that carry the same shard or leave its target node: the planner
-// counts the slot such a move frees as room for the later one, and the receiver
-// may refuse a shard it has no slot for. Otherwise a free worker takes, among the
-// volumes not already moving, the pending move whose target node receives the
-// fewest moves right now.
+// its volume that carry the same shard or leave its target's machine: the planner
+// counts the slot such a move frees, and the shard it takes off the machine, as
+// room for the later one. The receiver may refuse a shard it has no slot for, and
+// landing first could leave a machine the volume cannot lose. Otherwise a free
+// worker takes, among the volumes not already moving, the pending move whose
+// target node receives the fewest moves right now.
 //
 // The planner gives every volume the same target order (each fresh volume's
 // shard k goes to the same node), so running each volume's moves in plan order
@@ -1339,7 +1340,7 @@ func pickSpreadMove(order []uint32, pending map[uint32][]ecbalancer.Move, moving
 		}
 		for i, m := range pending[v] {
 			if slices.ContainsFunc(pending[v][:i], func(e ecbalancer.Move) bool {
-				return e.ShardID == m.ShardID || e.SourceNode == m.TargetNode
+				return e.ShardID == m.ShardID || pb.ServerAddress(e.SourceNode).ToHost() == pb.ServerAddress(m.TargetNode).ToHost()
 			}) {
 				continue
 			}

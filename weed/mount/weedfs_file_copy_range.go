@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"syscall"
 	"time"
 
@@ -43,6 +45,13 @@ type wholeFileServerCopyRequest struct {
 	sourceMime    string
 	sourceMd5     []byte
 	copyRequestID string
+}
+
+// interruptedCopy is a copy that a signal ended while the filer made it: the
+// request, and the source as it was then.
+type interruptedCopy struct {
+	request wholeFileServerCopyRequest
+	source  *filer_pb.Entry
 }
 
 // performServerSideWholeFileCopy is a package-level seam so tests can override
@@ -144,14 +153,20 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
+copying:
 	for {
 		// Comply with cancellation as best as we can, given that the underlying
-		// IO functions aren't cancellation-aware.
+		// IO functions aren't cancellation-aware. What is copied by then counts,
+		// as with a write: a program that gets a signal every now and then goes
+		// on from there, and not from the start each time.
 		select {
 		case <-cancel:
 			glog.Warningf("canceled CopyFileRange for %s (copied %d)",
 				fhIn.FullPath(), totalCopied)
-			return uint32(totalCopied), fuse.EINTR
+			if totalCopied > 0 {
+				break copying
+			}
+			return 0, fuse.EINTR
 		default: // keep going
 		}
 
@@ -300,6 +315,18 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
+		// A signal ended it, and the program calls again. The filer would start
+		// over, up to the next signal; the mount gets on between them. A copy
+		// of manifests cannot be told apart at the flush: it fails as before.
+		source := proto.Clone(fhIn.GetEntry().GetEntry()).(*filer_pb.Entry)
+		select {
+		case <-cancel:
+			if !filer.HasChunkManifest(source.GetChunks()) {
+				fhOut.interruptedCopy = &interruptedCopy{copyRequest, source}
+				return 0, true, fuse.EINTR
+			}
+		default:
+		}
 		return 0, true, fuse.EIO
 	default:
 		glog.V(0).Infof("CopyFileRange server-side copy %s => %s fallback to chunk copy: %v", copyRequest.srcPath, copyRequest.dstPath, err)
@@ -395,6 +422,10 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 	}
 	if in.OffIn != 0 || in.OffOut != 0 {
 		glog.V(4).Infof("server-side copy: skipped (non-zero offsets: in=%d out=%d)", in.OffIn, in.OffOut)
+		return wholeFileServerCopyRequest{}, false
+	}
+	if fhOut.interruptedCopy != nil {
+		glog.V(4).Infof("server-side copy: skipped (interrupted before)")
 		return wholeFileServerCopyRequest{}, false
 	}
 
@@ -578,6 +609,26 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 		return false
 	}
 	return true
+}
+
+// storedInterruptedCopy reports whether stored, which refused a flush of the
+// handle over base (in filer ids), is the copy into its file that a signal had
+// ended: the filer was storing it already. It copies only into an empty file,
+// keeps the file's own metadata, and gives each chunk the time of the source's.
+// A peer that wrote as much did so at another time, and one that changed the
+// metadata since is merged as any other. A source with manifests is not told
+// apart, as their copies have no time.
+func (fh *FileHandle) storedInterruptedCopy(base, stored *filer_pb.Entry) bool {
+	ended := fh.interruptedCopy
+	a, b := base.GetAttributes(), stored.GetAttributes()
+	return ended != nil && filer.FileSize(base) == 0 && entryMatchesServerSideWholeFileCopy(ended.request, stored) &&
+		b.GetFileMode() == a.GetFileMode() && b.GetUid() == a.GetUid() && b.GetGid() == a.GetGid() && b.GetCrtime() == a.GetCrtime() &&
+		maps.EqualFunc(stored.Extended, base.Extended, bytes.Equal) &&
+		bytes.Equal(stored.HardLinkId, base.HardLinkId) && stored.HardLinkCounter == base.HardLinkCounter &&
+		bytes.Equal(ended.source.GetContent(), stored.GetContent()) &&
+		slices.EqualFunc(ended.source.GetChunks(), stored.GetChunks(), func(a, b *filer_pb.FileChunk) bool {
+			return !a.IsChunkManifest && a.Offset == b.Offset && a.Size == b.Size && a.ETag == b.ETag && a.ModifiedTsNs == b.ModifiedTsNs
+		})
 }
 
 // canSignFilerCopy reports whether a server-side copy may be tried. A mount

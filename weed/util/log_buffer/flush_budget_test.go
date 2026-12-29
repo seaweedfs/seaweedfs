@@ -175,7 +175,7 @@ func TestStalledFlushBlocksOversizedProducers(t *testing.T) {
 	// leaves plenty of other LogBuffers alive, so keep the footprint small
 	// enough for a 32-bit runner.
 	entry := make([]byte, BufferSize+1)
-	const producers = flushQueueDepth
+	const producers = flushQueueBudget / BufferSize
 
 	var wg sync.WaitGroup
 	for i := 0; i < producers; i++ {
@@ -203,6 +203,47 @@ func TestStalledFlushBlocksOversizedProducers(t *testing.T) {
 	close(stall)
 	lb.ShutdownLogBuffer()
 	wg.Wait()
+}
+
+// While the flush is stalled for hours, as in a full cluster, a quiet buffer
+// seals a small window every interval. Those take next to nothing of the budget
+// and must not stop the producers.
+func TestStalledFlushKeepsTakingSmallWindows(t *testing.T) {
+	stall := make(chan struct{})
+	flushed := 0
+	lb := NewLogBuffer("quiet", time.Minute, func(_ *LogBuffer, _, _ time.Time, _ []byte, _, _ int64) {
+		<-stall
+		flushed++
+	}, nil, func() {})
+
+	const windows = 12 * 60
+	var taken atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		start := time.Now()
+		for i := range windows {
+			// each entry is past the interval of the one before and seals its window
+			ts := start.Add(time.Duration(i) * 2 * time.Minute).UnixNano()
+			if err := lb.AddDataToBuffer(nil, []byte("delete"), ts); err != nil {
+				t.Error(err)
+			}
+			taken.Add(1)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Errorf("a stalled flush stopped the producer after %d small windows", taken.Load())
+	}
+
+	close(stall)
+	<-done
+	lb.ShutdownLogBuffer()
+	lb.WaitForShutdown()
+	if flushed != windows {
+		t.Errorf("%d windows flushed after the stall, want %d", flushed, windows)
+	}
 }
 
 // ...and once the flush drains, everyone gets through: the bound must not
