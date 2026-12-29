@@ -2891,17 +2891,57 @@ func iamRequiresAdminForOthers(action string) bool {
 	return iamSelfServiceActions[action]
 }
 
-// iamSelfTargetActions are authorized against the target identity's ARN so a
-// policy can scope the grant (arn:aws:iam:::user/team-parent). The target
-// parameter is action-specific (UserName for most, ParentUser for
-// CreateServiceAccount).
-var iamSelfTargetActions = map[string]bool{
-	"CreateServiceAccount": true,
-	"TagUser":              true,
+// iamActsOnCaller returns true if the action is about the caller when it names no user.
+func iamActsOnCaller(action string) bool {
+	return iamSelfServiceActions[action] || action == "ListUserPolicies"
 }
 
-func iamRequiresSelfTarget(action string) bool {
-	return iamSelfTargetActions[action]
+// iamActionResource is the ARN an action is authorized against: the user, group or
+// policy it names, as in AWS, so that a policy can say which ones a grant or a
+// denial is for (arn:aws:iam:::user/team-parent). The account segment stays empty
+// so existing arn:aws:iam:::* wildcard grants keep matching. An action that names
+// none of them is authorized against the wildcard.
+func iamActionResource(action, targetUserName string, form url.Values) string {
+	kind, name := "", ""
+	switch action {
+	case "CreateUser", "GetUser", "UpdateUser", "DeleteUser", "SetUserStatus",
+		"TagUser", "UntagUser", "ListUserTags",
+		"CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys",
+		"PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy", "ListUserPolicies",
+		"AttachUserPolicy", "DetachUserPolicy", "ListAttachedUserPolicies",
+		"ListGroupsForUser", "CreateServiceAccount":
+		kind, name = "user/", targetUserName
+	case "CreateGroup", "GetGroup", "UpdateGroup", "DeleteGroup",
+		"AddUserToGroup", "RemoveUserFromGroup",
+		"PutGroupPolicy", "GetGroupPolicy", "DeleteGroupPolicy", "ListGroupPolicies",
+		"AttachGroupPolicy", "DetachGroupPolicy", "ListAttachedGroupPolicies":
+		kind, name = "group/", form.Get("GroupName")
+	case "CreatePolicy":
+		kind, name = "policy/", form.Get("PolicyName")
+	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
+		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions":
+		kind = "policy/"
+		name, _ = iamPolicyNameFromArn(form.Get("PolicyArn"))
+	}
+	if name == "" {
+		return "arn:aws:iam:::*"
+	}
+	return "arn:aws:iam:::" + kind + name
+}
+
+// iamRenamedResource is the ARN a user or group gets with the request, or "".
+func iamRenamedResource(action string, form url.Values) string {
+	kind, name := "", ""
+	switch action {
+	case "UpdateUser":
+		kind, name = "user/", form.Get("NewUserName")
+	case "UpdateGroup":
+		kind, name = "group/", form.Get("NewGroupName")
+	}
+	if name == "" {
+		return ""
+	}
+	return "arn:aws:iam:::" + kind + name
 }
 
 func iamRequestNamesTags(values url.Values) bool {
@@ -2975,26 +3015,25 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 			return errCode
 		}
 	}
-	// Self-target actions authorize against the target identity's ARN. The
-	// account segment stays empty so existing arn:aws:iam:::* wildcard
-	// grants keep matching.
-	resource := "arn:aws:iam:::*"
-	if iamRequiresSelfTarget(action) && targetUserName != "" {
-		resource = fmt.Sprintf("arn:aws:iam:::user/%s", targetUserName)
+	if targetUserName == "" && iamActsOnCaller(action) {
+		targetUserName = identity.Name
 	}
-	if iamRequiresAdminForOthers(action) && (iam.selfServiceRequiresGrant || hasSessionToken(r)) {
-		target := targetUserName
-		if target == "" {
-			target = identity.Name
-		}
-		resource = fmt.Sprintf("arn:aws:iam:::user/%s", target)
+	errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, iamActionResource(action, targetUserName, r.PostForm))
+	// As in AWS, a rename also takes the grant for the new name.
+	if renamed := iamRenamedResource(action, r.PostForm); renamed != "" && errCode == s3err.ErrNone {
+		errCode = iam.authorizeIamActionOn(r, identity, action, targetUserName, renamed)
 	}
+	return errCode
+}
+
+// authorizeIamActionOn is AuthorizeIamAction for one resource.
+func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, identity *Identity, action, targetUserName, resource string) s3err.ErrorCode {
 	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
 	// A session caller's name is a federated subject or session id, not the
 	// local user of the same name.
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && (targetUserName == "" || targetUserName == identity.Name) {
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && targetUserName == identity.Name {
 		if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "") {
 			return s3err.ErrAccessDenied
 		}
@@ -3623,10 +3662,10 @@ func (e *EmbeddedIamApi) DoActions(w http.ResponseWriter, r *http.Request) {
 	values := r.PostForm
 
 	// Handle implicit username for HTTP requests
-	switch r.Form.Get("Action") {
-	case "ListAccessKeys", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey", "ListUserPolicies", "GetUser":
+	switch action := r.Form.Get("Action"); {
+	case iamActsOnCaller(action):
 		e.handleImplicitUsername(r, values)
-	case "CreateServiceAccount":
+	case action == "CreateServiceAccount":
 		createdBy := s3_constants.GetIdentityNameFromContext(r)
 		values.Set("CreatedBy", createdBy)
 	}
