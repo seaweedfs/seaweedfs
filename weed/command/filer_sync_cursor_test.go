@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 )
 
 type cursorSave struct {
@@ -141,5 +142,43 @@ func TestSyncCursorKeepsServedChunksForTheNextRun(t *testing.T) {
 		if got.TsNs != 100 || !slices.Equal(got.ServedChunks, served) {
 			t.Fatalf("read back %+v, want the served chunks %v", got, served)
 		}
+	}
+}
+
+// A cursor no run can read does not stop the saves.
+func TestLoadSyncCursorUnreadableContent(t *testing.T) {
+	name := syncCursorName(7, "/buckets")
+	for _, entry := range []*filer_pb.Entry{
+		{Name: name, Content: []byte(`{"ts_ns":5,"served_chunks":7}`)},
+		{Name: name, Chunks: []*filer_pb.FileChunk{{FileId: "5,01abc"}}},
+	} {
+		address, dial := startFiler(t, &entryFilerServer{entries: map[string]*filer_pb.Entry{filer.SyncCursorDir + "/" + name: entry}})
+		if cursor, err := loadSyncCursor(dial, address, nil, name); err != nil || cursor.TsNs != 0 {
+			t.Fatalf("load %+v, err %v", cursor, err)
+		}
+	}
+}
+
+// A cursor that could not be read is not replaced before it is, or its probes
+// would be lost to every later run.
+func TestCursorProbesReadBeforeTheyAreReplaced(t *testing.T) {
+	loadErr := errors.New("filer unavailable")
+	probes := &cursorProbes{sink: &filersink.FilerSink{}, load: func() (filer.SyncCursor, error) {
+		return filer.SyncCursor{ServedChunks: []string{"5,01abc"}}, loadErr
+	}}
+	var written [][]string
+	write := func(servedChunks []string) error {
+		written = append(written, servedChunks)
+		return nil
+	}
+	if err := probes.save(write); !errors.Is(err, loadErr) || len(written) != 0 {
+		t.Fatalf("saved %v over an unread cursor, err %v", written, err)
+	}
+	loadErr = nil
+	if err := probes.save(write); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if len(written) != 1 || !slices.Equal(written[0], []string{"5,01abc"}) {
+		t.Fatalf("saved %v, want the probes of the previous run", written)
 	}
 }

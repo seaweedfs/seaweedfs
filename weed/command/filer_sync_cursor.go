@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -50,19 +52,58 @@ func loadSyncCursor(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerA
 	defer cancel()
 	err = pb.WithGrpcFilerClient(false, 0, sourceFiler, sourceGrpcDialOption, sourceTokenSource, func(client filer_pb.SeaweedFilerClient) error {
 		content, err := filer.ReadInsideFiler(ctx, client, filer.SyncCursorDir, name)
-		if err != nil {
+		if err != nil && !errors.Is(err, filer.ErrDataInChunks) {
 			return err
 		}
-		return json.Unmarshal(content, &cursor)
+		if err == nil {
+			err = json.Unmarshal(content, &cursor)
+		}
+		if err != nil {
+			// the next save replaces it
+			glog.Warningf("sync position %s on %s: %v", name, sourceFiler, err)
+			cursor = filer.SyncCursor{}
+		}
+		return nil
 	})
 	return
+}
+
+// cursorProbes carries the served chunks of a sink over to the next run in the
+// sync cursor.
+type cursorProbes struct {
+	sink   *filersink.FilerSink
+	load   func() (filer.SyncCursor, error)
+	seeded bool
+}
+
+// seed gives the sink the probes of the previous run, once.
+func (p *cursorProbes) seed() error {
+	if p.seeded {
+		return nil
+	}
+	previous, err := p.load()
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return err
+	}
+	p.sink.SeedServedChunks(previous.ServedChunks)
+	p.seeded = true
+	return nil
+}
+
+// save writes the cursor only after the previous one was read, whose probes it
+// would replace.
+func (p *cursorProbes) save(write func(servedChunks []string) error) error {
+	if err := p.seed(); err != nil {
+		return err
+	}
+	return write(p.sink.ServedChunks())
 }
 
 // keepSyncCursor saves the cursor once the sync has a position, retries a
 // failed save on the next tick, and then rewrites it hourly even when the
 // position is stuck, so the purge keeps honoring a running sync and lets a
-// stopped one expire. A fresh sync has no checkpoint until its oldest event
-// finishes, and a restart replays everything it has received.
+// stopped one expire. A fresh sync has no checkpoint until its oldest event finishes, and
+// a restart replays everything it has received.
 func keepSyncCursor(stop, firstSeen <-chan struct{}, tick <-chan time.Time, storedOffsetTsNs, firstSeenTsNs *atomic.Int64, save func(tsNs int64, checkpointed bool) error) {
 	var lastSaveTime time.Time
 	for {
