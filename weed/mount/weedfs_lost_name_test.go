@@ -962,30 +962,37 @@ func TestAppendFollowsARenameAfterTheOpen(t *testing.T) {
 			}
 			writeRecordAt(t, fh, int64(fh.GetEntry().GetEntry().Attributes.FileSize), laterRecord)
 
-			// Another client renames the file, and the event takes a moment.
+			// Another client renames the file, and the event comes after this one
+			// has found nothing at the name.
 			fake.mu.Lock()
 			file := fake.stored
 			fake.stored = nil
 			fake.mu.Unlock()
-			told := make(chan struct{})
-			time.AfterFunc(50*time.Millisecond, func() {
-				defer close(told)
-				fake.mu.Lock()
-				fake.stored = proto.Clone(file).(*filer_pb.Entry)
-				fake.stored.Name = "moved"
-				event := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
-					OldEntry: file, NewEntry: proto.Clone(fake.stored).(*filer_pb.Entry), NewParentPath: "/dir", Signatures: []int32{77},
-				}}
-				fake.mu.Unlock()
-				deliverPeerDelete(t, wfs, event)
-			})
-			code := flushAppendHandle(wfs, fh)
-			<-told
 			if !tc.follows {
-				if code != fuse.EIO {
+				if code := flushAppendHandle(wfs, fh); code != fuse.EIO {
 					t.Fatalf("flush right after an open that may have been meant for another file: %v, want EIO", code)
 				}
 				return
+			}
+			told := make(chan struct{})
+			fake.afterLookup = func() {
+				go func() {
+					defer close(told)
+					fake.mu.Lock()
+					fake.stored = proto.Clone(file).(*filer_pb.Entry)
+					fake.stored.Name = "moved"
+					event := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+						OldEntry: file, NewEntry: proto.Clone(fake.stored).(*filer_pb.Entry), NewParentPath: "/dir", Signatures: []int32{77},
+					}}
+					fake.mu.Unlock()
+					deliverPeerDelete(t, wfs, event)
+				}()
+			}
+			code := flushAppendHandle(wfs, fh)
+			select {
+			case <-told:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("flush after the rename: %v, without a look at the name", code)
 			}
 			if code != fuse.OK || fake.lastAppend.EntryName != "moved" {
 				t.Fatalf("flush after the rename: %v, the last append went to %s; want OK and moved", code, fake.lastAppend.EntryName)
