@@ -462,6 +462,48 @@ func TestFlushOfANameAPeerTook(t *testing.T) {
 	}
 }
 
+// An open with O_TRUNC has the filer empty the file at its name, so the file had
+// the name then: a flush follows a rename that comes a moment later, too.
+func TestFlushFollowsARenameRightAfterAnOpenWithTruncate(t *testing.T) {
+	for what, open := range map[string]func(r *lostNameRun) FileHandleId{
+		"open": func(r *lostNameRun) FileHandleId {
+			id := r.open(1, os.O_WRONLY, fuse.OK)
+			r.truncate(1, 0, fuse.OK)
+			return id
+		},
+		// The kernel does not know yet that the file is there.
+		"create": func(r *lostNameRun) FileHandleId {
+			header, out := r.header(1), &fuse.CreateOut{}
+			header.NodeId = 1
+			if code := r.wfs.Create(make(chan struct{}), &fuse.CreateIn{InHeader: header, Flags: uint32(os.O_WRONLY | os.O_CREATE | os.O_TRUNC), Mode: 0o644}, "tmp", out); code != fuse.OK {
+				r.Fatalf("create: %v", code)
+			}
+			r.Cleanup(func() { r.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+			return FileHandleId(out.Fh)
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			id := open(r)
+			writeUnstored(r.wfs.GetHandle(id))
+			event, delivered := r.renameOnFiler("tmp", "final", 77), make(chan struct{})
+			time.AfterFunc(50*time.Millisecond, func() {
+				defer close(delivered)
+				deliverPeerDelete(t, r.wfs, event)
+			})
+			code := r.wfs.Flush(nil, &fuse.FlushIn{InHeader: r.header(1), Fh: uint64(id)})
+			<-delivered
+			if code != fuse.OK {
+				t.Fatalf("close: %v", code)
+			}
+			wantStored(t, r.fake, "final", 1, 0)
+			if r.fake.stored("tmp") != nil {
+				t.Fatal("tmp is back")
+			}
+		})
+	}
+}
+
 // openForAWhile opens tmp for writing as if a while ago, leaves a write in the
 // handle and returns the call that stores it.
 func (r *lostNameRun) openForAWhile(call string) (*FileHandle, func() fuse.Status) {
@@ -772,6 +814,19 @@ func TestFlushThatHasNoEventToWaitFor(t *testing.T) {
 		{"the event does not come", func(r *lostNameRun) { r.renameOnFiler("tmp", "final", 77) }, true},
 		{"opened again a moment ago", func(r *lostNameRun) {
 			r.open(2, os.O_WRONLY, fuse.OK)
+			r.renameOnFiler("tmp", "final", 77)
+		}, false},
+		{"opened again while the filer stored it", func(r *lostNameRun) {
+			fh, _ := r.wfs.fhMap.FindFileHandle(r.inode)
+			var reopen func()
+			reopen = func() {
+				fh.openedToWrite.Store(time.Now().UnixNano())
+				r.fake.beforeCreate = reopen // the truncate may store more than once
+			}
+			r.fake.beforeCreate = reopen
+			r.truncate(1, 0, fuse.OK)
+			r.fake.beforeCreate = nil
+			writeUnstored(fh)
 			r.renameOnFiler("tmp", "final", 77)
 		}, false},
 		{"opened again by a create a moment ago", func(r *lostNameRun) {

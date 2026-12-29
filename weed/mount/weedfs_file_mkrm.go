@@ -1275,6 +1275,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 	if entry == nil {
 		return fuse.EIO
 	}
+	opened := fh.openedToWrite.Load()
 	truncated, code := wfs.saveEntryAttributes(ctx, entryFullPath, entry, 0, func(next *filer_pb.Entry) fuse.Status {
 		if next.Attributes == nil {
 			next.Attributes = &filer_pb.FuseAttributes{}
@@ -1305,6 +1306,9 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		fh.ResetDirtyPages()
 		fh.SetEntry(truncated)
 		fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
+		if held != 0 && held == number {
+			fh.openedToWrite.CompareAndSwap(opened, 0)
+		}
 	}
 	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
