@@ -941,6 +941,62 @@ func TestTruncateOfALostNameKeepsAnUnstoredAppend(t *testing.T) {
 	}
 }
 
+// An append goes to the filer in another way than what else a flush stores. It
+// says as well that the file is at the name since the open: the next one waits
+// for the event of a rename.
+func TestAppendFollowsARenameAfterTheOpen(t *testing.T) {
+	for _, tc := range []struct {
+		what    string
+		opened  func(fh *FileHandle)
+		follows bool
+	}{
+		{"opened before the append", func(*FileHandle) {}, true},
+		{"opened again since", func(fh *FileHandle) { fh.openedToWrite.Store(time.Now().UnixNano()) }, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			fh.openedToWrite.Store(time.Now().UnixNano())
+			fake.afterAppend = func() { tc.opened(fh) }
+			if code := flushAppendHandle(wfs, fh); code != fuse.OK {
+				t.Fatalf("flush of the first append: %v", code)
+			}
+			writeRecordAt(t, fh, int64(fh.GetEntry().GetEntry().Attributes.FileSize), laterRecord)
+
+			// Another client renames the file, and the event takes a moment.
+			fake.mu.Lock()
+			file := fake.stored
+			fake.stored = nil
+			fake.mu.Unlock()
+			told := make(chan struct{})
+			time.AfterFunc(50*time.Millisecond, func() {
+				defer close(told)
+				fake.mu.Lock()
+				fake.stored = proto.Clone(file).(*filer_pb.Entry)
+				fake.stored.Name = "moved"
+				event := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+					OldEntry: file, NewEntry: proto.Clone(fake.stored).(*filer_pb.Entry), NewParentPath: "/dir", Signatures: []int32{77},
+				}}
+				fake.mu.Unlock()
+				deliverPeerDelete(t, wfs, event)
+			})
+			code := flushAppendHandle(wfs, fh)
+			<-told
+			if !tc.follows {
+				if code != fuse.EIO {
+					t.Fatalf("flush right after an open that may have been meant for another file: %v, want EIO", code)
+				}
+				return
+			}
+			if code != fuse.OK || fake.lastAppend.EntryName != "moved" {
+				t.Fatalf("flush after the rename: %v, the last append went to %s; want OK and moved", code, fake.lastAppend.EntryName)
+			}
+			if n := len(fake.entry().Chunks); n != 4 {
+				t.Fatalf("%d records are stored, want 4", n)
+			}
+		})
+	}
+}
+
 // The caller looks the path up as soon as it is told to: not before the names
 // have moved here.
 func TestLostNameWaitsForTheTable(t *testing.T) {
