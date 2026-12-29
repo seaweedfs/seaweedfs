@@ -78,7 +78,7 @@ func (l *clients) send(n *filerNode, method, path, data string) (string, error) 
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err == nil && resp.StatusCode >= 300 {
+		if err == nil && (resp.StatusCode >= 300 || method == http.MethodGet && resp.StatusCode != http.StatusOK) {
 			err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, body)
 		}
 		if resp.StatusCode != http.StatusServiceUnavailable || method != http.MethodPut || !l.c.retries || tries == 10 {
