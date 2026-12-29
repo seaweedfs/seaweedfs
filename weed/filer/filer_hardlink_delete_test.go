@@ -431,10 +431,11 @@ func TestRecursiveDeleteAnnouncesTheLinkCountOfEachDelete(t *testing.T) {
 	require.Equal(t, []int32{3, 2}, announcedLinkCounts(t, f))
 }
 
-// A name that could not be read or deleted by itself is announced once the
-// folder's delete took it, with the count as listed: the file has a name left.
-// If it stays, it is not announced.
-func TestRecursiveDeleteAnnouncesANameOnlyOnceItIsGone(t *testing.T) {
+// A name that could not be read or deleted by itself is left to the folder's
+// delete and announced before that, as the other children are: a store can fail
+// after it took some of them. The count is the listed one, since the file has a
+// name left. A delete that stops at the name does not announce it.
+func TestRecursiveDeleteAnnouncesANameItLeavesToTheFolder(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		fail        func(store *stubFilerStore)
@@ -443,6 +444,10 @@ func TestRecursiveDeleteAnnouncesANameOnlyOnceItIsGone(t *testing.T) {
 	}{
 		{"read fails", func(s *stubFilerStore) { s.findErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, true, []int32{3, 3}},
 		{"delete fails", func(s *stubFilerStore) { s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, true, []int32{3, 3}},
+		{"delete fails, and the folder's too", func(s *stubFilerStore) {
+			s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")}
+			s.deleteFolderErr = storeRefusal
+		}, true, []int32{3, 3}},
 		{"delete fails and stops the rest", func(s *stubFilerStore) { s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -453,7 +458,7 @@ func TestRecursiveDeleteAnnouncesANameOnlyOnceItIsGone(t *testing.T) {
 			tc.fail(store)
 
 			err := f.DeleteEntryMetaAndData(context.Background(), "/d/sub", true, tc.ignoreError, true, false, nil, time.Time{})
-			require.Equal(t, tc.ignoreError, err == nil, "%v", err)
+			require.Equal(t, tc.ignoreError && store.deleteFolderErr == nil, err == nil, "%v", err)
 			require.Equal(t, tc.announced, announcedLinkCounts(t, f))
 		})
 	}

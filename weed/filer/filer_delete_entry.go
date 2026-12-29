@@ -448,8 +448,6 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	var chunkOwners []chunkOwner
 	// the children whose inode rows the store does not delete with them
 	var indexed []*Entry
-	// the linked names that failed to go before the others
-	var unannounced []*Entry
 	noteIndexed := func(sub *Entry) {
 		if sub.Indexed {
 			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
@@ -522,8 +520,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if len(sub.HardLinkId) != 0 {
 						// it goes now, the way a single delete takes it;
 						// DeleteFolderChildren below takes the other children
-						if err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks, isFromOtherCluster); err != nil {
-							unannounced = append(unannounced, sub)
+						if err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks, isFromOtherCluster); err != nil && ignoreRecursiveError {
+							// it goes with the others after all; without the count,
+							// a mount takes the file for gone and drops its writes
+							f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
 						}
 					} else {
 						noteIndexed(sub)
@@ -556,11 +556,6 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
 		f.Store.DropInodeRows(ctx, indexed)
-		for _, sub := range unannounced {
-			// with the count as listed: without one, a mount takes the file
-			// for gone and drops what is written to it while it is open
-			f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
-		}
 	}
 
 	if children == nil {
