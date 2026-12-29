@@ -49,7 +49,7 @@ func (s *conditionLogFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateE
 	s.logMu.Unlock()
 	if old := s.stored(); old != nil {
 		r = proto.Clone(r).(*filer_pb.CreateEntryRequest)
-		r.Entry.Attributes.Inode, r.Entry.Attributes.Crtime = old.Attributes.Inode, old.Attributes.Crtime
+		r.Entry.Attributes.Inode, r.Entry.Attributes.Crtime = filer.FromPbEntry(r.Directory, old).ShownInode(), old.Attributes.Crtime
 	}
 	resp, err := s.lostCreateFiler.CreateEntry(ctx, r)
 	if resp.GetError() != "" {
@@ -120,6 +120,8 @@ func TestTruncatingCreateGoesOverAFileMadeSince(t *testing.T) {
 		{"a file with another mode", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), false},
 		{"a file with extended attributes", trunc, peerFile(func(e *filer_pb.Entry) { e.Extended = map[string][]byte{"xattr-user.tag": []byte("a")} }), false},
 		{"a file made read-only", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o444 }), false},
+		{"a file with the name of its owner", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.UserName = "a" }), false},
+		{"a file with the names of its groups", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.GroupName = []string{"b"} }), false},
 		{"a file with a lifetime", trunc, peerFile(func(e *filer_pb.Entry) { e.Attributes.TtlSec = 3600 }), false},
 		{"a file sealed by a WORM rule", trunc, peerFile(func(e *filer_pb.Entry) { e.WormEnforcedAtTsNs = 1 }), false},
 		{"a file with another name", trunc, peerFile(func(e *filer_pb.Entry) { e.HardLinkId, e.HardLinkCounter = []byte("link"), 2 }), false},
@@ -199,13 +201,20 @@ func TestTruncatingCreateWhileTheNameChanges(t *testing.T) {
 // lost. The file has that one's number then, and is the create's all the same: for
 // the same flush, and for the next one if no filer answers this one any more.
 func TestTruncatingCreateOverAFileWhoseAnswerWasLost(t *testing.T) {
+	noNumber := func(e *filer_pb.Entry) { e.Attributes.Inode = 0 }
 	for _, tc := range []struct {
 		name  string
+		peers func(*filer_pb.Entry)
 		stops bool
-	}{{"and the filer goes on", false}, {"and the filer stops", true}} {
+	}{
+		{"and the filer goes on", nil, false},
+		{"and the filer stops", nil, true},
+		{"over one that an old filer stored, and the filer goes on", noNumber, false},
+		{"over one that an old filer stored, and the filer stops", noNumber, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fh, fake, mine := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
-			fake.put(peerFile(nil))
+			fake.put(peerFile(tc.peers))
 			fake.lose.Store(1)
 			fake.afterLost = func(s *lostCreateFiler) { s.stalled.Store(tc.stops) }
 			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)

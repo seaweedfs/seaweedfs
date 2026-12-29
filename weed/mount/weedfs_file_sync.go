@@ -878,8 +878,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// own if the answer to this send is lost.
 			if a := sent.GetAttributes(); a != nil {
 				a.Inode, a.Crtime = number, crtime
-				if replaced := guard.GetExpectedEntry().GetAttributes(); replaced != nil {
-					a.Inode, a.Crtime = replaced.Inode, replaced.Crtime
+				if replaced := guard.GetExpectedEntry(); replaced.GetAttributes() != nil {
+					// An old filer stores no number: the others have one for it.
+					a.Inode, a.Crtime = filer.FromPbEntry(request.Directory, replaced).ShownInode(), replaced.Attributes.Crtime
 				}
 			}
 			continue
@@ -980,6 +981,7 @@ func (wfs *WFS) mayTruncate(opener fuse.Owner, stored *filer_pb.Entry) bool {
 func sameButContent(stored, sent *filer_pb.Entry) bool {
 	was, is := stored.GetAttributes(), sent.GetAttributes()
 	return was.GetUid() == is.GetUid() && was.GetGid() == is.GetGid() && was.GetFileMode() == is.GetFileMode() && was.GetTtlSec() == is.GetTtlSec() &&
+		was.GetUserName() == is.GetUserName() && slices.Equal(was.GetGroupName(), is.GetGroupName()) &&
 		len(stored.Extended) == 0 && stored.WormEnforcedAtTsNs == 0
 }
 
