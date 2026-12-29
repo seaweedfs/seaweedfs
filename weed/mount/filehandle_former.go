@@ -24,8 +24,8 @@ const formerLife = 5 * time.Second
 // program that asked for it has to get to run first.
 const attrReplyTime = 20 * time.Millisecond
 
-// kernelSizeUnsure is the kernelSize of a handle after an attribute reply that
-// failed: the kernel goes by the size in that one or by the size before.
+// kernelSizeUnsure is the kernelSize of a handle after an attribute reply with
+// another size that failed: the kernel goes by that size or by the one before.
 const kernelSizeUnsure = -1
 
 var errFormerGone = errors.New("the file was replaced by a shorter one, and what it held is gone")
@@ -151,6 +151,9 @@ func (fh *FileHandle) readFormer(ctx context.Context, buff []byte, offset, n int
 	// longer file for the end of this one.
 	untold := told-1 > end || told == 0 && former.size > end
 	if (!untold || former.late.Load()) && !former.pastEnd(offset, size, end) {
+		if told == kernelSizeUnsure && former.size > end && !former.late.Load() {
+			return 0, errFormerGone // short, it may end in zeros
+		}
 		fh.awaitKernelSize()
 		return n, nil
 	}
