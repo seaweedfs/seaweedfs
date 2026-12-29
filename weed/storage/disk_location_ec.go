@@ -831,9 +831,13 @@ func (l *DiskLocation) deleteSourceOfEcShards(vid needle.VolumeId) (deleted bool
 		glog.Warningf("EC volume %d: %s.dat is not what its shards were made from, not deleted", vid, baseFileName)
 		return false, nil
 	}
-	// the shards need the .vif
-	if err = removeVolumeFiles(baseFileName, true); err == nil && l.IdxDirectory != l.Directory {
+	// The index disk first: while the .dat is there, a delete that failed can be
+	// repeated. The shards need the .vif.
+	if l.IdxDirectory != l.Directory {
 		err = removeVolumeFiles(VolumeFileName(l.IdxDirectory, ecVolume.Collection, int(vid)), true)
+	}
+	if err == nil {
+		err = removeVolumeFiles(baseFileName, true)
 	}
 	return err == nil, err
 }

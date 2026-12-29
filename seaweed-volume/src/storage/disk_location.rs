@@ -925,12 +925,13 @@ impl DiskLocation {
             );
             return Ok(false);
         }
-        // the shards need the .vif
-        remove_volume_files(&base, true)?;
+        // The index disk first: while the .dat is there, a delete that failed
+        // can be repeated. The shards need the .vif.
         if self.idx_directory != self.directory {
             let idx_base = volume_file_name(&self.idx_directory, &ec_volume.collection, vid);
             remove_volume_files(&idx_base, true)?;
         }
+        remove_volume_files(&base, true)?;
         Ok(true)
     }
 

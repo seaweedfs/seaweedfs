@@ -4333,43 +4333,51 @@ mod tests {
         assert!(store.unmount_volume(vid).unwrap());
     }
 
+    /// Leaves volume 5 in `dir` as an encode that did not get to delete it
+    /// does: shards, and a .dat that is `grown` bytes over what was encoded.
+    fn encode_and_keep_the_source(dir: &str, grown: u64) {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        use crate::storage::volume::{VifEcShardConfig, VifVolumeInfo};
+        let vid = VolumeId(5);
+        let base = crate::storage::volume::volume_file_name(dir, "", vid);
+        let mut store = make_test_store(&[dir]);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        write_test_needle(&mut store, vid, 1, b"encoded");
+        assert!(store.unmount_volume(vid).unwrap());
+        let block_size = write_ec_files(dir, dir, "", vid, 10, 4).unwrap();
+        let dat = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("{base}.dat"))
+            .unwrap();
+        let dat_size = dat.metadata().unwrap().len();
+        let info = VifVolumeInfo {
+            version: 3,
+            dat_file_size: dat_size as i64,
+            ec_shard_config: Some(VifEcShardConfig {
+                data_shards: 10,
+                parity_shards: 4,
+                encode_ts_ns: 1,
+                block_size,
+            }),
+            ..Default::default()
+        };
+        save_vif_volume_info(&format!("{base}.vif"), &info).unwrap();
+        dat.set_len(dat_size + grown).unwrap();
+    }
+
     /// An encode makes the shards of a volume and deletes the volume at the
     /// end. If the server is started again between the two, it loads the shards
     /// only. A .dat of another size is not the source of the shards.
     #[test]
     fn test_delete_volume_beside_the_shards_made_from_it() {
-        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
-        use crate::storage::volume::{VifEcShardConfig, VifVolumeInfo};
         for (grown, deleted) in [(0, true), (8, false)] {
             let tmp = TempDir::new().unwrap();
             let dir = tmp.path().to_str().unwrap();
             let vid = VolumeId(5);
             let base = crate::storage::volume::volume_file_name(dir, "", vid);
-            let mut store = make_test_store(&[dir]);
-            store
-                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
-                .unwrap();
-            write_test_needle(&mut store, vid, 1, b"encoded");
-            assert!(store.unmount_volume(vid).unwrap());
-            let block_size = write_ec_files(dir, dir, "", vid, 10, 4).unwrap();
-            let dat = std::fs::OpenOptions::new()
-                .write(true)
-                .open(format!("{base}.dat"))
-                .unwrap();
-            let dat_size = dat.metadata().unwrap().len();
-            let info = VifVolumeInfo {
-                version: 3,
-                dat_file_size: dat_size as i64,
-                ec_shard_config: Some(VifEcShardConfig {
-                    data_shards: 10,
-                    parity_shards: 4,
-                    encode_ts_ns: 1,
-                    block_size,
-                }),
-                ..Default::default()
-            };
-            save_vif_volume_info(&format!("{base}.vif"), &info).unwrap();
-            dat.set_len(dat_size + grown).unwrap();
+            encode_and_keep_the_source(dir, grown);
 
             let mut store = make_test_store(&[dir]);
             assert!(store.find_volume(vid).is_none() && store.find_ec_volume(vid).is_some());
@@ -4384,6 +4392,53 @@ mod tests {
             let needle = ec_volume.read_ec_shard_needle(NeedleId(1)).unwrap();
             assert_eq!(needle.unwrap().data, b"encoded");
         }
+    }
+
+    /// The .dat stays while the index disk refuses, so that the delete can be
+    /// repeated.
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_volume_beside_its_shards_again_after_the_index_disk_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let idx_tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let idx_dir = idx_tmp.path().to_str().unwrap();
+        let vid = VolumeId(5);
+        let base = crate::storage::volume::volume_file_name(dir, "", vid);
+        let idx = crate::storage::volume::volume_file_name(idx_dir, "", vid) + ".idx";
+        encode_and_keep_the_source(dir, 0);
+        std::fs::rename(format!("{base}.idx"), &idx).unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                idx_dir,
+                10,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(store.find_volume(vid).is_none() && store.find_ec_volume(vid).is_some());
+
+        let mode = |mode| {
+            std::fs::set_permissions(idx_dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o555);
+        if std::fs::write(idx_tmp.path().join("probe"), b"").is_ok() {
+            mode(0o755);
+            eprintln!("directory permissions are not enforced here");
+            return;
+        }
+        let refused = store.delete_volume(vid, false, false, false);
+        mode(0o755);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(std::path::Path::new(&format!("{base}.dat")).exists());
+
+        store.delete_volume(vid, false, false, false).unwrap();
+        assert!(!std::path::Path::new(&format!("{base}.dat")).exists());
+        assert!(!std::path::Path::new(&idx).exists());
     }
 
     /// A .dat that cannot be unlinked loads again on restart, so the delete

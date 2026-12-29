@@ -3,9 +3,12 @@ package storage
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -48,5 +51,50 @@ func TestDeleteVolumeBesideTheShardsMadeFromIt(t *testing.T) {
 				t.Errorf("read from the shards: %v", err)
 			}
 		})
+	}
+}
+
+// The .dat stays while the index disk refuses, so that the delete can be
+// repeated.
+func TestDeleteVolumeBesideItsShardsAgainAfterTheIndexDiskRefused(t *testing.T) {
+	dir, idxDir, vid := t.TempDir(), t.TempDir(), needle.VolumeId(57)
+	base, _ := writeEcVolumeFiles(t, dir, vid)
+	store := NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{dir}, []int32{100}, []util.MinFreeSpace{{}}, idxDir,
+		NeedleMapInMemory, []types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	ecVolume, found := store.FindEcVolume(vid)
+	if !found {
+		t.Fatal("no ec volume")
+	}
+	idx := VolumeFileName(idxDir, "", int(vid)) + ".idx"
+	if err := os.WriteFile(base+".dat", make([]byte, ecVolume.DatFileSize()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idx, make([]byte, 16), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(idxDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(idxDir, 0o755) })
+	if os.WriteFile(filepath.Join(idxDir, "probe"), nil, 0o644) == nil {
+		t.Skip("directory permissions are not enforced here")
+	}
+	if err := store.DeleteVolume(vid, false, false, false); err == nil {
+		t.Fatal("the delete succeeded with the .idx left")
+	}
+	if !util.FileExists(base + ".dat") {
+		t.Fatal("the .dat is gone, a retry finds nothing")
+	}
+	if err := os.Chmod(idxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteVolume(vid, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if util.FileExists(base+".dat") || util.FileExists(idx) {
+		t.Error("the source is still there")
 	}
 }
