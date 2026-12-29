@@ -2242,7 +2242,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		resp, err = fs.appendToEntry(ctx, req, key)
 	}
 	if err == nil {
-		resp.ConditionsChecked = conditions
+		resp.ConditionsChecked, resp.LogSignature = conditions, fs.filer.Signature
 		return resp, nil
 	}
 	var refused *appendConditionRefused
@@ -2386,6 +2386,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
+	// A lookup makes up for a size that lacks the chunks. The reply and the event
+	// have the entry as it is here.
+	entry.FileSize = uint64(offset)
 	if len(req.Chunks) > 0 {
 		entry.ClearContentDigest()
 		// New content moves the mtime and ctime, as a write does; one ahead of
@@ -2421,7 +2424,8 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs(), ResendChecked: resend}, err
+	event := eventSink.Last()
+	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err
 }
 
 // appendResendMissing returns the chunks of req's resend that entryChunks does

@@ -121,6 +121,13 @@ func TestScopeResponseRedactionCoversMutationCarriers(t *testing.T) {
 			},
 		},
 		{
+			name: "append",
+			resp: &filer_pb.AppendToEntryResponse{Entry: metadata().GetEventNotification().GetNewEntry()},
+			entries: func(resp any) []*filer_pb.Entry {
+				return []*filer_pb.Entry{resp.(*filer_pb.AppendToEntryResponse).GetEntry()}
+			},
+		},
+		{
 			name: "stream mutate create",
 			resp: &filer_pb.StreamMutateEntryResponse{Response: &filer_pb.StreamMutateEntryResponse_CreateResponse{
 				CreateResponse: &filer_pb.CreateEntryResponse{MetadataEvent: metadata()},
