@@ -130,18 +130,23 @@ func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
 
 // notReplaced returns what Replay takes of a peer's event: nothing if the store
 // holds something newer at each of its paths, and one half of a move if it does
-// at the other path.
+// at the other path. Something newer in a folder keeps the folder too.
 func (f *Filer) notReplaced(event *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
 	message := event.EventNotification
 	if filer_pb.IsEmpty(event) {
 		return event
 	}
+	ctx, mutationTsNs := context.Background(), eventMutationTsNs(event)
 	replaced := func(path string) bool {
-		newer, err := f.replayBlockedByLocal(context.Background(), util.FullPath(path), eventMutationTsNs(event))
+		newer, err := f.replayBlockedByLocal(ctx, util.FullPath(path), mutationTsNs)
 		return err == nil && newer
 	}
 	source, target := filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)
 	sourceReplaced := replaced(source)
+	if !sourceReplaced && message.OldEntry.GetIsDirectory() && (source != target || message.NewEntry == nil) {
+		kept, err := f.holdsNewer(ctx, util.FullPath(source), mutationTsNs)
+		sourceReplaced = err == nil && kept
+	}
 	if source == target {
 		if sourceReplaced {
 			return nil
@@ -162,6 +167,30 @@ func (f *Filer) notReplaced(event *filer_pb.SubscribeMetadataResponse) *filer_pb
 		return event
 	}
 	return half
+}
+
+// holdsNewer reports whether anything below dir was committed after tsNs.
+func (f *Filer) holdsNewer(ctx context.Context, dir util.FullPath, tsNs int64) (bool, error) {
+	lastFileName := ""
+	for {
+		entries, _, err := f.ListDirectoryEntries(ctx, dir, lastFileName, false, PaginationSize, "", "", "")
+		if err != nil {
+			return false, fmt.Errorf("list folder %s: %w", dir, err)
+		}
+		for _, sub := range entries {
+			lastFileName = sub.Name()
+			newer, err := f.replayBlockedByLocal(ctx, sub.FullPath, tsNs)
+			if err == nil && !newer && sub.IsDirectory() {
+				newer, err = f.holdsNewer(ctx, sub.FullPath, tsNs)
+			}
+			if err != nil || newer {
+				return newer, err
+			}
+		}
+		if len(entries) < PaginationSize {
+			return false, nil
+		}
+	}
 }
 
 // eventMutationTsNs returns the mutation's commit stamp: TsNs carries the

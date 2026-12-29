@@ -2,6 +2,7 @@ package filer
 
 import (
 	"context"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -89,6 +90,13 @@ func TestReplacedChangeIsNotHandedOn(t *testing.T) {
 		return &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: theirs, EventNotification: &filer_pb.EventNotification{
 			OldEntry: &filer_pb.Entry{Name: from}, NewEntry: &filer_pb.Entry{Name: to}, NewParentPath: "/other"}}
 	}
+	folder := func(event *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
+		event.EventNotification.OldEntry.IsDirectory = true
+		if event.EventNotification.NewEntry != nil {
+			event.EventNotification.NewEntry.IsDirectory = true
+		}
+		return event
+	}
 	for name, c := range map[string]struct {
 		event           *filer_pb.SubscribeMetadataResponse
 		claimed, logged int64
@@ -103,6 +111,9 @@ func TestReplacedChangeIsNotHandedOn(t *testing.T) {
 		"moved over ours":          {move("file", "ours"), ours, 0, []string{"/dir/file > "}},
 		"moved from ours to ours":  {move("ours", "ours"), ours, 0, nil},
 		"another file moved":       {move("file", "file"), ours, 0, []string{"/dir/file > /other/file"}},
+		"a folder with ours in it": {folder(deleteEvent("/", "dir", theirs)), ours, 0, nil},
+		"that folder moved":        {folder(&filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: theirs, EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "dir"}, NewEntry: &filer_pb.Entry{Name: "moved"}, NewParentPath: "/"}}), ours, 0, []string{"/moved > /moved"}},
+		"an older folder":          {folder(deleteEvent("/", "older", theirs)), ours, 0, []string{"/older > "}},
 		"changed after ours":       {overwriteEvent("/dir", "ours", ours+1, "theirs"), ours + 2, 0, []string{"/dir/ours > /dir/ours"}},
 		"its position is in order": {overwriteEvent("/dir", "ours", theirs, "theirs"), theirs - 1, theirs - 1, []string{"/dir/ours > /dir/ours"}},
 	} {
@@ -110,6 +121,15 @@ func TestReplacedChangeIsNotHandedOn(t *testing.T) {
 			f, _, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{c.event}}).follow(t, newStubFilerStore(), saved)
 			for _, path := range []util.FullPath{"/dir/ours", "/other/ours"} {
 				if err := f.Store.InsertEntry(context.Background(), &Entry{FullPath: path, Content: []byte("ours"), CommitTsNs: ours}); err != nil {
+					t.Fatalf("insert: %v", err)
+				}
+			}
+			for _, path := range []util.FullPath{"/dir", "/older", "/older/sub", "/older/sub/file"} {
+				mode := os.ModeDir | 0755
+				if path == "/older/sub/file" {
+					mode = 0644
+				}
+				if err := f.Store.InsertEntry(context.Background(), &Entry{FullPath: path, Attr: Attr{Mode: mode}, CommitTsNs: saved}); err != nil {
 					t.Fatalf("insert: %v", err)
 				}
 			}
