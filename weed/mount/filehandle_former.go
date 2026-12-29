@@ -55,13 +55,20 @@ type formerContent struct {
 // takePeerEntry has the handle serve next, which another client stored. Under
 // the handle's exclusive lock.
 func (fh *FileHandle) takePeerEntry(next *filer_pb.Entry) {
-	end := fh.kernelEnd(fh.servedSize())
-	heldBack := end < int64(filer.FileSize(next)) && fh.holdBack(end)
+	defer fh.beforeLonger(next)()
 	fh.keepFormer(next)
 	fh.SetEntry(next)
-	if heldBack {
-		go fh.dropFormerEnd(end)
+}
+
+// beforeLonger is called before the handle serves next, which holds what another
+// client stored, and what it returns after that. If the file gets longer, the page
+// it ended in is dropped, see formerEnd. Under the handle's exclusive lock.
+func (fh *FileHandle) beforeLonger(next *filer_pb.Entry) (after func()) {
+	end := fh.kernelEnd(fh.servedSize())
+	if end >= int64(filer.FileSize(next)) || !fh.holdBack(end) {
+		return func() {}
 	}
+	return func() { go fh.dropFormerEnd(end) }
 }
 
 // keepFormer keeps what the handle serves if next, which another client stored

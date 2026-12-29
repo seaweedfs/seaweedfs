@@ -330,6 +330,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(merged.Chunks)
+	defer fh.beforeLonger(merged)()
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(merged.Chunks)))
 	// merged's digest does not count bytes the handle holds beyond sent

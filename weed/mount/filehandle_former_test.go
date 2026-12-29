@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"slices"
@@ -407,6 +408,47 @@ func TestAPeersLongerFileDropsThePageItEndedIn(t *testing.T) {
 				t.Fatalf("attribute reply size %d, want %d", attr.Size, tc.is)
 			}
 		})
+	}
+}
+
+// The same goes for a file with writes from here that are not stored yet, when what
+// the other client added is merged under them.
+func TestAPeersLongerFileUnderWritesFromHereDropsThePageItEndedIn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("on Linux only")
+	}
+	chunked := func(size int, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		entry := kernelAttrTestEntry(uint64(size), 1000, 0)
+		entry.Chunks = chunks
+		return entry
+	}
+	chunk := func(key uint64, offset int64, size int) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%02x00000001", key), Offset: offset, Size: uint64(size), ModifiedTsNs: int64(key)}
+	}
+	f := newFormerTest(t, 'a', 0)
+	f.wfs.option.ConcurrentWriteMerge = true
+	fh := f.wfs.GetHandle(FileHandleId(f.fh))
+	fh.SetEntry(chunked(100, chunk(1, 0, 100)))
+	fh.setAuthoritativeBase(chunked(100, chunk(1, 0, 100)))
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, chunk(2, 0, 10)) })
+	fh.dirtyMetadata.Store(true)
+	fh.changedHere()
+	f.getAttr()
+	f.fileNotifies()
+
+	f.duringPageDrop(func() {
+		if attr := f.getAttr(); attr.Size != 100 {
+			t.Errorf("attribute reply size %d while the page is dropped, want 100", attr.Size)
+		}
+	})
+	f.apply(&filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: time.Now().UnixNano(), EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "file"}, NewEntry: chunked(300, chunk(1, 0, 100), chunk(3, 100, 200)), NewParentPath: "/dir", Signatures: []int32{2}}})
+	want := []kernelAttrNotify{{inode: f.inode, length: int64(os.Getpagesize())}, {inode: f.inode, off: -1}}
+	if sent := f.notified(); !slices.Equal(sent, want) {
+		t.Fatalf("notifies %+v, want %+v", sent, want)
+	}
+	if attr := f.getAttr(); attr.Size != 300 || len(fh.GetEntry().GetChunks()) != 3 {
+		t.Fatalf("size %d, %d chunks, want the 300 bytes and the write from here", attr.Size, len(fh.GetEntry().GetChunks()))
 	}
 }
 
