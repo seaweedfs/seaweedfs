@@ -1,6 +1,7 @@
 package filersink
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -2683,6 +2684,10 @@ func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
 	prevRetryWaitTime := util.RetryWaitTime
 	util.RetryWaitTime = time.Millisecond // one upload attempt per sink attempt; the sink loop's wait paces the test
 	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+	var waits []time.Duration
+	prevSleep := transientBackoffSleep
+	transientBackoffSleep = func(d time.Duration) { waits = append(waits, d) }
+	t.Cleanup(func() { transientBackoffSleep = prevSleep })
 
 	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("chunk bytes"))
@@ -2692,6 +2697,10 @@ func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
 	var uploadHits atomic.Int32
 	const busyAnswers = maxNonNetworkFetchAttempts
 	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if uploadHits.Add(1) <= busyAnswers {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -2742,6 +2751,14 @@ func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
 	if got := uploadHits.Load(); got <= busyAnswers {
 		t.Fatalf("target was uploaded %d times, want the %d busy answers plus the successful one", got, busyAnswers)
 	}
+	if len(waits) != busyAnswers {
+		t.Fatalf("target backpressure backed off %d times, want %d", len(waits), busyAnswers)
+	}
+	for i := 1; i < len(waits); i++ {
+		if waits[i] <= waits[i-1] {
+			t.Fatalf("backpressure wait did not grow: %v", waits)
+		}
+	}
 }
 
 // The transient classifier matches keywords in the whole error text, and a
@@ -2787,20 +2804,40 @@ func TestIsRetryableSourceError(t *testing.T) {
 // source failure instead of retrying forever through the keyword matcher.
 func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
 	var sourceHits atomic.Int32
-	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sourceHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, `{"error":"replica unavailable"}`)
-	}))
-	defer sourceVolume.Close()
+	sourceListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { sourceListener.Close() })
+	go func() {
+		for {
+			conn, err := sourceListener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				sourceHits.Add(1)
+				// A raw status line puts "unavailable" into response.Status, the
+				// only transient keyword path DownloadFileWithClient keeps.
+				fmt.Fprint(conn, "HTTP/1.1 500 unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			}(conn)
+		}
+	}()
 
 	live := &filer_pb.Entry{
 		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: 10}},
 	}
 	fs := &FilerSink{
-		filerSource: startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+		filerSource: startSourceFilerWithEntry(t, live, sourceListener.Addr().String(), "5617"),
 		dir:         "/dst",
 		executor:    util.NewLimitedConcurrentExecutor(1),
 	}
@@ -2827,6 +2864,116 @@ func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
 	}
 }
 
+// An upload failure the target answered with an HTTP status is not a network
+// interruption: matching keywords in the formatted target URL would let a
+// host name containing "unavailable" make both loops retry it forever. Use a
+// 409 without the refused-before-append marker so the uploader returns it
+// without its own long reassignment loop, keeping this regression test fast.
+func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = time.Millisecond
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+
+	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer sourceVolume.Close()
+
+	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"error":"checksum failed"}`)
+	}))
+	defer targetVolume.Close()
+	targetAddr := strings.TrimPrefix(targetVolume.URL, "http://")
+
+	// The assigned host contains "unavailable", a transient keyword, while the
+	// connection still reaches the local target that answers 409.
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, targetAddr)
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	uploadClient := &http.Client{Transport: transport}
+
+	targetServer := func(t *testing.T) string {
+		t.Helper()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		server := grpc.NewServer()
+		filer_pb.RegisterSeaweedFilerServer(server, &cipherTargetFiler{cipher: false, volume: "unavailable-target.example:8080"})
+		go server.Serve(listener)
+		t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+		return listener.Addr().String()
+	}
+
+	t.Run("chunk upload", func(t *testing.T) {
+		live := &filer_pb.Entry{
+			Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: uint64(len("chunk bytes"))}},
+		}
+		fs := &FilerSink{
+			filerSource:    startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+			grpcAddress:    targetServer(t),
+			grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			dir:            "/dst",
+			executor:       util.NewLimitedConcurrentExecutor(1),
+		}
+		fs.SetUploader(operation.NewUploaderWithHttpClient(uploadClient))
+
+		done := make(chan error, 1)
+		go func() {
+			_, fetchErr := fs.fetchAndWrite(live.Chunks[0], "/dst/x.bin", live, "")
+			done <- fetchErr
+		}()
+		select {
+		case fetchErr := <-done:
+			if fetchErr == nil {
+				t.Fatal("fetchAndWrite succeeded despite the target answering 409")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("fetchAndWrite kept retrying an answered upload failure because the target host contains a transient keyword")
+		}
+	})
+
+	t.Run("manifest upload", func(t *testing.T) {
+		live := &filer_pb.Entry{
+			Name:       "x.bin",
+			Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "7,01abc", Size: 11}},
+		}
+		fs := &FilerSink{
+			filerSource:    startSourceFilerWithEntry(t, live, "", "7"),
+			grpcAddress:    targetServer(t),
+			grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			dir:            "/dst",
+			executor:       util.NewLimitedConcurrentExecutor(1),
+		}
+		fs.SetUploader(operation.NewUploaderWithHttpClient(uploadClient))
+
+		done := make(chan error, 1)
+		go func() {
+			_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11))
+			done <- uploadErr
+		}()
+		select {
+		case uploadErr := <-done:
+			if uploadErr == nil {
+				t.Fatal("uploadManifestChunk succeeded despite the target answering 409")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("uploadManifestChunk kept retrying an answered upload failure because the target host contains a transient keyword")
+		}
+	})
+}
+
 // The manifest upload loop shares the same attempt bound, so a busy target
 // (503 backpressure) must not use up its attempts either: the manifest is
 // uploaded once capacity returns.
@@ -2838,6 +2985,10 @@ func TestUploadManifestChunkKeepsRetryingTargetBackpressure(t *testing.T) {
 	var uploadHits atomic.Int32
 	const busyAnswers = maxNonNetworkFetchAttempts
 	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if uploadHits.Add(1) <= busyAnswers {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)

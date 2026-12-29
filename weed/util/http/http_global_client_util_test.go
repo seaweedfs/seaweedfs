@@ -813,3 +813,21 @@ func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
 		t.Errorf("GetAuthenticated: got %v retryable %v, want a retryable 301", err, retryable)
 	}
 }
+
+func TestDownloadFileRangeNotFoundWrapsErrNotFound(t *testing.T) {
+	InitGlobalHttpClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	_, _, resp, err := DownloadFileWithClient(GetGlobalHttpClient(), server.URL+"/3,01637037d6", "", 10)
+	CloseResponse(resp)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("resumed range 404: err = %v, want ErrNotFound", err)
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("resumed range 404: err = %v, want HTTPStatusError with status 404", err)
+	}
+}

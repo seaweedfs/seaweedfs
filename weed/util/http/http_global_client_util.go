@@ -326,6 +326,9 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		if response.StatusCode != http.StatusPartialContent ||
 			!strings.HasPrefix(response.Header.Get("Content-Range"), expected) {
 			CloseResponse(response)
+			if response.StatusCode == http.StatusNotFound {
+				return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)}
+			}
 			return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
 				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))}
 		}

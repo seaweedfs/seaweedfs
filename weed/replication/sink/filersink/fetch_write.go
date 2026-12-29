@@ -425,7 +425,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 			glog.V(0).Infof("replicate manifest %s for %s: target busy, retrying: %v", sourceFileId, path, uploadErr)
 			return true
 		}
-		if !isRetryableNetworkError(uploadErr) {
+		if !isRetryableUploadError(uploadErr) {
 			nonNetworkAttempts++
 			if nonNetworkAttempts >= maxNonNetworkFetchAttempts {
 				glog.Errorf("giving up replicating manifest %s for %s after %d attempts: %v",
@@ -614,9 +614,18 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 		}
 		if operation.IsUploadBackpressure(retryErr) {
 			// A busy target clearing up is not a failure the attempt bound may
-			// spend: keep waiting for capacity like the retry loop always did.
-			glog.V(0).Infof("target busy replicating %s for %s: %v",
-				sourceChunk.GetFileIdString(), path, retryErr)
+			// spend: keep waiting for capacity like the retry loop always did,
+			// and keep its escalating wait so repeated refusals are paced.
+			transientBackoff = nextTransientBackoff(transientBackoff)
+			transferStatus.mu.Lock()
+			transferStatus.Status = fmt.Sprintf("waiting %v", transientBackoff)
+			transferStatus.mu.Unlock()
+			glog.V(0).Infof("target busy replicating %s for %s, backing off %v: %v",
+				sourceChunk.GetFileIdString(), path, transientBackoff, retryErr)
+			transientBackoffSleep(transientBackoff)
+			transferStatus.mu.Lock()
+			transferStatus.Status = "downloading"
+			transferStatus.mu.Unlock()
 		} else if isRetryableSourceError(retryErr) {
 			transientBackoff = nextTransientBackoff(transientBackoff)
 			transferStatus.mu.Lock()
@@ -625,7 +634,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 			transferStatus.mu.Unlock()
 			glog.V(0).Infof("connection interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
 				sourceChunk.GetFileIdString(), path, len(partialData), transientBackoff, retryErr)
-			time.Sleep(transientBackoff)
+			transientBackoffSleep(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.Status = "downloading"
 			transferStatus.mu.Unlock()
@@ -649,6 +658,10 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 }
 
 const maxTransientBackoff = 2 * time.Minute
+
+// transientBackoffSleep waits out a transient backoff; tests replace it so
+// they can assert the escalating waits without sleeping for them.
+var transientBackoffSleep = time.Sleep
 
 // nextTransientBackoff escalates 10s -> doubling -> 2m cap so an overloaded
 // destination can recover instead of being hammered by the RetryUntil loop.
@@ -681,19 +694,32 @@ func isRetryableNetworkError(err error) bool {
 	return isEofError(err) || util.IsTransientError(err)
 }
 
+// isRetryableUploadError reports whether a target upload failure is a transient
+// transport interruption worth backing off on. An answer the target gave with
+// an HTTP status is not a network failure, whatever words its formatted error
+// (which carries the target URL) might match; the attempt bound handles it.
+// Backpressure and permanent rejections are classified before this check.
+func isRetryableUploadError(err error) bool {
+	if operation.IsUploadAnswered(err) {
+		return false
+	}
+	return isRetryableNetworkError(err)
+}
+
 // isRetryableSourceError reports whether a failed source read is a transient
 // failure worth backing off on. An answer the source gave with an HTTP status
 // is classified by that status before the message keyword matcher runs: the
 // error text also carries the source URL, so a host name containing a transient
 // keyword (such as "unavailable") must not turn a persistent answer like a 500
 // into an endless retry. 429 and 503 are the refusals a volume server sends
-// while it is short of capacity, so those stay retryable.
+// while it is short of capacity, so those stay retryable. Upload failures use
+// the same rule so a target host name cannot bypass the attempt bound either.
 func isRetryableSourceError(err error) bool {
 	var statusErr *util_http.HTTPStatusError
 	if errors.As(err, &statusErr) {
 		return statusErr.StatusCode == http.StatusTooManyRequests || statusErr.StatusCode == http.StatusServiceUnavailable
 	}
-	return isRetryableNetworkError(err)
+	return isRetryableUploadError(err)
 }
 
 // errChunkSizeMismatch is a permanent (non-retriable) replication failure.
