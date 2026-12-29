@@ -495,6 +495,31 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 	}
 }
 
+// A volume mounted here after GetOrHeadHandler found it absent must not be
+// reported as "no server has it": mark only when this server still lacks it.
+func TestProxyReqToTargetServerDoesNotMarkALocallyMountedVolume(t *testing.T) {
+	const volumeID = "849300112"
+	vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: "192.0.2.10:8080"}}, nil)
+
+	store := storage.NewStore(nil, "192.0.2.10", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "",
+		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	vid, err := needle.NewVolumeId(volumeID)
+	require.NoError(t, err)
+	require.NoError(t, store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	vs.store = store
+
+	w := httptest.NewRecorder()
+	vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+",abcdef", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want %d", w.Code, http.StatusNotFound)
+	}
+	if got := w.Header().Get("X-Volume-Not-Local"); got != "" {
+		t.Errorf("a volume held locally must not be marked no-location: X-Volume-Not-Local = %q", got)
+	}
+}
+
 // Locations are cached for minutes. A read forwarded to a server that is down, or
 // from which the volume has moved, is answered by another replica or by the
 // server that the master lists then. A 404 for the file itself is the answer.
