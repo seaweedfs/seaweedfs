@@ -2262,7 +2262,7 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 		removal = removalBy(resp).movedTo(options.renamedTo)
 	}
 	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs, removal)
-	if err == nil && message.OldEntry != nil && message.NewEntry == nil {
+	if err == nil && message.OldEntry != nil && message.NewEntry == nil && options.renamedTo == "" {
 		// The file's other names read their count from the shared record, and no
 		// event tells of each. The filer counted before it took the name off.
 		if old := message.OldEntry; len(old.HardLinkId) != 0 && old.HardLinkCounter > 1 && mc.hardLinkVersionFloorLocked(ctx, old.HardLinkId) < resp.TsNs {

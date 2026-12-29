@@ -614,3 +614,43 @@ func TestListingFromBeforeADeleteKeepsTheLinkCount(t *testing.T) {
 		})
 	}
 }
+
+// TestRenameOfANameKeepsTheLinkCount: a rename into or out of a directory whose
+// listing is being read is applied in two halves, and the half that removes the
+// old name takes no link off the file.
+func TestRenameOfANameKeepsTheLinkCount(t *testing.T) {
+	ctx := context.Background()
+	for _, building := range []util.FullPath{"/d2", "/d3"} {
+		for name, end := range map[string]func(mc *MetaCache) error{
+			"completed": func(mc *MetaCache) error { return mc.CompleteDirectoryBuild(ctx, building, 150, nil) },
+			"aborted":   func(mc *MetaCache) error { return mc.AbortDirectoryBuild(ctx, building) },
+		} {
+			t.Run(string(building)+" "+name, func(t *testing.T) {
+				mc, _ := newLinkedFile(t)
+				wantLinks := func(when string) {
+					t.Helper()
+					if entry, _, err := mc.FindEntry(ctx, "/d1/f"); err != nil || entry.HardLinkCounter != 2 {
+						t.Errorf("%s: /d1/f is %+v (%v), want 2 links", when, entry, err)
+					}
+				}
+				if err := mc.BeginDirectoryBuild(ctx, building); err != nil {
+					t.Fatal(err)
+				}
+				if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+					Directory: "/d2", TsNs: 200, EventNotification: &filer_pb.EventNotification{
+						OldEntry:      linkedName("/d2/f", linkedFileId, 8, 2).ToProtoEntry(),
+						NewEntry:      linkedName("/d3/f", linkedFileId, 8, 2).ToProtoEntry(),
+						NewParentPath: "/d3",
+					},
+				}, SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatal(err)
+				}
+				wantLinks("after the rename")
+				if err := end(mc); err != nil {
+					t.Fatal(err)
+				}
+				wantLinks("after the build")
+			})
+		}
+	}
+}
