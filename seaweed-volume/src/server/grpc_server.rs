@@ -1808,13 +1808,16 @@ impl VolumeServer for VolumeGrpcService {
                 .write()
                 .unwrap()
                 .place_volume(vid, disk_type, &spec)?;
+            let found_files = place.has_files(vid, &spec);
             let volume = place.create(vid, &spec)?;
             let mut store = state.store.write().unwrap();
             if asked_for.strong_count() == 0 {
                 drop(store);
                 tracing::warn!(volume_id = vid.0, "created too late, discarded");
-                // only if empty: it can have opened files that an unmount left
-                return volume.destroy(true, false, true);
+                if !found_files && let Err(e) = volume.destroy(true, false, true) {
+                    tracing::warn!(volume_id = vid.0, "discard: {e}");
+                }
+                return Ok(());
             }
             store.add_created_volume(place, vid, volume)?;
             drop(store);
@@ -17074,14 +17077,6 @@ mod tests {
             store
                 .add_volume(VolumeId(7), DiskType::HardDrive, &VolumeSpec::default())
                 .unwrap();
-            let (_, volume) = store.find_volume(VolumeId(7)).unwrap();
-            let mut n = Needle {
-                id: NeedleId(1),
-                data: b"data".to_vec(),
-                ..Needle::default()
-            };
-            volume.write_needle(&mut n, true, false).unwrap();
-            drop(volume);
             assert!(store.unmount_volume(VolumeId(7)).unwrap());
             std::fs::remove_file(tmp.path().join("7.vif")).unwrap();
         }

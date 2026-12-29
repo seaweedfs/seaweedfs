@@ -109,6 +109,12 @@ impl VolumePlace {
         )
     }
 
+    /// Whether files of the volume are there already: an unmount leaves them.
+    pub fn has_files(&self, vid: VolumeId, spec: &VolumeSpec<'_>) -> bool {
+        let base = volume_file_name(&self.directory, spec.collection, vid);
+        std::path::Path::new(&format!("{base}.dat")).exists()
+    }
+
     pub(crate) fn is_on(&self, loc: &DiskLocation) -> bool {
         self.directory == loc.directory
     }
@@ -1092,7 +1098,9 @@ impl DiskLocation {
             .filter(|v| v.collection == collection && !v.has_remote_file() && !v.is_read_only())
             // the size without waiting for a write, whose disk may hang
             .filter(|v| {
-                volume_size_limit == 0 || v.collect_status().dat_file_size < volume_size_limit
+                volume_size_limit == 0
+                    || v.status_if_known()
+                        .is_none_or(|status| status.dat_file_size < volume_size_limit)
             })
             .count()
     }
