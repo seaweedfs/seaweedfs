@@ -30,6 +30,9 @@ type txnRenameStore struct {
 	refuse  func(commit int) error // commit counts from 1; nil lets every commit through
 	commits int
 	begun   atomic.Int32 // transactions begun
+	// refuseInsert can turn an insert down, as YDB does for a statement of a
+	// transaction that another writer has overtaken
+	refuseInsert func(p util.FullPath) error
 }
 
 type txnRenameWrites map[util.FullPath]*filer.Entry // nil: deleted
@@ -95,6 +98,11 @@ func (s *txnRenameStore) commitCount() int {
 }
 
 func (s *txnRenameStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if s.refuseInsert != nil {
+		if err := s.refuseInsert(entry.FullPath); err != nil {
+			return err
+		}
+	}
 	if writes := txnWrites(ctx); writes != nil {
 		writes[entry.FullPath] = entry.ShallowClone()
 		return nil
@@ -344,6 +352,54 @@ func TestRenameOfDirectoryRunsAgainAfterConcurrentWrite(t *testing.T) {
 				if commits != 2 {
 					t.Fatalf("response %d went out after %d commits, want only after the rename committed", i, commits)
 				}
+			}
+		})
+	}
+}
+
+// The same conflict reported by a statement inside the transaction, not by its
+// commit: the rename runs again as well.
+func TestRenameRunsAgainAfterAStatementRefusedForAConflict(t *testing.T) {
+	for _, streamed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "stream", false: "atomic"}[streamed], func(t *testing.T) {
+			store := newTxnRenameStore()
+			store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+			store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 102, "1,0a01")
+			refused := false
+			store.refuseInsert = func(p util.FullPath) error {
+				if refused || p != "/ckpt/step-1/w0" {
+					return nil
+				}
+				refused = true
+				return writeConflict(1)
+			}
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
+			server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+			stream := &commitStampedStream{store: store}
+
+			var err error
+			if streamed {
+				err = server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+				}, stream)
+			} else {
+				_, err = server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+					OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+				})
+			}
+			if err != nil {
+				t.Fatalf("rename: %v, want it to run again after the conflict", err)
+			}
+			if got := store.begun.Load(); got != 2 {
+				t.Fatalf("transactions = %d, want 2", got)
+			}
+			checkRenamedFile(t, store, "/ckpt/tmp/w0", "/ckpt/step-1/w0", "1,0a01")
+			if events := queue.snapshot(); len(events) != 2 {
+				t.Fatalf("metadata events = %d, want one for each of the 2 entries moved", len(events))
+			}
+			if streamed && len(stream.sent) != 4 {
+				t.Fatalf("client got %d responses, want the committed run's 4", len(stream.sent))
 			}
 		})
 	}
