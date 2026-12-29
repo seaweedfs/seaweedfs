@@ -891,6 +891,11 @@ func (r *Plugin) dispatchScheduledProposals(
 	jobsRequireLock := LaneRequiresLock(JobTypeLane(jobType))
 
 	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
+	defer func() {
+		for _, job := range jobs {
+			r.setDispatching(job.JobId, nil)
+		}
+	}()
 	for index, proposal := range proposals {
 		select {
 		case <-r.shutdownCh:
@@ -904,6 +909,7 @@ func (r *Plugin) dispatchScheduledProposals(
 		if !r.schedulerExt().admitJob(job) {
 			continue
 		}
+		r.setDispatching(job.JobId, ctx)
 		r.trackExecutionQueued(job)
 		jobs = append(jobs, job)
 	}
@@ -994,6 +1000,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					releaseJobLock, lockErr = r.acquireAdminLock(fmt.Sprintf("plugin scheduler %s job %s", jobType, item.job.JobId))
 					if lockErr != nil {
 						release()
+						r.setDispatching(item.job.JobId, nil)
 						statsMu.Lock()
 						errorCount++
 						statsMu.Unlock()
@@ -1027,6 +1034,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					}
 					continue
 				}
+				r.setDispatching(item.job.JobId, nil)
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 						r.cancelQueuedJob(item.job, err)
@@ -1692,6 +1700,22 @@ func (r *Plugin) countWaitingTrackedJobs(jobType string) int {
 	return waiting
 }
 
+// setDispatching records that the dispatch with the context ctx will run the job. A nil
+// ctx records that it will not run the job any more.
+func (r *Plugin) setDispatching(jobID string, ctx context.Context) {
+	r.jobsMu.Lock()
+	defer r.jobsMu.Unlock()
+	if ctx != nil {
+		r.dispatchingJobs[jobID] = ctx
+	} else {
+		delete(r.dispatchingJobs, jobID)
+	}
+}
+
+// clearWaitingJobQueue cancels the waiting jobs that are in no queue any more, such as
+// those from before a restart of the admin. A job that is still in a queue will run, so it
+// stays waiting, which keeps detection from proposing the same work again. Its dispatch
+// may end before it gets to the job, so the next detection is brought forward.
 func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	normalizedJobType := strings.TrimSpace(jobType)
 	if normalizedJobType == "" {
@@ -1700,6 +1724,7 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 
 	jobIDs := make([]string, 0)
 	seen := make(map[string]struct{})
+	kept := false
 
 	r.jobsMu.RLock()
 	for _, job := range r.jobs {
@@ -1716,6 +1741,10 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 		if jobID == "" {
 			continue
 		}
+		if ctx, ok := r.dispatchingJobs[jobID]; ok && ctx.Err() == nil {
+			kept = true
+			continue
+		}
 		if _, ok := seen[jobID]; ok {
 			continue
 		}
@@ -1724,6 +1753,9 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	}
 	r.jobsMu.RUnlock()
 
+	if kept {
+		r.bringDetectionForward(normalizedJobType, capacityGiveUpRedetectDelay)
+	}
 	if len(jobIDs) == 0 {
 		return 0
 	}
