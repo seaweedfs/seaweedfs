@@ -226,6 +226,12 @@ func TestFindBitrotSidecarSearchesEveryCandidate(t *testing.T) {
 		t.Errorf("no sidecar anywhere should answer empty, got %q", got)
 	}
 
+	// A sibling that cannot be searched may hold one. No system looks up a path
+	// with a NUL in it, and none says that it does not exist.
+	if got := FindBitrotSidecar(0, dataBase, idxBase, sibling+"\x00"); got == "" {
+		t.Error("a sidecar that cannot be looked for is answered as absent")
+	}
+
 	// Each location on its own: any one of them is enough to answer "yes".
 	for _, tc := range []struct{ name, base string }{
 		{"data directory", dataBase},

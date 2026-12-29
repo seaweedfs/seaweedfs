@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -258,13 +259,19 @@ type servedBucketKey struct{}
 // owner of its bucket.
 var errHandedOver = errors.New("the bucket was handed over")
 
+// errNotSent is of a request that did not get to the owner of its bucket.
+var errNotSent = errors.New("the owner of the bucket can not be reached")
+
 // atBucketOwner calls here if this filer serves path, or else send with the
-// owner of its bucket. While the owner changes, no filer serves the bucket for
-// a moment: a refusal changed nothing, so it is asked again.
+// owner of its bucket. While the owner changes, or is gone until a copy takes
+// over, no filer serves the bucket: a request that was refused, or never sent,
+// changed nothing, so it is sent again.
 func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, here func() error, send func(ctx context.Context, owner pb.ServerAddress) error) error {
 	bucket := fs.filer.DetectBucket(path)
 	forwarded, isForwarded := forwardedShardVersion(ctx)
 	deadline := time.Now().Add(notWriteOwnerRetryLimit)
+	retryCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		shard, leased, version := fs.bucketShards.get(bucket)
 		if bucket == "" || shard == nil && ctx.Value(servedBucketKey{}) == bucket {
@@ -296,22 +303,22 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
 				sendCtx = withCallerAuthContext(ctx)
 			}
-			if err = send(withForwardedShardVersion(withForwardedFilerCopies(sendCtx), shard.Version), owner); !filer_pb.IsNotWriteOwner(err) {
+			if err = send(withForwardedShardVersion(withForwardedFilerCopies(sendCtx), shard.Version), owner); !filer_pb.IsNotWriteOwner(err) && !errors.Is(err, errNotSent) {
 				return err
 			}
 		}
 		if time.Now().Add(wait).After(deadline) {
 			return err
 		}
-		if renewErr := fs.renewBucketLease(ctx); renewErr != nil {
+		if renewErr := fs.renewBucketLease(retryCtx); renewErr != nil {
 			glog.V(1).InfofCtx(ctx, "renew bucket lease: %v", renewErr)
 		}
-		if _, _, now := fs.bucketShards.get(bucket); now != version {
+		if _, _, now := fs.bucketShards.get(bucket); now != version && retryCtx.Err() == nil {
 			continue
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-retryCtx.Done():
+			return cmp.Or(ctx.Err(), err)
 		case <-time.After(wait):
 		}
 	}
