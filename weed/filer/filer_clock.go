@@ -3,6 +3,8 @@ package filer
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -100,9 +102,16 @@ func (p *peerClock) event(now time.Time) {
 // none of them would ever get these.
 const KvKeyMetaLogClock = "filer.metaLog.clock.v1"
 
-// metaLogClockKeys are the keys the clock is kept under, the last one in a store
-// that is shared with other filers. A pod that is started again often has another
-// address, but still its host name.
+// keptMetaLogClock is what the saves under KvKeyMetaLogClock need.
+type keptMetaLogClock struct {
+	sync.Mutex             // a save must not land after a later one
+	ownStore   atomic.Bool // no other filer uses the store
+}
+
+// metaLogClockKeys are the keys the clock is kept under, the first one in a store
+// of its own, whatever the filer is called when it starts again. In a store that
+// others use too, or while that is not known, it is the last one. A pod that is
+// started again often has another address, but still its host name.
 func (f *Filer) metaLogClockKeys() []string {
 	if f.Dlm == nil {
 		return []string{KvKeyMetaLogClock}
@@ -115,11 +124,13 @@ func (f *Filer) loopKeepMetaLogClock() {
 	ticker := time.NewTicker(LogFlushInterval)
 	defer ticker.Stop()
 	for {
-		f.keepMetaLogClock(LogFlushInterval)
 		select {
 		case <-f.deletionQuit:
 			return
 		case <-ticker.C:
+			// the filer has met its peers by now
+			f.metaLogClock.ownStore.Store(!f.MetaAggregator.storeShared.Load())
+			f.keepMetaLogClock(LogFlushInterval)
 		}
 	}
 }
@@ -127,14 +138,16 @@ func (f *Filer) loopKeepMetaLogClock() {
 // keepMetaLogClock saves what is reached now, and what can be reached until the
 // next save.
 func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
+	f.metaLogClock.Lock()
+	defer f.metaLogClock.Unlock()
 	reached := f.metaLogInflight.fence()
 	value := make([]byte, 16)
 	util.Uint64toBytes(value, uint64(reached))
 	util.Uint64toBytes(value[8:], uint64(reached+int64(untilNext)))
 	keys := f.metaLogClockKeys()
-	key := keys[0]
-	if f.MetaAggregator != nil && f.MetaAggregator.storeShared.Load() {
-		key = keys[len(keys)-1]
+	key := keys[len(keys)-1]
+	if f.metaLogClock.ownStore.Load() {
+		key = keys[0]
 	}
 	if err := f.Store.KvPut(context.Background(), []byte(key), value); err != nil {
 		glog.Warningf("save %s: %v", key, err)

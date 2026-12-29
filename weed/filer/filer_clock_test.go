@@ -304,15 +304,15 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	}
 	stop(second)
 
-	// In a store shared with other filers, each keeps its own clock.
+	// A store of its own is this filer's whatever its host is called now.
 	third := start("10.0.0.3:8888")
-	third.MetaAggregator.storeShared.Store(true)
+	third.metaLogClock.ownStore.Store(true)
 	t.Cleanup(func() { close(third.deletionQuit) })
 	saved := third.LogFenceTsNs()
 	wantJustAbove("restarted again", saved, stamp)
 	third.keepMetaLogClock(LogFlushInterval)
 	third.LogFenceTsNs() // is lost with the crash that follows
-	if err := store.KvDelete(context.Background(), []byte(KvKeyMetaLogClock)); err != nil {
+	if err := store.KvDelete(context.Background(), []byte(third.metaLogClockKeys()[1])); err != nil {
 		t.Fatal(err)
 	}
 
