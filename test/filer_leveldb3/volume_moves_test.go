@@ -102,6 +102,8 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		require.NoError(t, c.tryPut(path, []byte(kept[path])))
 	}
 	require.NoError(t, c.tryPut("/buckets/one/before", []byte("one")))
+	c.own("one", c.filers[0])
+	c.awaitCopies("one", c.filers[1], c.filers[2])
 	holding := make(map[uint32]bool) // ec.decode drops a volume without files
 	for path := range kept {
 		entry, err := c.lookup(path)
@@ -113,8 +115,6 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		}
 	}
 	require.NotEmpty(t, holding)
-	c.own("one", c.filers[0])
-	c.awaitCopies("one", c.filers[1], c.filers[2])
 
 	// A write that another filer forwards as the bucket moves may be answered with 503.
 	c.retries = true
