@@ -102,6 +102,17 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		require.NoError(t, c.tryPut(path, []byte(kept[path])))
 	}
 	require.NoError(t, c.tryPut("/buckets/one/before", []byte("one")))
+	holding := make(map[uint32]bool) // ec.decode drops a volume without files
+	for path := range kept {
+		entry, err := c.lookup(path)
+		require.NoError(t, err)
+		for _, chunk := range entry.Chunks {
+			id, err := strconv.ParseUint(strings.Split(chunk.GetFileIdString(), ",")[0], 10, 32)
+			require.NoError(t, err)
+			holding[uint32(id)] = true
+		}
+	}
+	require.NotEmpty(t, holding)
 	c.own("one", c.filers[0])
 	c.awaitCopies("one", c.filers[1], c.filers[2])
 
@@ -209,7 +220,7 @@ func testVolumesMoveAsOwnersChange(t *testing.T, volumeServer func(c *cluster) (
 		out = c.shell("lock\nec.decode -collection=one -checkMinFreeSpace=false\nunlock")
 		require.Eventually(t, func() bool {
 			left, coded := c.volumesOf("one")
-			for id := range whole {
+			for id := range holding {
 				if len(left[id]) != 1 {
 					return false
 				}
