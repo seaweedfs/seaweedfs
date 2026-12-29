@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/arangodb/go-driver"
 
@@ -38,6 +39,7 @@ type transactionDatabase struct {
 	names           []string
 	indices         []string
 	writes, indexed []string
+	looked          int // for a collection to make
 }
 
 func (d *transactionDatabase) Collection(_ context.Context, name string) (driver.Collection, error) {
@@ -45,6 +47,7 @@ func (d *transactionDatabase) Collection(_ context.Context, name string) (driver
 }
 
 func (d *transactionDatabase) CollectionExists(_ context.Context, name string) (bool, error) {
+	d.looked++
 	return slices.Contains(d.names, name), nil
 }
 
@@ -83,6 +86,35 @@ func TestTransactionCanWriteToEveryBucket(t *testing.T) {
 	}
 	if want := []string{"unused"}; !slices.Equal(database.indexed, want) {
 		t.Errorf("used for the first time before the transaction: %q, want %q", database.indexed, want)
+	}
+}
+
+// Two transactions that begin at once after a restart both miss a collection in
+// the cache. It is made once: the second has to find it under the write lock.
+func TestCollectionIsMadeOnce(t *testing.T) {
+	database := &transactionDatabase{names: []string{"unused"}}
+	store := &ArangodbStore{database: database, buckets: map[string]driver.Collection{}}
+
+	// both wait for the cache and then look at it together, before either can
+	// make the collection
+	store.mu.Lock()
+	done := make(chan error)
+	for range 2 {
+		go func() {
+			_, err := store.ensureBucket(context.Background(), "unused")
+			done <- err
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	store.mu.Unlock()
+
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if database.looked != 1 {
+		t.Errorf("made %d times", database.looked)
 	}
 }
 

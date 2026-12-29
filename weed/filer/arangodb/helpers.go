@@ -96,6 +96,11 @@ func (store *ArangodbStore) ensureBucket(ctx context.Context, bucket string) (bc
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	// Made by another caller meanwhile, who may have begun a transaction on it:
+	// making its indices again would wait for that one, with the lock held.
+	if bc, ok = store.buckets[name]; ok && bc != nil {
+		return bc, nil
+	}
 	store.buckets[name], err = store.ensureCollection(ctx, name)
 	if err != nil {
 		return nil, err
