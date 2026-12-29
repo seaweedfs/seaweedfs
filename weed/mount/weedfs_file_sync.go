@@ -807,6 +807,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
 	sent := request.Entry
+	number, crtime := sent.GetAttributes().GetInode(), sent.GetAttributes().GetCrtime()
 	// A failed flush the filer may have stored keeps what it sent, to tell it
 	// from a peer's chunks. Only the flush's own request carries its fold (a
 	// merge sends another entry): unless the filer refused its only send, the
@@ -872,6 +873,15 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// The refusal was over the create's own entry, or one that it
 			// replaces or that is gone.
 			publication.refused = false
+			// The filer keeps the number and the creation time of an entry that
+			// is replaced. Sent with them, the new one is known for the create's
+			// own if the answer to this send is lost.
+			if a := sent.GetAttributes(); a != nil {
+				a.Inode, a.Crtime = number, crtime
+				if replaced := guard.GetExpectedEntry().GetAttributes(); replaced != nil {
+					a.Inode, a.Crtime = replaced.Inode, replaced.Crtime
+				}
+			}
 			continue
 		}
 		stored, _, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)

@@ -165,15 +165,16 @@ func TestTruncatingCreateWhileTheNameChanges(t *testing.T) {
 		name            string
 		looked, refused []*filer_pb.Entry
 		want            []filer_pb.WriteCondition_Kind
+		replaces        bool // or is a file of its own, with a number of its own
 	}{
 		{"gone when it looks", nil, []*filer_pb.Entry{nil},
-			[]filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists}},
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists}, false},
 		{"gone after it looked", []*filer_pb.Entry{nil}, nil,
-			[]filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifNotExists}},
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifNotExists}, false},
 		{"changed after it looked", []*filer_pb.Entry{changed(20), changed(21)}, nil,
-			[]filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifEntryEqual, ifEntryEqual}},
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifEntryEqual, ifEntryEqual, ifEntryEqual}, true},
 		{"gone and made again", []*filer_pb.Entry{changed(20)}, []*filer_pb.Entry{nil},
-			[]filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists, ifEntryEqual}},
+			[]filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists, ifEntryEqual}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fh, fake, mine := newTruncatingCreate(t, trunc)
@@ -185,6 +186,38 @@ func TestTruncatingCreateWhileTheNameChanges(t *testing.T) {
 			}
 			if got := fake.conditions(); !slices.Equal(got, tc.want) {
 				t.Fatalf("creates went out under %v, want %v", got, tc.want)
+			}
+			if got := fake.stored().Attributes.Inode; (got == peerFile(nil).Attributes.Inode) != tc.replaces {
+				t.Fatalf("the file has the number %d, replaces the other client's: %v", got, tc.replaces)
+			}
+			requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, filer.TotalSize(mine))
+		})
+	}
+}
+
+// The send that goes over the other client's file is stored and its answer is
+// lost. The file has that one's number then, and is the create's all the same: for
+// the same flush, and for the next one if no filer answers this one any more.
+func TestTruncatingCreateOverAFileWhoseAnswerWasLost(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stops bool
+	}{{"and the filer goes on", false}, {"and the filer stops", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, mine := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
+			fake.put(peerFile(nil))
+			fake.lose.Store(1)
+			fake.afterLost = func(s *lostCreateFiler) { s.stalled.Store(tc.stops) }
+			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+			if tc.stops {
+				if code == fuse.OK {
+					t.Fatal("flush = OK without an answer")
+				}
+				fake.stalled.Store(false)
+				code = wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+			}
+			if code != fuse.OK {
+				t.Fatalf("flush = %v, want OK", code)
 			}
 			requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, filer.TotalSize(mine))
 		})
