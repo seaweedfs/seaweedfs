@@ -87,19 +87,20 @@ func extractBucket(fullpath util.FullPath) (string, string) {
 // get bucket collection from cache. if not exist, creates the buckets collection and grab it
 func (store *ArangodbStore) ensureBucket(ctx context.Context, bucket string) (bc driver.Collection, err error) {
 	var ok bool
+	name := bucketToCollectionName(bucket)
 	store.mu.RLock()
-	bc, ok = store.buckets[bucket]
+	bc, ok = store.buckets[name]
 	store.mu.RUnlock()
 	if ok && bc != nil {
 		return bc, nil
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	store.buckets[bucket], err = store.ensureCollection(ctx, bucket)
+	store.buckets[name], err = store.ensureCollection(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	return store.buckets[bucket], nil
+	return store.buckets[name], nil
 }
 
 // transform to an arango compliant name

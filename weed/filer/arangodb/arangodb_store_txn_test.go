@@ -1,0 +1,118 @@
+package arangodb
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	"github.com/arangodb/go-driver"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// namedCollection notes that its indices were made.
+type namedCollection struct {
+	driver.Collection
+	name    string
+	indices *[]string
+}
+
+func (c namedCollection) Name() string { return c.name }
+
+func (c namedCollection) EnsurePersistentIndex(context.Context, []string, *driver.EnsurePersistentIndexOptions) (driver.Index, bool, error) {
+	if !slices.Contains(*c.indices, c.name) {
+		*c.indices = append(*c.indices, c.name)
+	}
+	return nil, true, nil
+}
+
+func (c namedCollection) EnsureTTLIndex(context.Context, string, int, *driver.EnsureTTLIndexOptions) (driver.Index, bool, error) {
+	return nil, true, nil
+}
+
+// transactionDatabase holds collections and notes with which of them a
+// transaction is begun, and whose indices were made by then.
+type transactionDatabase struct {
+	driver.Database
+	names           []string
+	indices         []string
+	writes, indexed []string
+}
+
+func (d *transactionDatabase) Collection(_ context.Context, name string) (driver.Collection, error) {
+	return namedCollection{name: name, indices: &d.indices}, nil
+}
+
+func (d *transactionDatabase) CollectionExists(_ context.Context, name string) (bool, error) {
+	return slices.Contains(d.names, name), nil
+}
+
+func (d *transactionDatabase) Collections(ctx context.Context) (collections []driver.Collection, err error) {
+	for _, name := range d.names {
+		c, _ := d.Collection(ctx, name)
+		collections = append(collections, c)
+	}
+	return collections, nil
+}
+
+func (d *transactionDatabase) BeginTransaction(_ context.Context, collections driver.TransactionCollections, _ *driver.BeginTransactionOptions) (driver.TransactionID, error) {
+	d.writes, d.indexed = collections.Exclusive, slices.Clone(d.indices)
+	return "1", nil
+}
+
+// The collection of a bucket can have another name than the bucket, and this
+// filer may not have used the bucket yet. Its first use waits for a transaction
+// that holds the collection, so it comes before.
+func TestTransactionCanWriteToEveryBucket(t *testing.T) {
+	database := &transactionDatabase{names: []string{"_users", KVMETA_COLLECTION, DEFAULT_COLLECTION, "my_bucket", "unused"}}
+	store := &ArangodbStore{database: database, buckets: map[string]driver.Collection{}}
+	ctx := context.Background()
+	for _, path := range []util.FullPath{"/dir/file", "/buckets/my.bucket/file"} {
+		if _, err := store.extractBucketCollection(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database.indices = nil
+
+	if _, err := store.BeginTransaction(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{KVMETA_COLLECTION, DEFAULT_COLLECTION, "my_bucket", "unused"}; !slices.Equal(database.writes, want) {
+		t.Errorf("the transaction can write to %q, want %q", database.writes, want)
+	}
+	if want := []string{"unused"}; !slices.Equal(database.indexed, want) {
+		t.Errorf("used for the first time before the transaction: %q, want %q", database.indexed, want)
+	}
+}
+
+func TestTransactionInBuckets(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	for _, bucket := range []string{"plain", "my.bucket", "2024-data"} {
+		insertTestEntry(t, store, "/buckets/"+bucket+"/file")
+	}
+	// as after a restart
+	clear(store.buckets)
+
+	ctx, err := store.BeginTransaction(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	for _, bucket := range []string{"plain", "my.bucket", "2024-data"} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: util.FullPath("/buckets/" + bucket + "/moved")}); err != nil {
+			t.Errorf("insert into %s: %v", bucket, err)
+		}
+		if err := store.DeleteEntry(ctx, util.FullPath("/buckets/"+bucket+"/file")); err != nil {
+			t.Errorf("delete from %s: %v", bucket, err)
+		}
+	}
+	if err := store.CommitTransaction(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	for _, bucket := range []string{"plain", "my.bucket", "2024-data"} {
+		if n := countDocuments(t, store, bucket); n != 1 {
+			t.Errorf("%d entries in %s, want the moved one", n, bucket)
+		}
+	}
+}
