@@ -2387,6 +2387,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
+	// A lookup makes up for a size that lacks the chunks. The reply and the event
+	// have the entry as it is here.
+	entry.FileSize = uint64(offset)
 	if len(req.Chunks) > 0 {
 		entry.ClearContentDigest()
 		// New content moves the mtime and ctime, as a write does; one ahead of

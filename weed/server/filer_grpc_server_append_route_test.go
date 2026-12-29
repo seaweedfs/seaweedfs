@@ -86,7 +86,7 @@ func TestAppendToEntryOnNonOwnerAppendsThroughOwner(t *testing.T) {
 	require.Len(t, got.GetChunks(), 2)
 	require.Equal(t, "3,02637037d6", got.GetChunks()[1].GetFileIdString())
 	require.Equal(t, int64(10), got.GetChunks()[1].Offset)
-	require.True(t, proto.Equal(got.ToProtoEntry(), resp.Entry), "the reply has %v, the owner stored %v", resp.Entry, got.ToProtoEntry())
+	require.True(t, proto.Equal(lookedUp(t, got), resp.Entry), "the reply has %v, the owner stored %v", resp.Entry, got.ToProtoEntry())
 	require.Equal(t, int32(41), resp.LogSignature, "the owner stamped the log position")
 	stale, err := otherStore.FindEntry(ctx, p)
 	require.NoError(t, err)

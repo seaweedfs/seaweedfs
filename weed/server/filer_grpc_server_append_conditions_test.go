@@ -92,11 +92,29 @@ func TestAppendWithConditionsReportsThemChecked(t *testing.T) {
 	}
 }
 
-// The reply has the entry as the append stored it, and its log position: the
+// lookedUp returns entry as a lookup sends it, which reads it from the bytes that
+// a store keeps.
+func lookedUp(t *testing.T, entry *filer.Entry) *filer_pb.Entry {
+	t.Helper()
+	value, err := entry.EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := &filer.Entry{FullPath: entry.FullPath}
+	if err := read.DecodeAttributesAndChunks(value); err != nil {
+		t.Fatal(err)
+	}
+	return read.ToProtoEntry()
+}
+
+// The reply has the entry as a lookup would find it, and its log position: the
 // caller need not look it up.
 func TestAppendRepliesWithTheStoredEntry(t *testing.T) {
 	fs, store := newAppendConditionServer(t, false)
 	fs.filer.Signature = 41
+	before := store.entries[appendLockTestPath]
+	before.FileSize = before.Size()
+	size := before.FileSize + 10
 	resp, err := conditionalAppend(fs, true, 5)
 	if err != nil {
 		t.Fatal(err)
@@ -105,8 +123,8 @@ func TestAppendRepliesWithTheStoredEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := stored.ToProtoEntry(); !proto.Equal(resp.GetEntry(), want) {
-		t.Fatalf("the reply has %v, the store %v", resp.GetEntry(), want)
+	if want := lookedUp(t, stored); !proto.Equal(resp.GetEntry(), want) || want.Attributes.FileSize != size {
+		t.Fatalf("the reply has %v, a lookup finds %v, want %d bytes", resp.GetEntry(), want, size)
 	}
 	if resp.GetLogTsNs() == 0 || resp.GetLogSignature() != 41 {
 		t.Fatalf("the reply's log position is %d of filer %d, want one of filer 41", resp.GetLogTsNs(), resp.GetLogSignature())
