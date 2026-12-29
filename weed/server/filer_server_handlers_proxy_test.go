@@ -522,6 +522,11 @@ func TestProxyReadTriesEveryReplica(t *testing.T) {
 	lacksVolume := answer(http.StatusNotFound, "true", "")
 	broken := answer(http.StatusInternalServerError, "", "disk error")
 	busy := answer(http.StatusTooManyRequests, "", "busy")
+	stalls := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -535,6 +540,7 @@ func TestProxyReadTriesEveryReplica(t *testing.T) {
 		{"one replica is down", []http.HandlerFunc{nil, has}, http.StatusOK, "chunk", ""},
 		{"one replica fails", []http.HandlerFunc{broken, has}, http.StatusOK, "chunk", ""},
 		{"one replica is busy", []http.HandlerFunc{busy, has}, http.StatusOK, "chunk", ""},
+		{"one replica stalls in its answer", []http.HandlerFunc{stalls, has}, http.StatusOK, "chunk", ""},
 		{"all lack the chunk", []http.HandlerFunc{lacksChunk, lacksChunk}, http.StatusNotFound, "", ""},
 		{"the other is down", []http.HandlerFunc{lacksChunk, nil}, http.StatusInternalServerError, "", ""},
 		{"the other fails", []http.HandlerFunc{lacksChunk, broken}, http.StatusInternalServerError, "disk error", ""},

@@ -261,7 +261,7 @@ func (fs *FilerServer) proxyToOneVolumeServer(w http.ResponseWriter, r *http.Req
 		glog.V(1).InfofCtx(ctx, "proxy %s: %s answered %s", fileId, proxyReq.URL.Host, proxyResponse.Status)
 		failure := &proxyFailure{status: proxyResponse.StatusCode, header: proxyResponse.Header}
 		failure.header.Del("Content-Length")
-		failure.body, _ = io.ReadAll(io.LimitReader(proxyResponse.Body, maxProxyFailureBody))
+		failure.body = util_http.ReadErrorBody(proxyResponse, maxProxyFailureBody)
 		return failure
 	}
 
