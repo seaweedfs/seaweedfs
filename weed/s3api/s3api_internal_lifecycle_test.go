@@ -1850,6 +1850,56 @@ func TestLifecycleDelete_ExpiredDeleteMarkerWithoutLatestPointer(t *testing.T) {
 	}
 }
 
+// The gateway's filer lags: it has the delete marker, the owner also has the
+// version under it, which would be the latest again without the marker.
+func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T) {
+	marker := &filer_pb.Entry{
+		Name:       "v_m1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100},
+		Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey:    []byte("m1"),
+			s3_constants.ExtDeleteMarkerKey: []byte("true"),
+		},
+	}
+	entries := func() map[string]*filer_pb.Entry {
+		return map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions": {
+				Name:        "obj" + s3_constants.VersionsFolder,
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{},
+				Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				},
+			},
+			"/buckets/b/obj.versions/v_m1": proto.Clone(marker).(*filer_pb.Entry),
+		}
+	}
+	owner := &ambiguousPutFiler{apply: true, entries: entries()}
+	owner.entries["/buckets/b/obj.versions/v_1"] = &filer_pb.Entry{
+		Name:       "v_1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+	}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{apply: true, entries: entries()}))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       "obj",
+		VersionId:        "m1",
+		ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+		ExpectedIdentity: computeEntryIdentity(marker),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+	require.Equal(t, "NOT_SOLE_SURVIVOR", resp.Reason)
+}
+
 // A null object that cannot be read may still be there. A pointer set to an older
 // version would hide it from then on.
 func TestLatestPointerIsNotRepairedWhileTheNullObjectCannotBeRead(t *testing.T) {
