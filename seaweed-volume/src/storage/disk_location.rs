@@ -39,6 +39,8 @@ pub struct DiskLocation {
     pub max_volume_count: AtomicI32,
     pub original_max_volume_count: i32,
     volumes: HashMap<VolumeId, Arc<Volume>>,
+    /// Volumes placed here whose files are still being made.
+    volumes_in_creation: Arc<AtomicUsize>,
     ec_volumes: HashMap<VolumeId, EcVolume>,
     pub is_disk_space_low: Arc<AtomicBool>,
     /// The last verdict on the data disk, and on that of the index directory.
@@ -83,6 +85,52 @@ impl Drop for LoadClaim {
     }
 }
 
+/// A slot on a disk for a volume that is being created.
+pub struct VolumePlace {
+    directory: String,
+    idx_directory: String,
+    needle_map_kind: NeedleMapKind,
+    in_creation: Arc<AtomicUsize>,
+}
+
+impl VolumePlace {
+    /// Makes the files of the volume.
+    pub fn create(&self, vid: VolumeId, spec: &VolumeSpec<'_>) -> Result<Volume, VolumeError> {
+        finish_pending_swap_in(&self.directory, &self.idx_directory, spec.collection, vid)?;
+        Volume::new(
+            &self.directory,
+            &self.idx_directory,
+            vid,
+            self.needle_map_kind,
+            spec,
+        )
+    }
+
+    pub(crate) fn is_on(&self, loc: &DiskLocation) -> bool {
+        self.directory == loc.directory
+    }
+}
+
+impl Drop for VolumePlace {
+    fn drop(&mut self) {
+        self.in_creation.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// See `DiskLocation::finish_pending_swap`.
+fn finish_pending_swap_in(
+    directory: &str,
+    idx_directory: &str,
+    collection: &str,
+    vid: VolumeId,
+) -> Result<(), VolumeError> {
+    let marker = format!("{}.cpc", volume_file_name(directory, collection, vid));
+    if !std::path::Path::new(&marker).exists() {
+        return Ok(());
+    }
+    Volume::new_unloaded(directory, idx_directory, collection, vid).reconcile_compact_state()
+}
+
 impl DiskLocation {
     const UUID_FILE_NAME: &'static str = "vol_dir.uuid";
 
@@ -121,6 +169,7 @@ impl DiskLocation {
             max_volume_count: AtomicI32::new(max_volume_count),
             original_max_volume_count: max_volume_count,
             volumes: HashMap::new(),
+            volumes_in_creation: Arc::default(),
             ec_volumes: HashMap::new(),
             is_disk_space_low: Arc::new(AtomicBool::new(false)),
             low_verdict: AtomicBool::new(false),
@@ -532,12 +581,7 @@ impl DiskLocation {
     /// A decided swap that is still pending would later replace the files a load
     /// takes writes on, so finish it first or refuse the load.
     fn finish_pending_swap(&self, collection: &str, vid: VolumeId) -> Result<(), VolumeError> {
-        let marker = format!("{}.cpc", volume_file_name(&self.directory, collection, vid));
-        if !std::path::Path::new(&marker).exists() {
-            return Ok(());
-        }
-        Volume::new_unloaded(&self.directory, &self.idx_directory, collection, vid)
-            .reconcile_compact_state()
+        finish_pending_swap_in(&self.directory, &self.idx_directory, collection, vid)
     }
 
     /// Reports whether the EC files for (collection, vid) on this disk may be
@@ -831,27 +875,25 @@ impl DiskLocation {
         needle_map_kind: NeedleMapKind,
         spec: &VolumeSpec<'_>,
     ) -> Result<(), VolumeError> {
-        self.finish_pending_swap(spec.collection, vid)?;
-        let mut v = Volume::new(
-            &self.directory,
-            &self.idx_directory,
-            vid,
-            needle_map_kind,
-            spec,
-        )?;
-        v.location_disk_space_low = self.is_disk_space_low.clone();
-        crate::metrics::VOLUME_GAUGE
-            .with_label_values(&[spec.collection, "volume"])
-            .inc();
-        if let Some(old) = self.volumes.insert(vid, Arc::new(v)) {
-            // Same fail-closed rule as set_volume: a stale handle must not
-            // keep writing the files the replacement just reopened.
-            crate::metrics::VOLUME_GAUGE
-                .with_label_values(&[&old.collection, "volume"])
-                .dec();
-            old.close();
-        }
+        let volume = self.place_volume(needle_map_kind).create(vid, spec)?;
+        self.add_created_volume(vid, volume);
         Ok(())
+    }
+
+    /// Takes a slot for a volume that is about to be created here.
+    pub(crate) fn place_volume(&self, needle_map_kind: NeedleMapKind) -> VolumePlace {
+        self.volumes_in_creation.fetch_add(1, Ordering::Relaxed);
+        VolumePlace {
+            directory: self.directory.clone(),
+            idx_directory: self.idx_directory.clone(),
+            needle_map_kind,
+            in_creation: self.volumes_in_creation.clone(),
+        }
+    }
+
+    pub(crate) fn add_created_volume(&mut self, vid: VolumeId, mut volume: Volume) {
+        volume.location_disk_space_low = self.is_disk_space_low.clone();
+        self.set_volume(vid, volume);
     }
 
     /// Remove and close a volume.
@@ -977,6 +1019,11 @@ impl DiskLocation {
         self.volumes.len()
     }
 
+    /// Number of volumes that are being created on this disk.
+    pub fn volumes_in_creation(&self) -> usize {
+        self.volumes_in_creation.load(Ordering::Relaxed)
+    }
+
     /// Number of local volumes of `collection` that still take writes: not
     /// read-only and, when `volume_size_limit` is known (non zero), with a .dat
     /// below it. The .dat size is what the master compares with the limit to
@@ -989,8 +1036,9 @@ impl DiskLocation {
         self.volumes
             .values()
             .filter(|v| v.collection == collection && !v.has_remote_file() && !v.is_read_only())
+            // the size without waiting for a write, whose disk may hang
             .filter(|v| {
-                volume_size_limit == 0 || v.dat_file_size().unwrap_or(0) < volume_size_limit
+                volume_size_limit == 0 || v.collect_status().dat_file_size < volume_size_limit
             })
             .count()
     }

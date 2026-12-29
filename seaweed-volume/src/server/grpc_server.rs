@@ -1781,24 +1781,39 @@ impl VolumeServer for VolumeGrpcService {
             crate::storage::types::Version::current()
         };
 
-        // Same window as volume_mount: add_volume registers the volume, and a
-        // copy in flight clears or rewrites the files it would open.
-        let _copy_claim = claim_volume_against_copy(&self.state, vid)?;
+        // Same window as volume_mount: add_created_volume registers the volume,
+        // and a copy in flight clears or rewrites the files it would open.
+        let copy_claim = claim_volume_against_copy(&self.state, vid)?;
 
-        let mut store = self.state.store.write().unwrap();
-        store
-            .add_volume(
-                vid,
-                disk_type,
-                &VolumeSpec {
-                    collection: &req.collection,
-                    replica_placement: Some(rp),
-                    ttl,
-                    preallocate: req.preallocate as u64,
-                    version,
-                },
-            )
-            .map_err(|e| Status::internal(e.to_string()))?;
+        // A disk that hangs holds up neither a runtime worker nor the store,
+        // where the volumes of the other disks are.
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _copy_claim = copy_claim;
+            let spec = VolumeSpec {
+                collection: &req.collection,
+                replica_placement: Some(rp),
+                ttl,
+                preallocate: req.preallocate as u64,
+                version,
+            };
+            let stamps = state.store.read().unwrap().vid_stamps.clone();
+            stamps.update_max_volume_id_seen(vid.0);
+            let place = state
+                .store
+                .read()
+                .unwrap()
+                .place_volume(vid, disk_type, &spec)?;
+            let volume = place.create(vid, &spec)?;
+            state
+                .store
+                .write()
+                .unwrap()
+                .add_created_volume(place, vid, volume)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e: VolumeError| Status::internal(e.to_string()))?;
         self.state.volume_state_notify.notify_one();
 
         Ok(Response::new(volume_server_pb::AllocateVolumeResponse {}))
@@ -17015,6 +17030,58 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
         assert!(err.message().contains("is being copied"), "{}", err.message());
+    }
+
+    /// A pipe that nobody writes to stands in for a file on a disk that hangs: the
+    /// store stays free, and other volumes can be created meanwhile.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_allocate_volume_on_a_disk_that_hangs_does_not_hold_the_store() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = service.state.clone();
+        let allocate = |vid: u32| {
+            let service = VolumeGrpcService {
+                state: state.clone(),
+            };
+            tokio::spawn(async move {
+                service
+                    .allocate_volume(Request::new(volume_server_pb::AllocateVolumeRequest {
+                        volume_id: vid,
+                        ..Default::default()
+                    }))
+                    .await
+            })
+        };
+        let pipe = tmp.path().join("7.vif");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        let hanging = allocate(7);
+        let mut in_creation = false;
+        for _ in 0..500 {
+            in_creation = state
+                .store
+                .try_read()
+                .is_ok_and(|store| store.locations[0].volumes_in_creation() == 1);
+            if in_creation {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let other = allocate(8);
+        let created = tokio::time::timeout(std::time::Duration::from_secs(10), other).await;
+        // the disk answers from here on
+        drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+        let _ = hanging.await.unwrap();
+
+        assert!(in_creation, "the creation holds the store");
+        created
+            .expect("the creation of another volume waits for the disk that hangs")
+            .unwrap()
+            .unwrap();
+        let store = state.store.read().unwrap();
+        assert!(store.has_volume(VolumeId(8)));
+        assert_eq!(store.locations[0].volumes_in_creation(), 0);
     }
 
     #[tokio::test]
