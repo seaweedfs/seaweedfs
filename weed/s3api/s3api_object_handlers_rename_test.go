@@ -335,6 +335,49 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 	require.Greater(t, dst.Chunks[0].ModifiedTsNs, dst.Chunks[1].ModifiedTsNs)
 }
 
+// The filer may have stored the destination when its answer is lost: the create is
+// not sent to the next filer, and the copied chunks are only deleted when no object
+// is there.
+func TestRenameKeyHoldingNestedKeysLostAnswer(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	newer := &filer_pb.Entry{Name: "dst", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
+	for _, tc := range []struct {
+		name      string
+		applied   bool
+		supersede *filer_pb.Entry
+		deleted   int
+	}{
+		{"stored", true, nil, 0},
+		{"replaced since", true, newer, 0},
+		{"not stored", false, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			volume.stored["3,6500000001"] = []byte("hello")
+			filerImpl := &ambiguousPutFiler{
+				volume:    volume,
+				entries:   map[string]*filer_pb.Entry{},
+				apply:     tc.applied,
+				supersede: tc.supersede,
+				createErr: status.Error(codes.Unavailable, "error reading from server: EOF"),
+			}
+			// two filers on one store
+			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
+			src := &filer_pb.Entry{
+				Name:       "src",
+				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
+			}
+			require.Equal(t, s3err.ErrServiceUnavailable, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+			require.Len(t, filerImpl.conds, 1, "the create was sent again")
+			if tc.supersede != nil {
+				require.Same(t, tc.supersede, filerImpl.entries["/buckets/b/dst"])
+			}
+			require.Len(t, volume.deleted(), tc.deleted)
+		})
+	}
+}
+
 // renameRefusingFiler refuses a rename as the filer does when the target's
 // storage rule would refuse a create.
 type renameRefusingFiler struct {
