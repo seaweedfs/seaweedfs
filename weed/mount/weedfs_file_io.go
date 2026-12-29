@@ -227,16 +227,22 @@ func (wfs *WFS) distrustKernelAttr(inode uint64, began time.Time) {
 	}
 }
 
-// recordedKernelSize is what a handle made for inode starts its kernelSize
-// with: the size of the last attribute reply, unless this mount changed the
-// file since.
-func (wfs *WFS) recordedKernelSize(inode uint64) int64 {
+// takeKernelSize has a handle that is being made start with the size of the last
+// attribute reply, unless this mount changed the file since. A reply that fails
+// after that finds the handle.
+func (wfs *WFS) takeKernelSize(fh *FileHandle) {
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
-	if record := wfs.kernelAttrRecordOf(inode); record != nil && !record.unknown {
-		return int64(record.size) + 1
+	record := wfs.kernelAttrRecordOf(fh.inode)
+	if record == nil || record.unknown {
+		return
 	}
-	return 0
+	size := int64(record.size) + 1
+	if record.mixed {
+		size = kernelSizeUnsure
+	}
+	fh.kernelSizeSince.Store(record.at)
+	fh.kernelSize.Store(size)
 }
 
 // openMayNotifyKernel reports whether an open handler may send the kernel a

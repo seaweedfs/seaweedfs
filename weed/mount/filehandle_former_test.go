@@ -189,6 +189,58 @@ func TestReadOfAMappedFileMadeShorterByAPeer(t *testing.T) {
 	f.read("the page of the new end, with the former file gone", is/page*page, page, 0, nil, fuse.Status(syscall.ESTALE))
 	former.late.Store(true)
 	f.read("the page of the new end, long after", is/page*page, page, 0, bytes.Repeat([]byte{'b'}, is%page), fuse.OK)
+
+	// Shorter once more. What is kept now ends before the kernel takes it to.
+	f.replace('c', 50000)
+	f.read("the page of the second end", 50000/page*page, page, 0, bytes.Repeat([]byte{'b'}, page), fuse.OK)
+	f.read("the last page of the one before", is/page*page, page, 0, nil, fuse.Status(syscall.ESTALE))
+	f.read("the page after that", (is/page+1)*page, page, 0, nil, fuse.Status(syscall.ESTALE))
+}
+
+// The kernel may go by a longer file than the handle has served, when a reply of
+// just before the open fails, or did not come alone.
+func TestReadOfAFileOpenedAfterAnUnsureAttrReply(t *testing.T) {
+	const page, was, is, now = 4096, 300000, 100000, 50000
+	stale := fuse.Status(syscall.ESTALE)
+	b, c := bytes.Repeat([]byte{'b'}, page), bytes.Repeat([]byte{'c'}, page)
+	for _, tc := range []struct {
+		name  string
+		apart time.Duration
+		fails bool
+		want  int64
+	}{
+		{"one that came alone", time.Minute, false, is + 1},
+		{"one that fails", time.Minute, true, kernelSizeUnsure},
+		{"two at a time", 0, false, kernelSizeUnsure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFormerTest(t, 'a', was)
+			f.wfs.ReleaseHandle(FileHandleId(f.fh))
+			f.replace('b', is)
+			reply := func(size uint64) { f.wfs.noteKernelAttr(f.inode, &fuse.Attr{Mode: syscall.S_IFREG, Size: size}) }
+			reply(was)
+			f.advance(tc.apart)
+			began := f.wfs.kernelAttrClock()
+			reply(is)
+			f.openFile()
+			if tc.fails {
+				f.wfs.distrustKernelAttr(f.inode, began)
+			}
+			if told := f.wfs.GetHandle(FileHandleId(f.fh)).kernelSize.Load(); told != tc.want {
+				t.Fatalf("the handle takes the kernel's size for %d, want %d", told, tc.want)
+			}
+			f.replace('c', now)
+			f.read("before the end", 0, page, 0, c, fuse.OK)
+			f.read("a page past the end", (now/page+1)*page, page, 0, b, fuse.OK)
+			if tc.want == kernelSizeUnsure {
+				f.read("the page of the end", now/page*page, page, 0, nil, stale)
+				f.read("the last page of the one before", is/page*page, page, 0, nil, stale)
+			} else {
+				f.read("the page of the end", now/page*page, page, 0, b, fuse.OK)
+				f.read("the last page of the one before", is/page*page, page, 0, b[:is%page], fuse.OK)
+			}
+		})
+	}
 }
 
 // A file can grow and be made shorter again before the kernel hears of the one

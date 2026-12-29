@@ -117,7 +117,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, func(fh *FileHandle) bool {
 			// Not later: a change through this mount finds the handle from
 			// then on, and resets this.
-			fh.kernelSize.Store(wfs.recordedKernelSize(inode))
+			wfs.takeKernelSize(fh)
 			// A change that ended the answer found no handle to go to either,
 			// and a slow permission check may have outlived it. An open does not
 			// wait for a file that changes all the time to stop: the next event

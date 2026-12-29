@@ -26,6 +26,7 @@ const attrReplyTime = 20 * time.Millisecond
 
 // kernelSizeUnsure is the kernelSize of a handle after an attribute reply with
 // another size that failed: the kernel goes by that size or by the one before.
+// So it may when two replies differed shortly before the handle was made.
 const kernelSizeUnsure = -1
 
 var errFormerGone = errors.New("the file was replaced by a shorter one, and what it held is gone")
@@ -165,6 +166,9 @@ func (fh *FileHandle) readFormer(ctx context.Context, buff []byte, offset, n int
 		return n, nil
 	}
 	got, err := former.readAt(ctx, buff, offset)
+	if err == nil && got < size && (told == kernelSizeUnsure || got < told-1-offset) {
+		got, err = 0, errFormerGone // the kernel may go by one that was longer still
+	}
 	if err == nil || ctx.Err() != nil {
 		return got, err
 	}
