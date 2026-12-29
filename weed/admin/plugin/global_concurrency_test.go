@@ -144,3 +144,37 @@ func TestGlobalConcurrencyIsSharedByOverlappingDispatches(t *testing.T) {
 		})
 	}
 }
+
+// The time that a dispatch waits for the limit must not count toward OrphanRehomeGrace, the
+// time that it waits for the preferred worker of a job. Otherwise it cancels the job as soon
+// as the limit has room.
+func TestGlobalConcurrencyWaitDoesNotUseUpTheOrphanGrace(t *testing.T) {
+	p, policy := newLimitTestPlugin(t, 1, 1)
+	policy.LocalQueuePin, policy.OrphanRehomeGrace = 5, 200*time.Millisecond
+	const jobType = "erasure_coding"
+	registerECWorkers(t, p, map[string]string{"preferred": "10.0.0.1:9334", "free": "10.0.0.2:9334"})
+	p.registry.UpdateHeartbeat("preferred", &plugin_pb.WorkerHeartbeat{
+		WorkerId: "preferred", ExecutionSlotsUsed: 1, ExecutionSlotsTotal: 1,
+		RunningWork: []*plugin_pb.RunningWork{{WorkId: "other", Kind: plugin_pb.WorkKind_WORK_KIND_EXECUTION, JobType: "vacuum"}},
+	})
+	_, release, err := p.reserveExecutorByID(jobType, policy, "free", "running")
+	require.NoError(t, err)
+
+	ended := make(chan time.Time, 1)
+	go func() {
+		p.dispatchScheduledProposals(context.Background(), jobType, []*plugin_pb.JobProposal{{
+			ProposalId: "p", JobType: jobType, DedupeKey: "k", Parameters: replicaJob("j", "10.0.0.1:8080").Parameters,
+		}}, &plugin_pb.ClusterContext{}, policy)
+		ended <- time.Now()
+	}()
+	time.Sleep(2 * policy.OrphanRehomeGrace)
+	require.Empty(t, ended, "the dispatch waits while the limit is reached")
+	released := time.Now()
+	release()
+	select {
+	case at := <-ended:
+		require.GreaterOrEqual(t, at.Sub(released), policy.OrphanRehomeGrace)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the dispatch did not end")
+	}
+}

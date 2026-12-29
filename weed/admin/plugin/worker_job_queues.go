@@ -194,9 +194,6 @@ func (r *Plugin) takeQueuedJob(
 	if err != nil || len(executors) == 0 {
 		return nil, ""
 	}
-	if r.jobTypeAtLimit(jobType, policy) {
-		return nil, ""
-	}
 	pin := policy.LocalQueuePin
 	defer func() {
 		if item != nil && targetID != "" {

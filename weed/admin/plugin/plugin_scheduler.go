@@ -939,6 +939,15 @@ func (r *Plugin) dispatchScheduledProposals(
 					return
 				}
 
+				if r.jobTypeAtLimit(jobType, policy) {
+					// The time spent waiting for the limit is not time spent waiting for a worker.
+					blockedSince = time.Time{}
+					if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
+						return
+					}
+					continue
+				}
+
 				item, targetID := r.takeQueuedJob(queues, jobType, policy)
 				if item == nil {
 					if queues.isEmpty() {
@@ -1094,9 +1103,6 @@ func (r *Plugin) executorCapacityOutlook(jobType string, policy schedulerPolicy,
 	free := false
 	r.execResMu.Lock()
 	defer r.execResMu.Unlock()
-	if r.jobTypeAtLimitLocked(jobType, policy) {
-		return true, ""
-	}
 	for _, executor := range executors {
 		if executor == nil {
 			continue
