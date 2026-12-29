@@ -1863,19 +1863,22 @@ func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T
 			s3_constants.ExtDeleteMarkerKey: []byte("true"),
 		},
 	}
-	entries := func() map[string]*filer_pb.Entry {
-		return map[string]*filer_pb.Entry{
+	entries := func(pointer bool) map[string]*filer_pb.Entry {
+		stored := map[string]*filer_pb.Entry{
 			"/buckets/b/obj.versions": {
 				Name:        "obj" + s3_constants.VersionsFolder,
 				IsDirectory: true,
 				Attributes:  &filer_pb.FuseAttributes{},
-				Extended: map[string][]byte{
-					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
-					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
-				},
+				Extended:    map[string][]byte{"other": []byte("x")},
 			},
 			"/buckets/b/obj.versions/v_m1": proto.Clone(marker).(*filer_pb.Entry),
 		}
+		if pointer {
+			extended := stored["/buckets/b/obj.versions"].Extended
+			extended[s3_constants.ExtLatestVersionIdKey] = []byte("m1")
+			extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_m1")
+		}
+		return stored
 	}
 	version := &filer_pb.Entry{
 		Name:       "v_1",
@@ -1887,19 +1890,27 @@ func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T
 		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
 	}
 	for _, tc := range []struct {
-		path   string
-		entry  *filer_pb.Entry
-		reason string
+		path    string
+		entry   *filer_pb.Entry
+		pointer bool
+		reason  string
 	}{
-		{"/buckets/b/obj.versions/v_1", version, "NOT_SOLE_SURVIVOR"},
-		{"/buckets/b/obj", null, "NULL_VERSION_PRESENT"},
+		{"/buckets/b/obj.versions/v_1", version, true, "NOT_SOLE_SURVIVOR"},
+		{"/buckets/b/obj", null, true, "NULL_VERSION_PRESENT"},
+		{"/buckets/b/obj.versions/v_1", version, false, "NOT_SOLE_SURVIVOR"},
+		{"/buckets/b/obj", null, false, "NULL_VERSION_PRESENT"},
 	} {
 		for _, unreachable := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s,unreachable=%v", tc.reason, unreachable), func(t *testing.T) {
-				owner := &ambiguousPutFiler{apply: true, entries: entries()}
+			t.Run(fmt.Sprintf("%s,pointer=%v,unreachable=%v", tc.reason, tc.pointer, unreachable), func(t *testing.T) {
+				owner := &ambiguousPutFiler{apply: true, entries: entries(tc.pointer)}
 				owner.entries[tc.path] = proto.Clone(tc.entry).(*filer_pb.Entry)
 				ownerAddr := startFakeFiler(t, owner)
-				s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{apply: true, entries: entries()}))
+				s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{
+					apply:   true,
+					entries: entries(tc.pointer),
+					// a filer forwards the transaction to the owner of its route key
+					afterTxn: func(req *filer_pb.ObjectTransactionRequest) { owner.ObjectTransaction(context.Background(), req) },
+				}))
 				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
 				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
@@ -1918,6 +1929,10 @@ func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T
 				require.NoError(t, err)
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
 				require.Equal(t, tc.reason, resp.Reason)
+				owner.mu.Lock()
+				defer owner.mu.Unlock()
+				require.True(t, proto.Equal(entries(tc.pointer)["/buckets/b/obj.versions"], owner.entries["/buckets/b/obj.versions"]),
+					"a pointer to the marker would hide the null version")
 			})
 		}
 	}

@@ -584,7 +584,9 @@ const pendingLatestPointerAge = time.Minute
 // pointer doesn't name versionId, or a bare null-version exists outside
 // .versions/. A pointer missing next to a new marker is treated as
 // retry-later — the create races with the directory metadata update. Next to
-// an older one it was lost or cleared, and the latest is what a read takes.
+// an older one it was lost or cleared, and the sole version is the latest
+// unless there is a null version. The pointer is not repaired on the way: that
+// could take the word of a filer that misses the null version, and hide it.
 // The versions, the pointer and the null version are read only on the object's
 // write owner, where the delete commits: a filer that lags behind can miss a
 // version, which the delete would make latest.
@@ -642,14 +644,7 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 		if time.Since(time.Unix(entries[0].GetAttributes().GetMtime(), 0)) < pendingLatestPointerAge {
 			return retryLater("PENDING_LATEST_POINTER"), nil
 		}
-		current, err := s3a.getLatestObjectVersion(bucket, object)
-		if err != nil {
-			if isObjectEntryMiss(err) {
-				return noopResolved("NOT_FOUND"), nil
-			}
-			return retryLater("TRANSPORT_ERROR: latest-version lookup: " + err.Error()), nil
-		}
-		latest = versionIdOrNull(current)
+		latest = versionIdFromEntry(entries[0])
 	}
 	if latest != versionId {
 		return noopResolved("MARKER_NOT_LATEST"), nil
