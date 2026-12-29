@@ -163,4 +163,11 @@ func TestOnlyALaterSuccessClearsAReadOnlyMark(t *testing.T) {
 
 	l.settleReadOnly(l.turnedReadOnly.Load(), nil)
 	require.False(t, l.isReadOnly())
+
+	l.foundReadOnly()
+	seen = l.turnedReadOnly.Load()
+	l.settleReadOnly(seen, nil)
+	l.foundReadOnly()
+	l.settleReadOnly(seen, nil)
+	require.True(t, l.isReadOnly(), "found again after another check had cleared the mark")
 }

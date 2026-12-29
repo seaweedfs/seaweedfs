@@ -51,9 +51,9 @@ pub struct DiskLocation {
     /// Go's `DiskLocation.turnedReadOnly`: the filesystem of dir or idx_dir
     /// became read-only while the server runs, as Linux does when it finds an
     /// error in one. The volumes are read as before and take no writes or
-    /// deletes. It counts how often that was found since the disk last took
-    /// writes, so that a check does not clear what was found after it had
-    /// looked.
+    /// deletes. It holds the number of the last time that was found, 0 once the
+    /// disk takes writes, so that a check does not clear what was found after it
+    /// had looked.
     pub turned_read_only: Arc<AtomicU64>,
     pub available_space: AtomicU64,
     /// Headroom promised to in-flight copies that statfs cannot see yet.
@@ -1136,7 +1136,7 @@ impl DiskLocation {
     }
 
     fn found_read_only(&self) {
-        if self.turned_read_only.fetch_add(1, Ordering::Relaxed) == 0 {
+        if mark_read_only(&self.turned_read_only) {
             error!(
                 "{} turned read-only: its volumes take no writes, and no new volumes go there",
                 self.directory
@@ -1705,6 +1705,14 @@ pub(crate) fn is_read_only_mount(_path: &str) -> bool {
     false
 }
 
+/// Mark a location as found read-only and tell whether it was not yet. The
+/// findings are numbered, and no number is used twice.
+pub(crate) fn mark_read_only(turned_read_only: &AtomicU64) -> bool {
+    static FINDINGS: AtomicU64 = AtomicU64::new(0);
+    let finding = FINDINGS.fetch_add(1, Ordering::Relaxed) + 1;
+    turned_read_only.swap(finding, Ordering::Relaxed) == 0
+}
+
 /// Create a file in dir and remove it. A full disk takes writes again once
 /// there is room, so that is no failure. Go's `tryNewFile`.
 fn try_new_file(dir: &str) -> io::Result<()> {
@@ -2078,6 +2086,18 @@ mod tests {
 
         loc.settle_read_only(seen, Ok(()), Ok(()));
         assert!(!loc.is_read_only());
+
+        loc.found_read_only();
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        loc.settle_read_only(seen, Ok(()), Ok(()));
+        loc.found_read_only();
+        loc.settle_read_only(seen, Ok(()), Ok(()));
+        assert!(
+            loc.is_read_only(),
+            "found again after another check had cleared the mark"
+        );
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        loc.settle_read_only(seen, Ok(()), Ok(()));
 
         let read_only = io::Error::from(io::ErrorKind::ReadOnlyFilesystem);
         loc.settle_read_only(0, failed(), Err(read_only));

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
 use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
-use crate::storage::disk_location::is_read_only_mount;
+use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
 use crate::storage::idx;
 use crate::storage::io::read_exact_at;
 use crate::storage::io_error::{IoErrorTracker, StreakMark};
@@ -8079,8 +8079,7 @@ impl Volume {
     /// Stop the writes to all volumes of a disk when one finds the filesystem
     /// read-only. Go's `Volume.checkReadOnlyDisk`.
     fn check_read_only_disk(&self, e: &io::Error) {
-        if e.kind() == io::ErrorKind::ReadOnlyFilesystem
-            && self.location_read_only.fetch_add(1, Ordering::Relaxed) == 0
+        if e.kind() == io::ErrorKind::ReadOnlyFilesystem && mark_read_only(&self.location_read_only)
         {
             error!(
                 volume_id = self.id.0,

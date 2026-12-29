@@ -87,9 +87,9 @@ type DiskLocation struct {
 	readOnlyMount bool
 	// turnedReadOnly: the filesystem of dir or idxDir became read-only while the
 	// server runs, as Linux does when it finds an error in one. The volumes are
-	// read as before and take no writes or deletes. It counts how often that
-	// was found since the disk last took writes, so that a check does not clear
-	// what was found after it had looked.
+	// read as before and take no writes or deletes. It holds the number of the
+	// last time that was found, 0 once the disk takes writes, so that a check
+	// does not clear what was found after it had looked.
 	turnedReadOnly atomic.Uint64
 	syncBatch      SyncBatchOption
 	closeCh        chan struct{}
@@ -1015,8 +1015,12 @@ func (l *DiskLocation) settleReadOnly(seen uint64, tried error) {
 	}
 }
 
+// readOnlyFindings numbers the times a disk was found read-only. No number is
+// used twice.
+var readOnlyFindings atomic.Uint64
+
 func (l *DiskLocation) foundReadOnly() {
-	if l.turnedReadOnly.Add(1) == 1 {
+	if l.turnedReadOnly.Swap(readOnlyFindings.Add(1)) == 0 {
 		glog.Errorf("%s turned read-only: its volumes take no writes, and no new volumes go there", l.Directory)
 	}
 }
