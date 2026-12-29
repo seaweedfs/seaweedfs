@@ -247,7 +247,8 @@ type WFS struct {
 	asyncCreates  atomic.Int64
 	asyncCreating sync.Map
 	// handoverMetaIsStreamPosition: the predecessor says that its stream would
-	// resume there, so nothing after it may be left out.
+	// resume there, so nothing after it may be left out. Also set once this
+	// mount's own subscription starts, which makes the position its own.
 	handoverMetaIsStreamPosition bool
 	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
 	// metadata subscription resumes from instead of the start time.
@@ -771,6 +772,7 @@ func (wfs *WFS) metadataFollowStart() (startTime time.Time, skipped bool) {
 		// epoch grow with every generation and every reconnect adds only one.
 		wfs.metaCache.SetSubscriptionEpoch(time.Now().Unix())
 	}
+	wfs.handoverMetaIsStreamPosition = true
 	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
 	return startTime, skipped
 }

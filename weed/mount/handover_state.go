@@ -184,7 +184,7 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 		PosixSid:  wfs.posixSid,
 
 		MetaResumeTsNs:             metaResumeTsNs,
-		MetaResumeIsStreamPosition: true,
+		MetaResumeIsStreamPosition: wfs.handoverMetaTsNs == 0 || wfs.handoverMetaIsStreamPosition,
 		RoutedLocks:                wfs.crossMountLocks(),
 	}
 	if wfs.exportedHandles != nil {
