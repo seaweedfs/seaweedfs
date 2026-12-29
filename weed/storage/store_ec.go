@@ -1291,14 +1291,20 @@ func (s *Store) relocateEcShards(ecVolume *erasure_coding.EcVolume, known map[er
 	return false
 }
 
+// ecShardLookupTimeout bounds asking the master, as in the Rust server: reads
+// wait for the answer, and can go on without one.
+var ecShardLookupTimeout = 10 * time.Second
+
 func (s *Store) lookupEcShardLocations(ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext) (err error) {
 	glog.V(3).Infof("lookup and cache ec volume %d locations", ecVolume.VolumeId)
 
-	err = operation.WithMasterServerClient(context.Background(), false, s.masterAddress(), s.grpcDialOption, func(masterClient master_pb.SeaweedClient) error {
+	ctx, cancel := context.WithTimeout(context.Background(), ecShardLookupTimeout)
+	defer cancel()
+	err = operation.WithMasterServerClient(ctx, false, s.masterAddress(), s.grpcDialOption, func(masterClient master_pb.SeaweedClient) error {
 		req := &master_pb.LookupEcVolumeRequest{
 			VolumeId: uint32(ecVolume.VolumeId),
 		}
-		resp, err := masterClient.LookupEcVolume(context.Background(), req)
+		resp, err := masterClient.LookupEcVolume(ctx, req)
 		if err != nil {
 			return fmt.Errorf("lookup ec volume %d: %v", ecVolume.VolumeId, err)
 		}

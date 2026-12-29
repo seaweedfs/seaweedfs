@@ -746,3 +746,38 @@ func TestReadOneEcShardIntervalFollowsShardsThatMoved(t *testing.T) {
 		t.Errorf("20 failing reads asked the master %d times", got)
 	}
 }
+
+// A master that takes the lookup but never answers does not hold the read.
+func TestReadOneEcShardIntervalGivesUpOnASilentMaster(t *testing.T) {
+	defer func(d time.Duration) { ecShardLookupTimeout = d }(ecShardLookupTimeout)
+	ecShardLookupTimeout = 100 * time.Millisecond
+	master, masterAddr := startCountingMaster(t)
+	silent := make(chan struct{})
+	defer close(silent)
+	master.onLookup = func() { <-silent }
+
+	store := &Store{
+		MasterFn:       func() pb.ServerAddress { return masterAddr },
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	ecVolume := &erasure_coding.EcVolume{
+		VolumeId:       7,
+		ShardLocations: make(map[erasure_coding.ShardId][]pb.ServerAddress),
+	}
+	seedShardLocations(ecVolume, startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{}))
+
+	done := make(chan error, 1)
+	go func() {
+		interval := erasure_coding.Interval{BlockIndex: 3, Size: 4096, IsLargeBlock: true}
+		_, err := store.readOneEcShardInterval(1, ecVolume, interval, make([]byte, interval.Size))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("the read succeeded without any shard")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read still waits for the master")
+	}
+}
