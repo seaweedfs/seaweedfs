@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
+	"golang.org/x/net/http2"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -266,7 +267,27 @@ func responseBodyInterrupted(err error) bool {
 	var netErr net.Error
 	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
 		errors.As(err, &netErr) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) || util.IsTransientError(err)
+		errors.Is(err, context.DeadlineExceeded) || isHTTP2StreamReset(err) ||
+		util.IsTransientError(err)
+}
+
+// isHTTP2StreamReset reports whether err is an HTTP/2 stream reset. A reset
+// after the response headers is a transport interruption, but neither
+// *http2.StreamError nor the bundled net/http error type implements net.Error.
+// The bundled client reports resets with an unexported type whose message
+// starts with "stream error:"; inspect wrapped layers so the uploader's URL
+// wrapper does not hide it.
+func isHTTP2StreamReset(err error) bool {
+	var streamErr *http2.StreamError
+	if errors.As(err, &streamErr) {
+		return true
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if strings.HasPrefix(e.Error(), "stream error:") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsUploadUnanswered reports whether a failed upload was sent whole and the

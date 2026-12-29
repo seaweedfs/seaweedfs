@@ -2897,6 +2897,40 @@ func TestInterruptedSuccessReplyRemainsRetryableUploadError(t *testing.T) {
 	}
 }
 
+// An HTTP/2 stream reset after the 201 headers is the same transport
+// interruption as a truncated HTTP/1 reply and must stay retryable.
+func TestHTTP2StreamResetRemainsRetryableUploadError(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("{"))
+		w.(http.Flusher).Flush()
+		time.Sleep(50 * time.Millisecond)
+		panic(http.ErrAbortHandler)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	uploader := operation.NewUploaderWithHttpClient(server.Client())
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   server.URL + "/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the HTTP/2 stream reset")
+	}
+	if operation.IsUploadAnsweredFailure(err) {
+		t.Fatalf("HTTP/2 stream reset must not count as an answered failure, got %v", err)
+	}
+	if !operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("HTTP/2 stream reset should count as interrupted, got %v", err)
+	}
+	if !isRetryableUploadError(err) {
+		t.Fatalf("HTTP/2 stream reset should remain a retryable upload error, got %v", err)
+	}
+}
+
 // A deterministic decoding failure from a complete compressed reply is not a
 // transport interruption and must not bypass the attempt bound.
 func TestInvalidCompressedReplyIsNotRetryable(t *testing.T) {
