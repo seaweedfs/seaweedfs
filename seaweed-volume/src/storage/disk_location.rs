@@ -1105,16 +1105,21 @@ impl DiskLocation {
         }
         let seen = self.turned_read_only.load(Ordering::Relaxed);
         if write_failed || seen > 0 {
-            let tried =
-                try_new_file(&self.directory).and_then(|()| try_new_file(&self.idx_directory));
-            self.settle_read_only(seen, tried);
+            let data = try_new_file(&self.directory);
+            let index = try_new_file(&self.idx_directory);
+            self.settle_read_only(seen, data, index);
         }
     }
 
     /// Take in what trying has shown. Only a file that could be created clears
     /// the mark, and only if nothing has found the disk read-only since `seen`,
     /// before the try. Another error tells neither way.
-    fn settle_read_only(&self, seen: u64, tried: io::Result<()>) {
+    fn settle_read_only(&self, seen: u64, data: io::Result<()>, index: io::Result<()>) {
+        // Read-only of either folder counts, whatever the other one answers.
+        let tried = match index {
+            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Err(e),
+            index => data.and(index),
+        };
         match tried {
             Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => self.found_read_only(),
             Ok(())
@@ -2062,15 +2067,21 @@ mod tests {
         loc.found_read_only();
         let seen = loc.turned_read_only.load(Ordering::Relaxed);
         loc.found_read_only();
-        loc.settle_read_only(seen, Ok(()));
+        loc.settle_read_only(seen, Ok(()), Ok(()));
         assert!(loc.is_read_only(), "found read-only after the try");
 
         let seen = loc.turned_read_only.load(Ordering::Relaxed);
-        loc.settle_read_only(seen, Err(io::Error::other("input/output error")));
+        let failed = || Err(io::Error::other("input/output error"));
+        loc.settle_read_only(seen, failed(), Ok(()));
+        loc.settle_read_only(seen, Ok(()), failed());
         assert!(loc.is_read_only(), "no file could be created");
 
-        loc.settle_read_only(seen, Ok(()));
+        loc.settle_read_only(seen, Ok(()), Ok(()));
         assert!(!loc.is_read_only());
+
+        let read_only = io::Error::from(io::ErrorKind::ReadOnlyFilesystem);
+        loc.settle_read_only(0, failed(), Err(read_only));
+        assert!(loc.is_read_only(), "the index folder is read-only");
     }
 
     #[test]
