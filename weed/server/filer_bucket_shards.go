@@ -245,7 +245,7 @@ func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entr
 		}
 		return fs.awaitCopied(ctx, entry.FullPath)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
-		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		return fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
 			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
 		})
@@ -393,7 +393,7 @@ func (fs *FilerServer) fencedFindEntryAtOwner(ctx context.Context, path util.Ful
 }
 
 func (fs *FilerServer) lookupEntryAt(ctx context.Context, owner pb.ServerAddress, path util.FullPath) (entry *filer.Entry, err error) {
-	err = pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err = fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 		dir, name := path.DirAndName()
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err == nil {
@@ -475,7 +475,7 @@ func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte, owne
 		if owner.Equals(fs.option.Host) {
 			continue
 		}
-		askErr := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		askErr := fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.KvGet(fs.peerContext(ctx), &filer_pb.KvGetRequest{Key: key})
 			value = resp.GetValue()
 			if err == nil && resp.GetError() != "" {
