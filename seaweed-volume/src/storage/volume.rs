@@ -4875,8 +4875,8 @@ impl Volume {
         if let Some(nm) = &mut io.nm
             && let Err(e) = nm.delete(n.id, Offset::from_actual_offset(offset as i64))
         {
-            // The map already dropped the needle, so a retry, durable or not,
-            // would ack without the missing .idx row. Stop taking writes.
+            // The tombstone is down but may not be indexed. Stop taking writes
+            // rather than append past it.
             self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
             tracing::error!(
                 "volume {}: failed to index a delete at {}, marking read only: {}",
@@ -11157,9 +11157,8 @@ mod tests {
         assert_eq!(size, idx_len + 8);
     }
 
-    /// A delete whose .idx row fails has already dropped the needle
-    /// from the map, so a retry would find nothing to delete and ack. The
-    /// volume stops taking writes instead: nothing is appended past the
+    /// A delete whose .idx row fails leaves the needle in the map. The
+    /// volume stops taking writes: nothing is appended past the
     /// tombstone, so a reload re-indexes it from the .dat tail rather than
     /// resurrect the needle.
     #[test]
@@ -11194,6 +11193,16 @@ mod tests {
                 v.delete_needle(&mut batch_needle(1, 0xaa, b""), first_fsync)
                     .is_err()
             );
+            {
+                let io = v.io.read().unwrap();
+                let nm = io.nm.as_ref().unwrap();
+                let nv = nm.get(NeedleId(1)).unwrap();
+                assert!(
+                    nv.is_some_and(|nv| !nv.size.is_deleted()),
+                    "the map dropped a needle the .idx still has"
+                );
+                assert_eq!(nm.deleted_count(), 0);
+            }
             assert!(
                 v.write_needle(&mut batch_needle(2, 0xbb, b"later"), true, true)
                     .is_err(),

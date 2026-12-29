@@ -666,8 +666,8 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 
 func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64) error {
 	if err := v.nm.Delete(n.Id, ToOffset(int64(offset))); err != nil {
-		// The map already dropped the needle, so a retry, durable or not, would
-		// ack without the missing .idx row. Stop taking writes.
+		// The tombstone is down but may not be indexed. Stop taking writes
+		// rather than append past it.
 		v.noWriteLock.Lock()
 		v.noWriteOrDelete = true
 		v.noWriteLock.Unlock()

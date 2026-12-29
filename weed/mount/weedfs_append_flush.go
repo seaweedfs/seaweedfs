@@ -523,7 +523,15 @@ func (wfs *WFS) dropKernelFileCache(inode uint64) {
 	if server == nil {
 		return
 	}
-	go kernelInodeNotify(server, inode, 0, -1)
+	// One that has not been sent yet drops these pages as well.
+	if _, waiting := wfs.kernelNotifies.pages.LoadOrStore(inode, true); waiting {
+		return
+	}
+	notify := kernelInodeNotify
+	go wfs.sendKernelNotify(func() {
+		wfs.kernelNotifies.pages.Delete(inode)
+		notify(server, inode, 0, -1)
+	})
 }
 
 // waitForUploads waits, within what is left of the flush's budget, for the

@@ -22,6 +22,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // fakeFuse stands in for the FUSE server on the old side.
@@ -29,6 +30,7 @@ type fakeFuse struct {
 	mu          sync.Mutex
 	calls       []string
 	blockStop   bool
+	onStop      func()
 	stopErr     error
 	shutdownErr error
 	panicOnDev  bool
@@ -48,6 +50,9 @@ func (f *fakeFuse) Calls() []string {
 
 func (f *fakeFuse) Stop(ctx context.Context) error {
 	f.record("Stop")
+	if f.onStop != nil {
+		f.onStop()
+	}
 	if f.blockStop {
 		<-ctx.Done()
 		return ctx.Err()
@@ -143,6 +148,70 @@ func (r *handoverRig) takeover(dir string) (*WFS, *Takeover, error) {
 	dst := newHandoverWFS(r.t)
 	tk, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: dir, OfferTimeout: 10 * time.Second})
 	return dst, tk, err
+}
+
+// peerRenames applies the event of another mount's rename of /a/f1, as the
+// subscription does.
+func (r *handoverRig) peerRenames() {
+	r.t.Helper()
+	if err := r.src.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+		Directory: "/a",
+		TsNs:      98765,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "f1"},
+			NewEntry:      &filer_pb.Entry{Name: "f9", Attributes: &filer_pb.FuseAttributes{FileSize: 1}},
+			NewParentPath: "/a",
+		},
+	}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		r.t.Errorf("apply event: %v", err)
+	}
+}
+
+// lockedKernel stands in for a kernel with a request waiting in every
+// directory, and for a page of every file: it drops a lookup, or the pages of a
+// file, only once requests are served. Like the FUSE server, it is told one
+// thing at a time.
+type lockedKernel struct {
+	serve   func()
+	tell    sync.Mutex
+	mu      sync.Mutex
+	dropped []string
+}
+
+func newLockedKernel(t *testing.T, wfs *WFS) *lockedKernel {
+	served := make(chan struct{})
+	k := &lockedKernel{serve: sync.OnceFunc(func() { close(served) })}
+	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+	drop := func(what string) fuse.Status {
+		<-served
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		k.dropped = append(k.dropped, what)
+		return fuse.OK
+	}
+	kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
+		k.tell.Lock()
+		defer k.tell.Unlock()
+		return drop(name)
+	}
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, off, _ int64) fuse.Status {
+		k.tell.Lock()
+		defer k.tell.Unlock()
+		if off < 0 || slices.Contains(wfs.inodeToPath.DirectoryInodes(), inode) {
+			return fuse.OK
+		}
+		return drop("pages")
+	}
+	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	t.Cleanup(k.serve)
+	wfs.fuseServer = &fuse.Server{}
+	return k
+}
+
+func (k *lockedKernel) has(names ...string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Equal(k.dropped, names)
 }
 
 // waitIdle waits until the service finished the conversation it was in.
@@ -259,6 +328,241 @@ func TestHandoverSucceeds(t *testing.T) {
 	// The listener went away with the handover: a second attempt finds nothing.
 	if _, _, err := r.takeover(testMountDir); err == nil {
 		t.Fatal("a handover was offered after the mount was handed over")
+	}
+}
+
+// The kernel takes a directory's lock to drop a lookup in it. While the server
+// is stopped, whoever holds that lock can be waiting for the successor.
+func TestHandoverDoesNotWaitForTheKernelToDropALookup(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{StopTimeout: 100 * time.Millisecond})
+	kernel := newLockedKernel(t, r.src)
+	r.fake.onStop = r.peerRenames
+	dst, tk, err := r.takeover(testMountDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tk.Close()
+	if err := tk.Ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tk.WaitGo(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if file, _ := dst.inodeToPath.GetInode("/a/f9"); !dst.inodeToPath.OpenedByLostName(file, 7) {
+		t.Fatal("the successor does not know that the kernel may still resolve f1")
+	}
+	// No one else would tell the kernel, however long it takes.
+	select {
+	case <-r.svc.Done():
+		t.Fatal("the old process ended and left the kernel its lookup")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if got := r.fake.Calls(); !slices.Equal(got, []string{"Stop", "Dev"}) {
+		t.Fatalf("calls before the successor serves %v", got)
+	}
+	kernel.serve()
+	select {
+	case <-r.svc.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("old side did not finish")
+	}
+	if !kernel.has("f1") {
+		t.Fatal("the kernel still has its lookup of the renamed file")
+	}
+}
+
+// A flush of appended records has the kernel drop the pages of the file, and a
+// handover flushes once more while the server is stopped. A reader of the file
+// has the page locked that it waits for. The events of other files are applied
+// all the same.
+func TestHandoverDoesNotWaitForTheKernelToDropPages(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{})
+	kernel := newLockedKernel(t, r.src)
+	file, _ := r.src.inodeToPath.GetInode("/a/f1")
+	r.fake.onStop = func() {
+		r.src.dropKernelFileCache(file)
+		time.Sleep(50 * time.Millisecond)
+		if err := r.src.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+			Directory:         "/a",
+			TsNs:              98765,
+			EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "f2", Attributes: &filer_pb.FuseAttributes{}}},
+		}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Errorf("apply event: %v", err)
+		}
+	}
+	_, tk, err := r.takeover(testMountDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tk.Close()
+	if err := tk.Ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tk.WaitGo(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	kernel.serve()
+	select {
+	case <-r.svc.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("old side did not finish")
+	}
+	if !kernel.has("pages") {
+		t.Fatal("the kernel still has the pages from before the append")
+	}
+}
+
+func TestHandoverRollbackDropsTheLookupsKeptBack(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{})
+	kernel := newLockedKernel(t, r.src)
+	kernel.serve()
+	r.fake.stopErr = errors.New("injected stop failure")
+	r.fake.onStop = func() {
+		r.peerRenames()
+		r.src.metaCache.WaitForEntryInvalidations()
+		if !kernel.has() {
+			t.Error("the kernel was asked while the server was being stopped")
+		}
+		ageLostNames(r.src.inodeToPath) // stopped for longer than that
+	}
+	_, _, err := r.takeover(testMountDir)
+	requireRefused(t, err, "injected stop failure")
+	r.requireRolledBack("Stop", "Start")
+	if file, _ := r.src.inodeToPath.GetInode("/a/f9"); !r.src.inodeToPath.OpenedByLostName(file, 7) {
+		t.Error("a request that waited meanwhile is not told that f1 is gone")
+	}
+	waitUntil(t, "the kernel to drop f1", func() bool { return kernel.has("f1") })
+}
+
+func TestHandoverWaitsForTheKernelBeforeThePause(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{StopTimeout: 100 * time.Millisecond})
+	kernel := newLockedKernel(t, r.src)
+	r.peerRenames()
+	waitUntil(t, "the event to reach the kernel", func() bool {
+		if !r.src.kernelNotifies.sending.TryLock() {
+			return true
+		}
+		r.src.kernelNotifies.sending.Unlock()
+		return false
+	})
+	_, _, err := r.takeover(testMountDir)
+	requireRefused(t, err, "wait for the kernel to take a notification")
+	r.requireRolledBack()
+
+	r.fake.onStop = func() {
+		if !kernel.has("f1") {
+			t.Error("stopped while the kernel was waiting")
+		}
+	}
+	time.AfterFunc(20*time.Millisecond, kernel.serve)
+	_, tk, err := r.takeover(testMountDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Close()
+	r.requireRolledBack("Stop", "Dev", "Start")
+}
+
+// Only the notification the kernel is taking is waited for. Under a load that
+// appends to many files, others are always waiting for their turn.
+func TestHoldKernelNotifiesKeepsTheWaitingOnes(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	g := &wfs.kernelNotifies
+	taking, taken, second := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go wfs.sendKernelNotify(func() { close(taking); <-taken })
+	<-taking
+	go wfs.sendKernelNotify(func() { close(second) })
+	held := make(chan error, 1)
+	go func() { held <- wfs.holdKernelNotifies(context.Background()) }()
+	waitUntil(t, "the gate to close", func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.closed
+	})
+	select {
+	case <-held:
+		t.Fatal("did not wait for the one the kernel was taking")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(taken)
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-second:
+		t.Fatal("one that was waiting was sent after the gate had closed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	waitUntil(t, "the second one to be kept back", func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return len(g.held) == 1
+	})
+	select {
+	case <-wfs.releaseKernelNotifies():
+	case <-time.After(10 * time.Second):
+		t.Fatal("not sent after the gate was opened")
+	}
+	<-second
+}
+
+// A handover can follow a rollback before what that one kept back is sent. The
+// rest is then kept for the end of the later one.
+func TestReleaseKernelNotifiesHasWhatAnEarlierOneLeft(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	if err := wfs.holdKernelNotifies(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	taking, taken := make(chan struct{}), make(chan struct{})
+	wfs.sendKernelNotify(func() { close(taking); <-taken })
+	var sent atomic.Int32
+	for range 5 {
+		wfs.sendKernelNotify(func() { sent.Add(1) })
+	}
+	first := wfs.releaseKernelNotifies()
+	<-taking
+	held := make(chan error, 1)
+	go func() { held <- wfs.holdKernelNotifies(context.Background()) }()
+	waitUntil(t, "the gate to close", func() bool {
+		wfs.kernelNotifies.mu.Lock()
+		defer wfs.kernelNotifies.mu.Unlock()
+		return wfs.kernelNotifies.closed
+	})
+	close(taken)
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	<-first
+	if n := sent.Load(); n != 0 {
+		t.Fatalf("%d were sent through the closed gate", n)
+	}
+	<-wfs.releaseKernelNotifies()
+	if n := sent.Load(); n != 5 {
+		t.Fatalf("%d of 5 sent when the release says all are", n)
+	}
+}
+
+// Every flush of appended records has the kernel drop the pages of the file.
+// One notification waits per file, and none is left out that came after the
+// kernel began with the one before.
+func TestPagesOfAFileAreDroppedOnceForAllThatWait(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	kernel := newLockedKernel(t, wfs)
+	file := wfs.inodeToPath.Lookup("/f", time.Now().Unix(), false, false, 0, true)
+	waiting := func() bool { _, found := wfs.kernelNotifies.pages.Load(file); return found }
+	wfs.dropKernelFileCache(file)
+	waitUntil(t, "the kernel to begin with the first", func() bool { return !waiting() })
+	for range 5 {
+		wfs.dropKernelFileCache(file)
+	}
+	if !waiting() {
+		t.Fatal("nothing waits after the kernel began with the first")
+	}
+	kernel.serve()
+	waitUntil(t, "the kernel to drop the pages twice", func() bool { return kernel.has("pages", "pages") })
+	time.Sleep(20 * time.Millisecond)
+	if !kernel.has("pages", "pages") {
+		t.Fatal("the kernel was asked more than once for all that waited")
 	}
 }
 
