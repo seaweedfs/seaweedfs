@@ -220,8 +220,8 @@ func TestRenameOfADirectoryWhoseAnswerWasLostLeavesTheOneMadeSince(t *testing.T)
 	wantStoredInode(t, store, "/final", lostRenameInode)
 	wantStoredInode(t, store, "/tmp", otherRenameInode)
 	for name, want := range map[string]uint64{"final": lostRenameInode, "tmp": otherRenameInode} {
-		header, out := rootCaller(), &fuse.EntryOut{}
-		if code := wfs.Lookup(make(chan struct{}), &header, name, out); code != fuse.OK || out.Attr.Ino != want {
+		out := &fuse.EntryOut{}
+		if code := wfs.Lookup(make(chan struct{}), &fuse.InHeader{NodeId: 1}, name, out); code != fuse.OK || out.Attr.Ino != want {
 			t.Errorf("a lookup of %s: %v, inode %d, want %d", name, code, out.Attr.Ino, want)
 		}
 	}
