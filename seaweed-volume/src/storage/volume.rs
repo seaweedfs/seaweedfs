@@ -7777,8 +7777,10 @@ impl Volume {
     // ---- Sync / Close ----
 
     /// Syncs the index and the data; a failure of one does not keep the other
-    /// from being synced.
+    /// from being synced. It waits for a write or a commit in progress, so the
+    /// caller must not hold the store guard.
     pub fn sync_to_disk(&self) -> io::Result<()> {
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let io = self.io.read().unwrap();
         let mut result =
             if io.nm.is_none() || (io.dat_file.is_none() && io.remote_dat_file.is_none()) {
@@ -10987,6 +10989,27 @@ mod tests {
         read();
         v.sync_to_disk().unwrap();
         assert_eq!(v.get_io_error_state(), (None, 0, false));
+    }
+
+    /// A sync that succeeds before a durable write's fails must not end the
+    /// count after it.
+    #[test]
+    fn test_sync_to_disk_holds_the_sync_lock() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        std::thread::scope(|s| {
+            let io = v.io_write_for_test();
+            let sync = s.spawn(|| v.sync_to_disk());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut held = false;
+            while !held && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                held = v.data_file_sync_lock.try_lock().is_err();
+            }
+            drop(io);
+            sync.join().unwrap().unwrap();
+            assert!(held);
+        });
     }
 
     /// An .idx writer that tears its `tear_at`-th row: half of the row

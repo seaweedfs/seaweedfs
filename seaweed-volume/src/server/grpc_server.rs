@@ -1835,16 +1835,14 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
 
         // A quarantined volume is rejected before the sync does disk I/O for it.
-        {
-            let store = self.state.store.read().unwrap();
-            let Some((_, v)) = store.find_volume(vid) else {
-                return Err(Status::not_found(format!("not found volume id {}", vid)));
-            };
-            if let Some(e) = v.unavailable_error() {
-                return Err(Status::unavailable(e.to_string()));
-            }
-            let _ = v.sync_to_disk();
+        let found = self.state.store.read().unwrap().find_volume(vid);
+        let Some((_, v)) = found else {
+            return Err(Status::not_found(format!("not found volume id {}", vid)));
+        };
+        if let Some(e) = v.unavailable_error() {
+            return Err(Status::unavailable(e.to_string()));
         }
+        let _ = tokio::task::spawn_blocking(move || v.sync_to_disk()).await;
 
         let store = self.state.store.read().unwrap();
         let (_, v) = store
@@ -2675,11 +2673,9 @@ impl VolumeServer for VolumeGrpcService {
 
         if !req.is_ec_volume {
             // Sync volume to disk before copying (matching Go's v.SyncToDisk())
-            {
-                let store = self.state.store.read().unwrap();
-                if let Some((_, v)) = store.find_volume(vid) {
-                    let _ = v.sync_to_disk();
-                }
+            let found = self.state.store.read().unwrap().find_volume(vid);
+            if let Some((_, v)) = found {
+                let _ = tokio::task::spawn_blocking(move || v.sync_to_disk()).await;
             }
 
             let store = self.state.store.read().unwrap();
