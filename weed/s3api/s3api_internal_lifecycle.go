@@ -353,11 +353,12 @@ func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3
 		Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
 		ExpectedEntry: entry,
 	}}}
+	var logTsNs int64
 	var err error
 	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
 		// not "locked": the plain delete that would allow on a filer without
 		// transactions does not check the entry
-		_, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, false)
+		logTsNs, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, false)
 		return s3err.ErrNone
 	})
 	switch {
@@ -370,7 +371,7 @@ func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3
 	case err != nil:
 		return retryLater("TRANSPORT_ERROR: deleteObjectKey: " + err.Error())
 	}
-	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
+	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, LogTsNs: logTsNs})
 	return done()
 }
 
