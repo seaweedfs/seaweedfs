@@ -700,3 +700,30 @@ func TestScrubGoesOnWhileTheVolumeChanges(t *testing.T) {
 		t.Errorf("a new scrub: %d files, errors %v", count, errs)
 	}
 }
+
+// What was appended since does not complete a record that was cut short when the
+// scrub began.
+func TestScrubDoesNotReadPastTheDataItOpened(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for id := uint64(1); id <= 2; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scrub, err := v.openScrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scrub.close()
+	scrub.dataSize -= types.NeedlePaddingSize
+	_, errs := scrub.run()
+	if len(errs) != 2 || errs[0].Error() != "failed to read needle 2 on volume 1: EOF" {
+		t.Errorf("errors %v", errs)
+	}
+}

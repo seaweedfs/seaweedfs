@@ -123,6 +123,16 @@ func (s *volumeScrub) close() {
 	}
 }
 
+// datHead is a .dat that ends where it did when a scrub opened it.
+type datHead struct {
+	backend.BackendStorageFile
+	size int64
+}
+
+func (d datHead) ReadAt(p []byte, off int64) (int, error) {
+	return io.NewSectionReader(d.BackendStorageFile, 0, d.size).ReadAt(p, off)
+}
+
 func (s *volumeScrub) run() (int64, []error) {
 	// full scrubbing means also scrubbing the index
 	var count int64
@@ -131,6 +141,7 @@ func (s *volumeScrub) run() (int64, []error) {
 
 	// read and check every indexed needle
 	var totalRead int64
+	dat := datHead{s.dataBackend, s.dataSize}
 	cacheDropper := backend.NewReadCacheDropper(s.dataFile, backend.BackgroundOpScrub, false)
 	defer cacheDropper.Close()
 	err := idx.WalkIndexFile(idxFile, 0, func(id types.NeedleId, offset types.Offset, size types.Size) error {
@@ -145,7 +156,7 @@ func (s *volumeScrub) run() (int64, []error) {
 		actualSize := int64(needle.GetActualSize(physicalSize, s.version))
 
 		n := needle.Needle{}
-		readErr := n.ReadData(s.dataBackend, offset.ToActualOffset(), physicalSize, s.version)
+		readErr := n.ReadData(dat, offset.ToActualOffset(), physicalSize, s.version)
 		cacheDropper.Done(offset.ToActualOffset(), actualSize)
 		if err := readErr; err != nil {
 			errs = append(errs, fmt.Errorf("failed to read needle %d on volume %d: %v", id, s.volumeId, err))
