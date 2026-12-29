@@ -2921,7 +2921,19 @@ impl Volume {
         if self.use_sorted_index() {
             self.load_index_sorted_file(io, &idx_path)?;
         } else if use_redb {
-            self.load_index_redb(io, &idx_path)?;
+            match self.load_index_redb(io, &idx_path) {
+                // The database only repeats the .idx: without space for it, the
+                // rows are indexed in memory until the next load.
+                Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::StorageFull => {
+                    warn!(
+                        volume_id = self.id.0,
+                        error = %e,
+                        "no space for the redb index; keeping this volume's index in memory"
+                    );
+                    self.load_index_inmemory(io, &idx_path)?;
+                }
+                loaded => loaded?,
+            }
         } else {
             self.load_index_inmemory(io, &idx_path)?;
         }

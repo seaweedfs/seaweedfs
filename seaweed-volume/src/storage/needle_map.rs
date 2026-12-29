@@ -581,6 +581,16 @@ fn compact_follow_up(err: &redb::CompactionError) -> CompactFollowUp {
 /// `RedbNeedleMap::checkpoint_due`) because the .dat must be flushed first.
 const REDB_CHECKPOINT_INTERVAL: u32 = 1000;
 
+/// Keeps the kind of an I/O error, so that a load can tell a full disk.
+fn redb_error(what: &str, e: impl Into<redb::Error>) -> io::Error {
+    let e = e.into();
+    let kind = match &e {
+        redb::Error::Io(e) => e.kind(),
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("{what}: {e}"))
+}
+
 /// Disk-backed needle map using redb.
 /// Low memory usage — data lives on disk behind a small, bounded redb page
 /// cache sized by `NeedleMapKind::redb_cache_bytes`.
@@ -612,7 +622,7 @@ impl RedbNeedleMap {
     fn begin_write_no_fsync(db: &Database) -> io::Result<redb::WriteTransaction> {
         let mut txn = db
             .begin_write()
-            .map_err(|e| io::Error::other(format!("redb begin_write: {}", e)))?;
+            .map_err(|e| redb_error("redb begin_write", e))?;
         let _ = txn.set_durability(Durability::None);
         Ok(txn)
     }
@@ -700,20 +710,19 @@ impl RedbNeedleMap {
         let db = Database::builder()
             .set_cache_size(cache_bytes)
             .create(db_path)
-            .map_err(|e| io::Error::other(format!("redb create error: {}", e)))?;
+            .map_err(|e| redb_error("redb create error", e))?;
 
         // Ensure tables exist
         let txn = Self::begin_write_no_fsync(&db)?;
         {
             let _table = txn
                 .open_table(NEEDLE_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+                .map_err(|e| redb_error("redb open_table", e))?;
             let _meta = txn
                 .open_table(META_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open_table meta: {}", e)))?;
+                .map_err(|e| redb_error("redb open_table meta", e))?;
         }
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("redb commit", e))?;
 
         Ok(RedbNeedleMap {
             db: Some(db),
@@ -735,12 +744,12 @@ impl RedbNeedleMap {
         {
             let mut meta = txn
                 .open_table(META_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
+                .map_err(|e| redb_error("redb open meta", e))?;
             meta.insert(META_IDX_SIZE, idx_size)
-                .map_err(|e| io::Error::other(format!("redb insert meta: {}", e)))?;
+                .map_err(|e| redb_error("redb insert meta", e))?;
         }
         txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit meta: {}", e)))?;
+            .map_err(|e| redb_error("redb commit meta", e))?;
         Ok(())
     }
 
@@ -1090,36 +1099,28 @@ impl RedbNeedleMap {
             {
                 let mut table = txn
                     .open_table(NEEDLE_TABLE)
-                    .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+                    .map_err(|e| redb_error("redb open_table", e))?;
                 if !unlinked {
                     table
                         .retain(|_, _| false)
-                        .map_err(|e| io::Error::other(format!("redb retain: {}", e)))?;
+                        .map_err(|e| redb_error("redb retain", e))?;
                 }
 
                 let mut cursor = table
                     .upper_bound_mut(Bound::<u64>::Unbounded)
-                    .map_err(|e| {
-                        io::Error::new(io::ErrorKind::Other, format!("redb upper_bound_mut: {}", e))
-                    })?;
+                    .map_err(|e| redb_error("redb upper_bound_mut", e))?;
                 for (key, nv) in &entries {
                     let key_u64: u64 = (*key).into();
                     let packed = pack_needle_value(nv);
                     cursor
                         .insert_before(key_u64, packed.as_slice())
-                        .map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::Other,
-                                format!("redb insert_before: {}", e),
-                            )
-                        })?;
+                        .map_err(|e| redb_error("redb insert_before", e))?;
                 }
-                cursor.close().map_err(|e| {
-                    io::Error::new(io::ErrorKind::Other, format!("redb cursor close: {}", e))
-                })?;
+                cursor
+                    .close()
+                    .map_err(|e| redb_error("redb cursor close", e))?;
             }
-            txn.commit()
-                .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+            txn.commit().map_err(|e| redb_error("redb commit", e))?;
 
             nm.save_idx_size_meta(idx_size)?;
             Ok(())
@@ -1860,6 +1861,15 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn test_redb_error_keeps_a_full_disk() {
+        let full = redb::StorageError::Io(io::ErrorKind::StorageFull.into());
+        let err = redb_error("redb commit", redb::CommitError::Storage(full));
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let err = redb_error("redb open", redb::DatabaseError::DatabaseAlreadyOpen);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
 
     #[test]
     fn test_needle_map_put_get() {
