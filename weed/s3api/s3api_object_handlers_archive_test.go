@@ -546,3 +546,33 @@ func TestListInsideArchiveWithMetadata(t *testing.T) {
 		t.Errorf("metadata = %v", items)
 	}
 }
+
+func TestListInsideArchiveBelowDeletedObject(t *testing.T) {
+	s3a, f := newArchiveTestServer(t, map[string][]byte{"a.zip": makeZipArchive(t, map[string]string{"x": "1", "y": "1"})})
+	f.mu.Lock()
+	f.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true}
+	f.entries["/buckets/b/a.zip/x.versions"] = &filer_pb.Entry{Name: "x.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:          []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey:    []byte("v_v1"),
+		s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true"),
+	}}
+	f.mu.Unlock()
+	keys := func() (keys []string) {
+		t.Helper()
+		listing, err := s3a.listInsideArchive(httptest.NewRequest(http.MethodGet, "/b", nil), listObjectsRequest{bucket: "b", prefix: "a.zip/", maxKeys: 10}, ListBucketResult{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range listing.Contents {
+			keys = append(keys, c.Key)
+		}
+		return keys
+	}
+	if got := strings.Join(keys(), ","); got != "a.zip/x,a.zip/y" {
+		t.Errorf("below a delete marker: %q", got)
+	}
+	storeArchiveTestObject(f, "a.zip/z", []byte("stored"))
+	if got := keys(); len(got) != 0 {
+		t.Errorf("below a stored object: %q", got)
+	}
+}

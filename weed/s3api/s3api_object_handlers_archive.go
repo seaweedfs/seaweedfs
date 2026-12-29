@@ -443,7 +443,15 @@ func (s3a *S3ApiServer) listInsideArchive(r *http.Request, req listObjectsReques
 		return stored, err
 	}
 	// The stored listing can be empty because the marker is past its end.
-	if found, err := s3a.probeChildren(r.Context(), req.bucket, archiveKey); err != nil || found {
+	found, err = s3a.probeChildren(r.Context(), req.bucket, archiveKey)
+	if err == nil && found {
+		// What only has a delete marker left is not an object.
+		err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			found = !s3a.dirHoldsOnlyHiddenEntries(r.Context(), client, req.bucket, s3a.bucketDir(req.bucket)+"/"+archiveKey, &ListingCursor{hideDeletedPrefixes: true})
+			return nil
+		})
+	}
+	if err != nil || found {
 		return stored, err
 	}
 	archive, err := s3a.openArchive(r.Context(), archiveKey, entry)
