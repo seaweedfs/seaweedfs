@@ -155,35 +155,18 @@ pub async fn read_ec_shard_needle_or_miss(
             total_shards,
         )
     {
-        match cached_lookup_ec_shard_locations(state, vid).await {
-            Ok(fresh) => {
-                // A complete reply merges into the cache; an incomplete one
-                // (< data_shards) only puts the holders it names first.
-                match write_back_shard_locations(
-                    state,
-                    vid,
-                    fresh,
-                    snapshot.data_shards as usize,
-                    snapshot.encode_ts_ns,
-                ) {
-                    Some(merged) => shard_locations = merged,
-                    None => mark_shard_locations_stale(state, vid),
-                }
-            }
-            Err(e) => {
-                // Lookup failed — proceed with cached values. If cache
-                // is empty, the remote fetch below will fail and we
-                // surface a NotFound (matching Go's behavior when no
-                // locations are known). The mark goes back: nothing
-                // answered for it, and the map stays disproved.
-                mark_shard_locations_stale(state, vid);
-                tracing::warn!(
-                    "ec lookup failed for volume {}: {} — using cached locations ({} entries)",
-                    vid.0,
-                    e,
-                    shard_locations.len(),
-                );
-            }
+        // Lookup failed — proceed with cached values. If cache is empty, the
+        // remote fetch below will fail and we surface a NotFound (matching Go's
+        // behavior when no locations are known).
+        if let Some(merged) = lookup_ec_shard_locations(
+            state,
+            vid,
+            snapshot.data_shards as usize,
+            snapshot.encode_ts_ns,
+        )
+        .await
+        {
+            shard_locations = merged;
         }
     }
 
@@ -1306,6 +1289,77 @@ fn claim_shard_locations_refresh(
     })
 }
 
+/// Look the shards up and merge the reply into the cache: a complete one is the
+/// new map, an incomplete one (< data_shards) only puts the holders it names
+/// first. `None` leaves the cache as it was, with the stale mark back: nothing
+/// answered for it, and the map stays disproved.
+async fn lookup_ec_shard_locations(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    data_shards: usize,
+    expected_encode_ts_ns: i64,
+) -> Option<HashMap<ShardId, Vec<String>>> {
+    let merged = match cached_lookup_ec_shard_locations(state, vid).await {
+        Ok(fresh) => {
+            write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "ec lookup failed for volume {}: {} — using cached locations",
+                vid.0,
+                e
+            );
+            None
+        }
+    };
+    if merged.is_none() {
+        mark_shard_locations_stale(state, vid);
+    }
+    merged
+}
+
+/// Ask the master for the shards again after a read could not gather enough of
+/// them from the holders in `known`, and return the map if it now names another
+/// holder. Shards on the move, as while ec.balance spreads a fresh volume,
+/// outrun the window of the cached map. Reads that fail together share one
+/// lookup. Go's `relocateEcShards`.
+async fn relocate_ec_shards(
+    state: &Arc<VolumeServerState>,
+    iv: EcInterval,
+    known: &HashMap<ShardId, Vec<String>>,
+    data_shards: usize,
+) -> Option<HashMap<ShardId, Vec<String>>> {
+    let failed_at = Instant::now();
+    let relocate = {
+        let store = state.store.read().unwrap();
+        find_ec_volume_for_scrub(&store, iv.vid, iv.expected_encode_ts_ns)?
+            .shard_relocate
+            .clone()
+    };
+    let mut last_started = relocate.lock().await;
+    if last_started.is_none_or(|at| at <= failed_at) {
+        let started = Instant::now();
+        {
+            let store = state.store.read().unwrap();
+            find_ec_volume_for_scrub(&store, iv.vid, iv.expected_encode_ts_ns)?
+                .claim_shard_locations_refresh(|_| true);
+        }
+        lookup_ec_shard_locations(state, iv.vid, data_shards, iv.expected_encode_ts_ns).await;
+        *last_started = Some(started);
+    }
+    drop(last_started);
+
+    let store = state.store.read().unwrap();
+    let (now, _) = find_ec_volume_for_scrub(&store, iv.vid, iv.expected_encode_ts_ns)?
+        .shard_locations_snapshot();
+    now.iter()
+        .any(|(shard_id, holders)| {
+            let known = known.get(shard_id).map_or(&[][..], Vec::as_slice);
+            holders.iter().any(|holder| !known.contains(holder))
+        })
+        .then_some(now)
+}
+
 async fn cached_lookup_ec_shard_locations(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
@@ -1457,6 +1511,42 @@ async fn fetch_one_interval(
     map: EcShardMap<'_>,
 ) -> io::Result<(Vec<u8>, bool)> {
     let EcInterval { vid, shard_id, .. } = iv;
+    let mut result = read_or_recover_ec_shard_interval(state, iv, map).await;
+    if let Err(e) = &result
+        && let Some(locations) = relocate_ec_shards(state, iv, map.locations, map.data_shards).await
+    {
+        tracing::info!(
+            "read ec shard {}.{}: {}, trying its shards where they are now",
+            vid.0,
+            shard_id,
+            e
+        );
+        let map = EcShardMap {
+            locations: &locations,
+            ..map
+        };
+        result = read_or_recover_ec_shard_interval(state, iv, map).await;
+    }
+    if result.is_err() {
+        note_ec_reconstructed_interval(iv, &result);
+        if let Some(buf) = read_quarantined_local_interval(state, iv) {
+            tracing::info!(
+                "read ec shard {}.{} from its quarantined disk: no healthy copy answered",
+                vid.0,
+                shard_id
+            );
+            return Ok((buf, false));
+        }
+    }
+    result
+}
+
+async fn read_or_recover_ec_shard_interval(
+    state: &Arc<VolumeServerState>,
+    iv: EcInterval,
+    map: EcShardMap<'_>,
+) -> io::Result<(Vec<u8>, bool)> {
+    let EcInterval { vid, shard_id, .. } = iv;
     if map.locations.get(&shard_id).is_none_or(Vec::is_empty)
         && let Some((hints, revision)) = shard_read_hints(state, vid, shard_id)
         && ask_ec_shard_read_hints(state, iv, &hints, revision).await
@@ -1490,16 +1580,8 @@ async fn fetch_one_interval(
     // (shard_offset, size). Mirrors `recoverOneRemoteEcShardInterval`.
     let result =
         recover_one_remote_ec_shard_interval(state, iv, map, &HashSet::from([iv.shard_id])).await;
-    note_ec_reconstructed_interval(iv, &result);
-    if result.is_err()
-        && let Some(buf) = read_quarantined_local_interval(state, iv)
-    {
-        tracing::info!(
-            "read ec shard {}.{} from its quarantined disk: no healthy copy answered",
-            vid.0,
-            shard_id
-        );
-        return Ok((buf, false));
+    if result.is_ok() {
+        note_ec_reconstructed_interval(iv, &result);
     }
     result
 }

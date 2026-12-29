@@ -18135,6 +18135,46 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The cached map names holders every shard has left, too few to rebuild
+    /// anything from: the read asks the master where they are now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_read_follows_shards_that_moved() {
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let want = needle_status(&service, 11).await.unwrap();
+        generate_and_mount_ec_1(&service, vec![1]).await;
+        let (peer_addr, _peer_tmp, _shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, (0..14).collect(), false).await;
+        {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+            let left = || vec!["127.0.0.1:255.1".to_string()];
+            store
+                .find_ec_volume(VolumeId(1))
+                .unwrap()
+                .merge_shard_locations((0u8..14).map(|sid| (sid, left())).collect());
+        }
+        needle_status(&service, 11)
+            .await
+            .expect_err("no master to ask, and no holder answers");
+
+        let port: u32 = peer_addr.rsplit('.').next().unwrap().parse().unwrap();
+        let holders = (0..14).map(|shard_id| EcShardIdLocation {
+            shard_id,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+        let got = needle_status(&service, 11)
+            .await
+            .expect("the shards are on a reachable peer");
+        assert_eq!(got, want);
+    }
+
     /// Needle meta answers carry the crc in Go's form, so callers comparing a
     /// needle across Go and Rust servers see the same value.
     #[tokio::test]
