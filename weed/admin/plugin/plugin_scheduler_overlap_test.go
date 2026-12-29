@@ -320,3 +320,46 @@ func TestJobsThatRunAgainAreNotRepeated(t *testing.T) {
 		})
 	}
 }
+
+// A dispatch that gives up a queued job will not run it, so its work can be proposed again
+// while another job of the dispatch still runs.
+func TestWorkOfAGivenUpJobIsProposedAgain(t *testing.T) {
+	const jobType = "erasure_coding"
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	registerECWorkers(t, p, map[string]string{"worker-a": "10.0.0.1:9334", "worker-b": "10.0.0.2:9334"})
+	p.registry.UpdateHeartbeat("worker-a", &plugin_pb.WorkerHeartbeat{WorkerId: "worker-a", ExecutionSlotsTotal: 2})
+	p.registry.UpdateHeartbeat("worker-b", &plugin_pb.WorkerHeartbeat{
+		WorkerId: "worker-b", ExecutionSlotsUsed: 1, ExecutionSlotsTotal: 1,
+		RunningWork: []*plugin_pb.RunningWork{{WorkId: "vac-1", Kind: plugin_pb.WorkKind_WORK_KIND_EXECUTION, JobType: "vacuum"}},
+	})
+	session := &streamSession{workerID: "worker-a", outgoing: make(chan *plugin_pb.AdminToWorkerMessage, 4), done: make(chan struct{})}
+	p.putSession(session)
+
+	proposals := []*plugin_pb.JobProposal{
+		{ProposalId: "runs", JobType: jobType, DedupeKey: "runs", Parameters: replicaJob("runs", "10.0.0.1:8080").Parameters},
+		{ProposalId: "given-up", JobType: jobType, DedupeKey: "given-up", Parameters: replicaJob("given-up", "10.0.0.2:8080").Parameters},
+	}
+	policy := overlapPolicy
+	policy.ExecutionConcurrency, policy.PerWorkerConcurrency = 2, 2
+	policy.LocalQueuePin, policy.OrphanRehomeGrace, policy.ExecutionTimeout = 5, 20*time.Millisecond, time.Hour
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.dispatchScheduledProposals(context.Background(), jobType, proposals, &plugin_pb.ClusterContext{}, policy)
+	}()
+	require.Eventually(t, func() bool {
+		return len(p.ListTrackedJobs(jobType, StateCanceled, 0)) == 1
+	}, 10*time.Second, time.Millisecond, "the job was not given up")
+
+	left, _ := p.FilterProposalsWithActiveJobs(jobType, proposals)
+	require.Len(t, left, 1)
+	require.Equal(t, "given-up", left[0].DedupeKey)
+
+	request := <-session.outgoing
+	p.handleWorkerMessage(session, &plugin_pb.WorkerToAdminMessage{Body: &plugin_pb.WorkerToAdminMessage_JobCompleted{
+		JobCompleted: &plugin_pb.JobCompleted{RequestId: request.RequestId, JobId: request.GetExecuteJobRequest().Job.JobId, JobType: jobType, Success: true},
+	}})
+	await(t, "the dispatch", done)
+}

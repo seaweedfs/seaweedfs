@@ -1126,6 +1126,7 @@ func (r *Plugin) markJobCanceled(job *plugin_pb.JobSpec, reason string) {
 	}
 
 	r.jobsMu.Lock()
+	delete(r.dispatchingJobs, job.JobId)
 	tracked := r.jobs[job.JobId]
 	if tracked == nil {
 		tracked = &TrackedJob{
