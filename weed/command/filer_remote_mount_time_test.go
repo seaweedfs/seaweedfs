@@ -121,15 +121,44 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 			option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
 			process, err := option.makeBucketedEventProcessor(nil)
 			require.NoError(t, err)
+			old := content
 			for _, table := range tables {
-				entry := &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: table.content}
-				require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: table.time,
-					EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: filer.DirectoryEtcRemote}}))
+				require.NoError(t, process(tableChange(old, table.content, table.time)))
+				old = table.content
 				_, mounted := option.mappings.Mappings[bucket]
 				require.Equal(t, table.mounted, mounted, "at %d", table.time)
 			}
 		})
 	}
+
+	// A replay that starts past the mount sees the unmount first, and the
+	// events of the purge after it are later than the mount.
+	t.Run("unmounted before the replay saw the mount", func(t *testing.T) {
+		remote := &historyRemote{recordingRemote: &recordingRemote{}}
+		option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}},
+			remoteConfs: map[string]*remote_pb.RemoteConf{"cloud": {Name: "cloud", Type: "unmounttest"}}}
+		remote_storage.RemoteStorageClientMakers["unmounttest"] = remote
+		t.Cleanup(func() {
+			delete(remote_storage.RemoteStorageClientMakers, "unmounttest")
+			remote_storage.ResetRemoteStorageClients()
+		})
+		process, err := option.makeBucketedEventProcessor(nil)
+		require.NoError(t, err)
+		require.NoError(t, process(tableChange(withBucket, content, 99)))
+		require.NotContains(t, option.mappings.Mappings, bucket)
+		require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 101,
+			EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{}}}}))
+		require.Empty(t, remote.gone)
+	})
+}
+
+// tableChange is the event of the mount table changing from old to new.
+func tableChange(old, new []byte, tsNs int64) *filer_pb.SubscribeMetadataResponse {
+	return &filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+		OldEntry:      &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: old},
+		NewEntry:      &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: new},
+		NewParentPath: filer.DirectoryEtcRemote,
+	}}
 }
 
 // A folder below the mounted one was mounted with it.

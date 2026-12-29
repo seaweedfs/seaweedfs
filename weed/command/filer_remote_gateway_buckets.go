@@ -200,10 +200,16 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if newMappings.PrimaryBucketStorageName == "" {
 					newMappings.PrimaryBucketStorageName = option.mappings.PrimaryBucketStorageName
 				}
+				// An unreadable old table is logged, and tells nothing.
+				replaced, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
 				for bucket, mount := range later {
-					if now, found := newMappings.Mappings[bucket]; found && now.MountedAtNs == mount.MountedAtNs || !beforeMount(resp, mount) {
+					// A table that had the mount or has it is where the replay
+					// comes to it, so a table without it from then on has it
+					// unmounted.
+					had, has := replaced.Mappings[bucket], newMappings.Mappings[bucket]
+					if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() == mount.MountedAtNs || !beforeMount(resp, mount) {
 						delete(later, bucket)
-					} else if !found {
+					} else if has == nil {
 						newMappings.Mappings[bucket] = mount
 					}
 				}
