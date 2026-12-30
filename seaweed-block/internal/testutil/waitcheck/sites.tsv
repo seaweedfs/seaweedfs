@@ -38,11 +38,10 @@ cmd/blockvolume/exit_projection_test.go	TestHolderExitArbitrationDoesNotReadHeld
 cmd/blockvolume/fence_heal_integration_test.go	fencingRoundHeal	sleep	1
 cmd/blockvolume/fence_heal_integration_test.go	waitPeersHealthy	sleep	1
 cmd/blockvolume/fence_heal_integration_test.go	waitRejoinConverged	sleep	1
-cmd/blockvolume/g5_4_l2_replication_test.go	pickAddr	addr0	1
 cmd/blockvolume/g5_4_l2_replication_test.go	pollMasterStatus	sleep	1
 cmd/blockvolume/g5_4_l2_replication_test.go	pollStatus	sleep	2
 cmd/blockvolume/g5_4_l2_replication_test.go	startG54Master	addr0	1
-cmd/blockvolume/g8_l2_failover_test.go	startG8Master	addr0	1
+cmd/blockvolume/g8_l2_failover_test.go	runG8Master	addr0	1
 cmd/blockvolume/g9b_l2_join_lifecycle_test.go	TestG9B_L2GenesisObservationRequiresAssignmentBeforeISCSIReady	sleep	1
 cmd/blockvolume/g9g_l2_product_loop_test.go	startG9GMaster	addr0	1
 cmd/blockvolume/handoff_layout_identity_cache_test.go	TestHandoffLayoutIdentityCacheStartsEmpty	addr0	1
