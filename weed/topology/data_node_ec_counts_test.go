@@ -1,8 +1,10 @@
 package topology
 
 import (
+	"maps"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
@@ -238,4 +240,65 @@ func TestEcCountRefreshDoesNotRaceReaders(t *testing.T) {
 	} else if record.ShardsInfo.Count() != len(shards) {
 		t.Errorf("final shard count = %d, want %d", record.ShardsInfo.Count(), len(shards))
 	}
+}
+
+func TestCountEcVolumeHealth(t *testing.T) {
+	topo, dn1 := newEcCountsTestNode(t)
+	dn2 := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").GetOrCreateDataNode("127.0.0.2", 34534, 0, "127.0.0.2", "", map[string]uint32{"": 100})
+	shards := func(from, to int) (ids []erasure_coding.ShardId) {
+		for id := from; id < to; id++ {
+			ids = append(ids, erasure_coding.ShardId(id))
+		}
+		return ids
+	}
+	assertHealth := func(when string, want map[string]EcVolumeHealth) {
+		t.Helper()
+		if got := topo.CountEcVolumeHealth(); !maps.Equal(got, want) {
+			t.Errorf("%s: health = %+v, want %+v", when, got, want)
+		}
+	}
+	data, total := erasure_coding.DataShardsCount, erasure_coding.TotalShardsCount
+	assertHealth("no EC volumes", map[string]EcVolumeHealth{})
+
+	topo.SyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{
+		buildEcShardMessage(1, "a", "", 0, shards(0, data)),
+		buildEcShardMessage(2, "a", "", 0, shards(0, total-1)),
+		buildEcShardMessage(3, "a", "", 0, shards(0, data)),
+		buildEcShardMessage(4, "a", "", 0, shards(0, data-1)),
+		buildEcShardMessage(5, "b", "", 0, shards(0, total)),
+	}, dn1)
+	// volume 1 is spread over both nodes, 4 has shard 0 twice
+	topo.SyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{
+		buildEcShardMessage(1, "a", "", 0, shards(data, total)),
+		buildEcShardMessage(4, "a", "", 0, shards(0, 1)),
+	}, dn2)
+	assertHealth("both nodes up", map[string]EcVolumeHealth{
+		"a": {Healthy: 1, Degraded: 2, Insufficient: 1},
+		"b": {Healthy: 1},
+	})
+
+	topo.UnRegisterDataNode(dn2)
+	assertHealth("second node gone", map[string]EcVolumeHealth{
+		"a": {Degraded: 3, Insufficient: 1},
+		"b": {Healthy: 1},
+	})
+
+	// volumes without any holder left stay counted
+	topo.UnRegisterDataNode(dn1)
+	assertHealth("both nodes gone", map[string]EcVolumeHealth{
+		"a": {Insufficient: 4},
+		"b": {Insufficient: 1},
+	})
+
+	topo.DeleteEcCollection("b")
+	assertHealth("collection b deleted", map[string]EcVolumeHealth{"a": {Insufficient: 4}})
+
+	// what was lost before a leader change may be deleted by now
+	topo.SetLastLeaderChangeTime(time.Now())
+	assertHealth("leader changed", map[string]EcVolumeHealth{})
+	dn1 = topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").GetOrCreateDataNode("127.0.0.1", 34534, 0, "127.0.0.1", "", map[string]uint32{"": 100})
+	topo.SyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{
+		buildEcShardMessage(2, "a", "", 0, shards(0, total-1)),
+	}, dn1)
+	assertHealth("first node back", map[string]EcVolumeHealth{"a": {Degraded: 1}})
 }

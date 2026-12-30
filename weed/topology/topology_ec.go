@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"time"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -12,6 +14,8 @@ type EcShardLocations struct {
 	Collection string
 	// Use MaxShardCount (32) to support custom EC ratios
 	Locations [erasure_coding.MaxShardCount][]*DataNode
+	// when the last holder went away without reporting its shards deleted
+	lostAt time.Time
 }
 
 func (t *Topology) SyncDataNodeEcShards(shardInfos []*master_pb.VolumeEcShardInformationMessage, dn *DataNode) (newShards, deletedShards []*erasure_coding.EcVolumeInfo) {
@@ -175,9 +179,12 @@ func (t *Topology) unregisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *Dat
 		}
 		locations.DeleteShard(shardId, dn)
 	}
-	gone := reportedDeleted && !locations.hasShards()
+	empty := !locations.hasShards()
+	gone := reportedDeleted && empty
 	if gone {
 		delete(t.ecShardMap, ecvi.VolumeId)
+	} else if empty {
+		locations.lostAt = time.Now()
 	}
 	t.ecShardMapLock.Unlock()
 
@@ -233,6 +240,59 @@ func (t *Topology) LookupEcShards(vid needle.VolumeId) (locations *EcShardLocati
 	locations, found = t.ecShardMap[vid]
 
 	return
+}
+
+// EcVolumeHealth counts EC volumes by how many of their shards are on
+// connected volume servers.
+type EcVolumeHealth struct {
+	Healthy      int // every shard
+	Degraded     int // some are missing, enough are left to read and rebuild
+	Insufficient int // fewer than the data shards
+}
+
+// CountEcVolumeHealth counts the EC volumes of each collection by health. A
+// volume whose holders all went away counts as insufficient until the leader
+// changes: the shards may have been deleted under another leader since.
+func (t *Topology) CountEcVolumeHealth() map[string]EcVolumeHealth {
+	leaderChange := t.GetLastLeaderChangeTime()
+	t.ecShardMapLock.RLock()
+	defer t.ecShardMapLock.RUnlock()
+	ret := make(map[string]EcVolumeHealth)
+	for _, locations := range t.ecShardMap {
+		present := locations.presentShards()
+		if present == 0 && !locations.lostAt.After(leaderChange) {
+			continue
+		}
+		health := ret[locations.Collection]
+		dataShards, totalShards := locations.shardCounts()
+		switch {
+		case present >= totalShards:
+			health.Healthy++
+		case present >= dataShards:
+			health.Degraded++
+		default:
+			health.Insufficient++
+		}
+		ret[locations.Collection] = health
+	}
+	return ret
+}
+
+// shardCounts returns how many data shards and how many shards in all the
+// volume was encoded to. It is a per-volume accessor, like
+// EcVolumeInfo.DataShardsOrDefault, although the layout is always 10+4 here.
+func (loc *EcShardLocations) shardCounts() (data, total int) {
+	return erasure_coding.DataShardsCount, erasure_coding.TotalShardsCount
+}
+
+// presentShards counts the shards some node holds, each once.
+func (loc *EcShardLocations) presentShards() (count int) {
+	for _, nodes := range loc.Locations {
+		if len(nodes) > 0 {
+			count++
+		}
+	}
+	return count
 }
 
 // ecVolumeCounts accumulates one EC volume's data size and needle counts while

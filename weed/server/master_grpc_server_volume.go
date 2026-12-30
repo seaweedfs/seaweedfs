@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 
 	"github.com/seaweedfs/seaweedfs/weed/topology"
@@ -103,11 +105,27 @@ func (s writableDiskSeries) retain(layouts []*topology.VolumeLayoutCollection) {
 	}
 }
 
+// updateEcVolumeGauge exports current and drops the series of the collections
+// in previous that have no EC volume left.
+func updateEcVolumeGauge(previous, current map[string]topology.EcVolumeHealth) {
+	for collection, health := range current {
+		stats.MasterEcVolumes.WithLabelValues(collection, "healthy").Set(float64(health.Healthy))
+		stats.MasterEcVolumes.WithLabelValues(collection, "degraded").Set(float64(health.Degraded))
+		stats.MasterEcVolumes.WithLabelValues(collection, "insufficient").Set(float64(health.Insufficient))
+	}
+	for collection := range previous {
+		if _, found := current[collection]; !found {
+			stats.MasterEcVolumes.DeletePartialMatch(prometheus.Labels{"collection": collection})
+		}
+	}
+}
+
 func resetLeaderLayoutGauges(diskSeries writableDiskSeries) {
 	stats.MasterVolumeLayoutWritable.Reset()
 	stats.MasterVolumeLayoutCrowded.Reset()
 	stats.MasterUnderReplicatedVolumes.Reset()
 	stats.MasterWritableVolumesPerDisk.Reset()
+	stats.MasterEcVolumes.Reset()
 	clear(diskSeries)
 }
 
@@ -115,6 +133,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 	go func() {
 		ctx := context.Background()
 		diskSeries := make(writableDiskSeries)
+		var ecVolumes map[string]topology.EcVolumeHealth
 		firstRun := true
 		for {
 			if firstRun {
@@ -125,6 +144,12 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			if !ms.Topo.IsLeader() {
 				resetLeaderLayoutGauges(diskSeries)
 				continue
+			}
+			// a new leader does not know all shards yet
+			if !ms.Topo.InWarmupWindow() {
+				current := ms.Topo.CountEcVolumeHealth()
+				updateEcVolumeGauge(ecVolumes, current)
+				ecVolumes = current
 			}
 			dcs := ms.Topo.ListDCAndRacks()
 			layouts := ms.Topo.ListVolumeLayoutCollections()
