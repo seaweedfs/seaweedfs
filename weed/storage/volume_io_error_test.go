@@ -3,12 +3,14 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
@@ -68,6 +70,18 @@ func TestCheckReadWriteErrorNonEIOResetsStreak(t *testing.T) {
 	v.checkReadWriteError(fmt.Errorf("eio: %w", syscall.EIO))
 	if _, count, _ := v.getIoErrorState(); count != 1 {
 		t.Fatalf("EIO after non-EIO did not restart streak: count=%d, want 1", count)
+	}
+}
+
+// A read that is refused because the disk hangs says nothing about the errors of
+// those that it did answer.
+func TestCheckReadWriteErrorRefusedReadKeepsStreak(t *testing.T) {
+	v := &Volume{}
+	v.checkReadWriteError(syscall.EIO)
+	v.checkReadWriteError(fmt.Errorf("read: %w", backend.ErrDiskHangs))
+	v.checkReadWriteError(syscall.EIO)
+	if _, count, _ := v.getIoErrorState(); count != 2 {
+		t.Fatalf("count = %d, want 2", count)
 	}
 }
 
@@ -207,4 +221,88 @@ func TestIoErrorStateIsRaceFree(t *testing.T) {
 		close(stop)
 	}()
 	wg.Wait()
+}
+
+// eioSyncFile takes writes, as the page cache does for a failing disk, and
+// fails to sync them.
+type eioSyncFile struct{ backend.BackendStorageFile }
+
+func (f eioSyncFile) Sync() error {
+	return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EIO}
+}
+
+// The appends before the syncs succeed, and so do reads. Neither may hide the
+// failed syncs of durable writes and deletes, or the volume is never quarantined.
+func TestFailedSyncsAddUp(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	stored := []*needle.Needle{newRandomNeedle(1), newRandomNeedle(2), newRandomNeedle(3)}
+	for _, n := range stored {
+		if _, _, _, err := v.writeNeedle2(n, true, true, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	healthy := v.DataBackend
+	v.DataBackend = eioSyncFile{healthy}
+	for i, op := range []struct {
+		name string
+		run  func() error
+	}{
+		{"write in a batch", func() error {
+			_, _, _, err := v.writeNeedle2(newRandomNeedle(11), true, true, false)
+			return err
+		}},
+		{"write on its own", func() error {
+			_, _, _, err := v.writeNeedle2(newRandomNeedle(12), true, true, true)
+			return err
+		}},
+		{"delete in a batch", func() error {
+			_, err := v.deleteNeedle2(&needle.Needle{Id: stored[0].Id, Cookie: stored[0].Cookie}, true)
+			return err
+		}},
+		{"delete on its own", func() error {
+			_, err := v.syncDelete(&needle.Needle{Id: stored[1].Id, Cookie: stored[1].Cookie}, true)
+			return err
+		}},
+	} {
+		if err := op.run(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("%s: %v, want EIO", op.name, err)
+		}
+		if _, err := v.readNeedle(&needle.Needle{Id: stored[2].Id, Cookie: stored[2].Cookie}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if ioErr, count, _ := v.getIoErrorState(); count != int32(i+1) || !errors.Is(ioErr, syscall.EIO) {
+			t.Fatalf("%s: %d errors counted after %d failed syncs, the last one %v", op.name, count, i+1, ioErr)
+		}
+	}
+
+	v.checkSyncError(syscall.ENOSPC)
+	if _, count, _ := v.getIoErrorState(); count != 4 {
+		t.Fatalf("%d errors counted after a sync that failed for another reason", count)
+	}
+
+	v.DataBackend = healthy
+	for name, sync := range map[string]func() error{
+		"durable write": func() error {
+			_, _, _, err := v.writeNeedle2(newRandomNeedle(20), true, true, false)
+			return err
+		},
+		"sync of the volume": v.SyncToDisk,
+	} {
+		v.checkSyncError(syscall.EIO)
+		if _, err := v.readNeedle(&needle.Needle{Id: stored[2].Id, Cookie: stored[2].Cookie}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sync(); err != nil {
+			t.Fatal(err)
+		}
+		if ioErr, count, _ := v.getIoErrorState(); count != 0 || ioErr != nil {
+			t.Fatalf("%d errors counted after a %s that succeeded, the last one %v", count, name, ioErr)
+		}
+	}
 }

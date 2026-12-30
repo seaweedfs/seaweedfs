@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use crate::storage::types::*;
 use crate::storage::volume_open::open_volume_file;
@@ -84,7 +85,7 @@ pub struct EcVolumeShard {
     pub collection: String,
     pub dir: String,
     pub disk_type: DiskType,
-    ecd_file: Option<File>,
+    ecd_file: Option<Arc<File>>,
     ecd_file_size: i64,
     ecd_file_id: Option<(u64, u64)>,
 }
@@ -117,7 +118,7 @@ impl EcVolumeShard {
         let file = open_volume_file(OpenOptions::new().read(true), &path)?;
         self.ecd_file_size = file.metadata()?.len() as i64;
         self.ecd_file_id = file_id(&file).ok();
-        self.ecd_file = Some(file);
+        self.ecd_file = Some(Arc::new(file));
         Ok(())
     }
 
@@ -132,7 +133,7 @@ impl EcVolumeShard {
                 .truncate(true),
             &path,
         )?;
-        self.ecd_file = Some(file);
+        self.ecd_file = Some(Arc::new(file));
         self.ecd_file_size = 0;
         self.ecd_file_id = None;
         Ok(())
@@ -150,9 +151,8 @@ impl EcVolumeShard {
 
     /// Write data to the shard file (appends).
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        let file = self
-            .ecd_file
-            .as_mut()
+        let mut file = self
+            .file()
             .ok_or_else(|| io::Error::other("shard file not open"))?;
         file.write_all(data)?;
         self.ecd_file_size += data.len() as i64;
@@ -183,7 +183,13 @@ impl EcVolumeShard {
     /// kernel file offset, which is why every read through it must be
     /// positional (`read_at`), never seek-based.
     pub(crate) fn file(&self) -> Option<&File> {
-        self.ecd_file.as_ref()
+        self.ecd_file.as_deref()
+    }
+
+    /// The mounted handle itself, for a read that runs without the store lock. It
+    /// stays open until the read is over.
+    pub(crate) fn shared_file(&self) -> Option<Arc<File>> {
+        self.ecd_file.clone()
     }
 
     pub fn try_clone_file(&self) -> io::Result<File> {

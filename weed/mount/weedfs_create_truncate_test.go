@@ -156,6 +156,32 @@ func TestTruncatingCreateGoesOverAFileMadeSince(t *testing.T) {
 	}
 }
 
+// An open that wrote nothing has no content to store last: it leaves what the
+// other client wrote.
+func TestTruncatingCreateWithoutContentKeepsAPeersContent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		peer *filer_pb.Entry
+		ok   bool
+	}{
+		{"chunks", peerFile(nil), false},
+		{"inline content", peerFile(func(e *filer_pb.Entry) { e.Chunks, e.Content, e.Attributes.FileSize = nil, []byte("peer"), 4 }), false},
+		{"nothing", peerFile(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 }), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, _ := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 })
+			fake.put(tc.peer)
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); (code == fuse.OK) != tc.ok {
+				t.Fatalf("flush = %v, want OK: %v", code, tc.ok)
+			}
+			if got := fake.stored(); !tc.ok && !proto.Equal(got, tc.peer) {
+				t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
+			}
+		})
+	}
+}
+
 // The other client may have renamed its file away, or changed it once more, by
 // the time this one looks or sends again.
 func TestTruncatingCreateWhileTheNameChanges(t *testing.T) {
@@ -236,20 +262,33 @@ func TestTruncatingCreateOverAFileWhoseAnswerWasLost(t *testing.T) {
 // With the answer of a send lost, the file may be that send with a write of
 // another client since, which was acknowledged. The create does not go over it.
 func TestTruncatingCreateWhoseAnswerWasLostKeepsAPeersChange(t *testing.T) {
-	wfs, fh, fake, _ := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
-	fake.lose.Store(1)
-	var peers *filer_pb.Entry
-	fake.afterLost = func(s *lostCreateFiler) {
-		peers = s.stored()
-		peers.Chunks = append(peers.Chunks, lostCreateChunk(2))
-		peers.Attributes.FileSize = 200
-		s.put(peers)
-	}
-	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
-		t.Fatal("flush = OK over a peer's acknowledged write")
-	}
-	if got := fake.stored(); !proto.Equal(got, peers) {
-		t.Fatalf("stored %v, want the peer's %v", got, peers)
+	for _, tc := range []struct {
+		name   string
+		change func(*filer_pb.Entry)
+	}{
+		{"a write", func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, lostCreateChunk(2))
+			e.Attributes.FileSize = 200
+		}},
+		{"the name of its owner", func(e *filer_pb.Entry) { e.Attributes.UserName = "a" }},
+		{"the names of its groups", func(e *filer_pb.Entry) { e.Attributes.GroupName = []string{"b"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, _ := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC)
+			fake.lose.Store(1)
+			var peers *filer_pb.Entry
+			fake.afterLost = func(s *lostCreateFiler) {
+				peers = s.stored()
+				tc.change(peers)
+				s.put(peers)
+			}
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+				t.Fatal("flush = OK over a peer's acknowledged change")
+			}
+			if got := fake.stored(); !proto.Equal(got, peers) {
+				t.Fatalf("stored %v, want the peer's %v", got, peers)
+			}
+		})
 	}
 }
 

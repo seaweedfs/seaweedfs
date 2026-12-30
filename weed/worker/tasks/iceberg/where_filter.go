@@ -236,6 +236,99 @@ func specByID(meta table.Metadata) map[int]iceberg.PartitionSpec {
 	return result
 }
 
+// manifestSchema is the schema the table's manifests are read and written
+// with: the current one, plus every column an older partition spec was built on
+// that the table has dropped since. A partition field takes its type from its
+// source column. Without the column the type is unknown: a manifest written
+// that way holds null for the partition of every file, and partitions compared
+// that way are all equal. Either way deletes stop matching the data files they
+// were written for.
+func manifestSchema(meta table.Metadata) *iceberg.Schema {
+	current := meta.CurrentSchema()
+	fields := append([]iceberg.NestedField{}, current.Fields()...)
+	added := make(map[int]bool)
+	for _, spec := range meta.PartitionSpecs() {
+		for _, field := range spec.Fields() {
+			for _, id := range field.SourceIDs {
+				if _, ok := current.FindFieldByID(id); ok || added[id] {
+					continue
+				}
+				// the newest schema that had it
+				var dropped iceberg.NestedField
+				from := -1
+				for _, schema := range meta.Schemas() {
+					if f, ok := schema.FindFieldByID(id); ok && schema.ID > from {
+						dropped, from = f, schema.ID
+					}
+				}
+				if from < 0 {
+					continue // checkSpecSources refuses the spec
+				}
+				added[id] = true
+				// Another column may have taken its name since.
+				fields = append(fields, iceberg.NestedField{ID: id, Name: fmt.Sprintf("dropped-%d-%s", id, dropped.Name), Type: dropped.Type})
+			}
+		}
+	}
+	if len(added) == 0 {
+		return current
+	}
+	return iceberg.NewSchemaWithIdentifiers(current.ID, current.IdentifierFieldIDs, fields...)
+}
+
+// checkSpecSources refuses a spec with a source column that no schema of the
+// table has any more: its partition values cannot be typed, so its manifests
+// cannot be written again.
+func checkSpecSources(spec iceberg.PartitionSpec, schema *iceberg.Schema) error {
+	fields := spec.PartitionType(schema).FieldList
+	for i := 0; i < spec.NumFields(); i++ {
+		field := spec.Field(i)
+		if _, void := field.Transform.(iceberg.VoidTransform); void {
+			continue
+		}
+		// A bucket, year, month, day or hour has its own type, whatever the source.
+		if _, unknown := fields[i].Type.(iceberg.UnknownType); unknown {
+			return fmt.Errorf("partition field %q of spec %d: its source column %v is in no schema of the table", field.Name, spec.ID(), field.SourceIDs)
+		}
+	}
+	return nil
+}
+
+// checkManifestSpecs is checkSpecSources for the spec of each manifest.
+func checkManifestSpecs(manifests []iceberg.ManifestFile, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) error {
+	for _, mf := range manifests {
+		if spec, ok := specs[int(mf.PartitionSpecID())]; ok {
+			if err := checkSpecSources(spec, schema); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// writableManifests leaves out the manifests checkSpecSources refuses.
+func writableManifests(manifests []iceberg.ManifestFile, meta table.Metadata) []iceberg.ManifestFile {
+	specs, schema := specByID(meta), manifestSchema(meta)
+	out := make([]iceberg.ManifestFile, 0, len(manifests))
+	for _, mf := range manifests {
+		if spec, ok := specs[int(mf.PartitionSpecID())]; !ok || checkSpecSources(spec, schema) == nil {
+			out = append(out, mf)
+		}
+	}
+	return out
+}
+
+// deleteManifestsOf is the manifests that list delete files.
+func deleteManifestsOf(manifests []iceberg.ManifestFile) []iceberg.ManifestFile {
+	var out []iceberg.ManifestFile
+	for _, mf := range manifests {
+		if mf.ManifestContent() == iceberg.ManifestContentDeletes {
+			out = append(out, mf)
+		}
+	}
+	return out
+}
+
 func (p *partitionPredicate) Matches(spec iceberg.PartitionSpec, partition map[int]any) (bool, error) {
 	if p == nil {
 		return true, nil

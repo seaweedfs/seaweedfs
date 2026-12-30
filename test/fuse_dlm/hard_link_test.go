@@ -53,8 +53,12 @@ func TestTwoMountsLinkOneFile(t *testing.T) {
 		require.Eventually(t, func() bool { return linksOf(path(1, "file")) == 1 }, 15*time.Second, 50*time.Millisecond)
 
 		atOnce(func(m, i int) error { return os.Link(path(m, "file"), path(m, fmt.Sprintf("from%d-%d", m, i))) })
+		names := []string{"file", "from0-0", "from1-9"}
+		if f%2 == 1 {
+			names = names[:2] // mount0 has not looked up the name that stays
+		}
 		for m := range c.mountPoints {
-			for _, name := range []string{"file", "from0-0", "from1-9"} {
+			for _, name := range names {
 				require.Eventually(t, func() bool { return linksOf(path(m, name)) == 1+2*each }, 15*time.Second, 50*time.Millisecond,
 					"mount%d shows %d links of %s", m, linksOf(path(m, name)), name)
 			}

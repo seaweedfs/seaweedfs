@@ -84,7 +84,7 @@ func putIDNameParquet(t *testing.T, fs *fakeFilerServer, dir, name string, rows 
 // and spec, one snapshot per commit, and registers the table. A delete whose
 // SpecID the table does not list is written under a spec of that ID with the
 // same field, as a manifest of a spec later lost from the metadata.
-func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePassFile, sortOrder table.SortOrder) table.Metadata {
+func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePassFile, sortOrder table.SortOrder, since ...*iceberg.Schema) table.Metadata {
 	t.Helper()
 	setup := wholePassSetup
 	schema := newTestSchema()
@@ -241,6 +241,14 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 	if err := builder.SetSnapshotRef(table.MainBranch, wholePassSnapshotID(head), table.BranchRef); err != nil {
 		t.Fatalf("set ref: %v", err)
 	}
+	for _, s := range since { // the schema changed after the files were written
+		if err := builder.AddSchema(s); err != nil {
+			t.Fatalf("add schema: %v", err)
+		}
+		if err := builder.SetCurrentSchemaID(-1); err != nil {
+			t.Fatalf("set schema: %v", err)
+		}
+	}
 	if meta, err = builder.Build(); err != nil {
 		t.Fatalf("build metadata: %v", err)
 	}
@@ -278,7 +286,7 @@ func readWholePassTable(t *testing.T, client filer_pb.SeaweedFilerClient) wholeP
 	}
 	meta := state.Metadata
 	specs := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := newTestSchema() // the one the files were written with
 	manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, state.DataPath, meta)
 	if err != nil {
 		t.Fatalf("loadCurrentManifests: %v", err)
@@ -492,6 +500,173 @@ func TestAWholeCompactionPassKeepsTheLiveRowsOfAPartitionedUpsertTable(t *testin
 				t.Errorf("after the pass: %d live data files, deletes %v; want 5, eg.parquet among them", after.liveData, after.liveEqDel)
 			}
 		})
+	}
+}
+
+// The same table once the column it was partitioned by is dropped. Every
+// partition of that column must stay itself: a delete reaches only its own
+// partition's rows, and the files keep the partition their deletes are matched
+// by when their manifest is written again.
+func TestMaintenanceAfterThePartitionColumnWasDroppedKeepsTheLiveRows(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	h, ctx := NewHandler(nil), context.Background()
+	setup := wholePassSetup
+	for name, run := range map[string]func(client filer_pb.SeaweedFilerClient) (string, error){
+		"compact": func(client filer_pb.SeaweedFilerClient) (string, error) {
+			result, _, err := h.compactDataFiles(ctx, client, setup.BucketName, setup.tablePath(), wholePassConfig("binpack"), nil)
+			return result, err
+		},
+		"rewrite_manifests": func(client filer_pb.SeaweedFilerClient) (string, error) {
+			result, _, err := h.rewriteManifests(ctx, client, setup.BucketName, setup.tablePath(), Config{MinManifestsToRewrite: 2, MaxCommitRetries: 3})
+			return result, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			// without the deletes by name, the dropped column
+			files := slices.DeleteFunc(wholePassFiles(), func(f wholePassFile) bool { return slices.Contains(f.EqFields, 2) })
+			want := slices.Insert(slices.Clone(wholePassWant), 3, idNameRow{5, "zz"})
+			populateWholePassTable(t, fs, files, table.UnsortedSortOrder,
+				iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}))
+			before := readWholePassTable(t, client)
+			if !slices.Equal(before.rows, want) {
+				t.Fatalf("precondition: the table reads %v, want %v", before.rows, want)
+			}
+			result, err := run(client)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			after := readWholePassTable(t, client)
+			if after.snapshotID == before.snapshotID {
+				t.Fatalf("%s: %q, no new snapshot was committed", name, result)
+			}
+			if !slices.Equal(after.rows, want) {
+				t.Errorf("the table reads %v after %s, want %v (as before it)", after.rows, name, want)
+			}
+		})
+	}
+}
+
+// The same table after an earlier version wrote its data files' partitions as
+// null: which partition a delete was for cannot be told, so nothing it may
+// apply to is merged, and the deletes stay.
+func TestCompactionLeavesPartitionsThatWereLostAlone(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	fs, client := startFakeFiler(t)
+	files := slices.DeleteFunc(wholePassFiles(), func(f wholePassFile) bool { return slices.Contains(f.EqFields, 2) || f.SpecID == 0 })
+	for i := range files {
+		if files[i].Content == iceberg.EntryContentData {
+			files[i].Partition = map[int]any{wholePassNameField: nil}
+		}
+	}
+	populateWholePassTable(t, fs, files, table.UnsortedSortOrder,
+		iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}))
+	before := readWholePassTable(t, client)
+	result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), wholePassConfig("binpack"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := readWholePassTable(t, client); after.snapshotID != before.snapshotID || len(after.liveEqDel) != 3 {
+		t.Errorf("%q: %d live data files and deletes %v, want the table as it was", result, after.liveData, after.liveEqDel)
+	}
+}
+
+// A where filter on such a partition field does not hide the delete whose
+// partition was lost: the files it was for are still left alone.
+func TestCompactionWithAWhereFilterLeavesPartitionsThatWereLostAlone(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	fs, client := startFakeFiler(t)
+	files := slices.DeleteFunc(wholePassFiles(), func(f wholePassFile) bool { return f.SpecID != 2 })
+	for i := range files {
+		if files[i].Content == iceberg.EntryContentEqDeletes {
+			files[i].Partition = map[int]any{wholePassNameField: nil}
+		}
+	}
+	populateWholePassTable(t, fs, files, table.UnsortedSortOrder,
+		iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}))
+	before := readWholePassTable(t, client)
+	config := wholePassConfig("binpack")
+	config.Where = "name_again = 'a'"
+	result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := readWholePassTable(t, client); after.snapshotID != before.snapshotID || len(after.liveEqDel) != 1 {
+		t.Errorf("%q: %d live data files and deletes %v, want the table as it was", result, after.liveData, after.liveEqDel)
+	}
+}
+
+// Planning proposes no compaction that would leave every bin alone, and still
+// proposes one for a table whose partitions are intact.
+func TestCompactionIsNotPlannedForPartitionsThatWereLost(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	for _, tc := range []struct {
+		name  string
+		lost  func(wholePassFile) bool
+		where string
+		want  bool
+	}{
+		{"intact", func(wholePassFile) bool { return false }, "", true},
+		{"intact, where", func(wholePassFile) bool { return false }, "name_again = 'a'", true},
+		{"data files lost", func(f wholePassFile) bool { return f.Content == iceberg.EntryContentData }, "", false},
+		{"deletes lost", func(f wholePassFile) bool { return f.Content != iceberg.EntryContentData }, "", false},
+		{"deletes lost, where", func(f wholePassFile) bool { return f.Content != iceberg.EntryContentData }, "name_again = 'a'", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			files := slices.DeleteFunc(wholePassFiles(), func(f wholePassFile) bool { return slices.Contains(f.EqFields, 2) || f.SpecID == 0 })
+			for i := range files {
+				if tc.lost(files[i]) {
+					files[i].Partition = map[int]any{wholePassNameField: nil}
+				}
+			}
+			meta := populateWholePassTable(t, fs, files, table.UnsortedSortOrder,
+				iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}))
+			manifests, err := loadCurrentManifests(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.dataPath(), meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			predicate, err := parsePartitionPredicate(tc.where, meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := compactionEligibility(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.dataPath(), manifests, wholePassConfig("binpack"), meta, predicate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("planned = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A v1 table keeps a removed partition field as void, and its value is null by
+// definition: no partition was lost there, so the bin compacts. The same null
+// under an identity field may be a lost value.
+func TestAVoidPartitionFieldIsNotALostPartition(t *testing.T) {
+	id := iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}
+	region := iceberg.NestedField{ID: 2, Name: "region", Type: iceberg.PrimitiveTypes.String}
+	current, manifests := iceberg.NewSchema(1, id), iceberg.NewSchema(1, id, region)
+	groups := []equalityDeleteGroup{{FieldIDs: []int{1}, Scope: deleteScope{specID: 1, partKey: "1000=null\x001001=i7"}}}
+	bin := compactionBin{SpecID: 1, Partition: map[int]any{1000: nil, 1001: int64(7)}}
+	for _, tc := range []struct {
+		transform iceberg.Transform
+		refused   bool
+	}{
+		{iceberg.VoidTransform{}, false},
+		{iceberg.IdentityTransform{}, true},
+	} {
+		spec := iceberg.NewPartitionSpecID(1,
+			iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "region", Transform: tc.transform},
+			iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1001, Name: "id", Transform: iceberg.IdentityTransform{}})
+		specs := map[int]iceberg.PartitionSpec{1: spec}
+		if applicable, err := eqDeleteGroupsForBin(groups, bin, specs, manifests); err != nil || len(applicable) != 1 {
+			t.Fatalf("precondition: %v(region): %d groups apply to the bin (%v), want 1", tc.transform, len(applicable), err)
+		}
+		if err := checkNullPartitions(groups, bin, specs, current, manifests); (err != nil) != tc.refused {
+			t.Errorf("%v(region): %v, want refused %v", tc.transform, err, tc.refused)
+		}
 	}
 }
 

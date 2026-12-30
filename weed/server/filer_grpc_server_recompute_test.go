@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // RECOMPUTE_LATEST must emit a metadata notification for the pointer it writes.
@@ -678,5 +679,65 @@ func TestRecomputeLatestOnUnorderedStore(t *testing.T) {
 		if string(got["file"]) != "v_"+tc.want || string(got["latest"]) != tc.want {
 			t.Errorf("descending=%t exclude=%q: got file %q, id %q, want v_%s and %s", tc.descending, tc.exclude, got["file"], got["latest"], tc.want, tc.want)
 		}
+	}
+}
+
+// writeWhileListingStore writes the pointer while the recompute reads the
+// versions, and gives the write a moment to get through.
+type writeWhileListingStore struct {
+	*renameTestStore
+	write func()
+	done  chan struct{}
+}
+
+func (s *writeWhileListingStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, inclusive bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
+	last, err := s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dir, start, inclusive, limit, prefix, each)
+	if write := s.write; write != nil {
+		s.write = nil
+		go func() { defer close(s.done); write() }()
+		select {
+		case <-s.done:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return last, err
+}
+
+// A recompute under a condition does not write over a pointer that is written
+// while it reads the versions: that write waits and comes after.
+func TestGuardedRecomputeLatestHoldsThePointer(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	store := &writeWhileListingStore{renameTestStore: newRenameTestStore(), done: make(chan struct{})}
+	pointer := newDirectoryEntry(dir, 10)
+	store.entries[dir] = pointer
+	store.entries[dir+"/v_100"] = newFileEntry(dir+"/v_100", 11)
+	swapNotificationQueue(t, &captureQueue{})
+	f := newRenameTestFiler(t, store)
+	f.DirBucketsPath = "/buckets"
+	fs := &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+	seen := pointer.ShallowClone().ToProtoEntry()
+	store.write = func() {
+		marked := proto.Clone(seen).(*filer_pb.Entry)
+		marked.Extended = map[string][]byte{"latest-file": []byte("v_null")}
+		if _, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: marked}); err != nil {
+			t.Error(err)
+		}
+	}
+	resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		LockKey: "/buckets/b/obj",
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+			ConditionKey: dir,
+			Condition:    &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: seen}}},
+			Recompute:    &filer_pb.Recompute{ScanDir: dir, Descending: true, NameToKey: "latest-file"},
+		}},
+	})
+	if err != nil || resp.Error != "" {
+		t.Fatalf("ObjectTransaction: %v %s", err, resp.GetError())
+	}
+	<-store.done
+	if got := string(findTestEntry(t, store.renameTestStore, dir).Extended["latest-file"]); got != "v_null" {
+		t.Fatalf("latest = %q, want the v_null written meanwhile", got)
 	}
 }

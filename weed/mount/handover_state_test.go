@@ -883,7 +883,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
-			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses",
+			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
 			"lostNames": "crosses", "lostNamesSwept": "dropped", "lostNamesKept": "dropped",
@@ -1013,8 +1013,10 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 // its own start time and miss what happened in between.
 func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src := newHandoverWFS(t)
+	startFakeFiler(t, src, &positionFiler{})
 	before := time.Now().UnixNano()
-	started := src.metadataFollowStart().UnixNano()
+	startTime, _ := src.metadataFollowStart()
+	started := startTime.UnixNano()
 	if started < before {
 		t.Fatalf("subscription start %d is before now %d", started, before)
 	}
@@ -1026,8 +1028,11 @@ func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
 		t.Fatal(err)
 	}
-	if got := dst.metadataFollowStart().UnixNano(); got != started {
-		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got, started)
+	if !dst.handoverMetaIsStreamPosition {
+		t.Fatal("the successor may leave out what comes after the predecessor's position")
+	}
+	if got, skipped := dst.metadataFollowStart(); got.UnixNano() != started || skipped {
+		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got.UnixNano(), started)
 	}
 
 	// An event moves the position on, and it never moves back.
@@ -1035,6 +1040,26 @@ func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src.metaCache.NoteSubscribedTsNs(started + 10)
 	if got := src.metaCache.SubscribedTsNs(); got != started+1000 {
 		t.Fatalf("position %d, want %d", got, started+1000)
+	}
+}
+
+// A position that an older build handed over is passed on as such, until this
+// mount's own subscription starts.
+func TestHandoverMarksOnlyItsOwnPosition(t *testing.T) {
+	src := newHandoverWFS(t)
+	src.handoverMetaTsNs = 98765 // from an older build, which does not mark it
+	src.metaCache.NoteSubscribedTsNs(98765)
+	for _, started := range []bool{false, true} {
+		if started {
+			src.metadataFollowStart()
+		}
+		dst := newHandoverWFS(t)
+		if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+			t.Fatal(err)
+		}
+		if dst.handoverMetaIsStreamPosition != started {
+			t.Errorf("subscription started %v: position marked %v", started, dst.handoverMetaIsStreamPosition)
+		}
 	}
 }
 

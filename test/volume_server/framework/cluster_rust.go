@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -250,10 +249,8 @@ func FindOrBuildRustBinary() (string, error) {
 	}
 
 	rustBinaryOnce.Do(func() {
-		// Derive the Rust volume crate directory from this source file's location.
 		rustCrateDir := ""
-		if _, file, _, ok := runtime.Caller(0); ok {
-			repoRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
+		if repoRoot != "" {
 			for _, candidate := range []string{"seaweed-volume", "weed-volume"} {
 				dir := filepath.Join(repoRoot, candidate)
 				if isDir(dir) && isFile(filepath.Join(dir, "Cargo.toml")) {

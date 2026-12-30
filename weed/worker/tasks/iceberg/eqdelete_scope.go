@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -101,6 +102,73 @@ func eqDeleteGroupsForBin(groups []equalityDeleteGroup, bin compactionBin, specs
 	return applicable, nil
 }
 
+// checkNullPartitions refuses a bin whose equality deletes cannot be told apart
+// by partition any more. Maintenance used to store null for the partition of a
+// column the table had dropped, on the data files, the delete files or both. A
+// null under such a field may be a value that was lost, so a bin with one, or
+// with deletes of its spec that have one, is not compacted: the deletes would
+// miss their rows, and those would stay in the merged file.
+func checkNullPartitions(groups []equalityDeleteGroup, bin compactionBin, specs map[int]iceberg.PartitionSpec, current, schema *iceberg.Schema) error {
+	var keys []string
+	for _, g := range groups {
+		if !g.Scope.global && g.Scope.specID == bin.SpecID {
+			keys = append(keys, g.Scope.partKey)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	binKey, err := binTypedPartitionKey(bin, specs, schema)
+	if err != nil {
+		return err
+	}
+	for _, key := range append(keys, binKey) {
+		if lost := lostPartitionFields(specs[int(bin.SpecID)], key, current); len(lost) > 0 {
+			return fmt.Errorf("partition field %q of spec %d is null, its column was dropped, and equality deletes of the spec exist", lost[0], bin.SpecID)
+		}
+	}
+	return nil
+}
+
+// equalityDeleteScopes is the groups checkNullPartitions needs, for planning:
+// where the equality deletes apply, without reading the delete files. One whose
+// scope cannot be decided is left to execution, which reports it.
+func equalityDeleteScopes(entries []iceberg.ManifestEntry, predicate *partitionPredicate, specs map[int]iceberg.PartitionSpec, current, schema *iceberg.Schema) ([]equalityDeleteGroup, error) {
+	var groups []equalityDeleteGroup
+	for _, entry := range entries {
+		if entry.DataFile().ContentType() != iceberg.EntryContentEqDeletes {
+			continue
+		}
+		inScope, err := deleteInPredicateScope(entry, predicate, specs, current, schema)
+		if err != nil {
+			return nil, err
+		}
+		if !inScope {
+			continue
+		}
+		if scope, err := deleteFileScope(entry.DataFile(), specs, schema); err == nil {
+			groups = append(groups, equalityDeleteGroup{Scope: scope})
+		}
+	}
+	return groups, nil
+}
+
+// lostPartitionFields names the fields of a partition key whose null may be a
+// lost value: the current schema lacks their column.
+func lostPartitionFields(spec iceberg.PartitionSpec, partKey string, current *iceberg.Schema) []string {
+	var lost []string
+	parts := strings.Split(partKey, "\x00")
+	for i, field := range spec.PartitionType(current).FieldList {
+		if _, void := spec.Field(i).Transform.(iceberg.VoidTransform); void {
+			continue // null by definition: a v1 table's removed field
+		}
+		if _, dropped := field.Type.(iceberg.UnknownType); dropped && slices.Contains(parts, strconv.Itoa(field.ID)+"=null") {
+			lost = append(lost, field.Name)
+		}
+	}
+	return lost
+}
+
 // typedPartitionKey encodes a partition map field by field in the spec's order, each value converted through the
 // type the spec gives its field. A field missing from the map is null, as a null value is.
 func typedPartitionKey(spec iceberg.PartitionSpec, schema *iceberg.Schema, partition map[int]any) (string, error) {
@@ -141,7 +209,9 @@ func typedPartitionValue(typ iceberg.Type, v any) (string, error) {
 	}
 	switch t := typ.(type) {
 	case iceberg.UnknownType:
-		return "null", nil // a dropped source field: its values are null by definition
+		// The schema lacks the source column (see manifestSchema). Every
+		// partition of it would look the same.
+		return "", fmt.Errorf("value %v of a column the schema does not have", v)
 	case iceberg.BooleanType:
 		if b, ok := v.(bool); ok {
 			return strconv.FormatBool(b), nil

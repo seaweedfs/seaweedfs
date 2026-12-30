@@ -24,13 +24,14 @@ use crate::storage::types::*;
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
 };
-use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
+use crate::storage::volume::{TailPosition, TailSearch, Volume, VolumeError};
 
 use super::disk_io;
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
 };
+use super::store_ec::{ec_journals, journals_of_live_needle};
 use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -589,53 +590,60 @@ impl VolumeGrpcService {
         let mut total_files: u64 = 0;
         let mut broken_volume_ids: Vec<u32> = Vec::new();
         let mut details: Vec<String> = Vec::new();
-        let mut broken_vids: Vec<VolumeId> = Vec::new();
+        let mut broken_vols: Vec<(Arc<Volume>, u64)> = Vec::new();
 
-        // Scrub phase. The store read guard is taken PER VOLUME, never across the
-        // whole loop.
-        //
-        // Holding one guard for the entire loop meant a node-wide scrub pinned the
-        // store lock for the full scan of every volume it holds. The periodic
-        // heartbeat takes store.write(); once that writer is pending, a
-        // write-preferring std::sync::RwLock queues every later reader behind it,
-        // so every HTTP handler blocks and the node stops serving and
-        // heart-beating until the scrub finishes. Re-acquiring per volume lets the
-        // writer land between volumes.
-        //
-        // NOTE: v.scrub() still runs under the guard for the duration of ONE
-        // volume, which for a large volume is still a long hold. In
-        // scrub_ec_volume the INDEX, LOCAL and CHECKSUM arms snapshot a plan and
-        // scan with the guard released; FULL/READS releases it across the index
-        // walk but still re-takes it per needle, in
-        // store_ec::scrub_snapshot_under_lock. The same treatment here needs
-        // Volume to expose an equivalent plan and is left as a follow-up.
+        // Scrub phase. The scan of a large volume takes minutes, so it runs on the
+        // blocking pool and without the store guard: once a writer waits for that,
+        // every later reader queues behind it, and the node stops serving and
+        // heart-beating.
         for vid in &vids {
-            // Re-resolve under a fresh guard each iteration; the volume set can
-            // legitimately change between volumes now that the lock is released.
-            let Some((scrub_result, file_count)) = ({
-                let store = self.state.store.read().unwrap();
-                store.find_volume(*vid).map(|(_, v)| {
-                    // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
-                    let r = if mode == 1 {
-                        v.scrub_index()
-                    } else {
-                        v.scrub()
-                    };
-                    (r, v.file_count())
-                })
-            }) else {
+            // Resolved for each iteration; the volume set can legitimately change
+            // between volumes.
+            let found = self.state.store.read().unwrap().find_volume(*vid);
+            let Some((_, vol)) = found else {
                 if let Some(status) = scrub_vanished_volume(explicit, "volume", *vid) {
                     return Err(status);
                 }
                 continue;
             };
+            // read apart from the scan, so that it is known when the scan panics
+            let Some(generation) = Self::load_generation_of(&vol).await else {
+                continue; // the runtime shuts down
+            };
+            let scanned = vol.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
+                let result = if mode == 1 {
+                    scanned.scrub_index()
+                } else {
+                    scanned.scrub()
+                };
+                // counted here, since it waits for a vacuum that reads its new index
+                let file_count = result.as_ref().map_or_else(|_| scanned.file_count(), |_| 0);
+                (result, file_count)
+            });
+            let (scrub_result, file_count) = match scan.await {
+                Ok(done) => done,
+                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), 0),
+                Err(_) => continue, // the runtime shuts down
+            };
+            if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty())
+                && !self.has_files_of(&vol, generation).await
+            {
+                // what was found is not of the files that are here now
+                details.push(format!(
+                    "volume {} was vacuumed, unmounted or replaced during the scrub; skipped",
+                    vid.0
+                ));
+                continue;
+            }
             total_volumes += 1;
 
             match scrub_result {
                 Ok((files, broken)) => {
                     total_files += files;
                     if !broken.is_empty() {
-                        broken_vids.push(*vid);
+                        broken_vols.push((vol.clone(), generation));
                         broken_volume_ids.push(vid.0);
                         for msg in broken {
                             details.push(format!("vol {}: {}", vid.0, msg));
@@ -644,7 +652,7 @@ impl VolumeGrpcService {
                 }
                 Err(e) => {
                     total_files += file_count.max(0) as u64;
-                    broken_vids.push(*vid);
+                    broken_vols.push((vol.clone(), generation));
                     broken_volume_ids.push(vid.0);
                     details.push(format!("vol {}: scrub error: {}", vid.0, e));
                 }
@@ -655,7 +663,16 @@ impl VolumeGrpcService {
         // Collect errors via errors.Join semantics (return joined error if any fail).
         let mut errs: Vec<String> = Vec::new();
         if req.mark_broken_volumes_readonly {
-            for vid in &broken_vids {
+            for (vol, generation) in &broken_vols {
+                let vid = &vol.id;
+                // the scrub of the volumes after it can have taken hours
+                if !self.has_files_of(vol, *generation).await {
+                    details.push(format!(
+                        "volume {} was vacuumed, unmounted or replaced after its scrub; not marked read-only",
+                        vid.0
+                    ));
+                    continue;
+                }
                 match self.make_volume_readonly(*vid, false, true).await {
                     Ok(()) => {
                         details.push(format!("volume {} is now read-only", vid.0));
@@ -688,7 +705,7 @@ impl VolumeGrpcService {
 
         // Record metrics before the post-scrub error check so scrub failures are
         // persisted even when a follow-up admin action (mark-readonly) fails.
-        emit_scrub_metrics(mode, broken_vids.len(), None);
+        emit_scrub_metrics(mode, broken_vols.len(), None);
 
         if !errs.is_empty() {
             return Err(Status::internal(errs.join("\n")));
@@ -700,6 +717,24 @@ impl VolumeGrpcService {
             broken_volume_ids,
             details,
         }))
+    }
+
+    /// Whether the volume is still mounted with the files that it had at that load
+    /// generation. Mirrors Go's hasFilesOf.
+    async fn has_files_of(&self, vol: &Arc<Volume>, generation: u64) -> bool {
+        let now = self.state.store.read().unwrap().find_volume(vol.id);
+        if !now.is_some_and(|(_, now)| Arc::ptr_eq(&now, vol)) {
+            return false;
+        }
+        Self::load_generation_of(vol).await == Some(generation)
+    }
+
+    /// Off the async runtime, since it waits for a vacuum that is replacing the files.
+    async fn load_generation_of(vol: &Arc<Volume>) -> Option<u64> {
+        let vol = vol.clone();
+        tokio::task::spawn_blocking(move || vol.load_generation())
+            .await
+            .ok()
     }
 
     /// The EC scrub loop over an already-resolved volume list. Same split, and
@@ -1873,16 +1908,14 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
 
         // A quarantined volume is rejected before the sync does disk I/O for it.
-        {
-            let store = self.state.store.read().unwrap();
-            let Some((_, v)) = store.find_volume(vid) else {
-                return Err(Status::not_found(format!("not found volume id {}", vid)));
-            };
-            if let Some(e) = v.unavailable_error() {
-                return Err(Status::unavailable(e.to_string()));
-            }
-            let _ = v.sync_to_disk();
+        let found = self.state.store.read().unwrap().find_volume(vid);
+        let Some((_, v)) = found else {
+            return Err(Status::not_found(format!("not found volume id {}", vid)));
+        };
+        if let Some(e) = v.unavailable_error() {
+            return Err(Status::unavailable(e.to_string()));
         }
+        let _ = tokio::task::spawn_blocking(move || v.sync_to_disk()).await;
 
         let store = self.state.store.read().unwrap();
         let (_, v) = store
@@ -2724,11 +2757,9 @@ impl VolumeServer for VolumeGrpcService {
 
         if !req.is_ec_volume {
             // Sync volume to disk before copying (matching Go's v.SyncToDisk())
-            {
-                let store = self.state.store.read().unwrap();
-                if let Some((_, v)) = store.find_volume(vid) {
-                    let _ = v.sync_to_disk();
-                }
+            let found = self.state.store.read().unwrap().find_volume(vid);
+            if let Some((_, v)) = found {
+                let _ = tokio::task::spawn_blocking(move || v.sync_to_disk()).await;
             }
 
             let store = self.state.store.read().unwrap();
@@ -4630,112 +4661,12 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let shard_id = shard_id_try_from(req.shard_id).map_err(Status::invalid_argument)?;
 
-        let store = self.state.store.read().unwrap();
-        // Reconciled EC volumes can have their shards split across
-        // disks (e.g. shards 0/12 on disk 0, shard 1 on disk 1), so
-        // resolve the EcVolume from the *shard*'s home location
-        // rather than first-match `find_ec_volume(vid)` which would
-        // miss shards that live on a sibling. Mirrors Go's findEcShard.
-        let ec_vol = store
-            .find_ec_volume_with_shard(vid, shard_id)
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "ec volume {} shard {} not found",
-                    req.volume_id, req.shard_id
-                ))
-            })?;
-
-        // Reject a shard whose identity doesn't match the caller's index; the caller
-        // then recovers from parity. Lenient only when the caller has no identity
-        // (pre-upgrade reader): a known caller must not accept an unstamped holder,
-        // which would serve a stale shard from a different encode run.
-        if req.encode_ts_ns != 0 && req.encode_ts_ns != ec_vol.encode_ts_ns {
-            return Err(Status::failed_precondition(format!(
-                "ec shard {}.{} belongs to a different encode run",
-                req.volume_id, req.shard_id
-            )));
-        }
-        if ec_vol.get_io_error_state().2 {
-            return Err(Status::unavailable(format!(
-                "ec shard {}.{} is on a disk quarantined after IO errors",
-                req.volume_id, req.shard_id
-            )));
-        }
-
-        // Identity of the shard actually served, echoed on every response chunk so
-        // the client can reject a different encode run even from a pre-upgrade server.
-        let served_encode_ts_ns = ec_vol.encode_ts_ns;
-
-        // Check if the requested needle is deleted (via .ecx index, matching Go)
-        if req.file_key > 0 {
-            let needle_id = NeedleId(req.file_key);
-            if let Some((_offset, size)) = ec_vol
-                .find_needle_from_ecx(needle_id)
-                .map_err(|e| Status::internal(e.to_string()))?
-                && size.is_deleted()
-            {
-                let results = vec![Ok(volume_server_pb::VolumeEcShardReadResponse {
-                    is_deleted: true,
-                    encode_ts_ns: served_encode_ts_ns,
-                    ..Default::default()
-                })];
-                return Ok(Response::new(Box::pin(tokio_stream::iter(results))));
-            }
-        }
-
-        // Read from the shard. Guaranteed to be present because
-        // find_ec_volume_with_shard already verified it.
-        let shard = ec_vol
-            .shards
-            .get(shard_id as usize)
-            .and_then(|s| s.as_ref())
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "ec volume {} shard {} not mounted",
-                    req.volume_id, req.shard_id
-                ))
-            })?;
-
-        let total_size = if req.size > 0 {
-            req.size as usize
-        } else {
-            1024 * 1024
-        };
-
-        // Stream in 2MB chunks (matching Go's BufferSizeLimit)
-        const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
-        let mut results: Vec<Result<volume_server_pb::VolumeEcShardReadResponse, Status>> =
-            Vec::new();
-        let mut bytes_read: usize = 0;
-        let mut current_offset = req.offset as u64;
-
-        while bytes_read < total_size {
-            let chunk_size = std::cmp::min(BUFFER_SIZE_LIMIT, total_size - bytes_read);
-            let mut buf = vec![0u8; chunk_size];
-            let n = match shard.read_at(&mut buf, current_offset) {
-                Ok(n) => n,
-                Err(e) => {
-                    ec_vol.check_read_write_error(Some(&e));
-                    return Err(Status::internal(e.to_string()));
-                }
-            };
-            ec_vol.check_read_write_error(None);
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            bytes_read += n;
-            current_offset += n as u64;
-            results.push(Ok(volume_server_pb::VolumeEcShardReadResponse {
-                data: buf,
-                is_deleted: false,
-                encode_ts_ns: served_encode_ts_ns,
-            }));
-            if n < chunk_size {
-                break; // short read means EOF
-            }
-        }
-
+        let state = self.state.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            read_ec_shard_for_peer(&state, &req, vid, shard_id)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
         Ok(Response::new(Box::pin(tokio_stream::iter(results))))
     }
 
@@ -4748,53 +4679,44 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let needle_id = NeedleId(req.file_key);
 
-        // The store lock only resolves the volume and its needle: the append
-        // and its fsync run under the volume's journal lock, so a slow disk
-        // stalls deletes of this volume, not every store reader. The decode
+        // The store lock only resolves the volume: the lookup runs without a
+        // lock, the append and its fsync under the volume's journal lock, so a
+        // slow disk stalls deletes of this volume, not every store reader. The decode
         // tail is checked under that journal lock (see journal_delete_local).
         loop {
-            let appenders = {
-                let store = self.state.store.read().unwrap();
-                // Each disk holding shards of the volume mounts its own runtime
-                // with its own deletion set, and a shard read checks the runtime
-                // of the disk that holds the shard, so every runtime records the
-                // delete. Go's handler locates the needle first: absent from the
-                // first runtime fails the RPC so the caller moves to the next
-                // holder; an existing tombstone is a no-op. An unmounted volume
-                // is a no-op too. A retry on this server resolves the volume
-                // through the first runtime, so it records last: a failure on
-                // any other leaves it live and the retry fans out again.
-                let mut appenders = Vec::new();
-                for (i, ec_vol) in store.find_all_ec_volumes(vid).into_iter().enumerate() {
-                    match ec_vol.find_needle_from_ecx(needle_id) {
-                        Ok(Some((_, size))) if size.is_deleted() => continue,
-                        Ok(None) if i > 0 => continue,
-                        Ok(None) => {
-                            return Err(Status::not_found(format!(
-                                "needle {} not in ec volume {}",
-                                needle_id, req.volume_id
-                            )));
-                        }
-                        Ok(Some(_)) => {}
-                        Err(e) => return Err(Status::internal(e.to_string())),
-                    }
-                    appenders.push(ec_vol.journal_appender());
-                }
-                appenders
-            };
+            // Each disk holding shards of the volume mounts its own runtime
+            // with its own deletion set, and a shard read checks the runtime
+            // of the disk that holds the shard, so every runtime records the
+            // delete. Go's handler locates the needle first: absent from the
+            // first runtime fails the RPC so the caller moves to the next
+            // holder; an existing tombstone is a no-op. An unmounted volume
+            // is a no-op too. A retry on this server resolves the volume
+            // through the first runtime, so it records last: a failure on
+            // any other leaves it live and the retry fans out again.
+            let journals = ec_journals(&self.state.store.read().unwrap(), vid);
             let state = self.state.clone();
-            let committed = tokio::task::spawn_blocking(move || {
-                appenders.iter().rev().try_for_each(|appender| {
-                    appender.journal_delete(needle_id, || ec_decode_tail_contains(&state, vid))
-                })
+            let committed = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+                let Some(appenders) = journals_of_live_needle(journals, needle_id)? else {
+                    return Ok(false);
+                };
+                for appender in appenders.iter().rev() {
+                    appender.journal_delete(needle_id, || ec_decode_tail_contains(&state, vid))?;
+                }
+                Ok(true)
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
             match committed {
-                Ok(()) => {
+                Ok(true) => {
                     return Ok(Response::new(
                         volume_server_pb::VolumeEcBlobDeleteResponse {},
                     ));
+                }
+                Ok(false) => {
+                    return Err(Status::not_found(format!(
+                        "needle {} not in ec volume {}",
+                        needle_id, req.volume_id
+                    )));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     wait_ec_decode_tail(&self.state, vid).await;
@@ -5033,72 +4955,92 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
 
-        let store = self.state.store.read().unwrap();
-        let ec_vol = store
-            .find_ec_volume(vid)
-            .ok_or_else(|| Status::not_found(format!("ec volume {} not found", req.volume_id)))?;
+        loop {
+            let (index, ec_shard_infos, ec_shard_config) = {
+                let store = self.state.store.read().unwrap();
+                let ec_vol = store.find_ec_volume(vid).ok_or_else(|| {
+                    Status::not_found(format!("ec volume {} not found", req.volume_id))
+                })?;
 
-        // Every local disk's mounted shards, each id once, as Go reports them.
-        let mut shard_infos = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for ecv in store.find_all_ec_volumes(vid) {
-            for (i, shard) in ecv.shards.iter().enumerate() {
-                if let Some(s) = shard
-                    && seen.insert(i)
-                {
-                    shard_infos.push(volume_server_pb::EcShardInfo {
-                        shard_id: i as u32,
-                        size: s.file_size(),
-                        collection: ecv.collection.clone(),
-                        volume_id: req.volume_id,
-                    });
+                // Every local disk's mounted shards, each id once, as Go reports them.
+                let mut shard_infos = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for ecv in store.find_all_ec_volumes(vid) {
+                    for (i, shard) in ecv.shards.iter().enumerate() {
+                        if let Some(s) = shard
+                            && seen.insert(i)
+                        {
+                            shard_infos.push(volume_server_pb::EcShardInfo {
+                                shard_id: i as u32,
+                                size: s.file_size(),
+                                collection: ecv.collection.clone(),
+                                volume_id: req.volume_id,
+                            });
+                        }
+                    }
                 }
-            }
-        }
 
-        // Walk .ecx index to compute file counts and total size (matching Go's WalkIndex)
-        let (file_count, file_deleted_count, volume_size) = ec_vol
-            .walk_ecx_stats()
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        // The layout this holder serves reads through, as Go reports it: a
-        // coordinator cannot otherwise tell a holder that understands the
-        // uniform block layout from one that dropped the unknown .vif field
-        // and mounted the volume as legacy.
-        let mut served_run = 0i64;
-        for ecv in store
-            .find_all_ec_volumes(vid)
-            .into_iter()
-            .filter(|ecv| ecv.encode_ts_ns != 0 && ecv.shards.iter().any(|s| s.is_some()))
-        {
-            if served_run == 0 {
-                served_run = ecv.encode_ts_ns;
-            } else if served_run != ecv.encode_ts_ns {
-                served_run = crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS;
-            }
-        }
-        let encode_ts_ns =
-            if served_run == crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS {
-                served_run
-            } else {
-                ec_vol.encode_ts_ns
+                // The layout this holder serves reads through, as Go reports it: a
+                // coordinator cannot otherwise tell a holder that understands the
+                // uniform block layout from one that dropped the unknown .vif field
+                // and mounted the volume as legacy.
+                let mut served_run = 0i64;
+                for ecv in store
+                    .find_all_ec_volumes(vid)
+                    .into_iter()
+                    .filter(|ecv| ecv.encode_ts_ns != 0 && ecv.shards.iter().any(|s| s.is_some()))
+                {
+                    if served_run == 0 {
+                        served_run = ecv.encode_ts_ns;
+                    } else if served_run != ecv.encode_ts_ns {
+                        served_run = crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS;
+                    }
+                }
+                let encode_ts_ns =
+                    if served_run == crate::storage::erasure_coding::ec_volume::MIXED_ENCODE_RUNS {
+                        served_run
+                    } else {
+                        ec_vol.encode_ts_ns
+                    };
+                let ec_shard_config = Some(volume_server_pb::EcShardConfig {
+                    data_shards: ec_vol.data_shards,
+                    parity_shards: ec_vol.parity_shards,
+                    encode_ts_ns,
+                    block_size: ec_vol.block_size,
+                });
+                (ec_vol.index(), shard_infos, ec_shard_config)
             };
-        let ec_shard_config = Some(volume_server_pb::EcShardConfig {
-            data_shards: ec_vol.data_shards,
-            parity_shards: ec_vol.parity_shards,
-            encode_ts_ns,
-            block_size: ec_vol.block_size,
-        });
 
-        Ok(Response::new(
-            volume_server_pb::VolumeEcShardsInfoResponse {
-                ec_shard_infos: shard_infos,
-                volume_size,
-                file_count,
-                file_deleted_count,
-                ec_shard_config,
-            },
-        ))
+            // Walk .ecx index to compute file counts and total size (matching Go's WalkIndex)
+            let (index, stats) = tokio::task::spawn_blocking(move || {
+                let stats = index.walk_ecx_stats();
+                (index, stats)
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+            // The index of a volume unmounted since can be rewritten during the walk.
+            let still_mounted = {
+                let store = self.state.store.read().unwrap();
+                store
+                    .find_ec_volume(vid)
+                    .is_some_and(|ecv| ecv.has_index(&index))
+            };
+            if !still_mounted {
+                continue;
+            }
+            let (file_count, file_deleted_count, volume_size) =
+                stats.map_err(|e| Status::internal(e.to_string()))?;
+
+            return Ok(Response::new(
+                volume_server_pb::VolumeEcShardsInfoResponse {
+                    ec_shard_infos,
+                    volume_size,
+                    file_count,
+                    file_deleted_count,
+                    ec_shard_config,
+                },
+            ));
+        }
     }
 
     // ---- Tiered storage ----
@@ -8436,6 +8378,109 @@ fn require_mounted_encode_run(
         }
     }
     Ok(())
+}
+
+type EcShardReadChunk = Result<volume_server_pb::VolumeEcShardReadResponse, Status>;
+
+/// Reads a range of an EC shard for a peer. This waits for the shard's disk, so
+/// the store lock only resolves the shard.
+fn read_ec_shard_for_peer(
+    state: &VolumeServerState,
+    req: &volume_server_pb::VolumeEcShardReadRequest,
+    vid: VolumeId,
+    shard_id: ShardId,
+) -> Result<Vec<EcShardReadChunk>, Status> {
+    // Identity of the shard actually served, echoed on every response chunk so
+    // the client can reject a different encode run even from a pre-upgrade server.
+    let (index, shard, served_encode_ts_ns) = {
+        let store = state.store.read().unwrap();
+        // Reconciled EC volumes can have their shards split across
+        // disks (e.g. shards 0/12 on disk 0, shard 1 on disk 1), so
+        // resolve the EcVolume from the *shard*'s home location
+        // rather than first-match `find_ec_volume(vid)` which would
+        // miss shards that live on a sibling. Mirrors Go's findEcShard.
+        let ec_vol = store
+            .find_ec_volume_with_shard(vid, shard_id)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "ec volume {} shard {} not found",
+                    req.volume_id, req.shard_id
+                ))
+            })?;
+
+        // Reject a shard whose identity doesn't match the caller's index; the caller
+        // then recovers from parity. Lenient only when the caller has no identity
+        // (pre-upgrade reader): a known caller must not accept an unstamped holder,
+        // which would serve a stale shard from a different encode run.
+        if req.encode_ts_ns != 0 && req.encode_ts_ns != ec_vol.encode_ts_ns {
+            return Err(Status::failed_precondition(format!(
+                "ec shard {}.{} belongs to a different encode run",
+                req.volume_id, req.shard_id
+            )));
+        }
+        if ec_vol.get_io_error_state().2 {
+            return Err(Status::unavailable(format!(
+                "ec shard {}.{} is on a disk quarantined after IO errors",
+                req.volume_id, req.shard_id
+            )));
+        }
+        let shard = ec_vol.shard_file(shard_id).ok_or_else(|| {
+            Status::not_found(format!(
+                "ec volume {} shard {} not mounted",
+                req.volume_id, req.shard_id
+            ))
+        })?;
+        (ec_vol.index(), shard, ec_vol.encode_ts_ns)
+    };
+
+    // Check if the requested needle is deleted (via .ecx index, matching Go)
+    if req.file_key > 0 {
+        let entry = index.find(NeedleId(req.file_key));
+        if let Some((_offset, size)) = entry.map_err(|e| Status::internal(e.to_string()))?
+            && size.is_deleted()
+        {
+            return Ok(vec![Ok(volume_server_pb::VolumeEcShardReadResponse {
+                is_deleted: true,
+                encode_ts_ns: served_encode_ts_ns,
+                ..Default::default()
+            })]);
+        }
+    }
+
+    let total_size = if req.size > 0 {
+        req.size as usize
+    } else {
+        1024 * 1024
+    };
+
+    // Stream in 2MB chunks (matching Go's BufferSizeLimit)
+    const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+    let mut results = Vec::new();
+    let mut bytes_read: usize = 0;
+    let mut current_offset = req.offset as u64;
+
+    while bytes_read < total_size {
+        let chunk_size = std::cmp::min(BUFFER_SIZE_LIMIT, total_size - bytes_read);
+        let mut buf = vec![0u8; chunk_size];
+        let n = shard
+            .read_at(&mut buf, current_offset)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        buf.truncate(n);
+        bytes_read += n;
+        current_offset += n as u64;
+        results.push(Ok(volume_server_pb::VolumeEcShardReadResponse {
+            data: buf,
+            is_deleted: false,
+            encode_ts_ns: served_encode_ts_ns,
+        }));
+        if n < chunk_size {
+            break; // short read means EOF
+        }
+    }
+    Ok(results)
 }
 
 fn read_vif_encode_run(path: &str) -> i64 {
@@ -17931,6 +17976,201 @@ mod tests {
         );
     }
 
+    /// Starts a full scrub of the volumes that stops at the needle `id` until the
+    /// sender is dropped, and waits until it is there. What is sent makes it panic.
+    #[cfg(not(windows))]
+    async fn start_scrub_that_stops_at(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+        vids: Vec<VolumeId>,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        crate::storage::volume::needle_read_hook::Registration,
+        tokio::task::JoinHandle<volume_server_pb::ScrubVolumeResponse>,
+    ) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        // only for the scrub: a vacuum reads the needle as well
+        let released = std::sync::Mutex::new(Some(released));
+        let hook = crate::storage::volume::needle_read_hook::register(NeedleId(id), move |_| {
+            let released = released.lock().unwrap().take();
+            if let Some(released) = released {
+                let _ = reached_tx.send(());
+                assert!(released.recv().is_err(), "the scan is to panic");
+            }
+        });
+        let service = VolumeGrpcService {
+            state: state.clone(),
+        };
+        let scrub = tokio::spawn(async move {
+            let req = volume_server_pb::ScrubVolumeRequest {
+                mode: 2,
+                mark_broken_volumes_readonly: vids.len() > 1,
+                ..Default::default()
+            };
+            let resp = service.scrub_volumes(&req, vids, true).await;
+            resp.unwrap().into_inner()
+        });
+        let at_the_needle =
+            tokio::time::timeout(std::time::Duration::from_secs(10), reached.recv()).await;
+        assert_eq!(at_the_needle, Ok(Some(())), "the scrub never got there");
+        (release, hook, scrub)
+    }
+
+    #[cfg(not(windows))]
+    fn scrub_test_needle(id: u64) -> Needle {
+        Needle {
+            id: NeedleId(id),
+            data: b"data".to_vec(),
+            ..Needle::default()
+        }
+    }
+
+    /// The scan of a volume takes minutes. Neither the volume nor the store, which
+    /// every request needs, may wait for it.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_holds_neither_the_volume_nor_the_store() {
+        const ID: u64 = 0x6e7a_2101;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let state = service.state;
+        let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+        let vol = vol.unwrap().1;
+        vol.write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+
+        let (release, _hook, scrub) =
+            start_scrub_that_stops_at(&state, ID, vec![VolumeId(1)]).await;
+        let store_is_free = state.store.try_write().is_ok();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(vol.write_needle(&mut scrub_test_needle(ID + 1), true, false))
+        });
+        let written = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(release);
+
+        assert!(store_is_free, "the store waits for the scan");
+        written.expect("a write waits for the scan").unwrap();
+        let resp = scrub.await.unwrap();
+        assert_eq!(resp.total_volumes, 1);
+        assert_eq!(resp.broken_volume_ids, Vec::<u32>::new());
+    }
+
+    /// What a scrub found in files that a vacuum has replaced since is not reported
+    /// for the volume, which would be marked read-only for it.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_does_not_report_files_that_a_vacuum_replaced() {
+        const DAMAGED: u64 = 0x6e7a_2111;
+        const ID: u64 = DAMAGED + 1;
+        for vacuum in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            let state = service.state;
+            let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+            let vol = vol.unwrap().1;
+            let (offset, _, _) = vol
+                .write_needle(&mut scrub_test_needle(DAMAGED), true, false)
+                .unwrap();
+            vol.write_needle(&mut scrub_test_needle(ID), true, false)
+                .unwrap();
+            damage_scrub_test_needle(tmp.path(), offset);
+
+            let (release, _hook, scrub) =
+                start_scrub_that_stops_at(&state, ID, vec![VolumeId(1)]).await;
+            if vacuum {
+                vol.delete_needle(&mut scrub_test_needle(DAMAGED), false)
+                    .unwrap();
+                vol.compact_by_index(0, 0, |_| true).unwrap();
+                vol.commit_compact().unwrap();
+            }
+            drop(release);
+            let resp = scrub.await.unwrap();
+            let broken = if vacuum { vec![] } else { vec![1] };
+            assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
+        }
+    }
+
+    /// The same for a scan that panics.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_that_panics_does_not_report_replaced_files() {
+        const ID: u64 = 0x6e7a_2131;
+        for vacuum in [false, true] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            let state = service.state;
+            let vol = state.store.read().unwrap().find_volume(VolumeId(1));
+            let vol = vol.unwrap().1;
+            vol.write_needle(&mut scrub_test_needle(ID), true, false)
+                .unwrap();
+
+            let (release, _hook, scrub) =
+                start_scrub_that_stops_at(&state, ID, vec![VolumeId(1)]).await;
+            if vacuum {
+                vol.compact_by_index(0, 0, |_| true).unwrap();
+                vol.commit_compact().unwrap();
+            }
+            release.send(()).unwrap();
+            let resp = scrub.await.unwrap();
+            let broken = if vacuum { vec![] } else { vec![1] };
+            assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn damage_scrub_test_needle(dir: &std::path::Path, offset: u64) {
+        use std::io::{Seek, SeekFrom, Write};
+        let dat = dir.join("1.dat");
+        let mut dat = std::fs::OpenOptions::new().write(true).open(dat).unwrap();
+        let data = offset + NEEDLE_HEADER_SIZE as u64 + DATA_SIZE_SIZE as u64;
+        dat.seek(SeekFrom::Start(data)).unwrap();
+        dat.write_all(b"X").unwrap();
+    }
+
+    /// Broken volumes are marked read-only once all are scrubbed, which can be hours
+    /// later. One that was vacuumed meanwhile has other files.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scrub_does_not_mark_a_volume_that_was_vacuumed_since() {
+        const DAMAGED: u64 = 0x6e7a_2121;
+        const ID: u64 = DAMAGED + 1;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = service.state;
+        let volume = |vid| {
+            let store = state.store.read().unwrap();
+            store.find_volume(VolumeId(vid)).unwrap().1
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(
+                VolumeId(2),
+                DiskType::HardDrive,
+                &crate::storage::volume::VolumeSpec::default(),
+            )
+            .unwrap();
+        let (offset, _, _) = volume(1)
+            .write_needle(&mut scrub_test_needle(DAMAGED), true, false)
+            .unwrap();
+        damage_scrub_test_needle(tmp.path(), offset);
+        volume(2)
+            .write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+
+        let vids = vec![VolumeId(1), VolumeId(2)];
+        let (release, _hook, scrub) = start_scrub_that_stops_at(&state, ID, vids).await;
+        volume(1)
+            .delete_needle(&mut scrub_test_needle(DAMAGED), false)
+            .unwrap();
+        volume(1).compact_by_index(0, 0, |_| true).unwrap();
+        volume(1).commit_compact().unwrap();
+        drop(release);
+        let resp = scrub.await.unwrap();
+        assert_eq!(resp.broken_volume_ids, vec![1], "{:?}", resp.details);
+        assert!(!volume(1).is_read_only(), "{:?}", resp.details);
+        assert!(resp.details.last().unwrap().contains("not marked"));
+    }
+
     /// A caller who NAMES a volume that is not here is making a mistake, not
     /// racing a teardown, and still gets told — callers match on the message.
     #[tokio::test]
@@ -18497,6 +18737,173 @@ mod tests {
                 .shard_read_hints(0),
             None
         );
+    }
+
+    /// The volumes on the other disks need the store while the disk of an EC volume
+    /// is slow to answer a read, a peer's read or a delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_reads_wait_for_their_disk_without_the_store_lock() {
+        let (service, _tmp) = make_service_with_two_disk_complete_ec_volume(1);
+        let state = &service.state;
+        let deleted_needles = {
+            let store = state.store.read().unwrap();
+            let ecv = store.find_ec_volume(VolumeId(1)).unwrap();
+            ecv.deleted_needles_for_test()
+        };
+        let same_service = || VolumeGrpcService {
+            state: state.clone(),
+        };
+
+        let disk_hangs = deleted_needles.write().unwrap();
+        let (reader, peer, deleter) = (state.clone(), same_service(), same_service());
+        let read = tokio::spawn(async move {
+            let (vid, needle_id) = (VolumeId(1), NeedleId(2));
+            crate::server::store_ec::read_ec_shard_needle_or_miss(&reader, vid, needle_id).await
+        });
+        let peer_read = tokio::spawn(async move {
+            peer.volume_ec_shard_read(Request::new(volume_server_pb::VolumeEcShardReadRequest {
+                volume_id: 1,
+                shard_id: 0,
+                size: 8,
+                file_key: 2,
+                ..Default::default()
+            }))
+            .await
+            .map(|_| ())
+        });
+        let delete = tokio::spawn(async move {
+            deleter
+                .volume_ec_blob_delete(Request::new(volume_server_pb::VolumeEcBlobDeleteRequest {
+                    volume_id: 1,
+                    file_key: 3,
+                    ..Default::default()
+                }))
+                .await
+        });
+        // The volume and this test have the set, and so does each lookup from when it
+        // has let go of the store; the delete has it for its journal as well.
+        for _ in 0..500 {
+            if Arc::strong_count(&deleted_needles) == 6 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let lookups = Arc::strong_count(&deleted_needles);
+        let store_is_free = state.store.try_write().is_ok();
+        drop(disk_hangs);
+
+        assert!(store_is_free, "the store waits for the disk");
+        assert_eq!(lookups, 6, "not all of them wait for the disk");
+        let needle = read.await.unwrap().unwrap().unwrap();
+        assert!(needle.data.starts_with(b"test data for needle 2"));
+        peer_read.await.unwrap().unwrap();
+        delete.await.unwrap().unwrap();
+        assert!(deleted_needles.read().unwrap().contains(&NeedleId(3)));
+    }
+
+    /// The index of an EC volume can wait for its disk while it is counted, so that
+    /// happens on the blocking pool, and the store is free.
+    #[test]
+    fn test_ec_shards_info_walks_the_index_without_the_store_lock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (service, _tmp) = make_service_with_two_disk_complete_ec_volume(1);
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || held.recv());
+            let mut info = service.volume_ec_shards_info(Request::new(
+                volume_server_pb::VolumeEcShardsInfoRequest { volume_id: 1 },
+            ));
+            assert!(
+                futures::poll!(&mut info).is_pending(),
+                "the index is read on a thread of the runtime"
+            );
+            assert!(service.state.store.try_write().is_ok());
+            release.send(()).unwrap();
+            holder.await.unwrap().unwrap();
+            let info = info.await.unwrap().into_inner();
+            assert_eq!((info.file_count, info.ec_shard_infos.len()), (8, 14));
+        });
+    }
+
+    /// The index of an EC volume can be rewritten once the volume is closed. A walk
+    /// that still reads it then counts the volume mounted since, or finds none.
+    #[test]
+    fn test_ec_shards_info_of_a_volume_closed_during_the_walk() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for mounted_again in [true, false] {
+                let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let holder = tokio::task::spawn_blocking(move || held.recv());
+                let mut info = service.volume_ec_shards_info(Request::new(
+                    volume_server_pb::VolumeEcShardsInfoRequest { volume_id: 1 },
+                ));
+                assert!(futures::poll!(&mut info).is_pending());
+                {
+                    let mut store = service.state.store.write().unwrap();
+                    for shard_id in 0..14 {
+                        store.unmount_ec_shard(VolumeId(1), shard_id, 0).unwrap();
+                    }
+                    let ecx = |disk| tmp.path().join(disk).join("1.ecx");
+                    let index = std::fs::read(ecx("data1")).unwrap();
+                    for disk in ["data0", "data1"] {
+                        std::fs::write(ecx(disk), &index[..index.len() / 2]).unwrap();
+                    }
+                    if mounted_again {
+                        store.mount_ec_shard(VolumeId(1), "", 0, "").unwrap();
+                    }
+                }
+                release.send(()).unwrap();
+                holder.await.unwrap().unwrap();
+                match info.await {
+                    Ok(info) => {
+                        let info = info.into_inner();
+                        assert!(mounted_again);
+                        assert_eq!((info.file_count, info.ec_shard_infos.len()), (4, 1));
+                    }
+                    Err(e) => {
+                        assert!(!mounted_again, "{e}");
+                        assert_eq!(e.code(), tonic::Code::NotFound);
+                    }
+                }
+            }
+        });
+    }
+
+    /// The index of an EC volume can be rewritten once the volume is closed. A
+    /// delete that still reads it then finds the volume gone, not the needle or a
+    /// broken index.
+    #[test]
+    fn test_ec_delete_whose_volume_is_closed_during_the_lookup() {
+        let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
+        let journals = || ec_journals(&service.state.store.read().unwrap(), VolumeId(1));
+        let (of_mounted, of_closed) = (journals(), [journals(), journals()]);
+        let lookup_error = |journals| match journals_of_live_needle(journals, NeedleId(2)) {
+            Ok(_) => panic!("the lookup counts"),
+            Err(e) => e.kind(),
+        };
+
+        let ecx = tmp.path().join("data1/1.ecx");
+        let size = std::fs::metadata(&ecx).unwrap().len();
+        std::fs::File::create(&ecx).unwrap();
+        assert_eq!(lookup_error(of_mounted), std::io::ErrorKind::UnexpectedEof);
+        for shard_id in 0..14 {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_ec_shard(VolumeId(1), shard_id, 0).unwrap();
+        }
+        let other_needles = vec![0; size as usize];
+        for (journals, index) in of_closed.into_iter().zip([Vec::new(), other_needles]) {
+            std::fs::write(&ecx, index).unwrap();
+            assert_eq!(lookup_error(journals), std::io::ErrorKind::NotFound);
+        }
     }
 
     fn quarantine_ec_1(service: &VolumeGrpcService) {

@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -401,9 +400,7 @@ func TestRowIngestionBoto3(t *testing.T) {
 	tbl := createIcebergRowsTable(t, client, "rows-boto3")
 	enableRows(t, dialFiler(t, sharedCluster.filerGrpcPort), tbl, rowchannel.Limits{})
 
-	// The in-process cluster changes the working directory.
-	_, source, _, _ := runtime.Caller(0)
-	script := filepath.Join(filepath.Dir(source), "testdata", "rows_boto3.py")
+	script := filepath.Join(packageDir, "testdata", "rows_boto3.py")
 	out, err := exec.Command(python, "-I", script, sharedCluster.s3Endpoint, testRegion, testAccessKey, testSecretKey, tbl.arn).CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	var got struct {

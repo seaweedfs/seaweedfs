@@ -201,6 +201,10 @@ func (sc *SwapFileChunk) LastWriteTsNs() int64 {
 	return sc.lastWriteTsNs.Load()
 }
 
+func (sc *SwapFileChunk) LastUsedTsNs() int64 {
+	return sc.activityScore.LastActiveTsNs()
+}
+
 func (sc *SwapFileChunk) writtenRanges() []fileRange {
 	sc.RLock()
 	defer sc.RUnlock()

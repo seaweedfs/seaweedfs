@@ -34,3 +34,6 @@ io-uring = "0.7"
 # working set. See docs/memory.md. The unprefixed feature lets `malloc_conf` in
 # main.rs configure it.
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
+
+[dev-dependencies]
+tonic.workspace = true

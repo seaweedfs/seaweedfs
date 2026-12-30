@@ -374,6 +374,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			if isSystemPath(resp.Directory, message.OldEntry.Name) {
 				return nil
 			}
+			// an entry with a RemoteEntry is an object of the remote, not a part
+			if isMultipartUploadFile(resp.Directory, message.OldEntry.Name) && message.OldEntry.RemoteEntry == nil {
+				return nil
+			}
 			bucket, remoteStorageMountLocation, remoteStorage, ok := option.detectBucketInfo(resp.Directory)
 			if !ok {
 				return nil

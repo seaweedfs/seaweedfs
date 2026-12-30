@@ -462,6 +462,48 @@ func TestFlushOfANameAPeerTook(t *testing.T) {
 	}
 }
 
+// An open with O_TRUNC has the filer empty the file at its name, so the file had
+// the name then: a flush follows a rename that comes a moment later, too.
+func TestFlushFollowsARenameRightAfterAnOpenWithTruncate(t *testing.T) {
+	for what, open := range map[string]func(r *lostNameRun) FileHandleId{
+		"open": func(r *lostNameRun) FileHandleId {
+			id := r.open(1, os.O_WRONLY, fuse.OK)
+			r.truncate(1, 0, fuse.OK)
+			return id
+		},
+		// The kernel does not know yet that the file is there.
+		"create": func(r *lostNameRun) FileHandleId {
+			header, out := r.header(1), &fuse.CreateOut{}
+			header.NodeId = 1
+			if code := r.wfs.Create(make(chan struct{}), &fuse.CreateIn{InHeader: header, Flags: uint32(os.O_WRONLY | os.O_CREATE | os.O_TRUNC), Mode: 0o644}, "tmp", out); code != fuse.OK {
+				r.Fatalf("create: %v", code)
+			}
+			r.Cleanup(func() { r.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+			return FileHandleId(out.Fh)
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			id := open(r)
+			writeUnstored(r.wfs.GetHandle(id))
+			event, delivered := r.renameOnFiler("tmp", "final", 77), make(chan struct{})
+			time.AfterFunc(50*time.Millisecond, func() {
+				defer close(delivered)
+				deliverPeerDelete(t, r.wfs, event)
+			})
+			code := r.wfs.Flush(nil, &fuse.FlushIn{InHeader: r.header(1), Fh: uint64(id)})
+			<-delivered
+			if code != fuse.OK {
+				t.Fatalf("close: %v", code)
+			}
+			wantStored(t, r.fake, "final", 1, 0)
+			if r.fake.stored("tmp") != nil {
+				t.Fatal("tmp is back")
+			}
+		})
+	}
+}
+
 // openForAWhile opens tmp for writing as if a while ago, leaves a write in the
 // handle and returns the call that stores it.
 func (r *lostNameRun) openForAWhile(call string) (*FileHandle, func() fuse.Status) {
@@ -774,6 +816,19 @@ func TestFlushThatHasNoEventToWaitFor(t *testing.T) {
 			r.open(2, os.O_WRONLY, fuse.OK)
 			r.renameOnFiler("tmp", "final", 77)
 		}, false},
+		{"opened again while the filer stored it", func(r *lostNameRun) {
+			fh, _ := r.wfs.fhMap.FindFileHandle(r.inode)
+			var reopen func()
+			reopen = func() {
+				fh.openedToWrite.Store(time.Now().UnixNano())
+				r.fake.beforeCreate = reopen // the truncate may store more than once
+			}
+			r.fake.beforeCreate = reopen
+			r.truncate(1, 0, fuse.OK)
+			r.fake.beforeCreate = nil
+			writeUnstored(fh)
+			r.renameOnFiler("tmp", "final", 77)
+		}, false},
 		{"opened again by a create a moment ago", func(r *lostNameRun) {
 			r.create(2, 1, "tmp", fuse.OK)
 			r.renameOnFiler("tmp", "final", 77)
@@ -882,6 +937,69 @@ func TestTruncateOfALostNameKeepsAnUnstoredAppend(t *testing.T) {
 				t.Fatalf("flush on close: %v", code)
 			}
 			wantFileOfThreeRecords(t, fh, fake)
+		})
+	}
+}
+
+// An append goes to the filer in another way than what else a flush stores. It
+// says as well that the file is at the name since the open: the next one waits
+// for the event of a rename.
+func TestAppendFollowsARenameAfterTheOpen(t *testing.T) {
+	for _, tc := range []struct {
+		what    string
+		opened  func(fh *FileHandle)
+		follows bool
+	}{
+		{"opened before the append", func(*FileHandle) {}, true},
+		{"opened again since", func(fh *FileHandle) { fh.openedToWrite.Store(time.Now().UnixNano()) }, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			fh.openedToWrite.Store(time.Now().UnixNano())
+			fake.afterAppend = func() { tc.opened(fh) }
+			if code := flushAppendHandle(wfs, fh); code != fuse.OK {
+				t.Fatalf("flush of the first append: %v", code)
+			}
+			writeRecordAt(t, fh, int64(fh.GetEntry().GetEntry().Attributes.FileSize), laterRecord)
+
+			// Another client renames the file, and the event comes after this one
+			// has found nothing at the name.
+			fake.mu.Lock()
+			file := fake.stored
+			fake.stored = nil
+			fake.mu.Unlock()
+			if !tc.follows {
+				if code := flushAppendHandle(wfs, fh); code != fuse.EIO {
+					t.Fatalf("flush right after an open that may have been meant for another file: %v, want EIO", code)
+				}
+				return
+			}
+			told := make(chan struct{})
+			fake.afterLookup = func() {
+				go func() {
+					defer close(told)
+					fake.mu.Lock()
+					fake.stored = proto.Clone(file).(*filer_pb.Entry)
+					fake.stored.Name = "moved"
+					event := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+						OldEntry: file, NewEntry: proto.Clone(fake.stored).(*filer_pb.Entry), NewParentPath: "/dir", Signatures: []int32{77},
+					}}
+					fake.mu.Unlock()
+					deliverPeerDelete(t, wfs, event)
+				}()
+			}
+			code := flushAppendHandle(wfs, fh)
+			select {
+			case <-told:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("flush after the rename: %v, without a look at the name", code)
+			}
+			if code != fuse.OK || fake.lastAppend.EntryName != "moved" {
+				t.Fatalf("flush after the rename: %v, the last append went to %s; want OK and moved", code, fake.lastAppend.EntryName)
+			}
+			if n := len(fake.entry().Chunks); n != 4 {
+				t.Fatalf("%d records are stored, want 4", n)
+			}
 		})
 	}
 }

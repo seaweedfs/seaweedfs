@@ -76,6 +76,11 @@ jobs:
       - name: Test two mounts of one filer
         run: seaweed-vfs/tests/mounts.sh
 
+      - name: Test two mounts of a cluster with TLS and signed requests
+        run: |
+          seaweed-vfs/tests/mounts.sh secure
+          seaweed-vfs/tests/mounts.sh signed
+
       - name: Run pjdfstest
         run: seaweed-vfs/tests/pjdfstest/run.sh
 

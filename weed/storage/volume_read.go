@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -56,6 +57,20 @@ type verifiedNeedle struct {
 	checksum       needle.CRC
 }
 
+// lookup is v.nm.Get for a read. A read-only volume has its index on the disk, so
+// the lookup is one of the disk's reads and refused while that hangs.
+func (v *Volume) lookup(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
+	if m, onDisk := v.nm.(*SortedFileNeedleMap); onDisk {
+		reads := backend.DiskReadsOf(filepath.Dir(m.dbFileName))
+		if err = reads.Begin(); err != nil {
+			return nil, false, err
+		}
+		defer reads.End()
+	}
+	nv, ok = v.nm.Get(id)
+	return nv, ok, nil
+}
+
 // read fills in Needle content by looking up n.Id from NeedleMapper
 func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSizeFn func(size Size)) (count int, err error) {
 	v.dataFileAccessLock.RLock()
@@ -70,7 +85,10 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		return -1, ErrorNotFound
 	}
 
-	nv, ok := v.nm.Get(n.Id)
+	nv, ok, err := v.lookup(n.Id)
+	if err != nil {
+		return 0, err
+	}
 	if !ok || nv.Offset.IsZero() {
 		return -1, ErrorNotFound
 	}
@@ -173,9 +191,9 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 	if v.nm == nil {
 		return 0, false, nil
 	}
-	nv, ok := v.nm.Get(id)
-	if !ok || nv.Offset.IsZero() {
-		return 0, false, nil
+	nv, ok, err := v.lookup(id)
+	if err != nil || !ok || nv.Offset.IsZero() {
+		return 0, false, err
 	}
 	return nv.Size, true, nil
 }
@@ -194,7 +212,10 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 	if v.nm == nil {
 		return nil, ErrorNotFound
 	}
-	nv, ok := v.nm.Get(id)
+	nv, ok, err := v.lookup(id)
+	if err != nil {
+		return nil, err
+	}
 	if !ok || nv.Offset.IsZero() {
 		return nil, ErrorNotFound
 	}
@@ -479,11 +500,14 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
 		return ErrorNotFound
 	}
-	nv, ok := v.nm.Get(n.Id)
+	nv, ok, err := v.lookup(n.Id)
 	if readOption.HasSlowRead {
 		v.dataFileAccessLock.RUnlock()
 	}
 
+	if err != nil {
+		return err
+	}
 	if !ok || nv.Offset.IsZero() {
 		return ErrorNotFound
 	}
@@ -532,7 +556,10 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 			if v.nm == nil {
 				return ErrorNotFound
 			}
-			refreshed, found := v.nm.Get(n.Id)
+			refreshed, found, err := v.lookup(n.Id)
+			if err != nil {
+				return err
+			}
 			if err := v.verifyMovedRecord(n, refreshed, found, readOption); err != nil {
 				return err
 			}
@@ -602,8 +629,11 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 				return ErrorNotFound
 			}
 			// the volume is compacted
-			nv, ok = v.nm.Get(n.Id)
-			if err := v.verifyMovedRecord(n, nv, ok, readOption); err != nil {
+			nv, ok, err = v.lookup(n.Id)
+			if err == nil {
+				err = v.verifyMovedRecord(n, nv, ok, readOption)
+			}
+			if err != nil {
 				if readOption.HasSlowRead {
 					v.dataFileAccessLock.RUnlock()
 				}

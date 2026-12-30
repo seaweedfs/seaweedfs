@@ -18,15 +18,19 @@ import (
 )
 
 // stuckTestServer marks volume 7 read-only, with readonlyErr after freezing it
-// locally, and with writableErr cannot mark it writable again.
+// locally, and with writableErr cannot mark it writable again. saved is what it
+// keeps for the volume across restarts, and lastMark the last read-only mark.
 type stuckTestServer struct {
 	trimTestVolumeServer
 	readonlyErr, writableErr error
+	saved                    *volume_server_pb.VolumeInfo
 	frozen, reopened         atomic.Bool
+	lastMark                 atomic.Pointer[volume_server_pb.VolumeMarkReadonlyRequest]
 }
 
-func (s *stuckTestServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+func (s *stuckTestServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
 	s.frozen.Store(true)
+	s.lastMark.Store(req)
 	return &volume_server_pb.VolumeMarkReadonlyResponse{}, s.readonlyErr
 }
 
@@ -37,7 +41,7 @@ func (s *stuckTestServer) VolumeMarkWritable(context.Context, *volume_server_pb.
 
 // the move compares the replicas' vacuum records before it completes
 func (s *stuckTestServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
-	return &volume_server_pb.ReadVolumeFileStatusResponse{}, nil
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: s.saved}, nil
 }
 
 // locatingMaster also tells its clients where volume 7 is.
@@ -101,6 +105,33 @@ func TestTierMoveReopensReplicasWhenTheFreezeFails(t *testing.T) {
 	assert.Contains(t, out, "master unreachable")
 	assert.True(t, ssd.reopened.Load(), "the replica that failed the freeze may be half-marked")
 	assert.Equal(t, hdd.frozen.Load(), hdd.reopened.Load())
+}
+
+// A mark saved with volume.mark outlasts the move, whether it fails or keeps the
+// replica.
+func TestTierMoveKeepsASavedReadonlyMark(t *testing.T) {
+	broken := errors.New("disk is broken")
+	for _, tc := range []struct {
+		name        string
+		readonlyErr error
+		wantMoved   []needle.VolumeId
+	}{
+		{"the move keeps the replica", nil, []needle.VolumeId{7}},
+		{"the move fails", broken, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed := &stuckTestServer{readonlyErr: tc.readonlyErr, saved: &volume_server_pb.VolumeInfo{ReadOnly: true}}
+			moved, _, _ := moveOntoSsdReplica(t, &stuckTestServer{}, sealed)
+			assert.Equal(t, tc.wantMoved, moved)
+			assert.False(t, sealed.reopened.Load())
+
+			canDelete := &stuckTestServer{readonlyErr: tc.readonlyErr, saved: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}}
+			moveOntoSsdReplica(t, &stuckTestServer{}, canDelete)
+			assert.False(t, canDelete.reopened.Load())
+			assert.True(t, canDelete.lastMark.Load().CanDelete, "takes deletes again")
+			assert.True(t, canDelete.lastMark.Load().Persist, "a mark that is not saved does not lift the freeze")
+		})
+	}
 }
 
 // failingUploadTestServer fails the upload, and then cannot reopen the volume.

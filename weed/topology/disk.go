@@ -418,6 +418,23 @@ func (d *Disk) GetVolumesById(id needle.VolumeId) (storage.VolumeInfo, error) {
 	}
 }
 
+// appendReportedVolumes appends the volumes the server has reported, and returns
+// how many others there are: those growth just registered, of which it is not
+// known yet on which physical disk they are. free are the slots left beside all
+// of them.
+func (d *Disk) appendReportedVolumes(dst []storage.VolumeInfo) (reported []storage.VolumeInfo, others, free int64) {
+	d.RLock()
+	defer d.RUnlock()
+	for vid, v := range d.volumes {
+		if _, provisional := d.volumeAddedAt[vid]; provisional {
+			others++
+		} else {
+			dst = append(dst, *v)
+		}
+	}
+	return dst, others, d.FreeSpace()
+}
+
 func (d *Disk) DeleteVolumeById(id needle.VolumeId) {
 	d.Lock()
 	defer d.Unlock()

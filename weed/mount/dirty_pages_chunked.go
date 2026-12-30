@@ -263,8 +263,8 @@ func (pages *ChunkedDirtyPages) Destroy() {
 	pages.uploadPipeline.Shutdown()
 }
 
-func (pages *ChunkedDirtyPages) EvictOneWritableChunk() bool {
-	return pages.uploadPipeline.EvictOneWritableChunk()
+func (pages *ChunkedDirtyPages) EvictOneWritableChunk(inUse bool) bool {
+	return pages.uploadPipeline.EvictOneWritableChunk(inUse)
 }
 
 func (pages *ChunkedDirtyPages) ProactiveFlush(nowNs, idleThresholdNs, maxHoldNs, fillRatio int64, frontierLag int, isSequential bool) bool {

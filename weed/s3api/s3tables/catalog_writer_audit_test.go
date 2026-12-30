@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,8 +62,7 @@ var allowedCatalogWriters = map[string]string{
 // mutation's callers, passes. Writers of other entries that happen to match
 // are listed in allowedCatalogWriters with the reason.
 func TestCatalogWritesGoThroughTheMutation(t *testing.T) {
-	_, self, _, _ := runtime.Caller(0)
-	root := filepath.Join(filepath.Dir(self), "..", "..", "..")
+	root := filepath.Join("..", "..", "..")
 	found := auditCatalogWriters(t, root)
 	var unexpected []string
 	for _, writer := range found {

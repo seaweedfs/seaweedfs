@@ -392,7 +392,7 @@ fn collect_ui_data(
 
         for (_, volume) in loc.iter_volumes() {
             // without waiting for a write, whose disk may be slow or hang
-            let status = volume.collect_status();
+            let status = volume.collect_status().unwrap_or_default();
             let (remote_storage_name, remote_storage_key) = volume.remote_storage_name_key();
             let row = UiVolumeRow {
                 id: volume.id.0,

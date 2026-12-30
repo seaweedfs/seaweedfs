@@ -122,7 +122,8 @@ type FileHandle struct {
 	// had unflushed writes: the handle keeps it, and its flushes fail.
 	takenName atomic.Value // util.FullPath
 	// openedToWrite is the time of the last open for writing, in Unix
-	// nanoseconds: see awaitTakenName.
+	// nanoseconds, or zero once the filer has stored the file at its name
+	// since: see awaitTakenName.
 	openedToWrite atomic.Int64
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
