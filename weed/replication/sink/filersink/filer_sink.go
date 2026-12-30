@@ -689,9 +689,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(existing).(*filer_pb.Entry)},
 		}}
 	}
-	if action != updateSkip {
-		condition = asInspected(existingEntry)
-	}
+	condition = asInspected(existingEntry)
 	isLive, isNewer := false, action == updateSkip
 	// The name became another file, whatever the mtime of the one it leaves.
 	unlinked := len(newEntry.HardLinkId) == 0 && len(oldEntry.GetHardLinkId()) > 0 && fs.sameLink(existingEntry, oldEntry)

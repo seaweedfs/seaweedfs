@@ -540,6 +540,31 @@ func TestMoveEntryKeepsLocalChangeMadeWhileLinking(t *testing.T) {
 	}
 }
 
+// The wait for a lost manifest leaves the target even more time to write.
+func TestMoveEntryKeepsLocalChangeMadeWhileWaitingToLink(t *testing.T) {
+	prevGrace, prevConfirmedGrace := sourceRecoveryGrace, confirmedChunkMissingGrace
+	t.Cleanup(func() { sourceRecoveryGrace, confirmedChunkMissingGrace = prevGrace, prevConfirmedGrace })
+	sourceRecoveryGrace, confirmedChunkMissingGrace = 500*time.Millisecond, 500*time.Millisecond
+
+	linked := proto.Clone(renamed).(*filer_pb.Entry)
+	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 2
+	target, fs := newMoveCluster(t, liveAt(linked))
+	target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
+	local := sourceFile(".m.tmp", 300, 300, "")
+	local.Content = []byte("local")
+	var once sync.Once
+	target.misses = func(id string) bool {
+		if id == "8,01637037d6" {
+			once.Do(func() { target.entries["/dst/.m.tmp"] = local })
+		}
+		return id == "8,01637037d6"
+	}
+	require.Error(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, linked, nil))
+	require.Equal(t, local.Content, target.at("/dst/.m.tmp").Content)
+	require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, linked, nil))
+	require.Equal(t, local.Content, target.at("/dst/m").Content)
+}
+
 // The source can have moved on from the new name before the sink gets to the
 // rename, or not answer for it.
 func TestMoveEntryOfUnfinishedCopyFollowsSource(t *testing.T) {
