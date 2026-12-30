@@ -347,6 +347,16 @@ func TestEarlierRenameOfTheNameAboveMovesNothing(t *testing.T) {
 		}
 		check(t, wfs, dirNumber+2)
 	})
+	t.Run("known, and found again by its handle", func(t *testing.T) {
+		wfs := table(t)
+		renamedNs := time.Now().UnixNano()
+		inode := wfs.inodeToPath.LookupStored(sub, 1, true, false, dirNumber+2, true, renamedNs-1, wfs.inodeToPath.DirMoves())
+		if !wfs.inodeToPath.LookupHandle(sub, inode, true, renamedNs+1, wfs.inodeToPath.DirMoves()) {
+			t.Fatal("the handle is refused")
+		}
+		peerRenamedDirAt(wfs, oldDirName, newDirName, dirNumber, renamedNs)
+		check(t, wfs, inode)
+	})
 	t.Run("its name passed on", func(t *testing.T) {
 		wfs := table(t)
 		const before, joined = util.FullPath("/run/before"), util.FullPath("/run/joined")

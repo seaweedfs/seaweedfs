@@ -506,6 +506,12 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	if ie, known := i.inode2path[inode]; known {
 		ie.nlookup++
 		if isDirectory && i.path2inode[path] == inode { // else it was removed or renamed here since
+			if d := i.dirStates[inode]; d != nil {
+				d.storedNs = max(d.storedNs, commitTsNs)
+				if d.moves < moves {
+					d.moves = moves
+				}
+			}
 			i.directoryFound(path, inode, inode)
 		}
 		return true
