@@ -104,7 +104,14 @@ func TestReplicationVolume_ReplicatedWritesAndSyncsDoNotLogEach(t *testing.T) {
 		if err := v.Sync(context.Background(), last); err != nil {
 			t.Fatal(err)
 		}
-		return buf.String()[before:]
+		// The replica runs in this process too; only the primary's lines count.
+		var own strings.Builder
+		for _, line := range strings.SplitAfter(buf.String()[before:], "\n") {
+			if !strings.Contains(line, " replica: ") {
+				own.WriteString(line)
+			}
+		}
+		return own.String()
 	}
 	logged("info") // the first ones connect
 	for _, state := range []string{"healthy", "degraded"} {
