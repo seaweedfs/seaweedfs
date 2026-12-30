@@ -68,3 +68,33 @@ func TestASilentConnectionToBlockmasterIsMadeAgain(t *testing.T) {
 		}
 	})
 }
+
+// Blockmaster takes long over a call and sends nothing meanwhile: the pings must
+// not make it close the connection.
+func TestASlowCallToBlockmasterIsNotCutOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := bufconn.Listen(1 << 16)
+		slow := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			select {
+			case <-time.After(5 * time.Minute):
+				return handler(ctx, req)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		srv := NewServer(ServerConfig{Unary: []grpc.UnaryServerInterceptor{slow}}, ConnectionAge(MasterConnectionAge))
+		healthpb.RegisterHealthServer(srv, health.NewServer())
+		go func() { _ = srv.Serve(l) }()
+		defer srv.Stop()
+		dial := grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return l.DialContext(ctx) })
+		conn, err := DialMaster("passthrough:///blockmaster", nil, append(MasterReconnect(), dial)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		began := time.Now()
+		if _, err := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}); err != nil {
+			t.Fatalf("the call failed after %v: %v", time.Since(began), err)
+		}
+	})
+}

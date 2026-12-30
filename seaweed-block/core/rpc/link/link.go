@@ -62,9 +62,12 @@ type ServerConfig struct {
 }
 
 // NewServer builds a gRPC server whose calls pass through cfg's interceptors,
-// in order; opts follow.
+// in order; opts follow. It accepts the pings of MasterReconnect: by default
+// gRPC allows one in 5 min and closes the connection after a few more, with the
+// calls that are waiting on it.
 func NewServer(cfg ServerConfig, opts ...grpc.ServerOption) *grpc.Server {
-	all := make([]grpc.ServerOption, 0, len(opts)+2)
+	all := make([]grpc.ServerOption, 0, len(opts)+3)
+	all = append(all, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second}))
 	if len(cfg.Unary) > 0 {
 		all = append(all, grpc.ChainUnaryInterceptor(cfg.Unary...))
 	}
