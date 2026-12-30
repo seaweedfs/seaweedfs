@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"runtime"
 	"slices"
@@ -399,6 +400,51 @@ func TestChangeOfARemovedDirectoryIsNotForALaterOne(t *testing.T) {
 	r.wfs.updateRemovedDir(r.sub, read)
 	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 9 {
 		t.Errorf("stat after the later removal: %v, %d links, mtime %d", code, attr.Nlink, attr.Mtime)
+	}
+}
+
+// Nor is a change of its extended attributes. The directory has many of them, which
+// has a request take a while from reading them to remembering the change.
+func TestXAttrOfARemovedDirectoryIsNotForALaterOne(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.remove()
+	header := fuse.InHeader{NodeId: r.sub}
+	first, later := removedDirEntryOf(5), removedDirEntryOf(9)
+	later.Attributes.Inode = 77
+	first.Extended = map[string][]byte{}
+	for i := 0; i < 5000; i++ {
+		first.Extended[fmt.Sprintf("%suser.%d", XATTR_PREFIX, i)] = []byte("a")
+	}
+	for name, change := range map[string]func() fuse.Status{
+		"set": func() fuse.Status {
+			return r.wfs.SetXAttr(nil, &fuse.SetXAttrIn{InHeader: header}, "user.1", []byte("b"))
+		},
+		"remove": func() fuse.Status { return r.wfs.RemoveXAttr(nil, &header, "user.1") },
+	} {
+		r.wfs.rememberRemovedDir(r.sub, first)
+		start := time.Now()
+		if code := change(); code != fuse.OK {
+			t.Fatalf("%s: %v", name, code)
+		}
+		took := time.Since(start)
+		const rounds = 40
+		for i := 0; i < rounds; i++ {
+			r.wfs.rememberRemovedDir(r.sub, first)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				change()
+			}()
+			for start := time.Now(); time.Since(start) < took*time.Duration(i)/rounds; {
+				runtime.Gosched()
+			}
+			r.wfs.rememberRemovedDir(r.sub, later)
+			<-done
+			if number := r.wfs.removedDirEntry(r.sub).Attributes.Inode; number != 77 {
+				t.Fatalf("%s: round %d: directory %d is remembered, not the later one", name, i, number)
+			}
+		}
 	}
 }
 
