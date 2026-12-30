@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"context"
 	"fmt"
 	"io"
 
@@ -51,21 +50,7 @@ func (c *commandFsCat) Do(args []string, commandEnv *CommandEnv, writer io.Write
 
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
-		request := &filer_pb.LookupDirectoryEntryRequest{
-			Name:      name,
-			Directory: dir,
-		}
-		respLookupEntry, err := filer_pb.LookupEntry(context.Background(), client, request)
-		if err != nil {
-			return err
-		}
-
-		if len(respLookupEntry.Entry.Content) > 0 {
-			_, err = writer.Write(respLookupEntry.Entry.Content)
-			return err
-		}
-
-		return filer.StreamContent(commandEnv.MasterClient, writer, respLookupEntry.Entry.GetChunks(), 0, int64(filer.FileSize(respLookupEntry.Entry)))
+		return filer.StreamFile(client, commandEnv.MasterClient, writer, dir, name)
 
 	})
 

@@ -245,6 +245,9 @@ func UnmarshalRemoteStorageMappings(oldContent []byte) (mappings *remote_pb.Remo
 			glog.Warningf("unmarshal existing mappings: %v", err)
 		}
 	}
+	if mappings.Mappings == nil {
+		mappings.Mappings = make(map[string]*remote_pb.RemoteStorageLocation)
+	}
 	return
 }
 

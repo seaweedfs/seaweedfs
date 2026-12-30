@@ -595,8 +595,8 @@ func (fs *FilerServer) Shutdown() {
 // window after this filer, since each times it from its own ring update.
 const priorOwnerWindowSkew = time.Second
 
-// leaveLockRingBudget bounds the leave: installing the ring update runs lock
-// transfers under the ring lock, which can outlast the removal timeout.
+// leaveLockRingBudget bounds the leave: it waits for the lock transfers that
+// the ring update starts, which can outlast the removal timeout.
 const leaveLockRingBudget = 10 * time.Second
 
 // LeaveLockRing hands this filer's lock-ring keys to its peers while its own
@@ -812,6 +812,11 @@ func (fs *FilerServer) leaveLockRing(removalTimeout time.Duration) {
 		return
 	}
 	ring := fs.filer.Dlm.LockRing
+	// The update that drops this filer is applied only after a ring change in
+	// progress, whose lock transfers must not use up the removal timeout.
+	ring.WaitForCallback()
+	// However the leave ends, a ring change in progress first hands over its locks.
+	defer ring.WaitForCallback()
 	self := fs.option.Host
 	members := ring.GetSnapshot()
 	// A lone filer has no peer to take its keys: leaving would strand lock

@@ -118,6 +118,7 @@ type Filer struct {
 	manifestRetryQueue            *DeletionRetryQueue
 	persistedLogCache             *persistedLogCache
 	metaLogInflight               metaLogInflight
+	metaLogClock                  keptMetaLogClock
 	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
 	// EntryLockTable serializes mutations per entry path. The filer server
@@ -373,6 +374,8 @@ func (f *Filer) AggregateFromPeers(self pb.ServerAddress, existingNodes []*maste
 	// The ring starts empty while peer history sits on disk: mark the pre-startFrom
 	// range evicted so a cursor there reads disk, not the ring's earliest entry.
 	f.MetaAggregator.MetaLogBuffer.MarkEvictedThrough(startFrom.UnixNano())
+	f.keepMetaLogClock(LogFlushInterval)
+	go f.loopKeepMetaLogClock()
 	f.MasterClient.SetOnPeerUpdateFn(func(update *master_pb.ClusterNodeUpdate, startFrom time.Time) {
 		if update.NodeType != cluster.FilerType {
 			return
@@ -514,6 +517,8 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 
 	isFresh = f.setOrLoadFilerStoreSignature(store)
 	f.replayUnflushedMetaLog()
+	f.restoreMetaLogClock()
+	f.keepMetaLogClock(LogFlushInterval) // before anything can be stamped
 
 	// Recover deletions that were pending when a previous process died, and keep
 	// the durable ledger snapshotted while running (see filer_deletion_persist.go).
@@ -1567,6 +1572,7 @@ func (f *Filer) Shutdown() {
 	// applies those old events over newer local state.
 	if f.MetaAggregator != nil {
 		f.MetaAggregator.Shutdown()
+		f.keepMetaLogClock(0)
 	}
 	// Persist the deletion ledger one last time before the store closes, so a
 	// clean shutdown leaves the recovery set exactly consistent with reality.

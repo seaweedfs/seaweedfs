@@ -105,7 +105,8 @@ func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 }
 
 // streamDeleteEntry routes a DeleteEntryRequest through the streaming mux
-// if available, falling back to a unary gRPC call on transport errors.
+// if available, falling back to a unary gRPC call on transport errors, and
+// when the filer could not reach the entry's write owner (writeOwnerDown).
 // answerLost is as with streamCreateEntry: the answer is then that to a delete
 // sent again, after the first one may have removed the entry. By then another
 // client can have put something else than target, what the caller removes, at the
@@ -114,10 +115,12 @@ func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntry
 	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err = wfs.streamMutate.DeleteEntry(ctx, req)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return resp, false, err
 		}
-		if !errors.Is(err, errStreamNotSent) {
+		// One that never went out has removed nothing, nor has a filer that is
+		// not the entry's write owner.
+		if !errors.Is(err, errStreamNotSent) && !filer_pb.IsNotWriteOwner(err) {
 			answerLost.Store(true)
 		}
 		glog.V(1).Infof("streamDeleteEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Name, err)
@@ -145,6 +148,9 @@ func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntry
 		var err error
 		resp, err = client.DeleteEntry(ctx, req)
 		if err != nil {
+			if filer_pb.IsNotWriteOwner(err) {
+				sends.Add(-1) // this one has removed nothing either
+			}
 			return err
 		}
 		// A refused delete arrives in the response, as the stream branch above.

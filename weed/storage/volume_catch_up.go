@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -186,25 +188,32 @@ func (c *CatchUp) Begin() error {
 	}
 	v.dataFileAccessLock.RLock()
 	if v.DataBackend != nil && v.CompactionRevision == c.revision {
-		if _, appendAtNs := v.recordOf(c.tombstones[0], first, 0); appendAtNs != 0 {
+		_, appendAtNs, readErr := v.recordOf(c.tombstones[0], first, 0)
+		if err = readErr; appendAtNs != 0 {
 			c.vacuumedBy = appendAtNs + uint64(CatchUpOverlap)
 		}
 	}
 	v.dataFileAccessLock.RUnlock()
 	slices.Sort(c.tombstones)
-	return nil
+	return err
 }
 
 // recordOf returns the cookie and the append time of a record, 0 when it is not
-// there.
-func (v *Volume) recordOf(key NeedleId, offset Offset, size Size) (cookie Cookie, appendAtNs uint64) {
-	if at := findNeedleOffset(v.DataBackend, v.Version(), offset.ToActualOffset(), key, size); at >= 0 {
-		if n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), at); err == nil {
-			cookie = n.Cookie
-		}
-		appendAtNs, _ = readNeedleAppendAtNs(v.DataBackend, at, size)
+// there. The error is for a read that was refused.
+func (v *Volume) recordOf(key NeedleId, offset Offset, size Size) (cookie Cookie, appendAtNs uint64, err error) {
+	at, err := findNeedleOffset(v.DataBackend, v.Version(), offset.ToActualOffset(), key, size)
+	if err != nil || at < 0 {
+		return 0, 0, err
 	}
-	return
+	n, _, _, headerErr := needle.ReadNeedleHeader(v.DataBackend, v.Version(), at)
+	if headerErr == nil {
+		cookie = n.Cookie
+	}
+	appendAtNs, err = readNeedleAppendAtNs(v.DataBackend, at, size)
+	if err = errors.Join(headerErr, err); !errors.Is(err, backend.ErrDiskHangs) {
+		err = nil
+	}
+	return cookie, appendAtNs, err
 }
 
 // deletedHere tells whether a delete of the needle was here before, as far as
@@ -288,8 +297,12 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 	}
 	if n.Size > 0 {
 		mine := new(needle.Needle)
+		err := mine.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version())
+		if errors.Is(err, backend.ErrDiskHangs) {
+			return false, err
+		}
 		// A write does not replace a record with another cookie.
-		if mine.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version()) != nil || mine.Id != n.Id && mine.Cookie == n.Cookie {
+		if err != nil || mine.Id != n.Id && mine.Cookie == n.Cookie {
 			return true, nil
 		}
 		if mine.Cookie == n.Cookie && mine.Checksum == n.Checksum && bytes.Equal(mine.Data, n.Data) {
@@ -299,7 +312,10 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 		// The clocks may differ. When no delete of this file ever was here, this one
 		// is missing even if it seems older. And a needle without data may be what a
 		// load made of that delete, if its row in the .idx was lost.
-		cookie, ours := v.recordOf(n.Id, nv.Offset, nv.Size)
+		cookie, ours, err := v.recordOf(n.Id, nv.Offset, nv.Size)
+		if err != nil {
+			return false, err
+		}
 		if ours < n.AppendAtNs || !deleted && (known || nv.Size == 0) && cookie == n.Cookie && ours < n.AppendAtNs+uint64(CatchUpOverlap) {
 			return true, nil
 		}

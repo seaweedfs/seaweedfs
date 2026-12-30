@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -126,42 +125,9 @@ func runFilerCat(cmd *Command, args []string) bool {
 
 	err = pb.WithGrpcFilerClient(false, util.RandomInt32(), filerCat.filerAddress, filerCat.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 
-		request := &filer_pb.LookupDirectoryEntryRequest{
-			Name:      name,
-			Directory: dir,
-		}
-		respLookupEntry, err := filer_pb.LookupEntry(context.Background(), client, request)
-		if err != nil {
-			return err
-		}
-
-		entry := respLookupEntry.Entry
-		size, uncached := catSize(entry)
-
-		// a file of a mounted remote has no chunks until it is cached
-		if uncached {
-			resp, err := client.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
-				Directory: dir,
-				Name:      name,
-			})
-			if err != nil {
-				return fmt.Errorf("cache from remote: %w", err)
-			}
-			// the filer answers with the file it has now, which may be another one
-			entry = resp.Entry
-			if size, uncached = catSize(entry); uncached {
-				return errors.New("cache from remote: the file changed and is not cached")
-			}
-		}
-
-		// inline content, with zeros past its end if the file was grown
-		if size == int64(len(entry.Content)) || entry.IsInlineFile() {
-			return filer.WriteInlineContent(writer, entry.Content, 0, size)
-		}
-
 		filerCat.filerClient = client
 
-		return filer.StreamContent(&filerCat, writer, entry.GetChunks(), 0, size)
+		return filer.StreamFile(client, &filerCat, writer, dir, name)
 
 	})
 	if err != nil {
@@ -170,12 +136,4 @@ func runFilerCat(cmd *Command, args []string) bool {
 	}
 
 	return true
-}
-
-// catSize returns how much to read of a file, and whether it has to be cached
-// from its remote first.
-func catSize(entry *filer_pb.Entry) (size int64, uncached bool) {
-	// some writers of inline content leave FileSize at zero
-	size = max(int64(filer.FileSize(entry)), int64(len(entry.Content)))
-	return size, entry.IsInRemoteOnly() && size > int64(len(entry.Content))
 }

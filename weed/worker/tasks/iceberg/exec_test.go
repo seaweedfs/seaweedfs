@@ -2498,7 +2498,7 @@ func TestPersistPlanningIndexUsesMetadataXattrCASGuard(t *testing.T) {
 		return nil
 	}
 
-	err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), &planningIndex{
+	err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", &planningIndex{
 		SnapshotID:   1,
 		ManifestList: "metadata/snap-1.avro",
 		UpdatedAtMs:  time.Now().UnixMilli(),
@@ -2553,14 +2553,14 @@ func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
 		}
 		return state.PlanningIndex
 	}
-	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("older")); err != nil {
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", plan("older")); err != nil {
 		t.Fatalf("seed planning index: %v", err)
 	}
 
 	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
-		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("newer"))
+		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", plan("newer"))
 	}
-	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("")); err != nil {
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", plan("")); err != nil {
 		t.Fatalf("persistPlanningIndex: %v", err)
 	}
 	got := stored()
@@ -2569,6 +2569,43 @@ func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
 	}
 	if got.RewriteManifests == nil {
 		t.Fatal("the retried plan's own section was not written")
+	}
+}
+
+// A commit that lands while a table is planned may keep the snapshot and still
+// change the answer, as a schema change does. The plan is not stored over it.
+func TestPlanningIndexOfAnOlderRecordIsNotStored(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: "metadata/snap-1.avro", SequenceNumber: 1},
+		},
+	}
+	populateTable(t, fs, setup)
+	stored := func() *planningIndex {
+		state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.PlanningIndex
+	}
+	config := normalizeDetectionConfig(Config{Operations: "compact"})
+	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
+		return NewHandler(nil).commitWithRetry(context.Background(), client, setup.BucketName, setup.tablePath(), "v1.metadata.json", Config{MaxCommitRetries: 1},
+			func(_ table.Metadata, builder *table.MetadataBuilder) error {
+				return builder.SetProperties(iceberg.Properties{"changed": "true"})
+			})
+	}
+	detectsMaintenance(t, client, config)
+	if index := stored(); index != nil {
+		t.Errorf("stored a plan of the record before the commit: %+v", index)
+	}
+	detectsMaintenance(t, client, config)
+	if stored() == nil {
+		t.Error("the plan of the current record was not stored")
 	}
 }
 

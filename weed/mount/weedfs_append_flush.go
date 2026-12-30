@@ -199,6 +199,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if !ok {
 		return false, nil
 	}
+	opened := fh.openedToWrite.Load()
 	capCtx, end := commit.begin(ctx)
 	hasConditions, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
 	end()
@@ -295,6 +296,8 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
 		fh.givenUp.Add(1)
+	} else if request.ExpectedInode != 0 {
+		fh.openedToWrite.CompareAndSwap(opened, 0) // the filer had the file at the name
 	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)

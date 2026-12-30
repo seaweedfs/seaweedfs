@@ -1,10 +1,15 @@
 package filer
 
 import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // maxClockLead is the largest lead of a peer's clock that stamps follow. A
@@ -88,4 +93,92 @@ func (p *peerClock) event(now time.Time) {
 	}
 	p.noted = now
 	p.inflight.followClock(max(p.lead.current, p.lead.previous), now)
+}
+
+// KvKeyMetaLogClock keeps in the filer store how far the stamps and claims of the
+// metadata log have come. They do not go back while a filer runs, and must not
+// over a restart either: peers and subscribers go on after what they have read. A
+// filer that starts with its clock behind would stamp its changes below that, and
+// none of them would ever get these.
+const KvKeyMetaLogClock = "filer.metaLog.clock.v1"
+
+// metaLogClockKey is the key it is kept under. A local store is this filer's
+// whatever its host is called when it starts again. Another store can be one that
+// other filers use too. A pod that is started again often has another address,
+// but still its host name.
+func (f *Filer) metaLogClockKey() string {
+	if f.Dlm == nil || slices.Contains(localStores, f.Store.GetName()) {
+		return KvKeyMetaLogClock
+	}
+	return KvKeyMetaLogClock + "." + f.logWriterHost()
+}
+
+// loopKeepMetaLogClock saves it while the filer runs, for a start after a crash.
+func (f *Filer) loopKeepMetaLogClock() {
+	ticker := time.NewTicker(LogFlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-f.deletionQuit:
+			return
+		case <-ticker.C:
+			f.keepMetaLogClock(LogFlushInterval)
+		}
+	}
+}
+
+// keptMetaLogClock is what the saves under it need.
+type keptMetaLogClock struct {
+	sync.Mutex      // a save must not land after a later one
+	closed     bool // the last one is done
+}
+
+// keepMetaLogClock saves what is reached now, and what can be reached until the
+// next save, which is not to come after the last one of 0. While the clock is
+// behind, each stamp and claim is only a nanosecond after the one before.
+func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
+	f.metaLogClock.Lock()
+	defer f.metaLogClock.Unlock()
+	if f.metaLogClock.closed {
+		return
+	}
+	f.metaLogClock.closed = untilNext == 0
+	reached := f.metaLogInflight.fence()
+	end := reached
+	if untilNext > 0 {
+		end = max(reached, time.Now().Add(untilNext).UnixNano()) + int64(time.Second)
+	}
+	value := make([]byte, 16)
+	util.Uint64toBytes(value, uint64(reached))
+	util.Uint64toBytes(value[8:], uint64(end))
+	key := f.metaLogClockKey()
+	if err := f.Store.KvPut(context.Background(), []byte(key), value); err != nil {
+		glog.Warningf("save %s: %v", key, err)
+	}
+}
+
+// restoreMetaLogClock goes on from what the last run had reached if the clock is
+// behind that. If it crashed and the clock is behind by less than what it can
+// have reached since its last save, that cannot be told from a clock that is
+// right.
+func (f *Filer) restoreMetaLogClock() {
+	var value []byte
+	key := f.metaLogClockKey()
+	if err := util.Retry("read "+key, func() (err error) {
+		if value, err = f.Store.KvGet(context.Background(), []byte(key)); errors.Is(err, ErrKvNotFound) {
+			return nil
+		}
+		return err
+	}); err != nil {
+		glog.Fatalf("read %s: %v", key, err) // as without the id of the store
+	}
+	if len(value) != 16 {
+		return
+	}
+	reached, end := int64(util.BytesToUint64(value[:8])), int64(util.BytesToUint64(value[8:]))
+	if behind := time.Duration(reached - time.Now().UnixNano()); behind > 0 {
+		glog.Warningf("the clock is %v behind what this filer has already reported: changes are stamped after that until the clock has passed it", behind)
+		f.metaLogInflight.delivered(end)
+		f.startedTsNs = max(f.startedTsNs, end) // what the last run wrote is from before this start
+	}
 }
