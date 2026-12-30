@@ -120,6 +120,49 @@ func TestPrimaryRestarted(t *testing.T) {
 	}
 }
 
+// A snapshot that did not pass the promotion gate drops nothing that was asked
+// for on the gate's last one: the refresh of a volume that is being created or
+// whose epoch table is invalid, or a failover. One that the gate marked does.
+func TestTopologyController_ASnapshotLeftToTheGateKeepsWhatWasAsked(t *testing.T) {
+	line := AuthorityBasis{Assigned: true, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "d1", CtrlAddr: "c1", Incarnation: "r1-a"}
+	for _, c := range []struct {
+		name string
+		edit func(r1, r2 *ReplicaCandidate) // for the gate's snapshot
+		want AskIntent
+	}{
+		{"a refresh", func(r1, r2 *ReplicaCandidate) {}, IntentRefreshEndpoint},
+		{"a failover", func(r1, r2 *ReplicaCandidate) { r1.ReadyForPrimary, r2.ReadyForPrimary = false, true }, IntentReassign},
+	} {
+		for _, kept := range []bool{true, false} {
+			reader := newFakeBasisReader()
+			reader.Set("v1", "r1", line)
+			ctrl := NewTopologyController(TopologyControllerConfig{}, reader)
+			submit := func(edit func(r1, r2 *ReplicaCandidate)) {
+				r1, r2, r3 := candidate("r1", "s1", "d1", "c1", 10), candidate("r2", "s2", "d2", "c2", 20), candidate("r3", "s3", "d3", "c3", 30)
+				r1.Incarnation, r2.ReadyForPrimary, r3.ReadyForPrimary = "r1-b", false, false
+				edit(&r1, &r2)
+				if err := ctrl.SubmitClusterSnapshot(ClusterSnapshot{
+					CollectedRevision: 2,
+					Servers:           []ServerObservation{{ServerID: "s1", Reachable: true, Eligible: true}, {ServerID: "s2", Reachable: true, Eligible: true}, {ServerID: "s3", Reachable: true, Eligible: true}},
+					Volumes:           []VolumeTopologySnapshot{clusterVolume("v1", line, r1, r2, r3)},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			submit(c.edit)
+			submit(func(r1, _ *ReplicaCandidate) { r1.LeftToGate, r1.ReissuedByGate = kept, !kept })
+			if got := ctrl.LastOutcome("v1"); got != "no ask: "+leftToGate {
+				t.Fatalf("%s, kept %t: outcome %q", c.name, kept, got)
+			}
+			if !kept {
+				expectNoNext(t, ctrl)
+			} else if ask := nextAskOrFail(t, ctrl); ask.Intent != c.want {
+				t.Fatalf("%s: the ask kept is %+v, want intent %v", c.name, ask, c.want)
+			}
+		}
+	}
+}
+
 // The promotion gate continues a restarted primary itself, at the next epoch.
 // For one that it has marked the controller asks nothing, whatever it would ask
 // for the same snapshot without the mark.

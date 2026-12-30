@@ -370,7 +370,7 @@ func TestARestartedPrimaryIsLeftToTheGateOnlyOnceItsVolumeIsReady(t *testing.T) 
 	marked := func() bool {
 		snap := restartedRF3()
 		h.leaveRestartsToGate(&snap)
-		return snap.Volumes[0].Slots[0].ReissuedByGate
+		return snap.Volumes[0].Slots[0].LeftToGate
 	}
 	if marked() {
 		t.Fatal("left to the gate, which does not see the volume")

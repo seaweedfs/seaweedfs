@@ -835,9 +835,10 @@ func (h *Host) continueRestarted(volumeID string, current authority.AuthorityBas
 }
 
 // leaveRestartsToGate marks, in a snapshot of the observation host, the
-// restarted primaries that the promotion gate continues: this snapshot does not
-// pass the gate and goes to the same controller. The controller still refreshes
-// the volumes that the product loop does not take.
+// restarted primaries of the volumes that the product loop takes: this snapshot
+// does not pass the gate and goes to the same controller, where it must neither
+// refresh such a line nor drop what the gate's snapshot asked for. The
+// controller still refreshes the other volumes.
 func (h *Host) leaveRestartsToGate(snap *authority.ClusterSnapshot) {
 	if !h.cfg.LifecycleProductLoop || h.lifecycle == nil {
 		return
@@ -848,7 +849,7 @@ func (h *Host) leaveRestartsToGate(snap *authority.ClusterSnapshot) {
 			continue
 		}
 		if p, ok := h.lifecycle.Placements.GetPlacementSnapshot(vol.VolumeID); ok {
-			_, vol.Slots[i].ReissuedByGate = acceptedTopologyFromPlacementIntents(h.readyPlacements([]lifecycle.PlacementIntent{p}))
+			_, vol.Slots[i].LeftToGate = acceptedTopologyFromPlacementIntents(h.readyPlacements([]lifecycle.PlacementIntent{p}))
 		}
 	}
 }

@@ -55,6 +55,10 @@ type ReplicaCandidate struct {
 	// continues it at the next epoch. The controller asks nothing for the
 	// volume: a refresh would let it write on in the epoch it has.
 	ReissuedByGate bool
+	// LeftToGate: this current primary restarted, and the snapshot did not
+	// pass the promotion gate. The controller asks nothing on it and keeps
+	// what it asked for on the gate's last snapshot.
+	LeftToGate bool
 }
 
 // VolumeTopologySnapshot is the complete point-in-time topology and
