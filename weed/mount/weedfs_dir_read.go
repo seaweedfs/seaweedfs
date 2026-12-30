@@ -628,6 +628,9 @@ func (wfs *WFS) awaitDirPath(ctx context.Context, inode uint64) (path util.FullP
 		if wfs.removedDirAt(inode, path) != nil {
 			return "", fuse.ENOENT // the end, as of any removed directory
 		}
+		if ctx.Err() != nil {
+			return "", fuse.EINTR // also when the lookup outlasted the wait
+		}
 		if time.Since(start) > lostNameWait {
 			return "", fuse.Status(syscall.ESTALE)
 		}

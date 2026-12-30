@@ -29,6 +29,7 @@ type pagingFiler struct {
 	pageRead  func(dir util.FullPath) // runs after each page that has entries, if set
 	lookups   atomic.Int32
 	lookupErr error // answers them, if set
+	hangs     bool  // they wait until they are canceled
 	answered  int32 // how many get an answer before that
 }
 
@@ -62,7 +63,11 @@ func (s *pagingFiler) ListEntries(r *filer_pb.ListEntriesRequest, stream filer_p
 }
 
 func (s *pagingFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if n := s.lookups.Add(1); s.lookupErr != nil && n > s.answered {
+	if n := s.lookups.Add(1); (s.lookupErr != nil || s.hangs) && n > s.answered {
+		if s.hangs {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		return nil, s.lookupErr
 	}
 	return s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
@@ -342,6 +347,11 @@ func TestListingOfADirectoryThatIsGone(t *testing.T) {
 			m.srv.answered = m.srv.lookups.Load() + 2 // the build and the listing find that it left
 		}, want: fuse.Status(syscall.ESTALE), atLeast: lostNameWait},
 		"interrupted": {begin: func(m *movedDirTest, interrupt func()) { m.rename(oldDirName, newDirName); m.soon(interrupt) }, want: fuse.EINTR},
+		"interrupted in a lookup that outlasts the wait": {begin: func(m *movedDirTest, interrupt func()) {
+			m.rename(oldDirName, newDirName)
+			m.srv.hangs, m.srv.answered = true, m.srv.lookups.Load()+2
+			time.AfterFunc(lostNameWait*11/10, interrupt)
+		}, want: fuse.EINTR, atLeast: lostNameWait},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := newMovedDirTest(t, 3)
