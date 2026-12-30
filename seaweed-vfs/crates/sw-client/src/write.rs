@@ -48,7 +48,7 @@ pub struct UnsavedWrites<'a> {
     pub mtime: Option<(i64, i32)>,
 }
 
-/// The entry holds inline content that the session never saw.
+/// The entry's inline content is not what the session began with.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InlineChanged;
 
@@ -58,33 +58,33 @@ impl UnsavedWrites<'_> {
     /// get shorter. The chunk list also names the uploads that newer ones
     /// cover, for the filer to delete; [`compact_shadowed`] drops them.
     pub fn apply(&self, entry: &mut Entry) -> std::result::Result<(), InlineChanged> {
-        if !entry.content.is_empty() && entry.content != self.inline {
+        // A save whose answer was lost may have stored some of the uploads, and
+        // the size with them. Another client can have cut the file since.
+        let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
+        let (saved, new): (Vec<_>, Vec<_>) = self
+            .uploaded
+            .iter()
+            .cloned()
+            .partition(|c| file_id_string(c).is_some_and(|f| named.contains(&f)));
+        // The uploads hold all of the inline content, not only what was written.
+        if entry.content != self.inline && (saved.is_empty() || !entry.content.is_empty()) {
             return Err(InlineChanged);
         }
         entry.content.clear();
-        let stored = std::mem::take(&mut entry.chunks);
-        // A save whose answer was lost may have stored some of them.
-        let named: HashSet<String> = stored.iter().filter_map(file_id_string).collect();
-        let mut chunks = stored.clone();
-        chunks.extend(
-            self.uploaded
-                .iter()
-                .filter(|c| !file_id_string(c).is_some_and(|f| named.contains(&f)))
-                .cloned(),
-        );
-        entry.chunks = compact_shadowed(chunks);
-        let covered = unpublished_covered(self.uploaded, &stored, &entry.chunks);
-        entry.chunks.extend(covered);
-
         let attributes = entry.attributes.get_or_insert_with(Default::default);
-        let written = self.uploaded.iter().map(|c| c.offset as u64 + c.size).max();
+        let written = new.iter().map(|c| c.offset as u64 + c.size).max();
         attributes.file_size = attributes.file_size.max(written.unwrap_or(0));
-        if self.size > self.saved_size {
+        if self.size > self.saved_size && saved.is_empty() {
             attributes.file_size = attributes.file_size.max(self.size);
         }
         if let Some(mtime) = self.mtime {
             (attributes.mtime, attributes.mtime_ns) = mtime;
         }
+
+        let stored = std::mem::take(&mut entry.chunks);
+        entry.chunks = compact_shadowed(stored.iter().cloned().chain(new).collect());
+        let covered = unpublished_covered(self.uploaded, &stored, &entry.chunks);
+        entry.chunks.extend(covered);
         Ok(())
     }
 }

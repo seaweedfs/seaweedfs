@@ -86,6 +86,27 @@ fn a_save_sent_again_names_each_chunk_once() {
 }
 
 #[test]
+fn a_save_sent_again_does_not_undo_a_cut_that_came_after_the_first() {
+    let mut uploaded = vec![chunk("3,c", 0, 15, 7)];
+    let mut entry = file("f", 9, &["1,a"]);
+    writes(&uploaded, 15).apply(&mut entry).unwrap();
+    assert_eq!(size(&entry), 15);
+    // Its answer is lost, and another client cuts the file.
+    entry.chunks[0].size = 5;
+    entry.attributes.as_mut().unwrap().file_size = 5;
+    let cut = entry.clone();
+    writes(&uploaded, 15).apply(&mut entry).unwrap();
+    assert_eq!(entry, cut);
+
+    uploaded.push(chunk("3,d", 7, 1, 8));
+    writes(&uploaded, 15).apply(&mut entry).unwrap();
+    assert_eq!(
+        (size(&entry), chunks(&entry)),
+        (8, vec![("3,c", 5), ("3,d", 1)])
+    );
+}
+
+#[test]
 fn a_save_names_the_uploads_that_newer_ones_cover() {
     let uploaded = [chunk("3,c", 0, 10, 7), chunk("3,d", 0, 10, 8)];
     let mut entry = file("f", 9, &["1,a"]);
@@ -95,7 +116,7 @@ fn a_save_names_the_uploads_that_newer_ones_cover() {
 }
 
 #[test]
-fn a_save_does_not_drop_inline_content_the_session_never_saw() {
+fn a_save_is_refused_when_the_inline_content_is_not_the_sessions() {
     let uploaded = [chunk("3,c", 0, 3, 7)];
     let mut entry = file("f", 9, &[]);
     entry.content = b"new".to_vec();
@@ -109,4 +130,12 @@ fn a_save_does_not_drop_inline_content_the_session_never_saw() {
     };
     seen.apply(&mut entry).unwrap();
     assert!(entry.content.is_empty());
+    seen.apply(&mut entry).unwrap();
+    assert_eq!(chunks(&entry), [("3,c", 3)]);
+
+    // Another client stored the content as chunks, and changed it.
+    let mut entry = file("f", 9, &["2,b"]);
+    let before = entry.clone();
+    assert_eq!(seen.apply(&mut entry), Err(InlineChanged));
+    assert_eq!(entry, before);
 }
