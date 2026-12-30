@@ -890,13 +890,21 @@ func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
 	}
 	for _, tc := range []struct {
-		name string
-		null int64
-		want string
-	}{{"newer", 250, "null"}, {"of the same second", 200, "200"}, {"between two versions", 150, "200"}, {"older", 50, "200"}} {
+		name   string
+		newest int64
+		null   int64
+		want   string
+	}{
+		{"newer", 200, 250, "null"},
+		{"of the same second", 200, 200, "200"},
+		{"between two versions", 200, 150, "200"},
+		{"older", 200, 50, "200"},
+		// A slow copy has the time of its start, and the id of its end.
+		{"newer than a copy that started before the other versions", 20, 30, "null"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entries := []*filer_pb.Entry{version("100", 100), version("200", 200), version("null", tc.null)}
-			for _, pageSize := range []int{3, 1} {
+			entries := []*filer_pb.Entry{version("050", 50), version("100", 100), version("200", tc.newest), version("null", tc.null)}
+			for _, pageSize := range []int{4, 3, 2, 1} {
 				_, latest, _, _, err := scanLatestVersionEntry(func(_, _, startFrom string, _ bool, _ uint32) ([]*filer_pb.Entry, bool, error) {
 					from := 0
 					for from < len(entries) && startFrom != "" && entries[from].Name <= startFrom {

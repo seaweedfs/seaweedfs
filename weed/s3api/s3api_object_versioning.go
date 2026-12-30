@@ -2079,14 +2079,8 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 			return fmt.Errorf("failed to list versions: %w", err)
 		}
 		totalEntries += len(entries)
-		if pageEntry, pageId, pageFile, pageDM := selectLatestVersion(entries); pageEntry != nil {
-			if latestVersionEntry == nil || isNewerVersion(pageEntry, pageId, latestVersionEntry, latestVersionId) {
-				latestVersionEntry = pageEntry
-				latestVersionId = pageId
-				latestVersionFileName = pageFile
-				latestIsDeleteMarker = pageDM
-			}
-		}
+		// v_null is listed last, and compares by time with the newest of all pages.
+		latestVersionEntry, latestVersionId, latestVersionFileName, latestIsDeleteMarker = selectLatestVersion(append([]*filer_pb.Entry{latestVersionEntry}, entries...))
 		// Count entries with no derivable version id as orphans for diagnostics,
 		// using the same detection as selectLatestVersion.
 		for _, e := range entries {
@@ -2656,14 +2650,8 @@ func scanLatestVersionEntry(list entryLister, versionsDir string) (latestEntry *
 		if listErr != nil {
 			return nil, "", "", false, fmt.Errorf("list %s: %w", versionsDir, listErr)
 		}
-		if pageEntry, pageId, pageFile, pageDM := selectLatestVersion(entries); pageEntry != nil {
-			if latestEntry == nil || isNewerVersion(pageEntry, pageId, latestEntry, latestVersionId) {
-				latestEntry = pageEntry
-				latestVersionId = pageId
-				latestVersionFileName = pageFile
-				isDeleteMarker = pageDM
-			}
-		}
+		// v_null is listed last, and compares by time with the newest of all pages.
+		latestEntry, latestVersionId, latestVersionFileName, isDeleteMarker = selectLatestVersion(append([]*filer_pb.Entry{latestEntry}, entries...))
 		if isLast || len(entries) == 0 {
 			break
 		}
