@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -254,8 +255,9 @@ func (jsd *JSONSchemaDecoder) objectSchemaToRecordType(schemaDoc map[string]inte
 	fields := make([]*schema_pb.Field, 0, len(properties))
 	fieldIndex := int32(0)
 
-	for fieldName, fieldSchema := range properties {
-		fieldSchemaMap, ok := fieldSchema.(map[string]interface{})
+	// in a fixed order, for the same schema to give the same type each time
+	for _, fieldName := range slices.Sorted(maps.Keys(properties)) {
+		fieldSchemaMap, ok := properties[fieldName].(map[string]interface{})
 		if !ok {
 			continue
 		}

@@ -12,7 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 const (
@@ -494,6 +502,157 @@ func TestFilerHandlerProxiesChunkForAuthorizedCaller(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("authorized chunk proxy returned %d, want 400 from the fid check", w.Code)
+	}
+}
+
+// One replica's failure says nothing about the others: the client gets the chunk
+// if any of them has it, and a 404 for the chunk only if all of them say so.
+func TestProxyReadTriesEveryReplica(t *testing.T) {
+	answer := func(status int, notLocal, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if notLocal != "" {
+				w.Header().Set(respVolumeNotLocal, notLocal)
+			}
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+		}
+	}
+	has := answer(http.StatusOK, "", "chunk")
+	lacksChunk := answer(http.StatusNotFound, "", "")
+	lacksVolume := answer(http.StatusNotFound, "true", "")
+	broken := answer(http.StatusInternalServerError, "", "disk error")
+	busy := answer(http.StatusTooManyRequests, "", "busy")
+	stalls := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}
+
+	for _, tc := range []struct {
+		name     string
+		replicas []http.HandlerFunc // nil is a server that is down
+		status   int
+		body     string
+		notLocal string
+	}{
+		{"one replica lacks the chunk", []http.HandlerFunc{lacksChunk, has}, http.StatusOK, "chunk", ""},
+		{"one replica lacks the volume", []http.HandlerFunc{lacksVolume, has}, http.StatusOK, "chunk", ""},
+		{"one replica is down", []http.HandlerFunc{nil, has}, http.StatusOK, "chunk", ""},
+		{"one replica fails", []http.HandlerFunc{broken, has}, http.StatusOK, "chunk", ""},
+		{"one replica is busy", []http.HandlerFunc{busy, has}, http.StatusOK, "chunk", ""},
+		{"one replica stalls in its answer", []http.HandlerFunc{stalls, has}, http.StatusOK, "chunk", ""},
+		{"all lack the chunk", []http.HandlerFunc{lacksChunk, lacksChunk}, http.StatusNotFound, "", ""},
+		{"the other is down", []http.HandlerFunc{lacksChunk, nil}, http.StatusInternalServerError, "", ""},
+		{"the other fails", []http.HandlerFunc{lacksChunk, broken}, http.StatusInternalServerError, "disk error", ""},
+		{"the other is busy", []http.HandlerFunc{lacksChunk, busy}, http.StatusTooManyRequests, "busy", ""},
+		{"the other lacks the volume", []http.HandlerFunc{lacksChunk, lacksVolume}, http.StatusNotFound, "", "true"},
+		{"the only one fails", []http.HandlerFunc{broken}, http.StatusInternalServerError, "disk error", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var urls []string
+			for _, handler := range tc.replicas {
+				server := httptest.NewServer(handler)
+				host := server.Listener.Addr().String()
+				t.Cleanup(func() { proxySemaphores.Delete(host) })
+				if handler == nil {
+					server.Close()
+				} else {
+					t.Cleanup(server.Close)
+				}
+				urls = append(urls, server.URL+"/"+proxyTestFileId)
+			}
+			for range urls {
+				fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", "")}
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodGet, "http://filer:8888/?proxyChunkId="+proxyTestFileId, nil)
+				fs.proxyToVolumeServerURL(w, r, proxyTestFileId, urls...)
+				if w.Code != tc.status || w.Body.String() != tc.body {
+					t.Errorf("got %d %q, want %d %q", w.Code, w.Body.String(), tc.status, tc.body)
+				}
+				if got := w.Header().Get(respVolumeNotLocal); got != tc.notLocal {
+					t.Errorf("%s = %q, want %q", respVolumeNotLocal, got, tc.notLocal)
+				}
+				urls = append(urls[1:], urls[0])
+			}
+		})
+	}
+}
+
+// proxyReplicasMaster tells its clients that volume 3 is on every one of hosts.
+type proxyReplicasMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	hosts []string
+}
+
+func (m *proxyReplicasMaster) KeepConnected(stream grpc.BidiStreamingServer[master_pb.KeepConnectedRequest, master_pb.KeepConnectedResponse]) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	for _, host := range m.hosts {
+		if err := stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{
+			Url: host, PublicUrl: host, NewVids: []uint32{3},
+		}}); err != nil {
+			return err
+		}
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// A read goes on to the next replica. A write is sent once, as its body cannot
+// be read again.
+func TestProxyToVolumeServerReplicas(t *testing.T) {
+	var hits atomic.Int32
+	var hosts []string
+	for _, status := range []int{http.StatusNotFound, http.StatusOK} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(status)
+		}))
+		host := strings.TrimPrefix(server.URL, "http://")
+		t.Cleanup(func() {
+			server.Close()
+			proxySemaphores.Delete(host)
+		})
+		hosts = append(hosts, host)
+	}
+
+	masterAddr := startFakeMasterServerForLeaderLookup(t, &proxyReplicasMaster{hosts: hosts})
+	masterClient := wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "test", cluster.FilerType,
+		pb.ServerAddress("localhost:0"), "", "", *pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"master": masterAddr}))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go masterClient.KeepConnectedToMaster(ctx)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if locations, _ := masterClient.GetLocations(3); len(locations) == len(hosts) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("volume 3 does not have both locations")
+		}
+	}
+
+	fs := &FilerServer{
+		filer:       &filer.Filer{MasterClient: masterClient},
+		volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", ""),
+	}
+	for i := 0; i < 20; i++ {
+		w := httptest.NewRecorder()
+		fs.proxyToVolumeServer(w, httptest.NewRequest(http.MethodGet, "http://filer:8888/?proxyChunkId="+proxyTestFileId, nil), proxyTestFileId)
+		if w.Code != http.StatusOK {
+			t.Fatalf("read %d got %d although one replica has the chunk", i, w.Code)
+		}
+	}
+
+	hits.Store(0)
+	w := httptest.NewRecorder()
+	fs.proxyToVolumeServer(w, httptest.NewRequest(http.MethodPost, "http://filer:8888/?proxyChunkId="+proxyTestFileId, strings.NewReader("chunk")), proxyTestFileId)
+	if w.Code != http.StatusInternalServerError || hits.Load() != 1 {
+		t.Errorf("write got %d after %d requests, want 500 after 1", w.Code, hits.Load())
 	}
 }
 

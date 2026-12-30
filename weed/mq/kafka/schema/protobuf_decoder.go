@@ -7,7 +7,6 @@ import (
 
 	"github.com/jhump/protoreflect/desc/protoparse"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
@@ -72,16 +71,8 @@ func NewProtobufDecoderFromString(schemaStr string) (*ProtobufDecoder, error) {
 		return nil, fmt.Errorf("no file descriptors found in schema")
 	}
 
-	fileDesc := fileDescs[0]
-
-	// Convert to protoreflect FileDescriptor
-	fileDescProto := fileDesc.AsFileDescriptorProto()
-
-	// Create a FileDescriptor from the proto
-	protoFileDesc, err := protodesc.NewFile(fileDescProto, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create file descriptor: %w", err)
-	}
+	// with its imports resolved, such as google/protobuf/timestamp.proto
+	protoFileDesc := fileDescs[0].UnwrapFile()
 
 	// Find the first message in the file
 	messages := protoFileDesc.Messages()
@@ -93,6 +84,36 @@ func NewProtobufDecoderFromString(schemaStr string) (*ProtobufDecoder, error) {
 	msgDesc := messages.Get(0)
 
 	return NewProtobufDecoderFromDescriptor(msgDesc), nil
+}
+
+// at is the decoder of the message at a path of message indexes in the schema, nil when there is none
+func (pd *ProtobufDecoder) at(indexes []int) *ProtobufDecoder {
+	messages := pd.descriptor.ParentFile().Messages()
+	var message protoreflect.MessageDescriptor
+	for _, index := range indexes {
+		if index >= messages.Len() {
+			return nil
+		}
+		message = messages.Get(index)
+		messages = message.Messages()
+	}
+	if message == nil {
+		return nil
+	}
+	return NewProtobufDecoderFromDescriptor(message)
+}
+
+// splitMessageIndexes separates a payload's message-index list from the message, and returns the
+// decoder of that message. A payload without a list, which the gateway has always taken, is the first
+// message: a message cannot start with a zero byte, and what reads as a list counts as one only when
+// it names a message of the schema
+func (pd *ProtobufDecoder) splitMessageIndexes(payload []byte) ([]int, []byte, *ProtobufDecoder) {
+	if indexes, n := readMessageIndexes(payload); n > 0 {
+		if decoder := pd.at(indexes); decoder != nil {
+			return indexes, payload[n:], decoder
+		}
+	}
+	return nil, payload, pd
 }
 
 // Decode decodes Protobuf binary data to a Go map representation

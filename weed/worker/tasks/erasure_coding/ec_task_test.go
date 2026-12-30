@@ -156,7 +156,7 @@ func TestGenerateEcShardsLocallyStampsEncodeIdentity(t *testing.T) {
 	localFiles, err := task.copyVolumeFilesToWorker(ctx, t.TempDir())
 	require.NoError(t, err)
 
-	shardFiles, err := task.generateEcShardsLocally(localFiles, t.TempDir())
+	shardFiles, err := task.generateEcShardsLocally(ctx, localFiles, t.TempDir())
 	require.NoError(t, err)
 
 	vifPath := shardFiles["vif"]
@@ -209,7 +209,7 @@ func TestGenerateEcShardsLocallyUsesAdminGeneration(t *testing.T) {
 	localFiles, err := task.copyVolumeFilesToWorker(ctx, t.TempDir())
 	require.NoError(t, err)
 
-	shardFiles, err := task.generateEcShardsLocally(localFiles, t.TempDir())
+	shardFiles, err := task.generateEcShardsLocally(ctx, localFiles, t.TempDir())
 	require.NoError(t, err)
 
 	vi, _, found, err := volume_info.MaybeLoadVolumeInfo(shardFiles["vif"])
@@ -260,7 +260,7 @@ func TestGenerateEcShardsLocallyCarriesExpiry(t *testing.T) {
 	localFiles, err := task.copyVolumeFilesToWorker(ctx, t.TempDir())
 	require.NoError(t, err)
 
-	shardFiles, err := task.generateEcShardsLocally(localFiles, t.TempDir())
+	shardFiles, err := task.generateEcShardsLocally(ctx, localFiles, t.TempDir())
 	require.NoError(t, err)
 
 	vi, _, found, err := volume_info.MaybeLoadVolumeInfo(shardFiles["vif"])

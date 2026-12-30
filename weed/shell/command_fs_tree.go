@@ -60,6 +60,9 @@ func treeTraverseDirectory(writer io.Writer, filerClient filer_pb.FilerClient, d
 
 	prefix.addMarker(level)
 
+	// the first failure below this directory; the rest is still listed
+	var subErr error
+
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, dir, name, func(entry *filer_pb.Entry, isLast bool) error {
 		if level < 0 && name != "" {
 			if entry.Name != name {
@@ -75,13 +78,18 @@ func treeTraverseDirectory(writer io.Writer, filerClient filer_pb.FilerClient, d
 			dirCount, fCount, terr := treeTraverseDirectory(writer, filerClient, subDir, "", prefix, level+1)
 			directoryCount += dirCount
 			fileCount += fCount
-			err = terr
+			if terr != nil && subErr == nil {
+				subErr = terr
+			}
 		} else {
 			fileCount++
 		}
 		return nil
 	})
-	return
+	if err != nil && subErr == nil {
+		subErr = fmt.Errorf("list %s: %w", dir, err)
+	}
+	return directoryCount, fileCount, subErr
 }
 
 type Prefix struct {

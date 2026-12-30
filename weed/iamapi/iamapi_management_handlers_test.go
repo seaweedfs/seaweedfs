@@ -41,6 +41,28 @@ func (m *mockIamS3ApiConfig) PutPolicies(policies *Policies) (err error) {
 	return nil
 }
 
+func TestGroupsHaveAnArnAndPath(t *testing.T) {
+	iama := &IamApiServer{s3ApiConfig: &mockIamS3ApiConfig{}}
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "u"}}}
+	created, iamErr := iama.CreateGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	assert.Nil(t, iamErr)
+	s3cfg.Groups[0].Members = []string{"u"}
+	got, iamErr := iama.GetGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	assert.Nil(t, iamErr)
+	forUser, iamErr := iama.ListGroupsForUser(s3cfg, url.Values{"UserName": {"u"}})
+	assert.Nil(t, iamErr)
+
+	for name, group := range map[string]*iam.Group{
+		"CreateGroup":       &created.CreateGroupResult.Group,
+		"GetGroup":          &got.GetGroupResult.Group,
+		"ListGroups":        iama.ListGroups(s3cfg, url.Values{}).ListGroupsResult.Groups[0],
+		"ListGroupsForUser": forUser.ListGroupsForUserResult.Groups[0],
+	} {
+		assert.Equal(t, "arn:aws:iam::000000000000:group/g", aws.StringValue(group.Arn), name)
+		assert.Equal(t, "/", aws.StringValue(group.Path), name)
+	}
+}
+
 func TestGetActionsUserPath(t *testing.T) {
 
 	policyDocument := policy_engine.PolicyDocument{
@@ -88,6 +110,24 @@ func TestGetActionsWildcardPath(t *testing.T) {
 		"WriteAcp",
 	}
 	assert.Equal(t, expectedActions, actions)
+}
+
+func TestGetActionsColonInPath(t *testing.T) {
+	policyDocument := policy_engine.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy_engine.PolicyStatement{
+			{
+				Effect:   policy_engine.PolicyEffectAllow,
+				Action:   policy_engine.NewStringOrStringSlice("s3:Get*"),
+				Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::shared/home/${aws:username}/*"),
+			},
+		},
+	}
+
+	actions, err := GetActions(&policyDocument)
+
+	assert.Nil(t, err)
+	assert.Equal(t, []string{"Read:shared/home/${aws:username}/*"}, actions)
 }
 
 func TestGetActionsInvalidAction(t *testing.T) {
@@ -911,4 +951,35 @@ func TestCreateAccessKeyRejectsPartialSupply(t *testing.T) {
 	_, iamErr = iama.CreateAccessKey(s3cfg, values)
 	assert.NotNil(t, iamErr)
 	assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
+}
+
+// The documents read the same with and without the URL decoding that clients of
+// IAM do.
+func TestPolicyDocumentsSurviveURLDecoding(t *testing.T) {
+	const resource = "arn:aws:s3:::b/c++ 50%25/*"
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}, Groups: []*iam_pb.Group{{Name: "g"}}}
+	iama := &IamApiServer{s3ApiConfig: &mockIamS3ApiConfig{}}
+	values := url.Values{"UserName": {"alice"}, "GroupName": {"g"}, "PolicyName": {"p"},
+		"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["` + resource + `"]}]}`}}
+	_, iamErr := iama.PutUserPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+	user, iamErr := iama.GetUserPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+	_, iamErr = iama.PutGroupPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+	group, iamErr := iama.GetGroupPolicy(s3cfg, values)
+	assert.Nil(t, iamErr)
+
+	for name, document := range map[string]string{
+		"GetUserPolicy":  user.GetUserPolicyResult.PolicyDocument,
+		"GetGroupPolicy": group.GetGroupPolicyResult.PolicyDocument,
+	} {
+		decoded, err := url.QueryUnescape(document)
+		assert.NoError(t, err, name)
+		for _, text := range []string{document, decoded} {
+			var got policy_engine.PolicyDocument
+			assert.NoError(t, json.Unmarshal([]byte(text), &got), name)
+			assert.Equal(t, []string{resource}, got.Statement[0].Resource.Strings(), name)
+		}
+	}
 }

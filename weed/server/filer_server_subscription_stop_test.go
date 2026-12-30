@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -146,5 +152,70 @@ func TestEachLogEntryFnEndsOnCancel(t *testing.T) {
 	done, err := fn(&filer_pb.LogEntry{})
 	if !done || err != nil {
 		t.Fatalf("cancelled subscription returned done=%v err=%v, want a clean end", done, err)
+	}
+}
+
+// A mount keeps its write stream open for as long as it runs, so the filer has
+// to end it, or GracefulStop waits out its timeout on it. What the filer took
+// from the stream is stored and answered first.
+func TestStopSubscriptionsEndsWriteStreams(t *testing.T) {
+	fs, store := newTxnTestServer(t, nil)
+	fs.subscriptionsStopped, fs.stopSubscriptions = context.WithCancel(context.Background())
+	storing, stored := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(stored) })
+	t.Cleanup(release)
+	store.afterOp = func(_ string, p util.FullPath) {
+		if p == "/d/slow" {
+			close(storing)
+			<-stored
+		}
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, fs)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	open := func() grpc.BidiStreamingClient[filer_pb.StreamMutateEntryRequest, filer_pb.StreamMutateEntryResponse] {
+		stream, err := filer_pb.NewSeaweedFilerClient(conn).StreamMutateEntry(ctx)
+		require.NoError(t, err)
+		return stream
+	}
+	idle, writing := open(), open()
+	require.NoError(t, writing.Send(&filer_pb.StreamMutateEntryRequest{RequestId: 7, Request: &filer_pb.StreamMutateEntryRequest_CreateRequest{
+		CreateRequest: &filer_pb.CreateEntryRequest{Directory: "/d", Entry: &filer_pb.Entry{Name: "slow", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}},
+	}}))
+	select {
+	case <-storing:
+	case <-ctx.Done():
+		t.Fatal("the create did not reach the store")
+	}
+
+	fs.StopSubscriptions()
+	_, err = idle.Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err), "stream without a request: %v", err)
+	stopped := make(chan struct{})
+	go func() { server.GracefulStop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("the server stopped before it answered the request")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	answer, err := writing.Recv()
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), answer.RequestId)
+	require.Empty(t, answer.Error)
+	_, err = writing.Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err), "stream with a request: %v", err)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GracefulStop still waits for the write streams")
 	}
 }

@@ -1,0 +1,65 @@
+#!/bin/sh
+# /sbin/mount.seaweedvfs — mount helper for `mount -t seaweedvfs`.
+#
+# mount(8) invokes this as:  mount.seaweedvfs <spec> <dir> [-sfnv] [-o opts]
+# It loads the seaweedvfs module, ensures an sw-kd daemon is serving the filer,
+# waits for the daemon to attach to /dev/seaweedvfs, then performs the real
+# mount. This lets `mount`, /etc/fstab and systemd .mount units work without the
+# manual modprobe + run-daemon + `mount -t seaweedvfs` sequence.
+#
+#   fstab:  10.0.0.1:18888  /mnt/seaweed  seaweedvfs  _netdev  0 0
+#   cli:    mount -t seaweedvfs 10.0.0.1:18888 /mnt/seaweed
+# (the filer is the device spec; a `filer=` option also works)
+set -eu
+
+spec=${1:-none}
+mnt=${2:-}
+[ -n "$mnt" ] || { echo "mount.seaweedvfs: missing mountpoint" >&2; exit 1; }
+shift 2 || true
+
+opts=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) opts="${2:-}"; shift 2 ;;
+    -o*) opts="${1#-o}"; shift ;;
+    *) shift ;;   # ignore -s -f -n -v
+  esac
+done
+
+# Extract our pseudo-options; the module itself takes no mount options (it is
+# configured through the daemon), so they are not forwarded to the mount syscall.
+filer=""; dlocks=0
+oifs=$IFS; IFS=,
+for o in $opts; do
+  case "$o" in
+    filer=*) filer=${o#filer=} ;;
+    distributed_locks) dlocks=1 ;;
+  esac
+done
+IFS=$oifs
+
+# The filer may also be passed as the device spec (e.g. `10.0.0.1:18888 /mnt`).
+if [ -z "$filer" ] && [ "$spec" != none ] && [ "$spec" != seaweedvfs ]; then
+  filer=$spec
+fi
+
+# 1. Load the module; udev then creates the /dev/seaweedvfs misc device.
+if [ "$dlocks" = 1 ]; then modprobe seaweedvfs distributed_locks=1; else modprobe seaweedvfs; fi
+
+# 2. Ensure a daemon is serving. A filer= (fstab/CLI) selects a per-filer
+#    instance; otherwise fall back to the config-file service.
+if [ -n "$filer" ]; then
+  systemctl start "seaweed-vfs@${filer}.service"
+else
+  systemctl start seaweed-vfs.service
+fi
+
+# 3. Wait (<=10s) for the daemon to attach to the device — the kernel mount
+#    needs a connected daemon. `fuser` shows the device open once it has.
+i=0
+while ! fuser /dev/seaweedvfs >/dev/null 2>&1 && [ "$i" -lt 100 ]; do
+  i=$((i + 1)); sleep 0.1
+done
+
+# 4. Perform the real mount. -i: do not recurse back into this helper.
+exec mount -i -t seaweedvfs none "$mnt"

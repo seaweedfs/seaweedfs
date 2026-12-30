@@ -1150,6 +1150,69 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 	}
 }
 
+// filerWithoutTransactions answers as a filer from before ObjectTransaction.
+type filerWithoutTransactions struct{ *ambiguousPutFiler }
+
+func (*filerWithoutTransactions) ObjectTransaction(context.Context, *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "unknown method ObjectTransaction")
+}
+
+// The object "a" stays on the directory entry "a" once "a/b" is written. Expiring
+// it takes the data off the entry and leaves the directory to "a/b".
+func TestLifecycleDelete_ExpiresObjectWithKeysUnderIt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rewrite bool
+		old     bool // a filer without transactions
+		outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{"expired", false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{"written again before the delete", true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"written again, filer without transactions", true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{
+				Name:        "a",
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+				Content:     []byte("abc"),
+				Extended:    map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+			}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/a":   proto.Clone(entry).(*filer_pb.Entry),
+				"/buckets/b/a/b": {Name: "b", Attributes: &filer_pb.FuseAttributes{}},
+			}}
+			var filer filer_pb.SeaweedFilerServer = fake
+			if tc.old {
+				filer = &filerWithoutTransactions{fake}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				if tc.rewrite {
+					fake.entries["/buckets/b/a"].Attributes.Mtime++
+				}
+				return nil, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "a",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(entry),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			require.Contains(t, fake.entries, "/buckets/b/a/b")
+			left := fake.entries["/buckets/b/a"]
+			require.NotNil(t, left)
+			require.Equal(t, tc.rewrite, left.IsPrefixObject())
+			require.Equal(t, tc.rewrite, len(left.Content) > 0)
+		})
+	}
+}
+
 // A timed-out attempt can still be running when its retry writes the marker;
 // the stale attempt's commit then finds the pointer moved and adds no second one.
 func TestLifecycleDelete_OverlappingAttemptWritesOneMarker(t *testing.T) {
@@ -1550,6 +1613,120 @@ func TestLifecycleDelete_LockedExpiredDeleteMarkerSkipsWormGuard(t *testing.T) {
 	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
 	require.Len(t, conditions, 1)
 	require.Nil(t, conditions[0], "marker delete must not carry WORM guards")
+}
+
+// A transient filer error during the object-lock check must remain retryable.
+// It is not a lock, so the version must not be skipped as if lock-protected.
+func TestLifecycleDelete_ObjectLockCheckTransportErrorRetries(t *testing.T) {
+	oldVersion := &filer_pb.Entry{
+		Name:       "v_1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+	}
+	newVersion := &filer_pb.Entry{
+		Name:       "v_2",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 3}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("2")},
+	}
+	entries := map[string]*filer_pb.Entry{
+		"/buckets/b/obj.versions": {
+			Name:        "obj.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("2"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_2"),
+			},
+		},
+		"/buckets/b/obj.versions/v_1": oldVersion,
+		"/buckets/b/obj.versions/v_2": newVersion,
+	}
+	fake := &ambiguousPutFiler{entries: entries, apply: true}
+	versionKey := "/buckets/b/obj.versions/v_1"
+	lookups := 0
+	fake.beforeLookup = func(key string) {
+		if key != versionKey {
+			return
+		}
+		if lookups++; lookups == 2 {
+			fake.lookupErr = status.Error(codes.Unavailable, "filer unavailable")
+			fake.lookupFailKey = key
+		}
+	}
+	addr := startFakeFiler(t, fake)
+	s3a := newPutTestServer(t, addr)
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{
+		Name:             "b",
+		Versioning:       s3_constants.VersioningEnabled,
+		ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+	})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       "obj",
+		VersionId:        "1",
+		ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+		ExpectedIdentity: computeEntryIdentity(oldVersion),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+	require.Contains(t, resp.Reason, "TRANSPORT_ERROR: lock check:")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, 2, lookups)
+	require.Contains(t, fake.entries, versionKey)
+}
+
+// The history of a folder object is checked the same way.
+func TestLifecycleDelete_FolderHistoryLockCheckErrorRetries(t *testing.T) {
+	marker := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: s3_constants.FolderMimeType}}
+	versionKey := "/buckets/b/dir/.versions/v_m1"
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		outcome   s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{name: "failed check", lookupErr: status.Error(codes.Unavailable, "filer unavailable"), outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER},
+		{name: "no lock", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/dir": marker,
+				"/buckets/b/dir/.versions": {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				}},
+				versionKey: {Name: "v_m1", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("m1"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				}},
+			}}
+			fake.lookupFailKey = versionKey
+			fake.lookupErr = tc.lookupErr
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return nil, nil }
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "dir/",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(marker),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+		})
+	}
 }
 
 // A worker retries a request whose reply it lost; the replay must resolve

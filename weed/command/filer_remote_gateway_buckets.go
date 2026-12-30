@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -84,6 +85,11 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 // applied per bucket, with each entry's object resolved through its own
 // bucket's mount. Guards added to processUpdateEvent belong here too.
 func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *source.FilerSource) (pb.ProcessMetadataFunc, error) {
+
+	// The mounts of today that a replay has not come to yet. It goes through
+	// mount tables from before a bucket was mounted, and what happened in the
+	// bucket until then is told apart by the time of the mount.
+	later := maps.Clone(option.mappings.GetMappings())
 
 	handleCreateBucket := func(entry *filer_pb.Entry) error {
 		if !entry.IsDirectory {
@@ -194,6 +200,20 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if newMappings.PrimaryBucketStorageName == "" {
 					newMappings.PrimaryBucketStorageName = option.mappings.PrimaryBucketStorageName
 				}
+				// An unreadable old table is logged, and tells nothing.
+				replaced, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
+				for bucket, mount := range later {
+					// A table that had the mount or has it is where the replay
+					// comes to it, so a table without it from then on has it
+					// unmounted.
+					had, has := replaced.Mappings[bucket], newMappings.Mappings[bucket]
+					if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || !beforeMount(resp, mount) {
+						delete(later, bucket)
+					} else {
+						// Also in place of an earlier mount of the bucket.
+						newMappings.Mappings[bucket] = mount
+					}
+				}
 				option.mappings = newMappings
 			}
 			if strings.HasSuffix(message.NewEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
@@ -209,6 +229,13 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				option.mappings = &remote_pb.RemoteStorageMapping{
 					PrimaryBucketStorageName: option.mappings.PrimaryBucketStorageName,
 					Mappings:                 map[string]*remote_pb.RemoteStorageLocation{},
+				}
+				// The replay has come to what the deleted table held.
+				deleted, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
+				for bucket, mount := range later {
+					if deleted.Mappings[bucket].GetMountedAtNs() == mount.MountedAtNs {
+						delete(later, bucket)
+					}
 				}
 			}
 			if strings.HasSuffix(message.OldEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
@@ -232,6 +259,13 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		if filer_pb.IsEmpty(resp) {
 			return nil
+		}
+		if option.beforeMount(resp) {
+			left, err := leftByMount(filerSource, resp)
+			if left == nil || err != nil {
+				return err
+			}
+			resp, message = left, left.EventNotification
 		}
 		if filer_pb.IsCreate(resp) {
 			if message.NewParentPath == option.bucketsDir {
@@ -338,6 +372,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				return nil
 			}
 			if isSystemPath(resp.Directory, message.OldEntry.Name) {
+				return nil
+			}
+			// an entry with a RemoteEntry is an object of the remote, not a part
+			if isMultipartUploadFile(resp.Directory, message.OldEntry.Name) && message.OldEntry.RemoteEntry == nil {
 				return nil
 			}
 			bucket, remoteStorageMountLocation, remoteStorage, ok := option.detectBucketInfo(resp.Directory)
@@ -768,6 +806,20 @@ func (option *RemoteGatewayOptions) detectBucketInfo(actualDir string) (bucket u
 		return "", nil, nil, false
 	}
 	return bucket, remoteStorageMountLocation, remoteConf, true
+}
+
+// beforeMount reports whether resp happened before a bucket it touches was
+// mounted. The creation and deletion of the bucket itself belong to it.
+func (option *RemoteGatewayOptions) beforeMount(resp *filer_pb.SubscribeMetadataResponse) bool {
+	before := func(dir string, entry *filer_pb.Entry) bool {
+		if entry == nil {
+			return false
+		}
+		bucket, ok := extractBucketPath(option.bucketsDir, string(util.NewFullPath(dir, entry.Name)))
+		return ok && beforeMount(resp, option.mappings.GetMappings()[string(bucket)])
+	}
+	message := resp.EventNotification
+	return before(resp.Directory, message.OldEntry) || before(message.NewParentPath, message.NewEntry)
 }
 
 func extractBucketPath(bucketsDir, dir string) (util.FullPath, bool) {

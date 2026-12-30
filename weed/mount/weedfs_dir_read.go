@@ -247,6 +247,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// A failed reply never reaches the kernel: the attributes recorded for its
 	// entries stay unknown, and their references are not the kernel's to forget.
 	var replied []uint64
+	began := time.Now()
 	// The names this reply carries, and the offset of the first: what a later
 	// request resumes after when its handle no longer holds, or never held,
 	// the entries before its offset.
@@ -255,7 +256,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	defer func() {
 		if code != fuse.OK {
 			for _, inode := range replied {
-				wfs.distrustKernelAttr(inode)
+				wfs.distrustKernelReply(inode, began)
 				if takesLookupRef {
 					wfs.Forget(inode, 1)
 				}

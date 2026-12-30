@@ -1628,7 +1628,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 					// (e.g. enterprise) can swap it without touching this file.
 					targetLocation = vs.store.FindEcShardTargetLocation(fileInfo.Collection, needle.VolumeId(fileInfo.VolumeId), erasure_coding.DataShardsCount, "")
 				}
-				if targetLocation == nil {
+				if targetLocation == nil || targetLocation.IsUnavailable() {
 					glog.Errorf("ReceiveFile: no storage location available")
 					return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
 						Error: "no storage location available",

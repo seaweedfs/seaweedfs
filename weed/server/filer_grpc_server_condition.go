@@ -117,6 +117,14 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 			}
 		}
 		return proto.Equal(actual, expected)
+	case filer_pb.WriteCondition_IF_INODE:
+		return exists && current.Attr.Inode == c.Inode
+	case filer_pb.WriteCondition_IF_EXTENDED_EXISTS, filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS:
+		hasKey := false
+		if exists {
+			_, hasKey = current.Extended[c.ExtKey]
+		}
+		return hasKey == (c.Kind == filer_pb.WriteCondition_IF_EXTENDED_EXISTS)
 	default:
 		// An unrecognized clause kind (e.g. from a newer client) must not be
 		// treated as satisfied, which would silently bypass the guard. Fail

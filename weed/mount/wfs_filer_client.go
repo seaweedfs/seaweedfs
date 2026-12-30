@@ -137,11 +137,19 @@ var errNoAnswer = errors.New("the filer did not answer")
 // use up the time the next connection needs. The walk runs ask once per filer
 // and the last one to run speaks for the attempt, so ask resets whatever it
 // sets.
+//
+// What lost the answer, a filer or a load balancer that restarts, also turns
+// new connections away for a while, and all attempts would be over within
+// milliseconds. So askAfresh waits after an attempt that was turned away, and
+// does not count those of the first quarter of a call bound.
+//
 // askAfresh reports whether a filer answered.
 func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) bool {
 	ctx, cancel := context.WithTimeout(ctx, askAgainAttempts*wfs.filerRPCWait())
 	defer cancel()
-	for attempt := 1; attempt <= askAgainAttempts && ctx.Err() == nil; attempt++ {
+	outageEnds := time.Now().Add(wfs.filerRPCWait() / 4)
+	pause, longestPause := wfs.filerRPCWait()/100, wfs.filerRPCWait()/20
+	for attempt := 1; attempt <= askAgainAttempts && ctx.Err() == nil; {
 		var answered bool
 		wait := wfs.filerRPCWait()
 		if deadline, ok := ctx.Deadline(); ok {
@@ -152,6 +160,7 @@ func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, cli
 		if n := len(wfs.option.FilerAddresses); n > 1 {
 			wait /= time.Duration(n)
 		}
+		asked := time.Now()
 		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			answered = false
 			attemptCtx, cancelAttempt := context.WithTimeout(ctx, wait)
@@ -167,6 +176,22 @@ func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, cli
 		})
 		if answered {
 			return true
+		}
+		turnedAway := time.Since(asked) < wait/2
+		if !turnedAway || time.Now().After(outageEnds) {
+			attempt++
+		}
+		if turnedAway && attempt <= askAgainAttempts {
+			if pause > wait {
+				pause = wait
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(pause):
+			}
+			if pause *= 2; pause > longestPause {
+				pause = longestPause
+			}
 		}
 	}
 	return false

@@ -157,9 +157,10 @@ func flip(im image.Image, dir FlipDirection) image.Image {
 			return im
 		}
 	}
+	// The middle column or row of an odd size is copied too: a new image starts out black there.
 	if dir&FlipHorizontal != 0 {
 		for y := 0; y < dy; y++ {
-			for x := 0; x < dx/2; x++ {
+			for x := 0; x < (dx+1)/2; x++ {
 				old := im.At(x, y)
 				di.Set(x, y, im.At(dx-1-x, y))
 				di.Set(dx-1-x, y, old)
@@ -167,7 +168,7 @@ func flip(im image.Image, dir FlipDirection) image.Image {
 		}
 	}
 	if dir&FlipVertical != 0 {
-		for y := 0; y < dy/2; y++ {
+		for y := 0; y < (dy+1)/2; y++ {
 			for x := 0; x < dx; x++ {
 				old := im.At(x, y)
 				di.Set(x, y, im.At(x, dy-1-y))

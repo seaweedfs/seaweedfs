@@ -15,8 +15,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -98,10 +100,11 @@ func (fs *FilerServer) deletesAtOwner(ctx context.Context, fullpath util.FullPat
 // this filer is the owner and applies it.
 func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (*filer_pb.DeleteEntryResponse, bool, error) {
 	var ownerResp *filer_pb.DeleteEntryResponse
-	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(fullpath), func(owner pb.ServerAddress) error {
+	key := entryRouteKey(fullpath)
+	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 		glog.V(2).InfofCtx(ctx, "DeleteEntry %s: forwarding to owner %s", fullpath, owner)
 		req.IsMoved = true
-		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 			forwarded, e := client.DeleteEntry(withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
@@ -144,7 +147,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 		}
 		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
 		req.IsMoved = true
-		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 			forwarded, e := appendOnOwner(ctx, client, req, sharesStore)
 			if e != nil {
 				return e
@@ -238,7 +241,8 @@ func (fs *FilerServer) renameRoutePath(ctx context.Context, failIfTargetExists b
 func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routePath util.FullPath) (*filer_pb.AtomicRenameEntryResponse, bool, error) {
 	oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
 	newPath := util.FullPath(filepath.ToSlash(req.NewDirectory)).Child(req.NewName)
-	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
+	key := entryRouteKey(routePath)
+	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 		if err := fs.checkTargetOwner(oldPath, routePath, owner); err != nil {
 			return err
 		}
@@ -255,7 +259,7 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 		}
 		glog.V(2).InfofCtx(ctx, "AtomicRenameEntry %s: forwarding to %s, owner of %s", oldPath, owner, routePath)
 		req.IsMoved = true
-		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 			forwarded, e := client.AtomicRenameEntry(withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
@@ -281,12 +285,15 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routePath util.FullPath) (bool, error) {
 	ctx := stream.Context()
 	oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
-	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
+	key := entryRouteKey(routePath)
+	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 		if err := fs.checkTargetOwner(oldPath, routePath, owner); err != nil {
 			return err
 		}
 		glog.V(2).InfofCtx(ctx, "StreamRenameEntry %s/%s: forwarding to %s, owner of %s", req.OldDirectory, req.OldName, owner, routePath)
-		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
+		return fs.callWriteOwner(ctx, true, key, owner, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.relayStreamRenameEntry(ctx, req, stream, owner, client)
+		})
 	})
 	if errors.Is(err, errTargetOwnerUnfit) {
 		req.IsMoved = false
@@ -317,33 +324,32 @@ func (fs *FilerServer) checkTargetOwner(oldPath, routePath util.FullPath, owner 
 	return nil
 }
 
-// relayStreamRenameEntry has target apply the rename and relays its responses.
-func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress) error {
+// relayStreamRenameEntry has target, which client calls, apply the rename and
+// relays its responses.
+func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress, client filer_pb.SeaweedFilerClient) error {
 	req.IsMoved = true
-	return pb.WithFilerClient(true, 0, target, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
-		if err != nil {
-			return err
+	forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
+	if err != nil {
+		return err
+	}
+	var lastEventTsNs int64
+	for {
+		resp, recvErr := forwarded.Recv()
+		if recvErr == io.EOF {
+			fs.awaitOwnerEvents(ctx, target, lastEventTsNs)
+			return nil
 		}
-		var lastEventTsNs int64
-		for {
-			resp, recvErr := forwarded.Recv()
-			if recvErr == io.EOF {
-				fs.awaitOwnerEvents(ctx, target, lastEventTsNs)
-				return nil
-			}
-			if recvErr != nil {
-				return recvErr
-			}
-			if resp.EventNotification == nil {
-				lastEventTsNs = resp.TsNs
-				continue
-			}
-			if sendErr := stream.Send(resp); sendErr != nil {
-				return sendErr
-			}
+		if recvErr != nil {
+			return recvErr
 		}
-	})
+		if resp.EventNotification == nil {
+			lastEventTsNs = resp.TsNs
+			continue
+		}
+		if sendErr := stream.Send(resp); sendErr != nil {
+			return sendErr
+		}
+	}
 }
 
 // ownerEventsCatchUpCap bounds how long a forwarded write waits for this
@@ -402,12 +408,17 @@ func forwardedWriteTsNs(event *filer_pb.SubscribeMetadataResponse, logTsNs int64
 // rather than down, still serving the key to everyone else. The ring hands the
 // key on when the cooling-off window closes, so the outage is bounded.
 //
+// Until a connection to the owner is up nothing was sent, and the request goes
+// to whomever the ring names by then rather than wait for a filer that has left
+// (callWriteOwner).
+//
 // An owner that refuses the forward as not its own applied nothing: the two
 // rings disagree. They converge once a ring update reaches the lagging filer or
 // a cooling-off window closes, so the forward is re-routed by this filer's ring
 // until shortly after its latest window ends, then the refusal surfaces. It
 // also surfaces once this filer's ring names itself: a caller may have checked
-// the entry before routing, and that check is stale after the wait.
+// the entry before routing, and that check is stale after the wait. An owner
+// that does not know this filer yet (unknownToOwner) counts as one that refuses.
 func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send func(owner pb.ServerAddress) error) (handled bool, err error) {
 	var firstRefusal time.Time
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
@@ -419,6 +430,15 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 			return true, nil
 		}
 		glog.V(1).InfofCtx(ctx, "route %s to owner %s: %v", key, owner, err)
+		if errors.Is(err, errOwnerNotReached) {
+			// surfaces if this filer is the owner now: the caller's checks are as
+			// stale as after a refusal
+			err = notWriteOwnerError(key, fs.option.Host)
+			continue
+		}
+		if unknownToOwner(err) {
+			err = notWriteOwnerError(key, owner)
+		}
 		if !filer_pb.IsNotWriteOwner(err) {
 			return true, err
 		}
@@ -443,6 +463,23 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 		case <-timer.C:
 		}
 	}
+}
+
+// errOwnerNotReached ends a forward that was not sent: the ring named another
+// filer before there was a connection to the owner.
+var errOwnerNotReached = errors.New("the write owner changed before it was reached")
+
+// callWriteOwner is pb.WithFilerClient for a call that forwardToWriteOwner makes
+// to owner. gRPC tries for 20 seconds to connect to a filer whose host is gone.
+// This stops with errOwnerNotReached once key has another write owner, or if the
+// connection is closed for the failure of another call.
+func (fs *FilerServer) callWriteOwner(ctx context.Context, streamingMode bool, key string, owner pb.ServerAddress, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return pb.WithGrpcClient(context.Background(), streamingMode, 0, func(conn *grpc.ClientConn) error {
+		if !pb.AwaitGrpcConnection(ctx, conn, func() bool { return fs.writeOwner(key) == owner }) {
+			return errOwnerNotReached
+		}
+		return fn(filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, nil)))
+	}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
 }
 
 // moveCreate marks req as passed on to owner. An owner that is not known to look
@@ -581,7 +618,20 @@ func (fs *FilerServer) checkMovedMarker(ctx context.Context, isMoved bool, owner
 	if !isMoved || owner == "" || owner == fs.option.Host || fs.movedFromPeer(ctx, isMoved) {
 		return nil
 	}
-	return status.Errorf(codes.PermissionDenied, "is_moved not sent by a ring member; the key's owner is %s", owner)
+	return status.Errorf(codes.PermissionDenied, movedMarkerRefusal+"; the key's owner is %s", owner)
+}
+
+// movedMarkerRefusal starts the message of checkMovedMarker's refusal.
+const movedMarkerRefusal = "is_moved not sent by a ring member"
+
+// unknownToOwner reports whether err is checkMovedMarker's refusal of a request
+// that this filer passed on: the owner does not have this filer in its ring. One
+// that starts while the filers move to a new master has an incomplete ring for a
+// second or two. The owner takes the marker for a client's then, but the client
+// did not set it, so the refusal is no verdict on its request.
+func unknownToOwner(err error) bool {
+	st, ok := util.ServerStatus(err)
+	return ok && st.Code() == codes.PermissionDenied && strings.HasPrefix(st.Message(), movedMarkerRefusal)
 }
 
 // checkForwardedWrite admits a routed write that arrived with is_moved only on

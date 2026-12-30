@@ -377,8 +377,8 @@ func TestSubscriptionStartsWhereTheReadsOfTheFilerEnd(t *testing.T) {
 	wfs := newHandoverWFS(t)
 	position := time.Now().Add(-time.Hour).UnixNano()
 	startFakeFiler(t, wfs, &positionFiler{logTsNs: position})
-	if got := wfs.metadataFollowStart().UnixNano(); got != position {
-		t.Fatalf("the subscription starts at %v, want the position of the filer %v", time.Unix(0, got), time.Unix(0, position))
+	if got, _ := wfs.metadataFollowStart(); got.UnixNano() != position {
+		t.Fatalf("the subscription starts at %v, want the position of the filer %v", got, time.Unix(0, position))
 	}
 	if got := wfs.metaCache.SubscribedTsNs(); got != position {
 		t.Fatalf("the position handed over before the first event is %v, want %v", time.Unix(0, got), time.Unix(0, position))
@@ -396,7 +396,7 @@ func TestSubscriptionStartsNowWithoutAPosition(t *testing.T) {
 			wfs := newHandoverWFS(t)
 			startFakeFiler(t, wfs, filer)
 			before := time.Now()
-			if got := wfs.metadataFollowStart(); got.Before(before) || got.After(time.Now()) {
+			if got, _ := wfs.metadataFollowStart(); got.Before(before) || got.After(time.Now()) {
 				t.Fatalf("the subscription starts at %v, want now, %v", got, before)
 			}
 		})

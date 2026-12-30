@@ -14,7 +14,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/kms/local"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -143,7 +145,7 @@ func TestOpenSourcePlaintextReaderSSEKMS(t *testing.T) {
 	}
 	for _, rng := range ranges {
 		t.Run(fmt.Sprintf("%d-%d", rng[0], rng[1]), func(t *testing.T) {
-			reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, rng[0], rng[1])
+			reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, nil, rng[0], rng[1])
 			require.NoError(t, err)
 			got, err := io.ReadAll(reader)
 			require.NoError(t, reader.Close())
@@ -154,7 +156,7 @@ func TestOpenSourcePlaintextReaderSSEKMS(t *testing.T) {
 
 	// a range in the second part fetches none of the first part's chunks
 	before := len(src.reads())
-	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, 210, 349)
+	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, nil, 210, 349)
 	require.NoError(t, err)
 	_, err = io.ReadAll(reader)
 	require.NoError(t, err)
@@ -182,7 +184,7 @@ func TestOpenSourcePlaintextReaderSSEKMSEntryLevelKey(t *testing.T) {
 	entry.Content = ciphertext
 	entry.Extended[s3_constants.SeaweedFSSSEKMSKey] = keyData
 
-	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, 5, 60)
+	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, nil, 5, 60)
 	require.NoError(t, err)
 	got, err := io.ReadAll(reader)
 	require.NoError(t, reader.Close())
@@ -265,7 +267,7 @@ func TestOpenSourcePlaintextReaderSSES3StartsAtRangeChunk(t *testing.T) {
 		},
 	}
 
-	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, 140, 220)
+	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, nil, 140, 220)
 	require.NoError(t, err)
 	got, err := io.ReadAll(reader)
 	require.NoError(t, reader.Close())
@@ -317,7 +319,215 @@ func TestOpenSourcePlaintextReaderSSEKMSRefusesOtherSSEChunks(t *testing.T) {
 	chunks = append(chunks, &filer_pb.FileChunk{FileId: "4,ff00000001", Offset: 128, Size: 64, SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("{}")})
 	entry := sseKMSSourceEntry(192, chunks)
 
-	_, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, 130, 191)
+	_, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, nil, 130, 191)
 	require.Error(t, err)
 	require.Empty(t, src.reads())
+}
+
+// ssecPart encrypts a part under customerKey the way UploadPart does and cuts
+// the ciphertext into chunkSize chunks placed at objectOffset, each carrying the
+// part's IV with its offset inside the part.
+func (s *sseKMSCopySource) ssecPart(part []byte, objectOffset int64, chunkSize int, customerKey *SSECustomerKey) ([]*filer_pb.FileChunk, []byte) {
+	encReader, iv, err := CreateSSECEncryptedReader(bytes.NewReader(part), customerKey)
+	require.NoError(s.t, err)
+	ciphertext, err := io.ReadAll(encReader)
+	require.NoError(s.t, err)
+
+	var chunks []*filer_pb.FileChunk
+	for off := 0; off < len(part); off += chunkSize {
+		end := min(off+chunkSize, len(part))
+		metadata, err := SerializeSSECMetadata(iv, customerKey.KeyMD5, int64(off))
+		require.NoError(s.t, err)
+		s.nextFid++
+		fid := fmt.Sprintf("4,%016x%08x", s.nextFid, 1)
+		s.volume.mu.Lock()
+		s.volume.stored[fid] = ciphertext[off:end]
+		s.volume.mu.Unlock()
+		chunks = append(chunks, &filer_pb.FileChunk{
+			FileId:      fid,
+			Offset:      objectOffset + int64(off),
+			Size:        uint64(end - off),
+			SseType:     filer_pb.SSEType_SSE_C,
+			SseMetadata: metadata,
+		})
+	}
+	return chunks, iv
+}
+
+func ssecSourceEntry(size int, chunks []*filer_pb.FileChunk, iv []byte, keyPair *TestKeyPair) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name:       "src",
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(size)},
+		Chunks:     chunks,
+		Extended: map[string][]byte{
+			s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte("AES256"),
+			s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte(keyPair.KeyMD5),
+			s3_constants.SeaweedFSSSEIV:                           iv,
+		},
+	}
+}
+
+func TestOpenSourcePlaintextReaderSSEC(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+	keyPair := GenerateTestSSECKey(1)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: keyPair.Key, KeyMD5: keyPair.KeyMD5}
+	copyRequest := httptest.NewRequest(http.MethodPut, "/b/dst", nil)
+	SetupTestSSECCopyHeaders(copyRequest, keyPair)
+
+	// Two parts with their own IVs, listed out of order.
+	plaintext := randomBytes(t, 350)
+	chunks1, iv := src.ssecPart(plaintext[:200], 0, 64, customerKey)
+	chunks2, _ := src.ssecPart(plaintext[200:], 200, 64, customerKey)
+	multipart := ssecSourceEntry(len(plaintext), append(chunks2, chunks1...), iv, keyPair)
+
+	chunks, iv := src.ssecPart(plaintext, 0, len(plaintext), customerKey)
+	oneChunk := ssecSourceEntry(len(plaintext), chunks, iv, keyPair)
+
+	inline := ssecSourceEntry(len(plaintext), nil, iv, keyPair)
+	src.volume.mu.Lock()
+	inline.Content = src.volume.stored[chunks[0].GetFileIdString()]
+	src.volume.mu.Unlock()
+
+	for name, entry := range map[string]*filer_pb.Entry{"multipart": multipart, "one chunk": oneChunk, "inline": inline} {
+		for _, rng := range [][2]int64{{0, 349}, {0, 0}, {10, 70}, {130, 349}, {190, 210}, {349, 349}} {
+			t.Run(fmt.Sprintf("%s %d-%d", name, rng[0], rng[1]), func(t *testing.T) {
+				reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, copyRequest.Header, rng[0], rng[1])
+				require.NoError(t, err)
+				got, err := io.ReadAll(reader)
+				require.NoError(t, reader.Close())
+				require.NoError(t, err)
+				require.Equal(t, plaintext[rng[0]:rng[1]+1], got)
+			})
+		}
+	}
+}
+
+func TestCopyObjectPartFromSSECSource(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+	keyPair := GenerateTestSSECKey(1)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: keyPair.Key, KeyMD5: keyPair.KeyMD5}
+
+	plaintext := randomBytes(t, 300)
+	chunks, iv := src.ssecPart(plaintext, 0, 64, customerKey)
+
+	r := httptest.NewRequest(http.MethodPut, "/b/dst?partNumber=1&uploadId=u1", nil)
+	SetupTestSSECCopyHeaders(r, keyPair)
+	etag, _, code := src.s3a.copyObjectPartViaReencryption(r, ssecSourceEntry(len(plaintext), chunks, iv, keyPair), 50, 249, "b", "dst", "u1", 1, &filer_pb.Entry{})
+	require.Equal(t, s3err.ErrNone, code)
+
+	wantMd5 := md5.Sum(plaintext[50:250])
+	require.Equal(t, hex.EncodeToString(wantMd5[:]), strings.Trim(etag, `"`))
+}
+
+// A "dir/" marker takes the plaintext of an SSE-C source that is stored in chunks.
+func TestCopyObjectFromChunkedSSECSourceOntoADirectoryKey(t *testing.T) {
+	s3a, filer, volume := newHeaderTestServer(t, "")
+	src := &sseKMSCopySource{t: t, s3a: s3a, filer: filer, volume: volume}
+	keyPair := GenerateTestSSECKey(1)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: keyPair.Key, KeyMD5: keyPair.KeyMD5}
+
+	plaintext := randomBytes(t, 300)
+	chunks, iv := src.ssecPart(plaintext, 0, 64, customerKey)
+	source := ssecSourceEntry(len(plaintext), chunks, iv, keyPair)
+	source.Name = "q"
+	filer.mu.Lock()
+	filer.entries["/buckets/b/q"] = source
+	filer.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPut, "/b/s/", nil)
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "s/"})
+	req.Header.Set("X-Amz-Copy-Source", "/b/q")
+	SetupTestSSECCopyHeaders(req, keyPair)
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, plaintext, filer.entries["/buckets/b/s"].GetContent())
+}
+
+// UploadPartCopy takes an SSE-C source only with the key it was stored with.
+func TestCopyObjectPartFromSSECSourceNeedsItsKey(t *testing.T) {
+	stored := GenerateTestSSECKey(1)
+	for _, tc := range []struct {
+		name string
+		key  *TestKeyPair
+		want s3err.ErrorCode
+	}{
+		{"no key", nil, s3err.ErrInvalidRequest},
+		{"another key", GenerateTestSSECKey(2), s3err.ErrAccessDenied},
+		{"its key", stored, s3err.ErrNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer, copies := keepAliveCopyServer(t, time.Minute, "", func() error { return nil })
+			source := filer.entries["/buckets/"+keepAliveSrc+"/"+keepAliveObject]
+			source.Extended = ssecSourceEntry(4, nil, make([]byte, s3_constants.AESBlockSize), stored).Extended
+
+			req := partCopyRequest(s3a, filer, nil)
+			if tc.key != nil {
+				SetupTestSSECCopyHeaders(req, tc.key)
+			}
+			rr := httptest.NewRecorder()
+			s3a.CopyObjectPartHandler(rr, req)
+
+			if tc.want != s3err.ErrNone {
+				requireS3Error(t, rr, tc.want)
+				require.Zero(t, copies.Load())
+				return
+			}
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.EqualValues(t, 1, copies.Load())
+		})
+	}
+}
+
+// A source chunk shorter than its record fails the part copy. In an SSE source
+// the chunks after it would otherwise move up and fill the range.
+func TestCopyObjectPartFromAShortSourceChunk(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+	keyPair := GenerateTestSSECKey(1)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: keyPair.Key, KeyMD5: keyPair.KeyMD5}
+	plaintext := randomBytes(t, 300)
+
+	ssec := func(chunkSize int) *filer_pb.Entry {
+		chunks, iv := src.ssecPart(plaintext, 0, chunkSize, customerKey)
+		return ssecSourceEntry(len(plaintext), chunks, iv, keyPair)
+	}
+	kms := func(chunkSize int) *filer_pb.Entry {
+		chunks, _ := src.encryptPart(plaintext, 0, chunkSize)
+		return sseKMSSourceEntry(len(plaintext), chunks)
+	}
+	plain := func(chunkSize int) *filer_pb.Entry {
+		entry := ssec(chunkSize)
+		entry.Extended = nil
+		for _, c := range entry.Chunks {
+			c.SseType, c.SseMetadata = filer_pb.SSEType_NONE, nil
+		}
+		return entry
+	}
+	for _, tc := range []struct {
+		name  string
+		entry *filer_pb.Entry
+		short int
+		end   int64
+	}{
+		{"SSE-C, last chunk", ssec(64), 4, 299},
+		{"SSE-C, chunk inside the range", ssec(64), 1, 199},
+		{"SSE-C, only chunk", ssec(300), 0, 299},
+		{"SSE-KMS, chunk inside the range", kms(64), 1, 199},
+		{"plain, chunk inside the range", plain(64), 1, 199},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fid := tc.entry.Chunks[tc.short].GetFileIdString()
+			src.volume.mu.Lock()
+			src.volume.stored[fid] = src.volume.stored[fid][:10]
+			src.volume.mu.Unlock()
+
+			r := httptest.NewRequest(http.MethodPut, "/b/dst?partNumber=1&uploadId=u1", nil)
+			SetupTestSSECCopyHeaders(r, keyPair)
+			_, _, code := src.s3a.copyObjectPartViaReencryption(r, tc.entry, 0, tc.end, "b", "dst", "u1", 1, &filer_pb.Entry{})
+			require.Equal(t, s3err.ErrInternalError, code)
+		})
+	}
 }

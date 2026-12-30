@@ -99,6 +99,9 @@ type MetaAggregator struct {
 	waitingEvents waitingPeerEvents
 	// waitingBytes is the size of the data of waitingEvents.
 	waitingBytes int64
+	// claimedTsNs is how far clients take themselves to have every change; see
+	// ClaimThrough.
+	claimedTsNs int64
 	// waitingReleaseTimer appends the waiting events that waited long enough at
 	// waitingReleaseAt, or is not set when that is 0.
 	waitingReleaseAt    int64
@@ -681,6 +684,38 @@ func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
 	return low
 }
 
+// ClaimThrough caps tsNs, the position a client is to be told that what it reads
+// here is complete through, at what the peers with a store of their own have
+// brought: a later change of theirs is not in the store of this filer yet. This
+// has no horizon, unlike how long a subscriber waits for such a peer.
+//
+// A peer that was out of reach for so long that it no longer counts caps
+// nothing, nor does one that has said nothing since this filer started. What was
+// changed there comes once it answers, with the time it was changed at. A client
+// that takes itself to have everything up to a later time would skip it, so its
+// position is one after the claims (see addCopiedEvent).
+func (ma *MetaAggregator) ClaimThrough(tsNs int64) int64 {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	for peer, through := range ma.peerWatermarks {
+		if through > 0 && peer != ma.self && !ma.peerSharesStore[peer] {
+			tsNs = min(tsNs, through)
+		}
+	}
+	ma.claimedTsNs = max(ma.claimedTsNs, tsNs)
+	return tsNs
+}
+
+// NoteFollowed notes that a client follows the log from tsNs on, and skips what
+// gets a position before that, as after a claim (see ClaimThrough).
+func (ma *MetaAggregator) NoteFollowed(tsNs int64) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.claimedTsNs = max(ma.claimedTsNs, tsNs)
+}
+
 // deliveryLowWatermarkLocked is how far MetaLogBuffer is complete: as far as
 // every peer has delivered, but not up to an event that still waits. Caller must
 // hold peerWatermarksLock.
@@ -945,7 +980,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 
 	*/
 
-	var maybeReplicateMetadataChange func(*filer_pb.SubscribeMetadataResponse, int64) error
+	var maybeReplicateMetadataChange func(*filer_pb.SubscribeMetadataResponse, int64, handOnFunc) error
 	var saveIdleOffset func()
 	lastPersistTime := time.Now()
 	lastTsNs := startFrom
@@ -1050,8 +1085,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		glog.V(0).Infof("follow peer: %v, last %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
 		var counter int64
 		var synced bool
-		maybeReplicateMetadataChange = func(event *filer_pb.SubscribeMetadataResponse, peerTsNs int64) error {
-			if err := replicateMetadataChange(f, peer, event, stopChan); err != nil {
+		maybeReplicateMetadataChange = func(event *filer_pb.SubscribeMetadataResponse, peerTsNs int64, handOn handOnFunc) error {
+			if err := replicateMetadataChange(f, peer, event, handOn, stopChan); err != nil {
 				if errors.Is(err, errPeerSubscriptionStopped) {
 					return err
 				}
@@ -1102,7 +1137,16 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		if ma.isSuperseded(peer, event) {
 			return nil
 		}
-		tsNs, err := ma.addPeerEvent(event, data)
+		var tsNs int64
+		var handOn handOnFunc
+		if maybeReplicateMetadataChange == nil {
+			tsNs, err = ma.addPeerEvent(event, data)
+		} else {
+			var late bool
+			if tsNs, late, err = ma.addCopiedEvent(event, data); late {
+				handOn = ma.addLateEvent
+			}
+		}
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
 			return err
@@ -1111,7 +1155,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		// still needs the peer's own position, so it is passed separately.
 		event.TsNs = tsNs
 		if maybeReplicateMetadataChange != nil {
-			if err := maybeReplicateMetadataChange(event, peerTsNs); err != nil {
+			if err := maybeReplicateMetadataChange(event, peerTsNs, handOn); err != nil {
 				return err
 			}
 		}
@@ -1262,8 +1306,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 // when the subscription stops mid-retry so the caller aborts and the offset
 // save keeps the last completed event. A failure that outlives the retry
 // budget is counted and logged, then returned: the caller pins the peer's
-// offset at the event so a restart replays it rather than skipping it.
-func replicateMetadataChange(f *Filer, peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse, stopChan <-chan struct{}) error {
+// offset at the event so a restart replays it rather than skipping it. handOn is
+// that of replay.
+func replicateMetadataChange(f *Filer, peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse, handOn handOnFunc, stopChan <-chan struct{}) error {
 	waitTime := time.Second
 	var err error
 	for waitTime < util.RetryWaitTime {
@@ -1272,7 +1317,7 @@ func replicateMetadataChange(f *Filer, peer pb.ServerAddress, event *filer_pb.Su
 			return errPeerSubscriptionStopped
 		default:
 		}
-		if err = f.Replay(event); err == nil {
+		if err = f.replay(event, handOn); err == nil {
 			return nil
 		}
 		if !util.IsTransientError(err) {
