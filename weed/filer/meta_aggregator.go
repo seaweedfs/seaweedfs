@@ -1059,6 +1059,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		}
 	}()
 
+	// The peer may be back on another store, whose tree is copied first.
+	ma.notePeerReplayed(peer, 0)
 	peerSignature, peerDigest, capabilities, err := ma.readFilerStoreSignature(ctx, peer)
 	if err != nil {
 		// It may answer as an older version by the time it is back.
@@ -1083,7 +1085,6 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 
 	// when filer store is not shared by multiple filers
 	if peerSignature != f.Signature {
-		ma.notePeerReplayed(peer, 0)
 		if prevTsNs, err := ma.readOffset(f, peer, peerSignature); err == nil {
 			lastTsNs = prevTsNs
 		} else if errors.Is(err, ErrKvNotFound) {
