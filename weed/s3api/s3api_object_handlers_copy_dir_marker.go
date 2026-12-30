@@ -216,6 +216,10 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			glog.Errorf("CopyObjectHandler: read versions of %s/%s: %v", bucket, object, err)
 			return filerErrorToS3Error(err)
 		}
+		if versioningState != "" && versionId != "" && !isDirectoryMarkerOnly(current) {
+			// A plain directory is no null version of the key.
+			return s3a.versionMissCode(bucket, object, versionId, filer_pb.ErrNotFound)
+		}
 		if !isDirectoryMarkerEntry(current) {
 			// A file there, or data of the key without the slash: no marker.
 			return s3err.ErrNoSuchKey

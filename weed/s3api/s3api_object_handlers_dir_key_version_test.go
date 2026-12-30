@@ -411,6 +411,20 @@ func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T
 	}
 }
 
+// A key whose only body is a version has no null version to copy. The copy wrote an
+// empty marker for it and made that current, in place of the version.
+func TestCopyOfAMissingNullVersionOfADirectoryKeyOntoItself(t *testing.T) {
+	s3a, _ := newVersionedDirKeyServer(t)
+	version := putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+
+	requireS3Error(t, copyOntoItself(s3a, "dir/", map[string]string{
+		"X-Amz-Copy-Source":               "/b/dir/?versionId=null",
+		s3_constants.AmzUserMetaDirective: DirectiveReplace,
+	}), s3err.ErrNoSuchVersion)
+	requireDirKeyReads(t, s3a, "dir/", "", largeBody(2200), version)
+	require.Equal(t, []string{"dir/ " + version + " 2200 *"}, listedVersions(t, s3a))
+}
+
 // A marker written by an older build has no version id and left the pointer of the
 // key's versions as it was, so only the times tell which was written last. That of
 // the directory is no help once the marker has an id: a mount sets it when it adds
