@@ -349,9 +349,9 @@ func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirecto
 
 // ListedAnother reports whether a listing with the directory stored with the
 // number fileInode at path may tell of one made after the directory noted as
-// removed there, and the number seen there last. The entry can also be from
-// before that: only what has the name now tells, see FoundDirectory.
-func (i *InodeToPath) ListedAnother(path util.FullPath, fileInode uint64) (last uint64, another bool) {
+// removed there, and when a lookup last found one there. The entry can also be
+// from before that: only what has the name now tells, see FoundDirectory.
+func (i *InodeToPath) ListedAnother(path util.FullPath, fileInode uint64) (seenNs int64, another bool) {
 	entry, noted := i.removedNames.Peek(path)
 	removed := entry.GetAttributes().GetInode()
 	if !noted || fileInode == 0 || fileInode == removed {
@@ -363,17 +363,17 @@ func (i *InodeToPath) ListedAnother(path util.FullPath, fileInode uint64) (last 
 	if d == nil || d.fileInode != removed && d.fileInode != 0 {
 		return 0, false
 	}
-	return d.fileInode, true
+	return d.fileInodeNs, true
 }
 
 // FoundDirectory notes that the directory at path is the one stored with the
-// number fileInode, as a lookup does. It reports false if a lookup has found
-// another one than last since.
-func (i *InodeToPath) FoundDirectory(path util.FullPath, last, fileInode uint64) bool {
+// number fileInode, as a lookup does. It reports false if a lookup has found one
+// since seenNs.
+func (i *InodeToPath) FoundDirectory(path util.FullPath, seenNs int64, fileInode uint64) bool {
 	i.Lock()
 	defer i.Unlock()
 	d := i.dirStateOf(path)
-	if d == nil || d.fileInode != last {
+	if d == nil || d.fileInodeNs != seenNs {
 		return false
 	}
 	d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()

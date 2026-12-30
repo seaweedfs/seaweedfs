@@ -262,14 +262,14 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// So does the lookup of what has the name now that was listed with another
 	// directory: the entry can be from before or after the change.
 	type listedDir struct {
-		path util.FullPath
-		last uint64
+		path   util.FullPath
+		seenNs int64
 	}
 	var another []listedDir
 	defer func() {
 		for _, dir := range another {
 			if entry, _, status := wfs.maybeLoadEntry(ctx, dir.path); status == fuse.OK && entry.IsDirectory {
-				wfs.inodeToPath.FoundDirectory(dir.path, dir.last, entry.GetAttributes().GetInode())
+				wfs.inodeToPath.FoundDirectory(dir.path, dir.seenNs, entry.GetAttributes().GetInode())
 			}
 		}
 	}()
@@ -310,8 +310,8 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId))
 			wfs.indexInode(ctx, childPath, entry)
 			if entry.IsDirectory() {
-				if last, found := wfs.inodeToPath.ListedAnother(childPath, entry.Inode); found {
-					another = append(another, listedDir{childPath, last})
+				if seenNs, found := wfs.inodeToPath.ListedAnother(childPath, entry.Inode); found {
+					another = append(another, listedDir{childPath, seenNs})
 				}
 			}
 		} else {
