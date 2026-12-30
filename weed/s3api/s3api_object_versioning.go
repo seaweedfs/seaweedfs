@@ -1504,12 +1504,17 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 		bucketDir := s3a.bucketDir(bucket)
 
 		// Check if the object exists
-		if _, err := lookup(bucketDir, normalizedObject); err != nil {
+		entry, err := lookup(bucketDir, normalizedObject)
+		if err != nil {
 			if !errors.Is(err, filer_pb.ErrNotFound) {
 				return fmt.Errorf("look up null version %s: %w", normalizedObject, err)
 			}
 			// Object doesn't exist - this is OK for delete operations (idempotent)
 			glog.V(2).Infof("deleteSpecificObjectVersion: null version object %s already deleted or doesn't exist", normalizedObject)
+			return nil
+		}
+		// getSpecificObjectVersion finds no null version here, so no lock was checked.
+		if !isNullVersionObject(entry, normalizedObject) {
 			return nil
 		}
 
