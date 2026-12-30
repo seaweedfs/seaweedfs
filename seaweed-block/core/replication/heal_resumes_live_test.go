@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 const healBlockSize = 4096
@@ -32,6 +35,25 @@ type healRig struct {
 type logStore struct {
 	*storage.WALStore
 	recycled atomic.Uint64
+	// afterEnd, if set, runs once, after a reconcile has read where the store ends.
+	afterEnd atomic.Pointer[func()]
+}
+
+func (s *logStore) Boundaries() (r, tail, head uint64) {
+	r, tail, head = s.WALStore.Boundaries()
+	if s.afterEnd.Load() != nil {
+		var pcs [16]uintptr
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+		for frame, more := frames.Next(); more; frame, more = frames.Next() {
+			if strings.Contains(frame.Function, "reconcilePeer") { // not the shipper's timer
+				if fn := s.afterEnd.Swap(nil); fn != nil {
+					(*fn)()
+				}
+				break
+			}
+		}
+	}
+	return r, tail, head
 }
 
 func (s *logStore) ScanLBAs(from uint64, fn func(storage.RecoveryEntry) error) error {
@@ -384,4 +406,50 @@ func TestAHealRebuildsAReplicaThatEndsAboveThePrimary(t *testing.T) {
 	if r.recovered(3) || r.peer.State() != ReplicaNeedsRebuild {
 		t.Fatalf("the heal left the peer %s; want needs_rebuild", r.peer.State())
 	}
+}
+
+// The guest writes on while the heal asks: its writes take the LSNs of the tail
+// that the primary never had, and are no reason to take that for its own.
+func TestAHealRebuildsAReplicaThatEndedAboveThePrimaryWhenItWasAsked(t *testing.T) {
+	r := newHealRig(t)
+	r.recovering()
+	for lsn := uint64(4); lsn <= 5; lsn++ {
+		if err := r.replica.ApplyEntry(uint32(lsn), healBlock(lsn+100), lsn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func() { r.store(4); r.store(5) }
+	r.primary.afterEnd.Store(&write)
+	if r.recovered(3) || r.peer.State() != ReplicaNeedsRebuild {
+		t.Fatalf("the heal left the peer %s; want needs_rebuild", r.peer.State())
+	}
+	if r.primary.afterEnd.Load() != nil {
+		t.Fatal("the guest wrote nothing during the heal")
+	}
+}
+
+// What the shipper's timer sends a peer while a heal asks it is this primary's: the
+// peer ends above where the store ended when the heal began, and stays healthy.
+func TestAHealTakesWhatTheLaneSentMeanwhileForThePrimarys(t *testing.T) {
+	r := newHealRig(t)
+	r.write(4)
+	lane := r.peer.executor.WalShipperFor("r2")
+	write := func() {
+		lsn := r.store(5)
+		ctx, cancel := waits.Deadline(t, context.Background(), 5*time.Second)
+		defer cancel()
+		if err := waits.Poll(ctx, "the timer to send the write", time.Millisecond, func(context.Context) (bool, error) {
+			return lane.Cursor() >= lsn, nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	r.primary.afterEnd.Store(&write)
+	if !r.heal() {
+		t.Fatalf("the heal left the peer %s; want healthy", r.peer.State())
+	}
+	if r.primary.afterEnd.Load() != nil {
+		t.Fatal("the guest wrote nothing during the heal")
+	}
+	r.mustHoldAndAck(5)
 }

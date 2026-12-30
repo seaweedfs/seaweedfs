@@ -2,6 +2,7 @@ package transport
 
 import (
 	"errors"
+	"net"
 	"slices"
 	"testing"
 
@@ -107,4 +108,32 @@ func TestResumeSteadyFailsWhenAnEntryIsNotSent(t *testing.T) {
 			t.Fatalf("sent %v under a recovery session", got)
 		}
 	})
+}
+
+// What the lane sent on another connection says nothing of the replica that a
+// barrier asks on its session's, and a session with no connection has no lane.
+func TestLiveLaneOnIsTheSessionsConnection(t *testing.T) {
+	e := NewBlockExecutor(memorywal.NewStore(16, 64), "127.0.0.1:1")
+	t.Cleanup(func() { e.Stop() })
+	ours, other := net.Pipe()
+	t.Cleanup(func() { _ = ours.Close(); _ = other.Close() })
+	lineage := RecoveryLineage{SessionID: 7, Epoch: 1, EndpointVersion: 1, TargetLSN: 1}
+	if err := e.RegisterLiveShipSession(lineage); err != nil {
+		t.Fatal(err)
+	}
+	want := func(on bool, when string) {
+		t.Helper()
+		if got := e.LiveLaneOn("r1", lineage); got != on {
+			t.Fatalf("%s: on the lane %v; want %v", when, got, on)
+		}
+	}
+	want(false, "no connection")
+	if err := e.attachConn(e.sessions[lineage.SessionID], ours); err != nil {
+		t.Fatal(err)
+	}
+	want(false, "the lane has none")
+	e.updateWalShipperEmitContext("r1", other, lineage, EmitProfileSteadyMsgShip)
+	want(false, "the lane has another one")
+	e.updateWalShipperEmitContext("r1", ours, lineage, EmitProfileSteadyMsgShip)
+	want(true, "the lane has the session's")
 }

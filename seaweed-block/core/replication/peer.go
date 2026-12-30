@@ -810,6 +810,15 @@ func (p *ReplicaPeer) laneEnd() (lsn uint64, ok bool) {
 	return p.executor.WalShipperFor(p.target.ReplicaID).Cursor(), true
 }
 
+// liveLaneOn reports whether the live lane writes to the connection that a
+// barrier asks on. Worker-only, like barrier.
+func (p *ReplicaPeer) liveLaneOn() bool {
+	p.mu.Lock()
+	lineage := p.lineage
+	p.mu.Unlock()
+	return p.executor.LiveLaneOn(p.target.ReplicaID, lineage)
+}
+
 // learnStore asks the peer for its store with a barrier at LSN 0 and
 // records it. Unlike Barrier, a failure does not degrade the peer: a
 // replica that does not answer yet (it starts after the primary installed

@@ -234,15 +234,10 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 // Called by: ReplicaPeer.resumeLive, on the peer's one worker, right after the
 // barrier.
 func (e *BlockExecutor) ResumeLive(replicaID string, lineage RecoveryLineage, endLSN, head uint64) error {
-	if e.dualLane != nil && e.dualLane.Bridge.HasRegisteredSession(recovery.ReplicaID(replicaID)) {
+	if e.HasRecoverySession(replicaID) {
 		return fmt.Errorf("transport: resume live: replica=%s has a recovery session", replicaID)
 	}
-	e.mu.Lock()
-	var conn net.Conn
-	if session := e.sessions[lineage.SessionID]; session != nil && session.lineage.Epoch == lineage.Epoch {
-		conn = session.conn
-	}
-	e.mu.Unlock()
+	conn := e.sessionConn(lineage)
 	if conn == nil {
 		return fmt.Errorf("transport: resume live: replica=%s sessionID=%d has no connection", replicaID, lineage.SessionID)
 	}
@@ -256,6 +251,32 @@ func (e *BlockExecutor) ResumeLive(replicaID string, lineage RecoveryLineage, en
 	})
 	if err != nil {
 		return fmt.Errorf("transport: resume live: replica=%s from lsn=%d: %w", replicaID, endLSN+1, err)
+	}
+	return nil
+}
+
+// LiveLaneOn reports whether the live lane to replicaID writes to the connection
+// of lineage's session: only then has the replica got there what the lane sent.
+func (e *BlockExecutor) LiveLaneOn(replicaID string, lineage RecoveryLineage) bool {
+	conn := e.sessionConn(lineage)
+	entry := e.walShipperEntryFor(replicaID)
+	entry.emitCtxMu.Lock()
+	defer entry.emitCtxMu.Unlock()
+	return conn != nil && entry.emitConn == conn
+}
+
+// HasRecoverySession reports whether a dual-lane recovery session has the live
+// lane to replicaID.
+func (e *BlockExecutor) HasRecoverySession(replicaID string) bool {
+	return e.dualLane != nil && e.dualLane.Bridge.HasRegisteredSession(recovery.ReplicaID(replicaID))
+}
+
+// sessionConn returns the connection of lineage's session, nil if it has none.
+func (e *BlockExecutor) sessionConn(lineage RecoveryLineage) net.Conn {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if session := e.sessions[lineage.SessionID]; session != nil && session.lineage.Epoch == lineage.Epoch {
+		return session.conn
 	}
 	return nil
 }
