@@ -15088,6 +15088,16 @@ mod tests {
             assert!(matches!(err, Some(VolumeError::Io(_))), "{name}: {err:?}");
             assert_eq!(v.get_io_error_state().1, 0, "{name}");
         }
+
+        match &v.io.read().unwrap().nm {
+            Some(NeedleMap::SortedFile(nm)) => nm.fail_sdx_open.store(true, Ordering::Relaxed),
+            _ => panic!("not a sorted index"),
+        }
+        for (failed, (name, lookup)) in (1..).zip(lookups) {
+            let err = lookup();
+            assert!(matches!(err, Some(VolumeError::Io(_))), "{name}: {err:?}");
+            assert_eq!(v.get_io_error_state().1, failed, "{name}");
+        }
     }
 
     /// An empty file's read returns the stored cookie, which callers compare
