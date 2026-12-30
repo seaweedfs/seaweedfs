@@ -230,27 +230,84 @@ func TestCompactCommitsOverAppendsOnly(t *testing.T) {
 	}
 }
 
-// The same over a table with equality deletes: they are applied once, whether they leave the table with the merge or stay
-// for the files it did not take.
+// appendWholePassFile commits, as another writer would, a snapshot that adds one data file to the table of wholePassSetup.
+func appendWholePassFile(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, f wholePassFile, snapID int64) {
+	t.Helper()
+	ctx := context.Background()
+	setup := wholePassSetup
+	state, err := loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := state.Metadata
+	manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, state.DataPath, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
+	put := func(name string, data []byte) {
+		fs.putEntry(metaDir, name, &filer_pb.Entry{Name: name, Content: data, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(data))}})
+	}
+	spec, version := specByID(meta)[f.SpecID], meta.FormatVersion()
+	size := putIDNameParquet(t, fs, wholePassDataDir(), f.Name, f.Rows)
+	df, err := iceberg.NewDataFileBuilder(spec, f.Content, setup.fileRef("data", f.Name), iceberg.ParquetFile, f.Partition, nil, nil, int64(len(f.Rows)), size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest, list bytes.Buffer
+	manifestName, listName := fmt.Sprintf("append-%d.avro", snapID), fmt.Sprintf("snap-append-%d.avro", snapID)
+	mf, err := iceberg.WriteManifest(setup.fileRef("metadata", manifestName), &manifest, version, spec, meta.CurrentSchema(), snapID,
+		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, df.Build())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, seq := meta.CurrentSnapshot().SnapshotID, nextSequenceNumber(meta)
+	firstRowID := rowLineageFirstRowID(meta)
+	added, err := writeManifestList(version, &list, snapID, &parent, &seq, firstRowID, append(manifests, mf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(manifestName, manifest.Bytes())
+	put(listName, list.Bytes())
+	changeTable(t, client, setup, func(_ table.Metadata, builder *table.MetadataBuilder) error {
+		snap := &table.Snapshot{SnapshotID: snapID, ParentSnapshotID: &parent, SequenceNumber: seq, TimestampMs: time.Now().UnixMilli(),
+			ManifestList: setup.fileRef("metadata", listName), Summary: &table.Summary{Operation: table.OpAppend}}
+		setRowLineage(snap, version, firstRowID, added)
+		if err := builder.AddSnapshot(snap); err != nil {
+			return err
+		}
+		return builder.SetSnapshotRef(table.MainBranch, snapID, table.BranchRef)
+	})
+}
+
+// The same over a table with equality deletes. They stay for the files the merge did not take, and delete no row that
+// was appended after them under a key they name.
 func TestCompactCommitsOverAnAppendWithEqualityDeletes(t *testing.T) {
 	skipIfEqualityDeleteAvroUnsupported(t)
 	fs, client := startFakeFiler(t)
 	setup := wholePassSetup
 	populateWholePassTable(t, fs, wholePassFiles(), table.UnsortedSortOrder)
 	before := readWholePassTable(t, client)
+	appended := wholePassFile{Name: "late.parquet", Content: iceberg.EntryContentData, SpecID: 2, Partition: map[int]any{wholePassNameField: "a"},
+		Rows: []idNameRow{{2, "a"}, {41, "a"}}} // both deleted before: 2 by eg, 41 by e2
+	want := append(slices.Clone(before.rows), appended.Rows...)
+	sortIDNameRows(want)
 	moved := false
 	_, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), wholePassConfig(""), func(int, int) {
 		if !moved {
 			moved = true
-			commitOnto(t, client, setup, table.MainBranch, 9001)
+			appendWholePassFile(t, fs, client, appended, 9001)
 		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	after := readWholePassTable(t, client)
-	if !slices.Equal(after.rows, before.rows) {
-		t.Errorf("the table reads %v after the pass, want %v", after.rows, before.rows)
+	if !slices.Equal(after.rows, want) {
+		t.Errorf("the table reads %v after the pass, want %v", after.rows, want)
+	}
+	if !slices.Equal(after.liveEqDel, before.liveEqDel) {
+		t.Errorf("equality deletes %v after the pass, want %v", after.liveEqDel, before.liveEqDel)
 	}
 	if after.liveData >= before.liveData {
 		t.Errorf("%d live data files after the pass, %d before it", after.liveData, before.liveData)
