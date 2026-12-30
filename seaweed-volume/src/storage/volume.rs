@@ -3115,10 +3115,14 @@ impl Volume {
     }
 
     /// `nm.get`, with an I/O error of the index counted for the volume like
-    /// one of its .dat. Go's `Volume.lookup`.
+    /// one of its .dat. Go's `Volume.lookup`. An error of redb comes without
+    /// its OS code (`Other`) and leaves the count as it is.
     fn lookup(&self, nm: &NeedleMap, id: NeedleId) -> io::Result<Option<NeedleValue>> {
-        nm.get(id)
-            .inspect_err(|e| self.check_read_write_error(Some(e)))
+        nm.get(id).inspect_err(|e| {
+            if e.kind() != io::ErrorKind::Other {
+                self.check_read_write_error(Some(e));
+            }
+        })
     }
 
     fn load_index(&self, io: &mut VolumeIo) -> Result<(), VolumeError> {
@@ -15098,6 +15102,31 @@ mod tests {
             assert!(matches!(err, Some(VolumeError::Io(_))), "{name}: {err:?}");
             assert_eq!(v.get_io_error_state().1, failed, "{name}");
         }
+    }
+
+    #[test]
+    fn test_a_redb_error_without_an_os_code_keeps_the_io_error_count() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::Redb,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+        write_test_needle(&mut v, 1, b"stored");
+        match &mut v.io.write().unwrap().nm {
+            Some(NeedleMap::Redb(nm)) => nm.close_db_for_test(),
+            _ => panic!("not a redb index"),
+        }
+
+        v.io_errors
+            .check_read_write_error(Some(&media_error_for_test()));
+        let err = v.lookup_needle(NeedleId(1)).err();
+        assert!(matches!(err, Some(VolumeError::Io(_))), "{err:?}");
+        assert_eq!(v.get_io_error_state().1, 1);
     }
 
     /// An empty file's read returns the stored cookie, which callers compare
