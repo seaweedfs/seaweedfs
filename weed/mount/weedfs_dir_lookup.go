@@ -36,7 +36,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	}
 	moves := wfs.inodeToPath.DirMoves()
 	var fullFilePath, dirPath util.FullPath
-	var possibleInode uint64
+	var dirInode, possibleInode uint64
 	if name == "." || name == ".." {
 		if fullFilePath, possibleInode, code = wfs.resolveDotName(ctx, header.NodeId, name); code != fuse.OK {
 			return code
@@ -49,7 +49,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		if dirPath, code = wfs.inodeToPath.GetPath(header.NodeId); code != fuse.OK {
 			return wfs.pathlessDirStatus(header.NodeId, code)
 		}
-		fullFilePath = dirPath.Child(name)
+		dirInode, fullFilePath = header.NodeId, dirPath.Child(name)
 	}
 
 	// Use shared lookup logic that checks cache first, then filer if needed
@@ -92,7 +92,11 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return fuse.Status(syscall.ESTALE)
 		}
 	} else {
-		inode = wfs.inodeToPath.LookupStored(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true, localEntry.CommitTsNs, moves)
+		inode = wfs.inodeToPath.LookupStored(dirInode, fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true, localEntry.CommitTsNs, moves)
+		if inode == 0 {
+			// The directory was renamed while the answer was on the way.
+			return wfs.Lookup(cancel, header, name, out)
+		}
 		wfs.indexInode(ctx, fullFilePath, localEntry)
 	}
 

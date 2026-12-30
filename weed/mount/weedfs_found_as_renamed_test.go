@@ -1,0 +1,170 @@
+//go:build !freebsd
+
+package mount
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// answeringFiler runs a function, once, when it has looked up a path and is about to
+// answer.
+type answeringFiler struct {
+	*pagingFiler
+	path     util.FullPath
+	lookedUp func()
+}
+
+func (s *answeringFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := s.pagingFiler.LookupDirectoryEntry(ctx, r)
+	if run := s.lookedUp; run != nil && util.FullPath(r.Directory).Child(r.Name) == s.path {
+		s.lookedUp = nil
+		run()
+	}
+	return resp, err
+}
+
+func newFoundFileTest(t *testing.T) (m *movedDirTest, srv *answeringFiler) {
+	m = newMovedDirTest(t, 3)
+	srv = &answeringFiler{pagingFiler: m.srv, path: oldDirName.Child(m.names[0])}
+	startFakeFiler(t, m.wfs, srv)
+	return m, srv
+}
+
+// lookup returns the inode the kernel gets for name in the directory dir.
+func (m *movedDirTest) lookup(dir uint64, name string) uint64 {
+	m.Helper()
+	var out fuse.EntryOut
+	if code := m.wfs.Lookup(nil, &fuse.InHeader{NodeId: dir}, name, &out); code != fuse.OK {
+		m.Errorf("lookup of %s: %v", name, code)
+	}
+	return out.NodeId
+}
+
+// Another client renames a directory once the filer has told what is in it, and the
+// events are here before the mount enters that in the inode table. Entered at the old
+// path, a file would stay there, as its own event has been: the kernel would open for
+// it, in the renamed directory, what a new one at the old path has by that name.
+func TestFileFoundAsItsDirectoryIsRenamed(t *testing.T) {
+	list := func(m *movedDirTest, listed *listedPlus) (nodes []uint64) {
+		m.wfs.inodeToPath.MarkDirectoryReadThrough(oldDirName, time.Now())
+		dhid, _ := m.wfs.AcquireDirectoryHandle()
+		if code := listed.read(m.wfs, m.dir, dhid, true); code != fuse.OK || !slices.Equal(listed.names, m.names) {
+			m.Fatalf("listed %v, %v", listed.names, code)
+		}
+		for _, node := range listed.nodes {
+			nodes = append(nodes, node.NodeId)
+		}
+		return nodes
+	}
+	for name, find := range map[string]func(m *movedDirTest, srv *answeringFiler, renamed func()) (nodes []uint64){
+		"looked up": func(m *movedDirTest, srv *answeringFiler, renamed func()) []uint64 {
+			srv.lookedUp = renamed
+			return []uint64{m.lookup(m.dir, m.names[0])}
+		},
+		"looked up, and the one in the new directory as well": func(m *movedDirTest, srv *answeringFiler, renamed func()) []uint64 {
+			srv.lookedUp = func() {
+				renamed()
+				parent, _ := m.wfs.inodeToPath.GetInode("/run")
+				if other := m.lookup(m.lookup(parent, oldDirName.Name()), m.names[0]); other != 3000 {
+					m.Errorf("the file in the new directory is %d", other)
+				}
+			}
+			return []uint64{m.lookup(m.dir, m.names[0])}
+		},
+		"listed": func(m *movedDirTest, srv *answeringFiler, renamed func()) []uint64 {
+			srv.pageRead = func(util.FullPath) {
+				srv.pageRead = nil
+				renamed()
+			}
+			return list(m, &listedPlus{})
+		},
+		"listed on, with nothing in the reply yet": func(m *movedDirTest, srv *answeringFiler, renamed func()) []uint64 {
+			srv.pageRead = func(util.FullPath) {
+				srv.pageRead = nil
+				renamed()
+			}
+			return list(m, &listedPlus{offset: directoryStreamBaseOffset})
+		},
+		"listed, with one in the reply": func(m *movedDirTest, srv *answeringFiler, renamed func()) []uint64 {
+			listed := &listedPlus{}
+			listed.taken = func() {
+				listed.taken = nil
+				renamed()
+			}
+			return list(m, listed)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, srv := newFoundFileTest(t)
+			nodes := find(m, srv, func() {
+				m.rename(oldDirName, newDirName)()
+				m.another(m.names...)()
+				m.wfs.metaCache.WaitForEntryInvalidations()
+			})
+			for n, node := range nodes {
+				if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[n]) {
+					t.Errorf("%s is at %q, %v", m.names[n], path, code)
+				}
+			}
+			checkDirectoryAt(t, m.wfs, m.dir, newDirName)
+		})
+	}
+}
+
+// Until its own event is here, a file that the kernel has already keeps its inode.
+func TestFileFoundAgainAsItsDirectoryIsRenamed(t *testing.T) {
+	for name, number := range map[string]uint64{"stored with a number": 1000, "stored without one": 0} {
+		t.Run(name, func(t *testing.T) {
+			m, srv := newFoundFileTest(t)
+			m.srv.entries[srv.path].Attributes.Inode = number
+			node := m.lookup(m.dir, m.names[0])
+			var tell func()
+			srv.lookedUp = func() {
+				tell = m.rename(oldDirName, newDirName)
+				peerRenamesDir(m.wfs, oldDirName, newDirName)
+			}
+			if again := m.lookup(m.dir, m.names[0]); again != node {
+				t.Errorf("the file is %d, and was %d", again, node)
+			}
+			tell()
+			m.wfs.metaCache.WaitForEntryInvalidations()
+			if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[0]) {
+				t.Errorf("the file is at %q, %v", path, code)
+			}
+		})
+	}
+}
+
+// An NFS server asks for the directory above one, and that is not in it.
+func TestDirectoryAboveIsFoundAtItsPath(t *testing.T) {
+	m := newMovedDirTest(t, 0)
+	above, _ := m.wfs.inodeToPath.GetInode("/run")
+	m.srv.entries["/run"].Attributes.Inode = above + 1
+	if found := m.lookup(m.dir, ".."); found != above {
+		t.Errorf("the directory above is %d, want %d", found, above)
+	}
+}
+
+// The mount can rename the directory itself in the meantime.
+func TestFileFoundAsItsDirectoryIsRenamedHere(t *testing.T) {
+	m, srv := newFoundFileTest(t)
+	srv.lookedUp = func() {
+		parent, _ := m.wfs.inodeToPath.GetInode("/run")
+		in := &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: parent}, Newdir: parent}
+		if code := m.wfs.Rename(nil, in, oldDirName.Name(), newDirName.Name()); code != fuse.OK {
+			t.Errorf("rename: %v", code)
+		}
+	}
+	node := m.lookup(m.dir, m.names[0])
+	if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[0]) {
+		t.Errorf("the file is at %q, %v", path, code)
+	}
+}
