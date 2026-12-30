@@ -81,6 +81,7 @@ jobs:
 
       - name: Test the kernel mount over NFS
         timeout-minutes: 15
+        shell: bash # for pipefail
         run: |
           sudo env "PATH=$PATH" seaweed-vfs/tests/nfs_export.sh | tee nfs_export.log
           ! grep '^SKIP: nfs_export' nfs_export.log
