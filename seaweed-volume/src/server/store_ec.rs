@@ -1873,10 +1873,10 @@ async fn fetch_one_interval(
     }
     if result.is_err() {
         note_ec_reconstructed_interval(iv, &result);
-        match read_quarantined_local_interval(state, iv, None).await {
+        match read_skipped_local_interval(state, iv, None).await {
             Ok(Some(buf)) => {
                 tracing::info!(
-                    "read ec shard {}.{} from its quarantined disk: no healthy copy answered",
+                    "read ec shard {}.{} from the disk here: no other copy answered",
                     vid.0,
                     shard_id
                 );
@@ -1937,9 +1937,10 @@ async fn read_or_recover_ec_shard_interval(
 }
 
 /// Last resort once peers and reconstruction failed: the interval from a local
-/// shard skipped because its disk is quarantined. Mirrors the tail of Go's
-/// `readOneEcShardInterval`. An error means that the disk hangs and refused it.
-async fn read_quarantined_local_interval(
+/// shard skipped because its disk is quarantined, or is not the one with the index.
+/// Mirrors Go's `readOneEcShardInterval`. An error means that the disk hangs and
+/// refused it.
+async fn read_skipped_local_interval(
     state: &Arc<VolumeServerState>,
     iv: EcInterval,
     held: Option<RecoverPermit>,
@@ -1949,9 +1950,7 @@ async fn read_quarantined_local_interval(
         store
             .find_ec_volume_with_shard(iv.vid, iv.shard_id)
             .filter(|ecv| {
-                ecv.get_io_error_state().2
-                    && (iv.expected_encode_ts_ns == 0
-                        || ecv.encode_ts_ns == iv.expected_encode_ts_ns)
+                iv.expected_encode_ts_ns == 0 || ecv.encode_ts_ns == iv.expected_encode_ts_ns
             })
             .and_then(|ecv| ecv.shard_file(iv.shard_id))
     };
@@ -1969,7 +1968,7 @@ async fn read_quarantined_local_interval(
         Err(e) if disk_queue::is_refused(&e) => Err(e),
         result => {
             tracing::info!(
-                "read quarantined ec shard {}.{} offset {}: {:?}",
+                "read skipped local ec shard {}.{} offset {}: {:?}",
                 iv.vid.0,
                 iv.shard_id,
                 iv.shard_offset,
@@ -2324,7 +2323,7 @@ async fn gather_ec_shard_intervals(
             shard_id: sid,
             ..iv
         };
-        match read_quarantined_local_interval(state, shard, Some(permit.clone())).await {
+        match read_skipped_local_interval(state, shard, Some(permit.clone())).await {
             Ok(Some(buf)) => {
                 tracing::debug!(
                     "recover: read ec shard {}.{} from its quarantined disk",

@@ -19124,12 +19124,16 @@ mod tests {
 
     /// The shards on a quarantined disk that hangs are not known to be lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_ec_reads_while_a_quarantined_disk_hangs() {
+    async fn test_ec_reads_that_lack_a_shard_while_its_disk_hangs() {
         use crate::server::store_ec::read_ec_shard_needle_or_miss;
         use crate::storage::disk_queue::{DiskQueue, is_refused};
         // The needle is on shard 0. Too few shards are left to rebuild it without the
         // disk that hangs, which has the shard itself or others.
-        for (quarantined, lost) in [(0, vec![1, 2, 3, 4]), (1, vec![0])] {
+        for (hanging, quarantined, lost) in [
+            (0, false, vec![1, 2, 3, 4]),
+            (0, true, vec![1, 2, 3, 4]),
+            (1, true, vec![0]),
+        ] {
             let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
             {
                 let store = service.state.store.read().unwrap();
@@ -19138,7 +19142,9 @@ mod tests {
                 for volume in &volumes {
                     volume.merge_shard_locations((0u8..14).map(nobody).collect());
                 }
-                volumes[quarantined].mark_io_quarantined();
+                if quarantined {
+                    volumes[hanging].mark_io_quarantined();
+                }
             }
             let unmount = volume_server_pb::VolumeEcShardsUnmountRequest {
                 volume_id: 1,
@@ -19147,12 +19153,12 @@ mod tests {
             };
             let unmount = service.volume_ec_shards_unmount(Request::new(unmount));
             unmount.await.unwrap();
-            let hangs = DiskQueue::of(&dirs[quarantined]).refuse_for_test();
+            let hangs = DiskQueue::of(&dirs[hanging]).refuse_for_test();
             let read = read_ec_shard_needle_or_miss(&service.state, VolumeId(1), NeedleId(2));
             let e = read.await.unwrap_err();
             assert!(is_refused(&e), "without {lost:?}: {e}");
 
-            if quarantined == 1 {
+            if hanging == 1 {
                 let (scrub, ()) = tokio::join!(scrub_ec_volume_1(&service, 5), async {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     drop(hangs);
