@@ -567,25 +567,52 @@ func TestAzureDeleteBucketOfAMissingContainerSucceeds(t *testing.T) {
 	}
 }
 
-func TestAzureCreateBucketOfAnExistingContainerSucceeds(t *testing.T) {
+// existingContainer refuses to create the container and lists blobs, or refuses
+// the listing too when that is empty.
+type existingContainer struct {
+	azureErrorRoundTripper
+	blobs string
+}
+
+func (c *existingContainer) RoundTrip(req *http.Request) (*http.Response, error) {
+	if c.blobs == "" || req.URL.Query().Get("comp") != "list" {
+		return c.azureErrorRoundTripper.RoundTrip(req)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/xml"}},
+		Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><EnumerationResults>` + c.blobs + `<NextMarker/></EnumerationResults>`)),
+		Request:    req,
+	}, nil
+}
+
+func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
+	const noBlobs = "<Blobs></Blobs>"
 	tests := []struct {
 		name       string
 		statusCode int
 		code       string
-		wantErr    bool
+		blobs      string
+		wantErr    string
 	}{
-		{"existing container", http.StatusConflict, "ContainerAlreadyExists", false},
-		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", true},
-		{"auth failure", http.StatusForbidden, "AuthenticationFailed", true},
+		{"empty container", http.StatusConflict, "ContainerAlreadyExists", noBlobs, ""},
+		{"container with a blob", http.StatusConflict, "ContainerAlreadyExists", "<Blobs><Blob><Name>b</Name></Blob></Blobs>", "it has blobs already"},
+		{"container that cannot be listed", http.StatusConflict, "ContainerAlreadyExists", "", "list its blobs"},
+		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", noBlobs, "ContainerBeingDeleted"},
+		{"auth failure", http.StatusForbidden, "AuthenticationFailed", noBlobs, "AuthenticationFailed"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
-			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &azureErrorRoundTripper{statusCode: tt.statusCode, code: tt.code}})
+			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &existingContainer{azureErrorRoundTripper{tt.statusCode, tt.code}, tt.blobs}})
 			require.NoError(t, err)
 
 			err = rs.CreateBucket("container")
-			require.Equal(t, tt.wantErr, err != nil, "CreateBucket: %v", err)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
 		})
 	}
 }

@@ -133,7 +133,8 @@ type RemoteStorageClient interface {
 	UpdateFileMetadata(loc *remote_pb.RemoteStorageLocation, oldEntry *filer_pb.Entry, newEntry *filer_pb.Entry) (remoteEntry *filer_pb.RemoteEntry, err error)
 	DeleteFile(loc *remote_pb.RemoteStorageLocation) (err error)
 	ListBuckets() ([]*Bucket, error)
-	// CreateBucket succeeds when the bucket is there and belongs to the account.
+	// CreateBucket succeeds when the bucket is there and belongs to the account,
+	// unless DeleteBucket would delete objects that are in it.
 	CreateBucket(name string) (err error)
 	// DeleteBucket succeeds when the bucket is already gone.
 	DeleteBucket(name string) (err error)
