@@ -813,3 +813,54 @@ func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
 		t.Errorf("GetAuthenticated: got %v retryable %v, want a retryable 301", err, retryable)
 	}
 }
+
+// A 404's headers tell whether a volume server not holding the volume caused
+// it; DownloadFile must return them with ErrNotFound.
+func TestDownloadFileNotFoundReturnsHeaders(t *testing.T) {
+	InitGlobalHttpClient()
+
+	for _, tc := range []struct {
+		name   string
+		marked bool
+		offset int64
+	}{
+		{"marked 404", true, 0},
+		{"unmarked 404", false, 0},
+		{"marked 404 with offset", true, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.marked {
+					w.Header().Set(VolumeNotLocalHeader, "true")
+				}
+				http.Error(w, "not found", http.StatusNotFound)
+			}))
+			defer server.Close()
+
+			var (
+				filename string
+				header   http.Header
+				resp     *http.Response
+				err      error
+			)
+			if tc.offset > 0 {
+				filename, header, resp, err = DownloadFile(server.URL+"/3,01637037d6", "", tc.offset)
+			} else {
+				filename, header, resp, err = DownloadFile(server.URL+"/3,01637037d6", "")
+			}
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+			if filename != "" || resp != nil {
+				t.Errorf("filename %q and response %v, want neither alongside the error", filename, resp)
+			}
+			want := ""
+			if tc.marked {
+				want = "true"
+			}
+			if got := header.Get(VolumeNotLocalHeader); got != want {
+				t.Errorf("%s = %q, want %q", VolumeNotLocalHeader, got, want)
+			}
+		})
+	}
+}

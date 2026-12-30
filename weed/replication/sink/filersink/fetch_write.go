@@ -33,15 +33,17 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-// sourceRecoveryGrace allows missing volume locations and ambiguous/proxied
+// sourceRecoveryGrace allows missing volume locations and ambiguous proxied
 // 404s to recover from a volume server restart or master failover before the
 // chunk counts as permanently missing.
 var sourceRecoveryGrace = 30 * time.Minute
 
-// confirmedChunkMissingGrace bounds retries when every located volume replica
-// answers 404. Allow brief read/write races without stalling each vacuumed
-// needle for the volume recovery window. Keep the longer grace for missing
-// volume locations and ambiguous/proxied 404s.
+// confirmedChunkMissingGrace bounds retries when the source answers that the
+// chunk itself is missing: every located volume replica answered 404, or a
+// filer-proxied 404 carried no volume-level marker. Allow brief read/write
+// races without stalling each vacuumed needle for the volume recovery window.
+// Keep the longer grace for missing volume locations and ambiguous proxied
+// 404s.
 var confirmedChunkMissingGrace = 30 * time.Second
 
 // sourceLookupTimeout bounds a best-effort source entry probe: a source that
@@ -74,9 +76,10 @@ func isSourceChunkMissing(err error) bool {
 // produce, so a lookup race or a restarting volume server is waited out while a
 // vacuumed one is written off instead of retried forever. A volume that is gone
 // took every file it held with it, so its wait is kept per volume on the sink;
-// a 404 is one needle's answer, so its wait is kept per file id instead — a
-// sibling needle succeeding must not restart it, and a different needle must get
-// its own full wait.
+// an ambiguous 404 is one needle's answer, so its wait is kept per file id
+// instead — a sibling needle succeeding must not restart it, and a different
+// needle must get its own full wait. A confirmed missing-chunk answer keeps its
+// own per-needle clock too: an earlier ambiguous 404 must not shorten its grace.
 type missingSourceChunkGate struct {
 	sink     *FilerSink
 	volumeId string
@@ -89,7 +92,9 @@ func (g *missingSourceChunkGate) isPermanent(err error) bool {
 	switch {
 	case errors.Is(err, source.ErrVolumeNotFound):
 		since = g.sink.sourceVolumeMissingSince(g.volumeId)
-	case errors.Is(err, source.ErrChunkNotFound), errors.Is(err, util_http.ErrNotFound):
+	case errors.Is(err, source.ErrChunkNotFound):
+		since = g.sink.sourceConfirmedChunkMissingSince(g.fileId)
+	case errors.Is(err, util_http.ErrNotFound):
 		since = g.sink.sourceNeedleMissingSince(g.fileId)
 	default:
 		return false
@@ -717,6 +722,13 @@ func (fs *FilerSink) sourceNeedleMissingSince(fileId string) time.Time {
 	return since.(time.Time)
 }
 
+// sourceConfirmedChunkMissingSince returns when fileId first came back
+// confirmed missing, recording now on the first sighting.
+func (fs *FilerSink) sourceConfirmedChunkMissingSince(fileId string) time.Time {
+	since, _ := fs.confirmedMissingNeedles.LoadOrStore(fileId, time.Now())
+	return since.(time.Time)
+}
+
 // maxServedProbes bounds the probes kept. They are of different volumes, so
 // the volume of the newest one being down does not decide alone.
 const maxServedProbes = 8
@@ -728,6 +740,7 @@ func (fs *FilerSink) sourceServed(fileId string) {
 	fs.rememberServed(fileId)
 	fs.missingVolumes.Delete(filer.VolumeId(fileId))
 	fs.missingNeedles.Delete(fileId)
+	fs.confirmedMissingNeedles.Delete(fileId)
 }
 
 // rememberServed makes fileId the newest probe, in place of an older one of
