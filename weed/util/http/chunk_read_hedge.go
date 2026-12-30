@@ -304,15 +304,13 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 	// all the reads that wait for a server when it hangs are more than a budget
 	// holds, and no other reads fill it once every reader waits.
 	leavesUnanswering := func(url string) bool {
-		if isUnanswering(hostOf(url)) {
-			return false
-		}
 		for _, a := range attempts {
 			if !a.finished && !isUnanswering(hostOf(a.url)) {
 				return false
 			}
 		}
-		return true
+		// last, as other reads may just have found out about both
+		return !isUnanswering(hostOf(url))
 	}
 
 	askNext()
