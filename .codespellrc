@@ -26,6 +26,7 @@ ignore-regex = \b[a-z]+[A-Z]\w*\b|\b[A-Z][a-z]+[A-Z]\w*\b
 # nd, readds, wonce, abd, delet, re-declare: identifiers and test fixture literals in seaweed-block
 # lits: Go AST literal slices in seaweed-block tests (internal/timebound/scan_test.go)
 # flate: Go's compress/flate package
-ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer,aas,dout,nd,readds,wonce,abd,delet,re-declare,lits,flate
+# iput, uptodate: Linux kernel functions and page flags (seaweed-vfs/kernel)
+ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer,aas,dout,nd,readds,wonce,abd,delet,re-declare,lits,flate,iput,uptodate
 # poligon: Yandex Disk API sandbox URL path (https://yandex.ru/dev/disk/poligon/)
 uri-ignore-words-list = poligon

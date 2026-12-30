@@ -1561,9 +1561,23 @@ fn read_volume_not_local() -> Response {
     resp
 }
 
+/// The 404 for a volume the master has no other location for.
+fn read_volume_no_location() -> Response {
+    let mut resp = read_invalid_needle();
+    resp.headers_mut().insert(
+        VOLUME_NOT_LOCAL,
+        header::HeaderValue::from_static("no-location"),
+    );
+    resp
+}
+
 /// Why no other server answered a forwarded read.
 enum NotForwarded {
-    NoServer,
+    /// The master listed no other usable server for the volume.
+    NoLocation,
+    /// Listed servers were exhausted with marked 404s.
+    NotLocal,
+    /// The lookup failed, or a listed server could not be reached.
     Failed,
 }
 
@@ -1577,7 +1591,21 @@ async fn proxy_or_redirect_to_target(
         Ok(resp) => resp,
         // Go: master lookup failure is 500 in proxy mode, 404 for redirect
         Err(NotForwarded::Failed) if state.read_mode == ReadMode::Proxy => read_internal_error(()),
-        Err(_) => read_invalid_needle(),
+        Err(NotForwarded::NoLocation) => {
+            // Go re-checks local presence: the volume can be mounted after
+            // the read handler found it absent, and then it is not missing
+            // anywhere.
+            let held_here = {
+                let store = state.store.read().unwrap();
+                store.has_volume(vid) || store.has_ec_volume(vid)
+            };
+            if held_here {
+                read_volume_not_local()
+            } else {
+                read_volume_no_location()
+            }
+        }
+        Err(NotForwarded::Failed) | Err(NotForwarded::NotLocal) => read_volume_not_local(),
     }
 }
 
@@ -1614,7 +1642,7 @@ async fn forward_read(
         if !locations.is_empty() {
             count(metrics::EMPTY_READ_PROXY_LOC);
         }
-        return Err(NotForwarded::NoServer);
+        return Err(NotForwarded::NoLocation);
     }
 
     // Shuffle for load balancing
@@ -1635,17 +1663,21 @@ async fn forward_read(
 
     count(metrics::READ_PROXY_REQ);
     // Ask the next server when one is down or does not have the volume.
-    let mut why = NotForwarded::NoServer;
+    let mut failed = false;
     for target in candidates {
         match proxy_request(state, info, target).await {
             Some(resp)
                 if resp.status() == StatusCode::NOT_FOUND
                     && resp.headers().contains_key(VOLUME_NOT_LOCAL) => {}
             Some(resp) => return Ok(resp),
-            None => why = NotForwarded::Failed,
+            None => failed = true,
         }
     }
-    Err(why)
+    Err(if failed {
+        NotForwarded::Failed
+    } else {
+        NotForwarded::NotLocal
+    })
 }
 
 /// An empty or malformed peer location cannot be proxied to; skip it so the
@@ -8952,12 +8984,12 @@ pub(crate) mod tests {
         )
         .await;
 
-        for (servers, status, body) in [
-            (vec![&down, &moved, &holder], StatusCode::OK, "holder"),
-            (vec![&moved, &marked], StatusCode::OK, "marked"),
-            (vec![&moved, &empty], StatusCode::NOT_FOUND, "no such file"),
-            (vec![&moved], StatusCode::NOT_FOUND, ""),
-            (vec![&moved, &down], StatusCode::INTERNAL_SERVER_ERROR, ""),
+        for (servers, status, body, not_local) in [
+            (vec![&down, &moved, &holder], StatusCode::OK, "holder", None),
+            (vec![&moved, &marked], StatusCode::OK, "marked", Some("true")),
+            (vec![&moved, &empty], StatusCode::NOT_FOUND, "no such file", None),
+            (vec![&moved], StatusCode::NOT_FOUND, "", Some("true")),
+            (vec![&moved, &down], StatusCode::INTERNAL_SERVER_ERROR, "", None),
         ] {
             let locations: Vec<_> = servers
                 .iter()
@@ -8976,14 +9008,139 @@ pub(crate) mod tests {
                 spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
             // the servers are asked in random order
             for _ in 0..8 {
-                let (got, _, text) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+                let (got, headers, text) =
+                    send_read(&state, Method::GET, "/3,01637037d6", None).await;
                 assert_eq!(
                     (got, String::from_utf8_lossy(&text).as_ref()),
                     (status, body),
                     "{servers:?}"
                 );
+                assert_eq!(
+                    headers
+                        .get(VOLUME_NOT_LOCAL)
+                        .and_then(|value| value.to_str().ok()),
+                    not_local,
+                    "{servers:?}"
+                );
             }
         }
+    }
+
+    /// A lookup with no other usable server is the master's no-location
+    /// answer; a redirect-mode lookup failure is only a volume-level 404 that
+    /// another server may still answer.
+    #[tokio::test]
+    async fn test_proxied_read_marks_no_location_and_redirect_lookup_failure() {
+        for (name, locations) in [
+            ("no locations", Vec::new()),
+            (
+                "only this server listed",
+                vec![master_pb::Location {
+                    url: "127.0.0.1:8080".to_string(),
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let mut state = streaming_test_state();
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            let locations = locations.clone();
+            *state.current_master_url.write().await =
+                spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
+            let (status, headers, _) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(
+                headers
+                    .get(VOLUME_NOT_LOCAL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-location"),
+                "{name}"
+            );
+        }
+
+        let mut state = streaming_test_state();
+        Arc::get_mut(&mut state).unwrap().read_mode = ReadMode::Redirect;
+        *state.current_master_url.write().await =
+            spawn_lookup_master(|_| Err(tonic::Status::unavailable("master unavailable"))).await;
+        let (status, headers, _) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(VOLUME_NOT_LOCAL)
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+    }
+
+    /// A volume mounted locally while the proxy lookup ran must not be
+    /// reported as having no location: the 404 is only not-local.
+    #[tokio::test]
+    async fn test_proxied_read_local_volume_is_not_marked_no_location() {
+        for (name, locations) in [
+            ("no locations", Vec::new()),
+            (
+                "only this server listed",
+                vec![master_pb::Location {
+                    url: "127.0.0.1:8080".to_string(),
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            let locations = locations.clone();
+            *state.current_master_url.write().await =
+                spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
+            let info = ProxyRequestInfo {
+                method: Method::GET,
+                original_headers: HeaderMap::new(),
+                original_query: String::new(),
+                path: "/1,01637037d6".to_string(),
+            };
+            let resp = proxy_or_redirect_to_target(&state, info, VolumeId(1)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(
+                resp.headers()
+                    .get(VOLUME_NOT_LOCAL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("true"),
+                "{name}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.self_url = "127.0.0.1:8080".to_string();
+            s.read_mode = ReadMode::Proxy;
+        }
+        put_ec_manifest(&state, &tmp, 0x99, b"ec", false);
+        *state.current_master_url.write().await =
+            spawn_lookup_master(|vid| Ok(lookup_answer(vid, Vec::new(), ""))).await;
+        let info = ProxyRequestInfo {
+            method: Method::GET,
+            original_headers: HeaderMap::new(),
+            original_query: String::new(),
+            path: "/2,01637037d6".to_string(),
+        };
+        let resp = proxy_or_redirect_to_target(&state, info, VolumeId(2)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "EC volume");
+        assert_eq!(
+            resp.headers()
+                .get(VOLUME_NOT_LOCAL)
+                .and_then(|value| value.to_str().ok()),
+            Some("true"),
+            "EC volume"
+        );
     }
 
     /// A volume can leave after a read of it was let in. The 404 is then not one

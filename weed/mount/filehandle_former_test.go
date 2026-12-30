@@ -282,7 +282,7 @@ func TestReadOfAFileMadeShorterAndReplacedHere(t *testing.T) {
 			f.wfs.applyServerSideWholeFileCopyResult(fh, fh, "/dir/file", entry, entryVersion{}, is)
 		},
 		"create": func(f *formerTest, fh *FileHandle, entry *filer_pb.Entry) {
-			if !f.wfs.installOverHandle(fh, "/dir/file", false, entry, false) {
+			if !f.wfs.installOverHandle(fh, "/dir/file", false, entry, false, &fuse.CreateIn{}) {
 				f.t.Fatal("the handle was not taken over")
 			}
 		},

@@ -912,10 +912,6 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 	return result, false // request not handled
 }
 
-// writeConditionalCheckError answers a failed conditional-header check. A
-// missing-key answer still carries the delete marker's headers when the
-// condition failed against one, so a resuming client can tell a deleted key
-// from one that never existed.
 // writeLatestVersionLookupError answers NoSuchKey only when the object is
 // missing; a lookup that failed answers a server error the client can retry.
 func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *http.Request, bucket string, err error) {
@@ -929,6 +925,10 @@ func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *
 	s3err.WriteErrorResponse(w, r, code)
 }
 
+// writeConditionalCheckError answers a failed conditional-header check. A
+// missing-key answer still carries the delete marker's headers when the
+// condition failed against one, so a resuming client can tell a deleted key
+// from one that never existed.
 func (s3a *S3ApiServer) writeConditionalCheckError(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string, result ConditionalHeaderResult) {
 	if result.ErrorCode == s3err.ErrNoSuchKey && result.DeleteMarker != nil {
 		s3a.writeDeleteMarkerResponse(w, r, bucket, object, handlerName, result.DeleteMarker, "", "")
@@ -1071,7 +1071,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 					marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
 					if markerErr != nil {
 						glog.Errorf("GetObject: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
-						s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+						s3err.WriteErrorResponse(w, r, failedLookupCode(markerErr))
 						return
 					}
 					if marker != nil {
@@ -1083,7 +1083,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				if errors.Is(err, filer_pb.ErrNotFound) {
 					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchVersion)
 				} else {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+					s3err.WriteErrorResponse(w, r, failedLookupCode(err))
 				}
 				return
 			}
@@ -2805,7 +2805,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 					marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
 					if markerErr != nil {
 						glog.Errorf("HeadObject: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
-						s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+						s3err.WriteErrorResponse(w, r, failedLookupCode(markerErr))
 						return
 					}
 					if marker != nil {
@@ -2817,7 +2817,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				if errors.Is(err, filer_pb.ErrNotFound) {
 					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchVersion)
 				} else {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+					s3err.WriteErrorResponse(w, r, failedLookupCode(err))
 				}
 				return
 			}

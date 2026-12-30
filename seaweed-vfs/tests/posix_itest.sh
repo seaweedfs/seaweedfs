@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# POSIX behaviour smoke test for a mounted seaweedvfs (kernel module OR the FUSE
+# daemon). Pass the mountpoint as $1.
+#
+# It is front-end-agnostic: each capability is probed at runtime and SKIPPED if
+# the mount does not implement it. Only a genuine wrong result is a FAILURE, so
+# the same script gates both front-ends in CI.
+#
+# Exit status: 0 if no FAILUREs (skips are fine), 1 otherwise.
+set -uo pipefail
+
+MNT="${1:?usage: posix_itest.sh <mountpoint>}"
+if ! mountpoint -q "$MNT" 2>/dev/null && [ ! -d "$MNT" ]; then
+    echo "error: $MNT is not a directory" >&2
+    exit 2
+fi
+
+TD="$MNT/posix_itest.$$"
+mkdir -p "$TD" || { echo "error: cannot create $TD" >&2; exit 2; }
+cleanup() { rm -rf "$TD" 2>/dev/null || true; }
+trap cleanup EXIT
+
+PASS=0 FAILN=0 SKIPN=0
+pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
+fail() { FAILN=$((FAILN + 1)); echo "FAIL: $1"; }
+skip() { SKIPN=$((SKIPN + 1)); echo "SKIP: $1 ($2)"; }
+
+# True if the message names an errno meaning "this front-end does not implement
+# the op" (=> SKIP, not FAIL): ENOSYS (rename/mknod), EOPNOTSUPP (xattr), and
+# EPERM — which is how libfuse/fuser signal an unimplemented symlink/link.
+# Safe here because the test runs as the owner (root on the kernel mount) in a
+# freshly-created, writable dir, so EPERM can only mean "op refused", not ACLs.
+unsupported() {
+    case "$1" in
+        *"not supported"* | *"not implemented"* | *"Not supported"* | \
+        *"Function not implemented"* | *"Operation not supported"* | \
+        *"Operation not permitted"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---- basics (every front-end must pass these) -----------------------------
+f="$TD/hello.txt"
+if echo "hello world" >"$f" 2>/dev/null; then
+    [ "$(cat "$f")" = "hello world" ] && pass "write/read regular file" \
+        || fail "read back regular file content"
+else
+    fail "create/write regular file"
+fi
+
+# append
+if echo "more" >>"$f" 2>/dev/null; then
+    [ "$(wc -l <"$f")" -eq 2 ] && pass "append (O_APPEND)" || fail "append size"
+else
+    fail "append open"
+fi
+
+# times set on a descriptor before the data is flushed
+touch -d "2001-02-03 04:05:06" "$f"
+cp -p "$f" "$TD/copy.txt" 2>/dev/null
+sleep 1.5 # past the attribute caches
+[ "$(stat -c %Y "$TD/copy.txt")" = "$(stat -c %Y "$f")" ] && pass "cp -p keeps the mtime" \
+    || fail "cp -p keeps the mtime: $(stat -c %y "$TD/copy.txt" 2>&1)"
+echo "more" >>"$TD/copy.txt"
+[ "$(cat "$TD/copy.txt")" = "$(cat "$f"; echo more)" ] && pass "cp -p, then append" \
+    || fail "cp -p, then append: $(cat "$TD/copy.txt" 2>&1)"
+
+# stat / size
+sz=$(stat -c %s "$f" 2>/dev/null) && [ "$sz" -gt 0 ] \
+    && pass "stat size ($sz bytes)" || fail "stat size"
+
+# chmod
+if chmod 0640 "$f" 2>/dev/null; then
+    [ "$(stat -c %a "$f")" = "640" ] && pass "chmod 0640" || fail "chmod mode readback"
+else
+    fail "chmod"
+fi
+
+# truncate
+if truncate -s 4 "$f" 2>/dev/null; then
+    [ "$(stat -c %s "$f")" -eq 4 ] && pass "truncate to 4" || fail "truncate size"
+else
+    fail "truncate"
+fi
+
+# ---- fallocate (probe) ----------------------------------------------------
+fa="$TD/falloc"
+: >"$fa" 2>/dev/null
+err=$(fallocate -l 8192 "$fa" 2>&1)
+if [ $? -eq 0 ]; then
+    [ "$(stat -c %s "$fa")" -eq 8192 ] && pass "fallocate to 8192" || fail "fallocate size"
+elif unsupported "$err"; then
+    skip "fallocate" "$err"
+else
+    fail "fallocate: $err"
+fi
+
+# mkdir / rmdir
+d="$TD/sub"
+if mkdir "$d" 2>/dev/null; then
+    pass "mkdir"
+    rmdir "$d" 2>/dev/null && pass "rmdir" || fail "rmdir"
+else
+    fail "mkdir"
+fi
+
+# unlink
+u="$TD/gone.txt"
+: >"$u" 2>/dev/null
+if rm "$u" 2>/dev/null && [ ! -e "$u" ]; then
+    pass "unlink"
+else
+    fail "unlink"
+fi
+
+# ---- rename (probe) -------------------------------------------------------
+a="$TD/ren_a" b="$TD/ren_b"
+: >"$a" 2>/dev/null
+err=$(mv "$a" "$b" 2>&1)
+if [ $? -eq 0 ] && [ -e "$b" ] && [ ! -e "$a" ]; then
+    pass "rename"
+elif unsupported "$err"; then
+    skip "rename" "$err"
+else
+    fail "rename: $err"
+fi
+
+# ---- symlink + readlink (probe) -------------------------------------------
+sl="$TD/link_to_hello"
+err=$(ln -s "hello.txt" "$sl" 2>&1)
+if [ $? -eq 0 ]; then
+    tgt=$(readlink "$sl" 2>/dev/null)
+    [ "$tgt" = "hello.txt" ] && pass "symlink/readlink" || fail "readlink target ($tgt)"
+elif unsupported "$err"; then
+    skip "symlink" "$err"
+else
+    fail "symlink: $err"
+fi
+
+# ---- xattr (probe; needs setfattr/getfattr from the 'attr' package) --------
+if command -v setfattr >/dev/null 2>&1; then
+    xf="$TD/hello.txt"
+    err=$(setfattr -n user.color -v blue "$xf" 2>&1)
+    if [ $? -eq 0 ]; then
+        val=$(getfattr -n user.color --only-values "$xf" 2>/dev/null)
+        [ "$val" = "blue" ] && pass "setxattr/getxattr" || fail "xattr value ($val)"
+        getfattr -d "$xf" 2>/dev/null | grep -q "user.color" \
+            && pass "listxattr" || fail "listxattr"
+        got=$(python3 - "$xf" <<'PY' 2>&1
+import errno, os, sys
+
+def errname(call, *args):
+    try:
+        call(sys.argv[1], *args)
+        return "ok"
+    except OSError as e:
+        return errno.errorcode[e.errno]
+
+print(errname(os.setxattr, "user.color", b"red", os.XATTR_CREATE),
+      errname(os.setxattr, "user.none", b"red", os.XATTR_REPLACE),
+      errname(os.removexattr, "user.none"),
+      errname(os.setxattr, "user.new", b"1", os.XATTR_CREATE),
+      errname(os.setxattr, "user.new", b"2", os.XATTR_REPLACE),
+      errname(os.removexattr, "user.color"),
+      os.listxattr(sys.argv[1]), os.getxattr(sys.argv[1], "user.new"))
+PY
+        )
+        want="EEXIST ENODATA ENODATA ok ok ok ['user.new'] b'2'"
+        [ "$got" = "$want" ] && pass "xattr create, replace and remove" \
+            || fail "xattr create, replace and remove: $got"
+    elif unsupported "$err"; then
+        skip "xattr" "$err"
+    else
+        fail "setxattr: $err"
+    fi
+else
+    skip "xattr" "setfattr not installed"
+fi
+
+# ---- hard link (probe) ----------------------------------------------------
+ho="$TD/hl_orig" hl="$TD/hl_link"
+echo "hardlinked" >"$ho" 2>/dev/null
+touch -d @1000000000 "$ho" 2>/dev/null
+err=$(ln "$ho" "$hl" 2>&1)
+if [ $? -eq 0 ]; then
+    io=$(stat -c %i "$ho"); il=$(stat -c %i "$hl")
+    nl=$(stat -c %h "$hl")
+    if [ "$io" = "$il" ] && [ "$nl" -eq 2 ]; then
+        pass "hard link (shared ino, nlink=2)"
+    else
+        fail "hard link (ino $io/$il nlink $nl)"
+    fi
+    [ "$(cat "$hl")" = "hardlinked" ] && pass "hard link content" || fail "hard link content"
+    mt="$(stat -c %Y "$ho") $(stat -c %Y "$hl")"
+    [ "$mt" = "1000000000 1000000000" ] && pass "hard link keeps mtime" \
+        || fail "hard link keeps mtime ($mt)"
+    if rm "$hl" 2>/dev/null; then
+        nl=$(stat -c %h "$ho")
+        [ "$nl" -eq 1 ] && pass "unlink one hard link (nlink->1)" \
+            || fail "hard link nlink after unlink ($nl)"
+    fi
+elif unsupported "$err"; then
+    skip "hard link" "$err"
+else
+    fail "hard link: $err"
+fi
+
+# ---- mknod fifo (probe) ---------------------------------------------------
+fifo="$TD/fifo"
+err=$(mkfifo "$fifo" 2>&1)
+if [ $? -eq 0 ]; then
+    [ -p "$fifo" ] && pass "mkfifo" || fail "mkfifo not a fifo"
+elif unsupported "$err"; then
+    skip "mkfifo" "$err"
+else
+    fail "mkfifo: $err"
+fi
+
+# ---- statfs (probe) -------------------------------------------------------
+err=$(df -P "$MNT" 2>&1)
+if [ $? -eq 0 ] && echo "$err" | tail -1 | grep -qE '[0-9]'; then
+    pass "statfs (df)"
+else
+    skip "statfs" "$err"
+fi
+
+# ---------------------------------------------------------------------------
+echo "----------------------------------------"
+echo "posix_itest: $PASS passed, $FAILN failed, $SKIPN skipped"
+[ "$FAILN" -eq 0 ]

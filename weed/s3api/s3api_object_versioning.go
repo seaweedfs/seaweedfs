@@ -403,14 +403,22 @@ func (s3a *S3ApiServer) nullDeleteMarkerEntry(bucket, object string) (*filer_pb.
 }
 
 // versionMissCode answers a failed object lookup: NoSuchVersion when the
-// request named a version that does not exist, otherwise NoSuchKey.
+// request named a version that does not exist, NoSuchKey when it named none, and
+// a server error when the lookup did not tell.
 func (s3a *S3ApiServer) versionMissCode(bucket, object, versionId string, err error) s3err.ErrorCode {
-	if versionId == "" || !isObjectEntryMiss(err) || errors.Is(err, ErrDeleteMarker) {
+	if !isObjectEntryMiss(err) {
+		return classifyCopySourceError(nil, err)
+	}
+	if versionId == "" || errors.Is(err, ErrDeleteMarker) {
 		return s3err.ErrNoSuchKey
 	}
 	// A null delete marker is filed apart from the null version.
 	if versionId == "null" {
-		if marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object); markerErr != nil || marker != nil {
+		marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+		if markerErr != nil {
+			return failedLookupCode(markerErr)
+		}
+		if marker != nil {
 			return s3err.ErrNoSuchKey
 		}
 	}
@@ -2408,7 +2416,12 @@ func attachResolvedVersionId(entry *filer_pb.Entry, versionId string) *filer_pb.
 // regular path is current, so that object wins; only when it is absent do we
 // rescan .versions/ to rebuild a pointer lost while real version files remain.
 func (s3a *S3ApiServer) recoverLatestVersionWithoutPointer(bucket, normalizedObject string, versionsEntry *filer_pb.Entry) (*filer_pb.Entry, error) {
-	if regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject); regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
+	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
+	if regularErr != nil && !isObjectEntryMiss(regularErr) {
+		// The null object may well be there: rescanning would make an older version current.
+		return nil, fmt.Errorf("failed to get null version of %s/%s: %w", bucket, normalizedObject, regularErr)
+	}
+	if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
 		return regularEntry, nil
 	}
 

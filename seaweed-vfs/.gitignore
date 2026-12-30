@@ -1,0 +1,17 @@
+/target
+**/target
+**/*.rs.bk
+Cargo.lock.bak
+*.log
+.DS_Store
+.claude/settings.local.json
+
+# kernel module build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/

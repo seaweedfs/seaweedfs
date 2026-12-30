@@ -1,0 +1,71 @@
+# bldr package for a siderolabs/pkgs FORK — this is where the .ko is actually
+# compiled. Model: siderolabs/pkgs drbd/pkg.yaml (verified against upstream),
+# minus the DRBD-specific coccinelle/compat machinery (seaweedvfs ships its own
+# compat-probes, run by `make`).
+#
+# Drop this file into a siderolabs/pkgs checkout at `seaweedvfs/pkg.yaml`, add
+# the version + checksum vars to that repo's Pkgfile (see README.md), then:
+#   make seaweedvfs PKGS=<talos-pkgs-tag> PUSH=true REGISTRY=ghcr.io USERNAME=seaweedfs
+#
+# It builds seaweedvfs.ko against the EXACT Talos kernel (the `kernel-build`
+# stage exposes the prepared tree at /src) and signs it with that kernel's own
+# MODULE_SIG key via CONFIG_MODULE_SIG_ALL=y — that signature is what lets the
+# module load on a Secure Boot Talos host. The `seaweedvfs` extension then
+# repackages /usr/lib/modules from this image.
+name: seaweedvfs-pkg
+variant: scratch
+shell: /bin/bash
+dependencies:
+  - stage: base
+  - stage: kernel-build
+steps:
+  - sources:
+      # The GPL module source of truth. Tag a matching release in
+      # seaweedfs/seaweedvfs-kmod so the public source matches the shipped .ko.
+      - url: https://github.com/seaweedfs/seaweedvfs-kmod/archive/refs/tags/v{{ .seaweedvfs_version }}.tar.gz
+        destination: seaweedvfs.tar.gz
+        sha256: "{{ .seaweedvfs_sha256 }}"
+        sha512: "{{ .seaweedvfs_sha512 }}"
+    prepare:
+      - |
+        tar -xzf seaweedvfs.tar.gz --strip-components=1
+  - network: none
+    build:
+      - |
+        # `make` runs the compat feature-probes (each builds a tiny module
+        # against KDIR) to generate compat-config.h, then builds seaweedvfs.ko.
+        # /src is the prepared Talos kernel tree from the kernel-build stage.
+        make -j $(nproc) KDIR=/src
+  - network: none
+    install:
+      - |
+        KVER=$(cat /src/include/config/kernel.release)
+        mkdir -p /rootfs/usr/lib/modules/${KVER}/
+        # depmod (run by modules_install below) reads these to resolve deps. They
+        # are byte-identical to the host's — built from the SAME kernel-build tree
+        # at /src — so overlaying them on the Talos node is a no-op, not a clobber.
+        # Mirrors the upstream siderolabs drbd/zfs kmod packages.
+        cp /src/modules.order           /rootfs/usr/lib/modules/${KVER}/
+        cp /src/modules.builtin         /rootfs/usr/lib/modules/${KVER}/
+        cp /src/modules.builtin.modinfo /rootfs/usr/lib/modules/${KVER}/
+
+        # Sign with the kernel build's key (Secure Boot), strip, and install under
+        # /usr/lib/modules/<kver>/extras/ like the other siderolabs kmod packages.
+        make -C /src M=$(pwd) modules_install \
+          DESTDIR=/rootfs INSTALL_MOD_PATH=/rootfs/usr \
+          INSTALL_MOD_DIR=extras INSTALL_MOD_STRIP=1 CONFIG_MODULE_SIG_ALL=y
+    test:
+      - |
+        # A Secure Boot host rejects unsigned modules — fail the build if any .ko
+        # lacks the appended signature. `grep -FL` lists files WITHOUT the marker
+        # (the unsigned ones); `|| true` keeps a clean "all signed" run (grep exits
+        # 1 → find non-zero) from tripping set -e and failing a correct build.
+        unsigned=$(find /rootfs/usr/lib/modules -name '*.ko' \
+          -exec grep -FL '~Module signature appended~' {} + || true)
+        if [ -n "$unsigned" ]; then
+          echo "ERROR: unsigned modules: $unsigned" >&2
+          exit 1
+        fi
+finalize:
+  - from: /rootfs
+    to: /

@@ -459,7 +459,9 @@ func TestChangesEndLookupAnswers(t *testing.T) {
 		{"copy", func() { k.wfs.copyEntryViaFiler(nil, wholeFileServerCopyRequest{srcPath: "/other/g", dstPath: "/f"}) }},
 		{"rename out of the directory", func() { rename("/f", "/other/g") }},
 		{"rename into the directory", func() { rename("/other/g", "/f") }},
-		{"delete", func() { k.wfs.streamDeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/", Name: "f"}, nil) }},
+		{"delete", func() {
+			k.wfs.streamDeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/", Name: "f"}, nil, new(atomic.Bool))
+		}},
 	} {
 		k.lastChange(-time.Hour)
 		tc.change()

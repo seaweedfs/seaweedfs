@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/sw-client", "crates/sw-fuse", "crates/sw-kd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/seaweedfs/seaweedfs"
+description = "Kernel-resident virtual filesystem client for SeaweedFS"
+
+[workspace.dependencies]
+# gRPC / protobuf (filer metadata plane)
+tonic = "0.12"
+prost = "0.13"
+tonic-build = "0.12"
+# async runtime (gRPC + volume HTTP)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+# FUSE front end
+# abi-7-31 unlocks: the cross-thread cache Notifier (inval_entry/inval_inode),
+# FUSE_AUTO_INVAL_DATA + FOPEN_KEEP_CACHE (page-cache reuse across opens),
+# FUSE_DO_READDIRPLUS (readdir primes the attr cache), and FUSE_MAX_PAGES auto-
+# negotiation (so set_max_write(1 MiB) is honored, not clamped to 128 KiB).
+fuser = { version = "0.16", features = ["abi-7-31"] }
+# CLI + logging + errors
+clap = { version = "4", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+thiserror = "1"
+libc = "0.2"
+
+[profile.dev]
+# Smaller target directory, faster builds.
+debug = 1

@@ -261,6 +261,20 @@ func TestCompile_DisabledRuleNeverActivates(t *testing.T) {
 	}
 }
 
+func TestCompile_DisabledRuleLeavesItsEnabledTwinActive(t *testing.T) {
+	enabled, disabled := ruleExpDays("on", "x/", 30), ruleExpDays("off", "x/", 30)
+	disabled.Status = s3lifecycle.StatusDisabled
+	key := s3lifecycle.ActionKey{Bucket: "b1", RuleHash: s3lifecycle.RuleHash(enabled), ActionKind: s3lifecycle.ActionKindExpirationDays}
+	for _, rules := range [][]*s3lifecycle.Rule{{enabled, disabled}, {disabled, enabled}} {
+		snap := New().Compile([]CompileInput{{Bucket: "b1", Rules: rules}}, CompileOptions{
+			PriorStates: map[s3lifecycle.ActionKey]PriorState{key: {BootstrapComplete: true, Mode: ModeEventDriven}},
+		})
+		if keys := snap.MatchPath("b1", "x/a", nil); len(keys) != 1 || snap.actions[keys[0]].Rule != enabled {
+			t.Fatalf("%s first: got %d actions, want the one of the enabled rule", rules[0].ID, len(keys))
+		}
+	}
+}
+
 func TestSnapshot_MarkActiveFlipsRoutingFilter(t *testing.T) {
 	rule := ruleExpDays("r", "x/", 30)
 	e := New()

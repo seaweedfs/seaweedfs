@@ -118,7 +118,7 @@ func lostCreateChunk(key uint64) *filer_pb.FileChunk {
 // newLostCreate opens an unpublished create of /file on a mount whose root is
 // listed, with the local placeholder Create leaves (no content yet), and
 // gives the handle the chunks or inline content it is about to publish.
-func newLostCreate(t *testing.T, fake *lostCreateFiler, chunks []*filer_pb.FileChunk, content []byte) (*WFS, *FileHandle) {
+func newLostCreate(t *testing.T, fake filer_pb.SeaweedFilerServer, chunks []*filer_pb.FileChunk, content []byte) (*WFS, *FileHandle) {
 	t.Helper()
 	wfs := newInvalidateTestWFS(t)
 	wfs.filerCallTimeout = 200 * time.Millisecond
