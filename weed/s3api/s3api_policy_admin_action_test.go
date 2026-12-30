@@ -93,6 +93,68 @@ func TestConditionOfPolicyOnEveryBucketHolds(t *testing.T) {
 	}
 }
 
+// A policy or group that changes without its users has the same effect on them.
+func TestConditionPutOnPolicyLaterHolds(t *testing.T) {
+	const cidr = "10.99.99.0/24"
+	limited, open := everyBucketPolicy("arn:aws:s3:::*", cidr), everyBucketPolicy("arn:aws:s3:::*", "")
+	group := func(policies ...string) *iam_pb.Group {
+		return &iam_pb.Group{Name: "devs", Members: []string{"dev"}, PolicyNames: policies}
+	}
+	for _, tt := range []struct {
+		name     string
+		attached []string
+		policies map[string]string
+		groups   []*iam_pb.Group
+		change   func(iam *IdentityAccessManagement) error
+	}{
+		{"policy changed", []string{"p"}, map[string]string{"p": open}, nil,
+			func(iam *IdentityAccessManagement) error { return iam.PutPolicy("p", limited) }},
+		{"policy deleted", []string{"p", "q"}, map[string]string{"p": limited, "q": open}, nil,
+			func(iam *IdentityAccessManagement) error { return iam.DeletePolicy("q") }},
+		{"policy of group changed", nil, map[string]string{"p": open}, []*iam_pb.Group{group("p")},
+			func(iam *IdentityAccessManagement) error { return iam.PutPolicy("p", limited) }},
+		{"group changed", nil, map[string]string{"p": limited, "q": open}, []*iam_pb.Group{group("q")},
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("p")) }},
+		{"group removed", []string{"p"}, map[string]string{"p": limited, "q": open}, []*iam_pb.Group{group("q")},
+			func(iam *IdentityAccessManagement) error { iam.RemoveGroup("devs"); return nil }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			iam := newTestS3ApiServerWithMemoryIAM(t, nil).iam
+			config := &iam_pb.S3ApiConfiguration{
+				Identities: []*iam_pb.Identity{{
+					Name: "dev", Actions: []string{"Admin"}, PolicyNames: tt.attached,
+					Credentials: []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}},
+				}},
+				ServiceAccounts: []*iam_pb.ServiceAccount{{
+					Id: "sa", ParentUser: "dev", Actions: []string{"Admin"},
+					Credential: &iam_pb.Credential{AccessKey: "sakey", SecretKey: "sasecret"},
+				}},
+				Groups: tt.groups,
+			}
+			for name, content := range tt.policies {
+				config.Policies = append(config.Policies, &iam_pb.Policy{Name: name, Content: content})
+			}
+			require.NoError(t, iam.ReplaceS3ApiConfiguration(config))
+
+			check := func(want s3err.ErrorCode) {
+				for _, key := range []string{"devkey", "sakey"} {
+					identity, _, found := iam.lookupByAccessKey(key)
+					require.True(t, found)
+					assert.Equal(t, want, iam.VerifyActionPermission(putObjectRequest(), identity, s3_constants.ACTION_WRITE, "mybucket", "file.txt"), key)
+				}
+			}
+			held, _, _ := iam.lookupByAccessKey("devkey")
+			check(s3err.ErrNone)
+			require.NoError(t, tt.change(iam))
+			check(s3err.ErrAccessDenied)
+			assert.True(t, held.isAdmin(), "an identity in use is not modified")
+			iam.RemoveIdentity("dev")
+			_, _, found := iam.lookupByAccessKey("sakey")
+			assert.False(t, found, "the keys go with the user")
+		})
+	}
+}
+
 // What a config file grants is no action made of a policy.
 func TestStaticAdminKeepsActionBesidesPolicies(t *testing.T) {
 	iam := newTestS3ApiServerWithMemoryIAM(t, nil).iam

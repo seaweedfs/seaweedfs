@@ -1402,11 +1402,11 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 // adminFromPolicies reports whether the Admin action of a user may be what
 // getActions or `weed iam` made of a policy with s3:* on every bucket, and
 // whether all such statements have a condition, which the action has lost.
-func adminFromPolicies(userName string, policyNames []string, getPolicy func(string) (*iam_pb.Policy, error)) (found, conditional bool) {
+func adminFromPolicies(userName string, policyNames []string, policies map[string]*iam_pb.Policy) (found, conditional bool) {
 	inlinePrefix := inlinePolicyRuntimeName(userName, "")
 	for _, name := range policyNames {
-		stored, err := getPolicy(name)
-		if err != nil {
+		stored := policies[name]
+		if stored == nil {
 			continue
 		}
 		var doc policy_engine.PolicyDocument
@@ -1439,7 +1439,9 @@ func (iam *IdentityAccessManagement) adminFromPolicy(identity *Identity) bool {
 	if identity.IsStatic {
 		return false
 	}
-	found, _ := adminFromPolicies(identity.Name, iam.attachedPolicyNames(identity), iam.GetPolicy)
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	found, _ := adminFromPolicies(identity.Name, iam.attachedPolicyNamesLocked(identity), iam.policies)
 	return found
 }
 
