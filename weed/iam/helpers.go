@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -31,6 +32,31 @@ func NewUser(userName string) iam.User {
 	arn := UserArn(userName)
 	path := "/"
 	return iam.User{UserName: &userName, Arn: &arn, Path: &path}
+}
+
+// PolicyDocumentText returns marshaled policy JSON for an IAM API response. AWS
+// answers it URL encoded, and this API answers plain JSON. Clients that decode
+// it all the same, as the AWS SDKs and terraform do, would read "+" as a space
+// and "%25" as "%", so neither is left in it: they are JSON escapes in a string,
+// and an exponent needs no "+".
+func PolicyDocumentText(policyJSON []byte) string {
+	var text strings.Builder
+	inString := false
+	for i := 0; i < len(policyJSON); i++ {
+		switch c := policyJSON[i]; {
+		case inString && c == '\\' && i+1 < len(policyJSON):
+			text.Write(policyJSON[i : i+2])
+			i++
+		case c != '+' && c != '%':
+			if c == '"' {
+				inString = !inString
+			}
+			text.WriteByte(c)
+		case inString:
+			fmt.Fprintf(&text, `\u%04x`, c)
+		}
+	}
+	return text.String()
 }
 
 // NewAccessKeyNeverUsed builds the last-use record AWS returns for a key with no recorded use.

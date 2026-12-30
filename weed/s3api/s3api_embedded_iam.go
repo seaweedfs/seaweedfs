@@ -1199,7 +1199,7 @@ func (e *EmbeddedIamApi) GetPolicyVersion(ctx context.Context, values url.Values
 	}
 
 	isDefaultVersion := true
-	document := string(policyDocumentJSON)
+	document := iamlib.PolicyDocumentText(policyDocumentJSON)
 	resp.GetPolicyVersionResult.PolicyVersion = iam.PolicyVersion{
 		VersionId:        &versionID,
 		IsDefaultVersion: &isDefaultVersion,
@@ -1550,7 +1550,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 				if err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-				resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+				resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 				return resp, nil
 			}
 			// The user has stored inline policies, but none by this name
@@ -1621,7 +1621,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		if err != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+		resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 		return resp, nil
 	}
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
@@ -2818,7 +2818,7 @@ func (e *EmbeddedIamApi) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	resp.GetGroupPolicyResult.GroupName = groupName
 	resp.GetGroupPolicyResult.PolicyName = policyName
-	resp.GetGroupPolicyResult.PolicyDocument = string(docJSON)
+	resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(docJSON)
 	return resp, nil
 }
 
