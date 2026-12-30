@@ -100,22 +100,16 @@ func TestRemovalIsSentAgainWhenItsWriteOwnerIsDown(t *testing.T) {
 }
 
 // The write owner made the change and went away before it answered: the second
-// send finds the name gone. That is the call's own doing, no failure. Of a
-// directory's rename the mount cannot tell, and must not say ENOENT either: its
-// caller would take the directory for one that somebody else removed.
+// send finds the name gone. That is the call's own doing, no failure.
 func TestRemovalItsWriteOwnerMadeBeforeItWentDownSucceeds(t *testing.T) {
 	gone := status.Error(codes.Unavailable, "error reading from server: EOF")
 	for _, tc := range removeKinds {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, _, _ := ownerDownRemoveMount(t, tc.dir, gone, true)
-			want := fuse.OK
-			if tc.dir && tc.renames {
-				want = fuse.EIO
+			if st := tc.call(wfs); st != fuse.OK {
+				t.Fatalf("%s = %v, want OK", tc.name, st)
 			}
-			if st := tc.call(wfs); st != want {
-				t.Fatalf("%s = %v, want %v", tc.name, st, want)
-			}
-			if want == fuse.OK && tc.renames {
+			if tc.renames {
 				checkMovedLocally(t, wfs, "in", "out", lostRenameInode)
 			}
 		})
