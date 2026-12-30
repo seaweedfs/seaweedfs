@@ -1,6 +1,9 @@
 package tests
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // The master always serves -metricsPort, and its Service always exposes it, so
 // the container declares the port whether or not chart monitoring is enabled.
@@ -24,6 +27,12 @@ func TestMasterMetricsContainerPort(t *testing.T) {
 			ports, _ := firstContainer(master)["ports"].([]interface{})
 			if got := namedPort(ports, "metrics", "containerPort"); got != c.want {
 				t.Fatalf("metrics containerPort %d, want %d", got, c.want)
+			}
+			declared := slices.ContainsFunc(ports, func(port interface{}) bool {
+				return port.(map[string]interface{})["name"] == "metrics"
+			})
+			if declared != (c.want != 0) {
+				t.Fatalf("metrics port declared: %v, want %v", declared, c.want != 0)
 			}
 		})
 	}
