@@ -211,7 +211,16 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 func (s3a *S3ApiServer) resolveDeleteTarget(bucket, object, versionId, versioningState string) (entry *filer_pb.Entry, err error) {
 	key := s3_constants.NormalizeObjectKey(object)
 	if versionId == "" && strings.HasSuffix(key, "/") {
-		entry, err = s3a.getObjectEntryRoutedByKey(bucket, strings.TrimSuffix(key, "/"))
+		if entry, err = s3a.getObjectEntryRoutedByKey(bucket, strings.TrimSuffix(key, "/")); err == nil {
+			// The key can hold a version, whose body the directory's entry is too small for.
+			holdsVersion, versionErr := s3a.directoryKeyReadsVersion(bucket, key, "", entry)
+			if versionErr != nil {
+				return nil, versionErr
+			}
+			if holdsVersion {
+				return s3a.getLatestObjectVersion(bucket, key)
+			}
+		}
 	} else {
 		entry, err = s3a.resolveDeleteConditionalEntry(bucket, key, versionId, versioningState)
 	}

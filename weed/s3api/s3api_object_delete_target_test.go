@@ -258,6 +258,21 @@ func TestDeleteChecksTheSizeOfADirectoryKey(t *testing.T) {
 	}
 }
 
+// A larger body of a "dir/" key is a version, and what the entry of the directory
+// has is an older one then.
+func TestDeleteChecksTheVersionThatADirectoryKeyHolds(t *testing.T) {
+	large := largeBody(2200)
+	for _, batch := range []bool{false, true} {
+		s3a, _ := newVersionedDirKeyServer(t)
+		putDirKeyBody(t, s3a, "dir/", "small")
+		version := putDirKeyBody(t, s3a, "dir/", large)
+		require.Equal(t, "PreconditionFailed", deleteOf{key: "dir/", size: "5"}.send(t, s3a, batch), "batch %v", batch)
+		requireDirKeyReads(t, s3a, "dir/", "", large, version)
+		require.Empty(t, deleteOf{key: "dir/", size: "2200"}.send(t, s3a, batch), "batch %v", batch)
+		require.Equal(t, http.StatusNotFound, dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "", "").Code)
+	}
+}
+
 // Something else is stored under the key between the check and the delete.
 func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
 	date := targetTime.Format(http.TimeFormat)
