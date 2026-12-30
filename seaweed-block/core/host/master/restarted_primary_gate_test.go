@@ -2,7 +2,6 @@ package master
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -312,15 +311,15 @@ func TestPromotionGate_AfterAFailedFenceThePrimaryIsAskedForOnce(t *testing.T) {
 // restarted primary to the gate; another volume it has refreshed as before.
 func TestTheObservationHostLeavesARestartedPrimaryToTheGate(t *testing.T) {
 	for _, c := range []struct {
-		name          string
-		loop          bool
-		r3            string // the source of its slot in the placement; none: no placement
-		outcomePrefix string
+		name string
+		loop bool
+		r3   string // the source of its slot in the placement; none: no placement
+		left bool   // to the gate; else refreshed in its epoch
 	}{
-		{"a volume of the product loop", true, lifecycle.PlacementSourceExistingReplica, leftToTheGate},
-		{"no product loop", false, lifecycle.PlacementSourceExistingReplica, "enqueued RefreshEndpoint r1"},
-		{"no placement", true, "", "enqueued RefreshEndpoint r1"},
-		{"a replica of the placement is still to be created", true, lifecycle.PlacementSourceBlankPool, "enqueued RefreshEndpoint r1"},
+		{"a volume of the product loop", true, lifecycle.PlacementSourceExistingReplica, true},
+		{"no product loop", false, lifecycle.PlacementSourceExistingReplica, false},
+		{"no placement", true, "", false},
+		{"a replica of the placement is still to be created", true, lifecycle.PlacementSourceBlankPool, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := startLoopbackMaster(t, Config{LifecycleProductLoop: c.loop,
@@ -354,14 +353,20 @@ func TestTheObservationHostLeavesARestartedPrimaryToTheGate(t *testing.T) {
 			}
 			ingestRF3Incarnations(t, h, readySlot("r1-b"), readySlot("r2-a"), readySlot("r3-a"))
 			if err := waits.Poll(ctx, "the controller's outcome", 2*time.Millisecond, func(context.Context) (bool, error) {
+				if c.left {
+					return h.Controller().LastOutcome("vol-rf3") == leftToTheGate, nil
+				}
 				line, _ := h.Publisher().VolumeAuthorityLine("vol-rf3")
-				return strings.HasPrefix(h.Controller().LastOutcome("vol-rf3"), c.outcomePrefix) || line != before, nil
+				return line != before, nil
 			}); err != nil {
 				t.Fatalf("%v: outcome %q, line %+v", err, h.Controller().LastOutcome("vol-rf3"), before)
 			}
-			line, _ := h.Publisher().VolumeAuthorityLine("vol-rf3")
-			if left := c.outcomePrefix == leftToTheGate; left && line != before || !left && line.Epoch != 1 {
-				t.Fatalf("line %+v, before it %+v", line, before)
+			want := before
+			if !c.left {
+				want.Incarnation, want.EndpointVersion = "r1-b", before.EndpointVersion+1
+			}
+			if line, _ := h.Publisher().VolumeAuthorityLine("vol-rf3"); line != want {
+				t.Fatalf("line %+v; want %+v", line, want)
 			}
 		})
 	}
