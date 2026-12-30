@@ -39,7 +39,11 @@ type LockClient struct {
 	// then takes a lock its holder keeps coming back for at its next
 	// release instead of only when a poll lands between two holds. A server
 	// that answers at once is polled as without it.
-	ReleaseWait     time.Duration
+	ReleaseWait time.Duration
+	// NoServerWait, when set before using the client, is how long a blocking
+	// acquisition goes on while no filer gives or refuses the lock, for a
+	// caller that can do without. Zero keeps noLockServerRetryPeriod.
+	NoServerWait    time.Duration
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -409,6 +413,10 @@ func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWai
 	lock.acquireDone, lock.acquiring, lock.contended = ctx.Done(), true, 0
 	defer func() { lock.acquireDone, lock.acquiring = nil, false }()
 	started := time.Now()
+	window := lock.lc.noLockServerRetryPeriod
+	if lock.lc.NoServerWait > 0 {
+		window = lock.lc.NoServerWait
+	}
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
 	// of it. A spent window on a non-seed target falls back to the seed
@@ -425,16 +433,16 @@ func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWai
 			return fmt.Errorf("lock %s: %w", lock.key, ctxErr)
 		}
 		attemptTimeout := lock.lc.lockRpcTimeout
-		if remaining := lock.lc.noLockServerRetryPeriod - time.Since(unavailableSince); remaining < attemptTimeout {
+		if remaining := window - time.Since(unavailableSince); remaining < attemptTimeout {
 			if remaining <= 0 {
 				if lock.hostFiler.Equals(lock.lc.seedFiler) || seedRetried {
 					if err == nil {
-						err = fmt.Errorf("lock %s: no lock server granted within %s", lock.key, lock.lc.noLockServerRetryPeriod)
+						err = fmt.Errorf("lock %s: no lock server granted within %s", lock.key, window)
 					}
 					return err
 				}
 				glog.V(0).Infof("LOCK: no response within %s for key=%s filer=%s, falling back to seed filer=%s",
-					lock.lc.noLockServerRetryPeriod, lock.key, lock.hostFiler, lock.lc.seedFiler)
+					window, lock.key, lock.hostFiler, lock.lc.seedFiler)
 				lock.hostFiler = lock.lc.seedFiler
 				seedRetried = true
 				unavailableSince = time.Now()
