@@ -264,6 +264,29 @@ for transport in "" "--io-uring"; do
     does EIO fsync "${t}gone-c"
     does ok fsync "${t}gone-c"
     does ok close "${t}gone-c"
+    # The same if the process is killed while it waits for the release.
+    f="${t}gone-d"
+    exec {to}> >(exec python3 "$W/writer.py" "$M" >"$W/killed" 2>>"$W/writer.log")
+    pid=$!
+    printf '%s\n' "open $f" "write $f 100" "map $f" "close $f" "truncate-path $f 10" >&"$to"
+    until_true "$pid" "the second writer ended" awk 'END { exit NR < 5 }' "$W/killed"
+    check "$f is truncated after its close" "$(sort -u "$W/killed")" ok
+    ln "$M/$f" "$M/${t}gone-e"
+    does ok open-to-read "${t}gone-e"
+    elsewhere DELETE "$f"
+    kill -STOP "$swkd"
+    echo "unmap $f" >&"$to"
+    until_true "$pid" "no release" grep -q seaweedvfs_release_file "/proc/$pid/stack"
+    kill -9 "$pid"
+    sleep 1
+    kill -CONT "$swkd"
+    wait "$pid" 2>/dev/null
+    exec {to}>&-
+    does ok close "${t}gone-e"
+    does ok open "${t}gone-e"
+    does EIO fsync "${t}gone-e"
+    does ok fsync "${t}gone-e"
+    does ok close "${t}gone-e"
 
     for f in a b c d e; do does ok open "${t}kill-$f"; done
     does ok write "${t}kill-a" 100000

@@ -422,9 +422,17 @@ static int swvfs_submit(struct swvfs_request *r)
  * negative errno on timeout/interrupt. */
 static int swvfs_wait(struct swvfs_request *r)
 {
-	long left = wait_for_completion_killable_timeout(
-		&r->done, msecs_to_jiffies(SWVFS_TIMEOUT_MS));
+	unsigned long timeout = msecs_to_jiffies(SWVFS_TIMEOUT_MS);
+	long left;
 	int err;
+
+	/* A kill does not end the wait for a RELEASE: one that is not delivered
+	 * leaves the daemon's buffer behind, and only the reply says whether the
+	 * buffer was saved. */
+	if (r->req.op == SWVFS_OP_RELEASE)
+		left = wait_for_completion_timeout(&r->done, timeout);
+	else
+		left = wait_for_completion_killable_timeout(&r->done, timeout);
 
 	if (left > 0) {
 		err = r->reply.error;
