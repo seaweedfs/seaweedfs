@@ -306,16 +306,15 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// A "dir/" key names the marker kept on the directory's own entry; a copy
 	// onto itself updates that marker in place.
-	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, srcVersioningState, dstBucket, dstObject) {
-		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, replaceMeta, replaceTagging, requestsEncryption, t)
+	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, dstBucket, dstObject) {
+		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, srcVersioningState, replaceMeta, replaceTagging, requestsEncryption, t)
 		return
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 	entry = prefixObjectSource(entry, srcObject)
-	// In a versioned bucket a copy of "dir/" onto itself keeps to the object path.
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
-	if (srcVersionId == "" || srcVersionId == "null") && !(sameDestination && srcVersioningState != "") {
+	if srcVersionId == "" || srcVersionId == "null" {
 		if marker, markerErr := s3a.directoryMarkerSource(srcBucket, srcObject, srcVersionId); marker != nil || markerErr != nil {
 			entry, err = marker, markerErr
 		}
