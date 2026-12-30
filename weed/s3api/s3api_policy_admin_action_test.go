@@ -155,6 +155,76 @@ func TestConditionPutOnPolicyLaterHolds(t *testing.T) {
 	}
 }
 
+// The stored Admin action counts again once no such policy applies.
+func TestAdminActionReturnsWithoutConditionalPolicy(t *testing.T) {
+	limited := everyBucketPolicy("arn:aws:s3:::*", "10.99.99.0/24")
+	narrower := strings.ReplaceAll(limited, "s3:*", "s3:GetObject")
+	group := func(member string, policies ...string) *iam_pb.Group {
+		return &iam_pb.Group{Name: "devs", Members: []string{member}, PolicyNames: policies}
+	}
+	for _, tt := range []struct {
+		name           string
+		restrict, lift func(iam *IdentityAccessManagement) error
+	}{
+		{"member removed",
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("other", "p")) }},
+		{"policy detached from group",
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev")) }},
+		{"group removed",
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { iam.RemoveGroup("devs"); return nil }},
+		{"policy changed",
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return iam.PutPolicy("p", narrower) }},
+		{"policy deleted",
+			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return iam.DeletePolicy("p") }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			iam := newTestS3ApiServerWithMemoryIAM(t, nil).iam
+			identity := func(name string, actions ...string) *iam_pb.Identity {
+				return &iam_pb.Identity{Name: name, Actions: actions,
+					Credentials: []*iam_pb.Credential{{AccessKey: name + "key", SecretKey: "secret"}}}
+			}
+			require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+				Identities: []*iam_pb.Identity{identity("dev", "Read", "Admin"), identity("reader", "Read")},
+				ServiceAccounts: []*iam_pb.ServiceAccount{{
+					Id: "sa", ParentUser: "dev", Actions: []string{"Admin"},
+					Credential: &iam_pb.Credential{AccessKey: "sakey", SecretKey: "secret"},
+				}},
+				Policies: []*iam_pb.Policy{{Name: "p", Content: limited}},
+			}))
+			admin := func(accessKey string) bool {
+				identity, _, found := iam.lookupByAccessKey(accessKey)
+				require.True(t, found)
+				return identity.isAdmin()
+			}
+			for range 2 {
+				require.NoError(t, tt.restrict(iam))
+				require.NoError(t, iam.PutPolicy("p", limited))
+				assert.False(t, admin("devkey"))
+				assert.False(t, admin("sakey"))
+				held, _, _ := iam.lookupByAccessKey("devkey")
+				require.NoError(t, tt.lift(iam))
+				assert.True(t, admin("devkey"))
+				assert.True(t, admin("sakey"))
+				assert.True(t, iam.lookupByIdentityName("dev").isAdmin())
+				assert.False(t, held.isAdmin(), "an identity in use is not modified")
+				assert.False(t, admin("readerkey"), "no action that is not stored")
+			}
+
+			// A user pushed without the action does not get it back.
+			require.NoError(t, tt.restrict(iam))
+			require.NoError(t, iam.PutPolicy("p", limited))
+			require.NoError(t, iam.UpsertIdentity(identity("dev", "Read")))
+			require.NoError(t, tt.lift(iam))
+			assert.False(t, admin("devkey"))
+		})
+	}
+}
+
 // What a config file grants is no action made of a policy.
 func TestStaticAdminKeepsActionBesidesPolicies(t *testing.T) {
 	iam := newTestS3ApiServerWithMemoryIAM(t, nil).iam
