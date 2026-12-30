@@ -1526,12 +1526,17 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 		bucketDir := s3a.bucketDir(bucket)
 
 		// Check if the object exists
-		if _, err := lookup(bucketDir, normalizedObject); err != nil {
+		entry, err := lookup(bucketDir, normalizedObject)
+		if err != nil {
 			if !errors.Is(err, filer_pb.ErrNotFound) {
 				return fmt.Errorf("look up null version %s: %w", normalizedObject, err)
 			}
 			// Object doesn't exist - this is OK for delete operations (idempotent)
 			glog.V(2).Infof("deleteSpecificObjectVersion: null version object %s already deleted or doesn't exist", normalizedObject)
+			return nil
+		}
+		// getSpecificObjectVersion finds no null version here, so no lock was checked.
+		if !isNullVersionObject(entry, normalizedObject) {
 			return nil
 		}
 
@@ -2888,6 +2893,23 @@ func (s3a *S3ApiServer) lookupEntryOnOwner(owner pb.ServerAddress, dir, name str
 	ctx, cancel := s3a.routedProbeContext(owner)
 	defer cancel()
 	return s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+}
+
+// nullVersionOnOwner reads the null version on the write owner alone, asking it
+// even while reads skip it as unreachable.
+func (s3a *S3ApiServer) nullVersionOnOwner(owner pb.ServerAddress, bucket, object string) (*filer_pb.Entry, error) {
+	normalizedObject := s3_constants.NormalizeObjectKey(object)
+	dir, name := util.NewFullPath(s3a.bucketDir(bucket), normalizedObject).DirAndName()
+	ctx, cancel := s3a.routedProbeContext(owner)
+	defer cancel()
+	entry, err := s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+	if err != nil {
+		return nil, err
+	}
+	if !isNullVersionObject(entry, normalizedObject) {
+		return nil, filer_pb.ErrNotFound
+	}
+	return entry, nil
 }
 
 // latestVersionOnOwner asks the write owner alone for the current version of an
