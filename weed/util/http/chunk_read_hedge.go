@@ -323,21 +323,13 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		return pick
 	}
 
-	// leavesUnanswering reports whether the read has only asked servers that did
-	// not answer other reads either, unlike the one at url. A read that starts now
-	// asks url first (see ReachableFirst), so this one may as well, on no budget:
-	// all the reads that wait for a server when it hangs are more than a budget
-	// holds, and no other reads fill it once every reader waits.
-	leavesUnanswering := func(url string) bool {
-		if isUnanswering(hostOf(url)) {
-			return false
-		}
+	waitsFor := func() (urls []string) {
 		for _, a := range attempts {
-			if !a.finished && !isUnanswering(hostOf(a.url)) {
-				return false
+			if !a.finished {
+				urls = append(urls, a.url)
 			}
 		}
-		return true
+		return urls
 	}
 
 	askNext()
@@ -381,7 +373,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			// The token comes first: room for a buffer may evict cached
 			// chunks, which is only worth it for a hedge that is sent.
-			free := unasked && leavesUnanswering(url)
+			free := unasked && leavesUnanswering(waitsFor(), url)
 			if !free && !chunkReadHedges.Spend() {
 				noHedgeTil = time.Now().Add(chunkReadAnswerDelay)
 				continue
