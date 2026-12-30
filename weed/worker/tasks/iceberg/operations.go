@@ -511,11 +511,15 @@ func (h *Handler) rewriteManifests(
 
 	// Build a lookup from spec ID to PartitionSpec
 	specByID := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
 	var carriedDataManifests []iceberg.ManifestFile
 	var manifestsRewritten int64
 
 	for _, mf := range dataManifests {
+		if spec, ok := specByID[int(mf.PartitionSpecID())]; ok && checkSpecSources(spec, schema) != nil {
+			carriedDataManifests = append(carriedDataManifests, mf)
+			continue
+		}
 		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)

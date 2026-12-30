@@ -91,14 +91,53 @@ func TestDetectionIgnoresMixedSpecAnswerFromOlderVersion(t *testing.T) {
 	oldHash := fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=true|strategy=%s|sortcap=%d|hold=false|grace=0|spatial=false",
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.RewriteStrategy, config.SortMaxInputBytes)
 	snap := meta.CurrentSnapshot()
-	if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), &planningIndex{
-		SnapshotID: snap.SnapshotID, ManifestList: snap.ManifestList, Compaction: &planningIndexCompaction{ConfigHash: oldHash},
+	if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), "", &planningIndex{
+		Version: planningIndexVersion, SnapshotID: snap.SnapshotID, ManifestList: snap.ManifestList, Compaction: &planningIndexCompaction{ConfigHash: oldHash},
 	}); err != nil {
 		t.Fatalf("persistPlanningIndex: %v", err)
 	}
 
 	if !detectsMaintenance(t, client, config) {
 		t.Error("detection used the answer cached by an older version")
+	}
+}
+
+// An answer an older version cached as "eligible" is computed again too, or its
+// job, which commits nothing, would be proposed until the next write.
+func TestDetectionIgnoresEligibleAnswerFromOlderVersion(t *testing.T) {
+	for _, op := range []string{"compact", "rewrite_manifests"} {
+		for _, version := range []int{0, planningIndexVersion} {
+			t.Run(fmt.Sprintf("%s/%d", op, version), func(t *testing.T) {
+				fs, client := startFakeFiler(t)
+				meta := populateWholePassTable(t, fs, []wholePassFile{ // one file: nothing to do
+					{Name: "0.parquet", Content: iceberg.EntryContentData, Seq: 1, Rows: []idNameRow{{1, "a"}}},
+				}, table.UnsortedSortOrder)
+				config := mixedSpecConfig("")
+				config.Operations, config.MinManifestsToRewrite = op, 2
+				config = normalizeDetectionConfig(config)
+				snap := meta.CurrentSnapshot()
+				if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), "", &planningIndex{
+					Version: version, SnapshotID: snap.SnapshotID, ManifestList: snap.ManifestList,
+					Compaction:       &planningIndexCompaction{ConfigHash: compactionPlanningConfigHash(config), Eligible: true},
+					RewriteManifests: &planningIndexRewriteManifests{Threshold: config.MinManifestsToRewrite, Eligible: true},
+				}); err != nil {
+					t.Fatalf("persistPlanningIndex: %v", err)
+				}
+				// twice: the first scan must not store the other section of the old index as its own
+				for scan := range 2 {
+					if got, want := detectsMaintenance(t, client, config), version == planningIndexVersion; got != want {
+						t.Errorf("scan %d proposed the table = %v, want %v", scan, got, want)
+					}
+				}
+				state, err := loadCurrentMetadata(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if kept := state.PlanningIndex.Compaction != nil && state.PlanningIndex.RewriteManifests != nil; kept != (version == planningIndexVersion) {
+					t.Errorf("both sections stored = %v after a scan for %s", kept, op)
+				}
+			})
+		}
 	}
 }
 
