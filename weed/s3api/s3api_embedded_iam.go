@@ -1316,7 +1316,8 @@ func iamPolicyArn(policyName string) string {
 // res[5] contains the bucket and optional path after :::
 func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 	var actions []string
-	hasVectorPolicy := false
+	// statements that no action stands for: the document decides on its own
+	hasVectorPolicy, allowsAnything := false, false
 
 	for _, statement := range policy.Statement {
 		vectorOnly := len(statement.Action.Strings()) > 0
@@ -1343,6 +1344,10 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 				continue
 			}
 			for _, action := range statement.Action.Strings() {
+				if action == "*" {
+					allowsAnything = true
+					continue
+				}
 				act := strings.Split(action, ":")
 				if len(act) != 2 || act[0] != "s3" {
 					continue
@@ -1379,7 +1384,7 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 		}
 	}
 
-	if len(actions) == 0 && !hasVectorPolicy {
+	if len(actions) == 0 && !hasVectorPolicy && !allowsAnything {
 		return nil, fmt.Errorf("no valid actions found in policy document")
 	}
 	return actions, nil

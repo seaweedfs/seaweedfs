@@ -291,3 +291,39 @@ func TestAuthorizeIamActionReadsManagedPolicies(t *testing.T) {
 		}
 	}
 }
+
+// No action of an identity stands for "Action":"*", so PutUserPolicy refused such a
+// policy. The document decides, as that of a managed policy does.
+func TestInlinePolicyOfEveryAction(t *testing.T) {
+	policyOn := func(resource, cidr string) string {
+		return strings.Replace(everyBucketPolicy(resource, cidr), "s3:*", "*", 1)
+	}
+	const allowed, denied = s3err.ErrNone, s3err.ErrAccessDenied
+	for _, tt := range []struct {
+		name, document           string
+		inBucket, elsewhere, iam s3err.ErrorCode
+	}{
+		{"on everything", policyOn("*", ""), allowed, allowed, allowed},
+		{"on one bucket", policyOn("arn:aws:s3:::mybucket/*", ""), allowed, denied, denied},
+		{"under a condition that is false", policyOn("*", "10.99.99.0/24"), denied, denied, denied},
+	} {
+		for _, action := range []string{"PutUserPolicy", "PutGroupPolicy"} {
+			t.Run(tt.name+" by "+action, func(t *testing.T) {
+				ctx := context.Background()
+				iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "dev"}, {Name: "victim"}}).iam
+				require.NoError(t, iam.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"dev"}}))
+				_, iamErr := NewEmbeddedIamApi(iam.credentialManager, iam, false).ExecuteAction(ctx, url.Values{
+					"Action": {action}, "UserName": {"dev"}, "GroupName": {"devs"}, "PolicyName": {"p"}, "PolicyDocument": {tt.document},
+				}, false, "")
+				require.Nil(t, iamErr)
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+
+				dev := iam.lookupByIdentityName("dev")
+				require.NotNil(t, dev)
+				assert.Equal(t, tt.inBucket, iam.VerifyActionPermission(putObjectRequest(), dev, s3_constants.ACTION_WRITE, "mybucket", "file.txt"), "mybucket")
+				assert.Equal(t, tt.elsewhere, iam.VerifyActionPermission(putObjectRequest(), dev, s3_constants.ACTION_WRITE, "other", "file.txt"), "other")
+				assert.Equal(t, tt.iam, iam.AuthorizeIamAction(iamPostRequest(""), dev, "CreateUser", "victim"), "CreateUser")
+			})
+		}
+	}
+}
