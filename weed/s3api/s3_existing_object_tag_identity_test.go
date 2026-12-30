@@ -260,3 +260,30 @@ func TestAllowOnObjectTagsDoesNotGrantPutObject(t *testing.T) {
 		}
 	}
 }
+
+// A part and the completion of an upload send no encryption header. A condition
+// on it, in the caller's own policies or in the bucket's, means what the upload
+// was created with.
+func TestAttachedPolicyConditionSeesTheUploadsEncryption(t *testing.T) {
+	denyPlain := `{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::tag-bucket/*",
+		"Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}`
+	iam := newIdentityTagIAM(t, `{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::tag-bucket/*"},`+denyPlain)
+	iam.policyEngine = NewBucketPolicyEngine()
+	iam.policyEngine.MultipartSSELookup = func(_, _, uploadID string) string {
+		if uploadID == "encrypted" {
+			return "AES256"
+		}
+		return ""
+	}
+	request := func(method, query string) *http.Request {
+		req := mustNewRequest(method, "http://127.0.0.1:9000/"+identityTagBucket+"/big.bin?"+query, 0, nil, t)
+		require.NoError(t, signRequestV4(req, identityTagAccessKey, identityTagSecretKey))
+		return mux.SetURLVars(req, map[string]string{"bucket": identityTagBucket, "object": "big.bin"})
+	}
+	for upload, want := range map[string]s3err.ErrorCode{"encrypted": s3err.ErrNone, "plain": s3err.ErrAccessDenied} {
+		_, got := iam.authRequest(request(http.MethodPut, "partNumber=1&uploadId="+upload), s3_constants.ACTION_WRITE)
+		assert.Equal(t, want, got, "part of the %s upload", upload)
+		_, got = iam.authRequest(request(http.MethodPost, "uploadId="+upload), s3_constants.ACTION_WRITE)
+		assert.Equal(t, want, got, "completion of the %s upload", upload)
+	}
+}

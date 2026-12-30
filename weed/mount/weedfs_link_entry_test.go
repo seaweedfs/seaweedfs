@@ -90,16 +90,29 @@ func TestLinkThroughTheFilerRefused(t *testing.T) {
 
 func TestLinkThroughTheFilerWhoseAnswerWasLost(t *testing.T) {
 	for _, links := range []int32{1, 2} {
-		wfs, fake, source := linkEntrySource(t, links)
-		fake.loseLinkAnswer = true
-		out, code := linkStatus(wfs, source, "final")
-		if code != fuse.OK || out.Attr.Nlink != uint32(links+1) {
-			t.Fatalf("link: %v with %d names", code, out.Attr.Nlink)
+		for _, sourceUnread := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d names, source unread %v", links, sourceUnread), func(t *testing.T) {
+				wfs, fake, source := linkEntrySource(t, links)
+				fake.loseLinkAnswer = true
+				if sourceUnread {
+					fake.failName, fake.failLookups, fake.deleted = "tmp", 1, true
+				}
+				out, code := linkStatus(wfs, source, "final")
+				if code != fuse.OK || out.Attr.Nlink != uint32(links+1) {
+					t.Fatalf("link: %v with %d names", code, out.Attr.Nlink)
+				}
+				if fake.loseLinkAnswer || fake.failLookups > 0 && sourceUnread {
+					t.Fatal("no answer was lost")
+				}
+				wantFile(t, fake, "final", 1, links+1)
+				if code := wfs.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp"); code != fuse.OK {
+					t.Fatalf("unlink: %v", code)
+				}
+				if left, _, code := wfs.maybeLoadEntry(context.Background(), "/final"); code != fuse.OK || left.HardLinkCounter != links {
+					t.Errorf("%v, %d names left, want %d", code, left.GetHardLinkCounter(), links)
+				}
+			})
 		}
-		if fake.loseLinkAnswer {
-			t.Fatal("no answer was lost")
-		}
-		wantFile(t, fake, "final", 1, links+1)
 	}
 }
 

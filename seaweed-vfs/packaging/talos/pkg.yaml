@@ -1,0 +1,41 @@
+# Talos system extension for the SeaweedFS kernel VFS module.
+# Model: siderolabs/extensions storage/drbd (verified against upstream).
+#
+# Drop this directory into a siderolabs/extensions checkout at
+# `storage/seaweedvfs/` (the release CI's talos-extension job does this), then:
+#   make seaweedvfs PKGS=<your-talos-pkgs-tag> PUSH=true \
+#     REGISTRY=ghcr.io USERNAME=seaweedfs
+#
+# It only REPACKAGES the prebuilt, kernel-signed seaweedvfs.ko from the
+# `seaweedvfs-pkg` image (built from seaweedvfs-pkg.yaml in a siderolabs/pkgs
+# fork — that is where the actual compile + Secure Boot signing happens). See
+# README.md for the full two-step build and how Talos consumes the result.
+name: seaweedvfs
+variant: scratch
+shell: /bin/bash
+dependencies:
+ - stage: base
+ # The pkgs version for a particular release of Talos, as defined in
+ # https://github.com/siderolabs/talos/blob/<talos version>/pkg/machinery/gendata/data/pkgs
+ - image: "{{ .BUILD_ARG_PKGS_PREFIX }}/seaweedvfs-pkg:{{ .BUILD_ARG_PKGS }}"
+steps:
+  - install:
+      - |
+        mkdir -p /rootfs/usr/lib/modules
+
+        # Repackage the module tree from seaweedvfs-pkg verbatim (incl. the depmod
+        # metadata). It's built against the exact Talos kernel, so these files are
+        # identical to the host's — overlaying them is a no-op, not a clobber.
+        # Mirrors the upstream siderolabs drbd extension.
+        cp -R /usr/lib/modules/* /rootfs/usr/lib/modules
+    test:
+      - |
+        mkdir -p /extensions-validator-rootfs
+        cp -r /rootfs/ /extensions-validator-rootfs/rootfs
+        cp /pkg/manifest.yaml /extensions-validator-rootfs/manifest.yaml
+        /extensions-validator validate --rootfs=/extensions-validator-rootfs --pkg-name="${PKG_NAME}"
+finalize:
+  - from: /rootfs
+    to: /rootfs
+  - from: /pkg/manifest.yaml
+    to: /

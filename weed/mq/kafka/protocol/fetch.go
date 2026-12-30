@@ -1221,8 +1221,15 @@ func (h *Handler) encodeRecordValueToConfluentFormat(topicName string, recordVal
 		schemaID, schemaFormat = schemaConfig.KeySchemaID, schemaConfig.KeySchemaFormat
 	}
 
+	var indexes []int
+	if !isKey {
+		if indexes = schemaConfig.ValueMessageIndexes; schemaConfig.valueFromRegistry {
+			indexes = []int{0} // no produce seen yet: what Confluent consumers of Protobuf expect
+		}
+	}
+
 	// Use schema manager to encode RecordValue back to original format
-	encodedBytes, err := h.schemaManager.EncodeMessage(recordValue, schemaID, schemaFormat)
+	encodedBytes, err := h.schemaManager.EncodeMessage(recordValue, schemaID, schemaFormat, indexes...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode RecordValue: %w", err)
 	}

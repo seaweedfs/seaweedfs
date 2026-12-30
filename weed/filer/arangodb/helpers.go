@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/arangodb/go-driver"
@@ -87,19 +88,25 @@ func extractBucket(fullpath util.FullPath) (string, string) {
 // get bucket collection from cache. if not exist, creates the buckets collection and grab it
 func (store *ArangodbStore) ensureBucket(ctx context.Context, bucket string) (bc driver.Collection, err error) {
 	var ok bool
+	name := bucketToCollectionName(bucket)
 	store.mu.RLock()
-	bc, ok = store.buckets[bucket]
+	bc, ok = store.buckets[name]
 	store.mu.RUnlock()
 	if ok && bc != nil {
 		return bc, nil
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	store.buckets[bucket], err = store.ensureCollection(ctx, bucket)
-	if err != nil {
-		return nil, err
+	// Made by another caller meanwhile, who may have begun a transaction on it:
+	// making its indices again would wait for that one, with the lock held.
+	if bc, ok = store.buckets[name]; ok && bc != nil {
+		return bc, nil
 	}
-	return store.buckets[bucket], nil
+	if bc, err = store.ensureCollection(ctx, name); err != nil {
+		return nil, err // not kept: it may lack indices, which the next use makes
+	}
+	store.buckets[name] = bc
+	return bc, nil
 }
 
 // transform to an arango compliant name
@@ -115,6 +122,29 @@ func bucketToCollectionName(s string) string {
 		s = "xN--" + s
 	}
 	return s
+}
+
+// directoryNameIndex is in every collection the filer has made.
+const directoryNameIndex = "directory_name_multi"
+
+// isFilerCollection reports whether the filer has made the collection. The
+// database can hold others, which get no indices and are not written to: the
+// TTL index would delete their documents.
+func (store *ArangodbStore) isFilerCollection(ctx context.Context, c driver.Collection) (bool, error) {
+	store.mu.RLock()
+	used := store.buckets[c.Name()] != nil
+	store.mu.RUnlock()
+	if used {
+		return true, nil
+	}
+	indexes, err := c.Indexes(ctx)
+	if driver.IsNotFound(err) { // dropped since it was listed
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(indexes, func(index driver.Index) bool { return index.UserName() == directoryNameIndex }), nil
 }
 
 // creates collection if not exist, ensures indices if not exist
@@ -137,7 +167,7 @@ func (store *ArangodbStore) ensureCollection(ctx context.Context, bucket_name st
 	// ensure indices
 	if _, _, err = c.EnsurePersistentIndex(ctx, []string{"directory", "name"},
 		&driver.EnsurePersistentIndexOptions{
-			Name: "directory_name_multi", Unique: true,
+			Name: directoryNameIndex, Unique: true,
 		}); err != nil {
 		return
 	}

@@ -43,6 +43,8 @@ type appendFiler struct {
 	noLogPosition   bool        // lookups answer without a log position, as an older filer
 	capabilities    []string
 	uncheckedReply  bool
+	bareReply       bool // the reply to an append lacks the entry, as an earlier filer's
+	lookups         atomic.Int32
 	lastAppend      *filer_pb.AppendToEntryRequest
 	// replaceAfterAppend: another file takes the name once an append is stored
 	replaceAfterAppend bool
@@ -72,6 +74,7 @@ func (s *appendFiler) GetFilerConfiguration(ctx context.Context, req *filer_pb.G
 }
 
 func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	s.lookups.Add(1)
 	if s.failLookups.Load() {
 		return nil, status.Error(codes.Unavailable, "connection reset")
 	}
@@ -90,7 +93,7 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 	if s.noLogPosition {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: 5000}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: appendLogTsNs, LogSignature: appendLogSignature}, nil
 }
 
 func (s *appendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -131,6 +134,11 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	if len(req.Chunks) > 0 {
 		s.stored.Attributes.Mtime = time.Now().Unix() // as the filer does
 	}
+	checked := (req.MustExist || req.ExpectedInode != 0) && !s.uncheckedReply
+	resp := &filer_pb.AppendToEntryResponse{ConditionsChecked: checked, LogTsNs: appendLogTsNs, LogSignature: appendLogSignature, Entry: proto.Clone(s.stored).(*filer_pb.Entry)}
+	if s.bareReply {
+		resp.Entry = nil
+	}
 	if s.replaceAfterAppend {
 		s.stored = appendBaseEntry()
 		s.stored.Attributes.Inode = appendFileInode + 1
@@ -147,8 +155,7 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	if s.dropAppendReply {
 		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
 	}
-	checked := (req.MustExist || req.ExpectedInode != 0) && !s.uncheckedReply
-	return &filer_pb.AppendToEntryResponse{ConditionsChecked: checked}, nil
+	return resp, nil
 }
 
 // appendChunks places chunks end to end at entry's end, in their order, as the
@@ -187,6 +194,8 @@ var (
 const (
 	appendFileInode  = 77
 	appendHardLinkId = "hard-link-of-file"
+	// the log position of the filer's answers, and the filer
+	appendLogTsNs, appendLogSignature = 5000, 9
 )
 
 // newAppendFlush opens /dir/file holding firstRecord, with O_APPEND when
@@ -311,6 +320,53 @@ func TestAppendFlushPlacesRecordAfterAnotherMounts(t *testing.T) {
 		t.Fatalf("CreateEntry calls = %d, want 0", got)
 	}
 	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// The reply has the entry the append stored, and the flush takes one request: a
+// filer that does not answer after it does not fail a record that is placed. An
+// earlier filer's reply has no entry, and the flush looks it up.
+func TestAppendFlushTakesTheStoredEntryFromTheReply(t *testing.T) {
+	shortFilerRetry(t)
+	for _, tt := range []struct {
+		name            string
+		bare, noLookups bool
+		lookups         int32
+		want            fuse.Status
+	}{
+		{"entry in the reply", false, false, 0, fuse.OK},
+		{"entry in the reply, lookups fail", false, true, 0, fuse.OK},
+		{"an earlier filer", true, false, 1, fuse.OK},
+		{"an earlier filer, lookups fail", true, true, -1, fuse.EIO},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			mapper, err := meta_cache.NewUidGidMapper("123:5000", "456:6000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			*wfs.option.UidGidMapper = *mapper
+			fake.stored.Attributes.Uid, fake.stored.Attributes.Gid = 5000, 6000
+			fake.bareReply = tt.bare
+			fake.failLookups.Store(tt.noLookups)
+			before := fake.lookups.Load()
+			if got := flushAppendHandle(wfs, fh); got != tt.want {
+				t.Fatalf("close = %v, want %v", got, tt.want)
+			}
+			if tt.want != fuse.OK {
+				return
+			}
+			if got := fake.lookups.Load() - before; got != tt.lookups {
+				t.Errorf("lookups = %d, want %d", got, tt.lookups)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+			if a := fh.GetEntry().GetEntry().GetAttributes(); a.GetUid() != 123 || a.GetGid() != 456 {
+				t.Errorf("the handle's owner is %d:%d, want the local 123:456", a.GetUid(), a.GetGid())
+			}
+			if ts, signature := fh.entryVersionTsNs.Load(), fh.entryVersionSignature.Load(); ts != appendLogTsNs || signature != appendLogSignature {
+				t.Errorf("the handle's position is %d of filer %d, want %d of %d", ts, signature, appendLogTsNs, appendLogSignature)
+			}
+		})
+	}
 }
 
 // deliverPeerEvent hands the filer's entry to wfs as the metadata event of the
@@ -832,7 +888,7 @@ func TestAppendToRemoteOnlyFileTakesOrdinaryFlush(t *testing.T) {
 // its next record does not go into the replacement.
 func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
-	fake.replaceAfterAppend = true
+	fake.bareReply, fake.replaceAfterAppend = true, true
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("fsync = %v, want OK: the record was placed", got)
 	}
@@ -871,7 +927,7 @@ func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
 // peer's, where the filer placed it, not at the offset its kernel wrote it at.
 func TestAppendToReplacedFileIsReadWhereFilerPlacedIt(t *testing.T) {
 	wfs, fh, fake := newMovedBaseAppend(t)
-	fake.replaceAfterAppend = true
+	fake.bareReply, fake.replaceAfterAppend = true, true
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("close = %v, want OK: the record was placed", got)
 	}
@@ -896,12 +952,37 @@ func TestAppendToReplacedFileIsReadWhereFilerPlacedIt(t *testing.T) {
 	}
 }
 
+// With the entry in the reply the handle reads its record where the filer placed
+// it as well, behind one it has not heard of, though another file has the name.
+// Its next record does not go into that.
+func TestAppendToReplacedFileIsReadFromTheReply(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.replaceAfterAppend = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK: the record was placed", got)
+	}
+	fake.replaceAfterAppend = false
+	stored := appendBaseEntry()
+	appendChunks(stored, &filer_pb.FileChunk{FileId: peerChunkFid, Size: uint64(len(peerRecord)), ModifiedTsNs: 2}, fake.lastAppend.GetChunks()[0])
+	held := fh.GetEntry().GetEntry()
+	if !sameChunkIds(held, stored) || held.GetAttributes().GetFileSize() != stored.Attributes.FileSize || held.GetAttributes().GetInode() != appendFileInode {
+		t.Fatalf("handle holds %v (size %d, inode %d), the filer stored %v", held.GetChunks(), held.GetAttributes().GetFileSize(), held.GetAttributes().GetInode(), stored.Chunks)
+	}
+	writeRecordAt(t, fh, int64(stored.Attributes.FileSize), laterRecord)
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush with another file at the name = %v, want EIO", got)
+	}
+	if chunks := fake.entry().GetChunks(); len(chunks) != 1 {
+		t.Fatalf("the replacement's chunks = %v, want its own only", chunks)
+	}
+}
+
 // A peer's append the handle did not see came before its own and another file
 // took the name after it: the append's event brings the entry the filer
 // stored, and the handle reads its record where the filer placed it.
 func TestAppendToReplacedFileTakesTheAppendsEvent(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
-	fake.replaceAfterAppend = true
+	fake.bareReply, fake.replaceAfterAppend = true, true
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("close = %v, want OK: the record was placed", got)
 	}
@@ -920,7 +1001,7 @@ func TestAppendToReplacedFileTakesTheAppendsEvent(t *testing.T) {
 // ordinary one for a linked file, keeps the name on the shared file.
 func TestAppendAdoptsHardLinkMadeBeforeReadback(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
-	fake.linkAfterAppend = true
+	fake.bareReply, fake.linkAfterAppend = true, true
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("close = %v, want OK", got)
 	}
@@ -941,11 +1022,43 @@ func TestAppendAdoptsHardLinkMadeBeforeReadback(t *testing.T) {
 	}
 }
 
+// A peer links the file between the append and its reply, which lacks the link:
+// the link's event waits for the flush, and the handle takes the link from it.
+func TestAppendReplyDoesNotUndoAHardLink(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.linkAfterAppend = true
+	delivered := make(chan bool, 1)
+	fake.afterAppend = func() {
+		linked := meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: appendLogTsNs + 1}
+		go func() {
+			handled, _, _ := wfs.invalidateOpenFileHandle(linked)
+			delivered <- handled
+		}()
+		select {
+		case <-delivered:
+			t.Error("the link's event did not wait for the flush")
+			delivered <- true
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	if !<-delivered {
+		t.Fatal("the link's event did not reach the open handle")
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	if id := string(fh.GetEntry().GetEntry().GetHardLinkId()); id != appendHardLinkId {
+		t.Fatalf("handle hard link = %q, want %q", id, appendHardLinkId)
+	}
+}
+
 // The read after the append is charged to the flush's budget: a filer that
 // does not answer it holds the handle's lock no longer than the budget, and
 // the handle is left to settle on the next flush.
 func TestAppendReadbackStopsAtFlushBudget(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
+	fake.bareReply = true
 	fake.hangLookups.Store(true)
 	start := time.Now()
 	got := wfs.doFlush(context.Background(), fh, 0, 0, false, time.Second)
@@ -1045,8 +1158,11 @@ func TestAppendAcrossARename(t *testing.T) {
 		want fuse.Status
 	}{
 		{"before the append", func(_ *FileHandle, _ *appendFiler, rename func()) { rename() }, fuse.OK},
-		{"before the append is read back", func(_ *FileHandle, fake *appendFiler, rename func()) {
+		{"before the append's reply", func(_ *FileHandle, fake *appendFiler, rename func()) {
 			fake.afterAppend = rename
+		}, fuse.OK},
+		{"before the append is read back", func(_ *FileHandle, fake *appendFiler, rename func()) {
+			fake.bareReply, fake.afterAppend = true, rename
 		}, fuse.OK},
 		{"after an append without an answer", func(_ *FileHandle, fake *appendFiler, rename func()) {
 			fake.dropAppendReply, fake.afterLookup = true, rename
@@ -1162,7 +1278,7 @@ func TestStatAfterAppendShowsStoredSize(t *testing.T) {
 func TestAppendLookupWithoutLogPositionInvalidatesCache(t *testing.T) {
 	k := newKernelAttrTest(t)
 	fake := attachAppendFiler(t, k.wfs)
-	fake.noLogPosition = true
+	fake.bareReply, fake.noLogPosition = true, true
 	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
 		t.Fatalf("store entry: %v", err)
 	}
@@ -1184,6 +1300,7 @@ func TestAppendWithFailedLookupInvalidatesCache(t *testing.T) {
 	shortFilerRetry(t)
 	k := newKernelAttrTest(t)
 	fake := attachAppendFiler(t, k.wfs)
+	fake.bareReply = true
 	fake.failLookups.Store(true)
 	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
 		t.Fatalf("store entry: %v", err)

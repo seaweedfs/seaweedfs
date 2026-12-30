@@ -91,4 +91,5 @@ message RemoteStorageLocation {
   optional int32 cache_wait_ms = 5; // unset = size based default; 0 = read straight from the remote without caching
   string if_match_etag = 6; // on a read: the ETag the object must still have, empty = read whatever is there
   bool lazy_metadata = 7; // mounted lazy and not yet pulled whole: the filer may not list every remote file
+  int64 mounted_at_ns = 8; // in the mount table: when remote.mount mounted the folder, 0 = not known
 }

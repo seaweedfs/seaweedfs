@@ -122,6 +122,11 @@ func addRemoteStorageMapping(oldContent []byte, dir string, storageLocation *rem
 		// skip
 	}
 
+	// Mounted over itself, as to change a setting, it is as old as it was.
+	if old := mappings.Mappings[dir]; old != nil && old.Name == storageLocation.Name && old.Bucket == storageLocation.Bucket && old.Path == storageLocation.Path {
+		storageLocation.MountedAtNs = old.MountedAtNs
+	}
+
 	// set the new mapping
 	mappings.Mappings[dir] = storageLocation
 

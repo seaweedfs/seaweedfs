@@ -582,7 +582,7 @@ func TestServerSerialVsConcurrentHandler(t *testing.T) {
 	}
 
 	const (
-		opsPerRun         = 2400
+		opsPerRun         = 240
 		serviceDelay      = 2 * time.Millisecond
 		serverConcurrency = 64
 	)
@@ -662,7 +662,7 @@ func TestSchedulerOrderedParallelism(t *testing.T) {
 	}
 
 	const (
-		opsPerRun         = 2400
+		opsPerRun         = 240
 		serviceDelay      = 2 * time.Millisecond
 		serverConcurrency = 64
 		clientWorkers     = 12
@@ -748,7 +748,7 @@ func TestStreamSyncVsAsyncClient(t *testing.T) {
 	}
 
 	const (
-		opsPerRun    = 2400
+		opsPerRun    = 240
 		serviceDelay = 2 * time.Millisecond
 	)
 

@@ -1,0 +1,99 @@
+# SeaweedFS kernel-VFS node DaemonSet: loads seaweedvfs.ko, runs sw-kd, and
+# mounts the filesystem on every node under a Bidirectional-propagation hostPath
+# so app pods can consume it via HostToContainer (see example-app.yaml).
+#
+# Set FILER (and the image) below, then: kubectl apply -f daemonset.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: seaweedfs-vfs
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: seaweedfs-vfs-config
+  namespace: seaweedfs-vfs
+data:
+  # Filer gRPC address. Use an in-cluster Service (e.g. seaweedfs-filer.seaweedfs:18888)
+  # or an external host:port reachable from the nodes.
+  FILER: "seaweedfs-filer.seaweedfs:18888"
+  # Host path the filesystem is mounted at — must be under the Bidirectional
+  # volume mount (/var/lib/seaweedfs-vfs). App pods hostPath-mount this path.
+  MNT: "/var/lib/seaweedfs-vfs/mnt"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: seaweedfs-vfs
+  namespace: seaweedfs-vfs
+  labels:
+    app: seaweedfs-vfs
+spec:
+  selector:
+    matchLabels:
+      app: seaweedfs-vfs
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: seaweedfs-vfs
+    spec:
+      # Node agent — schedule everywhere; narrow this for your cluster as needed.
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: vfs
+          image: ghcr.io/seaweedfs/seaweedfs-vfs:0.1.2   # <-- set your registry/tag
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true        # needs CAP_SYS_ADMIN (mount) + CAP_SYS_MODULE (modprobe)
+          env:
+            - name: FILER
+              valueFrom:
+                configMapKeyRef:
+                  name: seaweedfs-vfs-config
+                  key: FILER
+            - name: MNT
+              valueFrom:
+                configMapKeyRef:
+                  name: seaweedfs-vfs-config
+                  key: MNT
+          volumeMounts:
+            - name: dev
+              mountPath: /dev
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+            - name: mountroot
+              mountPath: /var/lib/seaweedfs-vfs
+              mountPropagation: Bidirectional   # propagate the mount to the host + pods
+          livenessProbe:
+            # Read /proc/mounts (no stat on the FS) so a hung/dead mount can't
+            # block the probe and trigger cascading restarts.
+            exec:
+              command: ["sh", "-c", 'grep -q " $MNT " /proc/mounts']
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              # Streaming writes stage up to ~64Mi per file (MAX_STAGED_BYTES) and
+              # concurrent writers add up — keep generous headroom so an OOM-kill
+              # can't drop the host mount. Raise further on write-heavy nodes.
+              memory: 2Gi
+      volumes:
+        - name: dev
+          hostPath:
+            path: /dev
+        - name: modules
+          hostPath:
+            path: /lib/modules
+        - name: mountroot
+          hostPath:
+            path: /var/lib/seaweedfs-vfs
+            type: DirectoryOrCreate

@@ -697,11 +697,11 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			curMaxFileKey, volumeMessage := v.ToVolumeInformationMessage(scratchMessage)
-			if volumeMessage == nil {
-				continue
-			}
 			if maxFileKey < curMaxFileKey {
 				maxFileKey = curMaxFileKey
+			}
+			if volumeMessage == nil {
+				continue
 			}
 
 			ioErr, ioCount, quarantined := v.getIoErrorState()
@@ -931,6 +931,8 @@ func (s *Store) ResetVolumeReporting() {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			v.forgetStatus()
+			// so that a volume that hangs is the only one waited for
+			v.refreshSnapshot()
 		}
 		location.volumesLock.RUnlock()
 	}
@@ -1509,6 +1511,15 @@ func (s *Store) DeleteVolume(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("DeleteVolume %d failed on some disks: %w", i, errors.Join(errs...))
+	}
+	// Also with a loaded copy deleted: another disk can have the source of EC
+	// shards beside them.
+	for _, location := range s.Locations {
+		deleted, err := location.deleteSourceOfEcShards(i)
+		if err != nil {
+			return fmt.Errorf("DeleteVolume %d: %w", i, err)
+		}
+		deletedAny = deletedAny || deleted
 	}
 	if !deletedAny {
 		return fmt.Errorf("delete volume %d not found on disk: %w", i, ErrVolumeNotFound)
