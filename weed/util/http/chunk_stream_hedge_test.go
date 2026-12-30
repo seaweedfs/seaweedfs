@@ -242,7 +242,7 @@ func TestStreamChunksAllLeaveAServerThatHangs(t *testing.T) {
 	p := readPath{name: "direct", body: payload, isFullChunk: true}
 	for _, sent := range []int{0, len(payload) / 2} {
 		forgetUnreachable(t)
-		chunkReadHedges.tokens.Store(0)
+		chunkReadHedges.tokens.Store(-reads * hedgeTokenEarn) // the streams earn that much
 		var hanging, alsoHanging *chunkServer
 		hanging = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
 			if sent > 0 {
@@ -255,7 +255,6 @@ func TestStreamChunksAllLeaveAServerThatHangs(t *testing.T) {
 		live := newChunkServer(t, stored(p, payload))
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		// known from the start: the streams earn some budget of their own
 		recordUnreachable(hostOf(alsoHanging.url()), errNoAnswer)
 		results := make(chan streamed, reads)
 		for range reads {
