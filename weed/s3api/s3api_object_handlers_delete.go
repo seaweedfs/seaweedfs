@@ -153,6 +153,18 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 	switch {
 	case versionId != "":
 		versionEntry, versionLookupErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+		onlyOnOwner := false
+		if versionId == "null" && versionLookupErr != nil {
+			if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
+				// A filer behind the owner may have answered.
+				versionEntry, versionLookupErr = s3a.nullVersionOnOwner(owner, bucket, object)
+				if versionLookupErr != nil && !errors.Is(versionLookupErr, filer_pb.ErrNotFound) {
+					glog.Errorf("deleteVersionedObject: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, versionLookupErr)
+					return result, s3err.ErrInternalError
+				}
+				onlyOnOwner = versionLookupErr == nil
+			}
+		}
 		nullMarker := false
 		if versionId == "null" && errors.Is(versionLookupErr, filer_pb.ErrNotFound) {
 			marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
@@ -198,6 +210,10 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 						return result, s3err.ErrNone
 					}
 				}
+			}
+			if onlyOnOwner {
+				glog.Errorf("deleteVersionedObject: null version of %s/%s was not deleted on its owner", bucket, object)
+				return result, s3err.ErrInternalError
 			}
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
 			if deleteErr == nil && versionId == "null" {

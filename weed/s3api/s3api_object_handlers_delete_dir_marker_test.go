@@ -410,6 +410,7 @@ func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
 		name, key            string
 		atOwner              *filer_pb.Entry
 		defaultErr, ownerErr error
+		txnErr               error
 		wantCode             int
 		wantDeleted          bool
 	}{
@@ -418,35 +419,47 @@ func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
 		{name: "object by the slash key", key: "k/", atOwner: file, wantCode: http.StatusNoContent},
 		{name: "marker by the bare key", key: "k", atOwner: marker, wantCode: http.StatusNoContent},
 		{name: "no filer can be read", key: "k/", atOwner: file, defaultErr: unavailable, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
+		{name: "the owner cannot commit", key: "k", atOwner: file, txnErr: unavailable, wantCode: http.StatusInternalServerError},
 		{name: "only the owner cannot be read", key: "k", atOwner: file, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s3a, atOwner, atDefault := suspendedDeleteServer(t)
-			s3a.iam = &IdentityAccessManagement{}
-			atOwner.entries["/buckets/b/k"] = proto.Clone(tc.atOwner).(*filer_pb.Entry)
-			atOwner.lookupErr, atOwner.lookupFailKey = tc.ownerErr, "/buckets/b/k"
-			delete(atDefault.entries, "/buckets/b/k")
-			atDefault.lookupErr, atDefault.lookupFailKey = tc.defaultErr, "/buckets/b/k"
-			// A filer forwards a routed transaction to the key's owner.
-			atDefault.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
-				atDefault.txnResp, _ = atOwner.ObjectTransaction(context.Background(), req)
-			}
-			s3a.option.UnreachableOwnerTTL = time.Minute
-			s3a.markOwnerUnreachable(s3a.objectWriteOwner("b", "k"))
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", tc.name, batch), func(t *testing.T) {
+				s3a, atOwner, atDefault := suspendedDeleteServer(t)
+				s3a.iam = &IdentityAccessManagement{}
+				atOwner.entries["/buckets/b/k"] = proto.Clone(tc.atOwner).(*filer_pb.Entry)
+				atOwner.lookupErr, atOwner.lookupFailKey = tc.ownerErr, "/buckets/b/k"
+				delete(atDefault.entries, "/buckets/b/k")
+				atDefault.lookupErr, atDefault.lookupFailKey = tc.defaultErr, "/buckets/b/k"
+				// A filer forwards a routed transaction to the key's owner.
+				atDefault.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+					atDefault.txnResp, atDefault.txnErr = nil, tc.txnErr
+					atDefault.txnNoApply = tc.txnErr != nil
+					if tc.txnErr == nil {
+						atDefault.txnResp, _ = atOwner.ObjectTransaction(context.Background(), req)
+					}
+				}
+				s3a.option.UnreachableOwnerTTL = time.Minute
+				s3a.markOwnerUnreachable(s3a.objectWriteOwner("b", "k"))
 
-			r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
-			w := httptest.NewRecorder()
-			s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
-			require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+				if batch {
+					errs := batchDelete(t, s3a, tc.key, "null").Errors
+					require.Equal(t, tc.wantCode != http.StatusNoContent, len(errs) == 1, "%+v", errs)
+				} else {
+					r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+					w := httptest.NewRecorder()
+					s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+					require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+				}
 
-			atOwner.mu.Lock()
-			defer atOwner.mu.Unlock()
-			if tc.wantDeleted {
-				require.NotContains(t, atOwner.entries, "/buckets/b/k")
-			} else {
-				require.Contains(t, atOwner.entries, "/buckets/b/k")
-			}
-		})
+				atOwner.mu.Lock()
+				defer atOwner.mu.Unlock()
+				if tc.wantDeleted {
+					require.NotContains(t, atOwner.entries, "/buckets/b/k")
+				} else {
+					require.Contains(t, atOwner.entries, "/buckets/b/k")
+				}
+			})
+		}
 	}
 }
 
