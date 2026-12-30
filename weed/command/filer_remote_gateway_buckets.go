@@ -148,18 +148,20 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
 
 		// A bucket that is created again under the name is mounted anew.
+		unmounted := &remote_pb.RemoteStorageLocation{}
 		option.mountsLock.Lock()
 		delete(option.mappings.Mappings, string(bucketPath))
-		option.addOwnMount(string(bucketPath), nil)
+		option.addOwnMount(string(bucketPath), unmounted)
 		option.mountsLock.Unlock()
 
 		option.mountTableLock.Lock()
 		defer option.mountTableLock.Unlock()
 		if err := filer.DeleteMountMapping(option, string(bucketPath)); err != nil {
-			// Mounted again for the next try, unless the table without it has come.
+			// Mounted again for the next try, unless the table without it has come
+			// or the stream has started again.
 			option.mountsLock.Lock()
 			defer option.mountsLock.Unlock()
-			if wrote := option.ownMounts[string(bucketPath)]; len(wrote) > 0 {
+			if wrote := option.ownMounts[string(bucketPath)]; len(wrote) > 0 && wrote[len(wrote)-1] == unmounted {
 				option.mappings.Mappings[string(bucketPath)] = remoteStorageMountLocation
 				if option.ownMounts[string(bucketPath)] = wrote[:len(wrote)-1]; len(wrote) == 1 {
 					delete(option.ownMounts, string(bucketPath))
@@ -815,7 +817,7 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string) (*remote_pb.Remo
 }
 
 // addOwnMount notes that the gateway is about to write the mount of a bucket to
-// the table, nil to unmount it. The caller holds mountsLock.
+// the table, an empty one to unmount it. The caller holds mountsLock.
 func (option *RemoteGatewayOptions) addOwnMount(bucketPath string, mount *remote_pb.RemoteStorageLocation) {
 	if option.ownMounts == nil {
 		option.ownMounts = make(map[string][]*remote_pb.RemoteStorageLocation)
@@ -837,7 +839,7 @@ func (option *RemoteGatewayOptions) applyOwnMounts(mappings *remote_pb.RemoteSto
 			}
 			option.ownMounts[bucket] = mounts
 		}
-		if last := mounts[len(mounts)-1]; last != nil {
+		if last := mounts[len(mounts)-1]; last.Name != "" {
 			mappings.Mappings[bucket] = last
 		} else {
 			delete(mappings.Mappings, bucket)

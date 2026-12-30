@@ -31,7 +31,7 @@ type RemoteGatewayOptions struct {
 	// which the event jobs share. mountTableLock keeps two of them from
 	// rewriting the mount table in the filer at once, which would lose one of
 	// the changes. ownMounts are the changes written here that have not come
-	// along the log yet, of each bucket the oldest first and nil for unmounted.
+	// along the log yet, of each bucket the oldest first and empty for unmounted.
 	mountsLock       sync.RWMutex
 	mountTableLock   sync.Mutex
 	mappings         *remote_pb.RemoteStorageMapping

@@ -29,6 +29,7 @@ type tableFiler struct {
 	second chan struct{}
 	full   bool // takes no writes
 	lost   bool // takes writes, but the answers are lost
+	onFull func()
 }
 
 func (f *tableFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -54,6 +55,9 @@ func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReq
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.full {
+		if f.onFull != nil {
+			f.onFull()
+		}
 		return nil, errors.New("no space left on device")
 	}
 	f.table = req.Entry.Content
@@ -288,6 +292,26 @@ func TestDeletedBucketIsUnmountedWhenTriedAgain(t *testing.T) {
 			require.NotNil(t, option.mountOf("/buckets/gold"), "mounted again with remote.mount")
 		})
 	}
+}
+
+// A deletion fails after the stream has started again and the deletion has come
+// once more. It takes back its own change only.
+func TestFailedDeletionKeepsTheUnmountOfTheNextStream(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"},
+	})
+	fake.full = true
+	fake.onFull = func() {
+		option.mountsLock.Lock()
+		defer option.mountsLock.Unlock()
+		option.ownMounts = nil
+		option.addOwnMount("/buckets/gold", &remote_pb.RemoteStorageLocation{})
+	}
+	require.Error(t, process(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets", TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+	require.Len(t, option.ownMounts["/buckets/gold"], 1)
 }
 
 // Without a primary storage new buckets go to the storage of the only mount.
