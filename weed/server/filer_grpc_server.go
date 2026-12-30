@@ -701,10 +701,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// bounds this to one hop: a forwarded transaction is applied only by the
 	// owner in this filer's ring, and refused with a status the sender retries.
 	if req.RouteKey != "" && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, req.RouteKey); filer_pb.IsNotWriteOwner(err) {
+		if err := fs.checkForwardedWrite(ctx, req.RouteKey); err != nil {
 			return &filer_pb.ObjectTransactionResponse{}, err
-		} else if err != nil {
-			return &filer_pb.ObjectTransactionResponse{Error: err.Error()}, nil
 		}
 	}
 	if req.RouteKey != "" && !req.IsMoved {
@@ -766,8 +764,16 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			uploadPath = util.NewFullPath(m.Directory, m.Name)
 		}
 	}
+	// A recompute under a condition writes the pointer entry it was checked on:
+	// lock that too, or a plain write of it lands between check and write.
+	var pointerPath util.FullPath
+	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_RECOMPUTE_LATEST && conditionIsSet(m.Condition) {
+			pointerPath = util.JoinPath(m.Directory, m.Name)
+		}
+	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey))
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath)
 	defer unlock()
 
 	// Under the same lock the first application committed with, a failover

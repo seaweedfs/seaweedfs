@@ -4,17 +4,21 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -149,6 +153,138 @@ func TestRefusedHTTPAppendCleansGeneratedManifest(t *testing.T) {
 	}
 	if got := len(stored.GetChunks()); got != filer.SmallChunkManifestBatch-1 {
 		t.Fatalf("stored chunk count = %d, want %d", got, filer.SmallChunkManifestBatch-1)
+	}
+}
+
+// A write that waits for an owner whose host is gone is refused once the ring
+// names this filer. It was never sent, so its chunks are given back to delete.
+func TestUnsentHTTPWriteGivesItsChunksBack(t *testing.T) {
+	c, _ := newHTTPForwardAuthFilers(t, false)
+	gone := newGoneFiler(t)
+	path := c.pathOfGone(t, gone)
+	// This filer grants the lock on the path itself: only the forward waits.
+	ring := c.fsA.filer.Dlm.LockRing
+	for i := 0; ring.WriteOwner(entryRouteKey(path)) != gone.addr || ring.GetPrimary(string(path)) != c.addrA; i++ {
+		path = util.FullPath(fmt.Sprintf("/unsent-%d", i))
+	}
+	seedHTTPForwardEntry(t, c, path, "offset")
+	r := httptest.NewRequest(http.MethodPut, string(path), nil)
+
+	var uncommitted []*filer_pb.FileChunk
+	saveErr := c.callWhileOwnerIsGone(t, gone, []pb.ServerAddress{c.addrA}, nil, func() (err error) {
+		_, err, uncommitted = c.fsA.saveMetaData(context.Background(), r, path.Name(), "", &operation.StorageOption{}, 4, nil, []*filer_pb.FileChunk{{FileId: "3,new", Offset: 3, Size: 3}}, 6, nil)
+		return err
+	})
+	if !filer_pb.IsNotWriteOwner(saveErr) {
+		t.Fatalf("saveMetaData error = %v, want the write refused", saveErr)
+	}
+	if len(uncommitted) != 1 || uncommitted[0].GetFileIdString() != "3,new" {
+		t.Fatalf("uncommitted chunks = %v, want only the new chunk", uncommitted)
+	}
+}
+
+// committingFiler answers for a filer that stores a create and loses the reply,
+// or, without a store, for one that refuses it and names the bucket's owner.
+type committingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	addr    pb.ServerAddress
+	store   *renameTestStore
+	owner   *committingFiler
+	creates atomic.Int32
+}
+
+func startCommittingFiler(t *testing.T, store *renameTestStore, owner *committingFiler) *committingFiler {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	f := &committingFiler{addr: pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port), store: store, owner: owner}
+	pb.InvalidateGrpcConnection(f.addr.ToGrpcAddress())
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, f)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		pb.InvalidateGrpcConnection(f.addr.ToGrpcAddress())
+	})
+	return f
+}
+
+func (f *committingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Signature: 7}, nil
+}
+
+func (f *committingFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.owner != nil {
+		grpc.SetHeader(ctx, pb.BucketOwnerHeader("/buckets/b", f.owner.addr, 7))
+		return &filer_pb.LookupDirectoryEntryResponse{}, nil
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{LogSignature: 7}, nil
+}
+
+func (f *committingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.creates.Add(1)
+	entry := filer.FromPbEntry(req.Directory, req.Entry)
+	if f.store == nil {
+		return nil, notWriteOwnerError(entryRouteKey(entry.FullPath), "other:1")
+	}
+	if err := f.store.InsertEntry(ctx, entry); err != nil {
+		return nil, err
+	}
+	return nil, status.Error(codes.Unavailable, "the reply is lost")
+}
+
+// A client that knows the bucket's owner sends the write there, and to the ring's
+// owner if the reply is lost. A refusal by the second does not undo the first.
+func TestRefusedHTTPWriteKeepsTheChunksAnEarlierTryStored(t *testing.T) {
+	slack := notWriteOwnerRetrySlack
+	notWriteOwnerRetrySlack = 200 * time.Millisecond
+	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+
+	c, _ := newHTTPForwardAuthFilers(t, false)
+	bucketOwner := startCommittingFiler(t, c.store, nil)
+	ringOwner := startCommittingFiler(t, nil, bucketOwner)
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, ringOwner.addr})
+	ring := c.fsA.filer.Dlm.LockRing
+	var path util.FullPath
+	for i := 0; path == "" || ring.WriteOwner(entryRouteKey(path)) != ringOwner.addr || ring.GetPrimary(string(path)) != c.addrA; i++ {
+		path = util.FullPath(fmt.Sprintf("/buckets/b/f%d", i))
+	}
+	seedHTTPForwardEntry(t, c, path, "offset")
+
+	dir, name := path.DirAndName()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var by int32
+		if err := pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+			resp, err := filer_pb.NewSeaweedFilerClient(conn).LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+			by = resp.GetLogSignature()
+			return err
+		}, ringOwner.addr.ToGrpcAddress(), false, c.dial); err != nil {
+			t.Fatalf("lookup: %v", err)
+		}
+		if by == 7 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the connection did not learn the owner of the bucket")
+		}
+	}
+
+	r := httptest.NewRequest(http.MethodPut, string(path), nil)
+	_, saveErr, uncommitted := c.fsA.saveMetaData(context.Background(), r, path.Name(), "", &operation.StorageOption{}, 4, nil, []*filer_pb.FileChunk{{FileId: "3,new", Offset: 3, Size: 3}}, 6, nil)
+	if !filer_pb.IsNotWriteOwner(saveErr) {
+		t.Fatalf("saveMetaData error = %v, want the refusal of the ring's owner", saveErr)
+	}
+	if bucketOwner.creates.Load() != 1 || ringOwner.creates.Load() == 0 {
+		t.Fatalf("creates = %d at the bucket's owner and %d at the ring's, want one and some", bucketOwner.creates.Load(), ringOwner.creates.Load())
+	}
+	stored, err := c.store.FindEntry(context.Background(), path)
+	if err != nil || len(stored.GetChunks()) != 2 {
+		t.Fatalf("stored entry = %v, %v, want both chunks", stored, err)
+	}
+	if len(uncommitted) != 0 {
+		t.Fatalf("uncommitted chunks = %v, which the stored entry has", uncommitted)
 	}
 }
 

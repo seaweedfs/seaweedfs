@@ -1,0 +1,32 @@
+# nfpm spec for a PRECOMPILED seaweedvfs.ko for ONE exact kernel — for fleets /
+# hardened hosts that can't build modules on the box (no DKMS, no toolchain).
+# Built per kernel in CI; the release workflow exports these env vars:
+#   KVER         target kernel `uname -r` (must match the host exactly)
+#   KMOD_ARCH    amd64 | arm64
+#   KMOD_VERSION package version (module version + kernel)
+#   KO_PATH      path to the built (optionally signed) seaweedvfs.ko
+#
+# nfpm expands {{ .Env.VAR }} natively — run directly with the vars set:
+#   KVER=6.12.43-amd64 KMOD_ARCH=amd64 KMOD_VERSION=0.1.2 KO_PATH=./seaweedvfs.ko \
+#     nfpm pkg -f seaweedfs-vfs-kmod.yaml -p deb -t out/
+name: seaweedfs-vfs-kmod-{{ .Env.KVER }}
+arch: "{{ .Env.KMOD_ARCH }}"
+platform: linux
+version: "{{ .Env.KMOD_VERSION }}"
+section: kernel
+maintainer: SeaweedFS <support@seaweedfs.com>
+description: |
+  Precompiled seaweedvfs.ko for kernel {{ .Env.KVER }}. Drop-in alternative to the
+  DKMS package for fleets / hardened hosts with no build toolchain. Must match the
+  running kernel's vermagic exactly. The sw-kd daemon ships separately in
+  the seaweedfs-vfs package.
+license: GPL-2.0
+provides:
+  - seaweedfs-vfs-module
+conflicts:
+  - seaweedfs-vfs-dkms     # a host uses one module source, not both
+contents:
+  - src: "{{ .Env.KO_PATH }}"
+    dst: /lib/modules/{{ .Env.KVER }}/extra/seaweedvfs.ko
+scripts:
+  postinstall: ../scripts/kmod-postinst.sh

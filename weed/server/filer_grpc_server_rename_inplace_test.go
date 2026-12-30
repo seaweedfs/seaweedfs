@@ -110,6 +110,9 @@ func TestAtomicRenameEntryOverwriteKeepsTargetResolvable(t *testing.T) {
 		events[1].notification.NewEntry.GetName() != "dst.txt" {
 		t.Fatalf("events = %+v, want the target's delete then the rename", events)
 	}
+	if !filer.IsReplacedByRename(events[0].notification.OldEntry) || filer.IsReplacedByRename(events[1].notification.OldEntry) {
+		t.Fatalf("events = %+v, want the target's delete marked as followed by the rename, and nothing else", events)
+	}
 }
 
 type inPlaceRenameStream struct {
@@ -157,13 +160,19 @@ func TestAtomicRenameEntryDirectoryOverEmptyDirectory(t *testing.T) {
 	store.entries["/a/f.txt"] = newFileEntry("/a/f.txt", 11)
 	store.entries["/b"] = newDirectoryEntry("/b", 20)
 
-	swapNotificationQueue(t, &captureQueue{})
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
 	f := newRenameTestFiler(t, store)
 	server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
 	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
 		OldDirectory: "/", OldName: "a", NewDirectory: "/", NewName: "b",
 	}); err != nil {
 		t.Fatalf("AtomicRenameEntry: %v", err)
+	}
+	for _, event := range queue.snapshot() {
+		if filer.IsReplacedByRename(event.notification.OldEntry) {
+			t.Fatalf("event %+v is marked: a peer has to delete a directory before it renames another one there", event)
+		}
 	}
 	for _, p := range []string{"/a", "/a/f.txt"} {
 		if _, err := store.FindEntry(context.Background(), util.FullPath(p)); err != filer_pb.ErrNotFound {

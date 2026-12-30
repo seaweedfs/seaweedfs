@@ -16,6 +16,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -66,19 +68,10 @@ func validateDeleteObjectIdentifier(object ObjectIdentifier) s3err.ErrorCode {
 	return s3err.ErrNone
 }
 
-// isMissingDeleteConditionTarget normalizes missing-target detection for conditional deletes.
-// Prefer errors.Is(err, filer_pb.ErrNotFound) and errors.Is(err, ErrDeleteMarker); keep the
-// string-based fallback only as a defensive bridge for filer paths that still return plain text.
+// isMissingDeleteConditionTarget reports whether a conditional delete found no
+// current object. The error text can hold the object key, so it is not searched.
 func isMissingDeleteConditionTarget(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrDeleteMarker) {
-		return true
-	}
-
-	lowerErr := strings.ToLower(err.Error())
-	return strings.Contains(lowerErr, "not found")
+	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound || errors.Is(err, ErrDeleteMarker)
 }
 
 func (s3a *S3ApiServer) resolveDeleteConditionalEntry(bucket, object, versionId, versioningState string) (*filer_pb.Entry, error) {
@@ -194,6 +187,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
+			if deleteErr == nil && versionId == "null" {
+				s3a.repointAfterNullVersionDelete(bucket, object)
+			}
 		}
 		if deleteErr != nil {
 			glog.Errorf("deleteVersionedObject: failed to delete specific version %s for %s/%s: %v", versionId, bucket, object, deleteErr)
@@ -407,6 +403,9 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullMarker(owner, bucket, object, bypass, ifMatch)
 					default:
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
+						if deleteHandled && deleteCode == s3err.ErrNone {
+							s3a.repointAfterNullVersionDelete(bucket, object)
+						}
 					}
 				} else {
 					// A version id never changes kind, so a marker read here is

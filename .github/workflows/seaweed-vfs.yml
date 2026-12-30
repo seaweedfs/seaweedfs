@@ -1,0 +1,114 @@
+name: "Rust VFS Tests"
+
+on:
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'seaweed-vfs/**'
+      - 'weed/pb/filer.proto'
+      - 'weed/server/filer_grpc_server*.go'
+      - '.github/workflows/seaweed-vfs.yml'
+  push:
+    branches: [ master, main ]
+    paths:
+      - 'seaweed-vfs/**'
+      - 'weed/pb/filer.proto'
+      - 'weed/server/filer_grpc_server*.go'
+      - '.github/workflows/seaweed-vfs.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  mounts:
+    name: Rust VFS Unit and Mount Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: ${{ runner.environment == 'github-hosted' }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/microsoft-prod.list
+          sudo docker/apt-install protobuf-compiler fuse3 attr autoconf nfs-kernel-server "linux-headers-$(uname -r)"
+          echo 'user_allow_other' | sudo tee -a /etc/fuse.conf
+
+      - name: Repair the fusermount3 setuid bit
+        uses: ./.github/actions/fix-fusermount-setuid
+
+      - name: Cache cargo registry and target
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            seaweed-vfs/target/release
+          key: rust-vfs-${{ hashFiles('seaweed-vfs/Cargo.lock') }}
+
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/weed" ./weed
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          cd seaweed-vfs && cargo build --release --workspace --locked
+
+      - name: Run unit tests
+        run: cd seaweed-vfs && cargo test --release --workspace --locked
+
+      - name: Test two mounts of one filer
+        run: seaweed-vfs/tests/mounts.sh
+
+      - name: Test two mounts of a cluster with TLS and signed requests
+        run: |
+          seaweed-vfs/tests/mounts.sh secure
+          seaweed-vfs/tests/mounts.sh signed
+
+      - name: Run pjdfstest
+        run: seaweed-vfs/tests/pjdfstest/run.sh
+
+      - name: Test the kernel mount over NFS
+        run: |
+          sudo env "PATH=$PATH" seaweed-vfs/tests/nfs_export.sh | tee nfs_export.log
+          ! grep '^SKIP: nfs_export' nfs_export.log
+
+  module:
+    name: Kernel Module (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm', 'debian:trixie', 'debian:sid']
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build against the kernel of ${{ matrix.image }}
+        run: |
+          seaweed-vfs/tests/check_pkg_versions.sh
+          docker run --rm -v "$PWD/seaweed-vfs:/work" -w /work ${{ matrix.image }} bash -euxc '
+            apt-get update
+            apt-get install -y build-essential linux-headers-amd64
+            make -C kernel KDIR="$(ls -d /usr/src/linux-headers-*-amd64 | grep -v common | sort -V | tail -1)"
+            test -f kernel/seaweedvfs.ko'

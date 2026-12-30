@@ -1,0 +1,75 @@
+# Packaging the SeaweedFS kernel VFS
+
+| Package | Contents | License | Kernel-coupled? |
+|---|---|---|---|
+| **`seaweedfs-vfs-dkms`** | `seaweedvfs.ko` **source** + `dkms.conf` | GPL-2.0 | yes → DKMS rebuilds per kernel |
+| **`seaweedfs-vfs`** | `sw-kd` daemon + mount helper + systemd units | Apache-2.0 | no (plain binary) |
+
+`seaweedfs-vfs` recommends `seaweedfs-vfs-dkms`, so installing the daemon pulls
+in and builds the module.
+
+Why DKMS: an out-of-tree `.ko` must match the running kernel's vermagic. DKMS
+ships the module *source* and rebuilds it on install and on every kernel
+upgrade.
+
+## Layout
+
+```
+packaging/
+  systemd/seaweed-vfs.service    -> optional standalone daemon (filer from config file)
+  systemd/seaweed-vfs@.service   -> per-filer daemon, started by the helper from the mount's filer (normal path)
+  mount.seaweedvfs               -> /sbin/mount.seaweedvfs (mount(8) helper)
+  config.example                 -> /usr/share/seaweedfs-vfs/config.example (per-filer tuning template)
+  modules-load.d/seaweedvfs.conf -> autoload module at boot
+  modprobe.d/seaweedvfs.conf     -> module params (distributed_locks)
+  scripts/                       -> package maintainer hooks (dkms add/build, etc.)
+  nfpm/*.yaml                    -> build deb + rpm from the same source
+```
+
+## Build the packages (nfpm)
+
+[nfpm](https://nfpm.goreleaser.com/) builds both `.deb` and `.rpm` without the
+full debhelper/rpmbuild toolchains.
+
+```bash
+cd seaweed-vfs
+cargo build --release -p sw-kd                      # produces target/release/sw-kd
+cd packaging/nfpm
+nfpm pkg -f seaweedfs-vfs-dkms.yaml -p deb -t out/   # + -p rpm
+nfpm pkg -f seaweedfs-vfs.yaml      -p deb -t out/   # + -p rpm
+```
+
+Keep the `version` in the two nfpm specs and `dkms.conf` in sync with
+`SEAWEEDVFS_VERSION` in `kernel/seaweedvfs.c`.
+
+## Install
+
+```bash
+apt install ./seaweedfs-vfs-dkms_0.1.2_all.deb ./seaweedfs-vfs_0.1.2_amd64.deb
+#   dkms builds + installs seaweedvfs.ko against the running kernel
+mkdir -p /mnt/seaweed
+mount -t seaweedvfs 10.0.0.1:18888 /mnt/seaweed     # helper starts seaweed-vfs@10.0.0.1:18888
+#   or persistently:
+echo '10.0.0.1:18888 /mnt/seaweed seaweedvfs _netdev 0 0' >> /etc/fstab
+```
+
+The filer is named at mount time, so there's nothing to configure first. The
+module is rebuilt per kernel automatically by DKMS; the daemon is built once per
+CPU arch.
+
+Prereqs on the box (declared as package deps): `dkms`, `make`, `gcc`, the
+**kernel headers for the running kernel** (`linux-headers-$(uname -r)` /
+`kernel-devel`), and `psmisc` (for the mount helper's `fuser`).
+
+## Source of the module
+
+The kernel module is GPL-2.0 and the daemon Apache-2.0; they talk over the
+`/dev/seaweedvfs` device, not by linking. The module is developed in
+[`seaweedfs/seaweedvfs-kmod`](https://github.com/seaweedfs/seaweedvfs-kmod),
+whose CI builds it across kernels 6.1 → current; `kernel/` is a copy of it.
+
+## Not done
+
+- **Secure Boot**: DKMS can sign the freshly built module with a local MOK key;
+  the one-time `mokutil --import` enrollment is up to the admin.
+- **Support matrix**: the module targets recent (6.x and later) kernels.

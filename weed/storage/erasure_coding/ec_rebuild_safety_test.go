@@ -1,6 +1,7 @@
 package erasure_coding
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -194,7 +195,7 @@ func TestRebuildEcFiles_HappyPathRebuildsByteIdentical(t *testing.T) {
 	ctx := NewDefaultECContext("", 0)
 	writeRandomDat(t, base, 7000)
 
-	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 	const dropped = 5
@@ -238,7 +239,7 @@ func TestRebuildEcFiles_FailedRebuildLeavesNoMissingShard(t *testing.T) {
 	base := filepath.Join(dir, "vol")
 	ctx := NewDefaultECContext("", 0)
 	writeRandomDat(t, base, 7000)
-	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 	const dropped = 5
@@ -266,7 +267,7 @@ func TestRebuildEcFiles_OutputCreateFailureLeavesNoMissingShard(t *testing.T) {
 	base := filepath.Join(dir, "vol")
 	ctx := NewDefaultECContext("", 0)
 	writeRandomDat(t, base, 7000)
-	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 	const dropped, emptied = 5, 9
@@ -299,7 +300,7 @@ func TestRebuildEcFiles_ZeroSizedShardRegeneratedInPlace(t *testing.T) {
 	ctx := NewDefaultECContext("", 0)
 	writeRandomDat(t, base, 7000)
 
-	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 
@@ -342,7 +343,7 @@ func TestRebuildEcFiles_CustomRatioRebuildsByteIdentical(t *testing.T) {
 	ctx := &ECContext{DataShards: 9, ParityShards: 3}
 	writeRandomDat(t, base, 9000)
 
-	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 	const dropped = 7

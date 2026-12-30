@@ -105,30 +105,52 @@ func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 }
 
 // streamDeleteEntry routes a DeleteEntryRequest through the streaming mux
-// if available, falling back to a unary gRPC call on transport errors.
+// if available, falling back to a unary gRPC call on transport errors, and
+// when the filer could not reach the entry's write owner (writeOwnerDown).
 // answerLost is as with streamCreateEntry: the answer is then that to a delete
-// sent again, after the first one may have removed the entry.
-func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, answerLost *atomic.Bool) (*filer_pb.DeleteEntryResponse, error) {
+// sent again, after the first one may have removed the entry. By then another
+// client can have put something else than target, what the caller removes, at the
+// name. That is not removed, and replaced is true.
+func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, target *filer_pb.Entry, answerLost *atomic.Bool) (resp *filer_pb.DeleteEntryResponse, replaced bool, err error) {
 	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
-		resp, err := wfs.streamMutate.DeleteEntry(ctx, req)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
-			return resp, err
+		resp, err = wfs.streamMutate.DeleteEntry(ctx, req)
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
+			return resp, false, err
 		}
-		if answerLost != nil {
+		// One that never went out has removed nothing, nor has a filer that is
+		// not the entry's write owner.
+		if !errors.Is(err, errStreamNotSent) && !filer_pb.IsNotWriteOwner(err) {
 			answerLost.Store(true)
 		}
 		glog.V(1).Infof("streamDeleteEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Name, err)
 	}
-	var resp *filer_pb.DeleteEntryResponse
 	var sends atomic.Int32
-	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		if sends.Add(1) > 1 && answerLost != nil {
+	err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		if sends.Add(1) > 1 {
 			answerLost.Store(true)
+		}
+		if answerLost.Load() && target != nil {
+			// Nothing is imported from a remote here: that would look like an
+			// entry another client put at the name.
+			found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: req.Directory, Name: req.Name, SkipRemoteFetch: true})
+			if err == nil && !canBeSameEntry(target, found.Entry) && !storedBefore(found.Entry, target) {
+				resp, replaced = &filer_pb.DeleteEntryResponse{}, true
+				return nil
+			}
+			// A filer whose own store is behind may miss the entry, or show what
+			// had the name before it: it passes the delete, though not the
+			// lookup, on to the one that has it.
+			if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
 		}
 		var err error
 		resp, err = client.DeleteEntry(ctx, req)
 		if err != nil {
+			if filer_pb.IsNotWriteOwner(err) {
+				sends.Add(-1) // this one has removed nothing either
+			}
 			return err
 		}
 		// A refused delete arrives in the response, as the stream branch above.
@@ -138,7 +160,7 @@ func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntry
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return resp, nil
+	return resp, replaced, nil
 }

@@ -481,3 +481,53 @@ func TestCopyObjectPartFromSSECSourceNeedsItsKey(t *testing.T) {
 		})
 	}
 }
+
+// A source chunk shorter than its record fails the part copy. In an SSE source
+// the chunks after it would otherwise move up and fill the range.
+func TestCopyObjectPartFromAShortSourceChunk(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+	keyPair := GenerateTestSSECKey(1)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: keyPair.Key, KeyMD5: keyPair.KeyMD5}
+	plaintext := randomBytes(t, 300)
+
+	ssec := func(chunkSize int) *filer_pb.Entry {
+		chunks, iv := src.ssecPart(plaintext, 0, chunkSize, customerKey)
+		return ssecSourceEntry(len(plaintext), chunks, iv, keyPair)
+	}
+	kms := func(chunkSize int) *filer_pb.Entry {
+		chunks, _ := src.encryptPart(plaintext, 0, chunkSize)
+		return sseKMSSourceEntry(len(plaintext), chunks)
+	}
+	plain := func(chunkSize int) *filer_pb.Entry {
+		entry := ssec(chunkSize)
+		entry.Extended = nil
+		for _, c := range entry.Chunks {
+			c.SseType, c.SseMetadata = filer_pb.SSEType_NONE, nil
+		}
+		return entry
+	}
+	for _, tc := range []struct {
+		name  string
+		entry *filer_pb.Entry
+		short int
+		end   int64
+	}{
+		{"SSE-C, last chunk", ssec(64), 4, 299},
+		{"SSE-C, chunk inside the range", ssec(64), 1, 199},
+		{"SSE-C, only chunk", ssec(300), 0, 299},
+		{"SSE-KMS, chunk inside the range", kms(64), 1, 199},
+		{"plain, chunk inside the range", plain(64), 1, 199},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fid := tc.entry.Chunks[tc.short].GetFileIdString()
+			src.volume.mu.Lock()
+			src.volume.stored[fid] = src.volume.stored[fid][:10]
+			src.volume.mu.Unlock()
+
+			r := httptest.NewRequest(http.MethodPut, "/b/dst?partNumber=1&uploadId=u1", nil)
+			SetupTestSSECCopyHeaders(r, keyPair)
+			_, _, code := src.s3a.copyObjectPartViaReencryption(r, tc.entry, 0, tc.end, "b", "dst", "u1", 1, &filer_pb.Entry{})
+			require.Equal(t, s3err.ErrInternalError, code)
+		})
+	}
+}

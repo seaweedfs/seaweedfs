@@ -808,6 +808,7 @@ func (vl *VolumeLayout) PickForWrite(count uint64, option *VolumeGrowOption) (vi
 		if locationList == nil || len(locationList.list) == 0 {
 			return 0, 0, nil, false, fmt.Errorf("Strangely vid %s is on no machine!", vid.String())
 		}
+		vid, count, locationList = vl.avoidStalledDisk(vid, count, option)
 		return vid, count, locationList.Copy(), false, nil
 	}
 
@@ -830,7 +831,8 @@ func (vl *VolumeLayout) PickForWrite(count uint64, option *VolumeGrowOption) (vi
 		if len(matches) > vl.maxWritableVolumes {
 			matches = vl.fullestWritable(matches)
 		}
-		vid, locationList = vl.weightedPick(matches)
+		vid, _ = vl.weightedPick(matches)
+		vid, count, locationList = vl.avoidStalledDisk(vid, count, option)
 		return vid, count, locationList.Copy(), false, nil
 	}
 
@@ -854,8 +856,45 @@ func (vl *VolumeLayout) PickForWrite(count uint64, option *VolumeGrowOption) (vi
 	if found == 0 {
 		return vid, count, locationList, true, fmt.Errorf("%s in DataCenter:%v Rack:%v DataNode:%v", NoWritableVolumes, option.DataCenter, option.Rack, option.DataNode)
 	}
-	vid, locationList = vl.weightedPick(sample[:found])
+	vid, _ = vl.weightedPick(sample[:found])
+	vid, count, locationList = vl.avoidStalledDisk(vid, count, option)
 	return vid, count, locationList.Copy(), false, nil
+}
+
+// avoidStalledDisk returns the volume picked for count writes, or another one if
+// a copy of it is on a stalled disk. If no other is left it is still used, but
+// for one write only, so that clients keep no stock of file ids on it.
+func (vl *VolumeLayout) avoidStalledDisk(picked needle.VolumeId, count uint64, option *VolumeGrowOption) (needle.VolumeId, uint64, *VolumeLocationList) {
+	if !vl.onStalledDisk(picked) {
+		return picked, count, vl.vid2location[picked]
+	}
+	var others []needle.VolumeId
+	start := rand.IntN(len(vl.writables))
+	for i := range vl.writables {
+		vid := vl.writables[(start+i)%len(vl.writables)]
+		if vl.onStalledDisk(vid) || !slices.ContainsFunc(vl.vid2location[vid].list, func(dn *DataNode) bool { return dn.matchesLocation(option) }) {
+			continue
+		}
+		others = append(others, vid)
+		if vl.maxWritableVolumes <= 0 && len(others) == pickSampleSize {
+			break // only the fullest ones need all of them
+		}
+	}
+	if len(others) == 0 {
+		return picked, 1, vl.vid2location[picked]
+	}
+	if vl.maxWritableVolumes > 0 && len(others) > vl.maxWritableVolumes {
+		others = vl.fullestWritable(others)
+	}
+	vid, locationList := vl.pickWeightedByRemaining(others)
+	return vid, count, locationList
+}
+
+// onStalledDisk reports whether a copy of vid is on a stalled disk. Callers hold
+// accessLock.
+func (vl *VolumeLayout) onStalledDisk(vid needle.VolumeId) bool {
+	locations := vl.vid2location[vid]
+	return locations != nil && slices.ContainsFunc(locations.list, func(dn *DataNode) bool { return dn.onStalledDisk(vid) })
 }
 
 // pickSampleSize is how many random candidates to sample before doing a
@@ -986,20 +1025,26 @@ func (vl *VolumeLayout) TakeAssigned() bool {
 }
 
 func (vl *VolumeLayout) ShouldGrowVolumes() bool {
-	writable, crowded := vl.GetWritableVolumeCount()
-	return writable <= crowded
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	return !slices.ContainsFunc(vl.writables, func(vid needle.VolumeId) bool {
+		_, crowded := vl.crowded[vid]
+		return !crowded && !vl.onStalledDisk(vid)
+	})
 }
 
 // usedUpBy reports whether a write just placed on vid left the option's
-// location with no writable volume that is not crowded. Writes keep landing on
-// crowded volumes while growth is refused or nobody claims it, so a location is
-// looked at once every interval at most.
+// location with no writable volume that is not crowded. One on a stalled disk
+// counts as crowded. Writes keep landing on crowded volumes while growth is
+// refused or nobody claims it, so a location is looked at once every interval at
+// most.
 func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, interval time.Duration) bool {
 	vl.accessLock.RLock()
 	_, crowded := vl.crowded[vid]
 	_, writable := vl.writableMembers[vid]
+	stalled := vl.onStalledDisk(vid)
 	vl.accessLock.RUnlock()
-	if writable && !crowded {
+	if writable && !crowded && !stalled {
 		return false
 	}
 	location := growthLocation{option.DataCenter, option.Rack, option.DataNode}
@@ -1082,8 +1127,9 @@ func (vl *VolumeLayout) ShouldGrowVolumesByDcAndRack(writables *[]needle.VolumeI
 				if st := vl.sizeTracking[v]; st != nil {
 					size = st.effectiveSize
 				}
+				stalled := vl.onStalledDisk(v)
 				vl.accessLock.RUnlock()
-				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold {
+				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold && !stalled {
 					return false
 				}
 			}
@@ -1112,8 +1158,9 @@ func (vl *VolumeLayout) ShouldGrowVolumesWithinLocation(option *VolumeGrowOption
 				if st := vl.sizeTracking[v]; st != nil {
 					size = st.effectiveSize
 				}
+				stalled := vl.onStalledDisk(v)
 				vl.accessLock.RUnlock()
-				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold {
+				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold && !stalled {
 					return false
 				}
 			}

@@ -1,0 +1,3344 @@
+//! `sw-kd` — the userspace daemon for the seaweedvfs kernel module.
+//!
+//! It opens `/dev/seaweedvfs`, reads requests the kernel enqueues, services them
+//! against the SeaweedFS filer (via `sw-client`), and writes back tagged replies.
+//! It is the networking half; the kernel owns the VFS and
+//! page cache and does no networking.
+//!
+//! Stateless / path-based: every request carries the FS-relative path(s) of its
+//! target (the kernel reconstructs them from dentries), so this daemon keeps no
+//! inode map — a restart is transparent. Inode numbers are the ones stored with
+//! the entries. The only per-file state is a write buffer (keyed by path) used to
+//! coalesce writes.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use sw_client::filer_pb::{Entry, FileChunk, FuseAttributes, PosixLockRange};
+use sw_client::{
+    compact_shadowed, in_different_buckets, mode, new_inode, now_ns, now_unix, read_file,
+    seek_page, shown_inode, unpublished_covered, upload_pieces_with_options, AssignVolumeOptions,
+    EntryChange, FilerClient, PatchRefused, SealPiece, Seek, StreamingWriteBuffer, VolumeReader,
+    Writer, XattrMust,
+};
+
+mod fwd;
+mod index;
+mod invalidate;
+mod proto;
+use proto::{
+    ino_for, SwvfsAttr, SwvfsDirent, SwvfsReply, SwvfsReq, SwvfsStatfs, SwvfsUringCmd, CREATE_EXCL,
+    EXPECT_DIR, FEATURE_STORED_DIR_INO, GETATTR_DIR, HDR_LEN, LOCK_FLOCK, LOCK_GETLK, LOCK_UNLOCK,
+    MAX_WRITE, MODE_STORED_INO, OP_CREATE, OP_FLUSH, OP_GETATTR, OP_GETXATTR, OP_INDEX, OP_LINK,
+    OP_LISTXATTR, OP_LOCK, OP_LOOKUP, OP_MKDIR, OP_MKNOD, OP_READ, OP_READDIR, OP_READLINK,
+    OP_RELEASE, OP_RENAME, OP_RESOLVE, OP_RMDIR, OP_SETATTR, OP_SETXATTR, OP_STATFS, OP_SYMLINK,
+    OP_UNLINK, OP_WRITE, PATH_MAX, RESOLVE_FILE, RING_BUF, RING_QD, SET_ATIME, SET_GID, SET_MODE,
+    SET_MTIME, SET_SIZE, SET_UID, URING_COMMIT_AND_FETCH, URING_FETCH, XATTR_REMOVE,
+};
+
+/// filer_pb::PosixLockOp values we use (TRY_LOCK=0, UNLOCK=1, KEEP_ALIVE=5).
+const POSIX_OP_KEEP_ALIVE: i32 = 5;
+/// Held advisory locks per key, kept so the keepalive task can re-assert the
+/// session's leases before the filer's TTL expires.
+type LockTable = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<PosixLockRange>>>>;
+
+fn lock_key(path: &str) -> String {
+    format!("s3.fuse.lock:{path}")
+}
+
+const XATTR_PREFIX: &str = "xattr-";
+
+/// The single-slot read-entry cache — (path, entry, cache time) — plus an
+/// invalidation GENERATION. The subscriber bumps the generation and clears the
+/// slot on any other-client event BEFORE pushing the kernel invalidation (see
+/// invalidate.rs); local mutations bump it too. The read path snapshots the
+/// generation before resolving an entry and stores the result only if it is
+/// unchanged: a slow read that resolved the pre-change entry would otherwise
+/// re-cache it AFTER the eviction — resurrecting the stale chunk list with no
+/// further push coming. (The same snapshot-and-recheck the kernel module does
+/// with its per-inode cache_gen around slow getattr upcalls.)
+#[derive(Default)]
+pub(crate) struct ReadEntryCache {
+    inner: Mutex<(u64, Option<(String, Entry, i64)>)>,
+}
+
+impl ReadEntryCache {
+    /// Generation snapshot plus a clone of the slot if it caches `path`,
+    /// atomically (the snapshot must precede the entry resolution it guards).
+    fn snapshot_for(&self, path: &str) -> (u64, Option<(Entry, i64)>) {
+        let g = self.inner.lock().unwrap();
+        let hit = match &g.1 {
+            Some((p, e, ts)) if p == path => Some((e.clone(), *ts)),
+            _ => None,
+        };
+        (g.0, hit)
+    }
+
+    /// Local mutation of `path`: bump the generation (refusing any in-flight
+    /// racer's store), and drop the slot if it caches this path.
+    fn invalidate_path(&self, path: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.0 += 1;
+        if g.1.as_ref().is_some_and(|(p, _, _)| p == path) {
+            g.1 = None;
+        }
+    }
+
+    /// Remote change (any path): bump the generation and drop the slot.
+    pub(crate) fn invalidate_all(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.0 += 1;
+        g.1 = None;
+    }
+
+    /// Store `entry` only if no invalidation landed since `gen` was
+    /// snapshotted — a racer's entry may predate that invalidation.
+    fn store_if(&self, gen: u64, path: &str, entry: Entry, ts: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if g.0 == gen {
+            g.1 = Some((path.to_string(), entry, ts));
+        }
+    }
+}
+
+/// Legacy READDIR batch, sent when the kernel doesn't advertise a capacity
+/// (`req.size == 0`, pre-negotiation kernels).
+const MAX_DIRENTS: usize = 32;
+/// Upper bound on a kernel-advertised READDIR batch (`req.size`). Keeps a bad
+/// value from ballooning the reply; 512 dirents ≈ 172 KiB, well inside the
+/// ring slot buffer.
+const MAX_DIRENTS_CAP: usize = 512;
+
+#[derive(Parser, Debug)]
+#[command(name = "sw-kd", about = "SeaweedFS kernel-module userspace daemon")]
+pub struct Args {
+    /// Filer gRPC address, host:port.
+    #[arg(long, default_value = "127.0.0.1:18888")]
+    pub filer: String,
+    /// Character device exposed by the kernel module.
+    #[arg(long, default_value = "/dev/seaweedvfs")]
+    pub dev: String,
+    /// Serve advisory locks (flock) through the filer's distributed lock service
+    /// so they are honoured across mounts/clients. Requires the kernel module
+    /// loaded with `distributed_locks=1`. Off by default (local-only VFS locks).
+    ///
+    /// This is the *advisory* half of distributed locking, and it is free until
+    /// an application takes a lock. The write half — one mount writing a file at
+    /// a time — is a separate concern this daemon does not implement (sw-fuse
+    /// spells it `--dlm-writes`; the Go mount bundles both under `-dlm`). The
+    /// `--dlm-locks` alias names the halves consistently; the original spelling
+    /// keeps working, so deployed configs and the module parameter are unchanged.
+    #[arg(long, visible_alias = "dlm-locks")]
+    pub distributed_locks: bool,
+    /// Drive the channel with an io_uring_cmd ring (ublk-style) instead of
+    /// read()/write() syscalls. Opt-in while the ring is proven out; the kernel
+    /// module supports both and latches the transport per open.
+    #[arg(long)]
+    pub io_uring: bool,
+    /// Upload chunk size in MiB, capped by the filer's `max_mb`. 0 uses the
+    /// default (2 MiB), which uploads much faster than the filer's typical 4 MiB.
+    #[arg(long, default_value_t = 0)]
+    pub chunk_mb: u32,
+    /// Whole-chunk read-cache capacity in MiB. Bounds resident read-prefetch
+    /// memory; a browse/metadata-heavy mount can run a much smaller cache than a
+    /// streaming one. 0 disables the read cache.
+    #[arg(long, default_value_t = DEFAULT_CHUNK_CACHE_MB)]
+    pub chunk_cache_mb: u32,
+}
+
+/// Seal (upload + free) staged chunks once this many full chunks accumulate, so
+/// the uploads run concurrently — matching the old flush's batch parallelism —
+/// while resident memory stays ~this × chunk_size instead of the whole file.
+const WRITE_SEAL_BATCH: usize = 8;
+/// Force-seal staged data above this resident size even if no chunk is full, so a
+/// sparse/random writer that never completes a chunk can't grow unbounded.
+const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
+/// A write() seals full chunks in the background and returns without waiting for
+/// the upload, so staging the next batch overlaps uploading this one. The writer
+/// may get this many bytes ahead of the in-flight uploads before it backpressures,
+/// bounding resident memory while keeping the volume server saturated.
+const MAX_INFLIGHT_SEAL_BYTES: usize = 64 * 1024 * 1024;
+/// Default upload chunk size (MiB) when `--chunk-mb` is unset. Smaller chunks
+/// upload markedly faster than the filer's typical `max_mb` (4 MiB) — more,
+/// smaller needles parallelize better through the volume HTTP path (~2.4x on a
+/// 1 GiB write in testing). 2 MiB matches the Go mount's `chunkSizeLimitMB`.
+const DEFAULT_CHUNK_MB: u32 = 2;
+
+/// Default whole-chunk read-cache capacity (MiB) when `--chunk-cache-mb` is
+/// unset. This is resident, capacity-bounded LRU memory (not a leak): it holds
+/// prefetched/recently-read immutable needles so sequential reads and repeated
+/// reads hit memory. A large fraction of a streaming mount's RSS is this cache;
+/// lower it with `--chunk-cache-mb` on a memory-constrained or browse-heavy mount.
+const DEFAULT_CHUNK_CACHE_MB: u32 = 256;
+
+/// Per-path streaming write buffer. Stages dirty bytes by chunk and seals
+/// completed chunks to overlay `FileChunk`s *during* the write (uploading + then
+/// freeing them), so resident memory stays bounded (a few chunks) regardless of
+/// file size — instead of holding the whole file. On flush the partial tail is
+/// sealed and the session's chunks are appended to the entry in one UpdateEntry
+/// (newest wins by `modified_ts_ns`; fully-shadowed chunks are dropped).
+struct WriteBuf {
+    /// Identity of the object this buffer belongs to (`ino_for_entry` at buffer
+    /// creation). Reads/writes carrying a different `expected_ino`, and a flush
+    /// whose path meanwhile names a different object, must not touch it.
+    ino: u64,
+    stager: StreamingWriteBuffer,
+    /// Overlay chunks uploaded this session, not yet persisted to the filer.
+    uploaded: Vec<FileChunk>,
+    /// The entry's committed chunks captured at first write, for read overlay.
+    base: Vec<FileChunk>,
+    /// Session has changes not yet persisted via UpdateEntry.
+    dirty: bool,
+    /// The mtime set since the last write, which the flush keeps.
+    mtime: Option<(i64, i32)>,
+    /// Chunk indices whose bytes are uploading in a background seal. They stay in
+    /// the stager (readable) until the upload confirms; a write that would modify
+    /// one waits for that seal so its bytes aren't dropped underfoot.
+    sealing: HashSet<u64>,
+    /// Resident bytes held by in-flight background seals, for write backpressure.
+    inflight_bytes: usize,
+}
+
+impl WriteBuf {
+    /// Start a buffer from the entry's current state. The existing size seeds the
+    /// logical size; inline small-file content is staged so it survives as a
+    /// chunk; a large chunked file loads only its chunk *metadata*, not its data.
+    fn from_entry(ino: u64, entry: &Entry, chunk_size: usize) -> Self {
+        let size = entry.attributes.as_ref().map_or(0, |a| a.file_size);
+        let mut stager = StreamingWriteBuffer::with_size(chunk_size, size);
+        if !entry.content.is_empty() {
+            stager.write(0, &entry.content);
+        }
+        WriteBuf {
+            ino,
+            stager,
+            uploaded: Vec::new(),
+            base: entry.chunks.clone(),
+            dirty: false,
+            mtime: None,
+            sealing: HashSet::new(),
+            inflight_bytes: 0,
+        }
+    }
+
+    /// A synthetic entry exposing the file's currently-readable committed content
+    /// (base chunks + session-uploaded overlay chunks) for the read path. Staged
+    /// (not-yet-uploaded) bytes are overlaid separately by [`StreamingWriteBuffer::overlay_read`].
+    fn read_view(&self) -> Entry {
+        let mut chunks = self.base.clone();
+        chunks.extend(self.uploaded.iter().cloned());
+        Entry {
+            chunks,
+            content: Vec::new(),
+            attributes: Some(FuseAttributes {
+                file_size: self.stager.size(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Truncate to `new_size`: trim staged bytes AND the already-sealed
+    /// `uploaded`/`base` chunks, so data beyond the new end can't reappear in a
+    /// hole if the file is later grown or sparse-written.
+    fn truncate(&mut self, new_size: u64) {
+        self.stager.truncate(new_size);
+        trim_chunks(&mut self.base, new_size);
+        trim_chunks(&mut self.uploaded, new_size);
+    }
+}
+
+/// Daemon state, cloned per request so handlers run concurrently. Networking
+/// clients are cheap clones (HTTP/2 multiplexes); the caches are interior-mutable
+/// (`Arc<Mutex<…>>`) so all clones share them. No inode map — stateless on paths.
+#[derive(Clone)]
+struct State {
+    client: FilerClient,
+    volumes: VolumeReader,
+    writer: Writer,
+    bufs: Arc<Mutex<HashMap<String, WriteBuf>>>,
+    chunk_size: usize,
+    /// Volume class used for STATFS (filer Statistics RPC), from filer config.
+    collection: String,
+    replication: String,
+    dir_buckets: String,
+    /// Objects whose handles went to NFS clients, for the filer to index.
+    indexer: index::Indexer,
+    /// Transient one-directory listing window so a multi-batch readdir lists the
+    /// filer once per page instead of once per batch (O(n^2)). Best-effort and
+    /// rebuilt on demand, so it doesn't compromise the stateless/restart model.
+    readdir_cache: Arc<Mutex<Option<DirStream>>>,
+    /// Transient last-read file entry (path, entry, cached-at ns). A sequential
+    /// read issues one READ upcall per chunk; without this the daemon would
+    /// re-`lookup_entry` (a filer RPC) on every chunk just to re-read the same
+    /// chunk list. Short TTL + invalidated on local writes; bounded staleness
+    /// matches the kernel's 1s attr cache.
+    read_entry: Arc<ReadEntryCache>,
+    /// Paths poisoned by an ambiguous write (commit status unknown):
+    /// retrying could duplicate data, so later writes fail. Cleared when the
+    /// path is unlinked and followed across a rename.
+    fatal_writes: Arc<Mutex<HashMap<String, String>>>,
+    /// Distributed advisory locking (off unless --distributed-locks).
+    dlm: bool,
+    /// Per-mount session id namespacing this client's lock owners on the filer.
+    sid: u64,
+    /// Per-mount signature stamped on our filer mutations, so the metadata
+    /// subscription can skip our own changes and only push-invalidate remote ones.
+    signature: i32,
+    /// Held locks (for keepalive); shared with the keepalive task.
+    locks: LockTable,
+    /// Woken whenever a background seal finishes, so a writer waiting on
+    /// backpressure or a sealing chunk — and flush/truncate waiting for all seals
+    /// to land — can re-check its condition.
+    seal_notify: Arc<tokio::sync::Notify>,
+}
+
+/// A directory listing in progress: the one page of entries currently in hand,
+/// plus where it sits in the listing. Each page replaces the last, so a readdir
+/// costs one page of memory whatever the directory's size — a directory of
+/// millions of entries would otherwise be gigabytes of decoded `Entry` resident
+/// for as long as the slot holds it.
+struct DirStream {
+    dir: String,
+    entries: Vec<Entry>,
+    /// Offset of `entries[0]` within the listing.
+    base: usize,
+    /// Snapshot the filer echoed for this listing. Carried across pages, though
+    /// the filer does not isolate the listing on it (see `list_entries_page`),
+    /// so a directory mutated mid-readdir can drop or repeat an entry.
+    snapshot_ts_ns: i64,
+    /// Name the next page resumes after.
+    cursor: String,
+    /// `entries` runs to the end of the directory.
+    eof: bool,
+}
+
+/// Read-entry cache validity (ns); matches the kernel's 1s attr TTL.
+const READ_ENTRY_TTL_NS: i64 = 1_000_000_000;
+
+/// Split a full path into `(directory, name)`.
+fn split_path(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/", &path[1..]),
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => ("/", path),
+    }
+}
+
+/// Whether `e` reports a write whose commit state is unknown. The marker is
+/// normally attached as an anyhow context (`.context(CommitAmbiguous)`), and a
+/// context sits inside anyhow's own
+/// wrapper, so `chain().any(is::<_>)` cannot see it; `downcast_ref` looks
+/// through the contexts. The chain check still covers a plain source error.
+fn is_commit_unknown_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<sw_client::CommitAmbiguous>().is_some()
+        || e.chain()
+            .any(|cause| cause.is::<sw_client::CommitAmbiguous>())
+}
+
+fn remember_fatal_write(st: &State, path: &str, error: &anyhow::Error) {
+    st.fatal_writes
+        .lock()
+        .unwrap()
+        .insert(path.to_string(), format!("{error:#}"));
+}
+
+fn fatal_write_reason(st: &State, path: &str) -> Option<String> {
+    st.fatal_writes.lock().unwrap().get(path).cloned()
+}
+
+fn clear_fatal_write(st: &State, path: &str) {
+    st.fatal_writes.lock().unwrap().remove(path);
+}
+
+/// Trim/extend an entry's chunk list and inline content to `new_size`.
+/// Drop chunks at/after `size` and trim a straddling chunk to end at `size`,
+/// in place (u64 math, so no overflow on a huge size).
+fn trim_chunks(chunks: &mut Vec<FileChunk>, size: u64) {
+    chunks.retain_mut(|c| {
+        let offset = c.offset.max(0) as u64;
+        if offset >= size {
+            return false;
+        }
+        let remaining = size - offset;
+        if c.size > remaining {
+            c.size = remaining;
+        }
+        true
+    });
+}
+
+fn truncate_entry(entry: &mut Entry, new_size: u64) {
+    trim_chunks(&mut entry.chunks, new_size);
+    if entry.content.len() as u64 > new_size {
+        entry.content.truncate(new_size as usize);
+    }
+    if let Some(a) = entry.attributes.as_mut() {
+        a.file_size = new_size;
+    }
+}
+
+fn attr_from_entry(ino: u64, entry: &Entry) -> SwvfsAttr {
+    let a = entry.attributes.clone().unwrap_or_default();
+    let mut m = mode::go_mode_to_linux(a.file_mode);
+    if entry.is_directory {
+        m = (m & !mode::S_IFMT) | mode::S_IFDIR;
+        if stores_dir_inos() {
+            m |= MODE_STORED_INO;
+        }
+    }
+    let nlink = if entry.is_directory {
+        2
+    } else {
+        entry.hard_link_counter.max(1) as u32
+    };
+    SwvfsAttr {
+        ino,
+        size: a.file_size,
+        mtime_sec: a.mtime,
+        ctime_sec: a.ctime,
+        atime_sec: a.atime,
+        mode: m,
+        uid: a.uid,
+        gid: a.gid,
+        nlink,
+        // For directories rdev is meaningless as a device: it carries the
+        // 32-bit generation instead (see dir_gen), which the kernel stores in
+        // i_generation and embeds in directory handles.
+        rdev: if entry.is_directory {
+            dir_gen(entry)
+        } else {
+            a.rdev
+        },
+        mtime_nsec: a.mtime_ns.max(0) as u32,
+        ctime_nsec: a.ctime_ns.max(0) as u32,
+        atime_nsec: a.atime_ns.max(0) as u32,
+    }
+}
+
+/// A directory's GENERATION: a 32-bit fold of its stored `attributes.inode`
+/// (assigned by the filer at creation from path+create-time, preserved across
+/// renames, fresh on recreate). For a kernel module that has the path hash of a
+/// directory as its `st_ino`. It travels separately — in `swvfs_attr.rdev`,
+/// meaningless for dirs — into the kernel's standard 32-bit `i_generation`, and from there into
+/// directory handles. 0 = unknown (no stored inode / legacy handle): callers
+/// must treat it as "don't check". 32 bits matches mainstream NFS practice
+/// (ext4's i_generation); a recreate collision is p≈2^-32 vs certain before.
+pub(crate) fn dir_gen(entry: &Entry) -> u32 {
+    let i = entry.attributes.as_ref().map_or(0, |a| a.inode);
+    let g = (i ^ (i >> 32)) as u32;
+    g // 0 stays 0 = "no generation"
+}
+
+/// Does `entry` satisfy the GETATTR handle identity? `mode` is the type the
+/// handle expected (`proto::GETATTR_FILE`/`GETATTR_DIR`; 0 = an older kernel
+/// that sent none, so the type is inferred from `entry`). The **type change is
+/// rejected first**, independent of the identity value: otherwise a file
+/// crafted with `inode == an old directory's generation` (clients may choose
+/// their own non-zero inodes) would satisfy that directory's handle. Then
+/// identity, with a type-specific "unstamped" sentinel:
+/// - A **directory**'s `expected_ino` is its generation (`dir_gen`), a raw
+///   32-bit fold where ONLY 0 means "no generation". 1 is a *legitimate*
+///   generation (`dir_gen` folds e.g. a client-pinned inode of 1 to 1), so it
+///   must be validated — matching `fwd::verify` and the kernel's `walk_verify`,
+///   which both key accept-any off `== 0`, not `<= 1`.
+/// - A **file**'s `expected_ino` is its inode, where both 0 (unstamped /
+///   old-kernel padding) and 1 (root, never a file) are reserved.
+fn getattr_identity_ok(path: &str, expected_ino: u64, mode: u32, entry: &Entry) -> bool {
+    if mode == proto::GETATTR_FILE && entry.is_directory {
+        return false;
+    }
+    if mode == proto::GETATTR_DIR && !entry.is_directory {
+        return false;
+    }
+    if entry.is_directory {
+        expected_ino == 0 || u64::from(dir_gen(entry)) == expected_ino
+    } else {
+        expected_ino <= 1 || ino_for_entry(path, entry) == expected_ino
+    }
+}
+
+/// The object type a SETXATTR/GETXATTR/LISTXATTR request expects, for
+/// [`getattr_identity_ok`]. These ops can't use `req.mode` (SETXATTR needs it
+/// for the xattr flags), so the directory case rides the `EXPECT_DIR` valid
+/// bit; a file carries its inode in `expected_ino`, and an older untyped kernel
+/// (no bit, no inode) maps to 0 = accept.
+fn expect_type(req: &SwvfsReq) -> u32 {
+    if req.valid & EXPECT_DIR != 0 {
+        proto::GETATTR_DIR
+    } else if req.expected_ino > 1 {
+        proto::GETATTR_FILE
+    } else {
+        0
+    }
+}
+
+/// Whether the kernel module takes the stored numbers of directories. One that
+/// does not finds the inode of a directory by the hash of its path.
+static STORED_DIR_INOS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn stores_dir_inos() -> bool {
+    STORED_DIR_INOS.load(Ordering::Relaxed)
+}
+
+fn read_kernel_features() {
+    let status = std::fs::read_to_string("/proc/fs/seaweedvfs/status").unwrap_or_default();
+    let stored = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("features:"))
+        .any(|features| {
+            features
+                .split_whitespace()
+                .any(|f| f == FEATURE_STORED_DIR_INO)
+        });
+    STORED_DIR_INOS.store(stored, Ordering::Relaxed);
+}
+
+/// Inode number for an existing entry: the one stored with it (see
+/// [`shown_inode`]), but the path hash for a directory if the kernel module
+/// needs that.
+fn ino_for_entry(path: &str, entry: &Entry) -> u64 {
+    ino_of(path, entry, stores_dir_inos())
+}
+
+fn ino_of(path: &str, entry: &Entry, stored_dir_inos: bool) -> u64 {
+    if path == "/" || entry.is_directory && !stored_dir_inos {
+        ino_for(path)
+    } else {
+        shown_inode(path, entry)
+    }
+}
+
+fn dirent_type(entry: &Entry) -> u32 {
+    if entry.is_directory {
+        libc::DT_DIR as u32
+    } else {
+        let t = mode::go_type_to_linux(entry.attributes.as_ref().map_or(0, |a| a.file_mode));
+        match t {
+            mode::S_IFLNK => libc::DT_LNK as u32,
+            mode::S_IFIFO => libc::DT_FIFO as u32,
+            mode::S_IFSOCK => libc::DT_SOCK as u32,
+            mode::S_IFBLK => libc::DT_BLK as u32,
+            mode::S_IFCHR => libc::DT_CHR as u32,
+            _ => libc::DT_REG as u32,
+        }
+    }
+}
+
+/// Map a filer error message to an errno.
+fn errno_for(msg: &str) -> i32 {
+    if msg.contains("not empty") || msg.contains("non-empty") {
+        libc::ENOTEMPTY
+    } else if msg.contains("exist") {
+        libc::EEXIST
+    } else {
+        libc::EIO
+    }
+}
+
+/// `attr_from_entry` with the size written so far: the kernel takes the size of
+/// any reply, and the stored entry has it only after the flush.
+fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
+    let ino = ino_for_entry(path, entry);
+    let mut attr = attr_from_entry(ino, entry);
+    if let Some(b) = st.bufs.lock().unwrap().get(path) {
+        if b.ino == ino {
+            attr.size = b.stager.size();
+        }
+    }
+    attr
+}
+
+async fn handle_lookup(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let (dir, name) = split_path(path);
+    match st.client.lookup_entry(dir, name).await {
+        Ok(Some(entry)) => {
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = unflushed_attr(st, path, &entry);
+            (reply, Vec::new())
+        }
+        Ok(None) => (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("lookup {path}: {e:#}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+async fn handle_getattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let (dir, name) = split_path(path);
+    let looked_up = match st.client.lookup_entry(dir, name).await {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!("getattr {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    // Identity check + repoint, as for READ: a stat carrying a stale handle or
+    // pre-invalidation dentry must not report a recreated object's attributes,
+    // and a stat through a held-open descriptor whose link was unlinked (others
+    // surviving) should follow the forwarding index to the survivor. The kernel
+    // stamps the type it expects (`req.mode`) plus a FILE's inode or a
+    // DIRECTORY's generation in `expected_ino`; the check rejects a type change
+    // before comparing identity (see `getattr_identity_ok`).
+    //
+    // The EXPECTED type (not the found entry's) decides whether to repoint: only
+    // a file handle has a forwarding record. An older kernel sends no type
+    // (mode 0) — infer it from the entry, as before.
+    let expect_dir = match req.mode {
+        GETATTR_DIR => true,
+        proto::GETATTR_FILE => false,
+        _ => looked_up.as_ref().is_some_and(|e| e.is_directory),
+    };
+    let (eff_path, entry) = match looked_up {
+        Some(e) if getattr_identity_ok(path, req.expected_ino, req.mode, &e) => {
+            (path.to_string(), e)
+        }
+        other => {
+            // A directory handle has no forwarding record: a wrong generation
+            // or a type change is stale (something else is at the path) or gone
+            // (absent). It re-resolves via fh_to_dentry (which re-checks gen).
+            if expect_dir {
+                let e = if other.is_some() {
+                    -libc::ESTALE
+                } else {
+                    -libc::ENOENT
+                };
+                return (SwvfsReply::err(req.tag, e), Vec::new());
+            }
+            if req.expected_ino <= 1 {
+                return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new());
+            }
+            // RPC failures surface as EIO; a resolve to any verified path
+            // (including the request path, if it was recreated back) is served,
+            // as in the read repoint.
+            let repointed = match fwd::resolve(
+                &mut st.client,
+                &st.dir_buckets,
+                req.expected_ino,
+                RESOLVE_FILE,
+                path,
+            )
+            .await
+            {
+                // Re-verify identity on the re-lookup: a delete+recreate between
+                // resolve's verify and this fetch could otherwise report another
+                // object's attributes (see the read repoint).
+                Ok(Some(cur)) => {
+                    let (cdir, cname) = split_path(&cur);
+                    match st.client.lookup_entry(cdir, cname).await {
+                        Ok(Some(e)) if ino_for_entry(&cur, &e) == req.expected_ino => {
+                            Some((cur, e))
+                        }
+                        Ok(_) => None,
+                        Err(e) => {
+                            log::error!("getattr repoint lookup {cur}: {e:#}");
+                            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    log::error!("getattr repoint resolve {path}: {e:#}");
+                    return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+                }
+            };
+            match repointed {
+                Some(v) => v,
+                None if other.is_some() => {
+                    return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new())
+                }
+                None => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+            }
+        }
+    };
+    let mut reply = SwvfsReply::ok(req.tag);
+    reply.attr = unflushed_attr(st, &eff_path, &entry);
+    (reply, Vec::new())
+}
+
+async fn handle_readdir(st: &mut State, req: &SwvfsReq, dir: &str) -> (SwvfsReply, Vec<u8>) {
+    let start = req.offset as usize;
+    // Take the in-progress listing out of the shared slot for the duration of the
+    // call: READDIR requests serialize on `READDIR_KEY`, so no other handler can
+    // be mid-listing, and owning the value keeps the lock off the awaits below.
+    let mut stream = st.readdir_cache.lock().unwrap().take();
+
+    // Start the listing over at the start of a readdir (offset 0) or when the
+    // slot holds a different directory. Otherwise continue from the page in
+    // hand, so a 2000-entry dir lists the filer twice, not 63 times.
+    if req.offset == 0 || !stream.as_ref().is_some_and(|s| s.dir == dir) {
+        stream = None;
+    }
+
+    // Page forward until the window covers `start`. Each page drops the previous
+    // one, so peak memory is a page rather than the whole directory. A backward
+    // seek into a huge directory re-pages from the beginning to get there, which
+    // is why the common cases — sequential reads and rewind to 0 — are the cheap
+    // ones.
+    let from = loop {
+        let (cursor, snapshot, base) = match &stream {
+            Some(s) => match seek_page(s.base, s.entries.len(), s.eof, start) {
+                Seek::Serve(at) => break at,
+                Seek::Advance => (s.cursor.clone(), s.snapshot_ts_ns, s.base + s.entries.len()),
+                // A backward seek: page from the top again, which the next
+                // iteration then walks forward to `start`.
+                Seek::Restart => (String::new(), 0, 0),
+            },
+            None => (String::new(), 0, 0),
+        };
+        let page = match st.client.list_entries_page(dir, &cursor, snapshot).await {
+            Ok(p) => p,
+            Err(e) => {
+                log::error!("readdir {dir}: {e:#}");
+                // Put the window back: the kernel retries the same offset, and
+                // resuming from the page in hand costs it one fetch instead of
+                // re-paging the whole directory to get back to where it was.
+                *st.readdir_cache.lock().unwrap() = stream;
+                return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            }
+        };
+        stream = Some(DirStream {
+            dir: dir.to_string(),
+            base,
+            snapshot_ts_ns: page.snapshot_ts_ns,
+            cursor: page.cursor,
+            eof: page.eof,
+            entries: page.entries,
+        });
+    };
+    let Some(s) = &stream else {
+        // Unreachable: the loop only breaks once a page is installed.
+        log::error!("readdir {dir}: no page at offset {start}");
+        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+    };
+
+    // The kernel advertises its per-batch reply capacity in req.size; 0 is a
+    // pre-negotiation kernel that allocated the legacy 32-dirent buffer.
+    let batch = match req.size as usize {
+        0 => MAX_DIRENTS,
+        n => n.min(MAX_DIRENTS_CAP),
+    };
+    // A page holds at least one full batch, so a batch is never split across two
+    // pages; were it ever split, the short reply is still correct and the kernel
+    // simply comes back for the rest. Past the end of an exhausted listing the
+    // clamp makes this an empty range, replying with no entries and EOF.
+    let from = from.min(s.entries.len());
+    let end = (from + batch).min(s.entries.len());
+    let mut payload = Vec::new();
+    let mut count = 0u32;
+    for entry in &s.entries[from..end] {
+        let child = if dir == "/" {
+            format!("/{}", entry.name)
+        } else {
+            format!("{dir}/{}", entry.name)
+        };
+        let attr = attr_from_entry(ino_for_entry(&child, entry), entry);
+        let d = SwvfsDirent::new(attr, dirent_type(entry), &entry.name);
+        payload.extend_from_slice(proto::as_bytes(&d));
+        count += 1;
+    }
+    let mut reply = SwvfsReply::ok(req.tag);
+    reply.nentries = count;
+    reply.eof = (s.eof && end >= s.entries.len()) as u32;
+
+    // Keep the exhausted page rather than dropping it at EOF: a kernel that
+    // re-reads past the end would otherwise re-page the whole directory to
+    // rediscover that there is nothing there.
+    *st.readdir_cache.lock().unwrap() = stream;
+    (reply, payload)
+}
+
+async fn handle_read(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    // An open write buffer holds the authoritative current content: read its
+    // committed view (base + session-uploaded chunks) from the volumes, then
+    // overlay any still-staged (not-yet-uploaded) bytes on top. Only when the
+    // buffer belongs to the identity the reader expects: after a remote
+    // delete+recreate, a handle for the NEW object must not be served the OLD
+    // object's buffered bytes — fall through to the entry-based path, which
+    // validates identity against the filer.
+    let view = {
+        let bufs = st.bufs.lock().unwrap();
+        bufs.get(path)
+            .filter(|b| req.expected_ino <= 1 || b.ino == req.expected_ino)
+            .map(WriteBuf::read_view)
+    };
+    if let Some(entry) = view {
+        let mut data =
+            match read_file(&mut st.client, &st.volumes, &entry, req.offset, req.size).await {
+                Ok(d) => d,
+                Err(e) => {
+                    log::error!("read(buffered) {path} off={}: {e:#}", req.offset);
+                    return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+                }
+            };
+        // Re-apply the identity filter: the buffer could have been swapped to a
+        // different object's buffer during the read_file await (remote recreate
+        // dropped this one via flush-ESTALE, a local write to the replacement
+        // inserted another), and overlaying THAT buffer's staged bytes onto this
+        // object's data would leak a different object's writes into the reply.
+        if let Some(b) = st
+            .bufs
+            .lock()
+            .unwrap()
+            .get(path)
+            .filter(|b| req.expected_ino <= 1 || b.ino == req.expected_ino)
+        {
+            b.stager.overlay_read(req.offset, &mut data);
+        }
+        log_vfs_read_diag(path, req, data.len());
+        let mut reply = SwvfsReply::ok(req.tag);
+        reply.datalen = data.len() as u32;
+        return (reply, data);
+    }
+    let (dir, name) = split_path(path);
+    // Reuse the entry from the last read of this path (the chunk list doesn't
+    // change between the many READ upcalls of one read), avoiding a filer RPC
+    // per chunk. Keep the original cache time so it still expires after the TTL.
+    let now = now_ns();
+    // The single-slot cache is keyed by path but MUST also match the reader's
+    // expected identity: a repointed entry cached under a reused path (or a
+    // stale entry from before a delete+recreate) has a different inode, and
+    // serving it to (or repointing from it for) a reader of the current object
+    // would wrongly ESTALE a valid read. An identity miss is treated as a cache
+    // miss → fresh lookup below.
+    // The generation snapshot precedes the entry resolution below: if an
+    // invalidation lands while the (possibly slow) read runs, store_if at the
+    // end refuses to re-cache the entry we resolved here.
+    let (entry_gen, slot) = st.read_entry.snapshot_for(path);
+    let cached = match slot {
+        Some((e, ts))
+            if now - ts < READ_ENTRY_TTL_NS
+                && e.hard_link_id.is_empty()
+                && (req.expected_ino <= 1 || ino_for_entry(path, &e) == req.expected_ino) =>
+        {
+            Some((e, ts))
+        }
+        _ => None,
+    };
+    let looked_up = match cached {
+        Some(v) => Some(v),
+        None => match st.client.lookup_entry(dir, name).await {
+            Ok(Some(e)) => Some((e, now)),
+            Ok(None) => None,
+            Err(e) => {
+                log::error!("read lookup {path}: {e:#}");
+                return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            }
+        },
+    };
+    // Identity check: the kernel stamps the inode it expects this path to name
+    // (0 from older kernels = don't check). If a remote delete+recreate swapped
+    // the object under a pre-invalidation cached dentry — or a stale NFS handle
+    // walked onto the replacement — do not return this object's data.
+    //
+    // An identified reader whose path is dead gets one more chance: REPOINT
+    // through the forwarding index. An open descriptor outlives its path — an
+    // NFSv4 READ goes through the open stateid's struct file, whose pinned
+    // dentry still reconstructs the unlinked name (a rename updates the pinned
+    // dentry via d_move; an unlink cannot) — so a read of an unlinked hard
+    // link must find the surviving link, exactly like handle resolution.
+    // `fwd::resolve` returns only identity-verified paths, so serving from the
+    // repointed path is as safe as serving the original. The repointed entry
+    // is cached under the REQUEST path: the many READ upcalls of one stream
+    // then cost one resolve total, not one each.
+    let (entry, ts) = match looked_up {
+        Some((e, ts)) if req.expected_ino <= 1 || ino_for_entry(path, &e) == req.expected_ino => {
+            (e, ts)
+        }
+        other => {
+            if req.expected_ino <= 1 {
+                return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new());
+            }
+            // RPC failures must surface as EIO (the client retries), not be
+            // conflated with a definitive ESTALE/ENOENT (the client drops
+            // handle state).
+            let repointed = match fwd::resolve(
+                &mut st.client,
+                &st.dir_buckets,
+                req.expected_ino,
+                RESOLVE_FILE,
+                path,
+            )
+            .await
+            {
+                // resolve verified `cur` held the expected object at resolve
+                // time, but we must lookup_entry(cur) again to READ it, and a
+                // delete+recreate can slip in between — so re-check identity on
+                // the fetched entry (a mismatch/absence is a definitive miss,
+                // not an RPC failure). Never serve an unverified re-lookup.
+                Ok(Some(cur)) => {
+                    let (cdir, cname) = split_path(&cur);
+                    match st.client.lookup_entry(cdir, cname).await {
+                        Ok(Some(e)) if ino_for_entry(&cur, &e) == req.expected_ino => Some(e),
+                        Ok(_) => None,
+                        Err(e) => {
+                            log::error!("read repoint lookup {cur}: {e:#}");
+                            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    log::error!("read repoint resolve {path}: {e:#}");
+                    return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+                }
+            };
+            match repointed {
+                Some(e) => (e, now),
+                None if other.is_some() => {
+                    return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new())
+                }
+                None => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+            }
+        }
+    };
+    let result = read_file(&mut st.client, &st.volumes, &entry, req.offset, req.size).await;
+    // Never cache a hard-linked entry: the cache is invalidated by PATH on a
+    // local mutation, but a hard-linked file is written through any sibling
+    // name — a cached sibling would keep serving the old chunk list until the
+    // TTL, and the kernel would then re-cache those stale bytes. (The guard on
+    // the hit side covers an entry that gained a link while cached.) Hard
+    // links are rare; their reads take the filer lookup every time.
+    // store_if additionally refuses the store when an invalidation landed
+    // after the snapshot above — this entry may predate that change.
+    if entry.hard_link_id.is_empty() {
+        st.read_entry.store_if(entry_gen, path, entry, ts);
+    }
+    match result {
+        Ok(data) => {
+            log_vfs_read_diag(path, req, data.len());
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.datalen = data.len() as u32;
+            (reply, data)
+        }
+        Err(e) => {
+            log::error!("read {path} off={} size={}: {e:#}", req.offset, req.size);
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+fn log_vfs_read_diag(path: &str, req: &SwvfsReq, bytes: usize) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("SW_VFS_READ_DIAG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    });
+    if enabled {
+        log::info!(
+            "vfs read diag: path={} offset={} requested={} bytes={}",
+            path,
+            req.offset,
+            req.size,
+            bytes
+        );
+    }
+}
+
+/// Drop the cached read entry for `path` after a local mutation (and bump the
+/// cache generation, so a read that resolved its entry before this mutation
+/// cannot re-cache it afterwards), so the next read re-fetches the fresh
+/// chunk list instead of serving stale data.
+fn invalidate_read_entry(st: &mut State, path: &str) {
+    st.read_entry.invalidate_path(path);
+}
+
+async fn handle_create(
+    st: &mut State,
+    req: &SwvfsReq,
+    path: &str,
+    is_dir: bool,
+) -> (SwvfsReply, Vec<u8>) {
+    let (dir, name) = split_path(path);
+    let (sec, nsec) = now_unix();
+    let file_mode = if is_dir {
+        mode::GO_MODE_DIR | (req.mode & mode::PERM_MASK)
+    } else {
+        mode::linux_mode_to_go(req.mode)
+    };
+    let attrs = FuseAttributes {
+        file_size: 0,
+        file_mode,
+        uid: req.uid,
+        gid: req.gid,
+        mtime: sec,
+        mtime_ns: nsec,
+        crtime: sec,
+        crtime_ns: nsec,
+        ctime: sec,
+        ctime_ns: nsec,
+        atime: sec,
+        atime_ns: nsec,
+        // Another number each time, so that what is created anew at the path is
+        // told apart. A directory's is the source of its generation too.
+        inode: new_inode(path, now_ns()),
+        ..Default::default()
+    };
+    let entry = Entry {
+        name: name.to_string(),
+        is_directory: is_dir,
+        attributes: Some(attrs),
+        ..Default::default()
+    };
+    let o_excl = req.valid & CREATE_EXCL != 0;
+    match st
+        .client
+        .create_entry(dir, entry.clone(), st.signature, o_excl, false)
+        .await
+    {
+        Ok(_) => {
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = attr_from_entry(ino_for_entry(path, &entry), &entry);
+            (reply, Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log::error!("create {path}: {msg}");
+            (SwvfsReply::err(req.tag, -errno_for(&msg)), Vec::new())
+        }
+    }
+}
+
+async fn handle_remove(
+    st: &mut State,
+    req: &SwvfsReq,
+    path: &str,
+    is_dir: bool,
+) -> (SwvfsReply, Vec<u8>) {
+    invalidate_read_entry(st, path);
+    let (dir, name) = split_path(path);
+    match st
+        .client
+        .delete_entry(dir, name, false, !is_dir, st.signature)
+        .await
+    {
+        Ok(()) => {
+            st.bufs.lock().unwrap().remove(path);
+            clear_fatal_write(st, path);
+            (SwvfsReply::ok(req.tag), Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log::error!("remove {path}: {msg}");
+            (SwvfsReply::err(req.tag, -errno_for(&msg)), Vec::new())
+        }
+    }
+}
+
+async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    invalidate_read_entry(st, path);
+    let (dir, name) = split_path(path);
+    if req.valid & SET_SIZE != 0 {
+        // Wait for background seals to land first, so a chunk uploaded past the new
+        // size can't reappear in `uploaded` after we trim the buffer below.
+        wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+    }
+    // The filer's stored inode of the object first read. Distinct from
+    // `ino_for_entry` (which is a path hash for directories).
+    let mut stored_inode = None;
+    let mut client = st.client.clone();
+    let changed = client
+        .change_entry(dir, name, st.signature, |entry| {
+            // Identity gate (as for READ/WRITE): a chmod/chown/truncate carrying a
+            // stale handle must not mutate the object that now occupies this path
+            // after a remote delete+recreate, before or after the first lookup. A
+            // size change here would truncate the replacement.
+            let inode = entry.attributes.as_ref().map_or(0, |a| a.inode);
+            let first = *stored_inode.get_or_insert(inode);
+            if req.expected_ino > 1 && ino_for_entry(path, entry) != req.expected_ino
+                || first != 0 && inode != first
+            {
+                return Err(SwvfsReply::err(req.tag, -libc::ESTALE));
+            }
+            apply_setattr(st, req, path, entry)
+        })
+        .await;
+    let reply = match changed {
+        Ok(EntryChange::Stored(entry, _)) => {
+            if req.valid & SET_MTIME != 0 {
+                let ino = ino_for_entry(path, &entry);
+                if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
+                    if b.ino == ino {
+                        b.mtime = set_mtime(req);
+                    }
+                }
+            }
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = unflushed_attr(st, path, &entry);
+            reply
+        }
+        Ok(EntryChange::Refused(reply)) => reply,
+        Ok(EntryChange::Missing) => SwvfsReply::err(req.tag, -libc::ENOENT),
+        Ok(EntryChange::Contended) => SwvfsReply::err(req.tag, -libc::EAGAIN),
+        Err(e) => {
+            log::error!("setattr {path}: {e:#}");
+            SwvfsReply::err(req.tag, -libc::EIO)
+        }
+    };
+    (reply, Vec::new())
+}
+
+/// The mtime that a SETATTR sets, for the flush to keep.
+fn set_mtime(req: &SwvfsReq) -> Option<(i64, i32)> {
+    (req.valid & SET_MTIME != 0).then_some((req.mtime_sec, req.mtime_nsec as i32))
+}
+
+/// Apply a SETATTR to `entry` and to the write buffer open on it. `Err` is the
+/// reply when the entry is not to be stored now.
+fn apply_setattr(
+    st: &State,
+    req: &SwvfsReq,
+    path: &str,
+    entry: &mut Entry,
+) -> std::result::Result<(), SwvfsReply> {
+    {
+        let a = entry.attributes.get_or_insert_with(Default::default);
+        if req.valid & SET_MODE != 0 {
+            a.file_mode = (a.file_mode & !mode::PERM_MASK) | (req.mode & mode::PERM_MASK);
+        }
+        if req.valid & SET_UID != 0 {
+            a.uid = req.uid;
+        }
+        if req.valid & SET_GID != 0 {
+            a.gid = req.gid;
+        }
+        if req.valid & SET_MTIME != 0 {
+            a.mtime = req.mtime_sec;
+            a.mtime_ns = req.mtime_nsec as i32;
+        }
+        if req.valid & SET_ATIME != 0 {
+            a.atime = req.atime_sec;
+            a.atime_ns = req.atime_nsec as i32;
+        }
+    }
+    if req.valid & SET_SIZE != 0 {
+        truncate_entry(entry, req.size);
+        // Keep an open write buffer consistent with an explicit truncate: trim
+        // staged bytes AND already-sealed/base chunks, so a later grow/sparse
+        // write reads zeros in the hole instead of resurrecting old data.
+        // Only the CURRENT object's buffer, though: a leftover buffer from an
+        // object that used to occupy this path (different inode) must not be
+        // truncated as if it were this one — that would corrupt that buffer and
+        // leave the real object's size unpublished. A mismatched buffer is left
+        // untouched (it goes -ESTALE on its own flush) and the entry is stored.
+        let cur_ino = ino_for_entry(path, entry);
+        let mut open_write = false;
+        if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
+            if b.ino == cur_ino {
+                b.truncate(req.size);
+                b.mtime = set_mtime(req);
+                b.dirty = true;
+                open_write = true;
+            }
+        }
+        if open_write {
+            // Do not publish a size update while a streaming write is open. The
+            // fetched entry omits chunks sealed in this session but not yet
+            // flushed; sending it to the filer can make cleanup delete those
+            // newly uploaded needles. FLUSH/RELEASE persists the complete list.
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = unflushed_attr(st, path, entry);
+            return Err(reply);
+        }
+    }
+    // POSIX: any successful attribute change bumps ctime; a truncate also bumps
+    // mtime (unless the caller set mtime explicitly). The kernel forwards no
+    // ctime field, so the daemon is the only place this can happen.
+    if req.valid != 0 {
+        let (sec, nsec) = now_unix();
+        let a = entry.attributes.get_or_insert_with(Default::default);
+        a.ctime = sec;
+        a.ctime_ns = nsec;
+        if req.valid & SET_SIZE != 0 && req.valid & SET_MTIME == 0 {
+            a.mtime = sec;
+            a.mtime_ns = nsec;
+        }
+    }
+    Ok(())
+}
+
+/// Upload the given staged chunk indices as overlay needles and drop them from
+/// the buffer. The bytes stay readable (via the stager) until the upload
+/// confirms, so a concurrent read never misses them. Same-path WRITE/FLUSH are
+/// serialised by the mutation scheduler, so no other mutation races this.
+async fn seal_indices(st: &State, path: &str, indices: Vec<u64>) -> anyhow::Result<()> {
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let (_, name) = split_path(path);
+    // Snapshot the pieces to upload (clone) without removing them yet, so a
+    // concurrent read still sees the bytes while the upload is in flight.
+    let pieces: Vec<SealPiece> = {
+        let bufs = st.bufs.lock().unwrap();
+        match bufs.get(path) {
+            Some(b) => indices
+                .iter()
+                .flat_map(|&idx| b.stager.pieces_for(idx))
+                .collect(),
+            None => return Ok(()),
+        }
+    };
+    let chunks = if pieces.is_empty() {
+        Vec::new()
+    } else {
+        upload_pieces_with_options(
+            &st.client,
+            &st.writer,
+            path,
+            name,
+            pieces,
+            &AssignVolumeOptions {
+                collection: st.collection.clone(),
+                replication: st.replication.clone(),
+                data_node: String::new(),
+            },
+        )
+        .await?
+    };
+    let mut bufs = st.bufs.lock().unwrap();
+    if let Some(b) = bufs.get_mut(path) {
+        for idx in indices {
+            b.stager.drop_chunk(idx);
+        }
+        b.uploaded.extend(chunks);
+    }
+    Ok(())
+}
+
+/// Upload the snapshotted `pieces` for `indices` in a background task so the
+/// `write()` returns without waiting for the network. The bytes stay in the
+/// stager (readable) until the upload confirms; on success they become overlay
+/// chunks and are freed, on failure they stay staged for the flush to retry (a
+/// commit-ambiguous failure poisons the path, matching the inline seal). The
+/// caller must already have marked `indices` sealing and added their bytes to
+/// `inflight_bytes`; both are cleared here when the upload settles.
+///
+/// `ino` is the buffer's identity at spawn time. The completion runs outside
+/// the mutation scheduler, so by the time it takes the lock the path may name
+/// a different object entirely — removed and recreated while the upload was in
+/// flight. Touching that buffer would drop its staged chunks and graft the
+/// deleted file's bytes into it, so a mismatch leaves it alone; the uploaded
+/// needles are then merely orphaned.
+fn spawn_seal(st: &State, path: String, ino: u64, indices: Vec<u64>, pieces: Vec<SealPiece>) {
+    let st = st.clone();
+    let bytes: usize = pieces.iter().map(|p| p.data.len()).sum();
+    tokio::spawn(async move {
+        let name = split_path(&path).1.to_string();
+        let result = upload_pieces_with_options(
+            &st.client,
+            &st.writer,
+            &path,
+            &name,
+            pieces,
+            &AssignVolumeOptions {
+                collection: st.collection.clone(),
+                replication: st.replication.clone(),
+                data_node: String::new(),
+            },
+        )
+        .await;
+        let ours = {
+            let mut bufs = st.bufs.lock().unwrap();
+            match bufs.get_mut(&path) {
+                Some(b) if b.ino == ino => {
+                    match &result {
+                        Ok(chunks) => {
+                            for idx in &indices {
+                                b.stager.drop_chunk(*idx);
+                            }
+                            b.uploaded.extend(chunks.iter().cloned());
+                        }
+                        Err(e) => log::warn!("background seal {path}: {e:#} (retried at flush)"),
+                    }
+                    for idx in &indices {
+                        b.sealing.remove(idx);
+                    }
+                    b.inflight_bytes = b.inflight_bytes.saturating_sub(bytes);
+                    true
+                }
+                Some(_) => false,
+                None => true,
+            }
+        };
+        if let Err(e) = result {
+            // A recreated path's poison would block the new file for the old
+            // one's ambiguous commit; the old buffer is gone with nothing left
+            // to flush, so there is nothing the poison would protect.
+            if ours && is_commit_unknown_error(&e) {
+                remember_fatal_write(&st, &path, &e);
+            }
+        }
+        st.seal_notify.notify_waiters();
+    });
+}
+
+/// Wait — releasing the bufs lock each round and woken by each background-seal
+/// completion — until `ready` holds for the path's buffer (or the buffer is gone).
+async fn wait_seal(st: &State, path: &str, mut ready: impl FnMut(&WriteBuf) -> bool) {
+    loop {
+        let notified = st.seal_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable(); // register before checking, so no wakeup is lost
+        {
+            let bufs = st.bufs.lock().unwrap();
+            match bufs.get(path) {
+                Some(b) if !ready(b) => {}
+                _ => return,
+            }
+        }
+        notified.await;
+    }
+}
+
+async fn handle_write(
+    st: &mut State,
+    req: &SwvfsReq,
+    path: &str,
+    data: &[u8],
+) -> (SwvfsReply, Vec<u8>) {
+    invalidate_read_entry(st, path);
+    if let Some(reason) = fatal_write_reason(st, path) {
+        log::error!("write blocked after fatal write state {path}: {reason}");
+        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+    }
+    // Identity gate for an existing buffer: a writer expecting a different
+    // object (stale NFS handle / pre-invalidation dentry after a remote
+    // delete+recreate) must not append into this buffer.
+    if let Some(buf_ino) = st.bufs.lock().unwrap().get(path).map(|b| b.ino) {
+        if req.expected_ino > 1 && buf_ino != req.expected_ino {
+            return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+        }
+    }
+    // On first write, capture the entry's size + chunk *metadata* (never the
+    // file's data — large files are never loaded into memory) to seed the buffer.
+    if !st.bufs.lock().unwrap().contains_key(path) {
+        let (dir, name) = split_path(path);
+        let entry = match st.client.lookup_entry(dir, name).await {
+            Ok(Some(e)) => e,
+            Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+            Err(e) => {
+                log::error!("write lookup {path}: {e:#}");
+                return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            }
+        };
+        // Same gate at buffer creation: if the path's current object is not
+        // what the writer thinks it is, refuse rather than modify it.
+        let ino = ino_for_entry(path, &entry);
+        if req.expected_ino > 1 && ino != req.expected_ino {
+            return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+        }
+        let buf = WriteBuf::from_entry(ino, &entry, st.chunk_size);
+        st.bufs
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_insert(buf);
+    }
+    // A write that would modify a chunk still uploading must wait for that seal,
+    // so its bytes aren't dropped when the seal completes. Sequential writes append
+    // past the sealed chunks, so this never blocks them.
+    let cs = st.chunk_size as u64;
+    let touched = req.offset / cs..=(req.offset + data.len().saturating_sub(1) as u64) / cs;
+    wait_seal(st, path, |b| {
+        !touched.clone().any(|i| b.sealing.contains(&i))
+    })
+    .await;
+
+    // Stage the bytes, then pick full chunks to seal so resident memory stays
+    // bounded — and seal them in the *background* so staging the next batch
+    // overlaps uploading this one, instead of the write blocking on the upload.
+    let (to_seal, pieces, buf_ino): (Vec<u64>, Vec<SealPiece>, u64) = {
+        let mut bufs = st.bufs.lock().unwrap();
+        let b = bufs.get_mut(path).unwrap();
+        b.stager.write(req.offset, data);
+        b.dirty = true;
+        b.mtime = None;
+        let full: Vec<u64> = b
+            .stager
+            .full_chunk_indices()
+            .into_iter()
+            .filter(|i| !b.sealing.contains(i))
+            .collect();
+        let indices = if full.len() >= WRITE_SEAL_BATCH || b.stager.staged_len() > MAX_STAGED_BYTES
+        {
+            if full.is_empty() {
+                // Over budget but no complete chunk yet: seal the lowest partial.
+                b.stager
+                    .lowest_index()
+                    .filter(|i| !b.sealing.contains(i))
+                    .into_iter()
+                    .collect()
+            } else {
+                full
+            }
+        } else {
+            Vec::new()
+        };
+        let pieces: Vec<SealPiece> = indices
+            .iter()
+            .flat_map(|&i| b.stager.pieces_for(i))
+            .collect();
+        b.inflight_bytes += pieces.iter().map(|p| p.data.len()).sum::<usize>();
+        for &i in &indices {
+            b.sealing.insert(i);
+        }
+        (indices, pieces, b.ino)
+    };
+    if !to_seal.is_empty() {
+        spawn_seal(st, path.to_string(), buf_ino, to_seal, pieces);
+    }
+    // Backpressure: let the writer get a bounded amount ahead of the uploads, then
+    // wait for some to land so resident memory and the upload queue stay bounded.
+    wait_seal(st, path, |b| b.inflight_bytes <= MAX_INFLIGHT_SEAL_BYTES).await;
+    (SwvfsReply::ok(req.tag), Vec::new())
+}
+
+async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    invalidate_read_entry(st, path);
+    if let Some(reason) = fatal_write_reason(st, path) {
+        log::error!("flush blocked after fatal write state {path}: {reason}");
+        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+    }
+    match st.bufs.lock().unwrap().get(path) {
+        Some(b) if b.dirty => {}
+        _ => return (SwvfsReply::ok(req.tag), Vec::new()),
+    }
+    // Let background seals land so their chunks are in `uploaded` (and durable on
+    // the volumes) before we commit the chunk list; a seal that poisoned the path
+    // while we waited surfaces here.
+    wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+    if let Some(reason) = fatal_write_reason(st, path) {
+        log::error!("flush blocked after fatal write state {path}: {reason}");
+        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+    }
+    // Seal the partial tail (and anything still staged) so the whole file is on
+    // the volumes before we persist the chunk list.
+    let remaining = st
+        .bufs
+        .lock()
+        .unwrap()
+        .get(path)
+        .map(|b| b.stager.staged_indices())
+        .unwrap_or_default();
+    if let Err(e) = seal_indices(st, path, remaining).await {
+        if is_commit_unknown_error(&e) {
+            remember_fatal_write(st, path, &e);
+            log::error!("flush seal {path}: {e:#} (fatal; no retry)");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+        log::error!("flush seal {path}: {e:#}");
+        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+    }
+    let (dir, name) = split_path(path);
+    let mut entry = match st.client.lookup_entry(dir, name).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("flush lookup {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    // Identity gate: if the path now names a DIFFERENT object than the one this
+    // buffer was opened against (remote delete+recreate during the write
+    // session), committing our chunk list would corrupt the new object with the
+    // old session's data. Drop the buffer and report the handle stale.
+    {
+        let buf_ino = st.bufs.lock().unwrap().get(path).map(|b| b.ino);
+        if let Some(buf_ino) = buf_ino {
+            if buf_ino > 1 && ino_for_entry(path, &entry) != buf_ino {
+                log::warn!(
+                    "flush {path}: object replaced under the write session; dropping buffer"
+                );
+                st.bufs.lock().unwrap().remove(path);
+                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+            }
+        }
+    }
+    // Append this session's overlay chunks, drop fully-shadowed ones (a full
+    // rewrite leaves the old chunks reclaimable), then trim to the logical size.
+    let (session_chunks, size, mtime) = {
+        let bufs = st.bufs.lock().unwrap();
+        let b = bufs.get(path).unwrap();
+        (b.uploaded.clone(), b.stager.size(), b.mtime)
+    };
+    let stored_chunks = std::mem::take(&mut entry.chunks);
+    let mut chunks = stored_chunks.clone();
+    chunks.extend(session_chunks.iter().cloned());
+    entry.chunks = compact_shadowed(chunks);
+    entry.chunks.sort_by(|a, b| {
+        (a.offset, a.modified_ts_ns)
+            .cmp(&(b.offset, b.modified_ts_ns))
+            .then_with(|| a.file_id.cmp(&b.file_id))
+    });
+    entry.content = Vec::new();
+    truncate_entry(&mut entry, size); // enforce size + drop chunks past it
+    let (sec, nsec) = mtime.unwrap_or_else(now_unix);
+    if let Some(a) = entry.attributes.as_mut() {
+        a.mtime = sec;
+        a.mtime_ns = nsec;
+    }
+    // Guard the commit with the flushed object's stored inode: even though the
+    // gate above verified identity, a replace could still land between that
+    // lookup and this write. The filer applies the chunk list only if the path
+    // still names this object (atomic under its path lock), else -ESTALE.
+    let stored_inode = entry.attributes.as_ref().map_or(0, |a| a.inode);
+    let mut request = entry.clone();
+    request.chunks.extend(unpublished_covered(
+        &session_chunks,
+        &stored_chunks,
+        &entry.chunks,
+    ));
+    match st
+        .client
+        .update_entry_guarded(dir, request, st.signature, stored_inode)
+        .await
+    {
+        Ok(_) => {
+            // The session chunks are now committed in the entry; reset the buffer
+            // so a later write/flush doesn't re-append them.
+            if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
+                b.base = entry.chunks.clone();
+                b.uploaded.clear();
+                b.dirty = false;
+            }
+            (SwvfsReply::ok(req.tag), Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("stale inode") {
+                log::warn!("flush {path}: object replaced under the write session");
+                st.bufs.lock().unwrap().remove(path);
+                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+            }
+            log::error!("flush {path}: {msg}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+async fn handle_symlink(
+    st: &mut State,
+    req: &SwvfsReq,
+    path: &str,
+    target: &str,
+) -> (SwvfsReply, Vec<u8>) {
+    let (dir, name) = split_path(path);
+    let (sec, nsec) = now_unix();
+    let attrs = FuseAttributes {
+        file_size: target.len() as u64,
+        file_mode: mode::GO_MODE_SYMLINK | 0o777,
+        uid: req.uid,
+        gid: req.gid,
+        symlink_target: target.to_string(),
+        mtime: sec,
+        mtime_ns: nsec,
+        crtime: sec,
+        crtime_ns: nsec,
+        ctime: sec,
+        ctime_ns: nsec,
+        atime: sec,
+        atime_ns: nsec,
+        inode: new_inode(path, now_ns()),
+        ..Default::default()
+    };
+    let entry = Entry {
+        name: name.to_string(),
+        is_directory: false,
+        attributes: Some(attrs),
+        ..Default::default()
+    };
+    match st
+        .client
+        .create_entry(dir, entry.clone(), st.signature, false, false)
+        .await
+    {
+        Ok(_) => {
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = attr_from_entry(ino_for_entry(path, &entry), &entry);
+            (reply, Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log::error!("symlink {path} -> {target}: {msg}");
+            (SwvfsReply::err(req.tag, -errno_for(&msg)), Vec::new())
+        }
+    }
+}
+
+/// Resolve a (possibly renamed) NFS handle to its verified current path via the
+/// forwarding index (docs/nfs-stale-inode.md). path1 = the handle's encoded
+/// path, req.offset = its inode, req.mode = kind (0 file, 1 dir). Any failure
+/// is ESTALE — the kernel then reports the handle stale; it never resolves a
+/// wrong object (the daemon verifies against the stored inode before answering,
+/// and the kernel re-checks after its walk).
+async fn handle_resolve(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    match fwd::resolve(&mut st.client, &st.dir_buckets, req.offset, req.mode, path).await {
+        Ok(Some(current)) => {
+            let data = current.into_bytes();
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.datalen = data.len() as u32;
+            (reply, data)
+        }
+        Ok(None) => (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new()),
+        Err(e) => {
+            log::warn!("resolve ino={} {path}: {e:#}", req.offset);
+            (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new())
+        }
+    }
+}
+
+async fn handle_index(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    st.indexer.add(path, req.offset).await;
+    (SwvfsReply::ok(req.tag), Vec::new())
+}
+
+async fn handle_readlink(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let (dir, name) = split_path(path);
+    match st.client.lookup_entry(dir, name).await {
+        Ok(Some(entry)) => {
+            let target = entry
+                .attributes
+                .map(|a| a.symlink_target)
+                .unwrap_or_default();
+            let data = target.into_bytes();
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.datalen = data.len() as u32;
+            (reply, data)
+        }
+        Ok(None) => (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("readlink {path}: {e:#}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+async fn handle_getxattr(
+    st: &mut State,
+    req: &SwvfsReq,
+    path: &str,
+    name: &str,
+) -> (SwvfsReply, Vec<u8>) {
+    let (dir, fname) = split_path(path);
+    match st.client.lookup_entry(dir, fname).await {
+        Ok(Some(entry)) => {
+            // Caller identity (like READ/GETATTR): don't disclose a recreated
+            // object's xattrs to a stale handle. Files by inode, directories by
+            // generation (EXPECT_DIR valid bit) — same check as SETXATTR.
+            if !getattr_identity_ok(path, req.expected_ino, expect_type(req), &entry) {
+                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+            }
+            match entry.extended.get(&format!("{XATTR_PREFIX}{name}")) {
+                Some(v) => {
+                    let mut reply = SwvfsReply::ok(req.tag);
+                    reply.datalen = v.len() as u32;
+                    (reply, v.clone())
+                }
+                None => (SwvfsReply::err(req.tag, -libc::ENODATA), Vec::new()),
+            }
+        }
+        Ok(None) => (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("getxattr {path} {name}: {e:#}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+async fn handle_setxattr(
+    st: &mut State,
+    req: &SwvfsReq,
+    path: &str,
+    name: &str,
+    value: &[u8],
+) -> (SwvfsReply, Vec<u8>) {
+    let (dir, fname) = split_path(path);
+    let entry = match st.client.lookup_entry(dir, fname).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("setxattr lookup {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    // Caller identity (same check GETATTR uses): the kernel stamps the target's
+    // inode (file) or generation (directory, flagged by the EXPECT_DIR valid
+    // bit, since req.mode carries the xattr flags). Refuse if the path was
+    // delete+recreated BEFORE this lookup so the xattr can't land on — or type-
+    // confuse onto — a replacement; the server-side patch below re-guards on the
+    // stored inode under the filer's lock, closing the lookup→patch window.
+    if !getattr_identity_ok(path, req.expected_ino, expect_type(req), &entry) {
+        return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+    }
+    let key = format!("{XATTR_PREFIX}{name}");
+    let guard_inode = entry.attributes.as_ref().map_or(0, |a| a.inode);
+    // Apply the xattr as a SERVER-SIDE delta (PATCH_EXTENDED): the filer merges
+    // just this key into the current entry under its per-path lock, so a
+    // concurrent write to the file's data or another metadata field is never
+    // clobbered, and XATTR_CREATE/REPLACE (and remove's ENODATA-on-absent) are
+    // enforced atomically.
+    let (value, must) = if req.valid & XATTR_REMOVE != 0 {
+        (None, Some(XattrMust::Exist))
+    } else if req.mode & libc::XATTR_CREATE as u32 != 0 {
+        (Some(value.to_vec()), Some(XattrMust::NotExist))
+    } else if req.mode & libc::XATTR_REPLACE as u32 != 0 {
+        (Some(value.to_vec()), Some(XattrMust::Exist))
+    } else {
+        (Some(value.to_vec()), None)
+    };
+    match st
+        .client
+        .patch_extended(dir, fname, st.signature, guard_inode, &key, value, must)
+        .await
+    {
+        Ok(Ok(())) => (SwvfsReply::ok(req.tag), Vec::new()),
+        Ok(Err(refused)) => {
+            let errno = match (refused, must) {
+                (PatchRefused::StaleInode, _) => libc::ESTALE,
+                (PatchRefused::Xattr, Some(XattrMust::NotExist)) => libc::EEXIST,
+                (PatchRefused::Xattr, _) => libc::ENODATA,
+            };
+            (SwvfsReply::err(req.tag, -errno), Vec::new())
+        }
+        Err(e) => {
+            log::error!("setxattr {path} {name}: {e:#}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+async fn handle_listxattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let (dir, fname) = split_path(path);
+    match st.client.lookup_entry(dir, fname).await {
+        Ok(Some(entry)) => {
+            // Caller identity (see getxattr): don't list a recreated object's
+            // xattr keys for a stale handle.
+            if !getattr_identity_ok(path, req.expected_ino, expect_type(req), &entry) {
+                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+            }
+            let mut out = Vec::new();
+            for k in entry.extended.keys() {
+                if let Some(name) = k.strip_prefix(XATTR_PREFIX) {
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(0);
+                }
+            }
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.datalen = out.len() as u32;
+            (reply, out)
+        }
+        Ok(None) => (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("listxattr {path}: {e:#}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+/// Distributed advisory lock op via the filer's PosixLock service. The kernel
+/// only sends these when loaded with distributed_locks=1; the daemon must also
+/// be started with --distributed-locks.
+async fn handle_lock(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    if !st.dlm {
+        // Daemon not configured for distributed locks: tell the kernel to fall
+        // back to local VFS locking.
+        return (SwvfsReply::err(req.tag, -libc::ENOSYS), Vec::new());
+    }
+    let key = lock_key(path);
+    let range = PosixLockRange {
+        start: req.offset,
+        end: req.size,
+        r#type: req.uid,
+        sid: st.sid,
+        owner: req.mtime_sec as u64,
+        pid: req.gid,
+        is_flock: req.valid & LOCK_FLOCK != 0,
+    };
+    // req.mode maps directly to PosixLockOp: TRY_LOCK(0), UNLOCK(1), GET_LK(2).
+    let op = req.mode as i32;
+    match st.client.posix_lock(&key, op, range, Vec::new()).await {
+        Ok(resp) => {
+            if req.mode == LOCK_GETLK {
+                let mut reply = SwvfsReply::ok(req.tag);
+                if let Some(c) = resp.conflict.filter(|_| resp.has_conflict) {
+                    reply.nentries = 1; // signals "conflict present"
+                    reply.attr.mode = c.r#type; // 1 rd / 2 wr / 3 unlock
+                    reply.attr.size = c.start;
+                    reply.attr.mtime_sec = c.end as i64;
+                    reply.attr.uid = c.pid;
+                }
+                (reply, Vec::new())
+            } else if req.mode == LOCK_UNLOCK {
+                if let Some(v) = st.locks.lock().unwrap().get_mut(&key) {
+                    v.retain(|l| !(l.owner == range.owner && l.is_flock == range.is_flock));
+                }
+                (SwvfsReply::ok(req.tag), Vec::new())
+            } else if resp.granted {
+                st.locks.lock().unwrap().entry(key).or_default().push(range);
+                (SwvfsReply::ok(req.tag), Vec::new())
+            } else {
+                (SwvfsReply::err(req.tag, -libc::EAGAIN), Vec::new())
+            }
+        }
+        Err(e) => {
+            log::error!("lock {path}: {e:#}");
+            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+        }
+    }
+}
+
+/// The key a path-keyed record moves to when `old` is renamed to `new`: the
+/// renamed entry itself, or a descendant when a directory moved. None when the
+/// rename does not touch it — a sibling sharing `old` as a name prefix stays.
+fn rekey_renamed(old: &str, new: &str, key: &str) -> Option<String> {
+    if key == old {
+        return Some(new.to_string());
+    }
+    key.strip_prefix(old)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(|rest| format!("{new}/{rest}"))
+}
+
+async fn handle_rename(
+    st: &mut State,
+    req: &SwvfsReq,
+    old: &str,
+    new: &str,
+) -> (SwvfsReply, Vec<u8>) {
+    let (old_dir, old_name) = split_path(old);
+    let (new_dir, new_name) = split_path(new);
+    if in_different_buckets(&st.dir_buckets, old_dir, new_dir) {
+        return (SwvfsReply::err(req.tag, -libc::EXDEV), Vec::new());
+    }
+    invalidate_read_entry(st, old);
+    invalidate_read_entry(st, new);
+    // Drain in-flight background seals (and any poison they raise) before the
+    // write buffers follow the rename below: a seal task is keyed by the old
+    // path, so if the buffer moved first its completion would find nothing,
+    // stranding `sealing`/`inflight_bytes` and hanging a later flush on the
+    // renamed file. A directory takes its descendants' buffers along, so their
+    // seals drain too.
+    wait_seal(st, old, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+    let children: Vec<String> = {
+        let bufs = st.bufs.lock().unwrap();
+        bufs.keys()
+            .filter(|k| rekey_renamed(old, new, k).is_some() && k.as_str() != old)
+            .cloned()
+            .collect()
+    };
+    for child in &children {
+        wait_seal(st, child, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+    }
+    match st
+        .client
+        .rename(old_dir, old_name, new_dir, new_name, st.signature)
+        .await
+    {
+        Ok(()) => {
+            // Follow open write buffers to their new paths — the renamed
+            // entry's own, and every descendant's when a directory moved: the
+            // kernel's d_move means all later ops arrive under the new paths,
+            // and a buffer left at its old key would never flush again.
+            let mut bufs = st.bufs.lock().unwrap();
+            let moved: Vec<(String, String)> = bufs
+                .keys()
+                .filter_map(|k| rekey_renamed(old, new, k).map(|to| (k.clone(), to)))
+                .collect();
+            for (from, to) in moved {
+                if let Some(b) = bufs.remove(&from) {
+                    bufs.insert(to, b);
+                }
+            }
+            // The new paths now hold old's content, so they inherit old's poison.
+            let mut fatal = st.fatal_writes.lock().unwrap();
+            fatal.remove(new);
+            let moved: Vec<(String, String)> = fatal
+                .keys()
+                .filter_map(|k| rekey_renamed(old, new, k).map(|to| (k.clone(), to)))
+                .collect();
+            for (from, to) in moved {
+                if let Some(reason) = fatal.remove(&from) {
+                    fatal.insert(to, reason);
+                }
+            }
+            (SwvfsReply::ok(req.tag), Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log::error!("rename {old} -> {new}: {msg}");
+            (SwvfsReply::err(req.tag, -errno_for(&msg)), Vec::new())
+        }
+    }
+}
+
+/// Create a special file (device node / fifo / socket). The kernel sends the
+/// full `st_mode` in `req.mode` and the encoded device number in `req.size`.
+async fn handle_mknod(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let (dir, name) = split_path(path);
+    let (sec, nsec) = now_unix();
+    let attrs = FuseAttributes {
+        file_size: 0,
+        file_mode: mode::linux_mode_to_go(req.mode),
+        uid: req.uid,
+        gid: req.gid,
+        rdev: req.size as u32,
+        mtime: sec,
+        mtime_ns: nsec,
+        crtime: sec,
+        crtime_ns: nsec,
+        ctime: sec,
+        ctime_ns: nsec,
+        atime: sec,
+        atime_ns: nsec,
+        inode: new_inode(path, now_ns()),
+        ..Default::default()
+    };
+    let entry = Entry {
+        name: name.to_string(),
+        is_directory: false,
+        attributes: Some(attrs),
+        ..Default::default()
+    };
+    match st
+        .client
+        .create_entry(dir, entry.clone(), st.signature, false, true)
+        .await
+    {
+        Ok(_) => {
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = attr_from_entry(ino_for_entry(path, &entry), &entry);
+            (reply, Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log::error!("mknod {path}: {msg}");
+            (SwvfsReply::err(req.tag, -errno_for(&msg)), Vec::new())
+        }
+    }
+}
+
+/// Hard link: `old` is the existing target, `new` the new name. Mirrors
+/// `weed mount`'s Link — promote the source to hard-link mode, bump the shared
+/// counter, then create the new name sharing chunks/extended/hard_link_id.
+async fn handle_link(
+    st: &mut State,
+    req: &SwvfsReq,
+    old: &str,
+    new: &str,
+) -> (SwvfsReply, Vec<u8>) {
+    let (old_dir, old_name) = split_path(old);
+    let (new_dir, new_name) = split_path(new);
+    if in_different_buckets(&st.dir_buckets, old_dir, new_dir) {
+        return (SwvfsReply::err(req.tag, -libc::EXDEV), Vec::new());
+    }
+
+    let old_entry = match st.client.lookup_entry(old_dir, old_name).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Err(e) => {
+            log::error!("link lookup {old}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    // Hard links to directories are not permitted.
+    if old_entry.is_directory {
+        return (SwvfsReply::err(req.tag, -libc::EPERM), Vec::new());
+    }
+    // Caller identity: the kernel stamps the source file's inode. Refuse if
+    // `old` was delete+recreated before this lookup. The stored inode we read
+    // here re-guards the server-side link against a recreate in the window.
+    if req.expected_ino > 1 && ino_for_entry(old, &old_entry) != req.expected_ino {
+        return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+    }
+    let src_inode = old_entry.attributes.as_ref().map_or(0, |a| a.inode);
+
+    // The ENTIRE link is done server-side under the source's per-path lock: the
+    // filer reads the current source, mints/reuses the shared id authoritatively,
+    // bumps the counter, and creates the new name as a complete clone — so a
+    // client-generated id can't split the link and a stale client copy can't
+    // corrupt (or roll back) the shared hard-link blob.
+    match st
+        .client
+        .hard_link(
+            old_dir,
+            old_name,
+            new_dir,
+            new_name,
+            st.signature,
+            src_inode,
+        )
+        .await
+    {
+        // Empty reply: the kernel reuses the source inode and inc_nlink()s it.
+        Ok(()) => {
+            // The link just converted `old` into hard-link mode, but a clone
+            // cached before it still shows an empty hard_link_id and would
+            // pass the hard-link cache guard forever — and the subscriber
+            // skips our own signed event, so nothing else evicts it. Doing
+            // this AFTER the RPC covers every interleaving: a read that
+            // resolved the pre-link entry either stored already (dropped here
+            // by path match) or stores later (refused by the generation
+            // bump), and a fresh lookup now sees the hard-linked entry, which
+            // is never cached.
+            invalidate_read_entry(st, old);
+            (SwvfsReply::ok(req.tag), Vec::new())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            // Match the filer's full, distinctive error phrases, not bare words:
+            // the server embeds the caller's paths in the message, so a plain
+            // "directory"/"exist" test would misclassify a link whose path
+            // merely contains that substring (e.g. `/vol/subdirectory/name`).
+            let errno = if msg.contains("stale inode") {
+                libc::ESTALE
+            } else if msg.contains("hard link to a directory") {
+                libc::EPERM
+            } else if msg.contains("already exists") {
+                libc::EEXIST
+            } else {
+                log::error!("link {old} -> {new}: {msg}");
+                libc::EIO
+            };
+            (SwvfsReply::err(req.tag, -errno), Vec::new())
+        }
+    }
+}
+
+/// Filesystem-wide statistics (filer Statistics RPC), mirroring `weed mount`'s
+/// StatFs: 512-byte blocks, files = i64::MAX. Returned as the reply data payload.
+async fn handle_statfs(st: &mut State, req: &SwvfsReq) -> (SwvfsReply, Vec<u8>) {
+    const BLOCK_SIZE: u64 = 512;
+    let (collection, replication) = (st.collection.clone(), st.replication.clone());
+    let resp = match st.client.statistics(&replication, &collection, "0s").await {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("statfs: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    let blocks = (resp.total_size / BLOCK_SIZE).max(1);
+    let used = resp.used_size / BLOCK_SIZE;
+    let free = blocks.saturating_sub(used);
+    let files = i64::MAX as u64;
+    let sfs = SwvfsStatfs {
+        blocks,
+        bfree: free,
+        bavail: free,
+        files,
+        ffree: files.saturating_sub(resp.file_count),
+        bsize: BLOCK_SIZE as u32,
+        namelen: 255,
+    };
+    let data = proto::as_bytes(&sfs).to_vec();
+    let mut reply = SwvfsReply::ok(req.tag);
+    reply.datalen = data.len() as u32;
+    (reply, data)
+}
+
+/// Read-only ops have no shared mutable state beyond the interior-mutable caches,
+/// so they can run concurrently (spawned). Mutations and READDIR go through the
+/// [`MutationScheduler`], which runs non-conflicting ones concurrently and keeps
+/// conflicting ones (same path, or one a parent of the other) in arrival order.
+fn is_read_only(op: u32) -> bool {
+    matches!(
+        op,
+        OP_LOOKUP
+            | OP_GETATTR
+            | OP_READ
+            | OP_READLINK
+            | OP_GETXATTR
+            | OP_LISTXATTR
+            | OP_STATFS
+            | OP_RESOLVE
+            | OP_INDEX
+    )
+}
+
+/// Max metadata mutations dispatched to the filer concurrently. Bounds the load
+/// the daemon puts on the filer and the number of in-flight per-path handlers;
+/// non-conflicting creates/writes across files run up to this many at a time.
+const MUTATION_CONCURRENCY: usize = 16;
+
+/// Synthetic conflict key shared by every READDIR. They must serialize with one
+/// another (the single-slot readdir cache is not concurrency-safe) but need not
+/// order against path-based mutations. It is not a `/`-rooted path, so
+/// [`is_ancestor_or_self`] never relates it to a real path — only to itself.
+const READDIR_KEY: &str = "\0readdir";
+
+/// Does `a` name `b` or an ancestor directory of `b`? Paths are filer-absolute and
+/// already clean (the kernel sends normalized paths), so this is a prefix test on
+/// `/`-delimited components — `/a/b` is an ancestor of `/a/b/c` but not `/a/bc`.
+fn is_ancestor_or_self(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a == "/" {
+        // Root is an ancestor of every real (non-root) path, but not of the
+        // READDIR sentinel, which is not `/`-rooted.
+        return b.len() > 1 && b.starts_with('/');
+    }
+    b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'/'
+}
+
+/// Two mutations conflict — must run in arrival order rather than concurrently —
+/// when any path one touches equals, is an ancestor of, or is a descendant of any
+/// path the other touches. Equal paths protect the per-path write buffer and
+/// read-entry cache from interleaving; ancestor/descendant preserves namespace
+/// dependencies, e.g. `mkdir /a/b` completes before `create /a/b/c`, and `rmdir
+/// /a/b` only after entries beneath it are gone.
+fn paths_conflict(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|x| {
+        b.iter()
+            .any(|y| is_ancestor_or_self(x, y) || is_ancestor_or_self(y, x))
+    })
+}
+
+/// The paths a mutation touches, used for conflict detection. Rename and link act
+/// on two paths (both must be free of conflicts); READDIR uses the shared
+/// sentinel; everything else touches its single target path.
+fn touched_paths(op: u32, path1: &str, path2: &str) -> Vec<String> {
+    match op {
+        OP_READDIR => vec![READDIR_KEY.to_string()],
+        OP_RENAME | OP_LINK => {
+            let mut v = vec![path1.to_string()];
+            if !path2.is_empty() {
+                v.push(path2.to_string());
+            }
+            v
+        }
+        _ => vec![path1.to_string()],
+    }
+}
+
+/// A mutation awaiting dispatch: a monotonic id, the paths it touches, and the
+/// transport-specific payload needed to actually run it.
+struct Pending<T> {
+    id: u64,
+    touched: Vec<String>,
+    payload: T,
+}
+
+/// Conflict-gated mutation scheduler — owned by a single driver task, so it needs
+/// no internal locking. It replaces the former single serial executor: mutations
+/// whose touched-path sets do not conflict run concurrently (up to `cap`), while
+/// conflicting ones (same path, or parent/child) stay in arrival order. This lets
+/// independent files — many creates in one directory, or spread across a tree —
+/// parallelize their filer round-trips, the throughput win over strict serial
+/// dispatch, without reordering a directory create ahead of its children.
+struct MutationScheduler<T> {
+    queue: VecDeque<Pending<T>>,
+    inflight: Vec<(u64, Vec<String>)>,
+    next_id: u64,
+    cap: usize,
+}
+
+impl<T> MutationScheduler<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            inflight: Vec::new(),
+            next_id: 0,
+            cap,
+        }
+    }
+
+    /// Enqueue a mutation, preserving arrival order.
+    fn submit(&mut self, touched: Vec<String>, payload: T) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.queue.push_back(Pending {
+            id,
+            touched,
+            payload,
+        });
+    }
+
+    /// Mark an in-flight mutation finished, freeing its concurrency slot and any
+    /// ops that were blocked behind it.
+    fn complete(&mut self, id: u64) {
+        self.inflight.retain(|(i, _)| *i != id);
+    }
+
+    /// Nothing queued and nothing in flight — the driver can stop once it is
+    /// also done accepting new work (used to drain cleanly on shutdown).
+    fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.inflight.is_empty()
+    }
+
+    /// Remove and return every queued mutation that may start now: it conflicts
+    /// with no in-flight op and no still-blocked earlier op (so conflicting ops
+    /// keep arrival order), and a concurrency slot is free. A blocked op also
+    /// blocks any later op that conflicts with it, so an independent op may pass a
+    /// blocked one but a dependent op may not.
+    fn drain_runnable(&mut self) -> Vec<(u64, T)> {
+        let mut started = Vec::new();
+        let mut blockers: Vec<Vec<String>> = self.inflight.iter().map(|(_, t)| t.clone()).collect();
+        let mut i = 0;
+        while i < self.queue.len() {
+            if self.inflight.len() >= self.cap {
+                break;
+            }
+            let touches = self.queue[i].touched.clone();
+            if blockers.iter().any(|b| paths_conflict(b, &touches)) {
+                blockers.push(touches);
+                i += 1;
+            } else {
+                let p = self.queue.remove(i).unwrap();
+                self.inflight.push((p.id, p.touched.clone()));
+                blockers.push(p.touched);
+                started.push((p.id, p.payload));
+                // queue shifted left under index i; do not advance.
+            }
+        }
+        started
+    }
+}
+
+/// Route one request to its handler.
+async fn dispatch(
+    st: &mut State,
+    req: &SwvfsReq,
+    path1: &str,
+    path2: &str,
+    data: &[u8],
+) -> (SwvfsReply, Vec<u8>) {
+    match req.op {
+        OP_LOOKUP => handle_lookup(st, req, path1).await,
+        OP_GETATTR => handle_getattr(st, req, path1).await,
+        OP_READDIR => handle_readdir(st, req, path1).await,
+        OP_READ => handle_read(st, req, path1).await,
+        OP_CREATE => handle_create(st, req, path1, false).await,
+        OP_MKDIR => handle_create(st, req, path1, true).await,
+        OP_UNLINK => handle_remove(st, req, path1, false).await,
+        OP_RMDIR => handle_remove(st, req, path1, true).await,
+        OP_SETATTR => handle_setattr(st, req, path1).await,
+        OP_WRITE => handle_write(st, req, path1, data).await,
+        OP_FLUSH => flush_path(st, req, path1).await,
+        OP_RELEASE => {
+            let r = flush_path(st, req, path1).await;
+            st.bufs.lock().unwrap().remove(path1);
+            r
+        }
+        OP_RENAME => handle_rename(st, req, path1, path2).await,
+        OP_SYMLINK => handle_symlink(st, req, path1, path2).await,
+        OP_READLINK => handle_readlink(st, req, path1).await,
+        OP_GETXATTR => handle_getxattr(st, req, path1, path2).await,
+        OP_SETXATTR => handle_setxattr(st, req, path1, path2, data).await,
+        OP_LISTXATTR => handle_listxattr(st, req, path1).await,
+        OP_LINK => handle_link(st, req, path1, path2).await,
+        OP_MKNOD => handle_mknod(st, req, path1).await,
+        OP_STATFS => handle_statfs(st, req).await,
+        OP_RESOLVE => handle_resolve(st, req, path1).await,
+        OP_INDEX => handle_index(st, req, path1).await,
+        OP_LOCK => handle_lock(st, req, path1).await,
+        other => {
+            log::warn!("unknown op {other}");
+            (SwvfsReply::err(req.tag, -libc::ENOSYS), Vec::new())
+        }
+    }
+}
+
+/// A request's two paths. Bytes that are not UTF-8 are refused, not rewritten:
+/// the filer keeps names in proto strings, and a lossy decode maps different
+/// names onto one entry. Making such a name fails with EILSEQ; one that has to
+/// exist already cannot, so it is not found.
+fn request_paths(req: &SwvfsReq, path1: &[u8], path2: &[u8]) -> Result<(String, String), i32> {
+    let op = req.op;
+    let xattr_must_exist = op == OP_GETXATTR
+        || (op == OP_SETXATTR
+            && (req.valid & XATTR_REMOVE != 0 || req.mode & libc::XATTR_REPLACE as u32 != 0));
+    match (std::str::from_utf8(path1), std::str::from_utf8(path2)) {
+        (Ok(p1), Ok(p2)) => Ok((p1.to_owned(), p2.to_owned())),
+        (Err(_), _) if matches!(op, OP_CREATE | OP_MKDIR | OP_MKNOD | OP_SYMLINK) => {
+            Err(libc::EILSEQ)
+        }
+        (Err(_), _) => Err(libc::ENOENT),
+        (Ok(_), Err(_)) if xattr_must_exist => Err(libc::ENODATA),
+        (Ok(_), Err(_)) => Err(libc::EILSEQ),
+    }
+}
+
+/// Serialise a reply (header + payload) for the device.
+fn encode_reply(reply: &SwvfsReply, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(std::mem::size_of::<SwvfsReply>() + payload.len());
+    out.extend_from_slice(proto::as_bytes(reply));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Run the daemon: connect to the filer, open the kernel char device, and serve
+/// requests until the device closes, using `transport` for the volume data
+/// plane. The caller parses [`Args`], initializes logging, and selects the
+/// transport, volume HTTP in `sw-kd`.
+pub fn run(
+    args: Args,
+    security: Arc<sw_client::Security>,
+    transport: Arc<dyn sw_client::VolumeTransport>,
+) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("sw-kd-io")
+        .build()
+        .context("tokio runtime")?;
+
+    log::info!("connecting to filer {}", args.filer);
+    let mut client = rt
+        .block_on(FilerClient::connect_with(&args.filer, &security))
+        .context("connecting to filer")?;
+    let config = rt
+        .block_on(client.get_configuration())
+        .context("fetching filer config")?;
+    sw_client::enforce_inode_condition(&config).with_context(|| args.filer.clone())?;
+    // Upload chunk size: a client-side choice (default DEFAULT_CHUNK_MB), capped
+    // by the filer's configured maximum so we never exceed the cluster limit.
+    let cap = if config.max_mb > 0 {
+        config.max_mb
+    } else {
+        u32::MAX
+    };
+    let want_mb = if args.chunk_mb > 0 {
+        args.chunk_mb
+    } else {
+        DEFAULT_CHUNK_MB
+    };
+    let chunk_size = want_mb.min(cap).max(1) as usize * 1024 * 1024;
+
+    let dev = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&args.dev)
+        .with_context(|| format!("opening {}", args.dev))?;
+    log::info!(
+        "connected to kernel module via {} (stateless/path-based)",
+        args.dev
+    );
+
+    let dlm = args.distributed_locks;
+    // Per-mount session id (no rand dep): mix the clock and pid.
+    let sid = {
+        let n = sw_client::now_ns() as u64;
+        let pid = std::process::id() as u64;
+        (n.rotate_left(17) ^ (pid << 32) ^ pid).max(1)
+    };
+    // Non-zero per-mount mutation signature (0 means "unsigned"; the subscriber
+    // skips events carrying it).
+    let signature = (sid as i32) | 1;
+    let locks: LockTable = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    // Clone a filer client for the keepalive task before `client` moves into State.
+    let keepalive_client = if dlm { Some(client.clone()) } else { None };
+
+    let chunk_cache_bytes = args.chunk_cache_mb as usize * 1024 * 1024;
+    log::info!(
+        "whole-chunk read cache: {} MiB (--chunk-cache-mb)",
+        args.chunk_cache_mb
+    );
+    read_kernel_features();
+    let st = State {
+        indexer: index::Indexer::spawn(rt.handle(), client.clone()),
+        client,
+        volumes: VolumeReader::with_transport_capped(transport.clone(), chunk_cache_bytes)
+            .with_read_key(security.read_key.clone()),
+        writer: Writer::with_transport(transport),
+        bufs: Arc::new(Mutex::new(HashMap::new())),
+        chunk_size,
+        collection: config.collection.clone(),
+        replication: config.replication.clone(),
+        dir_buckets: config.dir_buckets.clone(),
+        readdir_cache: Arc::new(Mutex::new(None)),
+        read_entry: Arc::new(ReadEntryCache::default()),
+        fatal_writes: Arc::new(Mutex::new(HashMap::new())),
+        dlm,
+        sid,
+        signature,
+        locks: locks.clone(),
+        seal_notify: Arc::new(tokio::sync::Notify::new()),
+    };
+
+    // Renew held lock leases well within the filer's session TTL (~15s).
+    if let Some(mut kc) = keepalive_client {
+        log::info!("distributed advisory locks: ON (sid={sid:#x})");
+        let locks_ka = locks.clone();
+        rt.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                let held: Vec<(String, Vec<PosixLockRange>)> = locks_ka
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for (key, ranges) in held {
+                    let head = ranges[0];
+                    if let Err(e) = kc.posix_lock(&key, POSIX_OP_KEEP_ALIVE, head, ranges).await {
+                        log::warn!("lock keepalive {key}: {e:#}");
+                    }
+                }
+            }
+        });
+    }
+
+    // Follow filer metadata changes and push cache invalidations to the kernel
+    // module for other clients' changes (our own are skipped by signature). A dup
+    // of the device fd carries the pushes, independent of the request transport.
+    // Capture the subscription cursor BEFORE serving any kernel request below:
+    // the follower thread connects asynchronously, so sampling "now" inside it
+    // could race request serving repopulating the cache, permanently skipping a
+    // remote change made in that window. Resuming from this pre-serving cursor
+    // (the filer replays its log) closes that gap.
+    let inval_since_ns = now_ns();
+    invalidate::spawn(
+        st.client.clone(),
+        signature,
+        dev.try_clone().context("dup device fd for invalidation")?,
+        inval_since_ns,
+        st.read_entry.clone(),
+    );
+
+    if args.io_uring {
+        log::info!(
+            "transport: io_uring ring (QD={}, {} KiB/slot)",
+            RING_QD,
+            RING_BUF / 1024
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let fd = dev.as_raw_fd();
+            rt.block_on(run_ring(rt.handle().clone(), fd, st))?;
+            drop(dev); /* keep the fd (hence dev) alive across run_ring */
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&dev, &st);
+            anyhow::bail!("--io-uring transport requires Linux");
+        }
+    } else {
+        log::info!("transport: read()/write()");
+        run_legacy(&rt, dev, st)?;
+    }
+    Ok(())
+}
+
+/// The read()/write() transport: a blocking read loop dispatching to a dedicated
+/// reply-writer thread. Read-only ops run concurrently on the runtime; mutations
+/// and READDIR go through the conflict-gated [`MutationScheduler`] so independent
+/// ones overlap while same-path and parent/child ops stay ordered.
+fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -> Result<()> {
+    // A dup of the same fd (not a second open, so no -EBUSY) used by a dedicated
+    // writer thread; replies are matched by tag, so out-of-order writes from
+    // concurrent handlers are fine.
+    let mut dev_w = dev.try_clone().context("dup device fd")?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let writer = std::thread::spawn(move || {
+        while let Ok(bytes) = reply_rx.recv() {
+            if let Err(e) = dev_w.write_all(&bytes) {
+                log::error!("writing reply: {e}");
+            }
+        }
+    });
+
+    // The mutation scheduler runs on the runtime: the read loop submits each
+    // mutation (with the paths it touches) and keeps reading, never blocking on a
+    // filer round-trip. The driver spawns non-conflicting handlers concurrently
+    // and is woken by handler completions to release ops that were waiting.
+    type LegacyMut = (SwvfsReq, String, String, Vec<u8>);
+    let (mut_tx, mut mut_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<String>, LegacyMut)>();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    {
+        let st = st.clone();
+        let reply_tx = reply_tx.clone();
+        let rt_handle = rt.handle().clone();
+        rt.spawn(async move {
+            let mut sched = MutationScheduler::new(MUTATION_CONCURRENCY);
+            // On shutdown (read loop gone, `mut_rx` closed) keep draining queued and
+            // in-flight mutations rather than dropping them — a queued FLUSH/RELEASE
+            // must still reach the filer. Stop accepting new work, then exit once
+            // everything submitted has run.
+            let mut shutting_down = false;
+            loop {
+                if shutting_down && sched.is_idle() {
+                    break;
+                }
+                tokio::select! {
+                    m = mut_rx.recv(), if !shutting_down => match m {
+                        Some((touched, payload)) => sched.submit(touched, payload),
+                        None => shutting_down = true,
+                    },
+                    d = done_rx.recv() => match d {
+                        Some(id) => sched.complete(id),
+                        None => break,
+                    },
+                }
+                for (id, (req, p1, p2, data)) in sched.drain_runnable() {
+                    let mut sst = st.clone();
+                    let reply_tx = reply_tx.clone();
+                    let done_tx = done_tx.clone();
+                    rt_handle.spawn(async move {
+                        let (reply, payload) = dispatch(&mut sst, &req, &p1, &p2, &data).await;
+                        let _ = reply_tx.send(encode_reply(&reply, &payload));
+                        let _ = done_tx.send(id);
+                    });
+                }
+            }
+        });
+    }
+
+    // Big enough for a header + two paths + a full WRITE payload.
+    let mut rbuf = vec![0u8; HDR_LEN + 2 * PATH_MAX + MAX_WRITE];
+
+    loop {
+        let n = match dev.read(&mut rbuf) {
+            Ok(0) => {
+                log::warn!("device EOF; exiting");
+                break;
+            }
+            Ok(n) if n >= HDR_LEN => n,
+            Ok(n) => {
+                log::error!("short device read ({n} bytes); skipping");
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("reading from device"),
+        };
+
+        // SAFETY: the kernel writes exactly a swvfs_req header with this layout.
+        let req: SwvfsReq = unsafe { std::ptr::read_unaligned(rbuf.as_ptr() as *const SwvfsReq) };
+
+        let (p1, p2, dl) = (req.plen1 as usize, req.plen2 as usize, req.dlen as usize);
+        if n < HDR_LEN + p1 + p2 + dl {
+            log::error!("short payload (n={n}, need {})", HDR_LEN + p1 + p2 + dl);
+            continue;
+        }
+        let (path1, path2) = match request_paths(
+            &req,
+            &rbuf[HDR_LEN..HDR_LEN + p1],
+            &rbuf[HDR_LEN + p1..HDR_LEN + p1 + p2],
+        ) {
+            Ok(paths) => paths,
+            Err(errno) => {
+                let _ = reply_tx.send(encode_reply(&SwvfsReply::err(req.tag, -errno), &[]));
+                continue;
+            }
+        };
+        let data = rbuf[HDR_LEN + p1 + p2..HDR_LEN + p1 + p2 + dl].to_vec();
+
+        log::debug!("op={} path={}", req.op, path1);
+
+        if is_read_only(req.op) {
+            // Concurrent: clone the (cheap) state and handle on the runtime so
+            // multiple reads/lookups overlap their network round-trips.
+            let mut st = st.clone();
+            let tx = reply_tx.clone();
+            rt.spawn(async move {
+                let (reply, payload) = dispatch(&mut st, &req, &path1, &path2, &data).await;
+                let _ = tx.send(encode_reply(&reply, &payload));
+            });
+        } else {
+            // Mutations + READDIR: hand to the scheduler, which orders conflicting
+            // ones and runs the rest concurrently. If the scheduler is gone the
+            // daemon is tearing down, so dropping the request is fine.
+            let touched = touched_paths(req.op, &path1, &path2);
+            let _ = mut_tx.send((touched, (req, path1, path2, data)));
+        }
+    }
+    drop(reply_tx);
+    drop(mut_tx); // let the scheduler task drain and exit
+    let _ = writer.join();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+type Ring = io_uring::IoUring<io_uring::squeue::Entry128, io_uring::cqueue::Entry>;
+
+/// Build a uring_cmd SQE carrying a swvfs_uring_cmd in its inline cmd[] area,
+/// tagged with the slot index as user_data.
+#[cfg(target_os = "linux")]
+fn build_cmd(
+    dev_fd: std::os::fd::RawFd,
+    op: u32,
+    slot: usize,
+    addr: usize,
+    buf_len: usize,
+    reply_len: usize,
+) -> io_uring::squeue::Entry128 {
+    let c = SwvfsUringCmd {
+        buf_addr: addr as u64,
+        buf_len: buf_len as u32,
+        slot: slot as u32,
+        reply_len: reply_len as u32,
+        _pad: 0,
+    };
+    let mut cmd = [0u8; 80];
+    let cb = proto::as_bytes(&c);
+    cmd[..cb.len()].copy_from_slice(cb);
+    io_uring::opcode::UringCmd80::new(io_uring::types::Fd(dev_fd), op)
+        .cmd(cmd)
+        .build()
+        .user_data(slot as u64)
+}
+
+/// Push an SQE, submitting to drain the queue if it is momentarily full.
+#[cfg(target_os = "linux")]
+fn push_sqe(ring: &mut Ring, sqe: &io_uring::squeue::Entry128) {
+    loop {
+        // SAFETY: sqe is a complete, owned entry; the buffers it points at
+        // outlive the in-flight command (owned by the ring driver for the run).
+        if unsafe { ring.submission().push(sqe) }.is_ok() {
+            return;
+        }
+        let _ = ring.submit();
+    }
+}
+
+/// Read a delivered slot's op code and path(s) without consuming it, so the
+/// scheduler can compute conflicts before a handler runs. SAFETY: as for
+/// `serve_slot`, the caller owns [addr, addr+req_len) until the slot's COMMIT.
+#[cfg(target_os = "linux")]
+unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, String, String) {
+    if req_len < HDR_LEN {
+        return (0, String::new(), String::new());
+    }
+    let inbuf = std::slice::from_raw_parts(addr as *const u8, req_len);
+    let req: SwvfsReq = std::ptr::read_unaligned(inbuf.as_ptr() as *const SwvfsReq);
+    let (p1, p2) = (req.plen1 as usize, req.plen2 as usize);
+    // checked_add so a corrupt header can't overflow the bound check (and then
+    // out-of-bounds-slice) on a 32-bit usize.
+    let end = HDR_LEN.checked_add(p1).and_then(|s| s.checked_add(p2));
+    if end.is_none_or(|need| req_len < need) {
+        return (req.op, String::new(), String::new());
+    }
+    let path1 = String::from_utf8_lossy(&inbuf[HDR_LEN..HDR_LEN + p1]).into_owned();
+    let path2 = String::from_utf8_lossy(&inbuf[HDR_LEN + p1..HDR_LEN + p1 + p2]).into_owned();
+    (req.op, path1, path2)
+}
+
+/// Decode the request in slot buffer [addr, addr+req_len), dispatch it, and write
+/// the reply (header + payload) back into the same buffer; returns the reply
+/// length. SAFETY: the caller guarantees exclusive access to [addr, addr+cap) for
+/// the duration (the kernel owns it only while a FETCH/COMMIT for the slot is
+/// in flight, which is not the case between its delivery CQE and our COMMIT).
+#[cfg(target_os = "linux")]
+async unsafe fn serve_slot(st: &mut State, addr: usize, cap: usize, req_len: usize) -> usize {
+    if req_len < HDR_LEN {
+        return write_reply(addr, cap, &SwvfsReply::err(0, -libc::EIO), &[]);
+    }
+    let inbuf = std::slice::from_raw_parts(addr as *const u8, req_len);
+    let req: SwvfsReq = std::ptr::read_unaligned(inbuf.as_ptr() as *const SwvfsReq);
+    let (p1, p2, dl) = (req.plen1 as usize, req.plen2 as usize, req.dlen as usize);
+    if req_len < HDR_LEN + p1 + p2 + dl {
+        return write_reply(addr, cap, &SwvfsReply::err(req.tag, -libc::EIO), &[]);
+    }
+    let (path1, path2) = match request_paths(
+        &req,
+        &inbuf[HDR_LEN..HDR_LEN + p1],
+        &inbuf[HDR_LEN + p1..HDR_LEN + p1 + p2],
+    ) {
+        Ok(paths) => paths,
+        Err(errno) => return write_reply(addr, cap, &SwvfsReply::err(req.tag, -errno), &[]),
+    };
+    let data = inbuf[HDR_LEN + p1 + p2..HDR_LEN + p1 + p2 + dl].to_vec();
+    // We no longer read inbuf; safe to overwrite the slot with the reply below.
+    let (reply, payload) = dispatch(st, &req, &path1, &path2, &data).await;
+    write_reply(addr, cap, &reply, &payload)
+}
+
+/// Write a reply header + payload directly into the slot buffer; returns bytes
+/// written. SAFETY: caller owns [addr, addr+cap); RING_BUF is sized to hold any
+/// reply, so the clamp is purely defensive.
+#[cfg(target_os = "linux")]
+unsafe fn write_reply(addr: usize, cap: usize, reply: &SwvfsReply, payload: &[u8]) -> usize {
+    let hdr = proto::as_bytes(reply);
+    let outbuf = std::slice::from_raw_parts_mut(addr as *mut u8, cap);
+    let total = hdr.len() + payload.len();
+    if total > cap {
+        let n = cap.min(hdr.len());
+        outbuf[..n].copy_from_slice(&hdr[..n]);
+        return n;
+    }
+    outbuf[..hdr.len()].copy_from_slice(hdr);
+    outbuf[hdr.len()..total].copy_from_slice(payload);
+    total
+}
+
+/// The io_uring_cmd transport: a single-owner ring driver. It arms a FETCH per
+/// slot, routes each delivered request (read-only -> spawned; mutation/READDIR ->
+/// the conflict-gated scheduler, which runs non-conflicting ops concurrently and
+/// keeps conflicting ones in arrival order), and on each handler completion
+/// submits COMMIT_AND_FETCH to re-arm the slot. Slot buffers are owned here for
+/// the whole run (stable addresses); the kernel copies requests into / replies
+/// out of them.
+#[cfg(target_os = "linux")]
+async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: State) -> Result<()> {
+    use io_uring::IoUring;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+
+    let qd = RING_QD;
+    let buf_len = RING_BUF;
+
+    let mut bufs: Vec<Box<[u8]>> = (0..qd)
+        .map(|_| vec![0u8; buf_len].into_boxed_slice())
+        .collect();
+    let addrs: Vec<usize> = bufs.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+
+    let mut ring: Ring = IoUring::builder()
+        .build((qd * 2) as u32)
+        .context("building io_uring")?;
+
+    // Wake the driver when CQEs are posted, without a busy loop.
+    let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if efd < 0 {
+        return Err(std::io::Error::last_os_error()).context("eventfd");
+    }
+    let efd = unsafe { OwnedFd::from_raw_fd(efd) };
+    let efd_raw = efd.as_raw_fd();
+    ring.submitter()
+        .register_eventfd(efd_raw)
+        .context("register_eventfd")?;
+    let async_efd = AsyncFd::new(efd).context("AsyncFd")?;
+
+    // Replies flow back from handlers as (slot, reply_len); only this driver
+    // submits to the ring.
+    let (compl_tx, mut compl_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, usize)>();
+    // Mutations + READDIR go to the conflict-gated scheduler: non-conflicting ops
+    // run concurrently, while same-path and parent/child ops keep arrival order
+    // (so the single-slot readdir cache and per-path write buffer stay correct and
+    // a directory is created before its children). Handlers signal completion on
+    // `done_tx` so the driver releases any ops that were waiting behind them.
+    let (mut_tx, mut mut_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, usize, usize)>();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    {
+        let st = st.clone();
+        let ctx = compl_tx.clone();
+        let spawn = rt.clone();
+        rt.spawn(async move {
+            let mut sched: MutationScheduler<(u32, usize, usize)> =
+                MutationScheduler::new(MUTATION_CONCURRENCY);
+            // On shutdown keep draining so a queued FLUSH/RELEASE still reaches the
+            // filer; stop accepting new work, then exit once everything has run.
+            let mut shutting_down = false;
+            loop {
+                if shutting_down && sched.is_idle() {
+                    break;
+                }
+                tokio::select! {
+                    m = mut_rx.recv(), if !shutting_down => match m {
+                        // SAFETY: we own the slot at `addr` until its COMMIT, which
+                        // only happens after the handler we'll spawn replies.
+                        Some((slot, addr, req_len)) => {
+                            let (op, p1, p2) = unsafe { read_req_paths(addr, req_len) };
+                            sched.submit(touched_paths(op, &p1, &p2), (slot, addr, req_len));
+                        }
+                        None => shutting_down = true,
+                    },
+                    d = done_rx.recv() => match d {
+                        Some(id) => sched.complete(id),
+                        None => break,
+                    },
+                }
+                for (id, (slot, addr, req_len)) in sched.drain_runnable() {
+                    let mut sst = st.clone();
+                    let ctx = ctx.clone();
+                    let done_tx = done_tx.clone();
+                    spawn.spawn(async move {
+                        let n = unsafe { serve_slot(&mut sst, addr, buf_len, req_len).await };
+                        let _ = ctx.send((slot, n));
+                        let _ = done_tx.send(id);
+                    });
+                }
+            }
+        });
+    }
+
+    for (slot, &addr) in addrs.iter().enumerate() {
+        push_sqe(
+            &mut ring,
+            &build_cmd(dev_fd, URING_FETCH, slot, addr, buf_len, 0),
+        );
+    }
+    ring.submit().context("initial submit")?;
+
+    let mut shutting_down = false;
+    loop {
+        ring.submit().context("submit")?;
+        if shutting_down {
+            break;
+        }
+        tokio::select! {
+            g = async_efd.readable() => {
+                let mut g = g.context("efd readable")?;
+                let mut cnt = [0u8; 8];
+                // Drain the eventfd counter (level -> edge).
+                let _ = unsafe { libc::read(efd_raw, cnt.as_mut_ptr().cast(), 8) };
+                g.clear_ready();
+            }
+            Some((slot, len)) = compl_rx.recv() => {
+                push_sqe(&mut ring, &build_cmd(dev_fd, URING_COMMIT_AND_FETCH, slot as usize, addrs[slot as usize], buf_len, len));
+                while let Ok((slot, len)) = compl_rx.try_recv() {
+                    push_sqe(&mut ring, &build_cmd(dev_fd, URING_COMMIT_AND_FETCH, slot as usize, addrs[slot as usize], buf_len, len));
+                }
+                continue;
+            }
+        }
+
+        // Drain CQEs (collect first to drop the borrow before pushing SQEs).
+        let cqes: Vec<(u64, i32)> = {
+            let mut cq = ring.completion();
+            cq.sync();
+            cq.map(|c| (c.user_data(), c.result())).collect()
+        };
+        for (ud, res) in cqes {
+            let slot = ud as usize;
+            if res == -libc::ENODEV {
+                log::warn!("ring: channel shutting down");
+                shutting_down = true;
+                continue;
+            }
+            if res < 0 {
+                log::error!("ring: fetch on slot {slot} failed ({res}); re-arming");
+                push_sqe(
+                    &mut ring,
+                    &build_cmd(dev_fd, URING_FETCH, slot, addrs[slot], buf_len, 0),
+                );
+                continue;
+            }
+            let req_len = res as usize;
+            let addr = addrs[slot];
+            // Route by op (the u32 at offset 40 in swvfs_req) without disturbing
+            // the buffer the handler is about to consume.
+            let op = unsafe { std::ptr::read_unaligned((addr + 40) as *const u32) };
+            if is_read_only(op) {
+                let mut sst = st.clone();
+                let ctx = compl_tx.clone();
+                rt.spawn(async move {
+                    let n = unsafe { serve_slot(&mut sst, addr, buf_len, req_len).await };
+                    let _ = ctx.send((slot as u32, n));
+                });
+            } else {
+                let _ = mut_tx.send((slot as u32, addr, req_len));
+            }
+        }
+        while let Ok((slot, len)) = compl_rx.try_recv() {
+            push_sqe(
+                &mut ring,
+                &build_cmd(
+                    dev_fd,
+                    URING_COMMIT_AND_FETCH,
+                    slot as usize,
+                    addrs[slot as usize],
+                    buf_len,
+                    len,
+                ),
+            );
+        }
+    }
+
+    // Shutdown == the channel is gone (process is exiting). Leak the ring and the
+    // slot buffers rather than racing in-flight handlers that may still be writing
+    // into a slot; the process exit closes the fd (kernel cancels parked cmds) and
+    // reclaims the memory.
+    std::mem::forget(async_efd);
+    std::mem::forget(ring);
+    std::mem::forget(bufs);
+    Ok(())
+}
+
+#[cfg(test)]
+mod sched_tests {
+    use super::*;
+
+    fn req_for(op: u32, valid: u32, mode: u32) -> SwvfsReq {
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        req.op = op;
+        req.valid = valid;
+        req.mode = mode;
+        req
+    }
+
+    #[test]
+    fn invalid_utf8_names_are_refused_not_rewritten() {
+        let bad: &[u8] = b"/d/a\xff.txt";
+        let good: &[u8] = b"/d/b.txt";
+        let bad_xattr: &[u8] = b"user.\xfe";
+        for op in [OP_CREATE, OP_MKDIR, OP_MKNOD, OP_SYMLINK] {
+            assert_eq!(
+                request_paths(&req_for(op, 0, 0), bad, b""),
+                Err(libc::EILSEQ),
+                "op {op}"
+            );
+        }
+        for op in [
+            OP_LOOKUP, OP_GETATTR, OP_UNLINK, OP_RMDIR, OP_RENAME, OP_LINK,
+        ] {
+            assert_eq!(
+                request_paths(&req_for(op, 0, 0), bad, good),
+                Err(libc::ENOENT),
+                "op {op}"
+            );
+        }
+        for op in [OP_RENAME, OP_LINK, OP_SYMLINK, OP_SETXATTR] {
+            assert_eq!(
+                request_paths(&req_for(op, 0, 0), good, bad),
+                Err(libc::EILSEQ),
+                "op {op}"
+            );
+        }
+        let create = libc::XATTR_CREATE as u32;
+        let replace = libc::XATTR_REPLACE as u32;
+        assert_eq!(
+            request_paths(&req_for(OP_SETXATTR, 0, create), good, bad_xattr),
+            Err(libc::EILSEQ)
+        );
+        for (op, valid, mode) in [
+            (OP_GETXATTR, 0, 0),
+            (OP_SETXATTR, XATTR_REMOVE, 0),
+            (OP_SETXATTR, 0, replace),
+        ] {
+            assert_eq!(
+                request_paths(&req_for(op, valid, mode), good, bad_xattr),
+                Err(libc::ENODATA),
+                "op {op} valid {valid} mode {mode}"
+            );
+        }
+        assert_eq!(
+            request_paths(
+                &req_for(OP_RENAME, 0, 0),
+                good,
+                "/d/\u{e9}t\u{e9}".as_bytes()
+            ),
+            Ok(("/d/b.txt".to_string(), "/d/\u{e9}t\u{e9}".to_string()))
+        );
+    }
+
+    /// The error of an unknown commit (`error.context(CommitAmbiguous)`),
+    /// wrapped by later contexts on its way up, must poison the path; the chain
+    /// check alone never sees a marker attached as a context.
+    #[test]
+    fn commit_unknown_is_found_under_contexts() {
+        use anyhow::Context;
+        let fallback: anyhow::Result<()> =
+            Err(anyhow::anyhow!("commit outcome lost")).context(sw_client::CommitAmbiguous);
+        let sealed = fallback
+            .context("upload 38,03e1 to 10.0.2.3:19601")
+            .context("seal /d/k")
+            .unwrap_err();
+        assert!(is_commit_unknown_error(&sealed), "{sealed:#}");
+
+        let source = anyhow::Error::new(sw_client::CommitAmbiguous).context("seal /d/k");
+        assert!(is_commit_unknown_error(&source));
+
+        let refused: anyhow::Result<()> =
+            Err(anyhow::anyhow!("prepare rejected")).context(sw_client::NotWritten);
+        assert!(!is_commit_unknown_error(
+            &refused.context("seal").unwrap_err()
+        ));
+        assert!(!is_commit_unknown_error(&anyhow::anyhow!("HTTP 500")));
+    }
+
+    fn p(s: &str) -> Vec<String> {
+        vec![s.to_string()]
+    }
+
+    #[test]
+    fn ancestor_basics() {
+        assert!(is_ancestor_or_self("/a", "/a")); // self
+        assert!(is_ancestor_or_self("/a", "/a/b"));
+        assert!(is_ancestor_or_self("/a/b", "/a/b/c"));
+        assert!(!is_ancestor_or_self("/a/b", "/a/c")); // siblings
+        assert!(!is_ancestor_or_self("/a/b", "/a/bc")); // component boundary, not a prefix match
+        assert!(!is_ancestor_or_self("/a/b", "/a")); // a child is not an ancestor of its parent
+        assert!(is_ancestor_or_self("/", "/a")); // root is an ancestor of everything
+        assert!(is_ancestor_or_self("/", "/a/b"));
+        assert!(!is_ancestor_or_self("/a", "/")); // ...but nothing is an ancestor of root
+    }
+
+    #[test]
+    fn read_entry_cache_generation_refuses_raced_store() {
+        let c = ReadEntryCache::default();
+        let (g0, hit) = c.snapshot_for("/f");
+        assert!(hit.is_none());
+        // An unraced store lands.
+        c.store_if(g0, "/f", Entry::default(), 1);
+        assert_eq!(c.snapshot_for("/f").1.map(|(_, ts)| ts), Some(1));
+        // A remote invalidation between snapshot and store refuses the store:
+        // the racer's entry may predate the change the invalidation announced.
+        let (g1, _) = c.snapshot_for("/f");
+        c.invalidate_all();
+        c.store_if(g1, "/f", Entry::default(), 2);
+        assert!(c.snapshot_for("/f").1.is_none());
+        // A local mutation of ANOTHER path keeps the slot but still refuses a
+        // raced store (the racer resolved before that mutation, too).
+        let (g2, _) = c.snapshot_for("/f");
+        c.store_if(g2, "/f", Entry::default(), 3);
+        let (g3, _) = c.snapshot_for("/f");
+        c.invalidate_path("/other");
+        assert_eq!(c.snapshot_for("/f").1.map(|(_, ts)| ts), Some(3));
+        c.store_if(g3, "/f", Entry::default(), 4);
+        assert_eq!(c.snapshot_for("/f").1.map(|(_, ts)| ts), Some(3));
+        // A mutation of the cached path drops the slot.
+        c.invalidate_path("/f");
+        assert!(c.snapshot_for("/f").1.is_none());
+    }
+
+    #[test]
+    fn ino_for_entry_identity() {
+        let entry = |is_directory, inode, hard_link_id: &[u8]| Entry {
+            is_directory,
+            hard_link_id: hard_link_id.to_vec(),
+            attributes: Some(FuseAttributes {
+                inode,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Directory: the path hash for a kernel module that looks for that.
+        assert_eq!(ino_of("/d", &entry(true, 123, &[]), false), ino_for("/d"));
+        assert_eq!(ino_of("/d", &entry(true, 123, &[]), true), 123);
+        assert_eq!(ino_of("/", &entry(true, 123, &[]), true), proto::ROOT_INO);
+
+        // A hard-linked file with a stored inode keeps it: gaining a hard link
+        // must not change identity.
+        assert_eq!(ino_for_entry("/d/f", &entry(false, 99, &[])), 99);
+        assert_eq!(ino_for_entry("/d/h", &entry(false, 99, &[1, 2, 3])), 99);
+
+        // Without a stored inode the names of a hard-linked file share one.
+        let link = entry(false, 0, &[1, 2, 3]);
+        assert_eq!(ino_for_entry("/d/h", &link), ino_for_entry("/e/i", &link));
+    }
+
+    #[test]
+    fn getattr_identity_rejects_type_change() {
+        use proto::{GETATTR_DIR, GETATTR_FILE};
+        let with_ino = |i| {
+            Some(FuseAttributes {
+                inode: i,
+                ..Default::default()
+            })
+        };
+        let dir = Entry {
+            is_directory: true,
+            attributes: with_ino(0xdead_beef),
+            ..Default::default()
+        };
+        let gen = u64::from(dir_gen(&dir));
+
+        // A directory handle matches its own generation...
+        assert!(getattr_identity_ok("/d", gen, GETATTR_DIR, &dir));
+        // ...and rejects a wrong generation.
+        assert!(!getattr_identity_ok("/d", gen ^ 1, GETATTR_DIR, &dir));
+
+        // The core P1: a FILE crafted with stored inode == the directory's
+        // generation must NOT satisfy the directory handle — the type check
+        // rejects it before the (colliding) identity comparison.
+        let evil = Entry {
+            attributes: with_ino(gen),
+            ..Default::default()
+        };
+        assert_eq!(
+            ino_for_entry("/d", &evil),
+            gen,
+            "precondition: inode collides with the gen"
+        );
+        assert!(!getattr_identity_ok("/d", gen, GETATTR_DIR, &evil));
+
+        // Symmetric: a directory can't satisfy a file handle whose inode folds
+        // to the same value; and a file handle matches its own inode.
+        let f = Entry {
+            attributes: with_ino(42_000_000_000),
+            ..Default::default()
+        };
+        assert!(getattr_identity_ok("/f", 42_000_000_000, GETATTR_FILE, &f));
+        assert!(!getattr_identity_ok("/d", gen, GETATTR_FILE, &dir));
+
+        // Untyped (older kernel, mode 0): falls back to entry-type inference.
+        assert!(getattr_identity_ok("/d", gen, 0, &dir));
+        assert!(getattr_identity_ok("/f", 42_000_000_000, 0, &f));
+        // Only generation 0 disables the directory check.
+        assert!(getattr_identity_ok("/d", 0, GETATTR_DIR, &dir));
+
+        // Generation 1 is a REAL generation (a dir whose stored inode folds to
+        // 1, e.g. a client-pinned inode of 1), not the "unstamped" sentinel — a
+        // recreated directory must NOT be waved through by the `<= 1` reserved
+        // range that applies to file inodes.
+        let gen1 = Entry {
+            is_directory: true,
+            attributes: with_ino(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            dir_gen(&gen1),
+            1,
+            "precondition: inode 1 folds to generation 1"
+        );
+        assert!(getattr_identity_ok("/d", 1, GETATTR_DIR, &gen1)); // same dir, matches
+        let recreated = Entry {
+            is_directory: true,
+            attributes: with_ino(2),
+            ..Default::default()
+        };
+        assert_ne!(dir_gen(&recreated), 1);
+        assert!(!getattr_identity_ok("/d", 1, GETATTR_DIR, &recreated)); // recreated, rejected
+    }
+
+    #[test]
+    fn readdir_sentinel_isolated() {
+        let rd = touched_paths(OP_READDIR, "/x", "");
+        assert!(!paths_conflict(&rd, &p("/x"))); // readdir does not order against a path
+        assert!(!paths_conflict(&rd, &p("/"))); // ...not even root
+        assert!(paths_conflict(&rd, &rd)); // but two readdirs serialize
+    }
+
+    #[test]
+    fn touched_for_rename_is_both_paths() {
+        let t = touched_paths(OP_RENAME, "/a", "/b");
+        assert_eq!(t, vec!["/a".to_string(), "/b".to_string()]);
+        assert!(paths_conflict(&t, &p("/a/x"))); // an op under the source serializes
+        assert!(paths_conflict(&t, &p("/b/y"))); // ...and under the destination
+        assert!(!paths_conflict(&t, &p("/c"))); // unrelated subtree runs concurrently
+    }
+
+    #[test]
+    fn siblings_run_concurrently() {
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(p("/d/a"), "a");
+        s.submit(p("/d/b"), "b");
+        assert_eq!(s.drain_runnable().len(), 2); // same dir, different files: parallel
+    }
+
+    #[test]
+    fn parent_before_child() {
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(p("/d"), "mkdir");
+        s.submit(p("/d/f"), "create");
+        let r = s.drain_runnable();
+        assert_eq!(r.iter().map(|(_, v)| *v).collect::<Vec<_>>(), vec!["mkdir"]);
+        let mkdir_id = r[0].0;
+        assert!(s.drain_runnable().is_empty()); // child blocked until parent completes
+        s.complete(mkdir_id);
+        assert_eq!(
+            s.drain_runnable()
+                .iter()
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>(),
+            vec!["create"]
+        );
+    }
+
+    #[test]
+    fn same_path_serializes_in_order() {
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(p("/f"), 1);
+        s.submit(p("/f"), 2);
+        let r = s.drain_runnable();
+        assert_eq!(r.iter().map(|(_, v)| *v).collect::<Vec<_>>(), vec![1]);
+        let id = r[0].0;
+        s.complete(id);
+        assert_eq!(
+            s.drain_runnable()
+                .iter()
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn independent_op_passes_a_blocked_one() {
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(p("/f"), "f1");
+        s.submit(p("/f"), "f2"); // blocked behind f1 (same path)
+        s.submit(p("/g"), "g"); // independent: must be allowed to overtake f2
+        let mut started: Vec<&str> = s.drain_runnable().into_iter().map(|(_, v)| v).collect();
+        started.sort_unstable();
+        assert_eq!(started, vec!["f1", "g"]);
+    }
+
+    #[test]
+    fn cap_limits_concurrency() {
+        let mut s = MutationScheduler::new(2);
+        s.submit(p("/a"), 1);
+        s.submit(p("/b"), 2);
+        s.submit(p("/c"), 3);
+        let r = s.drain_runnable();
+        assert_eq!(r.len(), 2); // capped at 2 in-flight
+        let id = r[0].0;
+        s.complete(id);
+        assert_eq!(s.drain_runnable().len(), 1); // freeing a slot releases the third
+    }
+
+    #[test]
+    fn idle_tracks_queue_and_inflight() {
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        assert!(s.is_idle());
+        s.submit(p("/a"), 1);
+        assert!(!s.is_idle()); // queued
+        let r = s.drain_runnable();
+        assert_eq!(r.len(), 1);
+        assert!(!s.is_idle()); // in flight
+        s.complete(r[0].0);
+        assert!(s.is_idle()); // fully drained
+    }
+
+    #[test]
+    fn drain_terminates_through_blocked_items() {
+        // A blocked op keeps the scheduler non-idle until its blocker completes,
+        // then becomes runnable — the property the shutdown drain relies on to run
+        // every queued mutation (e.g. a FLUSH behind a WRITE) before exiting.
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(p("/f"), 1);
+        s.submit(p("/f"), 2); // blocked behind #1
+        let first = s.drain_runnable();
+        assert_eq!(first.len(), 1);
+        assert!(!s.is_idle()); // #2 still waiting
+        s.complete(first[0].0);
+        let second = s.drain_runnable();
+        assert_eq!(second.len(), 1); // now released
+        s.complete(second[0].0);
+        assert!(s.is_idle());
+    }
+
+    #[test]
+    fn rekey_moves_the_entry_and_its_descendants_only() {
+        assert_eq!(rekey_renamed("/a/b", "/c/d", "/a/b"), Some("/c/d".into()));
+        assert_eq!(
+            rekey_renamed("/a/b", "/c/d", "/a/b/x/y"),
+            Some("/c/d/x/y".into())
+        );
+        // A sibling sharing the name as a string prefix stays put.
+        assert_eq!(rekey_renamed("/a/b", "/c/d", "/a/bc"), None);
+        assert_eq!(rekey_renamed("/a/b", "/c/d", "/other"), None);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../sw-client/tests/fake_filer/mod.rs"]
+mod fake_filer;
+
+#[cfg(test)]
+mod setattr_tests {
+    use super::fake_filer::{append, chunks, file, FakeFiler};
+    use super::*;
+
+    fn state(client: FilerClient) -> State {
+        let transport = Arc::new(sw_client::HttpTransport::new());
+        State {
+            indexer: index::Indexer::spawn(&tokio::runtime::Handle::current(), client.clone()),
+            client,
+            volumes: VolumeReader::with_transport_capped(transport.clone(), 0),
+            writer: Writer::with_transport(transport),
+            bufs: Default::default(),
+            chunk_size: 1024,
+            collection: String::new(),
+            replication: String::new(),
+            dir_buckets: String::new(),
+            readdir_cache: Default::default(),
+            read_entry: Default::default(),
+            fatal_writes: Default::default(),
+            dlm: false,
+            sid: 1,
+            signature: 1,
+            locks: Default::default(),
+            seal_notify: Default::default(),
+        }
+    }
+
+    /// SETATTR of `/f`, inode 9 with the chunk `1,a`, to which another client
+    /// does `interfere` between the lookup and the update.
+    async fn setattr(
+        valid: u32,
+        set: impl FnOnce(&mut SwvfsReq),
+        mut interfere: impl FnMut(&mut Entry) + Send + 'static,
+    ) -> (SwvfsReply, Entry) {
+        let mut raced = false;
+        let (filer, client) = FakeFiler::serve(file("f", 9, &["1,a"]), move |stored| {
+            if !std::mem::replace(&mut raced, true) {
+                interfere(stored.as_mut().unwrap());
+            }
+        })
+        .await;
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        req.valid = valid;
+        set(&mut req);
+        let (reply, _) = handle_setattr(&mut state(client), &req, "/f").await;
+        (reply, filer.entry().unwrap())
+    }
+
+    #[tokio::test]
+    async fn attributes_keep_what_another_client_wrote_meanwhile() {
+        for (valid, mode, uid, gid) in [
+            (SET_MODE, 0o600, 0, 0),
+            (SET_UID, 0o644, 5, 0),
+            (SET_GID, 0o644, 0, 6),
+        ] {
+            let set = |req: &mut SwvfsReq| (req.mode, req.uid, req.gid) = (0o600, 5, 6);
+            let (reply, stored) = setattr(valid, set, |e| append(e, "2,b")).await;
+            assert_eq!(reply.error, 0);
+            assert_eq!(reply.attr.size, 20);
+            assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10)]);
+            let a = stored.attributes.unwrap();
+            assert_eq!((a.file_mode, a.uid, a.gid), (mode, uid, gid));
+        }
+    }
+
+    /// The next flush of the file must not store times whose change failed.
+    #[tokio::test]
+    async fn the_buffer_takes_new_times_only_once_they_are_stored() {
+        for (contended, error, mtime) in [(false, 0, Some((7, 0))), (true, -libc::EAGAIN, None)] {
+            let entry = file("f", 9, &["1,a"]);
+            let (_filer, client) = FakeFiler::serve(entry.clone(), move |stored| {
+                if contended {
+                    append(stored.as_mut().unwrap(), "2,b");
+                }
+            })
+            .await;
+            let mut st = state(client);
+            let buf = WriteBuf::from_entry(9, &entry, st.chunk_size);
+            st.bufs.lock().unwrap().insert("/f".to_string(), buf);
+            let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+            (req.valid, req.mtime_sec) = (SET_MTIME, 7);
+            let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
+            assert_eq!(reply.error, error);
+            assert_eq!(st.bufs.lock().unwrap()["/f"].mtime, mtime);
+        }
+    }
+
+    /// As if the write came first: what it wrote before the new end stays, what
+    /// it wrote after goes, and chunks it replaced do not come back.
+    #[tokio::test]
+    async fn a_truncate_cuts_what_another_client_wrote_meanwhile() {
+        let (reply, stored) = setattr(SET_SIZE, |r| r.size = 15, |e| append(e, "2,b")).await;
+        assert_eq!((reply.error, reply.attr.size), (0, 15));
+        assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 5)]);
+        assert_eq!(stored.attributes.unwrap().file_size, 15);
+
+        let rewrite = |e: &mut Entry| *e = file("f", 9, &["3,c"]);
+        let (reply, stored) = setattr(SET_SIZE, |r| r.size = 4, rewrite).await;
+        assert_eq!((reply.error, reply.attr.size), (0, 4));
+        assert_eq!(chunks(&stored), [("3,c", 4)]);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_replaced_the_one_meant_is_not_changed() {
+        for expected_ino in [0, 9] {
+            let set = |req: &mut SwvfsReq| req.expected_ino = expected_ino;
+            let replacement = file("f", 10, &["3,c"]);
+            let replace = {
+                let replacement = replacement.clone();
+                move |e: &mut Entry| *e = replacement.clone()
+            };
+            let (reply, stored) = setattr(SET_SIZE, set, replace).await;
+            assert_eq!(reply.error, -libc::ESTALE);
+            assert_eq!(stored, replacement);
+        }
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "sw-kd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SeaweedFS kernel-module userspace daemon (serves /dev/seaweedvfs)"
+
+[lib]
+name = "sw_kd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sw-kd"
+path = "src/main.rs"
+
+[dependencies]
+sw-client = { path = "../sw-client" }
+# "fs" for tokio::fs::File: device-write invalidations off the runtime thread.
+tokio = { workspace = true, features = ["fs"] }
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+
+# The io_uring ring transport is Linux-only (the daemon only runs on Linux
+# anyway; this keeps the workspace building on macOS for dev).
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+# jemalloc: the default glibc allocator fragments under this daemon's sustained,
+# mixed-size read/protobuf allocation churn and ratchets RSS to the high-water
+# mark without returning it to the OS. jemalloc defragments and, with a purge
+# thread + short decay, releases freed pages back — keeping RSS near the live
+# working set. See docs/memory.md. The unprefixed feature lets `malloc_conf` in
+# main.rs configure it.
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
+
+[dev-dependencies]
+tonic.workspace = true

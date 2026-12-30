@@ -333,7 +333,7 @@ func TestSwapRefusedWritesUnderConcurrentFlushAndReads(t *testing.T) {
 				return
 			default:
 			}
-			up.EvictOneWritableChunk()
+			up.EvictOneWritableChunk(true)
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -622,7 +622,7 @@ func TestReadsSeeARefusedSwapChunkUntilItUploads(t *testing.T) {
 		t.Fatalf("write the swap file refuses = %d, %v; want 4, nil", n, err)
 	}
 	// Nothing has uploaded yet, and the index is sealed again.
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatal("no writable chunk to seal")
 	}
 	if got := readBack(up, 0, 8); string(got) != "datamore" {
@@ -800,7 +800,7 @@ func TestSwapRefusedSealForTheCeilingRechecksThePerFileBound(t *testing.T) {
 		t.Fatalf("%d memory chunks, want the ceiling of %d", got, ceiling)
 	}
 	// An upload holds the only slot.
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatal("no chunk to seal")
 	}
 	// A write at the ceiling seals one more chunk and waits for the slot.

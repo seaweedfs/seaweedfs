@@ -214,7 +214,6 @@ func (h *SCSIHandler) HandleCommand(ctx context.Context, cdb [16]byte, dataOut [
 		if r := h.aluaDataReject("sync"); r != nil {
 			return *r
 		}
-		log.Printf("iscsi: SCSI SYNCHRONIZE_CACHE handler entry opcode=0x%02x", cdb[0])
 		// Profiled like NVMe/TCP and ublk flushes (WriteProfile.DurabilityLatency.Frontend).
 		syncCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, "flush")
 		err := h.backend.Sync(syncCtx)
@@ -223,7 +222,6 @@ func (h *SCSIHandler) HandleCommand(ctx context.Context, cdb [16]byte, dataOut [
 			log.Printf("iscsi: SCSI SYNCHRONIZE_CACHE backend.Sync FAILED: %v", err)
 			return mapBackendError(ctx, err, "sync")
 		}
-		log.Printf("iscsi: SCSI SYNCHRONIZE_CACHE backend.Sync ok")
 		return SCSIResult{Status: StatusGood}
 	// Batch 10.5: 16-byte data variants (64-bit LBA).
 	case ScsiRead16:
@@ -298,11 +296,6 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 	// Extended WAL holds require concurrent per-command session handling.
 	ctx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Time{})
 	defer cancel()
-	// G5-5 instrumentation: log every SCSI WRITE arrival at the
-	// handler. If this line doesn't fire when the kernel initiator
-	// writes, the iSCSI session/login layer is rejecting the
-	// command before it reaches the SCSI handler.
-	log.Printf("iscsi: SCSI WRITE handler lba=%d transferLen=%d dataOut=%d", lba, transferLen, len(dataOut))
 	if transferLen == 0 {
 		return SCSIResult{Status: StatusGood}
 	}
@@ -337,7 +330,6 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 		log.Printf("iscsi: SCSI WRITE backend.Write FAILED lba=%d: %v", lba, err)
 		return mapBackendError(ctx, err, "write")
 	}
-	log.Printf("iscsi: SCSI WRITE backend.Write ok lba=%d", lba)
 	return SCSIResult{Status: StatusGood}
 }
 

@@ -27,6 +27,9 @@ const (
 	actionAttachRolePolicy         = "AttachRolePolicy"
 	actionDetachRolePolicy         = "DetachRolePolicy"
 	actionListAttachedRolePolicies = "ListAttachedRolePolicies"
+	actionListRolePolicies         = "ListRolePolicies"
+
+	actionListInstanceProfilesForRole = "ListInstanceProfilesForRole"
 )
 
 // isRoleAction reports whether an action belongs to the role family.
@@ -34,7 +37,7 @@ func isRoleAction(action string) bool {
 	switch action {
 	case actionCreateRole, actionGetRole, actionListRoles, actionDeleteRole,
 		actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy,
-		actionListAttachedRolePolicies:
+		actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole:
 		return true
 	default:
 		return false
@@ -78,6 +81,12 @@ func (e *EmbeddedIamApi) dispatchRoleAction(ctx context.Context, values url.Valu
 		return resp, err, true
 	case actionListAttachedRolePolicies:
 		resp, err := e.listAttachedRolePolicies(ctx, mgr, values)
+		return resp, err, true
+	case actionListRolePolicies:
+		resp, err := e.listRolePolicies(ctx, mgr, values)
+		return resp, err, true
+	case actionListInstanceProfilesForRole:
+		resp, err := e.listInstanceProfilesForRole(ctx, mgr, values)
 		return resp, err, true
 	}
 	return nil, nil, false
@@ -195,7 +204,7 @@ func toIAMRole(role *integration.RoleDefinition) iamlib.IAMRole {
 	if role.TrustPolicy != nil {
 		if doc, err := json.Marshal(role.TrustPolicy); err == nil {
 			// AWS returns the document URL-encoded.
-			out.AssumeRolePolicyDocument = url.PathEscape(string(doc))
+			out.AssumeRolePolicyDocument = url.PathEscape(iamlib.PolicyDocumentText(doc))
 		}
 	}
 	return out
@@ -416,4 +425,22 @@ func (e *EmbeddedIamApi) listAttachedRolePolicies(ctx context.Context, mgr *inte
 			&iamlib.IAMAttachedPolicy{PolicyName: name, PolicyArn: iamPolicyArn(name)})
 	}
 	return resp, nil
+}
+
+// listRolePolicies lists a role's inline policies. A role holds none here, but
+// tools that manage roles ask.
+func (e *EmbeddedIamApi) listRolePolicies(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.ListRolePoliciesResponse, *iamError) {
+	if _, iamErr := requireRole(ctx, mgr, values); iamErr != nil {
+		return nil, iamErr
+	}
+	return &iamlib.ListRolePoliciesResponse{}, nil
+}
+
+// listInstanceProfilesForRole lists the instance profiles that hold a role.
+// There are none, but tools ask before they delete a role.
+func (e *EmbeddedIamApi) listInstanceProfilesForRole(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.ListInstanceProfilesForRoleResponse, *iamError) {
+	if _, iamErr := requireRole(ctx, mgr, values); iamErr != nil {
+		return nil, iamErr
+	}
+	return &iamlib.ListInstanceProfilesForRoleResponse{}, nil
 }

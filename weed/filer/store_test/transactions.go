@@ -38,6 +38,7 @@ func testTransactionReadsItsOwnWrites(t *testing.T, store filer.FilerStore) {
 
 	txCtx, err := store.BeginTransaction(ctx)
 	require.NoError(t, err)
+	defer store.RollbackTransaction(txCtx) // closing the store may wait for it
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/a", 2)))
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/d", 2)))
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/g", 2)))
@@ -53,6 +54,7 @@ func testTransactionReadsItsOwnWrites(t *testing.T, store filer.FilerStore) {
 
 	txCtx, err = store.BeginTransaction(ctx)
 	require.NoError(t, err)
+	defer store.RollbackTransaction(txCtx)
 	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/dir/z", 3)))
 	require.NoError(t, store.DeleteFolderChildren(txCtx, "/buckets/x/dir"))
 	require.Empty(t, list(txCtx, "", 10))
@@ -69,6 +71,7 @@ func testCommitRefusedAfterAnotherWrite(t *testing.T, store filer.FilerStore) {
 	begin := func(paths ...util.FullPath) context.Context {
 		txCtx, err := store.BeginTransaction(ctx)
 		require.NoError(t, err)
+		t.Cleanup(func() { store.RollbackTransaction(txCtx) })
 		for _, p := range paths {
 			if _, err = store.FindEntry(txCtx, p); err != nil {
 				require.ErrorIs(t, err, filer_pb.ErrNotFound)

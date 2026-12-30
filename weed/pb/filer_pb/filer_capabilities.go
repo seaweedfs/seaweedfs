@@ -54,3 +54,9 @@ const CapabilityRenameByTarget = "rename-by-target"
 // rename of a directory again after its store refused it for a write to the
 // directory, or to one below it. An older filer omits it, and the rename fails.
 const CapabilityRenameRunsAgain = "rename-runs-again"
+
+// CapabilityInodeCondition is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it knows the IF_INODE,
+// IF_EXTENDED_EXISTS and IF_EXTENDED_NOT_EXISTS conditions. An older filer
+// omits it, and refuses every write that has one.
+const CapabilityInodeCondition = "inode-condition"

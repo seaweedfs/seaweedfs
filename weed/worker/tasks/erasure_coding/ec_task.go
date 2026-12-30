@@ -236,7 +236,7 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 	// Step 3: Generate EC shards locally
 	t.ReportProgressWithStage(40.0, "Generating EC shards locally")
 	t.GetLogger().Info("Generating EC shards locally")
-	shardFiles, err := t.generateEcShardsLocally(localFiles, taskWorkDir)
+	shardFiles, err := t.generateEcShardsLocally(ctx, localFiles, taskWorkDir)
 	if err != nil {
 		t.rollbackReadonly(ctx)
 		return fmt.Errorf("failed to generate EC shards: %w", err)
@@ -654,8 +654,9 @@ func (t *ErasureCodingTask) copyFileFromSource(ctx context.Context, ext, localPa
 		})
 }
 
-// generateEcShardsLocally generates EC shards from local volume files
-func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string, workDir string) (map[string]string, error) {
+// generateEcShardsLocally generates EC shards from local volume files. The
+// encoding of the shards stops once ctx is done.
+func (t *ErasureCodingTask) generateEcShardsLocally(ctx context.Context, localFiles map[string]string, workDir string) (map[string]string, error) {
 	datFile := localFiles["dat"]
 	idxFile := localFiles["idx"]
 
@@ -683,7 +684,7 @@ func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string
 
 	// Generate EC shard files (.ec00 ~ .ec13)
 	ecCtx := erasure_coding.BackgroundECContext()
-	ecBitrot, err := erasure_coding.WriteEcFiles(baseName, ecCtx)
+	ecBitrot, err := erasure_coding.WriteEcFilesContext(ctx, baseName, ecCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate EC shard files: %w", err)
 	}

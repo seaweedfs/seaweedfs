@@ -949,7 +949,7 @@ async fn run(
                     })
                     .await
             } else {
-                let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
+                let incoming = grpc_incoming(grpc_listener);
                 info!("gRPC server listening on {}", grpc_local_addr);
                 build_grpc_server_builder()
                     .layer(GrpcRequestIdLayer)
@@ -1176,8 +1176,88 @@ async fn run_metrics_push_loop(
     }
 }
 
+/// Accepts the next connection. A failed accept is tried again after a pause,
+/// 5 ms at first and doubled up to a second, as net/http and grpc-go do. Out of
+/// file descriptors it fails at once every time: without the pause the loop
+/// would take a whole CPU core and fill the disk with its log lines. A peer that
+/// gave up while it waited in the queue says nothing about the next one.
+async fn accept_next<T, F>(server: &str, mut accept: impl FnMut() -> F) -> T
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut pause = std::time::Duration::ZERO;
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => {
+                pause = (pause * 2).clamp(
+                    std::time::Duration::from_millis(5),
+                    std::time::Duration::from_secs(1),
+                );
+                tracing::warn!("{} accept error: {}; retrying in {:?}", server, e, pause);
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
+
+/// The connections to a gRPC server without TLS.
+fn grpc_incoming(
+    listener: tokio::net::TcpListener,
+) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
+    futures::stream::unfold(listener, |listener| async move {
+        let (tcp_stream, _) = accept_next("gRPC", || listener.accept()).await;
+        set_grpc_ack_timeout(&tcp_stream);
+        Some((Ok(tcp_stream), listener))
+    })
+}
+
 /// grpc-go's default ConnectionTimeout, which bounds a Go server's handshake.
 const GRPC_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Has the kernel end the connection once what was sent stays unacknowledged for
+/// GRPC_KEEPALIVE_TIMEOUT, as the Go listeners do. The probes of an idle one are
+/// repeated every second, so that a single lost packet does not end it.
+#[cfg(target_os = "linux")]
+fn set_grpc_ack_timeout(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let ack_timeout = GRPC_KEEPALIVE_TIMEOUT.as_millis() as libc::c_int;
+    let options: [(libc::c_int, libc::c_int, libc::c_int); 5] = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9),
+        (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ack_timeout),
+    ];
+    for (level, name, value) in options {
+        // SAFETY: the stream owns the descriptor, and value outlives the call.
+        let ret = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            let e = std::io::Error::last_os_error();
+            tracing::debug!(
+                "set the acknowledgement timeout of a gRPC connection: {}",
+                e
+            );
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_grpc_ack_timeout(_stream: &tokio::net::TcpStream) {}
 
 /// Each handshake runs on its own task, so a peer that connects and stays
 /// silent holds up no other connection, as with a Go gRPC server.
@@ -1190,31 +1270,12 @@ fn grpc_tls_incoming(
 > {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
-        let mut retry_delay = std::time::Duration::ZERO;
         loop {
-            let accepted = tokio::select! {
+            let (tcp_stream, remote_addr) = tokio::select! {
                 _ = tx.closed() => return,
-                accepted = listener.accept() => accepted,
+                accepted = accept_next("gRPC", || listener.accept()) => accepted,
             };
-            let (tcp_stream, remote_addr) = match accepted {
-                Ok(accepted) => {
-                    retry_delay = std::time::Duration::ZERO;
-                    accepted
-                }
-                Err(e) => {
-                    // Back off and retry like grpc-go, so running out of file
-                    // descriptors does not close the gRPC port for good.
-                    retry_delay = (retry_delay * 2).clamp(
-                        std::time::Duration::from_millis(5),
-                        std::time::Duration::from_secs(1),
-                    );
-                    tracing::warn!("gRPC accept error: {}; retrying in {:?}", e, retry_delay);
-                    tokio::select! {
-                        _ = tx.closed() => return,
-                        _ = tokio::time::sleep(retry_delay) => continue,
-                    }
-                }
-            };
+            set_grpc_ack_timeout(&tcp_stream);
             let tls_acceptor = tls_acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -1261,23 +1322,16 @@ async fn serve_http<F>(
                 info!("HTTP server shutting down");
                 break;
             }
-            result = tcp_listener.accept() => {
-                match result {
-                    Ok((tcp_stream, remote_addr)) => {
-                        let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
-                        let hyper_svc = TowerToHyperService::new(tower_svc);
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(apply_idle_timeout(tcp_stream, idle_timeout));
-                            let builder = HttpBuilder::new(TokioExecutor::new());
-                            if let Err(e) = builder.serve_connection(io, hyper_svc).await {
-                                tracing::debug!("HTTP connection error: {}", e);
-                            }
-                        });
+            (tcp_stream, remote_addr) = accept_next("HTTP", || tcp_listener.accept()) => {
+                let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
+                let hyper_svc = TowerToHyperService::new(tower_svc);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(apply_idle_timeout(tcp_stream, idle_timeout));
+                    let builder = HttpBuilder::new(TokioExecutor::new());
+                    if let Err(e) = builder.serve_connection(io, hyper_svc).await {
+                        tracing::debug!("HTTP connection error: {}", e);
                     }
-                    Err(e) => {
-                        error!("Failed to accept TCP connection: {}", e);
-                    }
-                }
+                });
             }
         }
     }
@@ -1307,31 +1361,24 @@ async fn serve_https<F>(
                 info!("HTTPS server shutting down");
                 break;
             }
-            result = tcp_listener.accept() => {
-                match result {
-                    Ok((tcp_stream, remote_addr)) => {
-                        let tls_acceptor = tls_acceptor.clone();
-                        let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
-                        let hyper_svc = TowerToHyperService::new(tower_svc);
-                        tokio::spawn(async move {
-                            match tls_acceptor.accept(tcp_stream).await {
-                                Ok(tls_stream) => {
-                                    let io = TokioIo::new(apply_idle_timeout(tls_stream, idle_timeout));
-                                    let builder = HttpBuilder::new(TokioExecutor::new());
-                                    if let Err(e) = builder.serve_connection(io, hyper_svc).await {
-                                        tracing::debug!("HTTPS connection error: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::debug!("TLS handshake failed: {}", e);
-                                }
+            (tcp_stream, remote_addr) = accept_next("HTTPS", || tcp_listener.accept()) => {
+                let tls_acceptor = tls_acceptor.clone();
+                let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
+                let hyper_svc = TowerToHyperService::new(tower_svc);
+                tokio::spawn(async move {
+                    match tls_acceptor.accept(tcp_stream).await {
+                        Ok(tls_stream) => {
+                            let io = TokioIo::new(apply_idle_timeout(tls_stream, idle_timeout));
+                            let builder = HttpBuilder::new(TokioExecutor::new());
+                            if let Err(e) = builder.serve_connection(io, hyper_svc).await {
+                                tracing::debug!("HTTPS connection error: {}", e);
                             }
-                        });
+                        }
+                        Err(e) => {
+                            tracing::debug!("TLS handshake failed: {}", e);
+                        }
                     }
-                    Err(e) => {
-                        error!("Failed to accept TCP connection: {}", e);
-                    }
-                }
+                });
             }
         }
     }
@@ -1401,6 +1448,62 @@ mod tests {
             .await
             .expect("Watch still open after end_grpc_health_watches");
         assert!(matches!(ended, Ok(None)), "{:?}", ended);
+    }
+
+    /// Out of file descriptors, every accept fails at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_is_tried_again_after_a_pause() {
+        const EMFILE: i32 = 24;
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let accepted = super::accept_next("test", || {
+            calls += 1;
+            std::future::ready(if calls <= 10 {
+                Err(std::io::Error::from_raw_os_error(EMFILE))
+            } else {
+                Ok("connection")
+            })
+        })
+        .await;
+        assert_eq!((accepted, calls), ("connection", 11));
+        // 5 ms doubled seven times, then a second twice
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_millis(5 * 255 + 2 * 1000)
+        );
+    }
+
+    /// A peer that gave up in the queue holds up no other.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_connection_costs_no_pause() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        super::accept_next("test", || {
+            calls += 1;
+            std::future::ready(match calls {
+                1 => Err(std::io::ErrorKind::ConnectionAborted.into()),
+                2 => Err(std::io::ErrorKind::ConnectionReset.into()),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert_eq!(calls, 3);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// The stream goes on after each connection.
+    #[tokio::test]
+    async fn grpc_incoming_yields_every_connection() {
+        use tokio_stream::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = std::pin::pin!(super::grpc_incoming(listener));
+        for _ in 0..3 {
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let served = incoming.next().await.unwrap().unwrap();
+            assert_eq!(served.peer_addr().unwrap(), client.local_addr().unwrap());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1489,6 +1592,41 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_grpc_ack_timeout(stream: &tokio::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        for (name, want) in [
+            (libc::TCP_USER_TIMEOUT, 20_000),
+            (libc::TCP_KEEPIDLE, 15),
+            (libc::TCP_KEEPINTVL, 1),
+        ] {
+            let mut got: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&got) as libc::socklen_t;
+            // SAFETY: got and len are valid for the call, and len is got's size.
+            let ret = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    name,
+                    std::ptr::from_mut(&mut got).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!((ret, got), (0, want), "TCP option {}", name);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_grpc_incoming_sets_the_ack_timeout() {
+        use tokio_stream::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = std::pin::pin!(super::grpc_incoming(listener));
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_grpc_ack_timeout(&incoming.next().await.unwrap().unwrap());
+    }
+
     #[tokio::test]
     async fn test_grpc_tls_incoming_serves_past_a_silent_peer() {
         use tokio_stream::StreamExt;
@@ -1525,10 +1663,13 @@ mod tests {
                 .await
         });
         let served = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.next()).await;
-        assert!(
-            matches!(served, Ok(Some(Ok(_)))),
-            "the handshake waited behind a silent peer"
-        );
+        let Ok(Some(Ok(served))) = served else {
+            panic!("the handshake waited behind a silent peer");
+        };
+        #[cfg(target_os = "linux")]
+        assert_grpc_ack_timeout(served.get_ref().0);
+        #[cfg(not(target_os = "linux"))]
+        drop(served);
         client.await.unwrap().unwrap();
     }
 

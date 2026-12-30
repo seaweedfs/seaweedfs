@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -420,11 +421,12 @@ func TestLevelDbNeedleMapFailedAppendNotCounted(t *testing.T) {
 	}
 	indexFile.Close()
 
-	if err := m.Put(types.Uint64ToNeedleId(2), types.ToOffset(2048), types.Size(100)); err == nil {
-		t.Fatalf("put on a closed .idx succeeded")
+	// The caller has to see the cause: a read-only filesystem stops the writes.
+	if err := m.Put(types.Uint64ToNeedleId(2), types.ToOffset(2048), types.Size(100)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("put on a closed .idx: %v", err)
 	}
-	if err := m.Delete(types.Uint64ToNeedleId(1), types.ToOffset(4096)); err == nil {
-		t.Fatalf("delete on a closed .idx succeeded")
+	if err := m.Delete(types.Uint64ToNeedleId(1), types.ToOffset(4096)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("delete on a closed .idx: %v", err)
 	}
 	if m.FileCount() != 1 || m.DeletedCount() != 0 {
 		t.Fatalf("files=%d deleted=%d after failed appends, want 1 and 0", m.FileCount(), m.DeletedCount())

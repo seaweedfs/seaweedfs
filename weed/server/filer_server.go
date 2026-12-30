@@ -483,6 +483,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	go fs.startBuckets(fs.masterCtx)
 	go fs.repeatBucketEvents(fs.masterCtx)
 	go fs.keepBucketLoads(fs.masterCtx)
+	go fs.watchStore(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 	go fs.filer.LoopCheckClock(fs.masterCtx)
 

@@ -2,6 +2,7 @@ package erasure_coding
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"os"
@@ -48,7 +49,7 @@ func TestEcConsistency_WritesBetweenEncodeAndEcx(t *testing.T) {
 	})
 
 	// Phase 2: EC encode — generates .ec00-.ec13 from current .dat
-	_, err = generateEcFiles(baseFileName, int(smallBlockSize), largeBlockSize, smallBlockSize, ctx)
+	_, err = generateEcFiles(context.Background(), baseFileName, int(smallBlockSize), largeBlockSize, smallBlockSize, ctx)
 	require.NoError(t, err, "EC encoding")
 
 	// Phase 3: SIMULATE a write between EC encoding and .ecx generation
@@ -145,7 +146,7 @@ func TestEcConsistency_ExactLargeRowEncoding(t *testing.T) {
 	require.NoError(t, err)
 
 	// EC encode
-	_, err = generateEcFiles(baseFileName, int(smallBlockSize), largeBlockSize, smallBlockSize, ctx)
+	_, err = generateEcFiles(context.Background(), baseFileName, int(smallBlockSize), largeBlockSize, smallBlockSize, ctx)
 	require.NoError(t, err)
 
 	// Check shard sizes — each shard should be exactly largeBlockSize
