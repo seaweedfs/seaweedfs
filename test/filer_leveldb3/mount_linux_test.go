@@ -109,6 +109,9 @@ func withoutDelegations(t *testing.T) {
 	const leases = "/proc/sys/fs/leases-enable"
 	was, err := os.ReadFile(leases)
 	require.NoError(t, err)
+	if string(bytes.TrimSpace(was)) == "0" {
+		return
+	}
 	require.NoError(t, os.WriteFile(leases, []byte("0"), 0o644))
 	t.Cleanup(func() { _ = os.WriteFile(leases, was, 0o644) })
 }
