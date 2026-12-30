@@ -375,6 +375,44 @@ func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
 	}
 }
 
+// Directories stored before entries had a number all have the number 0.
+func TestLaterDirectoryWithoutANumberIsNotTheRemovedOne(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	old, later := removedDirEntryOf(5), removedDirEntryOf(9)
+	old.Attributes.Inode, later.Attributes.Inode = 0, 0
+	r.srv.mu.Lock()
+	r.srv.records["sub"] = old
+	r.srv.mu.Unlock()
+	r.lookup("sub")
+	r.open()
+	r.removeOnFiler()
+	r.tell(&filer_pb.EventNotification{OldEntry: old, DeleteChunks: true})
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
+		t.Errorf("stat of the removed directory: %v, %d links", code, attr.Nlink)
+	}
+	r.srv.mu.Lock()
+	r.srv.records["sub"] = later
+	r.srv.mu.Unlock()
+	r.lookup("sub")
+	if entry := r.wfs.removedDirAt(r.sub, "/sub"); entry != nil {
+		t.Errorf("the later directory counts as the removed one: %v", entry)
+	}
+}
+
+// A file can have taken the name before the event of the removal comes.
+func TestFileAtTheNameOfARemovedDirectoryIsNotRemembered(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.wfs.Forget(r.sub, 1)
+	r.srv.mu.Lock()
+	r.srv.records["sub"] = &filer_pb.Entry{Name: "sub", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Mtime: 9, Crtime: 9, Inode: 77}}
+	r.srv.mu.Unlock()
+	inode := r.lookup("sub")
+	r.tell(&filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), DeleteChunks: true})
+	if entry := r.wfs.removedDirEntry(inode); entry != nil {
+		t.Errorf("remembered for the file: %v", entry)
+	}
+}
+
 // The kernel answers a mkdir of a name it holds a lookup of by itself: EEXIST. And
 // a stat by path finds the removed directory while a program has it open.
 func TestRemovalEventDropsTheKernelsLookupOfADirectory(t *testing.T) {

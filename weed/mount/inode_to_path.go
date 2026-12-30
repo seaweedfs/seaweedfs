@@ -1023,14 +1023,16 @@ func (i *InodeToPath) NoteRemoved(path util.FullPath, entry *filer_pb.Entry, tsN
 	if !found || i.laterDirectoryAt(path, entry.GetAttributes().GetInode(), tsNs) {
 		return
 	}
-	if held := i.inode2path[inode]; held != nil && held.nlookup > 0 {
+	// a file that took the name was not removed
+	if held := i.inode2path[inode]; held != nil && held.nlookup > 0 && i.dirStates[inode] != nil {
 		onStillReferenced(inode)
 	}
 }
 
 // RemovedFrom returns the entry that NoteRemoved got for the directory inode was
 // looked up as at path, nil if none. A lookup that the filer answered before the
-// removal can enter the inode after it was noted.
+// removal can enter the inode after it was noted. A directory stored without a
+// number cannot be told from a later one.
 func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64) *filer_pb.Entry {
 	entry, noted := i.removedNames.Peek(path)
 	if !noted {
@@ -1038,7 +1040,7 @@ func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64) *filer_pb.En
 	}
 	i.RLock()
 	defer i.RUnlock()
-	if d := i.dirStates[inode]; d == nil || d.fileInode != entry.GetAttributes().GetInode() {
+	if d := i.dirStates[inode]; d == nil || d.fileInode == 0 || d.fileInode != entry.GetAttributes().GetInode() {
 		return nil
 	}
 	return entry
