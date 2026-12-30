@@ -176,6 +176,24 @@ func TestInodeOfARenamedDirectoryDoesNotLeadToALaterOne(t *testing.T) {
 	}
 }
 
+// The kernel can learn of the other directory from a listing of the parent as
+// well, without a lookup.
+func TestInodeOfARenamedDirectoryDoesNotLeadToAListedOne(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	for _, tc := range []struct {
+		number uint64
+		path   util.FullPath
+	}{{dirNumber, newDirName}, {dirNumber + 10, ""}} {
+		wfs.inodeToPath.LookupListed(newDirName, 1, true, false, tc.number)
+		if path, _ := wfs.inodeToPath.GetPath(before); path != tc.path {
+			t.Errorf("after a listing with directory %d, the earlier inode leads to %q, want %q", tc.number, path, tc.path)
+		}
+	}
+}
+
 // A handle of an exported mount leads to the directory by the inode it had first,
 // long after the kernel forgot that one, so there it takes the new name over.
 func TestExportedDirectoryKeepsItsInode(t *testing.T) {

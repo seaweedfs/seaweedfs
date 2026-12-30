@@ -330,7 +330,11 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
-	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+	if d := i.dirStates[inode]; d != nil {
+		i.partFrom(d, possibleInode)
+	}
+	return inode
 }
 
 // lookup requires the table lock.
