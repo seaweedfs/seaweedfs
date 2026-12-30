@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -164,5 +166,23 @@ func TestSetBucketPolicy_RejectsMissingPrincipal(t *testing.T) {
 	}
 	if !errors.Is(err, ErrInvalidBucketPolicy) {
 		t.Fatalf("expected an ErrInvalidBucketPolicy, got: %v", err)
+	}
+}
+
+// What the page sends is checked like a PutBucketPolicy, so a misspelt Condition
+// does not make a bucket public.
+func TestUpdateBucketPolicyRefusesUnknownElements(t *testing.T) {
+	const statement = `{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::mybucket/*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}`
+	for body, want := range map[string]string{
+		`{"policy":{"Version":"2012-10-17","Statement":[` + statement + `]}}`: "Conditions",
+		`{"policy":null}`: "policy is required",
+		`{}`:              "policy is required",
+	} {
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/api/s3/buckets/mybucket/policy", strings.NewReader(body)), map[string]string{"bucket": "mybucket"})
+		rr := httptest.NewRecorder()
+		(&AdminServer{}).UpdateBucketPolicy(rr, r)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("%s: got %d %s, want 400 with %q", body, rr.Code, rr.Body, want)
+		}
 	}
 }
