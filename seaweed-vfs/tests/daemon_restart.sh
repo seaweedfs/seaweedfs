@@ -369,7 +369,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
         does ok fsync "buckets/${t}orig/$f"
         does ok has "buckets/${t}orig/$f" 3
         ln "$M2/buckets/${t}orig/$f" "$M2/buckets/${t}orig/$f$f"
-        if [ "$f" = m ]; then rm "$b/m"; else mv "$b/e" "$b/n"; fi
+        if [ "$f" = m ]; then rm "$b/m"; else mv "$b/e" "$b/n"; fi || die "$f stays"
         does ok open "buckets/${t}orig/$f$f"
         does ok write "buckets/${t}orig/$f$f" 5
         does ok has "buckets/${t}orig/$f" 5
