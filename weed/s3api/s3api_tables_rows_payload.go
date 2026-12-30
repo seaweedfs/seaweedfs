@@ -99,7 +99,7 @@ func parseRowsPayloadHeaders(r *http.Request) (rowsPayloadSpec, error) {
 	if vals := r.Header.Values(s3_constants.AmzSdkChecksumAlgorithm); len(vals) > 0 {
 		m, ok := checksumAlgorithmMapping[strings.ToUpper(vals[0])]
 		if len(vals) != 1 || !ok {
-			return spec, badRowsRequest("x-amz-sdk-checksum-algorithm must be one of CRC32, CRC32C, CRC64NVME, SHA1 or SHA256")
+			return spec, badRowsRequest("x-amz-sdk-checksum-algorithm must be one of CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512, MD5, XXHASH64, XXHASH3 or XXHASH128")
 		}
 		sdkAlgorithm = m.alg
 	}
@@ -135,13 +135,13 @@ func parseRowsPayloadHeaders(r *http.Request) (rowsPayloadSpec, error) {
 	case trailer != ChecksumAlgorithmNone:
 		sent = trailer
 	case sent == ChecksumAlgorithmNone:
-		return spec, badRowsRequest("a payload checksum is required: x-amz-checksum-crc32, -crc32c, -crc64nvme, -sha1 or -sha256")
+		return spec, badRowsRequest("a payload checksum is required: x-amz-checksum-crc32, -crc32c, -crc64nvme, -sha1, -sha256, -sha512, -md5, -xxhash64, -xxhash3 or -xxhash128")
 	}
 	if sdkAlgorithm != ChecksumAlgorithmNone && sdkAlgorithm != sent {
 		return spec, badRowsRequest("x-amz-sdk-checksum-algorithm does not match the payload checksum")
 	}
-	if sent == ChecksumAlgorithmSHA1 && fips140Enforced() {
-		return spec, badRowsRequest("SHA1 payload checksums are not available in FIPS mode")
+	if sent.refusedByFips140() {
+		return spec, badRowsRequest("%s payload checksums are not available in FIPS mode", strings.ToUpper(strings.TrimPrefix(sent.String(), "x-amz-checksum-")))
 	}
 
 	if spec.checksum != ChecksumAlgorithmNone {
