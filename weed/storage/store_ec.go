@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -706,11 +708,14 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 
 			err = n.ReadBytes(bytes, offset.ToActualOffset(), size, localEcVolume.Version)
 			if err != nil {
-				if rebuilt, isDeleted := s.rebuildEcShardNeedle(n, needleId, localEcVolume, intervals, offset.ToActualOffset(), size, bytes); isDeleted {
+				rebuilt, isDeleted, refused := s.rebuildEcShardNeedle(n, needleId, localEcVolume, intervals, offset.ToActualOffset(), size, bytes)
+				if isDeleted {
 					return 0, ErrorDeleted
-				} else if rebuilt != nil {
+				}
+				if rebuilt != nil {
 					return len(rebuilt), nil
 				}
+				err = keepRefusal(refused, err)
 				return 0, fmt.Errorf("ec volume %d needle %s offset %d size %d: %w", vid, n.String(), offset.ToActualOffset(), size, err)
 			}
 
@@ -785,8 +790,11 @@ func (s *Store) readEcShardIntervals(needleId types.NeedleId, ecVolume *erasure_
 	is_deleted = deleted.Load()
 	for _, e := range errs {
 		if e != nil {
-			return nil, is_deleted, e
+			err = keepRefusal(err, e)
 		}
+	}
+	if err != nil {
+		return nil, is_deleted, err
 	}
 	return data, is_deleted, nil
 }
@@ -807,6 +815,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 		glog.V(0).Infof("read local ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, actualOffset, localErr)
 	}
 
+	failure := localErr
 	for relocated := 0; ; relocated++ {
 		ecVolume.ShardLocationsLock.RLock()
 		known := maps.Clone(ecVolume.ShardLocations)
@@ -825,6 +834,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 			if err == nil {
 				return
 			}
+			failure = keepRefusal(failure, err)
 			glog.V(0).Infof("read remote ec shard %d.%d locations: %v", ecVolume.VolumeId, shardId, err)
 			// Recovery below skips this very shard, so nothing else invalidates the
 			// location that just failed -- and a shard that has moved would otherwise
@@ -834,6 +844,9 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 
 		// try reading by recovering from other shards
 		_, is_deleted, err = s.recoverOneRemoteEcShardInterval(needleId, ecVolume, shardId, data, actualOffset)
+		if err != nil {
+			failure = keepRefusal(failure, err)
+		}
 		if err == nil || is_deleted || relocated == ecRelocateRetries || !s.relocateEcShards(ecVolume, known) {
 			break
 		}
@@ -852,9 +865,10 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 			return false, nil
 		}
 		glog.V(0).Infof("read quarantined ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, actualOffset, lastErr)
+		failure = keepRefusal(lastErr, failure)
 	}
 
-	return
+	return is_deleted, failure
 }
 
 // rebuildEcShardNeedle repairs a needle whose reassembled bytes failed to
@@ -868,7 +882,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 // hypothesis parses (index or needle corrupt in all shards alike). A deleted
 // report from a holder stops the search: deletes are never invented, so the
 // needle is gone whatever the local index says.
-func (s *Store) rebuildEcShardNeedle(n *needle.Needle, needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, intervals []erasure_coding.Interval, offset int64, size types.Size, corrupted []byte) ([]byte, bool) {
+func (s *Store) rebuildEcShardNeedle(n *needle.Needle, needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, intervals []erasure_coding.Interval, offset int64, size types.Size, corrupted []byte) (rebuilt []byte, isDeleted bool, refused error) {
 	ecCtx := ecVolume.ECContext
 	if ecCtx == nil {
 		ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
@@ -897,6 +911,9 @@ func (s *Store) rebuildEcShardNeedle(n *needle.Needle, needleId types.NeedleId, 
 				return nil, true
 			}
 			if err != nil {
+				if errors.Is(err, backend.ErrDiskHangs) {
+					refused = err
+				}
 				return nil, false
 			}
 		}
@@ -924,37 +941,41 @@ func (s *Store) rebuildEcShardNeedle(n *needle.Needle, needleId types.NeedleId, 
 	// is rebuilt at a time, which fixes a single corrupt suspect.
 	if len(suspects) <= ecCtx.ParityShards {
 		if candidate, isDeleted := try(suspects); isDeleted {
-			return nil, true
+			return nil, true, nil
 		} else if candidate != nil {
-			return candidate, false
+			return candidate, false, nil
 		}
 		// The gather behind a failed candidate can itself have read a second
 		// corrupt shard as reconstruction input. With slack left in the parity
 		// budget, retry while dropping one gathered input at a time.
 		if len(suspects) < ecCtx.ParityShards {
-			if candidate, isDeleted := s.rebuildEcNeedleFromDroppedInputs(n, needleId, ecVolume, ecCtx, intervals, shardIds, offsets, offset, size, corrupted, suspects); isDeleted {
-				return nil, true
+			if candidate, isDeleted, err := s.rebuildEcNeedleFromDroppedInputs(n, needleId, ecVolume, ecCtx, intervals, shardIds, offsets, offset, size, corrupted, suspects); isDeleted {
+				return nil, true, nil
 			} else if candidate != nil {
-				return candidate, false
+				return candidate, false, nil
+			} else if err != nil {
+				refused = err
 			}
 		}
 	}
-	if candidate, isDeleted := s.rebuildEcNeedleFromCorruptSets(n, needleId, ecVolume, ecCtx, intervals, shardIds, offsets, offset, size, corrupted, suspects); isDeleted {
-		return nil, true
+	if candidate, isDeleted, err := s.rebuildEcNeedleFromCorruptSets(n, needleId, ecVolume, ecCtx, intervals, shardIds, offsets, offset, size, corrupted, suspects); isDeleted {
+		return nil, true, nil
 	} else if candidate != nil {
-		return candidate, false
+		return candidate, false, nil
+	} else if err != nil {
+		refused = err
 	}
 	if len(suspects) == 1 {
-		return nil, false
+		return nil, false, refused
 	}
 	for shardId := range suspects {
 		if candidate, isDeleted := try(map[erasure_coding.ShardId]bool{shardId: true}); isDeleted {
-			return nil, true
+			return nil, true, nil
 		} else if candidate != nil {
-			return candidate, false
+			return candidate, false, nil
 		}
 	}
-	return nil, false
+	return nil, false, refused
 }
 
 // rebuildEcNeedleFromDroppedInputs handles a rebuild whose every suspect range
@@ -965,7 +986,7 @@ func (s *Store) rebuildEcShardNeedle(n *needle.Needle, needleId types.NeedleId, 
 // dropped at a time and a needle parse arbitrates. The hypotheses tried are
 // the inputs the first decode consumed, the only shards whose corruption can
 // explain the failed candidate. Nil when no dropped-input subset parses.
-func (s *Store) rebuildEcNeedleFromDroppedInputs(n *needle.Needle, needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext, intervals []erasure_coding.Interval, shardIds []erasure_coding.ShardId, offsets []int64, offset int64, size types.Size, corrupted []byte, suspects map[erasure_coding.ShardId]bool) ([]byte, bool) {
+func (s *Store) rebuildEcNeedleFromDroppedInputs(n *needle.Needle, needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext, intervals []erasure_coding.Interval, shardIds []erasure_coding.ShardId, offsets []int64, offset int64, size types.Size, corrupted []byte, suspects map[erasure_coding.ShardId]bool) (rebuilt []byte, isDeleted bool, refused error) {
 	var totalSize int64
 	for _, interval := range intervals {
 		totalSize += int64(interval.Size)
@@ -975,17 +996,18 @@ func (s *Store) rebuildEcNeedleFromDroppedInputs(n *needle.Needle, needleId type
 		weight = ecRecoverBudget
 	}
 	if err := ecRecoverSem.Acquire(context.Background(), weight); err != nil {
-		return nil, false
+		return nil, false, refused
 	}
 	defer ecRecoverSem.Release(weight)
 
 	gathers := make([][][]byte, len(intervals))
 	picked := make(map[erasure_coding.ShardId]bool)
 	for i, interval := range intervals {
-		shardIntervals, isDeleted := s.gatherEcShardIntervals(needleId, ecVolume, ecCtx, suspects, int(interval.Size), offsets[i], ecCtx.Total())
+		shardIntervals, isDeleted, err := s.gatherEcShardIntervals(needleId, ecVolume, ecCtx, suspects, int(interval.Size), offsets[i], ecCtx.Total())
 		if isDeleted {
-			return nil, true
+			return nil, true, nil
 		}
+		refused = keepRefusal(refused, err)
 		taken := 0
 		for shardId := 0; shardId < ecCtx.Total() && taken < ecCtx.DataShards; shardId++ {
 			if shardIntervals[shardId] != nil {
@@ -1032,9 +1054,9 @@ func (s *Store) rebuildEcNeedleFromDroppedInputs(n *needle.Needle, needleId type
 		}
 		forgetShardId(ecVolume, drop)
 		*n = *check
-		return candidate, false
+		return candidate, false, nil
 	}
-	return nil, false
+	return nil, false, refused
 }
 
 // ecRebuildMaxSets bounds how many candidate corrupt sets one needle's search
@@ -1054,36 +1076,37 @@ const (
 // needle parse arbitrates. A set whose decodes read the same inputs as one
 // already tried is skipped. Nil when that gather would outgrow the recovery
 // budget, or no set parses.
-func (s *Store) rebuildEcNeedleFromCorruptSets(n *needle.Needle, needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext, intervals []erasure_coding.Interval, shardIds []erasure_coding.ShardId, offsets []int64, offset int64, size types.Size, corrupted []byte, suspects map[erasure_coding.ShardId]bool) ([]byte, bool) {
+func (s *Store) rebuildEcNeedleFromCorruptSets(n *needle.Needle, needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext, intervals []erasure_coding.Interval, shardIds []erasure_coding.ShardId, offsets []int64, offset int64, size types.Size, corrupted []byte, suspects map[erasure_coding.ShardId]bool) (rebuilt []byte, isDeleted bool, refused error) {
 	var totalSize int64
 	for _, interval := range intervals {
 		totalSize += int64(interval.Size)
 	}
 	total := ecCtx.Total()
 	if totalSize*int64(total-1) > ecRecoverBudget {
-		return nil, false
+		return nil, false, refused
 	}
 	weight := totalSize * int64(total)
 	if weight > ecRecoverBudget {
 		weight = ecRecoverBudget
 	}
 	if err := ecRecoverSem.Acquire(context.Background(), weight); err != nil {
-		return nil, false
+		return nil, false, refused
 	}
 	defer ecRecoverSem.Release(weight)
 
 	gathers := make([][][]byte, len(intervals))
 	for i, interval := range intervals {
-		shardIntervals, isDeleted := s.gatherEcShardIntervals(needleId, ecVolume, ecCtx, map[erasure_coding.ShardId]bool{shardIds[i]: true}, int(interval.Size), offsets[i], total)
+		shardIntervals, isDeleted, err := s.gatherEcShardIntervals(needleId, ecVolume, ecCtx, map[erasure_coding.ShardId]bool{shardIds[i]: true}, int(interval.Size), offsets[i], total)
 		if isDeleted {
-			return nil, true
+			return nil, true, nil
 		}
+		refused = keepRefusal(refused, err)
 		gathers[i] = shardIntervals
 	}
 
 	enc, err := reedsolomon.New(ecCtx.DataShards, ecCtx.ParityShards)
 	if err != nil {
-		return nil, false
+		return nil, false, refused
 	}
 	candidate := slices.Clone(corrupted)
 	required := make([]bool, total)
@@ -1168,12 +1191,12 @@ func (s *Store) rebuildEcNeedleFromCorruptSets(n *needle.Needle, needleId types.
 			}
 			if holdsSuspect {
 				if sets++; sets > ecRebuildMaxSets {
-					return nil, false
+					return nil, false, refused
 				}
 				if plan(set) {
 					if k > 1 {
 						if spent >= ecRebuildMaxBytes {
-							return nil, false
+							return nil, false, refused
 						}
 						spent += len(corrupted)
 					}
@@ -1193,7 +1216,7 @@ func (s *Store) rebuildEcNeedleFromCorruptSets(n *needle.Needle, needleId types.
 								forgetShardId(ecVolume, erasure_coding.ShardId(shardId))
 							}
 						}
-						return candidate, false
+						return candidate, false, nil
 					}
 				}
 			}
@@ -1210,7 +1233,7 @@ func (s *Store) rebuildEcNeedleFromCorruptSets(n *needle.Needle, needleId types.
 			}
 		}
 	}
-	return nil, false
+	return nil, false, refused
 }
 
 func forgetShardId(ecVolume *erasure_coding.EcVolume, shardId erasure_coding.ShardId) {
@@ -1493,14 +1516,37 @@ func (s *Store) readRemoteEcShardInterval(sourceDataNodes []pb.ServerAddress, ne
 
 	for _, sourceDataNode := range sourceDataNodes {
 		glog.V(3).Infof("read remote ec shard %d.%d from %s", vid, shardId, sourceDataNode)
-		n, is_deleted, err = s.doReadRemoteEcShardInterval(context.Background(), sourceDataNode, needleId, vid, shardId, buf, offset, expectedEncodeTsNs)
-		if err == nil {
-			return
+		var readErr error
+		n, is_deleted, readErr = s.doReadRemoteEcShardInterval(context.Background(), sourceDataNode, needleId, vid, shardId, buf, offset, expectedEncodeTsNs)
+		if readErr == nil {
+			return n, is_deleted, nil
 		}
-		glog.V(1).Infof("read remote ec shard %d.%d from %s: %v", vid, shardId, sourceDataNode, err)
+		glog.V(1).Infof("read remote ec shard %d.%d from %s: %v", vid, shardId, sourceDataNode, readErr)
+		err = keepRefusal(err, readErr)
 	}
 
 	return
+}
+
+// peerRefusal is ErrDiskHangs from a peer, which arrives as text.
+type peerRefusal struct{ error }
+
+func (peerRefusal) Is(target error) bool { return target == backend.ErrDiskHangs }
+
+func peerError(err error) error {
+	if strings.Contains(err.Error(), backend.ErrDiskHangs.Error()) {
+		return peerRefusal{err}
+	}
+	return err
+}
+
+// keepRefusal picks the error of several attempts: a refusal, if there is one,
+// as the others do not tell what the disk that hangs has.
+func keepRefusal(kept, err error) error {
+	if errors.Is(kept, backend.ErrDiskHangs) {
+		return kept
+	}
+	return err
 }
 
 func (s *Store) doReadRemoteEcShardInterval(ctx context.Context, sourceDataNode pb.ServerAddress, needleId types.NeedleId, vid needle.VolumeId, shardId erasure_coding.ShardId, buf []byte, offset int64, expectedEncodeTsNs int64) (n int, is_deleted bool, err error) {
@@ -1548,7 +1594,7 @@ func (s *Store) doReadRemoteEcShardInterval(ctx context.Context, sourceDataNode 
 		return nil
 	})
 	if err != nil {
-		return 0, is_deleted, fmt.Errorf("read ec shard %d.%d from %s: %v", vid, shardId, sourceDataNode, err)
+		return 0, is_deleted, fmt.Errorf("read ec shard %d.%d from %s: %w", vid, shardId, sourceDataNode, peerError(err))
 	}
 
 	// A non-deleted interval must arrive whole: the server stamps EncodeTsNs only
@@ -1567,8 +1613,9 @@ func (s *Store) doReadRemoteEcShardInterval(ctx context.Context, sourceDataNode 
 // gatherEcShardIntervals collects the same interval from every shard outside skip,
 // returning one buffer per shard and nil where the shard could not be gathered. It stops
 // once want of them are in hand: reconstruction consumes no more than DataShards, so
-// callers pass that unless a retry needs the wider set.
-func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext, skip map[erasure_coding.ShardId]bool, size int, offset int64, want int) (shardIntervals [][]byte, isDeleted bool) {
+// callers pass that unless a retry needs the wider set. refused is the error of a shard
+// that a disk that hangs may have.
+func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext, skip map[erasure_coding.ShardId]bool, size int, offset int64, want int) (shardIntervals [][]byte, isDeleted bool, refused error) {
 	shardIntervals = make([][]byte, ecCtx.Total())
 
 	// A shard this server already holds costs no round trip and no peer buffer,
@@ -1586,6 +1633,8 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 		if localErr := s.readLocalEcShardInterval(ecVolume, shardId, data, offset, false); localErr != nil {
 			if errors.Is(localErr, errShardQuarantined) {
 				quarantined = append(quarantined, shardId)
+			} else if errors.Is(localErr, backend.ErrDiskHangs) {
+				refused = localErr
 			}
 			glog.V(3).Infof("recover: read local ec shard %d.%d: %v", ecVolume.VolumeId, shardId, localErr)
 			continue
@@ -1624,7 +1673,8 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 		wave := min(want-available, len(candidates))
 		var wg sync.WaitGroup
 		var fetched atomic.Int64
-		for _, shardId := range candidates[:wave] {
+		refusals := make([]error, wave)
+		for i, shardId := range candidates[:wave] {
 			locations := candidateLocations[shardId]
 			wg.Add(1)
 			go func() {
@@ -1633,7 +1683,12 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 				nRead, isDeleted, readErr := s.readRemoteEcShardInterval(locations, needleId, ecVolume.VolumeId, shardId, data, offset, ecVolume.EncodeTsNs)
 				if readErr != nil {
 					glog.V(3).Infof("recover: readRemoteEcShardInterval %d.%d %d bytes from %+v: %v", ecVolume.VolumeId, shardId, nRead, locations, readErr)
-					forgetShardId(ecVolume, shardId)
+					if errors.Is(readErr, backend.ErrDiskHangs) {
+						markShardLocationsStale(ecVolume) // the shard is still there
+						refusals[i] = readErr
+					} else {
+						forgetShardId(ecVolume, shardId)
+					}
 				}
 				if isDeleted {
 					isDeletedFlag.Store(true)
@@ -1645,6 +1700,7 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 			}()
 		}
 		wg.Wait()
+		refused = cmp.Or(append(refusals, refused)...)
 		candidates = candidates[wave:]
 		available += int(fetched.Load())
 		if isDeletedFlag.Load() {
@@ -1665,6 +1721,9 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 		data := make([]byte, size)
 		if readErr := s.readLocalEcShardInterval(ecVolume, shardId, data, offset, true); readErr != nil {
 			glog.V(0).Infof("recover: read quarantined ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, offset, readErr)
+			if errors.Is(readErr, backend.ErrDiskHangs) {
+				refused = readErr
+			}
 			continue
 		}
 		glog.V(1).Infof("recover: read ec shard %d.%d from its quarantined disk", ecVolume.VolumeId, shardId)
@@ -1672,7 +1731,7 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 		available++
 	}
 
-	return shardIntervals, isDeleted
+	return shardIntervals, isDeleted, refused
 }
 
 // checkEcShardRebuildable rejects a parity target. ReconstructData rebuilds data shards
@@ -1774,8 +1833,11 @@ func (s *Store) recoverEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 	}
 	defer ecRecoverSem.Release(weight)
 
-	shardIntervals, is_deleted := s.gatherEcShardIntervals(needleId, ecVolume, ecCtx, exclude, len(buf), offset, ecCtx.DataShards)
+	shardIntervals, is_deleted, refused := s.gatherEcShardIntervals(needleId, ecVolume, ecCtx, exclude, len(buf), offset, ecCtx.DataShards)
 	if err := reconstructEcShardInterval(ecVolume, ecCtx, shardIntervals, shardIdToRecover); err != nil {
+		if refused != nil {
+			err = fmt.Errorf("%w: %w", err, refused)
+		}
 		return 0, is_deleted, err
 	}
 	glog.V(4).Infof("recovered ec shard %d.%d from other locations", ecVolume.VolumeId, shardIdToRecover)
