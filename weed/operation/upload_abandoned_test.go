@@ -12,25 +12,46 @@ import (
 )
 
 func TestDeleteAbandonedChunksEndsWithItsContext(t *testing.T) {
-	var asked atomic.Int32
+	chunkUrls := make([]string, 3*abandonedChunkDeleteConcurrency)
+	arrived := make(chan struct{}, len(chunkUrls))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked.Add(1)
+		arrived <- struct{}{}
 		<-r.Context().Done()
 	}))
 	defer server.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	began := time.Now()
-	chunkUrls := make([]string, 3*abandonedChunkDeleteConcurrency)
 	for i := range chunkUrls {
 		chunkUrls[i] = server.URL + "/3,01637037d6"
 	}
-	NewUploaderWithHttpClient(server.Client()).DeleteAbandonedChunks(ctx, chunkUrls, func() security.EncodedJwt { return "" })
-	if took := time.Since(began); took > cleanupDeleteTimeout/2 {
-		t.Errorf("took %v, although its context ended after 300ms", took)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var begun atomic.Int32
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		NewUploaderWithHttpClient(server.Client()).DeleteAbandonedChunks(ctx, chunkUrls, func() security.EncodedJwt {
+			begun.Add(1)
+			return ""
+		})
+	}()
+
+	for i := range abandonedChunkDeleteConcurrency {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d deletes reached the server, want %d", i, abandonedChunkDeleteConcurrency)
+		}
 	}
-	if n := asked.Load(); n > abandonedChunkDeleteConcurrency {
-		t.Errorf("sent %d deletes, want none after the context ended", n)
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still running 5s after its context ended")
+	}
+	if n := begun.Load(); n != abandonedChunkDeleteConcurrency {
+		t.Errorf("began %d deletes, want none after the first %d", n, abandonedChunkDeleteConcurrency)
+	}
+	if n := len(arrived); n != 0 {
+		t.Errorf("%d more deletes reached the server after the context ended", n)
 	}
 }
