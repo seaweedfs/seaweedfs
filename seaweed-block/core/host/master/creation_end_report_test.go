@@ -50,6 +50,29 @@ func tickWithReportDuringTheProbe(t *testing.T, h *Host, p *switchProbe, r1 rf3S
 	}
 }
 
+// The primary's not-ready report of the creation is no reason to replace it
+// once it answered ready: creation's end starts its boot grace again. A
+// primary that still reports not ready when that grace is over is replaced.
+func TestTheEndOfCreationStartsThePrimarysGraceAgain(t *testing.T) {
+	h, p := newVolumePastItsGrace(t)
+	defer closeTestMaster(t, h)
+	supportedCreatingTick(t, h, notReadyYet)
+	if h.attest.awaitingFirstReady("vol-rf3") {
+		t.Fatal("fixture: the ready answer did not end creation")
+	}
+	if n := fenceCallsOf(p); n != 0 {
+		t.Fatalf("%d fencing rounds against a primary that just answered ready", n)
+	}
+	expectLineStaysR1(t, h, "the primary's next report has not arrived yet")
+
+	time.Sleep(200 * time.Millisecond)
+	supportedCreatingTick(t, h, notReadyYet)
+	if n := fenceCallsOf(p); n == 0 {
+		t.Fatal("a primary that never reports ready was not replaced after its grace")
+	}
+	expectFailoverToR2(t, h, "still reporting not ready past the grace")
+}
+
 // A report that arrives while the gate probes replaces the older one of the
 // tick's snapshot: ready, the primary stays; ineligible, it is replaced.
 func TestAReportDuringTheProbeSupersedesTheSnapshots(t *testing.T) {

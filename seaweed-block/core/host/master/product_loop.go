@@ -1466,7 +1466,8 @@ func (h *Host) inCreationPhase(volumeID string, current authority.AuthorityBasis
 		}
 		if h.attest.awaitingFirstReady(volumeID) {
 			by := ""
-			if h.firstReadyNow(volumeID, current, answer) {
+			ready := h.firstReadyNow(volumeID, current, answer)
+			if ready {
 				by = "primary " + current.ReplicaID + " answered ready"
 			} else if holder, ok := h.survivorHoldingAWrite(volumeID, current, answer); ok {
 				by = "survivor " + holder + " holds a write"
@@ -1481,6 +1482,10 @@ func (h *Host) inCreationPhase(volumeID string, current authority.AuthorityBasis
 				return "creation may not end now"
 			}
 			h.log.Printf("blockmaster: volume=%s creation complete: %s at %s@%d", volumeID, by, current.ReplicaID, current.Epoch)
+			// Its newest report can predate the answer.
+			if cur, ok := h.freshCurrentSlot(volumeID, current.ReplicaID); ready && ok && h.ctrl != nil {
+				h.ctrl.RestartPrimaryBootGrace(volumeID, cur)
+			}
 		}
 	}
 	if answer != nil && answer.CurrentKnown && current.Epoch != 0 && answer.Current.AwaitingReplicaStoresEpoch == current.Epoch {
