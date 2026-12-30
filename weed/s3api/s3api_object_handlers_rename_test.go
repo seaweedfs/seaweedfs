@@ -335,25 +335,28 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 	require.Greater(t, dst.Chunks[0].ModifiedTsNs, dst.Chunks[1].ModifiedTsNs)
 }
 
-// The filer may have stored the destination when its answer is lost: the create is
-// not sent to the next filer, and the copied chunks are kept, also when that filer
-// does not know the destination yet.
-func TestRenameKeyHoldingNestedKeysLostAnswer(t *testing.T) {
+// The filer may have stored the destination when its create fails or its answer is
+// lost: the create is not sent to the next filer, and the copied chunks are kept, also
+// when that filer does not know the destination yet.
+func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	lost := status.Error(codes.Unavailable, "error reading from server: EOF")
 	newer := &filer_pb.Entry{Name: "dst", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
 	for _, tc := range []struct {
 		name      string
 		createErr error
+		respError string
+		apply     bool
 		ownStores bool
 		supersede *filer_pb.Entry
 		want      s3err.ErrorCode
 		deleted   int
 	}{
-		{"stored", lost, false, nil, s3err.ErrServiceUnavailable, 0},
-		{"replaced since", lost, false, newer, s3err.ErrServiceUnavailable, 0},
-		{"unknown to the next filer", lost, true, nil, s3err.ErrServiceUnavailable, 0},
-		{"refused", status.Error(codes.Internal, "refused"), false, nil, s3err.ErrInternalError, 1},
+		{"stored", lost, "", true, false, nil, s3err.ErrServiceUnavailable, 0},
+		{"replaced since", lost, "", true, false, newer, s3err.ErrServiceUnavailable, 0},
+		{"unknown to the next filer", lost, "", true, true, nil, s3err.ErrServiceUnavailable, 0},
+		{"stored without its parent", nil, "mkdir /buckets/b: failed", true, true, nil, s3err.ErrInternalError, 0},
+		{"refused", nil, "refused", false, false, nil, s3err.ErrInternalError, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)
@@ -361,9 +364,10 @@ func TestRenameKeyHoldingNestedKeysLostAnswer(t *testing.T) {
 			first := &ambiguousPutFiler{
 				volume:    volume,
 				entries:   map[string]*filer_pb.Entry{},
-				apply:     filerAnswerLost(tc.createErr),
+				apply:     tc.apply,
 				supersede: tc.supersede,
 				createErr: tc.createErr,
+				respError: tc.respError,
 			}
 			next := first
 			if tc.ownStores {
