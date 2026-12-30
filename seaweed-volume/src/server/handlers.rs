@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::absolute_display_path;
+use super::disk_io;
 use super::grpc_client::{
     GrpcDialOptions, OutgoingGrpcTlsConfig, connect_channel, master_client, parse_grpc_address,
     volume_server_client,
@@ -1560,9 +1561,23 @@ fn read_volume_not_local() -> Response {
     resp
 }
 
+/// The 404 for a volume the master has no other location for.
+fn read_volume_no_location() -> Response {
+    let mut resp = read_invalid_needle();
+    resp.headers_mut().insert(
+        VOLUME_NOT_LOCAL,
+        header::HeaderValue::from_static("no-location"),
+    );
+    resp
+}
+
 /// Why no other server answered a forwarded read.
 enum NotForwarded {
-    NoServer,
+    /// The master listed no other usable server for the volume.
+    NoLocation,
+    /// Listed servers were exhausted with marked 404s.
+    NotLocal,
+    /// The lookup failed, or a listed server could not be reached.
     Failed,
 }
 
@@ -1576,7 +1591,21 @@ async fn proxy_or_redirect_to_target(
         Ok(resp) => resp,
         // Go: master lookup failure is 500 in proxy mode, 404 for redirect
         Err(NotForwarded::Failed) if state.read_mode == ReadMode::Proxy => read_internal_error(()),
-        Err(_) => read_invalid_needle(),
+        Err(NotForwarded::NoLocation) => {
+            // Go re-checks local presence: the volume can be mounted after
+            // the read handler found it absent, and then it is not missing
+            // anywhere.
+            let held_here = {
+                let store = state.store.read().unwrap();
+                store.has_volume(vid) || store.has_ec_volume(vid)
+            };
+            if held_here {
+                read_volume_not_local()
+            } else {
+                read_volume_no_location()
+            }
+        }
+        Err(NotForwarded::Failed) | Err(NotForwarded::NotLocal) => read_volume_not_local(),
     }
 }
 
@@ -1613,7 +1642,7 @@ async fn forward_read(
         if !locations.is_empty() {
             count(metrics::EMPTY_READ_PROXY_LOC);
         }
-        return Err(NotForwarded::NoServer);
+        return Err(NotForwarded::NoLocation);
     }
 
     // Shuffle for load balancing
@@ -1634,17 +1663,21 @@ async fn forward_read(
 
     count(metrics::READ_PROXY_REQ);
     // Ask the next server when one is down or does not have the volume.
-    let mut why = NotForwarded::NoServer;
+    let mut failed = false;
     for target in candidates {
         match proxy_request(state, info, target).await {
             Some(resp)
                 if resp.status() == StatusCode::NOT_FOUND
                     && resp.headers().contains_key(VOLUME_NOT_LOCAL) => {}
             Some(resp) => return Ok(resp),
-            None => why = NotForwarded::Failed,
+            None => failed = true,
         }
     }
-    Err(why)
+    Err(if failed {
+        NotForwarded::Failed
+    } else {
+        NotForwarded::NotLocal
+    })
 }
 
 /// An empty or malformed peer location cannot be proxied to; skip it so the
@@ -5244,18 +5277,26 @@ async fn write_upload_needle(
     tokio::spawn(async move {
         let _charge = charge;
         pending.wait_for_earlier_writes().await;
-        // Inline, as the write below is: compared before the locks either way.
-        vol.check_rewrite(&n, &mut pending);
+        let write = move || {
+            // compared before the locks
+            vol.check_rewrite(&n, &mut pending);
+            if fsync {
+                vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
+                    .pop()
+                    .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
+                    .map(Ok)
+            } else {
+                vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+            }
+        };
         if fsync {
-            vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
-                .pop()
-                .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
-                .map(Ok)
+            disk_io::run(write).await
         } else {
-            vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+            disk_io::append(write).await
         }
     })
     .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     .unwrap_or_else(|e| {
         Err(crate::storage::volume::VolumeError::Io(
             std::io::Error::other(format!("upload write task failed: {e}")),
@@ -5283,6 +5324,38 @@ pub(crate) fn delete_read_option() -> ReadOption {
         attempt_meta_only: true,
         must_meta_only: true,
         ..ReadOption::default()
+    }
+}
+
+/// Reads what a delete needs to know of a needle into `n`.
+pub(crate) async fn read_for_delete(
+    vol: Option<&Arc<crate::storage::volume::Volume>>,
+    n: &mut Needle,
+) -> Result<(), crate::storage::volume::VolumeError> {
+    let vol = vol
+        .ok_or(crate::storage::volume::VolumeError::NotFound)?
+        .clone();
+    let mut read = n.clone();
+    let (found, read) = disk_io::run(move || {
+        let found = vol.read_needle_with_option(&mut read, &mut delete_read_option());
+        (found.map(|_| ()), read)
+    })
+    .await?;
+    *n = read;
+    found
+}
+
+/// Appends the tombstone of a needle.
+pub(crate) async fn delete_needle(
+    vol: Arc<crate::storage::volume::Volume>,
+    mut n: Needle,
+    fsync: bool,
+) -> Result<Size, crate::storage::volume::VolumeError> {
+    let delete = move || vol.delete_needle(&mut n, fsync);
+    if fsync {
+        disk_io::run(delete).await?
+    } else {
+        disk_io::append(delete).await?
     }
 }
 
@@ -5338,8 +5411,25 @@ async fn delete_manifest_chunks(
     Ok(Some(manifest.size as i64))
 }
 
+/// The delete goes on when the client disconnects, as in Go: a replica must not
+/// keep what is gone here.
 pub async fn delete_handler(
     State(state): State<Arc<VolumeServerState>>,
+    request: Request<Body>,
+) -> Response {
+    let delete = delete_needle_and_replicas(state, request);
+    let task = super::request_id::spawn_with_request_id(delete);
+    task.await.unwrap_or_else(|e| {
+        write_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Deletion Failed: {}", e),
+            None,
+        )
+    })
+}
+
+async fn delete_needle_and_replicas(
+    state: Arc<VolumeServerState>,
     request: Request<Body>,
 ) -> Response {
     let raw_path = request.uri().path().to_string();
@@ -5563,17 +5653,14 @@ pub async fn delete_handler(
         let replicated = vol
             .as_ref()
             .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
-        let mut found = vol
-            .as_ref()
-            .ok_or(crate::storage::volume::VolumeError::NotFound)
-            .and_then(|vol| vol.read_needle_with_option(&mut n, &mut delete_read_option()));
+        let mut found = read_for_delete(vol.as_ref(), &mut n).await;
         if found.is_err()
             && (is_replicate || replicated)
             && let Some(vol) = &vol
         {
             // the write this delete undoes can still be queued here
             vol.cancel_pending_writes(needle_id, original_cookie);
-            found = vol.read_needle_with_option(&mut n, &mut delete_read_option());
+            found = read_for_delete(Some(vol), &mut n).await;
         }
         match found {
             Ok(_) => {}
@@ -5678,16 +5765,7 @@ pub async fn delete_handler(
             Ok(vol) if vol.is_no_write_or_delete() => {
                 Err(crate::storage::volume::VolumeError::ReadOnly(vid))
             }
-            Ok(vol) if fsync => {
-                tokio::task::spawn_blocking(move || vol.delete_needle(&mut n, true))
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(crate::storage::volume::VolumeError::Io(
-                            std::io::Error::other(e),
-                        ))
-                    })
-            }
-            Ok(vol) => vol.delete_needle(&mut n, false),
+            Ok(vol) => delete_needle(vol, n, fsync).await,
         }
     };
 
@@ -5749,7 +5827,9 @@ pub async fn status_handler(
     let mut volumes = Vec::new();
 
     for loc in &store.locations {
-        for (_vid, vol) in loc.volumes() {
+        for (_vid, vol) in loc.iter_volumes() {
+            // without waiting for a write, whose disk may be slow or hang
+            let status = vol.collect_status().unwrap_or_default();
             let mut vol_info = serde_json::Map::new();
             vol_info.insert("Id".to_string(), serde_json::Value::from(vol.id.0));
             vol_info.insert(
@@ -5758,19 +5838,19 @@ pub async fn status_handler(
             );
             vol_info.insert(
                 "Size".to_string(),
-                serde_json::Value::from(vol.content_size()),
+                serde_json::Value::from(status.content_size),
             );
             vol_info.insert(
                 "FileCount".to_string(),
-                serde_json::Value::from(vol.file_count()),
+                serde_json::Value::from(status.file_count),
             );
             vol_info.insert(
                 "DeleteCount".to_string(),
-                serde_json::Value::from(vol.deleted_count()),
+                serde_json::Value::from(status.deleted_count),
             );
             vol_info.insert(
                 "DeletedByteCount".to_string(),
-                serde_json::Value::from(vol.deleted_size()),
+                serde_json::Value::from(status.deleted_size),
             );
             vol_info.insert(
                 "ReadOnly".to_string(),
@@ -8458,9 +8538,12 @@ pub(crate) mod tests {
     type LookupAnswer =
         dyn Fn(&str) -> Result<master_pb::LookupVolumeResponse, tonic::Status> + Send + Sync;
 
-    /// A master that answers only LookupVolume.
+    /// A master that answers only LookupVolume and LookupEcVolume.
     #[derive(Clone)]
-    struct LookupMaster(Arc<LookupAnswer>);
+    struct LookupMaster(
+        Arc<LookupAnswer>,
+        Arc<Vec<master_pb::lookup_ec_volume_response::EcShardIdLocation>>,
+    );
 
     impl tonic::server::NamedService for LookupMaster {
         const NAME: &'static str = "master_pb.Seaweed";
@@ -8481,12 +8564,39 @@ pub(crate) mod tests {
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let svc = self.clone();
             Box::pin(async move {
-                if req.uri().path() != "/master_pb.Seaweed/LookupVolume" {
-                    return Ok(tonic::Status::unimplemented("").into_http());
+                match req.uri().path() {
+                    "/master_pb.Seaweed/LookupVolume" => {
+                        let codec = tonic_prost::ProstCodec::default();
+                        Ok(tonic::server::Grpc::new(codec).unary(svc, req).await)
+                    }
+                    "/master_pb.Seaweed/LookupEcVolume" => {
+                        let codec = tonic_prost::ProstCodec::default();
+                        Ok(tonic::server::Grpc::new(codec)
+                            .unary(EcLookup(svc), req)
+                            .await)
+                    }
+                    _ => Ok(tonic::Status::unimplemented("").into_http()),
                 }
-                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                Ok(grpc.unary(svc, req).await)
             })
+        }
+    }
+
+    struct EcLookup(LookupMaster);
+
+    impl tonic::server::UnaryService<master_pb::LookupEcVolumeRequest> for EcLookup {
+        type Response = master_pb::LookupEcVolumeResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<master_pb::LookupEcVolumeRequest>,
+        ) -> Self::Future {
+            let answer = master_pb::LookupEcVolumeResponse {
+                volume_id: request.into_inner().volume_id,
+                shard_id_locations: self.0.1.to_vec(),
+                ..Default::default()
+            };
+            Box::pin(async move { Ok(tonic::Response::new(answer)) })
         }
     }
 
@@ -8512,11 +8622,23 @@ pub(crate) mod tests {
         + Sync
         + 'static,
     ) -> String {
+        spawn_master(LookupMaster(Arc::new(answer), Arc::default())).await
+    }
+
+    /// A master that places the EC shards of every volume on `holders`.
+    pub(crate) async fn spawn_ec_lookup_master(
+        holders: Vec<master_pb::lookup_ec_volume_response::EcShardIdLocation>,
+    ) -> String {
+        let no_volumes = |_: &str| Err(tonic::Status::not_found(""));
+        spawn_master(LookupMaster(Arc::new(no_volumes), Arc::new(holders))).await
+    }
+
+    async fn spawn_master(master: LookupMaster) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(LookupMaster(Arc::new(answer)))
+                .add_service(master)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
         format!("127.0.0.1:1.{}", port)
@@ -8862,12 +8984,12 @@ pub(crate) mod tests {
         )
         .await;
 
-        for (servers, status, body) in [
-            (vec![&down, &moved, &holder], StatusCode::OK, "holder"),
-            (vec![&moved, &marked], StatusCode::OK, "marked"),
-            (vec![&moved, &empty], StatusCode::NOT_FOUND, "no such file"),
-            (vec![&moved], StatusCode::NOT_FOUND, ""),
-            (vec![&moved, &down], StatusCode::INTERNAL_SERVER_ERROR, ""),
+        for (servers, status, body, not_local) in [
+            (vec![&down, &moved, &holder], StatusCode::OK, "holder", None),
+            (vec![&moved, &marked], StatusCode::OK, "marked", Some("true")),
+            (vec![&moved, &empty], StatusCode::NOT_FOUND, "no such file", None),
+            (vec![&moved], StatusCode::NOT_FOUND, "", Some("true")),
+            (vec![&moved, &down], StatusCode::INTERNAL_SERVER_ERROR, "", None),
         ] {
             let locations: Vec<_> = servers
                 .iter()
@@ -8886,14 +9008,139 @@ pub(crate) mod tests {
                 spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
             // the servers are asked in random order
             for _ in 0..8 {
-                let (got, _, text) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+                let (got, headers, text) =
+                    send_read(&state, Method::GET, "/3,01637037d6", None).await;
                 assert_eq!(
                     (got, String::from_utf8_lossy(&text).as_ref()),
                     (status, body),
                     "{servers:?}"
                 );
+                assert_eq!(
+                    headers
+                        .get(VOLUME_NOT_LOCAL)
+                        .and_then(|value| value.to_str().ok()),
+                    not_local,
+                    "{servers:?}"
+                );
             }
         }
+    }
+
+    /// A lookup with no other usable server is the master's no-location
+    /// answer; a redirect-mode lookup failure is only a volume-level 404 that
+    /// another server may still answer.
+    #[tokio::test]
+    async fn test_proxied_read_marks_no_location_and_redirect_lookup_failure() {
+        for (name, locations) in [
+            ("no locations", Vec::new()),
+            (
+                "only this server listed",
+                vec![master_pb::Location {
+                    url: "127.0.0.1:8080".to_string(),
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let mut state = streaming_test_state();
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            let locations = locations.clone();
+            *state.current_master_url.write().await =
+                spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
+            let (status, headers, _) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(
+                headers
+                    .get(VOLUME_NOT_LOCAL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-location"),
+                "{name}"
+            );
+        }
+
+        let mut state = streaming_test_state();
+        Arc::get_mut(&mut state).unwrap().read_mode = ReadMode::Redirect;
+        *state.current_master_url.write().await =
+            spawn_lookup_master(|_| Err(tonic::Status::unavailable("master unavailable"))).await;
+        let (status, headers, _) = send_read(&state, Method::GET, "/3,01637037d6", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(VOLUME_NOT_LOCAL)
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+    }
+
+    /// A volume mounted locally while the proxy lookup ran must not be
+    /// reported as having no location: the 404 is only not-local.
+    #[tokio::test]
+    async fn test_proxied_read_local_volume_is_not_marked_no_location() {
+        for (name, locations) in [
+            ("no locations", Vec::new()),
+            (
+                "only this server listed",
+                vec![master_pb::Location {
+                    url: "127.0.0.1:8080".to_string(),
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            let locations = locations.clone();
+            *state.current_master_url.write().await =
+                spawn_lookup_master(move |vid| Ok(lookup_answer(vid, locations.clone(), ""))).await;
+            let info = ProxyRequestInfo {
+                method: Method::GET,
+                original_headers: HeaderMap::new(),
+                original_query: String::new(),
+                path: "/1,01637037d6".to_string(),
+            };
+            let resp = proxy_or_redirect_to_target(&state, info, VolumeId(1)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(
+                resp.headers()
+                    .get(VOLUME_NOT_LOCAL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("true"),
+                "{name}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.self_url = "127.0.0.1:8080".to_string();
+            s.read_mode = ReadMode::Proxy;
+        }
+        put_ec_manifest(&state, &tmp, 0x99, b"ec", false);
+        *state.current_master_url.write().await =
+            spawn_lookup_master(|vid| Ok(lookup_answer(vid, Vec::new(), ""))).await;
+        let info = ProxyRequestInfo {
+            method: Method::GET,
+            original_headers: HeaderMap::new(),
+            original_query: String::new(),
+            path: "/2,01637037d6".to_string(),
+        };
+        let resp = proxy_or_redirect_to_target(&state, info, VolumeId(2)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "EC volume");
+        assert_eq!(
+            resp.headers()
+                .get(VOLUME_NOT_LOCAL)
+                .and_then(|value| value.to_str().ok()),
+            Some("true"),
+            "EC volume"
+        );
     }
 
     /// A volume can leave after a read of it was let in. The 404 is then not one
@@ -9813,9 +10060,22 @@ pub(crate) mod tests {
         Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
         crate::storage::volume::VolumeError,
     > {
+        write_tracked_needle_to(VolumeId(1), state, n, fsync, bytes).await
+    }
+
+    async fn write_tracked_needle_to(
+        vid: VolumeId,
+        state: &Arc<VolumeServerState>,
+        n: Needle,
+        fsync: bool,
+        bytes: i64,
+    ) -> Result<
+        Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
+        crate::storage::volume::VolumeError,
+    > {
         let pending = {
             let store = state.store.read().unwrap();
-            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            let (_, vol) = store.find_volume(vid).unwrap();
             vol.track_pending_write(&n)
         };
         state
@@ -9827,7 +10087,7 @@ pub(crate) mod tests {
             intake: Default::default(),
             received: Arc::default(),
         });
-        write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
+        write_upload_needle(state, vid, n, fsync, Some(pending), charge).await
     }
 
     /// Starts an upload whose body has been sent but not ended. The first
@@ -12109,6 +12369,88 @@ pub(crate) mod tests {
             .body(Body::empty())
             .unwrap();
         delete_handler(State(state.clone()), request).await.status()
+    }
+
+    /// Uploads and deletes that wait for a disk do not take the last thread of the
+    /// runtime, which the requests for the other disks need. The status page does
+    /// not wait with them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_uploads_and_deletes_leave_the_runtime_a_thread() {
+        use crate::storage::volume::{VolumeSpec, needle_read_hook, needle_write_hook};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const FIRST_ID: u64 = 0x6e7a_2000;
+        const REQUESTS: u32 = 4;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        for vid in 2..=REQUESTS {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        let status = || status_handler(Query(ReadQueryParams::default()), State(state.clone()));
+        assert_eq!(status().await.status(), StatusCode::OK);
+
+        for delete in [false, true] {
+            let disk = Arc::new(std::sync::RwLock::new(()));
+            let waiting = Arc::new(AtomicUsize::new(0));
+            let (mut read_hooks, mut write_hooks) = (Vec::new(), Vec::new());
+            let mut requests = Vec::new();
+            let disk_hangs = disk.write().unwrap();
+            for vid in 1..=REQUESTS {
+                let id = FIRST_ID + vid as u64;
+                let (disk, waiting) = (disk.clone(), waiting.clone());
+                let wait = move |_| {
+                    waiting.fetch_add(1, Ordering::SeqCst);
+                    drop(disk.read());
+                };
+                let state = state.clone();
+                if delete {
+                    read_hooks.push(needle_read_hook::register(NeedleId(id), wait));
+                    let path = format!("/{vid},{id:x}{:08x}", 0);
+                    requests.push(tokio::spawn(async move {
+                        assert_eq!(send_delete(&state, &path).await, StatusCode::ACCEPTED);
+                    }));
+                } else {
+                    write_hooks.push(needle_write_hook::register(NeedleId(id), wait));
+                    let mut n = Needle {
+                        id: NeedleId(id),
+                        data: b"data".to_vec(),
+                        ..Needle::default()
+                    };
+                    n.checksum = CRC::new(&n.data);
+                    requests.push(tokio::spawn(async move {
+                        let vid = VolumeId(vid);
+                        let written = write_tracked_needle_to(vid, &state, n, false, 0).await;
+                        written.unwrap().unwrap();
+                    }));
+                }
+            }
+
+            // not on the runtime, whose threads can all be taken here
+            for _ in 0..500 {
+                if waiting.load(Ordering::SeqCst) == REQUESTS as usize {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let at_the_disk = waiting.load(Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let polled = state.clone();
+            tokio::spawn(async move {
+                let page = status_handler(Query(ReadQueryParams::default()), State(polled)).await;
+                tx.send(page.status())
+            });
+            let other_request = rx.recv_timeout(Duration::from_secs(5));
+            drop(disk_hangs);
+            assert_eq!(at_the_disk, REQUESTS as usize, "delete: {delete}");
+            assert_eq!(other_request, Ok(StatusCode::OK), "delete: {delete}");
+            for request in requests {
+                request.await.unwrap();
+            }
+        }
     }
 
     #[test]
@@ -14699,6 +15041,56 @@ pub(crate) mod tests {
 
         assert_eq!(send_delete(&state, &path).await, StatusCode::NOT_FOUND);
         assert!(!live(&peer_volume));
+        peer_server.abort();
+    }
+
+    /// The handler of a client that disconnects is dropped. The delete reaches
+    /// both copies all the same.
+    #[tokio::test]
+    async fn test_delete_goes_on_when_its_client_leaves() {
+        use crate::storage::super_block::ReplicaPlacement;
+
+        let id = 0x6e7a_0c50u64;
+        let live = |state: &VolumeServerState| {
+            let store = state.store.read().unwrap();
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            store.read_volume_needle(VolumeId(1), &mut n).is_ok()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+        let path = put_test_needle(&state, id, b"replicated delete");
+        let volume = state.store.read().unwrap().find_volume(VolumeId(1));
+        let two_copies = ReplicaPlacement::from_string("001").unwrap();
+        volume.unwrap().1.set_replica_placement(two_copies).unwrap();
+        let peer_tmp = tempfile::TempDir::new().unwrap();
+        let peer = volume_test_state(&peer_tmp);
+        put_test_needle(&peer, id, b"replicated delete");
+        let app = super::super::volume_server::build_admin_router(peer.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri(&path)
+            .body(Body::empty())
+            .unwrap();
+        let mut handler = Box::pin(delete_handler(State(state.clone()), request));
+        assert!(futures::poll!(handler.as_mut()).is_pending());
+        drop(handler);
+
+        let gone = async {
+            while live(&state) || live(&peer) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(10), gone).await;
+        assert!(gone.is_ok(), "{} {}", live(&state), live(&peer));
         peer_server.abort();
     }
 

@@ -305,9 +305,9 @@ func TestTruncateByPathWhoseAnswerWasLostBeforeTheFileLeft(t *testing.T) {
 	}
 }
 
-// With two filers, a refusal or a missing entry is sent to both. Neither
-// stored the change, so the file that left the path is reported as such.
-func TestAttributeChangeRefusedByTwoFilersKeepsTheMissingEntry(t *testing.T) {
+// With two filers, a refusal or a missing entry is the first one's answer. It
+// stored nothing, so the file that left the path is reported as such.
+func TestAttributeChangeRefusedWithTwoFilersKeepsTheMissingEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		left func(*attributeCASFiler)
@@ -330,8 +330,8 @@ func TestAttributeChangeRefusedByTwoFilersKeepsTheMissingEntry(t *testing.T) {
 			}
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			if fake.updates < 2 {
-				t.Fatalf("%d updates, want one to each filer", fake.updates)
+			if fake.updates != 1 {
+				t.Fatalf("%d updates, want one: the other filer has the same answer", fake.updates)
 			}
 		})
 	}

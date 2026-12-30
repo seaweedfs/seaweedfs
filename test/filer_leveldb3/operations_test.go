@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -89,7 +90,12 @@ func (c *cluster) remove(p string) error {
 }
 
 func content(seed byte, size int) []byte {
-	return bytes.Repeat([]byte{'a' + seed%26}, size)
+	data := make([]byte, size)
+	_, _ = rand.NewChaCha8([32]byte{seed}).Read(data)
+	for i := range data {
+		data[i] = 'a' + data[i]%26
+	}
+	return data
 }
 
 func TestOperations(t *testing.T) {

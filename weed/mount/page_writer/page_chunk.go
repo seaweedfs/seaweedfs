@@ -24,6 +24,9 @@ type PageChunk interface {
 	ActivityScore() int64
 	WrittenSize() int64
 	LastWriteTsNs() int64
+	// LastUsedTsNs is when the chunk was last written or read. LastWriteTsNs is
+	// when the write came, which may have waited for the chunk since.
+	LastUsedTsNs() int64
 	SaveContent(saveFn SaveToStorageFunc)
 	// writtenRanges returns the file ranges written to the chunk.
 	writtenRanges() []fileRange

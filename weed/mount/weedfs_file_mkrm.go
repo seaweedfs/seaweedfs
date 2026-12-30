@@ -126,7 +126,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	}
 
 	created := entryFullPath
-	fileHandle, openFh, existed, entryFullPath, code := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
+	fileHandle, openFh, existed, entryFullPath, code := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in, &out.EntryOut)
 	if code != fuse.OK {
 		if placeholder != nil {
 			wfs.deleteSSEPlaceholder(created, inode, placeholder)
@@ -184,7 +184,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // nothing open and takes the inode along to that file's new name, where this
 // file would be published over it. Such an inode is given back for another one.
 // If the rename was of this very file, it is opened at its new name.
-func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath, code fuse.Status) {
+func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath, code fuse.Status) {
 	created := path
 	var followed uint64
 	for {
@@ -212,11 +212,11 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		// persisted the entry, so its handle starts clean. A new handle is in that
 		// state before anything can find it.
 		var again bool
-		fh, openFh, existed, again = wfs.fhMap.AcquireCreatedFileHandle(wfs, path, inode, entry, deferred, appendMode)
+		fh, openFh, existed, again = wfs.fhMap.AcquireCreatedFileHandle(wfs, path, inode, entry, deferred, in)
 		found := true
 		if !again {
 			createHandleVisible(fh)
-			if !existed || wfs.installOverHandle(fh, path, path != created, entry, deferred) {
+			if !existed || wfs.installOverHandle(fh, path, path != created, entry, deferred, in) {
 				return fh, openFh, existed, path, fuse.OK
 			}
 			wfs.ReleaseHandle(openFh)
@@ -288,7 +288,7 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 // not on one an event took to another name since. At a name the file was
 // renamed to, fh is another open's, and is kept as it is if it holds the file.
 // Installed under the handle's lock, as events install theirs.
-func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bool, entry *filer_pb.Entry, deferred bool) bool {
+func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bool, entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) bool {
 	fhActiveLock := wfs.fhLockTable.AcquireLock("Create", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if inode, found := wfs.inodeToPath.GetInode(path); !found || inode != fh.inode {
@@ -298,9 +298,20 @@ func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bo
 		held, _, _ := fh.fileIdentity()
 		return held != 0 && held == entry.Attributes.Inode
 	}
+	fh.changedHere()
 	fh.SetEntry(entry)
-	fh.installCreated(entry, deferred)
+	fh.installCreated(entry, deferred, createTruncatedBy(in))
 	return true
+}
+
+// createTruncatedBy returns who opened a file by in to have it empty, whether
+// it was there or not, and nil for an open that asked for something else.
+func createTruncatedBy(in *fuse.CreateIn) *fuse.Owner {
+	if in.Flags&(syscall.O_TRUNC|syscall.O_EXCL) != syscall.O_TRUNC {
+		return nil
+	}
+	opener := in.Caller.Owner
+	return &opener
 }
 
 // Delete only the acknowledged placeholder. The filer compares and deletes it
@@ -591,7 +602,7 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		}
 	}
 	var answerLost atomic.Bool
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq, &answerLost)
+	resp, replaced, err := wfs.streamDeleteEntry(context.Background(), deleteReq, entry, &answerLost)
 	if err != nil {
 		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
@@ -623,6 +634,10 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	}
 	if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 		glog.Warningf("unlink %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
+		replaced = true
+	}
+	if replaced {
+		// The filer has something else at the name than the cache.
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 	}
 	wfs.inodeToPath.TouchDirectory(dirFullPath)
@@ -813,7 +828,7 @@ func (wfs *WFS) ownExclusiveCreate(dir util.FullPath, sent *filer_pb.Entry) (sto
 	if sent.GetAttributes().GetInode() == 0 || sent.GetAttributes().GetMtimeNs() == 0 {
 		return nil, 0
 	}
-	entry, tsNs := wfs.lookupRefusedEntry(context.Background(), string(dir), sent.GetName())
+	entry, tsNs, _ := wfs.lookupRefusedEntry(context.Background(), string(dir), sent.GetName())
 	if !storedBySend(entry, sent, sent) {
 		return nil, 0
 	}
@@ -1221,7 +1236,7 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
 			refused = errors.Is(createErr, filer_pb.ErrEntryAlreadyExists)
 			if refused {
-				stored, tsNs := wfs.lookupRefusedEntry(context.Background(), dir, requestEntry.Name)
+				stored, tsNs, _ := wfs.lookupRefusedEntry(context.Background(), dir, requestEntry.Name)
 				if stored == nil { // removed again, or no answer
 					return fmt.Errorf("create %s: what refused it is not there", entryPath)
 				}
@@ -1303,6 +1318,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 	number := truncated.GetAttributes().GetInode()
 	if held, _, _ := fh.fileIdentity(); held == 0 || number == 0 || held == number {
 		fh.ResetDirtyPages()
+		fh.changedHere()
 		fh.SetEntry(truncated)
 		fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
 	}

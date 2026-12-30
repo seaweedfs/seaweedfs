@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"syscall"
 	"time"
@@ -172,6 +173,10 @@ func (wfs *WFS) findOtherName(ctx context.Context, inode uint64) (util.FullPath,
 	return path, fuse.OK
 }
 
+// errInodeNotIndexed is one filer's answer only: another one, with a store of
+// its own, may have the file already, so the walk goes on to it.
+var errInodeNotIndexed = errors.New("no indexed file has the inode")
+
 // exportedPath returns the path of a file that this mount does not remember, by
 // the filer's index, or by the record a mount left there while it had it open.
 func (wfs *WFS) exportedPath(ctx context.Context, inode uint64) (util.FullPath, fuse.Status) {
@@ -182,12 +187,15 @@ func (wfs *WFS) exportedPath(ctx context.Context, inode uint64) (util.FullPath, 
 			if err == nil {
 				path = util.NewFullPath(resp.Directory, resp.Entry.Name)
 			}
+			if status.Code(err) == codes.NotFound {
+				return errInodeNotIndexed
+			}
 			return err
 		})
 		if err == nil {
 			return path, fuse.OK
 		}
-		if code := status.Code(err); code != codes.NotFound && code != codes.Unimplemented {
+		if !errors.Is(err, errInodeNotIndexed) && status.Code(err) != codes.Unimplemented {
 			glog.Warningf("look up nfs export handle %d: %v", inode, err)
 			return "", fuse.EIO
 		}

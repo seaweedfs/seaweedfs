@@ -65,7 +65,7 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 func (fs *FilerServer) committedThroughTsNs() int64 {
 	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		tsNs = min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon))
+		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)))
 	}
 	return tsNs
 }
@@ -108,7 +108,7 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
 	snapshotTsNs := fs.filer.LocalDeliveredThroughTsNs(nowNs)
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		snapshotTsNs = min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon))
+		snapshotTsNs = ma.ClaimThrough(min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon)))
 	}
 	return snapshotTsNs
 }
@@ -283,15 +283,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	routed := req.OExcl || conditionIsSet(req.Condition)
 	if !req.IsMoved && routed {
 		fullpath := util.NewFullPath(req.Directory, req.Entry.Name)
+		key := entryRouteKey(fullpath)
 		// Held apart from the named resp, which the local path below writes into:
 		// a failed forward must not leave it nil.
 		var ownerResp *filer_pb.CreateEntryResponse
 		// A scoped caller's token goes along (withCallerAuthContext), and the
 		// owner runs every scope check again before it applies the create.
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, entryRouteKey(fullpath), func(owner pb.ServerAddress) error {
+		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
 			fs.moveCreate(req, owner)
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
@@ -675,6 +676,8 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_LOCK_NOT_HELD
 	case errors.Is(err, filer_pb.ErrStoreNotShared):
 		return filer_pb.FilerError_STORE_NOT_SHARED
+	case errors.Is(err, filer_pb.ErrReadOnly):
+		return filer_pb.FilerError_READ_ONLY
 	}
 	return filer_pb.FilerError_OK
 }
@@ -698,10 +701,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// bounds this to one hop: a forwarded transaction is applied only by the
 	// owner in this filer's ring, and refused with a status the sender retries.
 	if req.RouteKey != "" && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, req.RouteKey); filer_pb.IsNotWriteOwner(err) {
+		if err := fs.checkForwardedWrite(ctx, req.RouteKey); err != nil {
 			return &filer_pb.ObjectTransactionResponse{}, err
-		} else if err != nil {
-			return &filer_pb.ObjectTransactionResponse{Error: err.Error()}, nil
 		}
 	}
 	if req.RouteKey != "" && !req.IsMoved {
@@ -723,7 +724,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		var resp *filer_pb.ObjectTransactionResponse
 		handled, err := fs.forwardToWriteOwner(ctx, req.RouteKey, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s: forwarding to owner %s", req.LockKey, owner)
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, req.RouteKey, owner, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
 				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
 				if e == nil {
@@ -763,8 +764,16 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			uploadPath = util.NewFullPath(m.Directory, m.Name)
 		}
 	}
+	// A recompute under a condition writes the pointer entry it was checked on:
+	// lock that too, or a plain write of it lands between check and write.
+	var pointerPath util.FullPath
+	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_RECOMPUTE_LATEST && conditionIsSet(m.Condition) {
+			pointerPath = util.JoinPath(m.Directory, m.Name)
+		}
+	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey))
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath)
 	defer unlock()
 
 	// Under the same lock the first application committed with, a failover
@@ -1409,12 +1418,52 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 	if entry.Remote != nil {
 		entry.TtlSec = 0
 	}
+	if quotaRule := fs.quotaRuleToPass(ctx, entry); quotaRule != "" {
+		ctx = context.WithValue(ctx, pastQuotaKey{}, quotaRule)
+	}
 	so, err := fs.detectStorageOption(ctx, string(entry.FullPath), "", "", entry.TtlSec, "", "", "", "")
 	if err != nil {
 		return nil, err
 	}
 	entry.ApplyStorageTtl(so.TtlSeconds)
 	return so, nil
+}
+
+// pastQuotaKey carries the rule quota enforcement set, which the write may pass
+// where no other rule makes its path read-only.
+type pastQuotaKey struct{}
+
+// isDeleteRecord reports whether entry is what a delete in a versioned bucket
+// stores: the delete marker in a .versions folder, or that folder, which names
+// the latest version that is left. Neither holds data.
+func isDeleteRecord(entry *filer.Entry) bool {
+	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil || len(entry.HardLinkId) > 0 {
+		return false
+	}
+	dir, name := entry.FullPath.DirAndName()
+	if entry.IsDirectory() {
+		return strings.HasSuffix(name, s3_constants.VersionsFolder)
+	}
+	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && strings.HasPrefix(name, "v_") &&
+		string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true"
+}
+
+// quotaRuleToPass is the rule of entry's bucket, when entry is what a delete
+// stores, its path is read-only and the bucket has a quota: enforcement sets the
+// flag on that rule, and a bucket over quota still takes deletes.
+func (fs *FilerServer) quotaRuleToPass(ctx context.Context, entry *filer.Entry) string {
+	if !isDeleteRecord(entry) || !fs.filer.FilerConf.MatchStorageRule(string(entry.FullPath)).ReadOnly {
+		return ""
+	}
+	bucket := fs.filer.DetectBucket(entry.FullPath)
+	if bucket == "" {
+		return ""
+	}
+	bucketEntry, err := fs.filer.FindEntry(ctx, util.NewFullPath(fs.filer.DirBucketsPath, bucket))
+	if err != nil || bucketEntry.Quota <= 0 {
+		return ""
+	}
+	return fs.filer.DirBucketsPath + "/" + bucket + "/"
 }
 
 // applyObjectMutation applies a single mutation while the transaction's path
@@ -1800,10 +1849,11 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	routed := conditionIsSet(req.Condition) || len(req.ExpectedExtended) > 0
 	if !req.IsMoved && routed {
 		var ownerResp *filer_pb.UpdateEntryResponse
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, entryRouteKey(util.FullPath(fullpath)), func(owner pb.ServerAddress) error {
+		key := entryRouteKey(util.FullPath(fullpath))
+		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.UpdateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
@@ -2198,7 +2248,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		resp, err = fs.appendToEntry(ctx, req, key)
 	}
 	if err == nil {
-		resp.ConditionsChecked = conditions
+		resp.ConditionsChecked, resp.LogSignature = conditions, fs.filer.Signature
 		return resp, nil
 	}
 	var refused *appendConditionRefused
@@ -2249,7 +2299,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	lockClient := fs.newLockClient()
 	lock := lockClient.NewBlockingLongLivedLock(string(fullpath), string(fs.option.Host), 0)
 	if lock == nil {
-		return nil, fmt.Errorf("failed to acquire lock for %s", fullpath)
+		// As when the host of the filer that grants it is gone, and the masters
+		// have not noticed yet. Nothing is stored: the caller may send it again.
+		return nil, filer_pb.LockUnsettledError("failed to acquire lock for %s; retry the request", fullpath)
 	}
 	defer lock.Stop()
 	generation := lock.Generation()
@@ -2340,6 +2392,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
+	// A lookup makes up for a size that lacks the chunks. The reply and the event
+	// have the entry as it is here.
+	entry.FileSize = uint64(offset)
 	if len(req.Chunks) > 0 {
 		entry.ClearContentDigest()
 		// New content moves the mtime and ctime, as a write does; one ahead of
@@ -2369,13 +2424,14 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// is not conditional, so a lapse after this check still goes unnoticed.
 	if !lock.IsLocked() || lock.Generation() != generation {
 		fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(entry.GetChunks(), appended))
-		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("lost distributed lock for %s; retry the request", fullpath)
+		return &filer_pb.AppendToEntryResponse{}, filer_pb.LockUnsettledError("lost distributed lock for %s; retry the request", fullpath)
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs(), ResendChecked: resend}, err
+	event := eventSink.Last()
+	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err
 }
 
 // appendResendMissing returns the chunks of req's resend that entryChunks does

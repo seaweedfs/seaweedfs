@@ -105,7 +105,7 @@ func TestEvictOneWritableChunk_SkipsGappyChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatalf("EvictOneWritableChunk returned false; expected contiguous chunk 2 to be evictable")
 	}
 	if _, stillWritable := up.writableChunks[LogicChunkIndex(2)]; stillWritable {
@@ -167,7 +167,7 @@ func TestEvictOneWritableChunk_FallbackPicksOldestGappy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatalf("fallback must seal a gappy chunk to free a Reserve slot")
 	}
 	if _, stillWritable := up.writableChunks[LogicChunkIndex(0)]; stillWritable {
@@ -202,7 +202,7 @@ func TestEvictOneWritableChunk_PrefersStrictOverFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatalf("EvictOneWritableChunk returned false")
 	}
 	if _, stillWritable := up.writableChunks[LogicChunkIndex(1)]; stillWritable {

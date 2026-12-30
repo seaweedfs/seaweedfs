@@ -280,9 +280,25 @@ func DownloadFile(fileUrl string, jwt string, offset ...int64) (filename string,
 	return DownloadFileWithClient(GetGlobalHttpClient(), fileUrl, jwt, offset...)
 }
 
+// HTTPStatusError is a read the server answered with a non-file status (or a
+// partial answer that did not honor the requested range). It keeps the status
+// code separate from its text so callers can classify the answer without
+// matching words in the URL or the status line, such as a host name that
+// happens to contain a transient keyword.
+type HTTPStatusError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *HTTPStatusError) Error() string { return e.Err.Error() }
+
+func (e *HTTPStatusError) Unwrap() error { return e.Err }
+
 // DownloadFileWithClient is like DownloadFile but uses the provided HTTP client
 // instead of the global one. This is used by filer.sync to download from
-// remote clusters that use different TLS certificates.
+// remote clusters that use different TLS certificates. On a 404 the response
+// headers are returned as header, so a caller can tell a volume server that
+// does not hold the volume (VolumeNotLocalHeader) from a missing needle.
 func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string, jwt string, offset ...int64) (filename string, header http.Header, resp *http.Response, e error) {
 	if client == nil {
 		return "", nil, nil, fmt.Errorf("nil HTTP client in DownloadFileWithClient")
@@ -307,23 +323,24 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		return "", nil, nil, err
 	}
 
+	// the body of an error status, or of a redirect the client did not follow, is not the file
+	if response.StatusCode >= http.StatusMultipleChoices {
+		responseHeader := response.Header
+		CloseResponse(response)
+		if response.StatusCode == http.StatusNotFound {
+			return "", responseHeader, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)}
+		}
+		return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s", fileUrl, response.Status)}
+	}
+
 	if rangeOffset > 0 {
 		expected := fmt.Sprintf("bytes %d-", rangeOffset)
 		if response.StatusCode != http.StatusPartialContent ||
 			!strings.HasPrefix(response.Header.Get("Content-Range"), expected) {
 			CloseResponse(response)
-			return "", nil, nil, fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
-				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))
+			return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
+				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))}
 		}
-	}
-
-	// the body of an error status, or of a redirect the client did not follow, is not the file
-	if response.StatusCode >= http.StatusMultipleChoices {
-		CloseResponse(response)
-		if response.StatusCode == http.StatusNotFound {
-			return "", nil, nil, fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)
-		}
-		return "", nil, nil, fmt.Errorf("%s: %s", fileUrl, response.Status)
 	}
 
 	header = response.Header
@@ -448,7 +465,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	progress.answer()
 	if r.StatusCode >= 400 {
 		if r.StatusCode == http.StatusNotFound {
-			return true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
+			return true, &HTTPStatusError{StatusCode: r.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)}
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
 			return tooManyRequestsRetryable(), tooManyRequestsError(fileUrl, r)
@@ -629,7 +646,7 @@ func statusErrorOf(fileUrl string, r *http.Response) error {
 
 // tooManyRequestsError is a 429 read refusal, matching ErrTooManyRequests.
 func tooManyRequestsError(fileUrl string, r *http.Response) error {
-	return withRetryAfter(fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests), r)
+	return withRetryAfter(&HTTPStatusError{StatusCode: r.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)}, r)
 }
 
 // tooManyRequestsRetryable reports whether a read refused with 429 is retried.
@@ -663,7 +680,7 @@ func withRetryAfter(err error, r *http.Response) error {
 // at most unwantedBodyTimeout for that message and otherwise returns the
 // status alone. A 429 or 503 is marked as a refusal.
 func StatusError(fileUrl string, r *http.Response) error {
-	err := statusText(fileUrl, r)
+	err := &HTTPStatusError{StatusCode: r.StatusCode, Err: statusText(fileUrl, r)}
 	switch r.StatusCode {
 	case http.StatusTooManyRequests:
 		return refusedError{err, ErrTooManyRequests}
@@ -734,6 +751,16 @@ func readUnwantedBody(resp *http.Response, read func()) bool {
 		go resp.Body.Close()
 		return false
 	}
+}
+
+// ReadErrorBody returns up to limit bytes of a failed answer's body, or nothing
+// when it does not end within unwantedBodyTimeout.
+func ReadErrorBody(resp *http.Response, limit int64) []byte {
+	var body []byte
+	if !readUnwantedBody(resp, func() { body, _ = io.ReadAll(io.LimitReader(resp.Body, limit)) }) {
+		return nil
+	}
+	return body
 }
 
 // CloseResponse reads what is left of the body, so that the connection can be

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -236,6 +237,7 @@ copying:
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
+			fhOut.changedHere()
 			// Copied bytes land where they were copied, not at the stored
 			// end, whichever exit the copy takes.
 			fhOut.nonAppendWrite = true
@@ -312,6 +314,11 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 			glog.V(1).Infof("CopyFileRange server-side copy %s => %s completed (%d bytes)", copyRequest.srcPath, copyRequest.dstPath, copyRequest.sourceSize)
 		}
 		wfs.applyServerSideWholeFileCopyResult(fhIn, fhOut, copyRequest.dstPath, entry, entryVersionTsNs, copyRequest.sourceSize)
+		if err == nil && wfs.lostChunkOrder(copyRequest.dstPath, entry.GetChunks()) {
+			glog.V(0).Infof("CopyFileRange server-side copy %s => %s: the filer keeps no order of overlapping chunks, copying them here", copyRequest.srcPath, copyRequest.dstPath)
+			status := wfs.emptyCopy(fhOut, copyRequest.dstPath)
+			return 0, status != fuse.OK, status
+		}
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
@@ -344,6 +351,7 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 		return
 	}
 
+	fhOut.changedHere()
 	fhOut.SetEntry(entry)
 	// Enroll the install in the versioned-base protocol: the copy's own
 	// event must read as a no-op against this base, not as a foreign change
@@ -362,6 +370,65 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 	// would write onto the same /dev/fuse fd the kernel is still waiting
 	// on for this request's reply, deadlocking the mount. The kernel will
 	// re-read attrs once its attr-cache TTL expires.
+}
+
+// lostChunkOrder reports whether copied, the chunks of a copy the filer made,
+// may read otherwise than the file it is of. Filers before 4.57 give them no
+// time, which tells the newer of two that overlap.
+func (wfs *WFS) lostChunkOrder(path util.FullPath, copied []*filer_pb.FileChunk) bool {
+	if !mayOverlap(copied) || filer.LatestModifiedTsNs(copied) != 0 {
+		return false
+	}
+	wfs.readAuth.Track(path, copied)
+	ctx, cancel := context.WithTimeout(context.Background(), filerCopyReadbackTimeout)
+	defer cancel()
+	for _, chunk := range copied {
+		if !chunk.IsChunkManifest {
+			return true
+		}
+		// The filer gives a manifest no time, only what it holds.
+		held, err := truncateManifestResolver(ctx, wfs, chunk)
+		if err != nil {
+			glog.Warningf("CopyFileRange server-side copy %s: manifest %s: %v", path, chunk.GetFileIdString(), err)
+			return true
+		}
+		if filer.LatestModifiedTsNs(held) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// mayOverlap reports whether two of chunks hold the same bytes of a file, or
+// may: those a manifest holds are not known here.
+func mayOverlap(chunks []*filer_pb.FileChunk) bool {
+	if filer.HasChunkManifest(chunks) {
+		return true
+	}
+	end := int64(0)
+	for _, chunk := range slices.SortedFunc(slices.Values(chunks), func(a, b *filer_pb.FileChunk) int { return cmp.Compare(a.Offset, b.Offset) }) {
+		if chunk.Offset < end {
+			return true
+		}
+		end = chunk.Offset + int64(chunk.Size)
+	}
+	return false
+}
+
+// emptyCopy cuts the destination of a copy that the filer got wrong to
+// nothing, for the mount to copy over: a program that ends before that is done
+// leaves a shorter file, not one with other bytes.
+func (wfs *WFS) emptyCopy(fhOut *FileHandle, path util.FullPath) fuse.Status {
+	fhOut.entryLock.Lock()
+	defer fhOut.entryLock.Unlock()
+	fhOut.entry.Lock()
+	defer fhOut.entry.Unlock()
+	if _, status := wfs.resizeEntry(context.Background(), fhOut.inode, path, fhOut, fhOut.entry.Entry, 0); status != fuse.OK {
+		return status
+	}
+	fhOut.dirtyMetadata.Store(true)
+	fhOut.dirtyContent = true
+	return fuse.OK
 }
 
 func (wfs *WFS) updateServerSideWholeFileCopyMetaCache(dstPath util.FullPath, entry *filer_pb.Entry) {

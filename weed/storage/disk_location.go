@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,8 +49,14 @@ type DiskLocation struct {
 	// to the master so balancing can see real disk fullness, not just slot counts.
 	diskTotalBytes atomic.Uint64
 	diskFreeBytes  atomic.Uint64
-	volumes        map[needle.VolumeId]*Volume
-	volumesLock    sync.RWMutex
+	// writeStalled: as of the last heartbeat, a write to one of the volumes had
+	// been running for longer than stalledWriteTime.
+	writeStalled atomic.Bool
+	volumes      map[needle.VolumeId]*Volume
+	volumesLock  sync.RWMutex
+
+	vidStamp        atomic.Value // string: the stamp Directory has
+	vidStampWriting atomic.Bool
 
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume
@@ -83,8 +91,14 @@ type DiskLocation struct {
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
 	// read-only and the location offers no free slots. Fixed at startup.
 	readOnlyMount bool
-	syncBatch     SyncBatchOption
-	closeCh       chan struct{}
+	// turnedReadOnly: the filesystem of dir or idxDir became read-only while the
+	// server runs, as Linux does when it finds an error in one. The volumes are
+	// read as before and take no writes or deletes. It holds the number of the
+	// last time that was found, 0 once the disk takes writes, so that a check
+	// does not clear what was found after it had looked.
+	turnedReadOnly atomic.Uint64
+	syncBatch      SyncBatchOption
+	closeCh        chan struct{}
 }
 
 func GenerateDirUuid(dir string) (dirUuidString string, err error) {
@@ -804,7 +818,8 @@ func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSiz
 			continue
 		}
 		if volumeSizeLimit > 0 {
-			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+			// without waiting for a write in progress; a volume not read yet counts
+			if size, ok := v.peekDatSize(); ok && size >= volumeSizeLimit {
 				continue
 			}
 		}
@@ -920,6 +935,12 @@ func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow
 	return isLow, desc
 }
 
+// IsUnavailable tells whether the last disk check found the disk failing. The
+// master hears of nothing on it, volumes or EC shards, until it works again.
+func (l *DiskLocation) IsUnavailable() bool {
+	return l.isDiskUnavailable.Load()
+}
+
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
 	if dir, e := filepath.Abs(l.Directory); e == nil {
@@ -952,5 +973,61 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 		}
 
 		glog.V(logLevel).Infof("dir %s %s", dir, desc)
+	}
+	l.checkReadOnly(false)
+}
+
+// isReadOnly reports whether the filesystem of the location takes no writes.
+func (l *DiskLocation) isReadOnly() bool {
+	return l.readOnlyMount || l.turnedReadOnly.Load() > 0
+}
+
+// checkReadOnly looks whether a filesystem turned read-only, or back. On newer
+// kernels ext4 does not say so when it has stopped the writes after an error.
+// If there is a reason to ask, it is tried out.
+func (l *DiskLocation) checkReadOnly(writeFailed bool) {
+	if l.readOnlyMount {
+		return
+	}
+	if util.IsReadOnlyMount(l.Directory) || util.IsReadOnlyMount(l.IdxDirectory) {
+		l.foundReadOnly()
+	} else if seen := l.turnedReadOnly.Load(); writeFailed || seen > 0 {
+		l.settleReadOnly(seen, errors.Join(tryNewFile(l.Directory), tryNewFile(l.IdxDirectory)))
+	}
+}
+
+// tryNewFile creates a file in dir and removes it. A full disk takes writes
+// again once there is room, so that is no failure.
+func tryNewFile(dir string) error {
+	f, err := os.CreateTemp(dir, ".takes_writes_*")
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return nil
+}
+
+// settleReadOnly takes in what trying has shown. Only a file that could be
+// created clears the mark, and only if nothing has found the disk read-only
+// since seen, before the try. Another error tells neither way.
+func (l *DiskLocation) settleReadOnly(seen uint64, tried error) {
+	if errors.Is(tried, syscall.EROFS) {
+		l.foundReadOnly()
+	} else if tried == nil && seen > 0 && l.turnedReadOnly.CompareAndSwap(seen, 0) {
+		glog.V(0).Infof("%s takes writes again", l.Directory)
+	}
+}
+
+// readOnlyFindings numbers the times a disk was found read-only. No number is
+// used twice.
+var readOnlyFindings atomic.Uint64
+
+func (l *DiskLocation) foundReadOnly() {
+	if l.turnedReadOnly.Swap(readOnlyFindings.Add(1)) == 0 {
+		glog.Errorf("%s turned read-only: its volumes take no writes, and no new volumes go there", l.Directory)
 	}
 }

@@ -787,6 +787,51 @@ func TestAttributeSaveSurvivesInterrupt(t *testing.T) {
 	}
 }
 
+// The mount's copy of the file is out of date, and one of its filers is down.
+// The live filer's answer decides: the change is made on the entry it has now,
+// or fails because there is none, without waiting for the other filer.
+func TestAttributeSaveOverAStaleCopyWithAFilerDown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		updateErr error
+		want      fuse.Status
+		updates   int
+	}{
+		{"changed", nil, fuse.OK, 2},
+		{"removed", status.Error(codes.NotFound, "not found /dir/file"), fuse.ENOENT, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.atimeMap = make(map[uint64]time.Time)
+			down := wfs.option.FilerAddresses[0]
+			fake := &attributeCASFiler{entry: attributeAppendEntry(300), updateErr: tc.updateErr}
+			startFakeFiler(t, wfs, fake)
+			wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, down)
+			path := util.FullPath("/dir/file")
+			wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
+			wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+			wfs.inodeToPath.MarkChildrenCached(util.FullPath("/dir"))
+			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", attributeAppendEntry(1)), 1); err != nil {
+				t.Fatal(err)
+			}
+			in := &fuse.SetAttrIn{}
+			in.NodeId = 42
+			in.Valid, in.Mode = fuse.FATTR_MODE, 0600
+			if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != tc.want {
+				t.Fatalf("chmod = %v, want %v", code, tc.want)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.updates != tc.updates {
+				t.Fatalf("the update was sent %d times, want %d", fake.updates, tc.updates)
+			}
+			if len(fake.entry.Chunks) != 300 {
+				t.Fatalf("the file has %d chunks after the chmod, want the 300 it had", len(fake.entry.Chunks))
+			}
+		})
+	}
+}
+
 // The test mount maps local uid 1000 to filer uid 2000, so a file the filer
 // records as uid 1000 reads back as local 1000 and maps forward to 2000.
 func TestAttributeSaveKeepsCollidingFilerIds(t *testing.T) {

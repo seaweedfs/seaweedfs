@@ -43,7 +43,7 @@ func TestKeepRemoteObjectMarkerOnlyLivesOnDeleteEvents(t *testing.T) {
 	f := newTestFiler(t, store, NewFilerRemoteStorage())
 	ctx := context.Background()
 	planted := func() map[string][]byte {
-		return map[string][]byte{ExtKeepRemoteObjectKey: []byte("true"), "Seaweed-Other": []byte("kept")}
+		return map[string][]byte{ExtKeepRemoteObjectKey: []byte("true"), ExtReplacedByRenameKey: []byte("true"), "Seaweed-Other": []byte("kept")}
 	}
 	dir := &Entry{FullPath: "/buckets/b/dir", Attr: Attr{Mode: os.ModeDir | 0755}}
 	file := &Entry{FullPath: "/buckets/b/dir/obj.bin", Attr: Attr{Mode: 0644}, Extended: planted()}
@@ -55,6 +55,7 @@ func TestKeepRemoteObjectMarkerOnlyLivesOnDeleteEvents(t *testing.T) {
 
 	stored := store.entries[string(file.FullPath)]
 	require.NotContains(t, stored.Extended, ExtKeepRemoteObjectKey, "a client must not be able to store the marker")
+	require.NotContains(t, stored.Extended, ExtReplacedByRenameKey, "nor this one, peers would keep the file when it is deleted")
 	require.Contains(t, stored.Extended, "Seaweed-Other")
 
 	ordinaryCtx, ordinary := WithMetadataEventSink(ctx)

@@ -1199,7 +1199,7 @@ func (e *EmbeddedIamApi) GetPolicyVersion(ctx context.Context, values url.Values
 	}
 
 	isDefaultVersion := true
-	document := string(policyDocumentJSON)
+	document := iamlib.PolicyDocumentText(policyDocumentJSON)
 	resp.GetPolicyVersionResult.PolicyVersion = iam.PolicyVersion{
 		VersionId:        &versionID,
 		IsDefaultVersion: &isDefaultVersion,
@@ -1391,7 +1391,8 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 	if resource == "*" {
 		return "*", true
 	}
-	res := strings.Split(resource, ":")
+	// the path may hold colons itself, as in ${aws:username}
+	res := strings.SplitN(resource, ":", 6)
 	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 		return "", false
 	}
@@ -1468,6 +1469,14 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName string) 
 	return aggregated, nil
 }
 
+// inlinePolicyErrCode is the code for an inline policy that was not stored.
+func inlinePolicyErrCode(err error) string {
+	if errors.Is(err, credential.ErrPolicyNotKept) {
+		return iam.ErrCodeInvalidInputException
+	}
+	return iam.ErrCodeServiceFailureException
+}
+
 // PutUserPolicy attaches a policy to a user.
 func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamPutUserPolicyResponse, *iamError) {
 	resp := &iamPutUserPolicyResponse{}
@@ -1496,7 +1505,7 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		ctx := context.Background()
 		if e.credentialManager != nil {
 			if storeErr := e.credentialManager.PutUserInlinePolicy(ctx, userName, policyName, policyDocument); storeErr != nil {
-				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: storeErr}
+				return resp, &iamError{Code: inlinePolicyErrCode(storeErr), Error: storeErr}
 			}
 		}
 
@@ -1541,7 +1550,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 				if err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-				resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+				resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 				return resp, nil
 			}
 			// The user has stored inline policies, but none by this name
@@ -1612,7 +1621,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		if err != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+		resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 		return resp, nil
 	}
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
@@ -2463,7 +2472,7 @@ func (e *EmbeddedIamApi) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 		}
 	}
 	s3cfg.Groups = append(s3cfg.Groups, &iam_pb.Group{Name: groupName})
-	resp.CreateGroupResult.Group.GroupName = &groupName
+	resp.CreateGroupResult.Group = iamlib.NewGroup(groupName)
 	return resp, nil
 }
 
@@ -2541,7 +2550,7 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			resp.GetGroupResult.Group.GroupName = &g.Name
+			resp.GetGroupResult.Group = iamlib.NewGroup(g.Name)
 			for _, member := range g.Members {
 				user := iamlib.NewUser(member)
 				resp.GetGroupResult.Users = append(resp.GetGroupResult.Users, &user)
@@ -2555,8 +2564,8 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 func (e *EmbeddedIamApi) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *iamListGroupsResponse {
 	resp := &iamListGroupsResponse{}
 	for _, g := range s3cfg.Groups {
-		name := g.Name
-		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(g.Name)
+		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)
 	}
 	return resp
 }
@@ -2726,8 +2735,8 @@ func (e *EmbeddedIamApi) ListGroupsForUser(s3cfg *iam_pb.S3ApiConfiguration, val
 	for _, g := range s3cfg.Groups {
 		for _, m := range g.Members {
 			if m == userName {
-				name := g.Name
-				resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &iam.Group{GroupName: &name})
+				group := iamlib.NewGroup(g.Name)
+				resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &group)
 				break
 			}
 		}
@@ -2771,7 +2780,7 @@ func (e *EmbeddedIamApi) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("group %s does not exist", groupName)}
 	}
 	if err := e.credentialManager.PutGroupInlinePolicy(context.Background(), groupName, policyName, policyDocument); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: inlinePolicyErrCode(err), Error: err}
 	}
 	// DoActions reloads the IAM configuration for PutGroupPolicy, so the
 	// engine registration via hydrateRuntimePolicies happens there. No
@@ -2809,7 +2818,7 @@ func (e *EmbeddedIamApi) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	resp.GetGroupPolicyResult.GroupName = groupName
 	resp.GetGroupPolicyResult.PolicyName = policyName
-	resp.GetGroupPolicyResult.PolicyDocument = string(docJSON)
+	resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(docJSON)
 	return resp, nil
 }
 
@@ -2891,17 +2900,59 @@ func iamRequiresAdminForOthers(action string) bool {
 	return iamSelfServiceActions[action]
 }
 
-// iamSelfTargetActions are authorized against the target identity's ARN so a
-// policy can scope the grant (arn:aws:iam:::user/team-parent). The target
-// parameter is action-specific (UserName for most, ParentUser for
-// CreateServiceAccount).
-var iamSelfTargetActions = map[string]bool{
-	"CreateServiceAccount": true,
-	"TagUser":              true,
+// iamActsOnCaller returns true if the action is about the caller when it names no user.
+func iamActsOnCaller(action string) bool {
+	return iamSelfServiceActions[action] || action == "ListUserPolicies"
 }
 
-func iamRequiresSelfTarget(action string) bool {
-	return iamSelfTargetActions[action]
+// iamActionResources are the ARNs an action is authorized against, all of them: the
+// user, group or policy it names, as in AWS, so that a policy can say which ones a
+// grant or a denial is for (arn:aws:iam:::user/team-parent), and the name a rename
+// gives. The account segment stays empty so existing arn:aws:iam:::* wildcard
+// grants keep matching. An action that names none of them is authorized against the
+// wildcard.
+func iamActionResources(action, targetUserName string, form url.Values) []string {
+	var kind string
+	var names []string
+	switch action {
+	case "CreateUser", "GetUser", "UpdateUser", "DeleteUser", "SetUserStatus",
+		"TagUser", "UntagUser", "ListUserTags",
+		"CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys",
+		"PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy", "ListUserPolicies",
+		"AttachUserPolicy", "DetachUserPolicy", "ListAttachedUserPolicies",
+		"ListGroupsForUser", "CreateServiceAccount":
+		kind, names = "user/", []string{targetUserName}
+		if action == "UpdateUser" {
+			names = append(names, form.Get("NewUserName"))
+		}
+	case "CreateGroup", "GetGroup", "UpdateGroup", "DeleteGroup",
+		"AddUserToGroup", "RemoveUserFromGroup",
+		"PutGroupPolicy", "GetGroupPolicy", "DeleteGroupPolicy", "ListGroupPolicies",
+		"AttachGroupPolicy", "DetachGroupPolicy", "ListAttachedGroupPolicies":
+		kind, names = "group/", []string{form.Get("GroupName")}
+		if action == "UpdateGroup" {
+			names = append(names, form.Get("NewGroupName"))
+		}
+	case "CreatePolicy":
+		kind, names = "policy/", []string{form.Get("PolicyName")}
+	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
+		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions":
+		// weed iam goes by the whole name after policy/, the S3 gateway leaves
+		// out a path before it
+		_, name, _ := strings.Cut(form.Get("PolicyArn"), ":policy/")
+		withoutPath, _ := iamPolicyNameFromArn(form.Get("PolicyArn"))
+		kind, names = "policy/", []string{name, withoutPath}
+	}
+	var resources []string
+	for _, name := range names {
+		if name != "" {
+			resources = append(resources, "arn:aws:iam:::"+kind+name)
+		}
+	}
+	if len(resources) == 0 {
+		return []string{"arn:aws:iam:::*"}
+	}
+	return slices.Compact(resources)
 }
 
 func iamRequestNamesTags(values url.Values) bool {
@@ -2975,26 +3026,25 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 			return errCode
 		}
 	}
-	// Self-target actions authorize against the target identity's ARN. The
-	// account segment stays empty so existing arn:aws:iam:::* wildcard
-	// grants keep matching.
-	resource := "arn:aws:iam:::*"
-	if iamRequiresSelfTarget(action) && targetUserName != "" {
-		resource = fmt.Sprintf("arn:aws:iam:::user/%s", targetUserName)
+	if targetUserName == "" && iamActsOnCaller(action) {
+		targetUserName = identity.Name
 	}
-	if iamRequiresAdminForOthers(action) && (iam.selfServiceRequiresGrant || hasSessionToken(r)) {
-		target := targetUserName
-		if target == "" {
-			target = identity.Name
+	for _, resource := range iamActionResources(action, targetUserName, r.PostForm) {
+		if errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, resource); errCode != s3err.ErrNone {
+			return errCode
 		}
-		resource = fmt.Sprintf("arn:aws:iam:::user/%s", target)
 	}
+	return s3err.ErrNone
+}
+
+// authorizeIamActionOn is AuthorizeIamAction for one resource.
+func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, identity *Identity, action, targetUserName, resource string) s3err.ErrorCode {
 	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
 	// A session caller's name is a federated subject or session id, not the
 	// local user of the same name.
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && (targetUserName == "" || targetUserName == identity.Name) {
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && targetUserName == identity.Name {
 		if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "") {
 			return s3err.ErrAccessDenied
 		}
@@ -3101,7 +3151,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
-			actionGetRole, actionListRoles, actionListAttachedRolePolicies:
+			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}
@@ -3623,10 +3673,10 @@ func (e *EmbeddedIamApi) DoActions(w http.ResponseWriter, r *http.Request) {
 	values := r.PostForm
 
 	// Handle implicit username for HTTP requests
-	switch r.Form.Get("Action") {
-	case "ListAccessKeys", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey", "ListUserPolicies", "GetUser":
+	switch action := r.Form.Get("Action"); {
+	case iamActsOnCaller(action):
 		e.handleImplicitUsername(r, values)
-	case "CreateServiceAccount":
+	case action == "CreateServiceAccount":
 		createdBy := s3_constants.GetIdentityNameFromContext(r)
 		values.Set("CreatedBy", createdBy)
 	}

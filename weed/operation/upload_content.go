@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
+	"golang.org/x/net/http2"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -31,6 +32,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
+	"google.golang.org/grpc/codes"
 )
 
 // GenUploadUrlProxy returns a function that builds a chunk upload URL via the
@@ -75,6 +77,10 @@ type UploadOption struct {
 	// stall watchdog, and the no-progress bound (uploadNoProgressTimeout) when
 	// their ctx has no deadline.
 	BodyDeadline bool
+
+	// Reassigns says that the caller sends a failed upload to another volume, so
+	// a server that does not answer is not asked a second time.
+	Reassigns bool
 
 	// stallWatchdogDisarmed turns the watchdog off for this upload's later
 	// attempts once it fired: a re-arm could burn every retry. The body
@@ -156,9 +162,12 @@ type uploadStatusError struct {
 	deadlineCut         bool          // the body deadline, not the watchdog, made that cut
 	noProgress          bool          // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
 	unanswered          bool          // the request was sent, and no answer came within the transport's response header timeout
+	responseInterrupted bool          // response headers arrived, but reading the response body failed
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	replicaBehind       time.Duration // how long the response said the server is behind on writes
 	fileIdTaken         bool          // the response said another needle has the file id
+	overSizeLimit       bool          // the response said the data is over the server's size limit, and it is
+	bodyInterrupted     bool          // the response said the request body could not be read whole
 	err                 error
 }
 
@@ -198,6 +207,33 @@ func IsUploadBackpressure(err error) bool {
 	return IsUploadOverloaded(err) || isBodyDeadlineCut(err)
 }
 
+// IsUploadRejected reports whether the volume server refused the upload for its
+// size, which repeating the same chunk cannot clear. Other answers, a 4xx
+// included, can come from a bad connection or a passing state of the server.
+func IsUploadRejected(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && (se.StatusCode == http.StatusRequestEntityTooLarge || se.overSizeLimit)
+}
+
+// IsUploadBodyInterrupted reports whether the volume server answered that it
+// could not read the request body whole, as after a stalled or cut connection.
+func IsUploadBodyInterrupted(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.bodyInterrupted
+}
+
+// readBadRequest reads a 400 answer to an upload of size bytes. A Rust volume
+// server also reports a body it could not read as one over its size limit, so
+// that answer counts only for a body that is.
+func readBadRequest(answer string, size int) (overSizeLimit, bodyInterrupted bool) {
+	var limit int64
+	if n, _ := fmt.Sscanf(answer, "file over the limited %d bytes", &limit); n == 1 {
+		overSizeLimit = int64(size) > limit
+		return overSizeLimit, !overSizeLimit
+	}
+	return false, strings.HasPrefix(answer, "read body:") || util.IsTransientErrorMessage(answer)
+}
+
 // IsUploadOverloaded reports whether a volume server refused the upload for
 // lack of capacity (429 or 503). Retrying the same holder right away only adds
 // to its load, so callers give it at most one fresh assignment.
@@ -221,6 +257,54 @@ func answeredFailure(err error) bool {
 func IsUploadAnswered(err error) bool {
 	var se *uploadStatusError
 	return errors.As(err, &se) && se.StatusCode != 0
+}
+
+// IsUploadAnsweredFailure reports whether a failed upload carries a failure
+// status (4xx or 5xx) the volume server answered, as opposed to a request that
+// got no answer or a success status whose response body was interrupted.
+func IsUploadAnsweredFailure(err error) bool {
+	return answeredFailure(err)
+}
+
+// IsUploadResponseInterrupted reports whether the volume server answered with
+// headers, but reading its response body failed. A complete reply with a
+// malformed payload is not interrupted.
+func IsUploadResponseInterrupted(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.responseInterrupted
+}
+
+// responseBodyInterrupted reports whether a response body read failed because
+// the transport was interrupted or truncated, as opposed to a deterministic
+// decoding error such as an invalid gzip stream.
+func responseBodyInterrupted(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.As(err, &netErr) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || isHTTP2StreamReset(err) ||
+		util.IsTransientError(err)
+}
+
+// isHTTP2StreamReset reports whether err is an HTTP/2 stream reset. A reset
+// after the response headers is a transport interruption, but neither
+// *http2.StreamError nor the bundled net/http error type implements net.Error.
+// The bundled client reports resets with an unexported type whose message
+// starts with "stream error:"; inspect wrapped layers so the uploader's URL
+// wrapper does not hide it.
+func isHTTP2StreamReset(err error) bool {
+	var streamErr *http2.StreamError
+	if errors.As(err, &streamErr) {
+		return true
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if strings.HasPrefix(e.Error(), "stream error:") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsUploadUnanswered reports whether a failed upload was sent whole and the
@@ -277,6 +361,13 @@ func ShouldReassignUpload(err error) bool {
 	var se *uploadStatusError
 	if errors.As(err, &se) {
 		return se.StatusCode == 0 || se.StatusCode >= 500 || se.StatusCode == http.StatusTooManyRequests || (se.StatusCode == http.StatusConflict && se.refusedBeforeAppend) || (se.StatusCode == http.StatusUnauthorized && se.expiredBeforeAppend)
+	}
+	// An assign that got no answer. Not every such error names the transport:
+	// not that of a filer that went away with the request, nor that of a
+	// connection another caller closed. Any other status is a refusal, whatever
+	// words its message has.
+	if st, ok := util.ServerStatus(err); ok && (st.Code() == codes.Unavailable || st.Code() == codes.Canceled) && util.IsTransientError(err) {
+		return true
 	}
 	return strings.Contains(err.Error(), "transport")
 }
@@ -337,6 +428,11 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 	if err != nil {
 		return "", nil, err
 	}
+	// Reassigns holds for this call, not for what the caller does with its
+	// option afterwards.
+	option := *uploadOption
+	option.Reassigns = true
+	uploadOption = &option
 	doUploadFunc := func() error {
 		var host string
 		var auth security.EncodedJwt
@@ -377,7 +473,7 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 				jwt = filerWriteJwt(uploadOption)
 			}
 			pendingChunkCleanups.Go(func() {
-				uploader.deleteAbandonedChunk(chunkUrl, jwt)
+				uploader.deleteAbandonedChunk(context.Background(), chunkUrl, jwt)
 			})
 		}
 		return err
@@ -426,8 +522,8 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 // deleteAbandonedChunk best-effort deletes the needle a failed upload may have
 // left under a file id nobody will use. The volume server passes the delete on
 // to the other replicas.
-func (uploader *Uploader) deleteAbandonedChunk(chunkUrl string, jwt security.EncodedJwt) {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupDeleteTimeout)
+func (uploader *Uploader) deleteAbandonedChunk(ctx context.Context, chunkUrl string, jwt security.EncodedJwt) {
+	ctx, cancel := context.WithTimeout(ctx, cleanupDeleteTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, chunkUrl, nil)
 	if err != nil {
@@ -616,10 +712,11 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
 				return nil, err
 			}
-			// A holder that stopped taking the body is not asked again: a
-			// fresh conn reaches the same stopped process. The caller's
-			// reassign loop moves the chunk to another volume instead.
-			if statusErr.noProgress {
+			// A holder that stopped taking the body, or took it and does not
+			// answer, is not asked again: a fresh conn reaches the same stopped
+			// process. The caller's reassign loop moves the chunk to another
+			// volume instead.
+			if statusErr.noProgress || statusErr.unanswered && option.Reassigns {
 				return nil, err
 			}
 			if statusErr.stalled {
@@ -1161,7 +1258,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	replicaBehind = max(replicaBehind-time.Since(answeredAt), 0)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, responseInterrupted: responseBodyInterrupted(ra_err), retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
 	}
 
 	unmarshal_err := json.Unmarshal(resp_body, &ret)
@@ -1175,7 +1272,11 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, fileIdTaken: saysFileIdTaken(ret.Error), err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		var overSizeLimit, bodyInterrupted bool
+		if resp.StatusCode == http.StatusBadRequest {
+			overSizeLimit, bodyInterrupted = readBadRequest(ret.Error, len(data))
+		}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, fileIdTaken: saysFileIdTaken(ret.Error), overSizeLimit: overSizeLimit, bodyInterrupted: bodyInterrupted, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})

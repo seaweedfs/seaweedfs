@@ -180,6 +180,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fh.dirtyMetadata.Store(true)
 	fh.dirtyContent = true
+	fh.changedHere()
 
 	// Invalidate the mtime cache so the next Open will not set FOPEN_KEEP_CACHE.
 	wfs.invalidateOpenMtimeCache(in.NodeId)
@@ -188,12 +189,14 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// bits. For an unknown caller the kernel decides: it clears the bits
 	// itself before a buffered write, and flags a direct I/O write by a
 	// caller without CAP_FSETID.
+	killSetId := in.Uid != 0
 	if in.Uid == unknownCallerId {
-		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
-			entry.Attributes.FileMode &^= 0o6000
-		}
-	} else if in.Uid != 0 {
+		killSetId = in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0
+	}
+	if killSetId && entry.Attributes.FileMode&0o6000 != 0 {
+		entry.Lock()
 		entry.Attributes.FileMode &^= 0o6000
+		entry.Unlock()
 	}
 
 	if IsDebugFileReadWrite {

@@ -89,12 +89,34 @@ func concurrentEntryIsForeign(entry *filer_pb.Entry, err error) bool {
 }
 
 func (s3a *S3ApiServer) mkFile(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return mkFileWith(s3a, parentDirectoryPath, fileName, chunks, fn)
+}
 
-	err := filer_pb.MkFile(context.Background(), s3a, parentDirectoryPath, fileName, chunks, fn)
+// mkFileOnce is mkFile that is not sent to another filer after the answer of one
+// was lost. It may have stored the file, and a later write replaced it and
+// reclaimed its chunks: sent again, the file would replace the later one.
+func (s3a *S3ApiServer) mkFileOnce(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return mkFileWith(sendOnceFilerClient{s3a}, parentDirectoryPath, fileName, chunks, fn)
+}
+
+type sendOnceFilerClient struct {
+	*S3ApiServer
+}
+
+func (c sendOnceFilerClient) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if c.filerClient == nil {
+		return c.S3ApiServer.WithFilerClient(streamingMode, fn)
+	}
+	return c.withFilerClientFailover(context.Background(), "", streamingMode, false, fn)
+}
+
+func mkFileWith(filerClient filer_pb.FilerClient, parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+
+	err := filer_pb.MkFile(context.Background(), filerClient, parentDirectoryPath, fileName, chunks, fn)
 	if errors.Is(err, filer_pb.ErrExistingIsDirectory) && !isReservedDirectoryName(fileName) {
 		// Other keys are nested under this one, so the object goes onto the directory
 		// they live in - the same place a PutObject of this key writes it.
-		err = filer_pb.MkFile(context.Background(), s3a, parentDirectoryPath, fileName, chunks, func(entry *filer_pb.Entry) {
+		err = filer_pb.MkFile(context.Background(), filerClient, parentDirectoryPath, fileName, chunks, func(entry *filer_pb.Entry) {
 			if fn != nil {
 				fn(entry)
 			}

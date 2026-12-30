@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"path"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		entryCreated := false
 		var commitLogTsNs int64
 		ran := false
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, &commitLogTsNs, chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, &commitLogTsNs, chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrNone || !entryCreated {
 			t.Fatalf("code=%v entryCreated=%v", code, entryCreated)
 		}
@@ -60,7 +61,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		s3a, owner := newS3a(t, f)
 		entryCreated := false
 		ran := false
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrServiceUnavailable {
 			t.Fatalf("code = %v, want ServiceUnavailable", code)
 		}
@@ -76,7 +77,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		entryCreated := false
 		ran := false
 		var gotCond *filer_pb.WriteCondition
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(cond *filer_pb.WriteCondition) s3err.ErrorCode {
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(cond *filer_pb.WriteCondition) s3err.ErrorCode {
 			ran = true
 			gotCond = cond
 			return s3err.ErrExistingObjectIsDirectory
@@ -98,9 +99,28 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		s3a, owner := newS3a(t, f)
 		entryCreated := false
 		ran := false
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksDead, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksDead, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrServiceUnavailable || ran {
 			t.Fatalf("code=%v ran=%v — re-committed over a directory with possibly-deleted chunks", code, ran)
+		}
+	})
+
+	// The key can be an object on the directory that its nested keys live in.
+	t.Run("stored entry is another object on a directory", func(t *testing.T) {
+		stored := &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "6,01637037d6", Size: 55}}}
+		stored.MarkPrefixObject()
+		s3a, owner := newS3a(t, &fakeLookupFiler{entry: stored})
+		for _, answerLost := range []bool{true, false} {
+			for name, uploaded := range map[string][]*filer_pb.FileChunk{"PUT": uploaded, "empty PUT": nil} {
+				ran := false
+				code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, answerLost, &filer_pb.Entry{Name: "o"}, uploaded, nil, new(bool), new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+				if answerLost && (code != s3err.ErrServiceUnavailable || ran) {
+					t.Errorf("%s: code=%v ran=%v — replaced an object that can be newer", name, code, ran)
+				}
+				if !answerLost && (code != s3err.ErrNone || !ran) {
+					t.Errorf("%s: code=%v ran=%v — a filer that refuses to replace a directory leaves it to createUnderLock", name, code, ran)
+				}
+			}
 		}
 	})
 
@@ -110,9 +130,33 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		s3a := ambiguousRouteServer(t, deadAddr, matchAddr)
 		entryCreated := false
 		ran := false
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", deadAddr, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", deadAddr, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrServiceUnavailable || entryCreated || ran {
 			t.Fatalf("code=%v entryCreated=%v ran=%v — a match behind an unresolved lookup must not finalize", code, entryCreated, ran)
+		}
+	})
+
+	t.Run("owner's host is gone — refuse, but do not wait for it", func(t *testing.T) {
+		// as far as gRPC can tell, a connection is made and never hears a word
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { lis.Close() })
+		goneAddr := fakeFilerAddress(lis)
+		s3a := ambiguousRouteServer(t, goneAddr, startFakeFiler(t, &fakeLookupFiler{}))
+		entryCreated := false
+		ran := false
+		start := time.Now()
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", goneAddr, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		if code != s3err.ErrServiceUnavailable || entryCreated || ran {
+			t.Fatalf("code=%v entryCreated=%v ran=%v — the filer that is gone may hold the object", code, entryCreated, ran)
+		}
+		if elapsed := time.Since(start); elapsed > createLookupTimeout/2 {
+			t.Fatalf("refused after %v", elapsed)
+		}
+		if _, err := s3a.lookupEntryOnFiler(context.Background(), goneAddr, "/buckets/b", "o"); !isTransientFilerError(err) {
+			t.Fatalf("a client is not told to try again after %v", err)
 		}
 	})
 
@@ -122,7 +166,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		entryCreated := false
 		ran := false
 		var gotCond *filer_pb.WriteCondition
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(cond *filer_pb.WriteCondition) s3err.ErrorCode { ran = true; gotCond = cond; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(cond *filer_pb.WriteCondition) s3err.ErrorCode { ran = true; gotCond = cond; return s3err.ErrNone })
 		if code != s3err.ErrNone || !ran {
 			t.Fatalf("code=%v ran=%v — proven-absent entry did not reach createUnderLock", code, ran)
 		}
@@ -136,7 +180,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		s3a, owner := newS3a(t, f)
 		entryCreated := false
 		ran := false
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksDead, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksDead, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrServiceUnavailable || ran {
 			t.Fatalf("code=%v ran=%v — re-committed an entry over possibly-deleted chunks", code, ran)
 		}
@@ -147,7 +191,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		s3a, owner := newS3a(t, f)
 		entryCreated := false
 		ran := false
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrServiceUnavailable || ran {
 			t.Fatalf("code=%v ran=%v — uncertain state still committed", code, ran)
 		}
@@ -159,7 +203,7 @@ func TestCreateAfterAmbiguousRoute(t *testing.T) {
 		entryCreated := false
 		ran := false
 		finalize := &putFinalize{afterCreate: func(*filer_pb.Entry) s3err.ErrorCode { return s3err.ErrInternalError }}
-		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, &filer_pb.Entry{Name: "o"}, uploaded, finalize, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
+		code := s3a.createAfterAmbiguousRoute(filePath, "b", "o", owner, true, &filer_pb.Entry{Name: "o"}, uploaded, finalize, &entryCreated, new(int64), chunksAlive, func(*filer_pb.WriteCondition) s3err.ErrorCode { ran = true; return s3err.ErrNone })
 		if code != s3err.ErrInternalError || ran {
 			t.Fatalf("code=%v ran=%v", code, ran)
 		}

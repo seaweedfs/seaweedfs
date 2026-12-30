@@ -390,16 +390,18 @@ fn collect_ui_data(
             used: all.saturating_sub(free),
         });
 
-        for (_, volume) in loc.volumes() {
+        for (_, volume) in loc.iter_volumes() {
+            // without waiting for a write, whose disk may be slow or hang
+            let status = volume.collect_status().unwrap_or_default();
             let (remote_storage_name, remote_storage_key) = volume.remote_storage_name_key();
             let row = UiVolumeRow {
                 id: volume.id.0,
                 collection: volume.collection.clone(),
                 disk_type: loc.disk_type.to_string(),
-                size: volume.content_size(),
-                file_count: volume.file_count(),
-                delete_count: volume.deleted_count(),
-                deleted_byte_count: volume.deleted_size(),
+                size: status.content_size,
+                file_count: status.file_count,
+                delete_count: status.deleted_count,
+                deleted_byte_count: status.deleted_size,
                 ttl: volume.super_block().ttl.to_string(),
                 read_only: volume.is_read_only(),
                 version: volume.version().0 as u32,

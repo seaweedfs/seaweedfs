@@ -1,8 +1,11 @@
 package s3api
 
 import (
+	"context"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,7 +13,11 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -753,5 +760,120 @@ func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
 				t.Fatalf("got %v, want %v", errCode, tt.want)
 			}
 		})
+	}
+}
+
+// Temporary credentials sign V2 too. boto3 presigns S3 URLs with V2 in
+// us-east-1 and puts the session token in the query.
+func TestSignatureV2WithSessionCredentials(t *testing.T) {
+	stsService, config := setupTestSTSService(t)
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
+	iam.SetIAMIntegration(&S3IAMIntegration{stsService: stsService, enabled: true})
+	session, token := issueTestSession(t, stsService, config)
+	cred := &Credential{AccessKey: session.Credentials.AccessKeyId, SecretKey: session.Credentials.SecretAccessKey}
+	const path = "/reports/data.csv"
+
+	presigned := func(secret, tokenParam string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		expires := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+		query := url.Values{"AWSAccessKeyId": {cred.AccessKey}, "Expires": {expires}, tokenParam: {token}}
+		signed := http.Header{}
+		signed.Set("X-Amz-Security-Token", token)
+		query.Set("Signature", preSignatureV2(&Credential{AccessKey: cred.AccessKey, SecretKey: secret}, req.Method, path, query.Encode(), signed, expires))
+		req.URL.RawQuery = query.Encode()
+		return req
+	}
+	for _, param := range []string{"x-amz-security-token", "X-Amz-Security-Token"} {
+		req := presigned(cred.SecretKey, param)
+		req = s3_constants.EnsureIdentityHolder(req)
+		identity, errCode := iam.isReqAuthenticatedV2(req)
+		require.Equal(t, s3err.ErrNone, errCode, param)
+		assert.Equal(t, session.Principal, identity.PrincipalArn)
+		// credentials vended to it end with the session, and are not tied to
+		// a key that no configured identity holds
+		assert.Empty(t, s3_constants.StoredAccessKeyIdFromContext(req.Context()), param)
+		assert.Equal(t, session.ExpiresAt.Unix(), s3_constants.CredentialExpirationFromContext(req.Context()), param)
+		// where authorization reads it, to hold the session to its policies
+		assert.Equal(t, token, extractSessionToken(req), param)
+		// a change of the configured identities does not end its requests
+		req.Header.Set(s3_constants.AmzAuthType, "SigV2")
+		source, _ := iam.identitySource(req, identity)
+		assert.Equal(t, fromSession, source, param)
+	}
+	_, errCode := iam.isReqAuthenticatedV2(presigned("not the secret", "x-amz-security-token"))
+	assert.Equal(t, s3err.ErrSignatureDoesNotMatch, errCode)
+
+	signed := httptest.NewRequest(http.MethodGet, path, nil)
+	signed.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	signed.Header.Set("X-Amz-Security-Token", token)
+	signed.Header.Set("Authorization", signatureV2(cred, signed.Method, path, "", signed.Header))
+	_, errCode = iam.isReqAuthenticatedV2(signed)
+	assert.Equal(t, s3err.ErrNone, errCode, "signed in the header")
+
+	// without its token the key is unknown
+	signed.Header.Del("X-Amz-Security-Token")
+	signed.Header.Set("Authorization", signatureV2(cred, signed.Method, path, "", signed.Header))
+	_, errCode = iam.isReqAuthenticatedV2(signed)
+	assert.Equal(t, s3err.ErrInvalidAccessKeyID, errCode)
+}
+
+// What a session is limited to holds for its V2 requests too.
+func TestSignatureV2IsBoundBySessionPolicy(t *testing.T) {
+	manager, iam := newSharedRoleIAM(t)
+	require.NoError(t, manager.CreatePolicy(context.Background(), "", "read-home", &policy.PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []policy.Statement{{Effect: "Allow", Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::home/*"}}},
+	}))
+	require.NoError(t, manager.CreateRole(context.Background(), "", "SharedRole", &integration.RoleDefinition{
+		RoleName:         "SharedRole",
+		AttachedPolicies: []string{"read-home"},
+		TrustPolicy: &policy.PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []policy.Statement{{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRole"}}},
+		},
+	}))
+
+	signed := func(cred *Credential, token, object string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/home/"+object, nil)
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		req.Header.Set("X-Amz-Security-Token", token)
+		req.Header.Set("Authorization", signatureV2(cred, req.Method, req.URL.Path, "", req.Header))
+		return req
+	}
+	presigned := func(cred *Credential, token, object string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/home/"+object, nil)
+		expires := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+		query := url.Values{"AWSAccessKeyId": {cred.AccessKey}, "Expires": {expires}, "x-amz-security-token": {token}}
+		headers := http.Header{}
+		headers.Set("X-Amz-Security-Token", token)
+		query.Set("Signature", preSignatureV2(cred, req.Method, req.URL.Path, query.Encode(), headers, expires))
+		req.URL.RawQuery = query.Encode()
+		return req
+	}
+
+	const sessionPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::home/mine"}]}`
+	for name, tc := range map[string]struct {
+		sessionPolicy string
+		other         int // what an object the session policy leaves out is answered
+	}{
+		// the role reads it, so only the session policy refuses it below
+		"whole role":     {"", http.StatusOK},
+		"session policy": {sessionPolicy, http.StatusForbidden},
+	} {
+		rec := postAssumeSharedRole(t, manager, iam, sessionUserAccessKey, sessionUserSecretKey, "", "v2", tc.sessionPolicy)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp AssumeRoleResponse
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+		session := resp.Result.Credentials
+		cred := &Credential{AccessKey: session.AccessKeyId, SecretKey: session.SecretAccessKey}
+
+		for how, request := range map[string]func(*Credential, string, string) *http.Request{"signed": signed, "presigned": presigned} {
+			for object, want := range map[string]int{"mine": http.StatusOK, "other": tc.other} {
+				req := mux.SetURLVars(request(cred, session.SessionToken, object), map[string]string{"bucket": "home", "object": object})
+				w := httptest.NewRecorder()
+				iam.Auth(func(http.ResponseWriter, *http.Request) {}, s3_constants.ACTION_READ).ServeHTTP(w, req)
+				assert.Equal(t, want, w.Code, "%s, %s, %s: %s", name, how, object, w.Body.String())
+			}
+		}
 	}
 }

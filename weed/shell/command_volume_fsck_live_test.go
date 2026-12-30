@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -228,14 +227,9 @@ func buildWeedForIntegration(t *testing.T) string {
 		}
 		return binary
 	}
-	_, source, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("resolve integration test source path")
-	}
-	root := filepath.Clean(filepath.Join(filepath.Dir(source), "..", ".."))
 	binary := filepath.Join(t.TempDir(), "weed")
 	cmd := exec.Command("go", "build", "-o", binary, "./weed")
-	cmd.Dir = root
+	cmd.Dir = filepath.Join("..", "..")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build weed: %v\n%s", err, out)
 	}

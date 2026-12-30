@@ -160,6 +160,7 @@ type S3ApiServer struct {
 	// drops it. Bypasses the gateway's filer health tracking, which no-ops for an
 	// owner outside the static -filer list.
 	unreachableOwners sync.Map
+	silentFilers      silentFilers
 	// Shared ReaderCache used by the S3 GET streaming path. It lives for the
 	// lifetime of the server so that concurrent and repeat reads share a
 	// single in-flight download per chunk, and so that no per-request
@@ -226,12 +227,31 @@ func isWildcardHost(host string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
+// metadataFollowStart is where the subscription to the metadata log starts: how
+// far the reads of the filer go now.
+func metadataFollowStart(option *S3ApiServerOption) int64 {
+	startTsNs := time.Now().UnixNano()
+	if err := pb.WithOneOfGrpcFilerClients(false, option.Filers, option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tsNs, err := filer_pb.LogPosition(ctx, client, "/")
+		if tsNs > 0 {
+			startTsNs = tsNs
+		}
+		return err
+	}); err != nil {
+		glog.Warningf("the filer does not say where to follow its changes from, starting at the time here: %v", err)
+	}
+	return startTsNs
+}
+
 func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, explicitStore string) (s3ApiServer *S3ApiServer, err error) {
 	if len(option.Filers) == 0 {
 		return nil, fmt.Errorf("at least one filer address is required")
 	}
 
-	startTsNs := time.Now().UnixNano()
+	// Before the first read that the subscription keeps current.
+	startTsNs := metadataFollowStart(option)
 
 	v := util.GetViper()
 	signingKey := v.GetString("jwt.filer_signing.key")
@@ -430,8 +450,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	iam.policyEngine = policyEngine
 
 	// Give the policy engine a way to look up the SSE algorithm that was
-	// stored at CreateMultipartUpload time, so that UploadPart/UploadPartCopy
-	// policy conditions on s3:x-amz-server-side-encryption evaluate correctly.
+	// stored at CreateMultipartUpload time, so that policy conditions on
+	// s3:x-amz-server-side-encryption evaluate correctly for its parts and
+	// completion.
 	policyEngine.MultipartSSELookup = s3ApiServer.getMultipartSSEAlgorithm
 	policyEngine.RestrictsPublicBuckets = s3ApiServer.restrictsPublicBuckets
 
@@ -483,6 +504,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			// Create S3 IAM integration with the loaded IAM manager
 			// filerAddress not actually used, just for backward compatibility
 			s3iam := NewS3IAMIntegration(iamManager, "")
+			s3iam.multipartSSELookup = s3ApiServer.getMultipartSSEAlgorithm
 
 			// Set IAM integration in server
 			s3ApiServer.iamIntegration = s3iam

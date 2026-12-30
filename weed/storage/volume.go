@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -62,6 +63,7 @@ type Volume struct {
 	commitFootprint uint64
 	known           *statusSnapshot
 	knownAt         time.Time
+	maxFileKeyRead  types.NeedleId // of the last status read, also when that was dropped
 	refreshing      atomic.Bool
 	refreshAsked    atomic.Uint64
 
@@ -74,6 +76,9 @@ type Volume struct {
 	asyncWorkerClosed bool
 
 	pendingWrites pendingWrites
+	// writingSince is when the write, delete or batch that holds
+	// dataFileSyncLock began, in unix nanoseconds, and 0 without one.
+	writingSince atomic.Int64
 
 	lastModifiedTsSeconds    uint64         // unix time in seconds
 	lastAppendAtNs           uint64         // unix time in nanoseconds
@@ -388,13 +393,17 @@ func (v *Volume) SyncToDisk() (err error) {
 	if nm != nil {
 		if syncErr := nm.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
+			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
 		}
 	}
 	if backend != nil {
 		if syncErr := backend.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
+			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
+		} else {
+			v.checkSyncError(nil)
 		}
 	}
 	v.dataFileAccessLock.Lock()
@@ -456,6 +465,14 @@ func (v *Volume) swapDataBackendLocked(newBackend backend.BackendStorageFile, ha
 	v.DataBackend = newBackend
 	v.hasRemoteFile.Store(hasRemoteFile)
 	v.useDatReadMode()
+}
+
+// LoadGeneration changes when the volume's files are replaced or read again, as by
+// a vacuum. It waits for one that is replacing them.
+func (v *Volume) LoadGeneration() uint64 {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.loadGeneration.Load()
 }
 
 func (v *Volume) useDatReadMode() {
@@ -561,6 +578,26 @@ func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
 	return snap.status, ok
 }
 
+// peekDatSize returns the size of the .dat without waiting for a write or the
+// disk: ok is false for a volume that a write holds and whose status was not
+// read yet.
+func (v *Volume) peekDatSize() (size uint64, ok bool) {
+	if v.dataFileAccessLock.TryRLock() {
+		defer v.dataFileAccessLock.RUnlock()
+		if v.DataBackend == nil {
+			return 0, false
+		}
+		datSize, _, err := v.DataBackend.GetStat()
+		return uint64(datSize), err == nil
+	}
+	v.statusLock.Lock()
+	defer v.statusLock.Unlock()
+	if v.known == nil {
+		return 0, false
+	}
+	return uint64(v.known.status.datFileSize), true
+}
+
 // statusSnapshot is the status and disk footprint of a volume, read together
 // from the live volume at readAt.
 type statusSnapshot struct {
@@ -577,7 +614,7 @@ type statusSnapshot struct {
 // timeout, and the master dropped the server with all its volumes. While a
 // write holds the volume, the last status read from it is reported, and a read
 // in the background replaces it once the write is done. Only a volume not read
-// yet, or one being closed, is waited for.
+// yet, for firstStatusWait at most, or one being closed, is waited for.
 func (v *Volume) snapshot() (statusSnapshot, bool) {
 	v.statusLock.Lock()
 	if pinned := v.commitStatus; pinned != nil {
@@ -589,15 +626,45 @@ func (v *Volume) snapshot() (statusSnapshot, bool) {
 		// A volume being closed holds the lock while it syncs its files, with
 		// closed already set: wait for the close rather than report the
 		// volume as it was before.
-		if known := v.known; known != nil && !v.closed.Load() {
+		if !v.closed.Load() {
+			if v.knownAt.IsZero() {
+				v.knownAt = time.Now()
+			}
+			known, deadline := v.known, v.knownAt.Add(firstStatusWait)
 			v.statusLock.Unlock()
 			v.refreshSnapshot()
-			return *known, true
+			if known != nil {
+				return *known, true
+			}
+			return v.awaitSnapshot(deadline)
 		}
 		v.dataFileAccessLock.RLock()
 	}
 	v.statusLock.Unlock()
 	return v.readSnapshot()
+}
+
+// firstStatusWait is how long after the status of a volume was dropped a status
+// read still waits for a write in progress. On a disk that hangs the write may
+// never be done, and the first report to a master, with the server's other
+// disks, would never go out.
+var firstStatusWait = 10 * time.Second
+
+// awaitSnapshot waits for the read that refreshSnapshot started.
+func (v *Volume) awaitSnapshot(deadline time.Time) (statusSnapshot, bool) {
+	for {
+		reading := v.refreshing.Load()
+		v.statusLock.Lock()
+		known := v.known
+		v.statusLock.Unlock()
+		if known != nil {
+			return *known, true
+		}
+		if !reading || !time.Now().Before(deadline) {
+			return statusSnapshot{}, false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // refreshSnapshot reads the volume once the write holding it is done, so the
@@ -642,6 +709,7 @@ func (v *Volume) readSnapshot() (snap statusSnapshot, ok bool) {
 	if ok {
 		known := snap
 		v.known = &known
+		v.maxFileKeyRead = known.status.maxFileKey
 	}
 	return snap, ok
 }
@@ -742,14 +810,18 @@ func (v *Volume) dataFileMissing() (missing, settled bool) {
 
 // ToVolumeInformationMessage fills into with what the master is told about this
 // volume, allocating a message when into is nil. A heartbeat that keeps only
-// the volumes it reports fills the same message for all the rest.
+// the volumes it reports fills the same message for all the rest. Without a
+// message it still returns the largest needle id known, since the master goes on
+// from there with new ones.
 func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMessage) (types.NeedleId, *master_pb.VolumeInformationMessage) {
 
 	status, ok := v.collectStatus()
 
 	if !ok {
-		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
-		return 0, nil
+		glog.Warningf("Volume %d: closed, or held by a write for over %v - not reporting to master", v.Id, firstStatusWait)
+		v.statusLock.Lock()
+		defer v.statusLock.Unlock()
+		return v.maxFileKeyRead, nil
 	}
 
 	// Detect phantom volumes: the .dat was unlinked from disk but is still held
@@ -842,6 +914,7 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	// The location is attached when the volume joins a disk location, which is
 	// after NewVolume hands it back.
 	diskSpaceLow = v.location != nil && v.location.isDiskSpaceLow.Load()
+	noWriteOrDelete = noWriteOrDelete || v.location != nil && v.location.turnedReadOnly.Load() > 0
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
 }
 
@@ -850,6 +923,26 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
 	readOnly, noWriteOrDelete, _, _ := v.ReadOnlyReasons()
 	return readOnly, readOnly && !noWriteOrDelete
+}
+
+// checkReadWriteError counts the errors that tell of a failing disk.
+func (v *Volume) checkReadWriteError(err error) {
+	v.IoErrorTracker.checkReadWriteError(err)
+	v.checkReadOnlyDisk(err)
+}
+
+// checkSyncError counts the syncs of the .dat that fail.
+func (v *Volume) checkSyncError(err error) {
+	v.IoErrorTracker.checkSyncError(err)
+	v.checkReadOnlyDisk(err)
+}
+
+// checkReadOnlyDisk stops the writes to all volumes of a disk when one finds
+// the filesystem read-only.
+func (v *Volume) checkReadOnlyDisk(err error) {
+	if errors.Is(err, syscall.EROFS) && v.location != nil {
+		v.location.foundReadOnly()
+	}
 }
 
 var errVolumeUnavailable = errors.New("volume unavailable")

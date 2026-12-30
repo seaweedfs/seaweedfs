@@ -335,6 +335,65 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 	require.Greater(t, dst.Chunks[0].ModifiedTsNs, dst.Chunks[1].ModifiedTsNs)
 }
 
+// The filer may have stored the destination when its create fails or its answer is
+// lost: the create is not sent to the next filer, and the copied chunks are only
+// deleted when the filer refused the create.
+func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	lost := status.Error(codes.Unavailable, "error reading from server: EOF")
+	newer := &filer_pb.Entry{Name: "dst", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
+	for _, tc := range []struct {
+		name      string
+		createErr error
+		respError string
+		respCode  filer_pb.FilerError
+		apply     bool
+		ownStores bool
+		supersede *filer_pb.Entry
+		want      s3err.ErrorCode
+		deleted   int
+	}{
+		{"stored", lost, "", 0, true, false, nil, s3err.ErrServiceUnavailable, 0},
+		{"replaced since", lost, "", 0, true, false, newer, s3err.ErrServiceUnavailable, 0},
+		{"unknown to the next filer", lost, "", 0, true, true, nil, s3err.ErrServiceUnavailable, 0},
+		{"stored without its parent", nil, "mkdir /buckets/b: failed", 0, true, true, nil, s3err.ErrInternalError, 0},
+		{"refused", nil, "entry name too long", filer_pb.FilerError_ENTRY_NAME_TOO_LONG, false, false, nil, s3err.ErrKeyTooLongError, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			volume.stored["3,6500000001"] = []byte("hello")
+			first := &ambiguousPutFiler{
+				volume:    volume,
+				entries:   map[string]*filer_pb.Entry{},
+				apply:     tc.apply,
+				supersede: tc.supersede,
+				createErr: tc.createErr,
+				respError: tc.respError,
+				respCode:  tc.respCode,
+			}
+			next := first
+			if tc.ownStores {
+				next = &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, next))
+			src := &filer_pb.Entry{
+				Name:       "src",
+				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
+			}
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+			require.Len(t, first.conds, 1, "the create was sent again")
+			if tc.ownStores {
+				require.Empty(t, next.conds, "the create was sent to the next filer")
+			}
+			if tc.supersede != nil {
+				require.Same(t, tc.supersede, first.entries["/buckets/b/dst"])
+			}
+			require.Len(t, volume.deleted(), tc.deleted)
+		})
+	}
+}
+
 // renameRefusingFiler refuses a rename as the filer does when the target's
 // storage rule would refuse a create.
 type renameRefusingFiler struct {

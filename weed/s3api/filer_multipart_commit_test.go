@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -12,10 +13,14 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -238,6 +243,55 @@ func TestCompleteMultipartUploadCommittedDespiteFailure(t *testing.T) {
 	}
 	if deleteData, ok := f.deletedData["u1"]; !ok || deleteData {
 		t.Errorf("upload directory deleted = %v, with data = %v; want metadata only, its parts are the object's", ok, deleteData)
+	}
+}
+
+// assigningCompleteFiler is a memCompleteFiler that manifests can be saved through.
+type assigningCompleteFiler struct {
+	*memCompleteFiler
+	volumes *ambiguousPutFiler
+}
+
+func (f *assigningCompleteFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return f.volumes.AssignVolume(ctx, req)
+}
+
+func (f *assigningCompleteFiler) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	return f.volumes.LookupVolume(ctx, req)
+}
+
+// A filer can fail after it stored the object, and another one may not know the object
+// yet, so not finding it does not free the manifests it may hold.
+func TestCompleteMultipartUploadFailureKeepsManifests(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, versioning := range []string{"", s3_constants.VersioningSuspended} {
+		for _, failure := range []codes.Code{codes.Unavailable, codes.Internal} {
+			t.Run(versioning+failure.String(), func(t *testing.T) {
+				volume := startFakeVolumeServer(t)
+				f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}, createFailure: status.Error(failure, "failed")}
+				s3a := newCompleteTestServer(t, f)
+				addr := startFakeFiler(t, &assigningCompleteFiler{f, &ambiguousPutFiler{volume: volume}})
+				s3a.option.Filers = []pb.ServerAddress{addr}
+				s3a.filerClient = wdclient.NewFilerClient(s3a.option.Filers, s3a.option.GrpcDialOption, "")
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+				part := f.entries[s3a.genUploadsFolder("b")+"/u1"]["0001.part"]
+				part.Chunks = nil
+				for i := range filer.SmallChunkManifestBatch {
+					part.Chunks = append(part.Chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("3,%x01637037d6", i+1), Offset: int64(i), Size: 1})
+				}
+				part.Attributes.FileSize = filer.SmallChunkManifestBatch
+
+				if _, code := completeU1(s3a); code != s3err.ErrInternalError {
+					t.Fatalf("code = %v, want InternalError", s3err.GetAPIError(code).Code)
+				}
+				if volume.uploads != 1 {
+					t.Fatalf("saved %d manifests, want 1", volume.uploads)
+				}
+				if got := volume.deleted(); len(got) != 0 {
+					t.Errorf("deleted chunks = %v, want none", got)
+				}
+			})
+		}
 	}
 }
 
@@ -513,5 +567,33 @@ func TestCompleteMultipartUploadChecksObjectSize(t *testing.T) {
 				t.Errorf("upload kept = %v", kept)
 			}
 		})
+	}
+}
+
+// A completion is sent again when its answer is lost. The upload is gone by
+// then, and the object it committed says what it was created with.
+func TestUploadEncryptionIsReadFromTheCommittedObject(t *testing.T) {
+	s3a, f := newVersionedCommitTestServer(t, s3_constants.VersioningEnabled)
+	committed := func(uploadID string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "v_3a1b", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.SeaweedFSUploadId:        []byte(uploadID),
+			s3_constants.ExtVersionIdKey:          []byte("3a1b"),
+			s3_constants.SeaweedFSSSES3Encryption: []byte(s3_constants.SSEAlgorithmAES256),
+		}}
+	}
+	pointLatestVersion(f, s3a, "3a1b", committed("u1"))
+	f.put(s3a.bucketDir("b"), &filer_pb.Entry{Name: "plain.bin", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.SeaweedFSUploadId: []byte("u2"),
+	}})
+
+	for _, c := range []struct{ key, uploadID, want string }{
+		{"a.bin", "u1", s3_constants.SSEAlgorithmAES256},
+		{"a.bin", "another upload", ""},
+		{"plain.bin", "u2", ""},
+		{"missing.bin", "u1", ""},
+	} {
+		if got := s3a.getMultipartSSEAlgorithm("b", c.key, c.uploadID); got != c.want {
+			t.Errorf("upload %s of %s: %q, want %q", c.uploadID, c.key, got, c.want)
+		}
 	}
 }

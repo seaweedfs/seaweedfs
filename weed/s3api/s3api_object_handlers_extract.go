@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"mime"
@@ -17,6 +18,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -24,16 +26,20 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/net/http/httpguts"
 )
 
 func isExtractZip(r *http.Request) bool {
-	if r.URL.Query().Get("extract") == "zip" ||
-		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip" {
-		return true
-	}
-	return isSnowball(r)
+	return namesZipExtract(r) || isSnowball(r)
+}
+
+// namesZipExtract: ?extract=zip or X-Seaweedfs-Extract, which are answered with
+// the report of the members.
+func namesZipExtract(r *http.Request) bool {
+	return r.URL.Query().Get("extract") == "zip" ||
+		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip"
 }
 
 // isSnowball: AWS Snowball auto-extract, header presence requests extraction.
@@ -288,6 +294,24 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		result.Errors = append(result.Errors, member+": "+s3err.GetAPIError(code).Code)
 		failed, failedMember = code, member
 	}
+	// A member written is an object created. The events go out one DeleteObjects
+	// worth at a time, so an archive does not overflow a target's queue, and
+	// those of a failed request are sent too.
+	var events []s3notification.Event
+	publish := func() {
+		s3a.publishObjectEvent(r, events...)
+		events = nil
+	}
+	defer publish()
+	created := func(event s3notification.Event) {
+		event.Name, event.Bucket = s3notification.EventObjectCreatedPut, bucket
+		// Without a filer stamp the gateway's clock orders a key's events. Read
+		// it now: the batch may go out long after this member was written.
+		event.LogTsNs = cmp.Or(event.LogTsNs, time.Now().UnixNano())
+		if events = append(events, event); len(events) == deleteMultipleObjectsLimit {
+			publish()
+		}
+	}
 	writeMember := func(r *http.Request, rel string, memberReader io.Reader, memberSize int64) {
 		memberKey := join(rel)
 		if authCode := authorizeMember(r, memberKey); authCode != s3err.ErrNone {
@@ -310,11 +334,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		})
 		memberReq.Header.Set("Content-Type", memberContentType)
 		memberReq.ContentLength = memberSize
-		var etag string
+		memberReq, commit := withObjectCommit(memberReq)
+		var etag, versionId string
 		var errCode s3err.ErrorCode
 		switch versioningState {
 		case s3_constants.VersioningEnabled:
-			_, etag, errCode, _ = s3a.putVersionedObject(memberReq, bucket, memberKey, memberReader, memberContentType)
+			versionId, etag, errCode, _ = s3a.putVersionedObject(memberReq, bucket, memberKey, memberReader, memberContentType)
 		case s3_constants.VersioningSuspended:
 			etag, errCode, _ = s3a.putSuspendedVersioningObject(memberReq, bucket, memberKey, memberReader, memberContentType)
 		default:
@@ -327,6 +352,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		result.Extracted = append(result.Extracted, &extractMemberResult{Name: memberKey, Size: memberSize, ETag: etag})
+		logTsNs, size := commit.noted()
+		created(s3notification.Event{Key: memberKey, ETag: etag, VersionID: versionId, Size: size, LogTsNs: logTsNs})
 	}
 	mkdirMember := func(memberKey string) {
 		// Policies see a directory marker under its S3 key, which ends with a slash.
@@ -370,7 +397,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		})
 		if markerCode != s3err.ErrNone {
 			fail(memberKey, markerCode)
+			return
 		}
+		created(s3notification.Event{Key: memberKey + "/", ETag: fmt.Sprintf("%x", util.Md5(nil))})
 	}
 
 	// memberName applies the prefix option and the path rules to a member name.
@@ -425,14 +454,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			memberRequest.Header = tarMemberHeader(r.Header, header.PAXRecords)
 			writeMember(memberRequest, rel, tr, header.Size)
 		}
-		if failed != s3err.ErrNone && !ignoreErrors {
-			s3err.WriteErrorResponseWithMessage(w, r, failed, failedMember+": "+s3err.GetAPIError(failed).Description)
-			return
-		}
 	} else {
 		for _, zf := range zr.File {
 			if ctxErr := r.Context().Err(); ctxErr != nil {
 				result.Errors = append(result.Errors, ctxErr.Error())
+				failed, failedMember = s3err.ErrInternalError, zf.Name
 				break
 			}
 			rel, ok := filer.SanitizeZipMemberName(zf)
@@ -441,6 +467,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			}
 			if !ok {
 				result.Errors = append(result.Errors, zf.Name+": unsafe member name")
+				failed, failedMember = s3err.ErrInvalidRequest, zf.Name
 				continue
 			}
 			if zf.FileInfo().IsDir() {
@@ -452,15 +479,24 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			memberReader, openErr := zf.Open()
 			if openErr != nil {
 				result.Errors = append(result.Errors, rel+": "+openErr.Error())
+				failed, failedMember = s3err.ErrInvalidRequest, rel
 				continue
 			}
 			writeMember(r, rel, memberReader, int64(zf.UncompressedSize64))
 			memberReader.Close()
 		}
 	}
+	// A snowball client reads the status, not a report of the members, unless it
+	// asked for the report by name. A tar has none.
+	asPut := isTar || snowball && !namesZipExtract(r)
+	if asPut && failed != s3err.ErrNone && !ignoreErrors {
+		s3err.WriteErrorResponseWithMessage(w, r, failed, failedMember+": "+s3err.GetAPIError(failed).Description)
+		return
+	}
 
+	publish()
 	w.Header().Set(s3_constants.SeaweedFSExtractedCount, strconv.Itoa(len(result.Extracted)))
-	if isTar {
+	if asPut {
 		// Answered as the PutObject it is: S3 SDKs take a 200 whose body is
 		// not XML for an error.
 		setEtag(w, hex.EncodeToString(archiveETag.Sum(nil)))

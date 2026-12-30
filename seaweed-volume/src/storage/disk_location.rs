@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::MinFreeSpace;
 use crate::storage::erasure_coding::ec_bitrot::remove_bitrot_sidecars;
@@ -39,6 +39,8 @@ pub struct DiskLocation {
     pub max_volume_count: AtomicI32,
     pub original_max_volume_count: i32,
     volumes: HashMap<VolumeId, Arc<Volume>>,
+    /// Volumes placed here whose files are still being made.
+    volumes_in_creation: Arc<AtomicUsize>,
     ec_volumes: HashMap<VolumeId, EcVolume>,
     pub is_disk_space_low: Arc<AtomicBool>,
     /// The last verdict on the data disk, and on that of the index directory.
@@ -48,15 +50,25 @@ pub struct DiskLocation {
     /// filesystem. Volumes load read-only and the location offers no free
     /// slots. Fixed at startup.
     pub read_only_mount: bool,
+    /// Go's `DiskLocation.turnedReadOnly`: the filesystem of dir or idx_dir
+    /// became read-only while the server runs, as Linux does when it finds an
+    /// error in one. The volumes are read as before and take no writes or
+    /// deletes. It holds the number of the last time that was found, 0 once the
+    /// disk takes writes, so that a check does not clear what was found after it
+    /// had looked.
+    pub turned_read_only: Arc<AtomicU64>,
     pub available_space: AtomicU64,
     /// Headroom promised to in-flight copies that statfs cannot see yet.
     /// Probes keep it out of available_space so they cannot re-spend it; a
     /// copy that lands ends its charge, one that fails removes only its own.
-    pub reserved_space: AtomicU64,
+    pub reserved_space: Arc<AtomicU64>,
     // Physical filesystem capacity from the latest check_disk_space probe, reported
     // to the master so balancing can see real disk fullness, not just slot counts.
     pub disk_total_bytes: AtomicU64,
     pub disk_free_bytes: AtomicU64,
+    /// As of the last heartbeat, a write to one of the volumes had been running
+    /// for longer than STALLED_WRITE_TIME.
+    pub write_stalled: AtomicBool,
     pub min_free_space: MinFreeSpace,
     /// Go's `DiskLocation.loadGuard`: the server's copy-claim set. A scan
     /// skips a claimed vid outright and claims any other through its load,
@@ -81,6 +93,72 @@ impl Drop for LoadClaim {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.vid);
     }
+}
+
+/// A slot on a disk for a volume that is being created, and the space that is
+/// preallocated for it.
+pub struct VolumePlace {
+    directory: String,
+    idx_directory: String,
+    needle_map_kind: NeedleMapKind,
+    preallocate: u64,
+    in_creation: Arc<AtomicUsize>,
+    reserved_space: Arc<AtomicU64>,
+    turned_read_only: Arc<AtomicU64>,
+}
+
+impl VolumePlace {
+    /// Makes the files of the volume.
+    pub fn create(&self, vid: VolumeId, spec: &VolumeSpec<'_>) -> Result<Volume, VolumeError> {
+        finish_pending_swap_in(&self.directory, &self.idx_directory, spec.collection, vid)?;
+        Volume::new(
+            &self.directory,
+            &self.idx_directory,
+            vid,
+            self.needle_map_kind,
+            spec,
+        )
+        .inspect_err(|_| {
+            check_read_only(
+                &self.directory,
+                &self.idx_directory,
+                &self.turned_read_only,
+                true,
+            )
+        })
+    }
+
+    /// Whether files of the volume are there already: an unmount leaves them.
+    pub fn has_files(&self, vid: VolumeId, spec: &VolumeSpec<'_>) -> bool {
+        let base = volume_file_name(&self.directory, spec.collection, vid);
+        std::path::Path::new(&format!("{base}.dat")).exists()
+    }
+
+    pub(crate) fn is_on(&self, loc: &DiskLocation) -> bool {
+        self.directory == loc.directory
+    }
+}
+
+impl Drop for VolumePlace {
+    fn drop(&mut self) {
+        self.in_creation.fetch_sub(1, Ordering::Relaxed);
+        self.reserved_space
+            .fetch_sub(self.preallocate, Ordering::Relaxed);
+    }
+}
+
+/// See `DiskLocation::finish_pending_swap`.
+fn finish_pending_swap_in(
+    directory: &str,
+    idx_directory: &str,
+    collection: &str,
+    vid: VolumeId,
+) -> Result<(), VolumeError> {
+    let marker = format!("{}.cpc", volume_file_name(directory, collection, vid));
+    if !std::path::Path::new(&marker).exists() {
+        return Ok(());
+    }
+    Volume::new_unloaded(directory, idx_directory, collection, vid).reconcile_compact_state()
 }
 
 impl DiskLocation {
@@ -115,20 +193,23 @@ impl DiskLocation {
             directory: directory.to_string(),
             idx_directory: idx_dir,
             read_only_mount,
+            turned_read_only: Arc::new(AtomicU64::new(0)),
             directory_uuid,
             disk_type,
             tags,
             max_volume_count: AtomicI32::new(max_volume_count),
             original_max_volume_count: max_volume_count,
             volumes: HashMap::new(),
+            volumes_in_creation: Arc::default(),
             ec_volumes: HashMap::new(),
             is_disk_space_low: Arc::new(AtomicBool::new(false)),
             low_verdict: AtomicBool::new(false),
             index_low_verdict: AtomicBool::new(false),
             available_space: AtomicU64::new(0),
-            reserved_space: AtomicU64::new(0),
+            reserved_space: Arc::default(),
             disk_total_bytes: AtomicU64::new(0),
             disk_free_bytes: AtomicU64::new(0),
+            write_stalled: AtomicBool::new(false),
             min_free_space,
             load_guard: None,
             store_dirs: Vec::new(),
@@ -425,6 +506,7 @@ impl DiskLocation {
                             ) {
                                 Ok(mut v) => {
                                     v.location_disk_space_low = self.is_disk_space_low.clone();
+                                    v.location_read_only = self.turned_read_only.clone();
                                     opened.lock().unwrap().push((collection.clone(), *vid, v));
                                     break;
                                 }
@@ -532,12 +614,7 @@ impl DiskLocation {
     /// A decided swap that is still pending would later replace the files a load
     /// takes writes on, so finish it first or refuse the load.
     fn finish_pending_swap(&self, collection: &str, vid: VolumeId) -> Result<(), VolumeError> {
-        let marker = format!("{}.cpc", volume_file_name(&self.directory, collection, vid));
-        if !std::path::Path::new(&marker).exists() {
-            return Ok(());
-        }
-        Volume::new_unloaded(&self.directory, &self.idx_directory, collection, vid)
-            .reconcile_compact_state()
+        finish_pending_swap_in(&self.directory, &self.idx_directory, collection, vid)
     }
 
     /// Reports whether the EC files for (collection, vid) on this disk may be
@@ -831,27 +908,36 @@ impl DiskLocation {
         needle_map_kind: NeedleMapKind,
         spec: &VolumeSpec<'_>,
     ) -> Result<(), VolumeError> {
-        self.finish_pending_swap(spec.collection, vid)?;
-        let mut v = Volume::new(
-            &self.directory,
-            &self.idx_directory,
-            vid,
-            needle_map_kind,
-            spec,
-        )?;
-        v.location_disk_space_low = self.is_disk_space_low.clone();
-        crate::metrics::VOLUME_GAUGE
-            .with_label_values(&[spec.collection, "volume"])
-            .inc();
-        if let Some(old) = self.volumes.insert(vid, Arc::new(v)) {
-            // Same fail-closed rule as set_volume: a stale handle must not
-            // keep writing the files the replacement just reopened.
-            crate::metrics::VOLUME_GAUGE
-                .with_label_values(&[&old.collection, "volume"])
-                .dec();
-            old.close();
-        }
+        let place = self.place_volume(needle_map_kind, spec.preallocate);
+        let volume = place.create(vid, spec)?;
+        self.add_created_volume(vid, volume);
         Ok(())
+    }
+
+    /// Takes a slot, and the space, for a volume that is about to be created here.
+    pub(crate) fn place_volume(
+        &self,
+        needle_map_kind: NeedleMapKind,
+        preallocate: u64,
+    ) -> VolumePlace {
+        self.volumes_in_creation.fetch_add(1, Ordering::Relaxed);
+        self.reserved_space
+            .fetch_add(preallocate, Ordering::Relaxed);
+        VolumePlace {
+            directory: self.directory.clone(),
+            idx_directory: self.idx_directory.clone(),
+            needle_map_kind,
+            preallocate,
+            in_creation: self.volumes_in_creation.clone(),
+            reserved_space: self.reserved_space.clone(),
+            turned_read_only: self.turned_read_only.clone(),
+        }
+    }
+
+    pub(crate) fn add_created_volume(&mut self, vid: VolumeId, mut volume: Volume) {
+        volume.location_disk_space_low = self.is_disk_space_low.clone();
+        volume.location_read_only = self.turned_read_only.clone();
+        self.set_volume(vid, volume);
     }
 
     /// Remove and close a volume.
@@ -901,6 +987,41 @@ impl DiskLocation {
         } else {
             Err(VolumeError::NotFound)
         }
+    }
+
+    /// Removes the files of a volume that is not loaded, as the shards made
+    /// from it are: the volume server was started again before the encode
+    /// deleted the original. A .dat of another size than the encode recorded is
+    /// not that original and stays, as in validate_ec_volume. Mirrors Go's
+    /// deleteSourceOfEcShards.
+    pub fn delete_source_of_ec_shards(&self, vid: VolumeId) -> Result<bool, VolumeError> {
+        let Some(ec_volume) = self.ec_volumes.get(&vid) else {
+            return Ok(false);
+        };
+        if self.volumes.contains_key(&vid) {
+            return Ok(false);
+        }
+        let base = volume_file_name(&self.directory, &ec_volume.collection, vid);
+        let dat_size = match fs::metadata(format!("{}.dat", base)) {
+            Ok(meta) => meta.len() as i64,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if dat_size != ec_volume.dat_file_size {
+            warn!(
+                volume_id = vid.0,
+                "{}.dat is not what its shards were made from, not deleted", base
+            );
+            return Ok(false);
+        }
+        // The index disk first: while the .dat is there, a delete that failed
+        // can be repeated. The shards need the .vif.
+        if self.idx_directory != self.directory {
+            let idx_base = volume_file_name(&self.idx_directory, &ec_volume.collection, vid);
+            remove_volume_files(&idx_base, true)?;
+        }
+        remove_volume_files(&base, true)?;
+        Ok(true)
     }
 
     /// Deletes a volume the heartbeat found expired, if it still is once no
@@ -977,6 +1098,16 @@ impl DiskLocation {
         self.volumes.len()
     }
 
+    /// Number of volumes that are being created on this disk.
+    pub fn volumes_in_creation(&self) -> usize {
+        self.volumes_in_creation.load(Ordering::Relaxed)
+    }
+
+    /// Slots that volumes have, including those that are being created.
+    pub fn slots_taken(&self) -> usize {
+        self.volumes_len() + self.volumes_in_creation()
+    }
+
     /// Number of local volumes of `collection` that still take writes: not
     /// read-only and, when `volume_size_limit` is known (non zero), with a .dat
     /// below it. The .dat size is what the master compares with the limit to
@@ -989,8 +1120,11 @@ impl DiskLocation {
         self.volumes
             .values()
             .filter(|v| v.collection == collection && !v.has_remote_file() && !v.is_read_only())
+            // the size without waiting for a write, whose disk may hang
             .filter(|v| {
-                volume_size_limit == 0 || v.dat_file_size().unwrap_or(0) < volume_size_limit
+                volume_size_limit == 0
+                    || v.dat_file_size_if_known()
+                        .is_none_or(|size| size < volume_size_limit)
             })
             .count()
     }
@@ -1011,7 +1145,7 @@ impl DiskLocation {
     /// Matches Go's FindFreeLocation formula:
     ///   free = ((MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()) / DataShardsCount
     pub fn free_volume_count(&self) -> i32 {
-        if self.read_only_mount {
+        if self.is_read_only() {
             return 0;
         }
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
@@ -1039,7 +1173,7 @@ impl DiskLocation {
             if vol.is_read_only() {
                 continue;
             }
-            let used = vol.disk_footprint();
+            let used = vol.disk_footprint().unwrap_or(0);
             if volume_size_limit > used {
                 unused += volume_size_limit - used;
             }
@@ -1076,8 +1210,21 @@ impl DiskLocation {
         is_low
     }
 
+    /// Whether the filesystem of the location takes no writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_mount || self.turned_read_only.load(Ordering::Relaxed) > 0
+    }
+
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
+        if !self.read_only_mount {
+            check_read_only(
+                &self.directory,
+                &self.idx_directory,
+                &self.turned_read_only,
+                false,
+            );
+        }
         let (total, free) = get_disk_stats(&self.directory);
         self.disk_total_bytes.store(total, Ordering::Relaxed);
         self.disk_free_bytes.store(free, Ordering::Relaxed);
@@ -1636,6 +1783,95 @@ pub(crate) fn is_read_only_mount(_path: &str) -> bool {
     false
 }
 
+/// Look whether a filesystem turned read-only, or back. On newer kernels
+/// ext4 does not say so when it has stopped the writes after an error. If
+/// there is a reason to ask, it is tried out.
+fn check_read_only(
+    directory: &str,
+    idx_directory: &str,
+    turned_read_only: &AtomicU64,
+    write_failed: bool,
+) {
+    if is_read_only_mount(directory) || is_read_only_mount(idx_directory) {
+        found_read_only(directory, turned_read_only);
+        return;
+    }
+    let seen = turned_read_only.load(Ordering::Relaxed);
+    if write_failed || seen > 0 {
+        let data = try_new_file(directory);
+        let index = try_new_file(idx_directory);
+        settle_read_only(directory, turned_read_only, seen, data, index);
+    }
+}
+
+/// Take in what trying has shown. Only a file that could be created clears
+/// the mark, and only if nothing has found the disk read-only since `seen`,
+/// before the try. Another error tells neither way.
+fn settle_read_only(
+    directory: &str,
+    turned_read_only: &AtomicU64,
+    seen: u64,
+    data: io::Result<()>,
+    index: io::Result<()>,
+) {
+    // Read-only of either folder counts, whatever the other one answers.
+    let tried = match index {
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Err(e),
+        index => data.and(index),
+    };
+    match tried {
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+            found_read_only(directory, turned_read_only)
+        }
+        Ok(())
+            if seen > 0
+                && turned_read_only
+                    .compare_exchange(seen, 0, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok() =>
+        {
+            info!("{directory} takes writes again");
+        }
+        _ => {}
+    }
+}
+
+fn found_read_only(directory: &str, turned_read_only: &AtomicU64) {
+    if mark_read_only(turned_read_only) {
+        error!(
+            "{directory} turned read-only: its volumes take no writes, and no new volumes go there"
+        );
+    }
+}
+
+/// Mark a location as found read-only and tell whether it was not yet. The
+/// findings are numbered, and no number is used twice.
+pub(crate) fn mark_read_only(turned_read_only: &AtomicU64) -> bool {
+    static FINDINGS: AtomicU64 = AtomicU64::new(0);
+    let finding = FINDINGS.fetch_add(1, Ordering::Relaxed) + 1;
+    turned_read_only.swap(finding, Ordering::Relaxed) == 0
+}
+
+/// Create a file in dir and remove it. A full disk takes writes again once
+/// there is room, so that is no failure. Go's `tryNewFile`.
+fn try_new_file(dir: &str) -> io::Result<()> {
+    let path = std::path::Path::new(dir).join(format!(".takes_writes_{}", uuid::Uuid::new_v4()));
+    match fs::File::create_new(&path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Get total and free disk space for a given path.
 /// Returns (total_bytes, free_bytes).
 pub fn get_disk_stats(path: &str) -> (u64, u64) {
@@ -1960,6 +2196,78 @@ fn parse_volume_filename(filename: &str) -> Option<(String, VolumeId)> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_only_a_later_success_clears_a_read_only_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        found_read_only(dir, &loc.turned_read_only);
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        found_read_only(dir, &loc.turned_read_only);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        assert!(loc.is_read_only(), "found read-only after the try");
+
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        let failed = || Err(io::Error::other("input/output error"));
+        settle_read_only(dir, &loc.turned_read_only, seen, failed(), Ok(()));
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), failed());
+        assert!(loc.is_read_only(), "no file could be created");
+
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        assert!(!loc.is_read_only());
+
+        found_read_only(dir, &loc.turned_read_only);
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        found_read_only(dir, &loc.turned_read_only);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        assert!(
+            loc.is_read_only(),
+            "found again after another check had cleared the mark"
+        );
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+
+        let read_only = io::Error::from(io::ErrorKind::ReadOnlyFilesystem);
+        settle_read_only(dir, &loc.turned_read_only, 0, failed(), Err(read_only));
+        assert!(loc.is_read_only(), "the index folder is read-only");
+    }
+
+    #[test]
+    fn test_new_volumes_share_the_read_only_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        let spec = VolumeSpec::default();
+        loc.create_volume(VolumeId(1), NeedleMapKind::InMemory, &spec)
+            .unwrap();
+        found_read_only(dir, &loc.turned_read_only);
+        assert!(loc.find_volume(VolumeId(1)).unwrap().is_read_only());
+
+        // A failed creation looks at the disk, which takes files here.
+        fs::create_dir(tmp.path().join("2.dat")).unwrap();
+        let place = loc.place_volume(NeedleMapKind::InMemory, 0);
+        assert!(place.create(VolumeId(2), &spec).is_err());
+        assert!(!loc.is_read_only());
+        assert!(!loc.find_volume(VolumeId(1)).unwrap().is_read_only());
+    }
 
     #[test]
     fn test_staging_file_target() {

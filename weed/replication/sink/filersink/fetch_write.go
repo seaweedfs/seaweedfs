@@ -33,15 +33,17 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-// sourceRecoveryGrace allows missing volume locations and ambiguous/proxied
+// sourceRecoveryGrace allows missing volume locations and ambiguous proxied
 // 404s to recover from a volume server restart or master failover before the
 // chunk counts as permanently missing.
 var sourceRecoveryGrace = 30 * time.Minute
 
-// confirmedChunkMissingGrace bounds retries when every located volume replica
-// answers 404. Allow brief read/write races without stalling each vacuumed
-// needle for the volume recovery window. Keep the longer grace for missing
-// volume locations and ambiguous/proxied 404s.
+// confirmedChunkMissingGrace bounds retries when the source answers that the
+// chunk itself is missing: every located volume replica answered 404, or a
+// filer-proxied 404 carried no volume-level marker. Allow brief read/write
+// races without stalling each vacuumed needle for the volume recovery window.
+// Keep the longer grace for missing volume locations and ambiguous proxied
+// 404s.
 var confirmedChunkMissingGrace = 30 * time.Second
 
 // sourceLookupTimeout bounds a best-effort source entry probe: a source that
@@ -74,9 +76,10 @@ func isSourceChunkMissing(err error) bool {
 // produce, so a lookup race or a restarting volume server is waited out while a
 // vacuumed one is written off instead of retried forever. A volume that is gone
 // took every file it held with it, so its wait is kept per volume on the sink;
-// a 404 is one needle's answer, so its wait is kept per file id instead — a
-// sibling needle succeeding must not restart it, and a different needle must get
-// its own full wait.
+// an ambiguous 404 is one needle's answer, so its wait is kept per file id
+// instead — a sibling needle succeeding must not restart it, and a different
+// needle must get its own full wait. A confirmed missing-chunk answer keeps its
+// own per-needle clock too: an earlier ambiguous 404 must not shorten its grace.
 type missingSourceChunkGate struct {
 	sink     *FilerSink
 	volumeId string
@@ -89,7 +92,9 @@ func (g *missingSourceChunkGate) isPermanent(err error) bool {
 	switch {
 	case errors.Is(err, source.ErrVolumeNotFound):
 		since = g.sink.sourceVolumeMissingSince(g.volumeId)
-	case errors.Is(err, source.ErrChunkNotFound), errors.Is(err, util_http.ErrNotFound):
+	case errors.Is(err, source.ErrChunkNotFound):
+		since = g.sink.sourceConfirmedChunkMissingSince(g.fileId)
+	case errors.Is(err, util_http.ErrNotFound):
 		since = g.sink.sourceNeedleMissingSince(g.fileId)
 	default:
 		return false
@@ -117,15 +122,37 @@ func (g *missingSourceChunkGate) wrap(err error) error {
 	return fmt.Errorf("%w: %w", errSourceChunkMissing, err)
 }
 
+// lastingErrorGate decides when a chunk error goes back to a caller that does
+// not retry the entry. Other callers replay their whole stream after an error,
+// so for them the chunk is retried here.
+type lastingErrorGate struct {
+	sink  *FilerSink
+	since time.Time
+}
+
+func (g *lastingErrorGate) isLasting(err error) bool {
+	if !g.sink.disableErrorRetry || isSourceChunkMissing(err) {
+		return false
+	}
+	if isRetryableSourceError(err) || operation.IsUploadBackpressure(err) {
+		g.since = time.Time{}
+		return false
+	}
+	if operation.IsUploadRejected(err) {
+		return true
+	}
+	if g.since.IsZero() {
+		g.since = time.Now()
+	}
+	return time.Since(g.since) >= sourceRecoveryGrace
+}
+
 // topLevelId anchors nested chunks to the entry-level chunk that contains them:
 // supersession is judged by whether the live entry still lists that chunk, since
 // a manifest's id is the identity of its contents.
-func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (replicatedChunks []*filer_pb.FileChunk, err error) {
+func (fs *FilerSink) copyChunks(ctx context.Context, sourceChunks []*filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string, stored *storedFileIds) (replicatedChunks []*filer_pb.FileChunk, err error) {
 	if len(sourceChunks) == 0 {
 		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	// a simple progress bar. Not ideal. Fix me.
@@ -171,11 +198,12 @@ func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_
 			if anchor == "" {
 				anchor = sourceChunk.GetFileIdString()
 			}
-			replicatedChunk, replicateErr := fs.replicateOneManifestChunk(ctx, sourceChunk, path, replayed, anchor)
+			replicatedChunk, replicateErr := fs.replicateOneManifestChunk(ctx, sourceChunk, path, replayed, anchor, stored)
 			if replicateErr != nil {
 				setError(replicateErr)
 				break
 			}
+			stored.add(replicatedChunk.FileId)
 			replicatedChunks[chunkIndex] = replicatedChunk
 			if bar != nil {
 				bar.Add(1)
@@ -201,6 +229,7 @@ func (fs *FilerSink) replicateChunks(ctx context.Context, sourceChunks []*filer_
 				return
 			}
 
+			stored.add(replicatedChunk.FileId)
 			replicatedChunks[index] = replicatedChunk
 			if bar != nil {
 				bar.Add(1)
@@ -233,7 +262,7 @@ func (fs *FilerSink) replicateOneChunk(sourceChunk *filer_pb.FileChunk, path str
 	}, nil
 }
 
-func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string) (*filer_pb.FileChunk, error) {
+func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk *filer_pb.FileChunk, path string, replayed *filer_pb.Entry, topLevelId string, stored *storedFileIds) (*filer_pb.FileChunk, error) {
 	// LookupFileId can transiently fail during a write burst (volume not yet
 	// registered). Retry like the data-chunk path does; the gate stops on
 	// supersession or, when that cannot be checked, after a few attempts.
@@ -254,7 +283,7 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 	}
 	fs.sourceServed(sourceChunk.GetFileIdString())
 
-	replicatedResolvedChunks, err := fs.replicateChunks(ctx, resolvedChunks, path, replayed, topLevelId)
+	replicatedResolvedChunks, err := fs.copyChunks(ctx, resolvedChunks, path, replayed, topLevelId, stored)
 	if err != nil {
 		return nil, fmt.Errorf("replicate manifest data chunks %s: %w", sourceChunk.GetFileIdString(), err)
 	}
@@ -271,15 +300,15 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 		return nil, fmt.Errorf("marshal manifest %s: %w", sourceChunk.GetFileIdString(), err)
 	}
 
-	stored, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
+	manifest, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
 	if err != nil {
 		return nil, err
 	}
 
 	return &filer_pb.FileChunk{
-		FileId:          stored.FileId,
-		CipherKey:       stored.CipherKey,
-		IsCompressed:    stored.IsCompressed,
+		FileId:          manifest.FileId,
+		CipherKey:       manifest.CipherKey,
+		IsCompressed:    manifest.IsCompressed,
 		Offset:          sourceChunk.Offset,
 		Size:            sourceChunk.Size,
 		ModifiedTsNs:    sourceChunk.ModifiedTsNs,
@@ -301,9 +330,11 @@ const maxUnverifiableResolveAttempts = 3
 // and stop after a few attempts when supersession cannot be checked at all (incremental
 // dated target keys don't map back to a source path) — propagating lets
 // filer.backup decide with the event's real source key instead of spinning
-// here forever.
+// here forever. A caller that does not retry the entry would drop it, so there
+// lastingErrorGate sets the limit.
 func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.Entry, chunkName string, missingGate *missingSourceChunkGate) func(error) bool {
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
+	lastingGate := &lastingErrorGate{sink: fs}
 	attempts := 0
 	return func(resolveErr error) (shouldContinue bool) {
 		if fs.sourceMovedOn(path, replayed) {
@@ -325,8 +356,13 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 			return false
 		}
 		attempts++
-		if !canCheckSupersession && attempts >= maxUnverifiableResolveAttempts {
+		callerDecides := !fs.disableErrorRetry || isSourceChunkMissing(resolveErr)
+		if !canCheckSupersession && callerDecides && attempts >= maxUnverifiableResolveAttempts {
 			glog.V(0).Infof("resolve manifest %s for %s: supersession unverifiable, propagating after %d attempts: %v", chunkName, path, attempts, resolveErr)
+			return false
+		}
+		if lastingGate.isLasting(resolveErr) {
+			glog.Errorf("giving up on manifest %s for %s: %v", chunkName, path, resolveErr)
 			return false
 		}
 		glog.V(0).Infof("resolve manifest %s for %s: %v", chunkName, path, resolveErr)
@@ -336,11 +372,16 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 
 // isTransientResolveError reports whether a manifest resolve failure belongs to
 // the classes that clear on their own during a write burst — volume-lookup
-// races and network interruptions. Anything else (corrupt manifest data, bad
-// file ids) is permanent and must propagate rather than retry forever.
+// races, network interruptions and a failure status of the source. Anything
+// else (corrupt manifest data, bad file ids, a 404) must propagate rather than
+// retry forever.
 func isTransientResolveError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var statusErr *util_http.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode != http.StatusNotFound
 	}
 	if isRetryableNetworkError(err) {
 		return true
@@ -360,6 +401,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 	}
 
 	retryName := fmt.Sprintf("replicate manifest chunk %s", sourceFileId)
+	lastingGate := &lastingErrorGate{sink: fs}
 	err = util.RetryUntil(retryName, func() error {
 		cipher, err := fs.targetEncrypts()
 		if err != nil {
@@ -408,6 +450,10 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 			glog.V(1).Infof("skip retrying stale source manifest %s for %s: %v", sourceFileId, path, uploadErr)
 			return false
 		}
+		if lastingGate.isLasting(uploadErr) {
+			glog.Errorf("giving up on manifest %s for %s: %v", sourceFileId, path, uploadErr)
+			return false
+		}
 		glog.V(0).Infof("replicate manifest %s for %s: %v", sourceFileId, path, uploadErr)
 		return true
 	})
@@ -440,6 +486,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 	transientBackoff := time.Duration(0)
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
 	missingGate := fs.newMissingSourceChunkGate(sourceChunk.GetFileIdString())
+	lastingGate := &lastingErrorGate{sink: fs}
 	var partialData []byte
 	var savedFilename string
 	var savedHeader http.Header
@@ -578,15 +625,19 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 				sourceChunk.GetFileIdString(), path, missingGate.gracePeriod(retryErr), retryErr)
 			return false
 		}
-		if isRetryableNetworkError(retryErr) {
+		if lastingGate.isLasting(retryErr) {
+			glog.Errorf("giving up on %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
+			return false
+		}
+		if isRetryableSourceError(retryErr) || operation.IsUploadBackpressure(retryErr) {
 			transientBackoff = nextTransientBackoff(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.BytesReceived = int64(len(partialData))
 			transferStatus.Status = fmt.Sprintf("waiting %v", transientBackoff)
 			transferStatus.mu.Unlock()
-			glog.V(0).Infof("connection interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
+			glog.V(0).Infof("interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
 				sourceChunk.GetFileIdString(), path, len(partialData), transientBackoff, retryErr)
-			time.Sleep(transientBackoff)
+			transientBackoffSleep(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.Status = "downloading"
 			transferStatus.mu.Unlock()
@@ -603,6 +654,10 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 }
 
 const maxTransientBackoff = 2 * time.Minute
+
+// transientBackoffSleep waits out a transient backoff; tests replace it so
+// they can assert the escalating waits without sleeping for them.
+var transientBackoffSleep = time.Sleep
 
 // nextTransientBackoff escalates 10s -> doubling -> 2m cap so an overloaded
 // destination can recover instead of being hammered by the RetryUntil loop.
@@ -633,6 +688,49 @@ func isRetryableNetworkError(err error) bool {
 		return false
 	}
 	return isEofError(err) || util.IsTransientError(err)
+}
+
+// isRetryableUploadError reports whether a target upload failure is a transient
+// transport interruption worth backing off on. An HTTP failure status the target
+// answered with (4xx or 5xx) and a complete but malformed reply are not network
+// failures, whatever words their formatted errors (which carry the target URL)
+// might match. An interrupted success reply is still a transport failure, and so
+// is an answer that the request body could not be read, so they stay retryable.
+func isRetryableUploadError(err error) bool {
+	if operation.IsUploadBodyInterrupted(err) {
+		return true
+	}
+	if operation.IsUploadAnsweredFailure(err) {
+		return false
+	}
+	if operation.IsUploadResponseInterrupted(err) {
+		return true
+	}
+	if operation.IsUploadAnswered(err) {
+		return false
+	}
+	return isRetryableNetworkError(err)
+}
+
+// isRetryableSourceError reports whether a failed source read is a transient
+// failure worth backing off on. An answer the source gave with an HTTP status
+// is classified by that status before the message keyword matcher runs: the
+// error text also carries the source URL, so a host name containing a transient
+// keyword (such as "unavailable") must not turn a persistent answer like a 500
+// into an endless retry. 429 and 503 are the refusals a volume server sends
+// while it is short of capacity, and 502 and 504 come from a proxy that does
+// not reach it, so those stay retryable. Upload failures use the same rule for
+// the target host name.
+func isRetryableSourceError(err error) bool {
+	var statusErr *util_http.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return isRetryableUploadError(err)
 }
 
 // errChunkSizeMismatch is a permanent (non-retriable) replication failure.
@@ -718,19 +816,90 @@ func (fs *FilerSink) sourceNeedleMissingSince(fileId string) time.Time {
 	return since.(time.Time)
 }
 
-// sourceServed records a chunk the source did serve: the probe
+// sourceConfirmedChunkMissingSince returns when fileId first came back
+// confirmed missing, recording now on the first sighting.
+func (fs *FilerSink) sourceConfirmedChunkMissingSince(fileId string) time.Time {
+	since, _ := fs.confirmedMissingNeedles.LoadOrStore(fileId, time.Now())
+	return since.(time.Time)
+}
+
+// maxServedProbes bounds the probes kept. They are of different volumes, so
+// the volume of the newest one being down does not decide alone.
+const maxServedProbes = 8
+
+// sourceServed records a chunk the source did serve: a probe
 // sourceStillServesChunks re-checks, proof its volume is locatable again, and
 // proof the needle itself is back if it had been reported missing.
 func (fs *FilerSink) sourceServed(fileId string) {
-	fs.lastServedFileId.Store(&fileId)
+	fs.rememberServed(fileId)
 	fs.missingVolumes.Delete(filer.VolumeId(fileId))
 	fs.missingNeedles.Delete(fileId)
+	fs.confirmedMissingNeedles.Delete(fileId)
 }
 
-// sourceStillServesChunks reports whether the source cluster can still produce the
-// last chunk it served. A volume with no locations reads the same whether it was
-// vacuumed away or every replica is down, so before an entry is written off the
-// sink re-reads a file id the source did serve: if that one cannot be produced
+// rememberServed makes fileId the newest probe, in place of an older one of
+// its volume.
+func (fs *FilerSink) rememberServed(fileId string) {
+	volumeId := filer.VolumeId(fileId)
+	fs.servedMu.Lock()
+	defer fs.servedMu.Unlock()
+	if len(fs.servedProbes) > 0 && filer.VolumeId(fs.servedProbes[0]) == volumeId {
+		fs.servedProbes[0] = fileId
+		return
+	}
+	probes := make([]string, 0, maxServedProbes)
+	probes = append(probes, fileId)
+	for _, probe := range fs.servedProbes {
+		if len(probes) == maxServedProbes {
+			break
+		}
+		if filer.VolumeId(probe) != volumeId {
+			probes = append(probes, probe)
+		}
+	}
+	fs.servedProbes = probes
+}
+
+// ServedChunks returns the probes, newest first, for the sync cursor: a
+// restarted sync takes them back with SeedServedChunks.
+func (fs *FilerSink) ServedChunks() []string {
+	fs.servedMu.Lock()
+	defer fs.servedMu.Unlock()
+	return append([]string(nil), fs.servedProbes...)
+}
+
+// SeedServedChunks takes the probes a previous run of the sync kept in its
+// cursor. A sync that has served nothing since it started has no probe of its
+// own, so without them it could never write off an entry whose volume has no
+// location, however long the rest of the source keeps serving. They queue
+// behind the chunks served since, which stay newer.
+func (fs *FilerSink) SeedServedChunks(fileIds []string) {
+	fs.servedMu.Lock()
+	defer fs.servedMu.Unlock()
+	for _, fileId := range fileIds {
+		if len(fs.servedProbes) == maxServedProbes {
+			return
+		}
+		if fileId == "" || fs.hasProbeOfVolumeLocked(filer.VolumeId(fileId)) {
+			continue
+		}
+		fs.servedProbes = append(fs.servedProbes, fileId)
+	}
+}
+
+func (fs *FilerSink) hasProbeOfVolumeLocked(volumeId string) bool {
+	for _, probe := range fs.servedProbes {
+		if filer.VolumeId(probe) == volumeId {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceStillServesChunks reports whether the source cluster can still produce one
+// of the last chunks it served. A volume with no locations reads the same whether it
+// was vacuumed away or every replica is down, so before an entry is written off the
+// sink re-reads file ids the source did serve: if none of them can be produced
 // either the source is in an outage, and skipping would drop live files wholesale.
 // It is a read and not a lookup because a lookup only proves the master still has
 // the topology, not that a volume server answers.
@@ -738,17 +907,16 @@ func (fs *FilerSink) sourceStillServesChunks() bool {
 	if fs.filerSource == nil {
 		return false
 	}
-	probe := fs.lastServedFileId.Load()
-	if probe == nil {
-		return false
+	for _, probe := range fs.ServedChunks() {
+		_, _, resp, err := fs.filerSource.ReadPart(probe, 0)
+		if err != nil {
+			glog.V(0).Infof("source cannot serve %s either, so it is not only the one chunk: %v", probe, err)
+			continue
+		}
+		util_http.CloseResponse(resp)
+		return true
 	}
-	_, _, resp, err := fs.filerSource.ReadPart(*probe, 0)
-	if err != nil {
-		glog.V(0).Infof("source cannot serve %s either, so it is not only the one chunk: %v", *probe, err)
-		return false
-	}
-	util_http.CloseResponse(resp)
-	return true
+	return false
 }
 
 // sourceDroppedChunk reports whether the live source entry still exists but no

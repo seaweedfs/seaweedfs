@@ -86,7 +86,7 @@ func TestReplicateMetadataChangeRetriesTransientFailure(t *testing.T) {
 	peer := pb.ServerAddress("peer-transient:1")
 	f := newReplayTestFiler(store)
 
-	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil); err != nil {
+	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil, nil); err != nil {
 		t.Fatalf("replicateMetadataChange: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestReplicateMetadataChangeGivesUpLoudlyOnPermanentFailure(t *testing.T) {
 
 	before := replayFailureCount(t, peer)
 
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil, nil)
 	if err == nil {
 		t.Fatal("expected the exhausted replay error so the caller can pin the peer offset at the failed event")
 	}
@@ -195,6 +195,24 @@ func TestReplayAppliesEventNewerThanLocalEntry(t *testing.T) {
 	}
 }
 
+// Between a delete and an insert of the entry, a reader is told that a file does
+// not exist which was only changed.
+func TestReplayedChangeOfAFileDoesNotRemoveItInBetween(t *testing.T) {
+	store := newStubFilerStore()
+	f := newReplayTestFiler(store)
+	path := util.NewFullPath("/dir", "file")
+	store.entries[string(path)] = &Entry{FullPath: path, Content: []byte("before")}
+	store.deleteErrByPath[string(path)] = errors.New("the entry is deleted")
+
+	if err := f.Replay(overwriteEvent("/dir", "file", time.Now().UnixNano(), "after")); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil || string(entry.Content) != "after" {
+		t.Fatalf("entry %v after the replay, %v", entry, err)
+	}
+}
+
 // A delayed peer write is delivered under its bumped stream position, which
 // sorts after a newer local commit; Replay must order on MutationTsNs so the
 // older mutation cannot overwrite the newer local entry.
@@ -251,6 +269,77 @@ func TestReplayAppliesNewerDelete(t *testing.T) {
 	}
 	if _, err := store.FindEntry(context.Background(), path); err == nil {
 		t.Fatal("newer delete must remove the local entry")
+	}
+}
+
+// beforeDeleteStore calls beforeDelete with the path of each entry it deletes.
+type beforeDeleteStore struct {
+	*stubFilerStore
+	beforeDelete func(path util.FullPath)
+}
+
+func (s *beforeDeleteStore) DeleteEntry(ctx context.Context, path util.FullPath) error {
+	s.beforeDelete(path)
+	return s.stubFilerStore.DeleteEntry(ctx, path)
+}
+
+// Writing a new file and renaming it over the old one replaces a file at once.
+// A reader must find one of the two while the events are replayed, and the
+// renamed file under one of its names.
+func TestReplayedRenameLeavesNoGap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{{"over a file", true}, {"to a free name", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &beforeDeleteStore{stubFilerStore: newStubFilerStore()}
+			f := newReplayTestFiler(store)
+			content := func(path util.FullPath) string {
+				entry, err := store.FindEntry(context.Background(), path)
+				if err != nil {
+					return err.Error()
+				}
+				return string(entry.Content)
+			}
+			source, target := util.NewFullPath("/dir", "new"), util.NewFullPath("/dir", "file")
+			store.entries[string(source)] = &Entry{FullPath: source, Content: []byte("new")}
+			store.beforeDelete = func(path util.FullPath) {
+				if path != source || content(target) != "new" {
+					t.Errorf("deletes %s while %s holds %q", path, target, content(target))
+				}
+			}
+
+			now := time.Now().UnixNano()
+			if tc.replace {
+				old := &Entry{FullPath: target, Content: []byte("old")}
+				store.entries[string(target)] = old
+				replaced := deleteEvent("/dir", "file", now)
+				replaced.EventNotification.OldEntry = MarkedForEvent(old, ExtReplacedByRenameKey).ToProtoEntry()
+				if err := f.Replay(replaced); err != nil {
+					t.Fatal(err)
+				}
+				if got := content(target); got != "old" {
+					t.Fatalf("%q at the target before the event of the rename", got)
+				}
+			}
+			if err := f.Replay(&filer_pb.SubscribeMetadataResponse{
+				Directory: "/dir",
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "new"},
+					NewEntry:      &filer_pb.Entry{Name: "file", Content: []byte("new")},
+					NewParentPath: "/dir",
+				},
+				TsNs: now + 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := content(target); got != "new" {
+				t.Errorf("%q at the target after the rename", got)
+			}
+			if got := content(source); got != filer_pb.ErrNotFound.Error() {
+				t.Errorf("%q at the source after the rename", got)
+			}
+		})
 	}
 }
 
@@ -390,7 +479,7 @@ func TestReplicateMetadataChangeAbortsOnStop(t *testing.T) {
 
 	stopChan := make(chan struct{})
 	close(stopChan)
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), stopChan)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), nil, stopChan)
 	if !errors.Is(err, errPeerSubscriptionStopped) {
 		t.Fatalf("err = %v, want errPeerSubscriptionStopped", err)
 	}

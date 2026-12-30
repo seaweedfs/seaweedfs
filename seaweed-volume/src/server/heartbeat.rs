@@ -19,6 +19,7 @@ use crate::remote_storage::s3_tier::{S3TierBackend, S3TierConfig};
 use crate::storage::erasure_coding::ec_shard::EcShardDiskCheck;
 use crate::storage::store::Store;
 use crate::storage::types::{NeedleId, VolumeId};
+use crate::storage::volume::{FIRST_STATUS_WAIT, Volume};
 use crate::storage::volume_report::VolumeReportKey;
 use crate::storage::volume_report_hash::report_hash;
 
@@ -784,7 +785,7 @@ async fn do_heartbeat(
         // This master may know nothing about this server, and has not yet said
         // whether it understands digests, so start from the whole list, read
         // from the volumes.
-        state.store.read().unwrap().reset_volume_reporting();
+        reset_reporting_and_wait(&state.store);
         collect_heartbeat_with_snapshot(config, state)
     })
     .await?;
@@ -902,9 +903,8 @@ async fn do_heartbeat(
                         let adjusted = alive
                             .during(async {
                                 off_runtime(config, state, move |_, state| {
-                                    let store = state.store.read().unwrap();
-                                    store.update_max_volume_id_seen(echo_max_volume_id);
-                                    store.update_last_seen_topology_id(&echo_topology_id);
+                                    let stamps = state.store.read().unwrap().vid_stamps.clone();
+                                    stamps.update(echo_max_volume_id, &echo_topology_id);
                                 })
                                 .await?;
                                 if !volume_options_pass(config, state, &hb_resp).await?
@@ -1535,6 +1535,23 @@ async fn ec_tick_pass(
     .await
 }
 
+/// The guard of the store ends with its own statement, before the wait.
+fn reset_reporting_and_wait(store: &std::sync::RwLock<Store>) {
+    let volumes = store.read().unwrap().reset_volume_reporting();
+    await_first_statuses(volumes);
+}
+
+/// Waits for the writes that hold a volume, without the store: a volume that
+/// hangs is given up on here, and the report leaves it out at once.
+fn await_first_statuses(volumes: Vec<Arc<Volume>>) {
+    for vol in &volumes {
+        vol.prepare_status();
+    }
+    for vol in &volumes {
+        vol.collect_status();
+    }
+}
+
 /// Collect volume information into a Heartbeat message.
 fn collect_heartbeat_with_snapshot(
     config: &HeartbeatConfig,
@@ -1710,6 +1727,15 @@ fn collect_location_metadata(
                 .get(disk_id)
                 .copied()
                 .unwrap_or_else(|| loc.max_volume_count.load(Ordering::Relaxed));
+            let write_stalled = loc.iter_volumes().any(|(_, v)| v.write_stalled());
+            if loc.write_stalled.swap(write_stalled, Ordering::Relaxed) != write_stalled {
+                warn!(
+                    "disk {} stalled (a write running for over {:?}): {}",
+                    loc.directory,
+                    crate::storage::volume::STALLED_WRITE_TIME,
+                    write_stalled
+                );
+            }
             master_pb::DiskTag {
                 disk_id: disk_id as u32,
                 tags: loc.tags.clone(),
@@ -1717,6 +1743,7 @@ fn collect_location_metadata(
                 max_volume_count: max_volume_count as i64,
                 total_bytes: loc.disk_total_bytes.load(Ordering::Relaxed),
                 free_bytes: loc.disk_free_bytes.load(Ordering::Relaxed),
+                write_stalled,
             }
         })
         .collect();
@@ -1793,7 +1820,7 @@ fn build_heartbeat_with_ec_status(
     for (disk_id, loc) in store.locations.iter().enumerate() {
         let disk_type_str = loc.disk_type.to_string();
         let mut effective_max_count = loc.max_volume_count.load(Ordering::Relaxed);
-        if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.read_only_mount {
+        if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.is_read_only() {
             let used_slots = loc.volumes_len() as i32
                 + loc
                     .ec_shard_count()
@@ -1815,7 +1842,17 @@ fn build_heartbeat_with_ec_status(
             loc.disk_free_bytes.load(Ordering::Relaxed);
 
         for (_, vol) in loc.iter_volumes() {
-            let status = vol.collect_status();
+            let Some(status) = vol.collect_status() else {
+                warn!(
+                    "Volume {}: held by a write for over {:?} - not reporting to master",
+                    vol.id.0, FIRST_STATUS_WAIT
+                );
+                // The master goes on from the largest needle id with new ones.
+                if vol.max_file_key_read() > max_file_key {
+                    max_file_key = vol.max_file_key_read();
+                }
+                continue;
+            };
             if status.max_file_key > max_file_key {
                 max_file_key = status.max_file_key;
             }
@@ -2293,6 +2330,111 @@ mod tests {
         assert_eq!(heartbeat.disk_tags[0].max_volume_count, 3);
     }
 
+    /// A heartbeat names a disk on which a write does not finish, and until it
+    /// does a new volume goes to another disk. Mirrors Go's
+    /// TestHeartbeatNamesAStalledDisk.
+    #[test]
+    fn test_heartbeat_names_a_stalled_disk() {
+        use crate::storage::needle::needle::{Needle, get_actual_size};
+        use crate::storage::types::{COOKIE_SIZE, NEEDLE_ID_SIZE, Size};
+        use crate::storage::volume::Volume;
+
+        let needle = || Needle {
+            id: NeedleId(1),
+            data: b"data".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        type Mutation = fn(&Volume, Needle);
+        let mutations: [(&str, Mutation); 5] = [
+            ("write", |v, mut n| {
+                v.write_needle(&mut n, true, false).unwrap();
+            }),
+            ("durable write", |v, mut n| {
+                v.write_needle(&mut n, true, true).unwrap();
+            }),
+            ("unsynced write", |v, mut n| {
+                v.write_needle_unsynced_or_refused(&mut n).unwrap().unwrap();
+            }),
+            ("delete", |v, mut n| {
+                v.delete_needle(&mut n, false).unwrap();
+            }),
+            ("blob", |v, n| {
+                let mut blob = vec![0; get_actual_size(Size(0), v.version()) as usize];
+                n.id.to_bytes(&mut blob[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
+                v.write_needle_blob_and_index(n.id, &blob, Size(0)).unwrap();
+            }),
+        ];
+        for (name, mutate) in mutations {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            for dir in &dirs {
+                let dir = dir.path().to_str().unwrap();
+                store
+                    .add_location(
+                        dir,
+                        dir,
+                        100,
+                        DiskType::HardDrive,
+                        MinFreeSpace::Percent(1.0),
+                        vec![],
+                    )
+                    .unwrap();
+            }
+            // the disk the volume went to
+            let add = |store: &mut Store, vid: u32| {
+                store
+                    .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                    .unwrap();
+                store
+                    .locations
+                    .iter()
+                    .position(|loc| loc.find_volume(VolumeId(vid)).is_some())
+                    .unwrap() as u32
+            };
+            let stalled = |store: &mut Store| -> Vec<u32> {
+                build_heartbeat(&test_config(), store)
+                    .disk_tags
+                    .iter()
+                    .filter(|disk| disk.write_stalled)
+                    .map(|disk| disk.disk_id)
+                    .collect()
+            };
+            let first = add(&mut store, 1);
+            assert!(stalled(&mut store).is_empty(), "{name}: before it");
+
+            let volume = store.locations[first as usize]
+                .iter_volumes()
+                .next()
+                .unwrap()
+                .1
+                .clone();
+            let access = volume.instance();
+            let lease = access.read_lock(); // the write waits for this
+            let writer = std::thread::spawn({
+                let volume = volume.clone();
+                let needle = needle();
+                move || mutate(&volume, needle)
+            });
+            volume.age_write_for_test();
+            assert_eq!(stalled(&mut store), [first], "{name}: while it runs");
+            // also when a volume is being created on the other disk
+            let in_creation = store
+                .place_volume(VolumeId(6), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            assert!(!in_creation.is_on(&store.locations[first as usize]));
+            for vid in 2..=4 {
+                assert_ne!(add(&mut store, vid), first, "{name}: volume {vid}");
+            }
+            drop(in_creation);
+
+            drop(lease);
+            writer.join().unwrap();
+            assert!(stalled(&mut store).is_empty(), "{name}: once it is done");
+            assert_eq!(add(&mut store, 5), first, "{name}: the emptier disk");
+        }
+    }
+
     #[test]
     fn test_build_heartbeat_disk_tag_reflects_disk_space_low_override() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2424,6 +2566,90 @@ mod tests {
         }
         store.volume_report.reset();
         store
+    }
+
+    /// The first report to a master waits for the volumes being written, but
+    /// not for one on a disk that hangs: the server's other volumes are
+    /// reported without it.
+    #[test]
+    fn test_first_report_leaves_out_a_volume_whose_write_hangs() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::Cookie;
+        use std::time::Instant;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(reporting_store(temp_dir.path().to_str().unwrap(), 3));
+        let mut n = Needle {
+            id: NeedleId(77),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store
+            .write_volume_needle(VolumeId(2), &mut n, false)
+            .unwrap();
+        let report = |volumes: Vec<Arc<Volume>>| {
+            let (reported, heartbeat) = std::sync::mpsc::channel();
+            let store = store.clone();
+            std::thread::spawn(move || {
+                await_first_statuses(volumes);
+                let (hb, ..) =
+                    build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, true);
+                let _ = reported.send(hb);
+            });
+            let hb = heartbeat
+                .recv_timeout(Duration::from_secs(8))
+                .expect("the report waits for the write that hangs");
+            let mut ids: Vec<u32> = hb.volumes.iter().map(|v| v.id).collect();
+            ids.sort();
+            (ids, hb.max_file_key)
+        };
+        assert_eq!(report(store.reset_volume_reporting()).0, [1, 2, 3]);
+
+        let hanging = store.find_volume(VolumeId(2)).unwrap().1.clone();
+        let io = hanging.io_write_for_test();
+        let volumes = store.reset_volume_reporting();
+        hanging.end_first_status_wait_for_test();
+        assert_eq!(report(volumes), (vec![1, 3], 77));
+        drop(io);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while report(Vec::new()).0 != [1, 2, 3] {
+            assert!(
+                Instant::now() < deadline,
+                "the volume was not reported once the write was done"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn test_first_report_waits_for_a_write_without_the_store() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::RwLock::new(reporting_store(
+            temp_dir.path().to_str().unwrap(),
+            1,
+        )));
+        let volume = store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .clone();
+        let io = volume.io_write_for_test();
+        let waiting = {
+            let store = store.clone();
+            std::thread::spawn(move || reset_reporting_and_wait(&store))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let waits = !waiting.is_finished();
+        let store_is_free = store.try_write().is_ok();
+        drop(io);
+        waiting.join().unwrap();
+        assert!(waits, "the report did not wait for the write");
+        assert!(store_is_free, "the wait holds the store");
     }
 
     // Until the master says it compares digests it may be one that reads a

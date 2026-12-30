@@ -246,6 +246,10 @@ type WFS struct {
 	// and asyncCreating has the inode numbers of their files.
 	asyncCreates  atomic.Int64
 	asyncCreating sync.Map
+	// handoverMetaIsStreamPosition: the predecessor says that its stream would
+	// resume there, so nothing after it may be left out. Also set once this
+	// mount's own subscription starts, which makes the position its own.
+	handoverMetaIsStreamPosition bool
 	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
 	// metadata subscription resumes from instead of the start time.
 	handoverMetaTsNs  int64
@@ -681,6 +685,8 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		go wfs.loopRenewPosixLeases()
 	}
 
+	// Before the first read that the subscription keeps current.
+	followStart, skipped := wfs.metadataFollowStart()
 	if err := wfs.PrepareBackgroundTasks(); err != nil {
 		return err
 	}
@@ -706,7 +712,7 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	wfs.metaFollowMu.Lock()
 	follower := wfs.metaFollower
 	wfs.metaFollowMu.Unlock()
-	wfs.followMetadataUpdates(wfs.metadataFollowStart(), follower)
+	wfs.startMetadataFollow(followStart, skipped, follower)
 	go wfs.loopCheckQuota()
 	go wfs.loopFlushDirtyMetadata()
 	go wfs.loopEvictIdleDirCache()
@@ -737,23 +743,67 @@ func (wfs *WFS) PrepareBackgroundTasks() error {
 	return nil
 }
 
-// metadataFollowStart is where the metadata subscription starts: now, or the
-// position a predecessor process handed over. It is also recorded as the
-// subscription's position, so a mount that hands over before its first event
-// passes on where it started rather than nothing: its successor would
-// otherwise start at its own start time and miss the events in between.
-func (wfs *WFS) metadataFollowStart() time.Time {
-	startTime := time.Now()
+// maxHandoverReplay is how far back a successor of an older build follows the
+// metadata log at most. Some of those hand over the last event under their
+// mount root. A mount gets no event of its own changes, so where nobody else
+// writes, that is its start, days or weeks back with nothing missed since, and
+// the filer reads the log of the whole cluster from there on. A predecessor
+// that really is behind waits at its filer for log files to be complete, a few
+// minutes.
+const maxHandoverReplay = 5 * time.Minute
+
+// metadataFollowStart is where the metadata subscription starts: how far the
+// reads of the filer go now, or the position a predecessor process handed over,
+// or maxHandoverReplay back if an older build handed over one before that, which
+// skipped tells. It is also recorded as the subscription's position, so a mount
+// that hands over before its first event passes on where it started rather than
+// nothing: its successor would otherwise start where it starts itself and miss
+// the events in between.
+func (wfs *WFS) metadataFollowStart() (startTime time.Time, skipped bool) {
+	startTime = time.Now()
 	if wfs.handoverMetaTsNs > 0 {
-		startTime = time.Unix(0, wfs.handoverMetaTsNs)
+		handedOver, earliest := time.Unix(0, wfs.handoverMetaTsNs), startTime.Add(-maxHandoverReplay)
+		if skipped = !wfs.handoverMetaIsStreamPosition && handedOver.Before(earliest); skipped {
+			glog.V(0).Infof("handover: following metadata changes from %v on, not from the position handed over, %v", earliest, handedOver)
+			startTime = earliest
+		} else {
+			startTime = handedOver
+		}
 		// The client id is the predecessor's too (the signature crossed): its
 		// subscription may not be gone from the filer yet, and the filer
 		// replaces a subscription only for a higher epoch. Seconds since the
 		// epoch grow with every generation and every reconnect adds only one.
 		wfs.metaCache.SetSubscriptionEpoch(time.Now().Unix())
+	} else if tsNs, err := wfs.filerLogPosition(); err != nil {
+		glog.Warningf("the filer does not say where to follow its changes from, starting at the time here: %v", err)
+	} else if tsNs > 0 {
+		startTime = time.Unix(0, tsNs)
 	}
+	wfs.handoverMetaIsStreamPosition = true
 	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
-	return startTime
+	return startTime, skipped
+}
+
+// startMetadataFollow starts the subscription of a mount that begins to serve,
+// with what metadataFollowStart returned. Should a successor that leaves out
+// part of the log miss a change in it after all, only the listings the kernel
+// keeps would go on without it: lookups and attributes expire within seconds,
+// and its own cache starts empty. So the kernel drops them, before this mount
+// can be handed over in turn.
+func (wfs *WFS) startMetadataFollow(startTime time.Time, skipped bool, follower *meta_cache.MetadataFollower) {
+	wfs.followMetadataUpdates(startTime, follower)
+	if skipped {
+		wfs.invalidateKernelListings()
+	}
+}
+
+// filerLogPosition is filer_pb.LogPosition of the mount's filer.
+func (wfs *WFS) filerLogPosition() (tsNs int64, err error) {
+	err = wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) (callErr error) {
+		tsNs, callErr = filer_pb.LogPosition(ctx, client, util.FullPath(wfs.option.FilerMountRootPath))
+		return callErr
+	})
+	return tsNs, err
 }
 
 // followMetadataUpdates starts the subscription that keeps the meta cache
@@ -1407,11 +1457,16 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if len(invalidation.LiveHardLinkId) > 0 && !wfs.ownEvent(invalidation) {
 		wfs.hardLinkLostName(invalidation)
 	}
-	// A peer changed a file no handle holds: the kernel asks for its
-	// attributes again, where a stat showed the previous ones for attrValidSec.
-	if entry := invalidation.Entry; !handled && entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
+	// A peer changed a file: the kernel asks for its attributes again, where a
+	// stat, or a read of the file held open, went by the previous ones for
+	// attrValidSec.
+	if entry := invalidation.Entry; entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
 		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found {
-			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
+			if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+				wfs.refreshKernelAttr(inode, wfs.handleKernelAttr(fh))
+			} else if !handled {
+				wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
+			}
 		}
 	}
 	laterDirectory := false
@@ -1512,6 +1567,16 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if detached || len(invalidation.LiveHardLinkId) > 0 ||
 		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
+	}
+	if invalidation.RenamedTo == "" && !invalidation.Deleted {
+		return
+	}
+	// A directory rename replayed here left what the event is about at another
+	// name.
+	if path, found := wfs.inodeToPath.TakeElsewhere(invalidation.Path, invalidation.Inode); found && path != invalidation.RenamedTo {
+		wfs.invalidateKernelEntry(invalidation.Path)
+		invalidation.Path = path
+		wfs.onEntryInvalidation(invalidation)
 	}
 }
 
@@ -1946,6 +2011,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		fh.dirtyPages.Destroy()
 		fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
 	}
+	fh.keepFormer(candidate)
 	fh.SetEntry(candidate)
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
 	fh.advanceEntryVersion(candidateTsNs, 0)
