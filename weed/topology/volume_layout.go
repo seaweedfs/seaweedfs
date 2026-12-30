@@ -1127,8 +1127,9 @@ func (vl *VolumeLayout) ShouldGrowVolumesByDcAndRack(writables *[]needle.VolumeI
 				if st := vl.sizeTracking[v]; st != nil {
 					size = st.effectiveSize
 				}
+				stalled := vl.onStalledDisk(v)
 				vl.accessLock.RUnlock()
-				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold {
+				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold && !stalled {
 					return false
 				}
 			}

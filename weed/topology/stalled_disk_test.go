@@ -179,7 +179,14 @@ func TestGrowthWithAStalledDisk(t *testing.T) {
 	}
 	topo.SetStalledDisks(one, diskTags(true))
 	check("the only disk of the second server is stalled", true, true, true, true, false)
+	writables := vl.CloneWritableVolumes()
+	if vl.ShouldGrowVolumesByDcAndRack(&writables, one.GetDataCenter().Id(), one.GetRack().Id()) {
+		t.Error("the rack counts as uncovered with a volume left on a healthy disk")
+	}
 	topo.SetStalledDisks(two, diskTags(true, true))
+	if !vl.ShouldGrowVolumesByDcAndRack(&writables, one.GetDataCenter().Id(), one.GetRack().Id()) {
+		t.Error("the rack counts as covered with all its disks stalled")
+	}
 	check("all disks are stalled", true, true, true, false, false)
 	if vl.usedUpBy(1, option, time.Hour) {
 		t.Error("the next write to a stalled disk looked again at whether growth can run")
