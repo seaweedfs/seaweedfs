@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -37,4 +39,35 @@ func TestChunkStreamReaderDropsWhatADamagedReplicaSent(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, bytes.Equal(data, got), "%d damaged bytes sent", sent)
 	}
+}
+
+// A log chunk that ends early is a failed read, not the end of the log file:
+// taken for that, the records after it are skipped without an error.
+func TestLogReadersFailOnAChunkThatEndsEarly(t *testing.T) {
+	first, second := encodeLogRecords(t, logEntriesAt(10)), encodeLogRecords(t, logEntriesAt(20, 30))
+	server := createMockVolumeServer(map[string][]byte{"3,01": first, "3,02": nil}, 0)
+	defer server.Close()
+	lookup := func(_ context.Context, fileId string) ([]string, error) {
+		return []string{server.URL + "/" + fileId}, nil
+	}
+	chunks := []*filer_pb.FileChunk{
+		{FileId: "3,01", Size: uint64(len(first)), ModifiedTsNs: 1},
+		{FileId: "3,02", Offset: int64(len(first)), Size: uint64(len(second)), ModifiedTsNs: 1},
+	}
+
+	prev := newLogFileStreamReader
+	newLogFileStreamReader = func(LogChunkLocator, []*filer_pb.FileChunk) io.Reader {
+		return NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks)
+	}
+	t.Cleanup(func() { newLogFileStreamReader = prev })
+	tsNs, ok, complete := (&Filer{}).lastStreamedLogEntryTsNs(chunks)
+	require.True(t, ok)
+	require.EqualValues(t, 10, tsNs)
+	assert.False(t, complete)
+
+	_, err := pb.ReadLogFileRefs(context.Background(), []*filer_pb.LogFileChunkRef{{FilerId: "f", Chunks: chunks}},
+		func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+			return NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks), nil
+		}, 0, 0, pb.PathFilter{PathPrefix: "/"}, func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }

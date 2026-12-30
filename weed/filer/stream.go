@@ -725,7 +725,8 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	}
 	buffer := make([]byte, chunkView.ViewSize)
 	if err = util_http.ReadChunk(ctx, buffer, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk); err != nil {
-		return c.rememberSourceError(err)
+		// Wrapped, as a bare io.ErrUnexpectedEOF ends a log file for its readers.
+		return c.rememberSourceError(fmt.Errorf("read chunk %s: %w", chunkView.FileId, err))
 	}
 	c.buffer = buffer
 	c.bufferOffset = chunkView.ViewOffset
