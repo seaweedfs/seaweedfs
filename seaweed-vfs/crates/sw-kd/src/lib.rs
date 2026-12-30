@@ -2152,11 +2152,20 @@ fn paths_conflict(a: &[String], b: &[String]) -> bool {
     })
 }
 
+/// Marks, with its path, a request on a write buffer that came without the inode,
+/// as an older kernel module sends them.
+const NO_INODE: &str = "\0noino";
+
+fn inode_key(ino: u64) -> String {
+    format!("\0ino{ino}")
+}
+
 /// The paths a mutation touches, used for conflict detection. Rename and link act
 /// on two paths (both must be free of conflicts); READDIR uses the shared
 /// sentinel; everything else touches its single target path. What changes a
-/// file's data or size also touches its inode (`ino`, if the kernel sent it), as
-/// a truncate reaches the write buffers of all its names.
+/// file's data or size also touches its inode, as a truncate reaches the write
+/// buffers of all its names. If the kernel did not send `ino`,
+/// [`MutationScheduler::find_inodes`] adds it.
 fn touched_paths(op: u32, ino: u64, path1: &str, path2: &str) -> Vec<String> {
     match op {
         OP_READDIR => vec![READDIR_KEY.to_string()],
@@ -2168,8 +2177,9 @@ fn touched_paths(op: u32, ino: u64, path1: &str, path2: &str) -> Vec<String> {
             v
         }
         OP_WRITE | OP_FLUSH | OP_RELEASE | OP_SETATTR if ino > 1 => {
-            vec![path1.to_string(), format!("\0ino{ino}")]
+            vec![path1.to_string(), inode_key(ino)]
         }
+        OP_FLUSH | OP_RELEASE => vec![path1.to_string(), format!("{NO_INODE}{path1}")],
         _ => vec![path1.to_string()],
     }
 }
@@ -2215,6 +2225,18 @@ impl<T> MutationScheduler<T> {
             touched,
             payload,
         });
+    }
+
+    /// Look up the inodes that the kernel did not send. What can start has no
+    /// earlier request on its path left, so its write buffer is the one it works on.
+    fn find_inodes(&mut self, bufs: &Mutex<HashMap<String, WriteBuf>>) {
+        for p in &mut self.queue {
+            if p.touched.get(1).is_some_and(|k| k.starts_with(NO_INODE)) {
+                p.touched.truncate(2);
+                let ino = bufs.lock().unwrap().get(&p.touched[0]).map(|b| b.ino);
+                p.touched.extend(ino.map(inode_key));
+            }
+        }
     }
 
     /// Mark an in-flight mutation finished, freeing its concurrency slot and any
@@ -2554,6 +2576,7 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
                         None => break,
                     },
                 }
+                sched.find_inodes(&st.bufs);
                 for (id, (req, p1, p2, data)) in sched.drain_runnable() {
                     let mut sst = st.clone();
                     let reply_tx = reply_tx.clone();
@@ -2821,6 +2844,7 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                         None => break,
                     },
                 }
+                sched.find_inodes(&st.bufs);
                 for (id, (slot, addr, req_len)) in sched.drain_runnable() {
                     let mut sst = st.clone();
                     let ctx = ctx.clone();
@@ -3190,6 +3214,34 @@ mod sched_tests {
         assert!(!paths_conflict(&a, &touched_paths(OP_FLUSH, 1, "/b", "")));
         assert!(!paths_conflict(&a, &touched_paths(OP_FLUSH, 0, "/b", "")));
         assert!(!paths_conflict(&a, &touched_paths(OP_WRITE, 123, "/b", "")));
+    }
+
+    #[test]
+    fn flush_without_inode_waits_for_other_names() {
+        let entry = Entry::default();
+        let bufs = Mutex::new(HashMap::new());
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(touched_paths(OP_WRITE, 12, "/b", ""), "write b");
+        s.submit(touched_paths(OP_FLUSH, 0, "/b", ""), "flush b");
+        s.submit(touched_paths(OP_FLUSH, 0, "/c", ""), "flush c");
+        s.find_inodes(&bufs);
+        let r = s.drain_runnable();
+        let names = |r: &[(u64, &'static str)]| r.iter().map(|(_, v)| *v).collect::<Vec<_>>();
+        assert_eq!(names(&r), vec!["write b", "flush c"]);
+
+        // The write has made the buffer that tells the inode.
+        let buf = WriteBuf::from_entry(12, &entry, 1 << 20);
+        bufs.lock().unwrap().insert("/b".to_string(), buf);
+        s.complete(r[0].0);
+        s.find_inodes(&bufs);
+        let flush = s.drain_runnable();
+        assert_eq!(names(&flush), vec!["flush b"]);
+        s.submit(touched_paths(OP_SETATTR, 12, "/a", ""), "truncate a");
+        s.submit(touched_paths(OP_SETATTR, 13, "/d", ""), "truncate d");
+        s.find_inodes(&bufs);
+        assert_eq!(names(&s.drain_runnable()), vec!["truncate d"]);
+        s.complete(flush[0].0);
+        assert_eq!(names(&s.drain_runnable()), vec!["truncate a"]);
     }
 
     #[test]
