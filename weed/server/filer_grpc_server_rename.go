@@ -1091,15 +1091,22 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		// name may have marked since. The store would refuse it after the target
 		// is gone, and no transaction brings that back: check the record now, and
 		// no write here marks it until the move is stored.
-		var unlock func()
-		var err error
-		if ctx, unlock, err = fs.lockLinkWrite(ctx, "AtomicRenameEntry", entry.HardLinkId); err != nil {
+		held, unlock, err := fs.lockLinkWrite(ctx, "AtomicRenameEntry", entry.HardLinkId)
+		if err != nil {
 			return err
 		}
+		unlock = sync.OnceFunc(unlock)
 		defer unlock()
-		if checked, err = fs.filer.FindEntry(ctx, oldPath); err != nil {
+		if checked, err = fs.filer.FindEntry(held, oldPath); err != nil {
 			return err
 		}
+		if !bytes.Equal(checked.HardLinkId, entry.HardLinkId) {
+			// Another filer has put another file there since entry was read, and
+			// has taken the name off entry's file: move that one.
+			unlock()
+			return fs.moveEntry(ctx, stream, oldParent, checked, newParent, newName, signatures, skipTargetLookup, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
+		}
+		ctx = held
 	}
 	if err := filer.CheckLockMark(ctx, checked, nil); err != nil {
 		return err

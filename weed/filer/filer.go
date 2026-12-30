@@ -79,6 +79,9 @@ type Filer struct {
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
+	// PeerPingContext authenticates a Ping when a peer refuses PeerContext, as it
+	// does when the clock of this host is far off; nil: nothing does.
+	PeerPingContext func(context.Context) context.Context
 	// PeerSubscriptionContext authenticates peer metadata subscriptions; when
 	// nil, PeerContext is used.
 	PeerSubscriptionContext func(context.Context) context.Context
@@ -377,13 +380,13 @@ func (f *Filer) AggregateFromPeers(self pb.ServerAddress, existingNodes []*maste
 	f.MetaAggregator.MetaLogBuffer.MarkEvictedThrough(startFrom.UnixNano())
 	f.keepMetaLogClock(LogFlushInterval)
 	go f.loopKeepMetaLogClock()
-	f.MasterClient.SetOnPeerUpdateFn(func(update *master_pb.ClusterNodeUpdate, startFrom time.Time) {
+	f.MasterClient.SetOnPeerUpdateFn(func(update *master_pb.ClusterNodeUpdate, _ time.Time) {
 		if update.NodeType != cluster.FilerType {
 			return
 		}
 		// Lock ring is now managed by the master via LockRingUpdate,
 		// so we no longer call AddServer/RemoveServer here.
-		f.MetaAggregator.OnPeerUpdate(update, startFrom)
+		f.MetaAggregator.OnPeerUpdate(update, f.Now())
 	})
 	f.MasterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
 		var servers []pb.ServerAddress
@@ -517,9 +520,6 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	f.Store = wrapper
 
 	isFresh = f.setOrLoadFilerStoreSignature(store)
-	f.replayUnflushedMetaLog()
-	f.restoreMetaLogClock()
-	f.keepMetaLogClock(LogFlushInterval) // before anything can be stamped
 
 	// Recover deletions that were pending when a previous process died, and keep
 	// the durable ledger snapshotted while running (see filer_deletion_persist.go).
@@ -1353,14 +1353,14 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 					if ctx.Value(lookupWritesContextKey{}) != nil {
 						return nil, false, ErrLookupNeedsWrite
 					}
-					if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
-						glog.ErrorfCtx(ctx, "FindEntry doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
-					} else {
-						gone = true
+					var delErr error
+					if gone, delErr = f.deleteIfS3Expired(ctx, entry); delErr != nil {
+						glog.ErrorfCtx(ctx, "FindEntry deleteIfS3Expired %s failed: %v", entry.FullPath, delErr)
 					}
 				}
-				// The row still stands where the transaction keeps it or the delete
-				// failed, and a write replacing it owes that entry its hard link.
+				// The row still stands where the transaction keeps it, the delete
+				// failed or another filer wrote it again, and a write replacing it
+				// owes that entry its hard link.
 				return nil, gone, filer_pb.ErrNotFound
 			}
 		} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {

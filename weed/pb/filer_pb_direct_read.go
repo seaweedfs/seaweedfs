@@ -35,6 +35,12 @@ var ErrLogFileRead = errors.New("read log file refs")
 // "volume N not found" from it says nothing about whether the volume exists.
 var ErrLookupUnanswered = errors.New("no answer to the volume lookup")
 
+// ErrLogFileMissing marks a log file with a chunk that was not found. That may
+// be a volume whose server the master has not heard from yet, so the file is not
+// skipped: a filer that decodes its log itself does that once the chunk has
+// stayed missing for a while.
+var ErrLogFileMissing = errors.New("log file has a missing chunk")
+
 // errReaderStopped signals that the entry consumer asked to stop (the merge
 // loop aborted or the caller hit a processing error). It is not a read failure.
 var errReaderStopped = errors.New("log entry reader stopped")
@@ -122,9 +128,9 @@ func readFilersMerged(
 
 	streams := make([]filerStream, len(filerOrder))
 
-	// A genuine (non chunk-not-found) read error must fail the whole replay: the
-	// caller advances its cursor only on success, so a swallowed error leaves a
-	// permanent gap. stop aborts the other readers; fatalErr is read on exit.
+	// A read error must fail the whole replay: the caller advances its cursor
+	// only on success, so a swallowed error leaves a permanent gap. stop aborts
+	// the other readers; fatalErr is read on exit.
 	//
 	// Closing stop is the only cleanup: producers observe it at every send and
 	// every file boundary and exit on their own. An abort must not wait for
@@ -247,7 +253,6 @@ func readFilerFilesToChannel(
 	stop <-chan struct{},
 	setFatal func(error),
 ) {
-	var sent int
 	sendEntry := func(entry *filer_pb.LogEntry) error {
 		// Prefer stop over a send the buffer could still absorb, so an aborted
 		// producer quits at the next entry instead of filling the channel.
@@ -258,7 +263,6 @@ func readFilerFilesToChannel(
 		}
 		select {
 		case ch <- entry:
-			sent++
 			return nil
 		case <-stop:
 			return errReaderStopped
@@ -272,17 +276,13 @@ func readFilerFilesToChannel(
 		default:
 		}
 
-		sentBefore := sent
 		streamErr := streamLogFileEntries(newReader, ref.Chunks, startTsNs, stopTsNs, sendEntry)
 		if streamErr == errReaderStopped {
 			return
 		}
 		if streamErr != nil {
 			if isChunkNotFound(streamErr) {
-				// A mid-file not-found still delivered the readable prefix; say so
-				// rather than pretending the whole file was skipped.
-				glog.V(0).Infof("skip log file filer=%s ts=%d after %d entries: %v", ref.FilerId, ref.FileTsNs, sent-sentBefore, streamErr)
-				continue
+				streamErr = fmt.Errorf("%w: %w", ErrLogFileMissing, streamErr)
 			}
 			setFatal(fmt.Errorf("read log file filer=%s ts=%d: %w", ref.FilerId, ref.FileTsNs, streamErr))
 			return
@@ -333,15 +333,12 @@ func matchesFilter(resp *filer_pb.SubscribeMetadataResponse, filter PathFilter) 
 	return filer_pb.MetadataEventMatchesSubscription(resp, filter.PathPrefix, filter.AdditionalPathPrefixes, filter.DirectoriesToWatch)
 }
 
-// isChunkNotFound checks if an error indicates a missing volume chunk.
-// Matches the server-side isChunkNotFoundError logic.
+// isChunkNotFound checks if an error indicates a missing volume chunk, or a
+// lookup of its volume that got no answer: looked up through a filer, a volume
+// the master does not know can read like either.
 func isChunkNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	// "volume N not found" without an answer says nothing about the volume.
 	if errors.Is(err, ErrLookupUnanswered) {
-		return false
+		return true
 	}
 	s := err.Error()
 	return strings.Contains(s, "not found") || strings.Contains(s, "status 404")

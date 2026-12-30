@@ -73,6 +73,8 @@ type RecoveryFactsObserved struct {
 	R               uint64 // replica durable boundary
 	S               uint64 // primary WAL tail (recoverable start)
 	H               uint64 // primary head (target)
+	Diverged        bool   // the replica holds entries that the primary never had
+	ObservedAt      uint64 // when Diverged was read, in the replica's session order
 }
 
 func (RecoveryFactsObserved) eventKind() string { return "RecoveryFactsObserved" }
@@ -129,6 +131,7 @@ type SessionClosedCompleted struct {
 	ReplicaID   string
 	SessionID   uint64
 	AchievedLSN uint64
+	ClosedAt    uint64 // when it finished, in the replica's session order
 }
 
 func (SessionClosedCompleted) eventKind() string { return "SessionClosedCompleted" }
@@ -204,6 +207,12 @@ const (
 	// Rebuild); PinUnderRetention is a mid-session violation
 	// (terminal for current lineage, no auto-escalation).
 	RecoveryFailurePinUnderRetention
+
+	// RecoveryFailureDiverged — the replica holds entries that this
+	// primary's history does not have: a catch-up would leave them there
+	// under a history that is not theirs. Only a rebuild replaces them, so
+	// the engine escalates at once, as for WALRecycled.
+	RecoveryFailureDiverged
 )
 
 // String returns the human-readable kind name for diagnostics. NOT
@@ -224,6 +233,8 @@ func (k RecoveryFailureKind) String() string {
 		return "SessionInvalidated"
 	case RecoveryFailurePinUnderRetention:
 		return "PinUnderRetention"
+	case RecoveryFailureDiverged:
+		return "Diverged"
 	default:
 		return "Unknown"
 	}

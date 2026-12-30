@@ -77,7 +77,7 @@ func expectAppended(t *testing.T, ma *MetaAggregator, when string, want ...int64
 func expectAppendedWhileWaiting(t *testing.T, ma *MetaAggregator, waitingTsNs int64, want ...int64) {
 	t.Helper()
 	got := appended(t, ma)
-	if time.Now().Before(time.Unix(0, waitingTsNs).Add(waitingEventsMaxAge)) && !slices.Equal(got, want) {
+	if ma.filer.Now().Before(time.Unix(0, waitingTsNs).Add(waitingEventsMaxAge)) && !slices.Equal(got, want) {
 		t.Fatalf("the aggregated log has %v while the event of %d waits, want %v", got, waitingTsNs, want)
 	}
 }
@@ -199,6 +199,28 @@ func TestAgedPeerEventIsAppendedWithoutAPeerReport(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	expectAppended(t, ma, "once it waited long enough", aging)
+}
+
+// How long an event waited is told by the clock that its stamp is on.
+func TestAgeOfAPeerEventWhenTheHostsClockIsWrong(t *testing.T) {
+	a, silent := pb.ServerAddress("a:8888"), pb.ServerAddress("silent:8888")
+	for _, ahead := range []time.Duration{-140 * time.Second, 140 * time.Second} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			ma := newOrderTestAggregator(t, a, silent)
+			ma.filer = &Filer{}
+			setHostClockWrong(ma.filer, ahead)
+			old := ma.filer.Now().Add(-waitingEventsMaxAge).UnixNano()
+			aging := ma.filer.Now().Add(-waitingEventsMaxAge + time.Second).UnixNano()
+
+			deliver(t, ma, a, old)
+			deliver(t, ma, a, aging)
+			expectAppendedWhileWaiting(t, ma, aging, old)
+			for deadline := time.Now().Add(10 * time.Second); len(appended(t, ma)) < 2 && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			expectAppended(t, ma, "once the other one waited long enough", old, aging)
+		})
+	}
 }
 
 // The shutdown leaves no release timer behind.
@@ -386,6 +408,29 @@ func TestNoEventWaitsForAReplacedPeer(t *testing.T) {
 	got := appended(t, ma)
 	if len(got) != 3 || got[0] != at || got[1] <= at || got[2] != now.Add(time.Minute).UnixNano() {
 		t.Fatalf("the aggregated log has %v after the peer is back, want the late event of the other bucket and the new one behind %d", got, at)
+	}
+}
+
+// The events that the new owners sent again are those up to now, by the clock that
+// their stamps are on.
+func TestReplacedPeerWhenTheHostsClockIsWrong(t *testing.T) {
+	a, dead := pb.ServerAddress("a:8888"), pb.ServerAddress("dead:8888")
+	for _, ahead := range []time.Duration{-140 * time.Second, 140 * time.Second} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			ma := newOrderTestAggregator(t, a, dead)
+			ma.filer = &Filer{DirBucketsPath: "/buckets"}
+			setHostClockWrong(ma.filer, ahead)
+			if !ma.DropDeadPeer(dead, map[string]bool{"taken": true}) {
+				t.Fatal("still waits for a peer that is gone")
+			}
+			now := ma.filer.Now()
+			if !ma.isSuperseded(dead, deleteEvent("/buckets/taken", "file", now.Add(-10*time.Second).UnixNano())) {
+				t.Error("an event of before comes in again")
+			}
+			if ma.isSuperseded(dead, deleteEvent("/buckets/taken", "file", now.Add(10*time.Second).UnixNano())) {
+				t.Error("a new event is left out")
+			}
+		})
 	}
 }
 

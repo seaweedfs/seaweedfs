@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"log"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -176,6 +177,19 @@ func (i *flusherInstrumentation) recordLocalWrites(settled bool, err error, now 
 // IsNoSpace reports a full local disk: no space left, or the quota used up.
 func IsNoSpace(err error) bool {
 	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+}
+
+// OnlyNoSpace reports that a full local disk is all that err tells of: no other
+// error is joined to it.
+func OnlyNoSpace(err error) bool {
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		all := e.Unwrap()
+		return len(all) > 0 && !slices.ContainsFunc(all, func(err error) bool { return !OnlyNoSpace(err) })
+	case interface{ Unwrap() error }:
+		return OnlyNoSpace(e.Unwrap())
+	}
+	return IsNoSpace(err)
 }
 
 // Owned exclusively by the flusher run loop; no storage lock or I/O ordering

@@ -117,9 +117,12 @@ type chunkLayerImpl struct {
 	numChunks   uint64
 	nonce       string
 
-	// Cut-trigger status (stMu): when the last completed cut started, the
-	// local head at attach, and the last copy window's saved chunks.
+	// Cut-trigger status (stMu): the last moment known at which nothing was
+	// unsaved (the barrier of the last committed cut, or a later look that found
+	// nothing to save: Unsaved), the local head at attach, and the last copy
+	// window's saved chunks. openedAt: when this layer was made.
 	unprotectedSince time.Time
+	openedAt         time.Time
 	headAtAttach     uint64
 	lastWindowSaved  atomic.Int64
 
@@ -368,6 +371,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	}
 	nb := uint64(s.NumBlocks())
 	l := &chunkLayerImpl{
+		openedAt:    time.Now(),
 		s:           s,
 		remote:      remote,
 		cfg:         cfg,
@@ -472,6 +476,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	if l.v11 {
 		upgradedNow = !storeMarked
 		l.shadow, err = l.openChunkRecordV11()
+		_ = s.noteLocalSync(err)
 	} else {
 		l.shadow, err = newChunkRecordShadow(l)
 	}
@@ -2325,7 +2330,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 		p := copyHead(next)
 		l.pending = &p
 		l.pendingInvocation = invocation
-		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
+		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all, fixed: barrier}, expected, false
 		l.pendingCaptured = pendingCapture(captured, capturedVersions)
 		l.pendingChanges, l.pendingMarked = changes, marked
 		l.stMu.Unlock()
@@ -2489,7 +2494,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		l.noteSettledFromHeadLocked(cur)
 		l.setHeadLocked(copyHead(cur))
 		l.remoteLSN = cur.RemoteLSN
-		l.unprotectedSince = time.Time{} // a delayed install: its barrier time is unknown here
+		l.unprotectedSince = cut.fixed
 		l.shadowCommitCaptured(landed, true)
 		cut.Head = l.resultHead(cur)
 		l.detached = &cut
@@ -2916,7 +2921,7 @@ func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, complet
 			l.setHeadLocked(copyHead(cur))
 		}
 		l.remoteLSN = cur.RemoteLSN
-		l.unprotectedSince = time.Time{} // a delayed install: its barrier time is unknown here
+		l.unprotectedSince = cut.fixed
 		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
 			cut.Head = l.resultHead(cur)
@@ -3130,6 +3135,8 @@ func (l *chunkLayerImpl) Stats() chunkLayerStats {
 	if !l.unprotectedSince.IsZero() {
 		out.UnprotectedSinceNs = l.unprotectedSince.UnixNano()
 	}
+	out.Covered = head == l.remoteLSN && l.head.Gen != 0 && !l.fenced && l.pending == nil &&
+		l.hdr.Base == chunkBaseNone && (!l.cfg.FreshFromHead || l.stats.CutSeq > 0)
 	if h := head; h >= l.remoteLSN {
 		out.UnprotectedBytes = (h - l.remoteLSN) * uint64(l.blockSize)
 		if h >= l.headAtAttach {
@@ -3418,8 +3425,7 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 	// eviction: a later fill from the older HEAD must not overwrite it.
 	dirtyCandidate := l.captureCandidates()[idx]
 	l.stMu.Lock()
-	switch {
-	case l.head.Gen == 0, l.allDirty, l.hdr.Base != chunkBaseNone, l.dirty[idx], l.inflight[idx], dirtyCandidate:
+	if dirtyCandidate || l.changedSinceHeadLocked(idx) {
 		l.stMu.Unlock()
 		return fmt.Errorf("%w: chunk %d is dirty since HEAD or HEAD is unknown", errChunkEvictRefused, idx)
 	}
@@ -3511,13 +3517,13 @@ func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
 		}
 	}
 	if err := writeFileDurable(l.presencePath(), []byte(b.String())); err != nil {
-		return err
+		return l.s.noteLocalSync(err)
 	}
 	// The rename itself must be durable before the presence counts as saved;
 	// on failure the version stays unsaved and the caller (a checkpoint
 	// advance or an eviction) is refused.
 	if err := l.syncDirFn(filepath.Dir(l.presencePath())); err != nil {
-		return fmt.Errorf("storage: chunk presence: fsync directory: %w", err)
+		return l.s.noteLocalSync(fmt.Errorf("storage: chunk presence: fsync directory: %w: %w", errLocalSync, err))
 	}
 	l.stMu.Lock()
 	if ver > l.savedPresVer {
@@ -3559,6 +3565,12 @@ func (l *chunkLayerImpl) loadPresence() error {
 	return sc.Err()
 }
 
+// syncSmallFile and syncRecordDir are replaced by tests of a failed sync only.
+var (
+	syncSmallFile = (*os.File).Sync
+	syncRecordDir = syncDir
+)
+
 func writeFileDurable(path string, data []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -3569,9 +3581,9 @@ func writeFileDurable(path string, data []byte) error {
 		f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := syncSmallFile(f); err != nil {
 		f.Close()
-		return err
+		return fmt.Errorf("%w: %w", errLocalSync, err)
 	}
 	if err := f.Close(); err != nil {
 		return err

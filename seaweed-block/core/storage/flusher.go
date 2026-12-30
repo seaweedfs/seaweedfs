@@ -306,6 +306,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	// that no recovered record or map entry accounts for. A cycle with no
 	// synced entry is idle: no extent write and no fsync.
 	synced := store.v3.wack.Load()
+	zeroHoles := store.zeroHoles
 	store.mu.RUnlock()
 	r.frontier = min(synced, p.limit)
 	dirty := len(entries)
@@ -367,6 +368,32 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	})
 	recordCache := &flushRecordCacheV3{recoveryGen: recoveryGen}
 
+	// Neighbouring all-zero blocks land together, as one hole.
+	var zeroRun []snapshotEntry
+	landZeros := func() error {
+		if len(zeroRun) == 0 {
+			return nil
+		}
+		admitted := store.admitExtentWrite(f.stopCh) // once for the run
+		writeStart := time.Now()
+		landed, err := store.landZeroRun(zeroRun)
+		bytes := len(landed) * int(store.sb.BlockSize)
+		if len(landed) > 0 || err != nil {
+			f.instr.recordExtentWrite(bytes, time.Since(writeStart), err)
+		}
+		admitted()
+		if err != nil {
+			return fmt.Errorf("flusher: zero run at LBA %d: %w", zeroRun[0].LBA, err)
+		}
+		f.bytesOut.Add(uint64(bytes))
+		writtenEntries = append(writtenEntries, landed...)
+		for range len(zeroRun) - len(landed) {
+			f.instr.recordSupersededEntry()
+		}
+		zeroRun = zeroRun[:0]
+		return nil
+	}
+
 	for _, e := range entries {
 		data, _, err := f.readDirtyRecordV3Cached(e, recordCache)
 		if err != nil {
@@ -374,6 +401,18 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		}
 		if f.beforeExtentWriteForTest != nil {
 			f.beforeExtentWriteForTest()
+		}
+		if e.LSN > maxLSN {
+			maxLSN = e.LSN
+		}
+		if n := len(zeroRun); n > 0 && (n == zeroRunBlocks || e.LBA != zeroRun[n-1].LBA+1) {
+			if err := landZeros(); err != nil {
+				return r, err
+			}
+		}
+		if zeroHoles && isAllZero(data) {
+			zeroRun = append(zeroRun, e)
+			continue
 		}
 		admitted := store.admitExtentWrite(f.stopCh) // a cut's last pass and pause
 		writeStart := time.Now()
@@ -391,9 +430,9 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		} else {
 			f.instr.recordSupersededEntry()
 		}
-		if e.LSN > maxLSN {
-			maxLSN = e.LSN
-		}
+	}
+	if err := landZeros(); err != nil {
+		return r, err
 	}
 	// Step 2: one fsync covers all extent writes in this batch
 	// (and any other in-flight WAL writes since they share a file).

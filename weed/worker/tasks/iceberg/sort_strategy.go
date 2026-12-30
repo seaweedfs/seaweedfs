@@ -18,6 +18,8 @@ type compactionRewritePlan struct {
 	// Carried on the plan so the merge does not need the whole Config.
 	bufferRows int64
 	spillDir   string
+	// fullBins: Config.CompactFullBins
+	fullBins bool
 }
 
 type compactionSortField struct {
@@ -27,6 +29,14 @@ type compactionSortField struct {
 }
 
 func resolveCompactionRewritePlan(config Config, meta table.Metadata) (*compactionRewritePlan, error) {
+	plan, err := resolveCompactionStrategy(config, meta)
+	if plan != nil {
+		plan.fullBins = config.CompactFullBins
+	}
+	return plan, err
+}
+
+func resolveCompactionStrategy(config Config, meta table.Metadata) (*compactionRewritePlan, error) {
 	strategy := strings.TrimSpace(strings.ToLower(config.RewriteStrategy))
 	if strategy == "" {
 		strategy = defaultRewriteStrategy

@@ -246,12 +246,10 @@ func parseRequestBodyChecksum(r *http.Request) (requestBodyChecksum, s3err.Error
 	}
 
 	if trailerVals := requestHeaderOrQueryValues(r, lowerQuery, s3_constants.AmzTrailer); len(trailerVals) > 0 {
-		if fips140Enforced() {
-			for _, v := range trailerVals {
-				for _, part := range strings.Split(v, ",") {
-					if m, ok := trailerToChecksumAlgorithm[strings.ToLower(strings.TrimSpace(part))]; ok && m.alg == ChecksumAlgorithmSHA1 {
-						return requestBodyChecksum{}, s3err.ErrNotImplemented
-					}
+		for _, v := range trailerVals {
+			for _, part := range strings.Split(v, ",") {
+				if trailerToChecksumAlgorithm[strings.ToLower(strings.TrimSpace(part))].alg.refusedByFips140() {
+					return requestBodyChecksum{}, s3err.ErrNotImplemented
 				}
 			}
 		}
@@ -309,7 +307,7 @@ func parseRequestBodyChecksum(r *http.Request) (requestBodyChecksum, s3err.Error
 		rawValue = vals[0]
 	}
 
-	if (declaredAlg == ChecksumAlgorithmSHA1 || valueAlg == ChecksumAlgorithmSHA1) && fips140Enforced() {
+	if declaredAlg.refusedByFips140() || valueAlg.refusedByFips140() {
 		return requestBodyChecksum{}, s3err.ErrNotImplemented
 	}
 	if declaredAlg != ChecksumAlgorithmNone && valueAlg != ChecksumAlgorithmNone && declaredAlg != valueAlg {

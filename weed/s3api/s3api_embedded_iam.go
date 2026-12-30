@@ -837,14 +837,14 @@ func (e *EmbeddedIamApi) DeleteAccessKey(s3cfg *iam_pb.S3ApiConfiguration, value
 
 // GetPolicyDocument parses a policy document string.
 func (e *EmbeddedIamApi) GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
-	var policyDocument policy_engine.PolicyDocument
-	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
+	var submitted policy_engine.SubmittedPolicy
+	if err := json.Unmarshal([]byte(*policy), &submitted); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+	if err := policy_engine.ValidatePolicy(&submitted.PolicyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	return policyDocument, nil
+	return submitted.PolicyDocument, nil
 }
 
 // CreatePolicy validates and creates a new IAM managed policy.
@@ -1399,34 +1399,50 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 	return res[5], true
 }
 
-// adminFromInlinePolicy reports whether the identity's Admin action is what
-// getActions made of an inline policy with s3:* on every resource. The policy
-// covers S3 only, so what else such an identity may do is up to its policies.
-func (iam *IdentityAccessManagement) adminFromInlinePolicy(identity *Identity) bool {
-	prefix := inlinePolicyRuntimeName(identity.Name, "")
-	for _, name := range identity.PolicyNames {
-		if !strings.HasPrefix(name, prefix) {
+// adminFromPolicies reports whether the Admin action of a user may be what
+// getActions or `weed iam` made of a policy with s3:* on every bucket, and
+// whether all such statements have a condition, which the action has lost.
+func adminFromPolicies(userName string, policyNames []string, policies map[string]*iam_pb.Policy) (found, conditional bool) {
+	inlinePrefix := inlinePolicyRuntimeName(userName, "")
+	for _, name := range policyNames {
+		stored := policies[name]
+		if stored == nil {
 			continue
 		}
-		stored, err := iam.GetPolicy(name)
-		if err != nil {
+		var doc policy_engine.PolicyDocument
+		if err := json.Unmarshal([]byte(stored.Content), &doc); err != nil {
 			continue
 		}
-		doc, err := policy_engine.ParsePolicy(stored.Content)
-		if err != nil {
-			continue
-		}
+		inline := strings.HasPrefix(name, inlinePrefix)
 		for _, statement := range doc.Statement {
-			if statement.Effect == policy_engine.PolicyEffectAllow && slices.Contains(statement.Action.Strings(), "s3:*") &&
-				slices.ContainsFunc(statement.Resource.Strings(), func(resource string) bool {
+			if statement.Effect != policy_engine.PolicyEffectAllow || !slices.Contains(statement.Action.Strings(), "s3:*") ||
+				!slices.ContainsFunc(statement.Resource.Strings(), func(resource string) bool {
 					path, _ := s3ResourcePath(resource)
-					return path == "*"
+					// `weed iam` makes no action of a bare "*"
+					return path == "*" && (inline || resource != "*")
 				}) {
-				return true
+				continue
 			}
+			if len(statement.Condition) == 0 {
+				return true, false
+			}
+			found = true
 		}
 	}
-	return false
+	return found, found
+}
+
+// adminFromPolicy reports whether the identity's Admin action stands for an
+// attached policy. The policy covers S3 only, so what else such an identity
+// may do is up to its policies.
+func (iam *IdentityAccessManagement) adminFromPolicy(identity *Identity) bool {
+	if identity.IsStatic {
+		return false
+	}
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	found, _ := adminFromPolicies(identity.Name, iam.attachedPolicyNamesLocked(identity), iam.policies)
+	return found
 }
 
 // recomputeActions aggregates ident.Actions from all stored inline policies
@@ -3051,7 +3067,7 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 		return s3err.ErrNone
 	}
 	administers := func(admin *Identity) bool {
-		return admin.isAdmin() && !iam.adminFromInlinePolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
+		return admin.isAdmin() && !iam.adminFromPolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
 	}
 	if identity.isAdmin() {
 		if administers(identity) {

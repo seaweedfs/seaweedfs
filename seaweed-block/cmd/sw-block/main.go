@@ -103,8 +103,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "shell" {
 		return runShell(args[1:], os.Stdin, stdout, stderr)
 	}
+	if args[0] == "prepare-dir" {
+		return runPrepareDir(args[1:], stderr)
+	}
 	if args[0] == "cluster" {
 		return runCluster(args[1:], stdout, stderr)
+	}
+	if args[0] == "host" {
+		return runHost(args[1:], stderr)
 	}
 	if args[0] != "ops" {
 		fmt.Fprintf(stderr, "sw-block: unknown command %q\n", args[0])
@@ -1696,8 +1702,8 @@ func loadDashboardCluster(options dashboardClusterOptions) (ops.ClusterEvidence,
 }
 
 type helmValuesFile struct {
-	Image           helmValuesImage        `yaml:"image"`
-	CSIImage        helmValuesImage        `yaml:"csiImage"`
+	Image           *helmValuesImage       `yaml:"image,omitempty"`
+	CSIImage        *helmValuesImage       `yaml:"csiImage,omitempty"`
 	AppNamespace    string                 `yaml:"appNamespace"`
 	Blockmaster     *helmValuesBlockmaster `yaml:"blockmaster,omitempty"`
 	StorageClass    helmValuesStorageClass `yaml:"storageClass"`
@@ -1812,8 +1818,8 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&outPath, "out", "", "output Helm values.yaml path")
 	fs.StringVar(&outPath, "o", "", "output Helm values.yaml path")
 	fs.StringVar(&kubeconfig, "kubeconfig", "", "optional kubeconfig path passed to kubectl")
-	fs.StringVar(&image, "image", "ghcr.io/seaweedfs/seaweed-block:alpha", "sw-block image reference")
-	fs.StringVar(&csiImage, "csi-image", "ghcr.io/seaweedfs/seaweed-block-csi:alpha", "sw-block CSI image reference")
+	fs.StringVar(&image, "image", "", "sw-block image reference (default: the image of the chart's own release)")
+	fs.StringVar(&csiImage, "csi-image", "", "sw-block CSI image reference (default: the image of the chart's own release)")
 	fs.IntVar(&replicationFactor, "replication-factor", 1, "storage class replication factor")
 	fs.StringVar(&ackProfile, "ack-profile", "best-effort", "replication ACK profile: best-effort, sync-quorum, or sync-all")
 	fs.StringVar(&storageClass, "storageclass", "sw-block-dynamic", "StorageClass name")
@@ -1947,6 +1953,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 			RejectLoopbackPublishTargets: multiNode || nvmeTransport == "rdma",
 		},
 		Compat: helmValuesCompat{
+			LauncherReplicationAckFlag: ackProfile != "best-effort", // without it the chart refuses the profile
 			LauncherRejectLoopbackFlag: false,
 		},
 		CHAP: helmValuesCHAP{
@@ -2035,6 +2042,9 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "nvme_transport=%s\n", nvmeTransport)
 	fmt.Fprintf(stdout, "replication_factor=%d\n", replicationFactor)
 	fmt.Fprintf(stdout, "ack_profile=%s\n", ackProfile)
+	if ackProfile != "best-effort" {
+		fmt.Fprintf(stdout, "warning=ack profile %s is for a new install: replicated volumes that already run best-effort stop serving under it\n", ackProfile)
+	}
 	fmt.Fprintf(stdout, "restart_persistence_mode=%s\n", restartPersistence)
 	if restartPersistence == "hostpath" {
 		fmt.Fprintf(stdout, "state_hostpath=%s\n", stateHostPath)
@@ -2178,7 +2188,10 @@ func helmValuesIPUnsafe(ip string) bool {
 	return ip == "" || ip == "<none>" || ip == "0.0.0.0" || ip == "::1" || strings.HasPrefix(ip, "127.")
 }
 
-func parseHelmValuesImage(ref string) helmValuesImage {
+func parseHelmValuesImage(ref string) *helmValuesImage {
+	if ref == "" {
+		return nil
+	}
 	repository := ref
 	tag := "latest"
 	digest := ""
@@ -2192,7 +2205,7 @@ func parseHelmValuesImage(ref string) helmValuesImage {
 		tag = repository[lastColon+1:]
 		repository = repository[:lastColon]
 	}
-	return helmValuesImage{Repository: repository, Tag: tag, Digest: digest}
+	return &helmValuesImage{Repository: repository, Tag: tag, Digest: digest}
 }
 
 func generateHelmValuesSecret() string {
@@ -2343,6 +2356,8 @@ func normalizeObservationVolumeArgs(args []string) []string {
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	fmt.Fprintln(w, "  sw-block --version")
+	fmt.Fprintln(w, "  "+prepareDirUsage)
+	fmt.Fprintln(w, "  sw-block host")
 	fmt.Fprintln(w, "  sw-block shell -master <addr> [-filer <addr>] [-chunkPath <path>] [-c <command>]")
 	fmt.Fprintln(w, "  sw-block ops status --volume <id> --master <addr> --status-addr <addr|url> --out <dir>")
 	fmt.Fprintln(w, "  sw-block ops inventory --namespace <ns> [--holder-namespace <ns>] [--master <addr>] --out <dir>")

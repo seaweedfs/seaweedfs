@@ -204,7 +204,7 @@ func TestVersionedConditionalDeleteRechecksUnderLock(t *testing.T) {
 				s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
 					if raced && !locked {
 						other := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-						if _, code := s3a.deleteVersionedObject(other, bucket, object, "", state, ""); code != s3err.ErrNone {
+						if _, code := s3a.deleteVersionedObject(other, bucket, object, "", state, nil); code != s3err.ErrNone {
 							t.Fatalf("competing delete: %v", code)
 						}
 					}
@@ -928,7 +928,7 @@ func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 	}
 }
 
-// Both repoints take it by its time too. The filer here lists in a random order.
+// Both repoints take it by its time too.
 func TestDeleteLatestVersionMindsTheNullDeleteMarkerInAnyListOrder(t *testing.T) {
 	version := func(id string, mtime int64) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
@@ -936,7 +936,7 @@ func TestDeleteLatestVersionMindsTheNullDeleteMarkerInAnyListOrder(t *testing.T)
 	for _, step := range []string{"before the delete", "after the delete"} {
 		t.Run("repointed "+step, func(t *testing.T) {
 			for range 20 {
-				filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				filer := &ambiguousPutFiler{apply: true, listsShuffled: true, entries: map[string]*filer_pb.Entry{
 					"/buckets/bucket/key.versions": {
 						Name:        "key.versions",
 						IsDirectory: true,
@@ -1034,7 +1034,7 @@ func suspendedDeleteServer(t *testing.T) (s3a *S3ApiServer, atOwner, atDefault *
 func TestSuspendedDeleteCommitsOnTheWriteOwner(t *testing.T) {
 	s3a, atOwner, atDefault := suspendedDeleteServer(t)
 	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, nil)
 	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
 		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
 	}
@@ -1061,7 +1061,7 @@ func TestSuspendedDeleteIsNotRepeatedOnTheWriteOwner(t *testing.T) {
 	atOwner.supersede, atOwner.txnErr = later, errors.New("the answer is lost")
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, nil)
 	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
 		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
 	}
@@ -1086,7 +1086,7 @@ func TestSuspendedDeleteFailsOnceTheNullVersionIsGone(t *testing.T) {
 	atOwner.txnResp = &filer_pb.ObjectTransactionResponse{Error: "mutation 1: store unavailable", FailedMutation: &failed}
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, ""); code != s3err.ErrInternalError {
+	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, nil); code != s3err.ErrInternalError {
 		t.Errorf("delete = %v, want InternalError", code)
 	}
 	if atDefault.entries["/buckets/b/k"] == nil {

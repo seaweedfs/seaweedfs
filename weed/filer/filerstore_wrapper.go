@@ -190,6 +190,11 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx, existing, existingKnown, release, err := fsw.holdReplacedLink(ctx, entry, existing, existingKnown)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
 	defer insertRequests.begin(actualStore).end()
@@ -273,6 +278,11 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx, existing, existingKnown, release, err := fsw.holdReplacedLink(ctx, entry, existing, existingKnown)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
 	defer updateRequests.begin(actualStore).end()
@@ -336,14 +346,19 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp)
 	defer deleteRequests.begin(actualStore).end()
 
-	existingEntry, findErr := fsw.FindEntry(ctx, fp)
+	existingEntry, findErr := fsw.FindEntry(context.WithoutCancel(ctx), fp)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
 	}
+	ctx, existingEntry, release, err := fsw.holdLinkOfName(ctx, fp, existingEntry)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = context.WithoutCancel(ctx)
 	if existingEntry == nil {
 		return nil
 	}
@@ -364,10 +379,19 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = context.WithoutCancel(ctx)
-	actualStore := fsw.getActualStore(existingEntry.FullPath)
+	p := existingEntry.FullPath
+	actualStore := fsw.getActualStore(p)
 	defer deleteRequests.begin(actualStore).end()
 
+	ctx, existingEntry, release, err := fsw.holdLinkOfName(ctx, p, existingEntry)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = context.WithoutCancel(ctx)
+	if existingEntry == nil {
+		return nil
+	}
 	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
 		return err
 	}

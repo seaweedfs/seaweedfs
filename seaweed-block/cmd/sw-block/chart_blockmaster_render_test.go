@@ -72,6 +72,9 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 		t.Fatal(err)
 	}
 	edit(values)
+	if v, ok := values["test appVersion"]; ok { // another release of the chart
+		meta["appVersion"] = v
+	}
 	empty := func(v any) bool {
 		if v == nil {
 			return true
@@ -180,7 +183,7 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 	data := map[string]any{
 		"Values":  values,
 		"Release": map[string]any{"Name": "sw-block", "Namespace": "sw", "Service": "Helm", "IsInstall": running == nil, "IsUpgrade": running != nil},
-		"Chart":   map[string]any{"Name": meta["name"], "Version": meta["version"]},
+		"Chart":   map[string]any{"Name": meta["name"], "Version": meta["version"], "AppVersion": meta["appVersion"]},
 	}
 	if err := tp.ExecuteTemplate(&out, name, data); err != nil {
 		var f *templateFail

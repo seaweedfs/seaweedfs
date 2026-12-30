@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -36,7 +37,8 @@ const maxHedgesPerRead = 2
 var errNoAnswer = errors.New("no response headers before another location delivered the chunk")
 
 // Hedging is budgeted so that a cluster that is slow everywhere is not asked
-// for every chunk twice: hedges stay below a tenth of the chunk reads.
+// for every chunk twice: hedges stay below a tenth of the chunk reads. Reads
+// that leave a server known not to answer do not count, see leavesUnanswering.
 var chunkReadHedges = NewHedgeBudget()
 
 // chunkProgress is what a chunk read reports while it runs: when something
@@ -129,6 +131,30 @@ type attemptResult struct {
 	err       error
 }
 
+// ReadWholeChunk makes one hedgedChunkPass over urls for a whole chunk whose
+// size the caller does not know. All of it comes from one response that ended
+// well: a volume server finds out that a chunk is damaged only once it has sent
+// most of it, so what a failed response brought is not used. selectJwt is called
+// for each request, as a token may expire while a request before it is stuck.
+func ReadWholeChunk(ctx context.Context, urls []string, selectJwt func() string, cipherKey []byte, isGzipped bool) (data []byte, failed bool, retryable bool, err error) {
+	if len(urls) == 0 {
+		return nil, false, false, errors.New("no location to read the chunk from")
+	}
+	var whole atomic.Pointer[bytes.Buffer]
+	_, failed, retryable, err = hedgedChunkPass(ctx, urls, nil, &readHedges{}, func(attemptCtx context.Context, url string, _ []byte, progress *chunkProgress) (int, bool, error) {
+		body := &bytes.Buffer{}
+		r, e := readUrlAsStream(attemptCtx, AppendQueryParameter(url, "readDeleted", "true"), selectJwt(), cipherKey, isGzipped, true, 0, 0, func(data []byte) { body.Write(data) }, progress)
+		if e == nil {
+			whole.CompareAndSwap(nil, body)
+		}
+		return 0, r, e
+	})
+	if err != nil {
+		return nil, failed, retryable, err
+	}
+	return whole.Load().Bytes(), failed, false, nil
+}
+
 // hedgedChunkPass makes one pass over urls for a chunk read into buffer.
 //
 // Like a plain loop over the locations it asks them in order and moves on to
@@ -169,8 +195,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		attempts   []*hedgedAttempt
 		owner      *hedgedAttempt // the request reading into buffer
 		running    int
-		next       int  // the next location not asked yet
-		hedgeOff   bool // no budget or memory left for a hedge in this pass
+		next       int       // the next location not asked yet
+		noHedgeTil time.Time // no budget or memory was left for a hedge, look again then
 		stopAsking bool
 		finalErr   error
 		throttled  error // a hedge's server was too busy to serve it
@@ -297,6 +323,15 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		return pick
 	}
 
+	waitsFor := func() (urls []string) {
+		for _, a := range attempts {
+			if !a.finished {
+				urls = append(urls, a.url)
+			}
+		}
+		return urls
+	}
+
 	askNext()
 
 	timer := time.NewTimer(chunkReadAnswerDelay)
@@ -304,14 +339,14 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 
 	for running > 0 {
 		var hedge <-chan time.Time
-		if !stopAsking && !hedgeOff && hedging.sent < maxHedgesPerRead {
+		if !stopAsking && hedging.sent < maxHedgesPerRead {
 			// A request that answers meanwhile may be quiet only for the
 			// shorter chunkReadStallDelay from then on: look again by then.
 			wait := chunkReadStallDelay
 			if next < len(urls) || stuckAnswered() != nil {
 				wait = min(time.Until(hedgeAt()), wait)
 			}
-			timer.Reset(max(wait, time.Millisecond))
+			timer.Reset(max(wait, time.Until(noHedgeTil), time.Millisecond))
 			hedge = timer.C
 		}
 
@@ -328,6 +363,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			var url string
 			unasked := next < len(urls)
 			if unasked {
+				// other reads may have found out since which servers do not answer
+				urls = append(urls[:next:next], ReachableFirst(urls[next:])...)
 				url = urls[next]
 			} else if stuck := stuckAnswered(); stuck != nil {
 				url = stuck.url
@@ -336,14 +373,17 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			// The token comes first: room for a buffer may evict cached
 			// chunks, which is only worth it for a hedge that is sent.
-			if !chunkReadHedges.Spend() {
-				hedgeOff = true
+			free := unasked && leavesUnanswering(waitsFor(), url)
+			if !free && !chunkReadHedges.Spend() {
+				noHedgeTil = time.Now().Add(chunkReadAnswerDelay)
 				continue
 			}
 			dst, scratch, ok := destination()
 			if !ok {
-				chunkReadHedges.Refund()
-				hedgeOff = true // no room for another buffer
+				if !free {
+					chunkReadHedges.Refund()
+				}
+				noHedgeTil = time.Now().Add(chunkReadAnswerDelay) // no room for another buffer
 				continue
 			}
 			if unasked {
@@ -432,4 +472,24 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 	// a 404 from one location while another failed differently does not
 	// mean the chunk is gone
 	return 0, failed, retryable, NotFoundEverywhere(err, otherErr)
+}
+
+// ReadChunk fills buffer with a chunk, or with the part of it at offset, in one
+// hedgedChunkPass over urls. All of it comes from one response that ended well:
+// a volume server finds out that a chunk is damaged only once it has sent most
+// of it, so what a failed response brought is not used.
+func ReadChunk(ctx context.Context, buffer []byte, urls []string, jwt string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64) error {
+	if len(urls) == 0 {
+		return errors.New("no location to read the chunk from")
+	}
+	_, _, _, err := hedgedChunkPass(ctx, ReachableFirst(urls), buffer, &readHedges{}, func(attemptCtx context.Context, url string, dst []byte, progress *chunkProgress) (n int, retryable bool, err error) {
+		retryable, err = readUrlAsStream(attemptCtx, AppendQueryParameter(url, "readDeleted", "true"), jwt, cipherKey, isGzipped, isFullChunk, offset, len(dst), func(data []byte) {
+			n += copy(dst[n:], data)
+		}, progress)
+		if err == nil && n < len(dst) {
+			return n, true, io.ErrUnexpectedEOF
+		}
+		return n, retryable, err
+	})
+	return err
 }

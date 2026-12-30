@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -73,6 +74,43 @@ func TestPeerAdminTokenConnectionReuse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A filer whose clock is far behind signs tokens that have expired. Its peers tell
+// it the time all the same, and let it do nothing else.
+func TestPeerPingTokenOutlastsAWrongClock(t *testing.T) {
+	c, key := newPeerFilers(t)
+	c.seed(t, util.FullPath("/file"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	call := func(callCtx context.Context, ping bool) codes.Code {
+		return status.Code(pb.WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) (err error) {
+			client := filer_pb.NewSeaweedFilerClient(conn)
+			if ping {
+				_, err = client.Ping(callCtx, &filer_pb.PingRequest{})
+			} else {
+				_, err = client.LookupDirectoryEntry(callCtx, &filer_pb.LookupDirectoryEntryRequest{Directory: "/", Name: "file"})
+			}
+			return err
+		}, c.addrB.ToGrpcAddress(), false, c.fsA.grpcDialOption))
+	}
+
+	expired, err := jwt.NewWithClaims(jwt.SigningMethodHS256, security.SeaweedFilerAdminClaims{
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(-140 * time.Second))},
+	}).SignedString([]byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := call(metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+expired), true); code != codes.Unauthenticated {
+		t.Fatalf("a ping with a token that has expired: %v, want %v", code, codes.Unauthenticated)
+	}
+	pingCtx := c.fsA.peerPingContext(ctx)
+	if code := call(pingCtx, true); code != codes.OK {
+		t.Fatalf("a ping: %v, want %v", code, codes.OK)
+	}
+	if code := call(pingCtx, false); code != codes.PermissionDenied {
+		t.Fatalf("a lookup with the token for a ping: %v, want %v", code, codes.PermissionDenied)
 	}
 }
 

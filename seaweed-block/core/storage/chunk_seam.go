@@ -617,13 +617,17 @@ type chunkLayerStats struct {
 	// what was written after the barrier of the last committed cut, where
 	// its content was fixed. Status only: the scheduler does not read it.
 	UnprotectedBytes uint64
-	// UnprotectedSinceNs is the BARRIER time of the last committed cut
-	// (wall clock, Unix ns): what was written after it is unprotected. An
-	// aborted cut does not move it. 0 = unknown: no committed cut since
-	// start, or the last commit was installed later by a settlement (its
-	// reply was lost) until the next committed cut; unprotected data may
-	// exist.
+	// UnprotectedSinceNs is the last moment known at which nothing was
+	// unprotected (wall clock, Unix ns): the BARRIER time of the last
+	// committed cut, also of one whose lost reply was settled later, or a
+	// later look that found nothing to cut. An aborted cut does not move it.
+	// 0 = unknown: neither since the start; unprotected data may exist.
 	UnprotectedSinceNs int64
+	// Covered: every write answered before this reading is in the HEAD of the
+	// volume. False whenever a part of that is not known: no HEAD, or not
+	// ours; a commit without its answer; a base, or a new copy started from
+	// HEAD, that has made no checkpoint yet.
+	Covered bool `json:"-"`
 	// CutsStarted counts cuts that started, by reason: level, periodic,
 	// pause, snapshot, command.
 	CutsStarted map[string]uint64
@@ -691,6 +695,9 @@ type chunkCutResult struct {
 	Noop          bool
 	FullHash      bool
 	Stats         chunkCutStats
+	// fixed is when the content of an unresolved cut was fixed (its barrier).
+	// It counts only if that cut is found to have landed.
+	fixed time.Time
 }
 
 // chunkLayer is what the store owner drives.

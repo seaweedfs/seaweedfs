@@ -1,3 +1,6 @@
+{{- if hasKey .Values.blockmaster "statePermissionsImage" }}
+{{- fail "blockmaster.statePermissionsImage is gone: the chart prepares blockmaster's directory with its own image. Remove it from your values." }}
+{{- end }}
 {{- if and .Values.network.externalISCSI (not .Values.chap.enabled) -}}
 {{- fail "network.externalISCSI=true requires chap.enabled=true so cross-node iSCSI is not published without CHAP credentials" -}}
 {{- end -}}
@@ -9,6 +12,9 @@
 {{- end -}}
 {{- if and (ne .Values.blockmaster.durableImpl "walstore") (not .Values.compat.launcherDurableImplFlag) -}}
 {{- fail "blockmaster.durableImpl requires compat.launcherDurableImplFlag=true because older published images do not accept --launcher-durable-impl" -}}
+{{- end -}}
+{{- if and (ne (.Values.replication.ackProfile | default "best-effort") "best-effort") (not .Values.compat.launcherReplicationAckFlag) -}}
+{{- fail "replication.ackProfile other than best-effort requires compat.launcherReplicationAckFlag=true: without it the volumes run best-effort, which acknowledges a flush that no replica holds. A release that has volumes keeps replication.ackProfile=best-effort: the flag does not change them, and their primaries then stop serving" -}}
 {{- end -}}
 {{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
 {{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
@@ -66,11 +72,10 @@ spec:
       {{- if .Values.blockmaster.stateHostPath }}
       initContainers:
         - name: state-permissions
-          image: {{ include "seaweed-block.statePermissionsImage" . | quote }}
-          imagePullPolicy: {{ .Values.blockmaster.statePermissionsImage.pullPolicy }}
-          command: ["/bin/sh", "-c"]
-          args:
-            - "mkdir -p /var/lib/sw-block/authority /var/lib/sw-block/lifecycle && chown -R 65532:65532 /var/lib/sw-block"
+          image: {{ include "seaweed-block.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/local/bin/sw-block"]
+          args: ["prepare-dir", "--base", "/var/lib/sw-block", "--path", "/var/lib/sw-block", "--owner", "65532:65532"]
           securityContext:
             runAsUser: 0
           volumeMounts:

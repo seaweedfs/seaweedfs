@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,6 +56,9 @@ type ErasureCodingTask struct {
 	sources          []*worker_pb.TaskSource // Unified sources for cleanup
 	shardAssignment  map[string][]string     // destination -> assigned shard types
 	readonlyReplicas []pb.ServerAddress      // replicas marked readonly, for rollback
+
+	// replicaFiles is what each replica held once it was readonly.
+	replicaFiles map[pb.ServerAddress]*volume_server_pb.ReadVolumeFileStatusResponse
 
 	// Replica servers whose original volume was an empty stub, deleted in the
 	// pre-distribute sweep. deleteOriginalVolume skips these so it does not
@@ -160,9 +164,16 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 	if baseWorkDir == "" {
 		baseWorkDir = t.GetWorkingDir()
 	}
-	taskWorkDir := filepath.Join(baseWorkDir, fmt.Sprintf("vol_%d_%d", t.volumeID, time.Now().Unix()))
-	if err := os.MkdirAll(taskWorkDir, 0755); err != nil {
-		return fmt.Errorf("failed to create task working directory %s: %w", taskWorkDir, err)
+	baseWorkDir = filepath.Clean(baseWorkDir)
+	if err := os.MkdirAll(baseWorkDir, 0755); err != nil {
+		return fmt.Errorf("failed to create working directory %s: %w", baseWorkDir, err)
+	}
+	// Another job of this volume in the same worker must not get the same
+	// directory: the two would overwrite each other's files, and the shards sent
+	// out would not hold the volume's data.
+	taskWorkDir, err := os.MkdirTemp(baseWorkDir, fmt.Sprintf("vol_%d_", t.volumeID))
+	if err != nil {
+		return fmt.Errorf("failed to create task working directory in %s: %w", baseWorkDir, err)
 	}
 	glog.V(1).Infof("Created working directory: %s", taskWorkDir)
 
@@ -244,9 +255,10 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 
 	// Stale EC shards from a prior interrupted encode were already cleared in
 	// the Step 0 preflight, before the source was marked readonly. The admin
-	// dedupe key (erasure_coding:<vid>:<collection>) prevents a concurrent
-	// same-volume encode, so no destination can regain stale shards between
-	// the preflight and distributeEcShards below.
+	// normally runs one encode per volume, but its dedupe key
+	// (erasure_coding:<vid>:<collection>) does not guarantee that. If another
+	// encode mounted its shards meanwhile, distributeEcShards is refused and
+	// rollbackDistribute keeps them.
 
 	// Delete 0-byte stub replicas left by an interrupted encode before the new
 	// EC files land. A stub shares the <collection>_<vid>.vif path the EC
@@ -290,6 +302,10 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 	if err := t.verifyEcShardsBeforeDelete(ctx); err != nil {
 		t.rollbackDistribute(ctx)
 		return fmt.Errorf("EC shard verification failed; refusing to delete source volume %d: %w", t.volumeID, err)
+	}
+	if err := t.checkReplicasUnchanged(ctx); err != nil {
+		t.rollbackDistribute(ctx)
+		return fmt.Errorf("refusing to delete source volume %d: %w", t.volumeID, err)
 	}
 	// Past verify the EC copy is recoverable; a Step 7 failure must NOT tear the
 	// shards down — the remaining source replicas are cleaned by the next
@@ -394,6 +410,7 @@ func (t *ErasureCodingTask) replicaLocations() []wdclient.Location {
 // during encoding, recording them so rollbackReadonly can restore them all.
 func (t *ErasureCodingTask) markReplicasReadonly(ctx context.Context) error {
 	t.readonlyReplicas = t.readonlyReplicas[:0]
+	t.replicaFiles = make(map[pb.ServerAddress]*volume_server_pb.ReadVolumeFileStatusResponse)
 	for _, loc := range t.replicaLocations() {
 		addr := loc.ServerAddress()
 		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
@@ -408,6 +425,56 @@ func (t *ErasureCodingTask) markReplicasReadonly(ctx context.Context) error {
 			return fmt.Errorf("mark volume %d readonly on %s: %w", t.volumeID, addr, err)
 		}
 		t.readonlyReplicas = append(t.readonlyReplicas, addr)
+		if t.replicaFiles[addr], err = t.readVolumeFileStatus(ctx, addr); err != nil {
+			return fmt.Errorf("read file sizes of volume %d on %s: %w", t.volumeID, addr, err)
+		}
+	}
+	return nil
+}
+
+// checkReplicasUnchanged returns an error if a replica took a write or a delete
+// since markReplicasReadonly, or still can: the shards lack it. Another job of
+// the volume that fails makes the replicas writable again. A vacuum that was
+// running at the mark can still commit. The sizes tell nothing then, so its
+// needles are looked up in the shards' index, which finds writes but no deletes.
+func (t *ErasureCodingTask) checkReplicasUnchanged(ctx context.Context) error {
+	ecx := t.newEcxReader()
+	for addr, before := range t.replicaFiles {
+		if t.emptyReplicasDeleted[string(addr)] {
+			continue
+		}
+		now, err := t.readVolumeFileStatus(ctx, addr)
+		if err != nil {
+			return fmt.Errorf("read file sizes of volume %d on %s: %w", t.volumeID, addr, err)
+		}
+		vacuumed := now.GetCompactionRevision() != before.GetCompactionRevision()
+		if !vacuumed && (now.GetDatFileSize() != before.GetDatFileSize() || now.GetIdxFileSize() != before.GetIdxFileSize()) {
+			return fmt.Errorf("volume %d on %s changed during the encode: .dat %d to %d bytes, .idx %d to %d bytes", t.volumeID, addr,
+				before.GetDatFileSize(), now.GetDatFileSize(), before.GetIdxFileSize(), now.GetIdxFileSize())
+		}
+		err = operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
+			func(client volume_server_pb.VolumeServerClient) error {
+				if vacuumed {
+					missing, err := ec.NeedlesMissingFromEc(ctx, client, t.volumeID, t.collection, ecx)
+					if err != nil {
+						return err
+					}
+					if missing > 0 {
+						return fmt.Errorf("vacuumed during the encode and holds %d needles the EC volume lacks", missing)
+					}
+				}
+				status, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: t.volumeID})
+				if err != nil {
+					return err
+				}
+				if !status.GetIsReadOnly() {
+					return fmt.Errorf("became writable during the encode")
+				}
+				return nil
+			})
+		if err != nil {
+			return fmt.Errorf("check volume %d on %s: %w", t.volumeID, addr, err)
+		}
 	}
 	return nil
 }
@@ -469,6 +536,21 @@ func lateBindSourceToWorkerHost(current, workerAddress string, locs []wdclient.L
 func (t *ErasureCodingTask) rollbackReadonly(taskCtx context.Context) {
 	if taskCtx != nil && taskCtx.Err() != nil {
 		glog.Warningf("EC task for volume %d was cancelled (%v); leaving the source readonly for the next encode", t.volumeID, taskCtx.Err())
+		return
+	}
+	// The preflight cleared the EC shards, and rollbackDistribute those of this
+	// attempt, so shards that are mounted are of another job, which may be about
+	// to delete the source. A target that does not answer must not use up the
+	// time to restore the source.
+	var targets []string
+	for _, target := range t.targets {
+		targets = append(targets, target.GetNode())
+	}
+	lookCtx, cancelLook := context.WithTimeout(context.Background(), 10*time.Second)
+	shards, _ := erasure_coding.VerifyShardsAcrossServers(lookCtx, t.volumeID, targets, t.grpcDialOption)
+	cancelLook()
+	if shards.Count() > 0 {
+		glog.Warningf("EC task for volume %d failed while another encode has %d shards mounted; leaving the source readonly", t.volumeID, shards.Count())
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -582,9 +664,9 @@ func isVolumeCompactedError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "is compacted")
 }
 
-func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+func (t *ErasureCodingTask) readVolumeFileStatus(ctx context.Context, server pb.ServerAddress) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	var statusResp *volume_server_pb.ReadVolumeFileStatusResponse
-	err := operation.WithVolumeServerClient(false, pb.ServerAddress(t.server), t.grpcDialOption,
+	err := operation.WithVolumeServerClient(false, server, t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
 			var readErr error
 			statusResp, readErr = client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{
@@ -592,6 +674,11 @@ func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*vo
 			})
 			return readErr
 		})
+	return statusResp, err
+}
+
+func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	statusResp, err := t.readVolumeFileStatus(ctx, pb.ServerAddress(t.server))
 	if err != nil {
 		return nil, err
 	}
@@ -919,6 +1006,13 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 			"error":      err.Error(),
 		}).Error("EC holders serve shards of different encode runs — source volume will be kept")
 		return err
+	}
+	// Another job can have written its shards over this attempt's before they were
+	// mounted. It may still roll them back, so only that job may delete the source.
+	for node, inventory := range perServer {
+		if run := inventory.EncodeTsNs; run != 0 && t.shardGenTsNs != 0 && run != t.shardGenTsNs {
+			return fmt.Errorf("%s serves EC shards of volume %d from encode %d, not from %d", node, t.volumeID, run, t.shardGenTsNs)
+		}
 	}
 
 	return nil
@@ -1261,6 +1355,9 @@ func (t *ErasureCodingTask) ensureCleanEcStart(ctx context.Context) error {
 func (t *ErasureCodingTask) checkReplicasPresent(ctx context.Context) error {
 	for _, loc := range t.replicaLocations() {
 		addr := loc.ServerAddress()
+		if t.emptyReplicasDeleted[string(addr)] {
+			continue
+		}
 		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
 			func(client volume_server_pb.VolumeServerClient) error {
 				_, e := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: t.volumeID})
@@ -1297,7 +1394,9 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 	// generation: wipe same-or-older shards (this attempt's, and a prior
 	// attempt of the same job, which shares the generation), preserve strictly
 	// newer ones. Shards with an unreadable .vif are preserved too, unless
-	// nothing is mounted (see below).
+	// nothing is mounted (see below). An older encode can have committed too,
+	// which is why this attempt could not distribute its shards, so a node that
+	// serves another encode's shards is not torn down at all.
 	gen := t.rollbackGeneration()
 	if gen == 0 {
 		// Generation unknown (nothing encoded with a known stamp): keep the
@@ -1322,9 +1421,9 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 		glog.Warningf("rollback: EC shard teardown incomplete for volume %d; leaving source readonly for reconciliation: %v", t.volumeID, err)
 		return
 	}
-	// Shards that survive the fenced teardown are a newer encode's, or have an
+	// Shards that survive the fenced teardown are another encode's, or have an
 	// unknown generation (0, or an unreadable .vif: for example a destination
-	// that restarted mid-transfer and mounted what it had received). A newer
+	// that restarted mid-transfer and mounted what it had received). The other
 	// encode built its EC copy from the source as it was when it marked the
 	// source readonly, and unknown shards may be this attempt's own. Either way
 	// a writable source would accept writes those shards do not have, so leave
@@ -1336,7 +1435,7 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 		return
 	}
 	if holder != "" {
-		glog.Warningf("rollback: %s still serves EC shards of volume %d after the fenced teardown (a newer encode's, or of unknown generation); leaving them and the source readonly", holder, t.volumeID)
+		glog.Warningf("rollback: %s still serves EC shards of volume %d after the fenced teardown (another encode's, or of unknown generation); leaving them and the source readonly", holder, t.volumeID)
 		return
 	}
 	if taskCtx != nil && taskCtx.Err() != nil {
@@ -1372,35 +1471,114 @@ func (t *ErasureCodingTask) rollbackGeneration() int64 {
 }
 
 // remainingEcShardHolder returns a node among nodes that still serves EC
-// shards of this volume, or "" if none does. A node confirms that it serves
-// none by reporting no shards or that it has no EC volume of this id. Any
-// other failure, such as an unreachable node or an index that cannot be read,
-// leaves the answer unknown and is returned.
+// shards of this volume, or "" if none does.
 func (t *ErasureCodingTask) remainingEcShardHolder(ctx context.Context, nodes []string) (string, error) {
-	// The volume server's answer for a volume it has no EC shards of.
-	notFound := fmt.Sprintf("EC volume %d not found", t.volumeID)
 	for _, node := range nodes {
-		var serving bool
-		err := operation.WithVolumeServerClient(false, pb.ServerAddress(node), t.grpcDialOption,
-			func(client volume_server_pb.VolumeServerClient) error {
-				resp, err := client.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: t.volumeID})
-				if err != nil {
-					if strings.Contains(err.Error(), notFound) {
-						return nil
-					}
-					return err
-				}
-				serving = len(resp.GetEcShardInfos()) > 0
-				return nil
-			})
+		serving, _, err := t.servedEcShards(ctx, node)
 		if err != nil {
-			return "", fmt.Errorf("query EC shards of volume %d on %s: %w", t.volumeID, node, err)
+			return "", err
 		}
 		if serving {
 			return node, nil
 		}
 	}
 	return "", nil
+}
+
+// servedEcShards reports whether node serves EC shards of this volume, and
+// their generation. A node confirms that it serves none by reporting no shards
+// or that it has no EC volume of this id. Any other failure, such as an
+// unreachable node or an index that cannot be read, leaves the answer unknown
+// and is returned.
+func (t *ErasureCodingTask) servedEcShards(ctx context.Context, node string) (serving bool, generation int64, err error) {
+	err = operation.WithVolumeServerClient(false, pb.ServerAddress(node), t.grpcDialOption,
+		func(client volume_server_pb.VolumeServerClient) error {
+			resp, err := client.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: t.volumeID})
+			if err != nil {
+				if t.hasNoEcShards(err) {
+					return nil
+				}
+				return err
+			}
+			serving = len(resp.GetEcShardInfos()) > 0
+			generation = resp.GetEcShardConfig().GetEncodeTsNs()
+			return nil
+		})
+	if err != nil {
+		return false, 0, fmt.Errorf("query EC shards of volume %d on %s: %w", t.volumeID, node, err)
+	}
+	return serving, generation, nil
+}
+
+// hasNoEcShards reports whether err is a volume server's answer for a volume it has no
+// EC shards of. The Go server writes "EC volume", the Rust one "ec volume".
+func (t *ErasureCodingTask) hasNoEcShards(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), fmt.Sprintf("ec volume %d not found", t.volumeID))
+}
+
+// checkSafeToClear returns an error if clearing the EC shards on nodes could
+// remove the only copy of the volume: another job may be about to delete the
+// source, which it does once it sees enough shards to rebuild the volume. So
+// nothing is cleared while the volume can be rebuilt from the shards of one
+// encode. They may also be what a dead job left. This job cannot tell, and
+// detection could not either, so they stay until an operator replaces them with
+// ec.encode in weed shell.
+//
+// Nothing is cleared either while lookupErr leaves other holders unknown, or a node
+// does not say which shards it has, because it does not answer, cannot read their
+// index, or has those of several encodes and reports the ratio of only one.
+//
+// It returns what each node serves, for the caller to see what changed since.
+func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string, lookupErr error) (map[string]erasure_coding.ServerShardInventory, error) {
+	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, nodes, t.grpcDialOption)
+	gap := lookupErr
+	// Shards of different encodes do not add up to a copy, and each encode has its
+	// own ratio, which can differ from the one this job was asked for.
+	type encode struct {
+		shards      erasure_coding.ShardBits
+		data, total int
+	}
+	merge := func(a, b encode) encode {
+		a.shards |= b.shards
+		if a.data == 0 || b.data > 0 && b.data < a.data {
+			a.data, a.total = b.data, b.total
+		}
+		return a
+	}
+	encodes := make(map[int64]encode) // under 0 what a node does not report the encode of
+	hint := fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
+	for node, inventory := range perServer {
+		if inventory.EncodeTsNs == erasure_coding.MixedEncodeRuns {
+			return nil, fmt.Errorf("%s has EC shards of volume %d from more than one encode; refusing to clear them%s", node, t.volumeID, hint)
+		}
+		id := inventory.EncodeTsNs
+		encodes[id] = merge(encodes[id], encode{inventory.Bits, inventory.DataShards, inventory.TotalShards})
+		if err := inventory.QueryError; err != nil && !t.hasNoEcShards(err) {
+			gap = fmt.Errorf("%s: %w", node, err)
+		}
+	}
+	if gap != nil {
+		return nil, fmt.Errorf("volume %d has %d EC shards mounted, maybe more; refusing to clear them: %w", t.volumeID, union.Count(), gap)
+	}
+	for _, e := range encodes {
+		e = merge(e, encodes[0]) // those may belong to any encode
+		if e.data == 0 {
+			e.data, e.total = erasure_coding.DataShardsCount, erasure_coding.TotalShardsCount
+			if t.dataShards > 0 {
+				e.data, e.total = int(t.dataShards), int(t.dataShards+t.parityShards)
+			}
+		}
+		count := e.shards.Count()
+		if count < e.data {
+			continue
+		}
+		if count >= e.total {
+			hint = ""
+		}
+		return nil, fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
+			count, e.total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer), hint)
+	}
+	return perServer, nil
 }
 
 // cleanupStaleEcShards unmounts and deletes any EC shards for this volume on
@@ -1422,12 +1600,11 @@ func (t *ErasureCodingTask) remainingEcShardHolder(ctx context.Context, nodes []
 // preserves same-or-newer, so a fenced teardown would strand it; (2) shards
 // left by an interrupted distribute often have an UNREADABLE .vif generation
 // (the sidecar never landed), which the fence also preserves. This is a
-// pre-encode / rollback wipe of a volume we are (re)encoding or abandoning, so
-// clearing all of its EC state is correct — the admin dedupe key
-// (erasure_coding:<vid>:<collection>) guarantees no concurrent newer encode of
-// this volume, and the blanket teardown's own replacement check aborts rather
-// than clobber a live newer mount. This mirrors the shell ec.encode pre-encode
-// cleanup. Per-destination errors are aggregated, not short-circuited.
+// pre-encode / rollback wipe of a volume we are (re)encoding or abandoning.
+// The server removes mounted shards as well, whoever wrote them, so
+// checkSafeToClear has to pass first.
+// This mirrors the shell ec.encode pre-encode cleanup. Per-destination errors
+// are aggregated, not short-circuited.
 func (t *ErasureCodingTask) cleanupStaleEcShards(ctx context.Context) error {
 	_, err := t.cleanupEcShards(ctx, 0)
 	return err
@@ -1436,7 +1613,9 @@ func (t *ErasureCodingTask) cleanupStaleEcShards(ctx context.Context) error {
 // cleanupEcShards tears down this volume's EC shards on every node
 // cleanupStaleEcShards describes and returns those nodes. fenceTsNs 0 selects
 // the blanket teardown; a non-zero value removes only shards whose generation
-// is strictly older than fenceTsNs (see erasure_coding.UnmountAndDeleteEcShards).
+// is strictly older than fenceTsNs (see erasure_coding.UnmountAndDeleteEcShards),
+// and only on nodes that serve no shards of another encode. Either way it stops
+// once a source replica is gone: the shards may be the only copy then.
 func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64) ([]string, error) {
 	nodes := make(map[string]struct{})
 	for _, source := range t.sources {
@@ -1453,10 +1632,12 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 	}
 
 	var cleanupErrors []string
+	var lookupErr error
 	if len(t.masterAddresses) > 0 {
 		holders, err := pluginworker.LookupEcVolumeLocations(ctx, t.masterAddresses, t.grpcDialOption, t.volumeID)
 		if err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Sprintf("masters %v: lookup EC shard holders: %v", t.masterAddresses, err))
+			lookupErr = fmt.Errorf("masters %v: lookup EC shard holders: %w", t.masterAddresses, err)
+			cleanupErrors = append(cleanupErrors, lookupErr.Error())
 		}
 		for _, holder := range holders {
 			if !containsServerAddress(nodes, holder) {
@@ -1465,9 +1646,43 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 		}
 	}
 
+	touched := slices.Collect(maps.Keys(nodes))
+	var checked map[string]erasure_coding.ServerShardInventory
+	if fenceTsNs == 0 {
+		var err error
+		if checked, err = t.checkSafeToClear(ctx, touched, lookupErr); err != nil {
+			return touched, err
+		}
+	}
+
 	allShards := fullShardIdRange(t.dataShards, t.parityShards)
 
-	for node := range nodes {
+	for _, node := range touched {
+		// Clearing the nodes before this one took time, in which another job can
+		// have mounted its shards here or elsewhere, or deleted the source.
+		if fenceTsNs != 0 {
+			serving, generation, err := t.servedEcShards(ctx, node)
+			if err != nil {
+				cleanupErrors = append(cleanupErrors, err.Error())
+				continue
+			}
+			if serving && generation != t.rollbackGeneration() {
+				glog.Warningf("EC shard cleanup: %s serves shards of volume %d from encode %d, not from %d; keeping them",
+					node, t.volumeID, generation, t.rollbackGeneration())
+				continue
+			}
+		} else {
+			current, err := t.checkSafeToClear(ctx, touched, lookupErr)
+			if err != nil {
+				return touched, err
+			}
+			if was, now := checked[node], current[node]; now.Bits != was.Bits || now.EncodeTsNs != was.EncodeTsNs {
+				return touched, fmt.Errorf("EC shards of volume %d on %s changed during the clean-up; refusing to clear them", t.volumeID, node)
+			}
+		}
+		if err := t.checkReplicasPresent(ctx); err != nil {
+			return touched, err
+		}
 		t.GetLogger().WithFields(map[string]interface{}{
 			"volume_id":   t.volumeID,
 			"destination": node,
@@ -1487,10 +1702,6 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 		}
 	}
 
-	touched := make([]string, 0, len(nodes))
-	for node := range nodes {
-		touched = append(touched, node)
-	}
 	if len(cleanupErrors) > 0 {
 		return touched, fmt.Errorf("stale EC shard cleanup failed on %d destination(s): %s",
 			len(cleanupErrors), strings.Join(cleanupErrors, "; "))

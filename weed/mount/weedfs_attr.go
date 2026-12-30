@@ -268,7 +268,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < uint64(fh.servedSize()) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before

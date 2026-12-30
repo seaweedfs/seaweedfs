@@ -289,7 +289,7 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 	if in.TrustPolicy == "" {
 		return nil, status.Error(codes.InvalidArgument, "role.trust_policy is required")
 	}
-	var trust policy.PolicyDocument
+	var trust policy.SubmittedPolicy
 	if err := json.Unmarshal([]byte(in.TrustPolicy), &trust); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "parse trust policy: %v", err)
 	}
@@ -301,7 +301,7 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 	role := &integration.RoleDefinition{
 		RoleName:           in.RoleName,
 		RoleArn:            in.RoleArn,
-		TrustPolicy:        &trust,
+		TrustPolicy:        &trust.PolicyDocument,
 		AttachedPolicies:   in.AttachedPolicies,
 		Description:        in.Description,
 		MaxSessionDuration: in.MaxSessionDuration,

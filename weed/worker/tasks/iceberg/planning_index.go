@@ -208,6 +208,9 @@ func compactionPlanningConfigHash(config Config) string {
 	if config.Where != "" {
 		hash += "|where=" + config.Where
 	}
+	if config.CompactFullBins {
+		hash += "|fullbins"
+	}
 	return hash
 }
 

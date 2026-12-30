@@ -47,8 +47,8 @@ var holderExitReasons = map[string]int{
 	"rdma_bind_address_unassigned":    1,
 	"rdma_target_permission_denied":   1,
 	"rdma_target_start_failed":        1,
-	"nvmet_rdma_module_missing":       1,
-	"nbd_module_missing":              1,
+	"nvmet_rdma_module_not_loaded":    1,
+	"nbd_module_not_loaded":           1,
 	"rdma_device_missing":             1,
 	"rdma_bind_address_invalid":       1,
 	"configfs_missing":                1,
@@ -60,12 +60,24 @@ var holderExitReasons = map[string]int{
 	"master_too_old": 75, "master_unreachable": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
 	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75, "opening_stopped": 75, "opening_refused": 78, "binding_lost": 75,
 	"named_record_absent":       75,
+	"wish_unknown":              75,
+	"guard_unknown":             75,
+	"restart_note_stuck":        75,
+	"wish_changed":              78,
+	"wish_not_understood":       78,
+	"unclean_end":               78,
+	"started_by_hand":           78,
+	"disk_refused":              78,
+	"disk_unknown":              75,
+	"store_sync_unknown":        75,
+	"store_not_synced":          78,
 	"volume_record_unavailable": 75, "remote_full": 75,
 	"startup_probe_timeout": 75, "remote_unavailable": 75,
 	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
 	"head_fenced": 78, "layout_identity_mismatch": 78, "head_newer_version": 78,
 	"moved": 78, "deleted": 78, "geometry_refused": 78, "missing_local_root": 78,
 	"revoked": 79, "durability_unknown": 74,
+	"disk_fault_held": 74, "not_clean": 75, "held": 78, "hold_unknown": 75,
 }
 
 type holderExitFacts struct {
@@ -86,6 +98,12 @@ type holderExitFacts struct {
 	MasterError    string `json:"master_error_class,omitempty"`
 	Cause          string `json:"cause,omitempty"`
 	ACKConfirmed   bool   `json:"revoke_ack_confirmed,omitempty"`
+	// Which run of a wish's number this was. Only with --wish.
+	WishNumber   uint64 `json:"wish_number,omitempty"`
+	BootID       string `json:"boot_id,omitempty"`
+	InvocationID string `json:"invocation_id,omitempty"`
+	// GuardRemains: the close was clean, but no start of this boot is let in.
+	GuardRemains bool `json:"guard_remains,omitempty"`
 }
 
 type holderExitRecord struct {
@@ -98,6 +116,12 @@ type holderExitRecord struct {
 }
 
 func lastExitPath(f flags) string {
+	if byHand, _ := f.byHand(); byHand {
+		return "" // the record there is of a run that `sw-block host` started
+	}
+	if f.disk != nil {
+		f.durableRoot = f.disk.exitDir()
+	}
 	if f.durableRoot == "" {
 		return "" // nonpersistent holders have only the parseable final line
 	}
@@ -184,6 +208,10 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 			facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
 			facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
 			facts.PID, facts.WorkspaceLease = os.Getpid(), f.workspaceLease
+			if f.wishFile != "" {
+				boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+				facts.WishNumber, facts.BootID, facts.InvocationID = f.wishNumber, strings.TrimSpace(string(boot)), os.Getenv("INVOCATION_ID")
+			}
 			detail := namedRestoreExitDetail(f, out.detail) // a restore's arguments, once, for the record and the final line
 			record := holderExitRecord{Version: 1, Code: out.code, Reason: reason, Detail: detail, Facts: facts, DecidedAt: decided}
 			data, err := json.Marshal(record)

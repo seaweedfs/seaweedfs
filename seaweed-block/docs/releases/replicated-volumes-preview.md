@@ -2,7 +2,8 @@
 
 Replicated volumes (`replication_factor` above 1, standalone and Kubernetes RF3) ship in v1.0 and v1.1.x as a preview. The
 single-replica volume is the supported configuration. In the acknowledging modes (`sync-quorum`, `sync-all`),
-acknowledged writes read back intact in every run behind this note. A volume in the default `best-effort` is not
+acknowledged writes read back intact in every run behind this note; a later run on v1.2.2,
+reported to us, lost some ([known issue](#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)). A volume in the default `best-effort` is not
 failed over automatically, and `sw-block ops failover` refuses it: blockmaster holds the volume until its primary
 returns.
 v1.x has two designs: the single-replica volume with the object store (`walstore-chunk`: snapshots, restore,
@@ -21,15 +22,16 @@ writing guest:
    ready, and the host retries it for its retry budget; if the replicas stay away, the I/O fails (`EIO`). Through
    v1.1.3 the write failed at once. With three replicas and `sync-quorum`, one left-out replica plus one more fault
    loses the quorum; one failover can be enough.
-3. **`sync-all` refuses writes while any replica is down.**
+3. **`sync-all` refuses writes while a replica that the primary counts is down.** A replica that was already down when
+   this primary took over may not be counted (by the code, not tried).
 4. **No path failover.** A guest on one target has no replica path to switch to. When an NVMe/TCP target returns a
    stale-primary completion, it sets Do Not Retry. After failover, restart the guest on the
    new primary. No path failover in a standalone setup or the default Kubernetes install. From v1.1.4 the CSI driver, the chart and `sw-block ops generate-helm-values` refuse host multipath and
    the mounted NVMe reconnect for replicated volumes ([capabilities](capabilities.md)); planned mounted moves return
    in v1.2.
 5. **Under `best-effort`, a replica can fall behind while it shows `healthy`.** A `best-effort` write waits for no
-   replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
-   when the replicas must hold the data.
+   replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. `sync-quorum`
+   waits for a majority. For what a failover can lose, see the [known issue](#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes).
 6. **An operator failover can be undone by an automatic rebalance.** With `sync-all`, or `sync-quorum` and two
    replicas, a rebalance blockmaster decided just before `sw-block ops failover` can still be applied after it and move
    the primary again. No acknowledged write is lost. After a failover, read the line with
@@ -49,6 +51,15 @@ writing guest:
    `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`. A stage retry on a volume that is already
    mounted checks the target it was staged with, not the new published address, so it can succeed on the old path. On upgrade, a volume whose context has no `replicationFactor` is treated
    as replicated and refused multipath.
+
+### Known issue up to v1.2.x: a failover could lose flushed writes
+
+In v1.1.4 and v1.2.x, a former primary can come back as `healthy` after a failover while it still holds old blocks of
+its own, with `sync-quorum` and with `sync-all`. If it becomes primary again, the volume can return other data than the
+guest had flushed and read. The status does not show it. It was reported with two replicas and `sync-quorum` on v1.2.2;
+the rest is read from the code. v1.3.0 repairs it (#15043): the primary asks for the replica's history before it lets it
+catch up. We have not run the repair ourselves. With the default recovery mode such a replica is not rebuilt, it stays
+degraded. Do not create volumes with a replication factor above 1.
 
 ### Known issue (added after release): a replicated volume may not fail over after a replica rebuild
 

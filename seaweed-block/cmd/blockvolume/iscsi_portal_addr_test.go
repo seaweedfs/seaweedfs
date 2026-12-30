@@ -92,7 +92,7 @@ func TestNVMeFrontendCapabilitiesExposeRDMAUnsupportedNoListener(t *testing.T) {
 	facts := []volume.FrontendTransportPreflightFact{{
 		Name:      "nvme_rdma_module",
 		Available: false,
-		Reason:    "nvme_rdma_module_missing",
+		Reason:    "nvme_rdma_module_not_loaded",
 	}}
 	caps := nvmeFrontendCapabilitiesWithRDMAPreflight("127.0.0.1:4420", "tcp", true, facts)
 	if len(caps) != 2 {
@@ -140,8 +140,8 @@ func TestNVMERDMAListenerStartDecisionMapsEveryTargetPreflightFailure(t *testing
 		name   string
 		reason string
 	}{
-		{name: "nvmet_rdma_module", reason: "nvmet_rdma_module_missing"},
-		{name: "nbd_module", reason: "nbd_module_missing"},
+		{name: "nvmet_rdma_module", reason: "nvmet_rdma_module_not_loaded"},
+		{name: "nbd_module", reason: "nbd_module_not_loaded"},
 		{name: "rdma_device", reason: "rdma_device_missing"},
 		{name: "rdma_bind_address", reason: "rdma_bind_address_invalid"},
 		{name: "configfs", reason: "configfs_missing"},
@@ -182,7 +182,7 @@ func TestNVMERDMAListenerStartDecisionDoesNotRequireInitiatorModule(t *testing.T
 		{
 			Name:      "nvme_rdma_module",
 			Available: false,
-			Reason:    "nvme_rdma_module_missing",
+			Reason:    "nvme_rdma_module_not_loaded",
 		},
 		{
 			Name:      "nvmet_rdma_module",

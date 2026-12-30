@@ -61,7 +61,7 @@ func (c *commandFsMv) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 
 	sourceDir, sourceName := util.FullPath(strings.TrimRight(sourcePath, "/")).DirAndName()
 
-	destinationDir, destinationName := util.FullPath(destinationPath).DirAndName()
+	destinationDir, destinationName := util.FullPath(strings.TrimRight(destinationPath, "/")).DirAndName()
 
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 

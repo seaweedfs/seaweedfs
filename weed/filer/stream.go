@@ -723,29 +723,12 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
 	}
-	var buffer bytes.Buffer
-	// pre-size to the known chunk size; avoids bytes.Buffer's doubling regrowth
-	buffer.Grow(int(chunkView.ViewSize))
-	var shouldRetry bool
-	jwt := ChunkReadJwt(urlStrings, chunkView.FileId)
-	for _, urlString := range urlStrings {
-		shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
-			buffer.Write(data)
-		})
-		if !shouldRetry {
-			break
-		}
-		if err != nil {
-			glog.V(1).Infof("read %s failed, err: %v", chunkView.FileId, err)
-			buffer.Reset()
-		} else {
-			break
-		}
+	buffer := make([]byte, chunkView.ViewSize)
+	if err = util_http.ReadChunk(ctx, buffer, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk); err != nil {
+		// Wrapped, as a bare io.ErrUnexpectedEOF ends a log file for its readers.
+		return c.rememberSourceError(fmt.Errorf("read chunk %s: %w", chunkView.FileId, err))
 	}
-	if err != nil {
-		return c.rememberSourceError(err)
-	}
-	c.buffer = buffer.Bytes()
+	c.buffer = buffer
 	c.bufferOffset = chunkView.ViewOffset
 	c.chunk = chunkView.FileId
 	c.rememberBufferedChunk(chunkView.ViewOffset, c.buffer)

@@ -31,16 +31,16 @@ var walStoreMethods = map[string]string{
 	"MarkChunksLocal":         "control (resolved fill bitmaps; syncs installed bytes, no guest write or layout-fresh release)",
 	"FenceChunkStateUpgrade":  "control (format upgrade; no guest write or layout-fresh release)", "SetLayoutIdentity": "control", "SetWMode": "control", "SetMultiBlockRecords": "control", "SetRecoveryRetentionLSNs": "control",
 	"SetRecycleFloorSource": "control", "HoldCheckpointBelow": "control (holds the checkpoint below an LSN; no guest write or layout-fresh release)", "ReleaseCheckpointHold": "control (clears that hold)", "CancelCheckpointHold": "control (withdraws one provisional hold)", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
-	"DisableAutoFlushForRecoveryTest": "test control", "ResetFlusherForMeasurement": "test control", "Sync": "control", "Close": "control",
+	"DisableAutoFlushForRecoveryTest": "test control", "FailWALWritesForTest": "test control", "FailMapWritesForTest": "test control", "HoldWALWritesForTest": "test control", "HolesForTest": "test control", "BeforeLocalMarkForTest": "test control", "WrapSyncForTest": "test control", "ResetFlusherForMeasurement": "test control", "Sync": "control", "Close": "control",
 
 	"Coverage":  "read (atomic local bitmap coverage and chunk position)",
 	"AllBlocks": "read", "AppliedLSNs": "read", "CanSeedChunkFrontier": "read (the seed precondition, no write)", "BlockSize": "read", "StoreID": "read (the superblock UUID)", "ChunkBlocks": "read (immutable local map shape)", "ChunkStateMarker": "read (the descriptor's chunk-state marker)", "Boundaries": "read", "CheckpointLSN": "read",
-	"CheckpointLSNForPOC": "read", "CheckpointPersistence": "read", "ChunkMapStatsV3": "read", "DataSyncPolicy": "read",
+	"CheckpointLSNForPOC": "read", "CheckpointPersistence": "read", "ChunkMapStatsV3": "read", "DataSyncPolicy": "read", "KnownZeroChunk": "read",
 	"DurabilityLatency": "read", "ExtentDrainHeld": "read", "FlushCount": "read", "FlusherInstrumentation": "read", "HolesSuspected": "read", "LocalWrites": "read (atomic outcome of the latest flush)", "ReclaimProgress": "read", "WALHoldStatus": "read (atomic diagnostic hold metrics)",
 	"InstalledBaseLSN": "read", "LayoutIdentity": "read", "NextLSN": "read", "NumBlocks": "read",
 	"OwnerChunkAttachDurableV3": "read", "Read": "read", "ReadContext": "read", "RecoveryMode": "read",
-	"RecoveryRetentionLSNs": "read", "RecoveryWarnings": "read", "ScanLBAs": "read", "WALCapacityBytes": "read",
-	"WALSyncCount": "read", "WriteInstrumentation": "read",
+	"RecoveryRetentionLSNs": "read", "Stopped": "read (the latched I/O fault)", "RecoveryWarnings": "read", "ScanLBAs": "read", "WALCapacityBytes": "read",
+	"WALSyncCount": "read", "WriteFailed": "read (a write or sync of the file has failed since the open)", "WriteInstrumentation": "read",
 }
 
 func TestWALStoreMutators_FreshGuardEnumeration(t *testing.T) {

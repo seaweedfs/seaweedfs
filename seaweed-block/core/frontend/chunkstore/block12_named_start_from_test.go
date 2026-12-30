@@ -344,26 +344,16 @@ func TestBlock12StartNamedFromDecidesTheNameAtItsCreate(t *testing.T) {
 }
 
 // AN INTERRUPTED START. (a) Stopped before its
-// create (the create did not land): no record; the rerun draws a FRESH id and
-// is CREATED; the first run's objects stay under the id no record names (the
-// stated limit). (b) THE CREATE's REPLY IS LOST: a read settles it: the record
-// there is this start's own (the id it drew): CREATED; or another's: this
-// start is refused by that record. The id is drawn where a plain create draws
-// its id. In all of it nothing is written to the image.
+// create (the create did not land): no record; the rerun has the SAME id, goes
+// on with the first run's objects and is CREATED; nothing is left over. (b)
+// THE CREATE's REPLY IS LOST: a read settles it: the record there is of this
+// birth: EXISTS (its id is this start's, and may be another try's); or of
+// another: this start is refused by that record. In all of it nothing is written to the image.
 func TestBlock12StartNamedFromInterrupted(t *testing.T) {
 	ctx := context.Background()
 	lh, img := imageFixture(t)
 	record, objects := lh.recordBytes(), lh.entriesUnder("/blocks/"+lh.v.Dir()+"/")
 	at := func(name string) string { return "/blocks/" + layout.NamedRecordDir + "/" + name }
-	var drawn []layout.VolumeID
-	draw := newNamedID
-	newNamedID = func() (layout.VolumeID, error) {
-		id, err := draw()
-		drawn = append(drawn, id)
-		return id, err
-	}
-	t.Cleanup(func() { newNamedID = draw })
-
 	// (a) the create is not applied.
 	lh.ff.failCreate = func(p string) error {
 		if p == at("w") {
@@ -379,26 +369,24 @@ func TestBlock12StartNamedFromInterrupted(t *testing.T) {
 		t.Fatalf("a start whose create did not land left a record: %v", err)
 	}
 	first := lh.startedObjects()
-	if len(drawn) != 1 || len(first) < 2 {
-		t.Fatalf("the interrupted start drew %d ids and left %d objects; want one id from the plain create's source, and its segment and root", len(drawn), len(first))
+	id := namedStartID(lh.v.ID, "w")
+	if len(first) < 2 {
+		t.Fatalf("the interrupted start left %d objects; want its segment and root", len(first))
 	}
 	for p := range first {
-		if !strings.HasPrefix(p, "/blocks/"+layout.NamedObjectsDir+"/"+drawn[0].String()+"/") {
-			t.Fatalf("the start wrote %s: not under the id it drew, %s", p, drawn[0])
+		if !strings.HasPrefix(p, "/blocks/"+layout.NamedObjectsDir+"/"+id.String()+"/") {
+			t.Fatalf("the start wrote %s: not under its id %s", p, id)
 		}
 	}
 	res, err := lh.cat.StartNamedFrom(ctx, "w", "v")
-	if err != nil || res.Outcome != NamedCreated || len(drawn) != 2 || res.Ref.ID != drawn[1] || drawn[1] == drawn[0] {
-		t.Fatalf("the rerun: %s %v, ids drawn %v, answered %s; want CREATED under a fresh id", res.Outcome, err, drawn, res.Ref.ID)
+	if err != nil || res.Outcome != NamedCreated || res.Ref.ID != id {
+		t.Fatalf("the rerun: %s %v, id %s; want CREATED under the same id %s", res.Outcome, err, res.Ref.ID, id)
 	}
-	after := lh.startedObjects()
-	for p, v := range first {
-		if after[p] != v {
-			t.Fatalf("the first run's object %s changed or went at the rerun", p)
-		}
+	if !sameEntries(lh.startedObjects(), first) {
+		t.Fatal("the rerun changed the first run's objects or added to them")
 	}
 
-	// (b) the create landed and its reply was lost: the record is this start's.
+	// (b) the create landed and its reply was lost: the record answers.
 	lh.ff.failCreateAfterApply = func(p string) error {
 		if p == at("x") {
 			return errors.New("injected: the create's reply was lost")
@@ -408,11 +396,11 @@ func TestBlock12StartNamedFromInterrupted(t *testing.T) {
 	res, err = lh.cat.StartNamedFrom(ctx, "x", "v")
 	lh.ff.failCreateAfterApply = nil
 	x, xh, oerr := lh.cat.OpenNamed(ctx, "x")
-	if err != nil || oerr != nil || res.Outcome != NamedCreated || res.Ref.ID != x.ID || x.ID != drawn[2] {
-		t.Fatalf("a start whose create's reply was lost: %s %v (record %v); want CREATED: the record there carries the id this start drew", res.Outcome, err, oerr)
+	if err != nil || oerr != nil || res.Outcome != NamedExists || res.Ref.ID != x.ID || x.ID != namedStartID(lh.v.ID, "x") {
+		t.Fatalf("a start whose create's reply was lost: %s %v (record %v); want EXISTS: the record there may be another try's", res.Outcome, err, oerr)
 	}
 	if want, got := coldChunk(t, lh.cat, lh.v, img, 1), coldChunk(t, lh.cat, x, xh, 1); !bytes.Equal(got, want) {
-		t.Fatal("the volume adopted after a lost reply does not read the image's data")
+		t.Fatal("the volume found after a lost reply does not read the image's data")
 	}
 	// (b) the create did not land, and ANOTHER's record is at the name when
 	// this start reads: refused by that record.
@@ -490,76 +478,36 @@ func TestBlock12StartNamedFromATakenNameWritesNothing(t *testing.T) {
 	}
 }
 
-// THE NEW VOLUME's ID IS NEVER ONE THAT EXISTS.
-// The id is drawn where a plain create draws its own (16 bytes of the
-// system's random source). A start writes objects under its id before a
-// record names it, so it checks the id it drew before its first write: an id
-// that has anything under ids/<id>/, or that a record under names/ carries,
-// is refused and NOTHING IS WRITTEN, under that id or anywhere. Shown by
-// making the draw return, in turn: the image's own id (objects and a
-// record); a plain volume's id (a record, no object yet); the id of an
-// interrupted start (objects, no record). A fresh draw then starts.
-func TestBlock12StartNamedFromRefusesADrawnIDInUse(t *testing.T) {
+// An id that is none, or the image's own, is refused before anything is
+// written: the start's objects would lie among the image's.
+func TestBlock12StartNamedFromRefusesAnUnusableID(t *testing.T) {
 	ctx := context.Background()
-	lh, img := imageFixture(t)
-	geo, _ := img.Birth()
-	plain := createNamed(t, ctx, lh.cat, "plain", geo)
-	// An interrupted start: its objects under an id no record names.
-	at := "/blocks/" + layout.NamedRecordDir + "/dies"
-	lh.ff.failCreate = func(p string) error {
-		if p == at {
-			return errors.New("injected: the create did not land")
-		}
-		return nil
-	}
-	draw := newNamedID
-	var orphan layout.VolumeID
-	newNamedID = func() (layout.VolumeID, error) {
-		id, err := draw()
-		orphan = id
-		return id, err
-	}
-	t.Cleanup(func() { newNamedID = draw })
-	if _, err := lh.cat.StartNamedFrom(ctx, "dies", "v"); err == nil {
-		t.Fatal("fixture: the interrupted start answered without an error")
-	}
-	lh.ff.failCreate = nil
-	if len(lh.entriesUnder("/blocks/"+layout.NamedObjectsDir+"/"+orphan.String()+"/")) == 0 {
-		t.Fatal("fixture: the interrupted start left no object under its id")
-	}
-
+	lh, _ := imageFixture(t)
+	compute := namedStartID
+	t.Cleanup(func() { namedStartID = compute })
 	before, updates := lh.entriesUnder("/"), lh.ff.updates
-	for what, id := range map[string]layout.VolumeID{
-		"the image's own id (objects and a record)":           lh.v.ID,
-		"a plain volume's id (a record, no object)":           plain.ID,
-		"the id of an interrupted start (objects, no record)": orphan,
-	} {
-		newNamedID = func() (layout.VolumeID, error) { return id, nil }
-		res, err := lh.cat.StartNamedFrom(ctx, "w", "v")
-		if !errors.Is(err, ErrNamedIDInUse) {
-			t.Fatalf("a start that drew %s: %s %v; want refused: the id is in use", what, res.Outcome, err)
+	for _, id := range []layout.VolumeID{{}, lh.v.ID} {
+		namedStartID = func(layout.VolumeID, string) layout.VolumeID { return id }
+		if res, err := lh.cat.StartNamedFrom(ctx, "w", "v"); !errors.Is(err, ErrNamedStartID) || res.Outcome != "" {
+			t.Fatalf("a start with the computed id %s: %q %v; want refused", id, res.Outcome, err)
 		}
 		if !sameEntries(lh.entriesUnder("/"), before) || lh.ff.updates != updates {
-			t.Fatalf("a start that drew %s wrote to the store", what)
-		}
-		if _, _, err := lh.cat.OpenNamed(ctx, "w"); !errors.Is(err, layout.ErrHeadAbsent) {
-			t.Fatalf("a start that drew %s left a record at its name: %v", what, err)
+			t.Fatalf("a start with the computed id %s wrote to the store", id)
 		}
 	}
-	newNamedID = draw
-	if res, err := lh.cat.StartNamedFrom(ctx, "w", "v"); err != nil || res.Outcome != NamedCreated || res.Ref.ID == lh.v.ID || res.Ref.ID == plain.ID || res.Ref.ID == orphan {
-		t.Fatalf("the start with a fresh draw: %s %v (id %s); want CREATED under an id of its own", res.Outcome, err, res.Ref.ID)
+	namedStartID = compute
+	if res, err := lh.cat.StartNamedFrom(ctx, "w", "v"); err != nil || res.Outcome != NamedCreated {
+		t.Fatalf("the start with its own id: %q %v", res.Outcome, err)
 	}
 }
 
 // A
 // START NEVER TAKES A RECORD IT FOUND BEFORE ITS OWN SEND FOR ITS OWN CREATE.
-// "This is my create" is said only after this call's create was sent and the
-// record read back carries the id it drew (a lost reply). Before any send, a
+// Before any send, a
 // record at the target name answers by its state and birth alone, EVEN WHEN
-// THE DRAW RETURNS THAT RECORD's OWN ID: EXISTS for the same image and
+// THE COMPUTED ID IS THAT RECORD's OWN: EXISTS for the same image and
 // geometry, CONFLICT for another birth, the refusal for a deleted volume;
-// never CREATED, and nothing is sent. The draw is forced to the taken
+// never CREATED, and nothing is sent. The id is forced to the taken
 // name's id in each case; the store refuses every create and counts them.
 func TestBlock12StartNamedFromNeverAdoptsARecordFoundBeforeItsSend(t *testing.T) {
 	ctx := context.Background()
@@ -580,34 +528,34 @@ func TestBlock12StartNamedFromNeverAdoptsARecordFoundBeforeItsSend(t *testing.T)
 		sends++
 		return errors.New("injected: the store takes no write")
 	}
-	draw := newNamedID
-	t.Cleanup(func() { newNamedID = draw; lh.ff.failCreate = nil })
+	compute := namedStartID
+	t.Cleanup(func() { namedStartID = compute; lh.ff.failCreate = nil })
 
-	newNamedID = func() (layout.VolumeID, error) { return started.Ref.ID, nil }
+	namedStartID = func(layout.VolumeID, string) layout.VolumeID { return started.Ref.ID }
 	if res, err := lh.cat.StartNamedFrom(ctx, "w", "v"); err != nil || res.Outcome != NamedExists || res.Ref.ID != started.Ref.ID {
-		t.Fatalf("a start whose draw is the id of the volume already at its name (the same image): %s %v; want EXISTS, never CREATED: this call sent nothing", res.Outcome, err)
+		t.Fatalf("a start whose computed id is that of the volume already at its name (the same image): %s %v; want EXISTS, never CREATED: this call sent nothing", res.Outcome, err)
 	}
-	newNamedID = func() (layout.VolumeID, error) { return plain.ID, nil }
+	namedStartID = func(layout.VolumeID, string) layout.VolumeID { return plain.ID }
 	if res, err := lh.cat.StartNamedFrom(ctx, "plain", "v"); !errors.Is(err, ErrNamedConflict) || res.Outcome != NamedConflict {
-		t.Fatalf("a start whose draw is the id of the plain volume at its name: %s %v; want CONFLICT", res.Outcome, err)
+		t.Fatalf("a start whose computed id is that of the plain volume at its name: %s %v; want CONFLICT", res.Outcome, err)
 	}
-	newNamedID = func() (layout.VolumeID, error) { return gone.ID, nil }
+	namedStartID = func(layout.VolumeID, string) layout.VolumeID { return gone.ID }
 	if res, err := lh.cat.StartNamedFrom(ctx, "gone", "v"); !errors.Is(err, ErrNamedDeleted) || res.Outcome == NamedCreated {
-		t.Fatalf("a start whose draw is the id of the deleted volume at its name: %s %v; want refused: its record is kept", res.Outcome, err)
+		t.Fatalf("a start whose computed id is that of the deleted volume at its name: %s %v; want refused: its record is kept", res.Outcome, err)
 	}
 	if sends != 0 || !sameEntries(lh.entriesUnder("/"), before) || lh.ff.updates != updates {
-		t.Fatalf("starts at taken names with a forced draw sent %d creates or changed the store; want nothing", sends)
+		t.Fatalf("starts at taken names with a forced id sent %d creates or changed the store; want nothing", sends)
 	}
 	// A PUBLISHED IMAGE at the target name: refused (an image is not a volume
-	// to start at); here the target is the image itself and the draw its id.
-	newNamedID = func() (layout.VolumeID, error) { return lh.v.ID, nil }
+	// to start at); here the target is the image itself and the computed id its own.
+	namedStartID = func(layout.VolumeID, string) layout.VolumeID { return lh.v.ID }
 	if res, err := lh.cat.StartNamedFrom(ctx, "v", "v"); !errors.Is(err, layout.ErrPublished) || res.Outcome != "" {
 		t.Fatalf("a start at a name that holds a published image: %q %v; want refused: the name holds an image", res.Outcome, err)
 	}
 	if !sameEntries(lh.entriesUnder("/"), before) || lh.ff.updates != updates {
 		t.Fatal("a start at an image's name changed the store")
 	}
-	newNamedID = draw
+	namedStartID = compute
 	// A LIVE volume of the same birth at the target name: EXISTS, and it
 	// stays the holder's: nothing sent.
 	lh.ff.failCreate = nil
@@ -621,9 +569,9 @@ func TestBlock12StartNamedFromNeverAdoptsARecordFoundBeforeItsSend(t *testing.T)
 		sends++
 		return errors.New("injected: the store takes no write")
 	}
-	newNamedID = func() (layout.VolumeID, error) { return started.Ref.ID, nil }
+	namedStartID = func(layout.VolumeID, string) layout.VolumeID { return started.Ref.ID }
 	if res, err := lh.cat.StartNamedFrom(ctx, "w", "v"); err != nil || res.Outcome != NamedExists || res.State != live.State || res.Gen != live.Gen {
-		t.Fatalf("a start whose draw is the id of the LIVE volume at its name: %s %v (state %q generation %d); want EXISTS of the Live record at generation %d", res.Outcome, err, res.State, res.Gen, live.Gen)
+		t.Fatalf("a start whose computed id is that of the LIVE volume at its name: %s %v (state %q generation %d); want EXISTS of the Live record at generation %d", res.Outcome, err, res.State, res.Gen, live.Gen)
 	}
 	if sends != 0 || !sameEntries(lh.entriesUnder("/"), before) || lh.ff.updates != updates {
 		t.Fatalf("starts at a published and at a Live name sent %d creates or changed the store; want nothing", sends)
@@ -632,10 +580,11 @@ func TestBlock12StartNamedFromNeverAdoptsARecordFoundBeforeItsSend(t *testing.T)
 
 // THE ID OF A NEW
 // NAMED VOLUME IS DRAWN FROM THE SYSTEM's CRYPTOGRAPHIC SOURCE, for a plain
-// create and for a start from an image alike: both call the one variable
+// create: it calls the one variable
 // newNamedID, which is layout.NewVolumeID, and that function reads 16 bytes
 // from crypto/rand. No clock, process or name seeds it: the file imports no
-// other random source. Two draws differ.
+// other random source. Two draws differ. A start from an
+// image draws nothing: its id is computed.
 func TestBlock12ANamedVolumesIDIsDrawnFromTheCryptographicSource(t *testing.T) {
 	if reflect.ValueOf(newNamedID).Pointer() != reflect.ValueOf(layout.NewVolumeID).Pointer() {
 		t.Fatal("newNamedID is not layout.NewVolumeID")
@@ -660,13 +609,13 @@ func TestBlock12ANamedVolumesIDIsDrawnFromTheCryptographicSource(t *testing.T) {
 	if !crypto || !strings.Contains(string(src), "rand.Read(id[:])") {
 		t.Fatal("layout.NewVolumeID does not read the id from crypto/rand")
 	}
-	for _, file := range []string{"named_create.go", "start_named_from.go"} {
+	for file, want := range map[string]int{"named_create.go": 1, "start_named_from.go": 0} {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := strings.Count(string(b), "newNamedID()"); n != 1 {
-			t.Fatalf("%s draws an id %d times; want exactly one draw, by newNamedID: a fresh draw per attempt", file, n)
+		if n := strings.Count(string(b), "newNamedID()"); n != want {
+			t.Fatalf("%s draws an id %d times; want %d", file, n, want)
 		}
 	}
 	a, _ := newNamedID()
@@ -680,19 +629,18 @@ func TestBlock12ANamedVolumesIDIsDrawnFromTheCryptographicSource(t *testing.T) {
 // its name ABSENT. Before A's create, start B takes the SAME name from the
 // SAME image and its volume is PUBLISHED at once (a started volume is born
 // Detached with an image). A's create is refused; the record A reads back
-// is another's, PUBLISHED, with A's own birth. A IS REFUSED, as the read of
+// is PUBLISHED, with A's own birth and id. A IS REFUSED, as the read of
 // the name before any write would have refused it: a start never answers
 // EXISTS on an image's name. (A plain create at an image's name still
-// answers by births: TestNoWriterOutsideTheKernelChangesAPublishedRecord.
-// A's own lost reply is still adopted: TestBlock12StartNamedFromInterrupted.)
+// answers by births: TestNoWriterOutsideTheKernelChangesAPublishedRecord.)
 func TestBlock12StartNamedFromLosesItsNameToAPublishedVolume(t *testing.T) {
 	ctx := context.Background()
 	lh, _ := imageFixture(t)
-	draw := newNamedID
-	t.Cleanup(func() { newNamedID = draw })
+	compute := namedStartID
+	t.Cleanup(func() { namedStartID = compute })
 	var winner layout.Head
-	newNamedID = func() (layout.VolumeID, error) { // A's draw: after its read of the name, before any write
-		newNamedID = draw
+	namedStartID = func(image layout.VolumeID, name string) layout.VolumeID { // A's: after its read of the name, before any write
+		namedStartID = compute
 		b, err := lh.cat.StartNamedFrom(ctx, "w", "v")
 		if err != nil || b.Outcome != NamedCreated {
 			t.Errorf("fixture: start B: %s %v", b.Outcome, err)
@@ -700,7 +648,7 @@ func TestBlock12StartNamedFromLosesItsNameToAPublishedVolume(t *testing.T) {
 		if winner, err = lh.cat.PublishNamed(ctx, b.Ref, layout.At{VolumeID: b.Ref.ID, Gen: b.Gen}); err != nil {
 			t.Errorf("fixture: the publish of B's volume: %v", err)
 		}
-		return draw()
+		return compute(image, name)
 	}
 	res, err := lh.cat.StartNamedFrom(ctx, "w", "v")
 	if winner.State != layout.StatePublished {

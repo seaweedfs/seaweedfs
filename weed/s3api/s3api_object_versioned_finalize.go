@@ -419,6 +419,43 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 	}
 }
 
+// deleteNullVersionOnOwner deletes the null version, read as entry, only while
+// the owner holds it as read: "k" and "k/" share a path, so what is there by
+// then may be the other key's. After a change the owner's entry decides again.
+// The returns are those of routedDeleteNullVersion.
+func (s3a *S3ApiServer) deleteNullVersionOnOwner(ctx context.Context, owner pb.ServerAddress, bucket, object string, entry *filer_pb.Entry, worm, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
+	giveUpAt := time.Now().Add(busyKeyDeleteTimeout)
+	for attempt := 1; ; attempt++ {
+		guard := &filer_pb.WriteCondition{Clauses: append(slices.Clone(ifMatch.GetClauses()), entryUnchanged(entry).Clauses...)}
+		logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, guard)
+		if code == s3err.ErrInternalError && ifMatch == nil {
+			return 0, s3err.ErrNone, false
+		}
+		if code != s3err.ErrPreconditionFailed {
+			return logTsNs, code, settled
+		}
+		current, err := s3a.nullVersionOnOwner(owner, bucket, object)
+		switch {
+		case errors.Is(err, filer_pb.ErrNotFound) && ifMatch == nil:
+			return 0, s3err.ErrNone, true
+		case errors.Is(err, filer_pb.ErrNotFound):
+			return 0, s3err.ErrPreconditionFailed, true
+		case err != nil:
+			glog.Errorf("deleteNullVersionOnOwner: look up %s/%s on %s: %v", bucket, object, owner, err)
+			return 0, s3err.ErrInternalError, true
+		case ifMatch != nil && (proto.Equal(entry, current) || !s3a.deleteConditionNames(ifMatch, current)):
+			return 0, s3err.ErrPreconditionFailed, true
+		}
+		if attempt >= directoryMarkerRemoveAttempts {
+			if err := pauseForBusyKey(ctx, attempt, giveUpAt); err != nil {
+				glog.Errorf("deleteNullVersionOnOwner: %s/%s on %s: %v", bucket, object, owner, err)
+				return 0, s3err.ErrInternalError, true
+			}
+		}
+		entry = current
+	}
+}
+
 // routedSuspendedDelete applies a suspended-versioning delete in one transaction
 // on the owner filer: ifMatch is checked against the current version (the null
 // object, or the latest the .versions pointer names), then the null version is

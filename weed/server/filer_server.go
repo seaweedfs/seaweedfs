@@ -362,6 +362,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	}
 	fs.filerGuard = security.NewGuard([]string{}, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.filer_signing.previous_key"), v.GetString("jwt.filer_signing.read.previous_key"))
 	fs.filer.PeerContext = fs.peerContext
+	fs.filer.PeerPingContext = fs.peerPingContext
 	fs.filer.PeerSubscriptionContext = fs.peerSubscriptionContext
 	basicAuth, basicAuthFile := loadBasicAuth(nil, "")
 	fs.basicAuth.Store(basicAuth)
@@ -453,7 +454,8 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if err := fs.filer.CheckPeerDigests(context.Background(), option.Host, existingNodes); err != nil {
 		glog.Fatalf("%s: %v", option.Host, err)
 	}
-	startFromTime := time.Now().Add(-filer.LogFlushInterval)
+	fs.filer.StartClock(option.Host, existingNodes)
+	startFromTime := fs.filer.Now().Add(-filer.LogFlushInterval)
 	if isFresh {
 		glog.V(0).Infof("%s bootstrap from peers %+v", option.Host, existingNodes)
 		if err := fs.filer.MaybeBootstrapFromOnePeer(context.Background(), option.Host, existingNodes, startFromTime); err != nil {
@@ -483,6 +485,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	go fs.keepBucketLoads(fs.masterCtx)
 	go fs.watchStore(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
+	go fs.filer.LoopCheckClock(fs.masterCtx)
 
 	// A peer replaying its backlog applies the old owner's events over this
 	// filer's fresh writes if it takes lock-ring ownership before the replay
@@ -634,12 +637,13 @@ const announceCatchUpCap = time.Minute
 // idle heartbeat, so a watermark past waitStart means nothing older can still
 // land on top of this filer's fresh writes. Called once gRPC is serving, so
 // routed traffic is answerable the moment the filer is listed.
-func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}, waitStart time.Time) {
+func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}) {
 	defer close(announce)
 	ma := fs.filer.MetaAggregator
 	if ma == nil {
 		return
 	}
+	waitStart := fs.filer.Now()
 	// The bootstrap re-check and the catch-up wait share one deadline so a
 	// late peer cannot stretch the registration hold past the cap.
 	deadline := time.Now().Add(announceCatchUpCap)
@@ -730,7 +734,7 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 			continue
 		}
 		peerSeen = true
-		bootstrapFrom := time.Now().Add(-filer.LogFlushInterval)
+		bootstrapFrom := fs.filer.Now().Add(-filer.LogFlushInterval)
 		ctx, cancel = context.WithDeadline(context.Background(), deadline)
 		err := fs.filer.MaybeBootstrapFromOnePeer(ctx, fs.option.Host, remotes, bootstrapFrom)
 		cancel()

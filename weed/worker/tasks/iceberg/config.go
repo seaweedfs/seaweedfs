@@ -156,6 +156,9 @@ type Config struct {
 	// CompactMaxInputBytes (0 = no limit) is about the most one job merges of a table's files: it commits that much,
 	// and the next job goes on. A job that runs into its time limit loses all it merged.
 	CompactMaxInputBytes int64
+	// CompactFullBins (off by default) also merges a bin that is full with fewer than MinInputFiles files
+	// (compactionBin.full).
+	CompactFullBins bool
 	// registration is the CreatedAt of the table record the job planned for
 	registration *time.Time
 }
@@ -191,6 +194,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SpatialHoldOpenPartitions:   readBoolConfig(values, "spatial_hold_open_partitions", true),
 		SpatialOpenPartitionGrace: time.Duration(readInt64Config(values, "spatial_open_partition_grace_minutes",
 			defaultSpatialOpenPartitionGraceMinutes)) * time.Minute,
+		CompactFullBins: readBoolConfig(values, "compact_full_bins", false),
 	}
 	if cfg.SpatialOpenPartitionGrace < 0 {
 		cfg.SpatialOpenPartitionGrace = 0

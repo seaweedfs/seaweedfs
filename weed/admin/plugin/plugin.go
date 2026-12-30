@@ -1200,8 +1200,14 @@ func (r *Plugin) handleWorkerMessage(session *streamSession, message *plugin_pb.
 		}
 		r.wakeScheduler()
 	case *plugin_pb.WorkerToAdminMessage_Heartbeat:
-		if !r.updateRegistryFromSession(session, func() { r.registry.UpdateHeartbeat(workerID, body.Heartbeat) }) {
+		live := false
+		if !r.updateRegistryFromSession(session, func() {
+			live = r.registry.UpdateHeartbeat(workerID, body.Heartbeat)
+		}) {
 			return
+		}
+		if !live {
+			r.wakeScheduler()
 		}
 		r.resendUndeliveredCancels(workerID, body.Heartbeat)
 		r.failExecutionsMissingFromHeartbeat(session, body.Heartbeat)
@@ -1588,6 +1594,7 @@ func (r *Plugin) registerSession(session *streamSession, hello *plugin_pb.Worker
 	defer r.sessionsMu.Unlock()
 	r.registry.UpsertFromHello(hello)
 	r.publishSessionLocked(session)
+	r.wakeScheduler()
 }
 
 // publishSessionLocked installs the stream and closes the one it replaces.

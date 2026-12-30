@@ -316,7 +316,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// In a versioned bucket a copy of "dir/" onto itself keeps to the object path.
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	if (srcVersionId == "" || srcVersionId == "null") && !(sameDestination && srcVersioningState != "") {
-		if marker, markerErr := s3a.directoryMarkerSource(srcBucket, srcObject); marker != nil || markerErr != nil {
+		if marker, markerErr := s3a.directoryMarkerSource(srcBucket, srcObject, srcVersionId); marker != nil || markerErr != nil {
 			entry, err = marker, markerErr
 		}
 	}
@@ -555,10 +555,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		setCopySourceVersionId(w, copySourceVersionId)
 		setEtag(w, etag)
 		s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
-		writeSuccessResponseXML(w, r, CopyObjectResult{
-			ETag:         quoteETag(etag),
-			LastModified: t,
-		})
+		writeSuccessResponseXML(w, r, copyObjectResult(etag, t, copied))
 		return
 	}
 
@@ -819,10 +816,17 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 		setEtag(w, etag)
 		s3a.addSSEResponseHeadersFromEntry(w, r, dstEntry, s3a.detectPrimarySSEType(dstEntry))
-	}, CopyObjectResult{
-		ETag:         quoteETag(etag),
-		LastModified: t,
-	})
+	}, copyObjectResult(etag, t, dstEntry))
+}
+
+// copyObjectResult answers a copy, with the checksum that copied has from its
+// source.
+func copyObjectResult(etag string, lastModified time.Time, copied *filer_pb.Entry) CopyObjectResult {
+	result := CopyObjectResult{ETag: quoteETag(etag), LastModified: lastModified}
+	if checksum := objectAttributesChecksum(copied); checksum != nil {
+		result.ChecksumType, result.ChecksumResult = checksum.ChecksumType, checksum.ChecksumResult
+	}
+	return result
 }
 
 // fillCopySource caches a remote-only copy source on the cluster, the way a

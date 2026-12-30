@@ -204,6 +204,17 @@ func (c *Cluster) StopVolume(i int) error {
 	return nil
 }
 
+// StopMaster kills the master and waits for its exit. It stays stopped; the
+// cluster's cleanup still reaps it.
+func (c *Cluster) StopMaster() error {
+	for _, p := range c.procs {
+		if p.role == "master" && p.stop() {
+			return nil
+		}
+	}
+	return fmt.Errorf("weedtest: the master did not exit after kill")
+}
+
 // start launches one server of this start; it is stopped when t ends.
 func (c *Cluster) start(t testing.TB, weed, role string, args ...string) *proc {
 	t.Helper()

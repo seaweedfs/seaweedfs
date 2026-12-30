@@ -83,8 +83,14 @@ type BCatalog struct {
 	// through it, so the process's own writers go through the holder.
 	bindings sync.Map
 	// liveGuard: set by RefuseLiveWritesOfOthers.
-	liveGuard bool
+	liveGuard   bool
+	recordLeave func() bool // set by AskBeforeRecordWrite; nil: always
 }
+
+// AskBeforeRecordWrite makes every store opened here from now on ask leave
+// before each sending of a record write, also before the same write is sent
+// again. After a no nothing is sent (layout.ErrNotSent).
+func (c *BCatalog) AskBeforeRecordWrite(leave func() bool) { c.recordLeave = leave }
 
 // RefuseLiveWritesOfOthers marks this catalog as one of a process that is
 // never a volume's holder (the CLI, the master): every store it opens
@@ -151,6 +157,7 @@ func (c *BCatalog) Store(v VolumeRef) (*LayoutStore, error) {
 	s.headWrites = counts.(*headWriteCounters)
 	s.chunkGuard = c.chunkGuard
 	s.liveGuard = c.liveGuard
+	s.recordLeave = c.recordLeave
 	dir := v.Dir()
 	s.bind = func() *layout.Binding {
 		if b, ok := c.bindings.Load(dir); ok {

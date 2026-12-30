@@ -547,6 +547,9 @@ func validateVectorPolicy(raw string) error {
 			return fmt.Errorf("invalid policy document: an Allow statement's Condition must not be null")
 		}
 	}
+	if err := s3tables.CheckPolicyElements(raw); err != nil {
+		return fmt.Errorf("invalid policy document: %w", err)
+	}
 	for _, stmt := range typed.Statement {
 		if stmt.SplitCondition() {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")

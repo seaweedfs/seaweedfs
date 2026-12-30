@@ -499,6 +499,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
 	wfs.metaCache.SetUncacheFn(wfs.inodeToPath.UncacheChildren)
 	wfs.metaCache.SetRemovedDirFn(wfs.noteRemovedDir)
+	wfs.metaCache.SetDirLeftFn(wfs.leftPath)
 	wfs.inodeToPath.onDirectoryFound = wfs.foundDirAgain
 	grace.OnInterrupt(func() {
 		// grace calls os.Exit(0) after all hooks, so WaitForAsyncFlush
@@ -1284,15 +1285,8 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 					// it, so read it from there rather than reporting a file
 					// that plainly exists as missing.
 					if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
-						// Async upload workers append chunks under this lock;
-						// hold it for reading so FromPbEntry does not walk the
-						// chunk slice mid-reallocation.
 						fh.entryLock.RLock()
-						pbEntry := fh.GetEntry().GetEntry()
-						var localEntry *filer.Entry
-						if pbEntry != nil {
-							localEntry = filer.FromPbEntry(dir, pbEntry)
-						}
+						localEntry := fh.GetEntry().filerEntry(dir)
 						fh.entryLock.RUnlock()
 						if localEntry != nil {
 							glog.V(4).Infof("lookupEntry found deferred entry on its open handle %s", fullpath)

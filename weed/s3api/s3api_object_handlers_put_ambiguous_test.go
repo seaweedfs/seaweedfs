@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -270,6 +271,8 @@ type ambiguousPutFiler struct {
 	stores       int
 	conds        []*filer_pb.WriteCondition
 	updateConds  []*filer_pb.WriteCondition
+	// listsShuffled lists a directory in no order, as Elasticsearch does.
+	listsShuffled bool
 }
 
 func (f *ambiguousPutFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -545,6 +548,10 @@ func txnConditionHolds(cond *filer_pb.WriteCondition, current *filer_pb.Entry) b
 			ok = current != nil && etagCandidateMatch(clause.Etags, etag)
 		case filer_pb.WriteCondition_IF_ETAG_NOT_MATCH:
 			ok = current == nil || !etagCandidateMatch(clause.Etags, etag)
+		case filer_pb.WriteCondition_IF_UNMODIFIED_SINCE:
+			ok = current.GetAttributes().GetMtime() <= clause.UnixTime
+		case filer_pb.WriteCondition_IF_MODIFIED_SINCE:
+			ok = current == nil || current.GetAttributes().GetMtime() > clause.UnixTime
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
 			ok = putConditionSatisfied(&filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}, current)
 		}
@@ -682,9 +689,18 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for fullPath, entry := range f.entries {
+	sent := uint32(0)
+	paths := slices.Sorted(maps.Keys(f.entries))
+	if f.listsShuffled {
+		rand.Shuffle(len(paths), func(i, j int) { paths[i], paths[j] = paths[j], paths[i] })
+	}
+	for _, fullPath := range paths {
+		entry := f.entries[fullPath]
 		if path.Dir(fullPath) != req.Directory {
 			continue
+		}
+		if req.Limit > 0 && sent == req.Limit {
+			return nil
 		}
 		if req.Prefix != "" && !strings.HasPrefix(entry.Name, req.Prefix) {
 			continue
@@ -696,6 +712,7 @@ func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}); err != nil {
 			return err
 		}
+		sent++
 	}
 	return nil
 }
