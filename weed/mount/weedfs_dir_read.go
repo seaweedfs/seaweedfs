@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -218,8 +219,6 @@ func (wfs *WFS) ReadDirPlus(cancel <-chan struct{}, input *fuse.ReadIn, out *fus
 }
 
 func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, isPlusMode bool) (code fuse.Status) {
-	listingCtx := filer_pb.WithChunksOmitted(ctx)
-
 	// A rename here moves what is in the directory on the filer before the mount
 	// has the new path. Listed at the old one in between, the directory would
 	// end early, and nothing would tell.
@@ -235,6 +234,24 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	dh := wfs.GetDirectoryHandle(DirectoryHandleId(input.Fh))
 	dh.Lock()
 	defer dh.Unlock()
+
+	// So does a rename by another client, and its event comes a moment later.
+	var at util.FullPath
+	for {
+		if code = wfs.readDirectory(ctx, input, out, dh, at, isPlusMode); code != nameLost {
+			return code
+		}
+		if at, code = wfs.awaitDirPath(ctx, input.NodeId); code != fuse.OK {
+			return code
+		}
+	}
+}
+
+// readDirectory is doReadDirectory with the locks held, of the directory that the
+// filer has at that path if one is given, and else at its path here. The status is
+// nameLost, with nothing in the reply, if the filer does not have it there.
+func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, at util.FullPath, isPlusMode bool) (code fuse.Status) {
+	listingCtx := filer_pb.WithChunksOmitted(ctx)
 
 	if input.Offset == 0 {
 		dh.reset()
@@ -255,12 +272,17 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		return wfs.pathlessDirStatus(input.NodeId, code)
 	}
 	wfs.inodeToPath.TouchDirectory(dirPath)
+	if at == "" {
+		at = dirPath
+	}
 
 	inDir := string(dirPath.Child(""))
 	var dirEntry fuse.DirEntry
 	// Only a reference makes a child worth entering in the inode table: without
-	// one nothing ever arrives to take the entry back out again.
-	takesLookupRef := isPlusMode && out.TakesLookupRef()
+	// one nothing ever arrives to take the entry back out again. While the table
+	// has the directory at its old path, the kernel gets no more than the names.
+	namesOnly := at != dirPath && out.TakesLookupRef()
+	takesLookupRef := isPlusMode && out.TakesLookupRef() && !namesOnly
 	// The kernel never gets the entry a reply has no room for, so it never
 	// forgets it. The reference goes back after the walk, which holds the lock
 	// of the metadata cache: a directory's last one waits for the cache's queue.
@@ -305,6 +327,13 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 		wfs.listedNames.record(input.NodeId, sentOffset, sentNames)
 	}()
+	startsWithDots := input.Offset < directoryStreamBaseOffset
+	defer func() {
+		// What the reply has goes out, and the next request asks for the rest.
+		if code == nameLost && (startsWithDots || len(sentNames) > 0) {
+			code = fuse.OK
+		}
+	}()
 
 	// index is the position in entryStream, used to calculate the offset for next readdir
 	processEachEntryFn := func(entry *filer.Entry, index int64) bool {
@@ -345,14 +374,16 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				}
 				return false
 			}
-			if fh, found := wfs.fhMap.FindFileHandle(inode); found {
-				glog.V(4).Infof("readdir opened file %s", childPath)
-				entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
-			}
-			wfs.outputFilerEntry(entryOut, inode, entry)
-			replied = append(replied, inode)
-			if entry.IsDirectory() {
-				wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
+			if !namesOnly {
+				if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+					glog.V(4).Infof("readdir opened file %s", childPath)
+					entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
+				}
+				wfs.outputFilerEntry(entryOut, inode, entry)
+				replied = append(replied, inode)
+				if entry.IsDirectory() {
+					wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
+				}
 			}
 		}
 		if len(sentNames) == 0 {
@@ -398,8 +429,8 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 	}
 
-	if wfs.inodeToPath.ShouldReadDirectoryDirect(dirPath) {
-		return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+	if at != dirPath || wfs.inodeToPath.ShouldReadDirectoryDirect(dirPath) {
+		return wfs.readDirectoryDirect(ctx, input, out, dh, at, processEachEntryFn)
 	}
 
 	// Read from cache first, then load next batch if needed
@@ -411,7 +442,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 
 			if err := wfs.ensureDirectoryVisited(ctx, dirPath); err != nil {
 				var tooLarge *meta_cache.DirectoryTooLargeError
-				if errors.As(err, &tooLarge) {
+				if errors.As(err, &tooLarge) || errors.Is(err, meta_cache.ErrDirectoryLeft) {
 					return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
 				}
 				var refused *meta_cache.LocalStoreError
@@ -480,7 +511,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		// Cache exhausted, load next batch
 		if err := wfs.ensureDirectoryVisited(ctx, dirPath); err != nil {
 			var tooLarge *meta_cache.DirectoryTooLargeError
-			if errors.As(err, &tooLarge) {
+			if errors.As(err, &tooLarge) || errors.Is(err, meta_cache.ErrDirectoryLeft) {
 				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
 			}
 			var refused *meta_cache.LocalStoreError
@@ -547,6 +578,68 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	}
 
 	return fuse.OK
+}
+
+// leftPath is dirLeft for the directory this mount has at path.
+func (wfs *WFS) leftPath(ctx context.Context, path util.FullPath) bool {
+	inode, _ := wfs.inodeToPath.GetInode(path)
+	return wfs.dirLeft(ctx, inode, path)
+}
+
+// dirLeft reports whether the filer no longer has the directory inode at path. An
+// answer that does not tell is a no.
+func (wfs *WFS) dirLeft(ctx context.Context, inode uint64, path util.FullPath) bool {
+	there, err := wfs.dirAt(ctx, inode, path)
+	return err == nil && !there
+}
+
+// dirAt reports whether the filer has the directory inode at path.
+func (wfs *WFS) dirAt(ctx context.Context, inode uint64, path util.FullPath) (there bool, err error) {
+	if string(path) == wfs.option.FilerMountRootPath {
+		return true, nil
+	}
+	entry, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !wfs.inodeToPath.IsOtherDirectory(inode, entry.GetAttributes().GetInode()), nil
+}
+
+// awaitDirPath returns where the filer has the directory inode, which it no longer
+// has at its path here: another client renamed it, and the event may be still to
+// come. The cache tells the new path first. The inode table has it once the kernel
+// was told of every change before, and for one in this directory, it waits until the
+// listing is answered.
+func (wfs *WFS) awaitDirPath(ctx context.Context, inode uint64) (path util.FullPath, code fuse.Status) {
+	for start, pause := time.Now(), 5*time.Millisecond; ; pause *= 2 {
+		if path, code = wfs.inodeToPath.GetPath(inode); code != fuse.OK {
+			return "", wfs.pathlessDirStatus(inode, code)
+		}
+		if to, found := wfs.metaCache.RenamedDir(wfs.inodeToPath.DirectoryNumber(inode)); found {
+			path = to
+		}
+		// It has left once: without an answer, it is not taken to be there.
+		if there, _ := wfs.dirAt(ctx, inode, path); there {
+			return path, fuse.OK
+		}
+		if wfs.removedDirAt(inode, path) != nil {
+			return "", fuse.ENOENT // the end, as of any removed directory
+		}
+		if ctx.Err() != nil {
+			return "", fuse.EINTR // also when the lookup outlasted the wait
+		}
+		if time.Since(start) > lostNameWait {
+			return "", fuse.Status(syscall.ESTALE)
+		}
+		select {
+		case <-ctx.Done():
+			return "", fuse.EINTR
+		case <-time.After(pause):
+		}
+	}
 }
 
 // dirReadStatus maps a failed directory read to a FUSE status.
@@ -618,7 +711,10 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 			if err != nil {
 				return dirReadStatus(ctx, err, "list filer directory: %v", err)
 			}
-			dh.entryStream = append(dh.entryStream, wfs.withLocalOnly(listingCtx, dirPath, entries, "", listed < int(skipCount))...)
+			if listed.MayHaveLeft() && wfs.dirLeft(ctx, input.NodeId, dirPath) {
+				return nameLost
+			}
+			dh.entryStream = append(dh.entryStream, wfs.withLocalOnly(listingCtx, dirPath, entries, "", listed.Count < int(skipCount))...)
 			if dh.snapshotTsNs == 0 {
 				dh.snapshotTsNs = snapshotTs
 			}
@@ -657,12 +753,15 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 		if err != nil {
 			return dirReadStatus(ctx, err, "list filer directory: %v", err)
 		}
+		if listed.MayHaveLeft() && wfs.dirLeft(ctx, input.NodeId, dirPath) {
+			return nameLost
+		}
 		if dh.snapshotTsNs == 0 {
 			dh.snapshotTsNs = snapshotTs
 		}
 		// Only a short page from the filer ends the directory: the hidden
 		// system entries the loader leaves out shorten a full one.
-		lastPage := listed < int(batchSize)
+		lastPage := listed.Count < int(batchSize)
 		entries = wfs.withLocalOnly(listingCtx, dirPath, entries, lastEntryName, lastPage)
 
 		// The whole page goes on the handle, and the next requests take what
@@ -734,7 +833,7 @@ func (wfs *WFS) withLocalOnly(ctx context.Context, dirPath util.FullPath, page [
 // loadDirectoryEntriesDirect lists up to limit entries from the filer. listed
 // counts every entry the filer sent, the hidden system entries left out of
 // entries included, so a caller can tell a full page from the last one.
-func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient, uidGidMapper *meta_cache.UidGidMapper, dirPath util.FullPath, startFileName string, includeStart bool, limit uint32, snapshotTsNs int64, includeSystemEntries bool) (entries []*filer.Entry, listed int, actualSnapshotTsNs int64, err error) {
+func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient, uidGidMapper *meta_cache.UidGidMapper, dirPath util.FullPath, startFileName string, includeStart bool, limit uint32, snapshotTsNs int64, includeSystemEntries bool) (entries []*filer.Entry, listed meta_cache.Listed, actualSnapshotTsNs int64, err error) {
 	// limit can be a client-supplied resume offset rather than a batch size, so
 	// preallocating for it would size the slice from where the caller happened to
 	// seek. Reserve a batch and let append find the rest.
@@ -745,10 +844,10 @@ func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient
 	entries = make([]*filer.Entry, 0, prealloc)
 	err = client.WithFilerClient(false, func(sc filer_pb.SeaweedFilerClient) error {
 		// reset in case a failover retry re-runs a partly streamed page
-		entries, listed = entries[:0], 0
+		entries, listed = entries[:0], meta_cache.Listed{}
 		var innerErr error
 		actualSnapshotTsNs, innerErr = filer_pb.DoSeaweedListWithSnapshot(ctx, sc, dirPath, "", func(entry *filer_pb.Entry, isLast bool) error {
-			listed++
+			listed.Note(entry)
 			if !includeSystemEntries && meta_cache.IsHiddenSystemEntry(string(dirPath), entry.Name) {
 				return nil
 			}
@@ -761,7 +860,7 @@ func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient
 		return innerErr
 	})
 	if err != nil {
-		return nil, 0, actualSnapshotTsNs, err
+		return nil, listed, actualSnapshotTsNs, err
 	}
 	return entries, listed, actualSnapshotTsNs, nil
 }
