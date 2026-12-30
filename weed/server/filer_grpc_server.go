@@ -449,9 +449,6 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if req.Fsync {
 		ctx = filer.WithSyncWrite(ctx)
 	}
-	if len(req.Entry.HardLinkId) > 0 && !fs.ringPeerKeepsOwnStore() {
-		ctx = filer.WithEveryLinkStored(ctx)
-	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
 	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
 		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId, req.Entry.HardLinkCounter == 1); linkErr != nil {
@@ -465,6 +462,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		// has, so of those sent none is folded and none is garbage. A caller
 		// that demands something of the entry it sends has that one stored.
 		ctx = filer.WithAddedLink(ctx, req.LinkMustExist)
+		if req.LinkMustExist && !req.IsMoved {
+			ctx = filer.WithLinkCountRead(ctx, req.Entry.HardLinkCounter) // LinkEntry on this filer
+		}
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
 	}

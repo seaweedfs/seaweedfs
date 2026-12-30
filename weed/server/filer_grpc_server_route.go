@@ -206,21 +206,6 @@ func (fs *FilerServer) ringPeerSharesStore() bool {
 	return false
 }
 
-// ringPeerKeepsOwnStore reports whether another member of the lock ring is not
-// known to run on this filer's store.
-func (fs *FilerServer) ringPeerKeepsOwnStore() bool {
-	if fs.filer.Dlm == nil {
-		return false
-	}
-	ma := fs.filer.MetaAggregator
-	for _, member := range fs.filer.Dlm.LockRing.Ring.GetServers() {
-		if !member.Equals(fs.option.Host) && (ma == nil || !ma.SharesStore(member)) {
-			return true
-		}
-	}
-	return false
-}
-
 // renameRoutePath returns the path whose write owner applies a rename: its
 // source or, byTarget, its target.
 //

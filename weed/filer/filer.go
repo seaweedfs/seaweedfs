@@ -882,10 +882,6 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		if !isFromOtherCluster {
 			entry.countTtlFromWrite(oldEntry)
 		}
-		if entry.HardLinkCounter > oldEntry.HardLinkCounter && bytes.Equal(entry.HardLinkId, oldEntry.HardLinkId) && ctx.Value(everyLinkStoredKey{}) != nil {
-			// an update or a new name adds a link, a create over the name has an old count
-			entry.HardLinkCounter = oldEntry.HardLinkCounter
-		}
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
@@ -1273,7 +1269,9 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 			entry.Remote = proto.Clone(entry.Remote).(*filer_pb.RemoteEntry)
 			entry.Remote.LastLocalSyncTsNs = 0
 		}
-		ctx = withLinkCountRead(ctx, oldEntry, entry)
+		if len(entry.HardLinkId) > 0 && bytes.Equal(entry.HardLinkId, oldEntry.HardLinkId) {
+			ctx = WithLinkCountRead(ctx, oldEntry.HardLinkCounter)
+		}
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
