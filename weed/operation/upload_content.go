@@ -165,6 +165,8 @@ type uploadStatusError struct {
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	replicaBehind       time.Duration // how long the response said the server is behind on writes
 	fileIdTaken         bool          // the response said another needle has the file id
+	overSizeLimit       bool          // the response said the data is over the server's size limit, and it is
+	bodyInterrupted     bool          // the response said the request body could not be read whole
 	err                 error
 }
 
@@ -204,21 +206,31 @@ func IsUploadBackpressure(err error) bool {
 	return IsUploadOverloaded(err) || isBodyDeadlineCut(err)
 }
 
-// IsUploadRejected reports whether the volume server or filer proxy refused
-// the upload with a 4xx status that repeating the same chunk cannot clear,
-// such as a chunk larger than the configured file size limit. Request
-// timeouts, upload-limit responses, expired credentials and unproven conflicts
-// are excluded because a later attempt or a fresh assignment may succeed.
+// IsUploadRejected reports whether the volume server refused the upload for its
+// size, which repeating the same chunk cannot clear. Other answers, a 4xx
+// included, can come from a bad connection or a passing state of the server.
 func IsUploadRejected(err error) bool {
 	var se *uploadStatusError
-	if !errors.As(err, &se) {
-		return false
+	return errors.As(err, &se) && (se.StatusCode == http.StatusRequestEntityTooLarge || se.overSizeLimit)
+}
+
+// IsUploadBodyInterrupted reports whether the volume server answered that it
+// could not read the request body whole, as after a stalled or cut connection.
+func IsUploadBodyInterrupted(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.bodyInterrupted
+}
+
+// readBadRequest reads a 400 answer to an upload of size bytes. A Rust volume
+// server also reports a body it could not read as one over its size limit, so
+// that answer counts only for a body that is.
+func readBadRequest(answer string, size int) (overSizeLimit, bodyInterrupted bool) {
+	var limit int64
+	if n, _ := fmt.Sscanf(answer, "file over the limited %d bytes", &limit); n == 1 {
+		overSizeLimit = int64(size) > limit
+		return overSizeLimit, !overSizeLimit
 	}
-	switch se.StatusCode {
-	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
-		return false
-	}
-	return se.StatusCode >= http.StatusBadRequest && se.StatusCode < http.StatusInternalServerError
+	return false, strings.HasPrefix(answer, "read body:") || util.IsTransientErrorMessage(answer)
 }
 
 // IsUploadOverloaded reports whether a volume server refused the upload for
@@ -1252,7 +1264,11 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, fileIdTaken: saysFileIdTaken(ret.Error), err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		var overSizeLimit, bodyInterrupted bool
+		if resp.StatusCode == http.StatusBadRequest {
+			overSizeLimit, bodyInterrupted = readBadRequest(ret.Error, len(data))
+		}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, fileIdTaken: saysFileIdTaken(ret.Error), overSizeLimit: overSizeLimit, bodyInterrupted: bodyInterrupted, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})

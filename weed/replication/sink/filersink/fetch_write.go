@@ -694,9 +694,12 @@ func isRetryableNetworkError(err error) bool {
 // transport interruption worth backing off on. An HTTP failure status the target
 // answered with (4xx or 5xx) and a complete but malformed reply are not network
 // failures, whatever words their formatted errors (which carry the target URL)
-// might match. An interrupted success reply is still a transport failure, so it
-// stays retryable.
+// might match. An interrupted success reply is still a transport failure, and so
+// is an answer that the request body could not be read, so they stay retryable.
 func isRetryableUploadError(err error) bool {
+	if operation.IsUploadBodyInterrupted(err) {
+		return true
+	}
 	if operation.IsUploadAnsweredFailure(err) {
 		return false
 	}

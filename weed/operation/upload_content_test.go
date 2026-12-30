@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	crand "crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1194,30 +1195,59 @@ func TestIsUploadOverloaded(t *testing.T) {
 	}
 }
 
-func TestIsUploadRejected(t *testing.T) {
+func TestUploadRefusals(t *testing.T) {
+	const size = 1000
 	testCases := []struct {
-		name string
-		err  error
-		want bool
+		name        string
+		status      int
+		answer      string
+		rejected    bool
+		interrupted bool
 	}{
-		{name: "400 file size limit", err: &uploadStatusError{StatusCode: http.StatusBadRequest, err: errors.New("file over the limited 1048576 bytes")}, want: true},
-		{name: "413 too large", err: &uploadStatusError{StatusCode: http.StatusRequestEntityTooLarge, err: errors.New("too large")}, want: true},
-		{name: "wrapped 403", err: fmt.Errorf("upload data: %w", &uploadStatusError{StatusCode: http.StatusForbidden, err: errors.New("denied")}), want: true},
-		{name: "401 expired credential", err: &uploadStatusError{StatusCode: http.StatusUnauthorized, err: errors.New("wrong jwt")}, want: false},
-		{name: "408 timeout", err: &uploadStatusError{StatusCode: http.StatusRequestTimeout, err: errors.New("timeout")}, want: false},
-		{name: "409 unproven conflict", err: &uploadStatusError{StatusCode: http.StatusConflict, err: errors.New("conflict")}, want: false},
-		{name: "429 upload limit", err: &uploadStatusError{StatusCode: http.StatusTooManyRequests, err: errors.New("upload limit")}, want: false},
-		{name: "500 server error", err: &uploadStatusError{StatusCode: http.StatusInternalServerError, err: errors.New("fault")}, want: false},
-		{name: "transport failure", err: &uploadStatusError{StatusCode: 0, err: errors.New("dial tcp: refused")}, want: false},
-		{name: "plain 400 text", err: errors.New("400 bad request"), want: false},
-		{name: "nil", err: nil, want: false},
+		{"over the size limit", 400, "file over the limited 999 bytes", true, false},
+		{"413", 413, "too large", true, false},
+		{"Go idle timeout", 400, "read tcp 127.0.0.1:8080->127.0.0.1:48518: i/o timeout", false, true},
+		{"Go cut connection", 400, "multipart: NextPart: unexpected EOF", false, true},
+		{"Rust body error", 400, "read body: error reading a body from connection", false, true},
+		{"Rust body error with a size limit", 400, "file over the limited 1000 bytes", false, true},
+		{"checksum mismatch", 400, "Content-MD5 did not match md5 of file data", false, false},
+		{"401", 401, "wrong jwt", false, false},
+		{"403", 403, "denied", false, false},
+		{"404", 404, "not found", false, false},
+		{"408", 408, "timeout", false, false},
+		{"409", 409, "read only", false, false},
+		{"429", 429, "upload limit", false, false},
+		{"500", 500, "write to replica: i/o timeout", false, false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := IsUploadRejected(tc.err); got != tc.want {
-				t.Fatalf("IsUploadRejected(%v) = %v, want %v", tc.err, got, tc.want)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string]string{"error": tc.answer})
+			}))
+			defer server.Close()
+			_, err := NewUploaderWithHttpClient(server.Client()).UploadData(context.Background(), make([]byte, size), &UploadOption{
+				UploadUrl:         server.URL + "/unavailable/3,01637037d6",
+				IsInputCompressed: true,
+				MaxAttempts:       1,
+			})
+			if err == nil {
+				t.Fatal("the upload succeeded")
+			}
+			err = fmt.Errorf("upload data: %w", err)
+			if got := IsUploadRejected(err); got != tc.rejected {
+				t.Errorf("IsUploadRejected(%v) = %v, want %v", err, got, tc.rejected)
+			}
+			if got := IsUploadBodyInterrupted(err); got != tc.interrupted {
+				t.Errorf("IsUploadBodyInterrupted(%v) = %v, want %v", err, got, tc.interrupted)
 			}
 		})
+	}
+	for _, err := range []error{nil, errors.New("400 file over the limited 1 bytes")} {
+		if IsUploadRejected(err) || IsUploadBodyInterrupted(err) {
+			t.Errorf("%v is no answer of a volume server", err)
+		}
 	}
 }
 

@@ -2759,7 +2759,7 @@ func TestFetchAndWriteStopsOnPermanentUploadRejection(t *testing.T) {
 		uploadHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprint(w, `{"error":"file over the limited 1048576 bytes"}`)
+		fmt.Fprint(w, `{"error":"file over the limited 10 bytes"}`)
 	}))
 	defer targetVolume.Close()
 

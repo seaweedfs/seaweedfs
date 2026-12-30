@@ -38,17 +38,22 @@ func TestFetchAndWriteReturnsLastingErrors(t *testing.T) {
 		name              string
 		readStatus        int
 		writeStatus       int
+		answer            string
 		grace             time.Duration
 		disableErrorRetry bool
 		returns           bool
 	}{
-		{"upload refused by Go", http.StatusOK, http.StatusBadRequest, time.Hour, true, true},
-		{"upload refused by Rust", http.StatusOK, http.StatusRequestEntityTooLarge, time.Hour, true, true},
-		{"upload refused, caller replays", http.StatusOK, http.StatusBadRequest, 0, false, false},
-		{"upload refused for lack of memory", http.StatusOK, http.StatusServiceUnavailable, 0, true, false},
-		{"source fails past the grace", http.StatusInternalServerError, 0, 0, true, true},
-		{"source fails within the grace", http.StatusInternalServerError, 0, time.Hour, true, false},
-		{"source fails, caller replays", http.StatusInternalServerError, 0, 0, false, false},
+		{"upload refused by Go", http.StatusOK, http.StatusBadRequest, "file over the limited 1 bytes", time.Hour, true, true},
+		{"upload refused by Rust", http.StatusOK, http.StatusRequestEntityTooLarge, "too large", time.Hour, true, true},
+		{"upload refused, caller replays", http.StatusOK, http.StatusBadRequest, "file over the limited 1 bytes", 0, false, false},
+		{"upload refused for lack of memory", http.StatusOK, http.StatusServiceUnavailable, "upload limit", 0, true, false},
+		{"upload body stalled, Go", http.StatusOK, http.StatusBadRequest, "read tcp 127.0.0.1:8080->127.0.0.1:48518: i/o timeout", 0, true, false},
+		{"upload body stalled, Rust", http.StatusOK, http.StatusBadRequest, "file over the limited 268435456 bytes", 0, true, false},
+		{"upload damaged within the grace", http.StatusOK, http.StatusBadRequest, "Content-MD5 did not match", time.Hour, true, false},
+		{"upload damaged past the grace", http.StatusOK, http.StatusBadRequest, "Content-MD5 did not match", 0, true, true},
+		{"source fails past the grace", http.StatusInternalServerError, 0, "", 0, true, true},
+		{"source fails within the grace", http.StatusInternalServerError, 0, "", time.Hour, true, false},
+		{"source fails, caller replays", http.StatusInternalServerError, 0, "", 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sourceRecoveryGrace = tc.grace
@@ -70,7 +75,7 @@ func TestFetchAndWriteReturnsLastingErrors(t *testing.T) {
 					}
 					failures.Add(1)
 					w.WriteHeader(tc.writeStatus)
-					w.Write([]byte(`{"error":"file over the limited 1 bytes"}`))
+					fmt.Fprintf(w, `{"error":%q}`, tc.answer)
 				}
 			}))
 			defer volume.Close()
