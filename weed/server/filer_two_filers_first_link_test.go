@@ -30,10 +30,14 @@ func (r *linkedRound) linkFrom(addr pb.ServerAddress, dir, src, dst string) erro
 }
 
 // checkNamesKeepData deletes the names that are left of paths one by one, and
-// fails when the chunk of a file goes while a name still has it.
+// fails when the chunk of a file goes while a name still has it. The file at
+// the first path has its chunk.
 func (r *linkedRound) checkNamesKeepData(paths ...util.FullPath) {
 	r.h.t.Helper()
 	ctx := context.Background()
+	if entry, err := r.h.shared.FindEntry(ctx, paths[0]); err != nil || len(entry.GetChunks()) != 1 {
+		r.h.t.Fatalf("%s has no chunk: %v, %v", paths[0], entry, err)
+	}
 	var deleted []string
 	queued := func() {
 		for _, fs := range []*FilerServer{r.h.fsA, r.h.fsB} {
@@ -100,6 +104,7 @@ func TestFirstLinkOfAFileThatAnotherFilerRenames(t *testing.T) {
 			linkDir, written := dir, to
 			if tc.inFolder {
 				linkDir = dir + "/d"
+				f = (&linkedRound{h: h, dir: linkDir}).nameOwnedBy("f", h.addrA)
 				from, to = util.FullPath(linkDir), util.NewFullPath(dir, "e")
 				written = to.Child(f)
 			}
