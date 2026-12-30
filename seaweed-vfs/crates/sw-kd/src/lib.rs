@@ -399,25 +399,23 @@ impl State {
             let entry = self.lookup_inode(path, ino).await?;
             let mut moved = None;
             for (file, names, was_named) in others {
-                let mut other = None;
+                let mut named = false;
                 for name in &names {
-                    other = self.lookup_inode(name, ino).await?;
-                    if other.is_some() {
-                        break;
+                    // Another client can have put a copy at one of the names.
+                    let Some(other) = self.lookup_inode(name, ino).await? else {
+                        continue;
+                    };
+                    named = true;
+                    let linked = !other.hard_link_id.is_empty();
+                    if match &entry {
+                        Some(e) => linked && e.hard_link_id == other.hard_link_id,
+                        None => linked || was_named,
+                    } {
+                        return Ok(vec![file]);
                     }
                 }
-                let same = match (&entry, &other) {
-                    (Some(e), Some(o)) => {
-                        !e.hard_link_id.is_empty() && e.hard_link_id == o.hard_link_id
-                    }
-                    (None, Some(o)) => was_named || !o.hard_link_id.is_empty(),
-                    (_, None) => {
-                        moved = moved.or(Some(file));
-                        false
-                    }
-                };
-                if same {
-                    return Ok(vec![file]);
+                if !named {
+                    moved = moved.or(Some(file));
                 }
             }
             // Its names are gone, so another client renamed the file to `path`. Or
@@ -4023,6 +4021,15 @@ mod setattr_tests {
         filer.put("/copy", Some(linked("copy", "other id")));
         assert_eq!(ask(&mut st, OP_WRITE, "/copy", b"C").await.error, 0);
         assert_eq!(names(&st).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_hard_link_shares_writes_also_if_a_copy_took_another_name() {
+        let (filer, mut st) = written_to_a().await;
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        filer.put("/a", Some(linked("a", "other id")));
+        assert_eq!(ask(&mut st, OP_WRITE, "/c", b"C").await.error, 0);
+        assert_eq!(names(&st), [["/a", "/b", "/c"]]);
     }
 
     #[tokio::test]
