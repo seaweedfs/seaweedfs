@@ -2945,7 +2945,10 @@ fn stream_response(
         io_unavailable: info.io_unavailable,
         io_errors: info.io_errors,
         pending: None,
-        disk: info.disk,
+        disk: match info.disk {
+            Some(disk) if !state.has_slow_read => Some(disk.of_locked_reads()),
+            disk => disk,
+        },
         buf: bytes::BytesMut::new(),
         state: tracking_state,
         tracked_bytes,
@@ -14901,6 +14904,39 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert!(wrote, "the writer must get the lease once the stream ends");
+    }
+
+    /// With -hasSlowRead=false the requests that wait for a stream to end can have
+    /// all places of the disk, so the stream must not need one of them.
+    #[tokio::test(start_paused = true)]
+    async fn test_streaming_body_ends_while_writers_have_all_places_of_the_disk() {
+        use futures::StreamExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        assert!(!state.has_slow_read);
+        let data = multi_chunk_data();
+        let path = put_test_needle(&state, 0x6e7a_0801, &data);
+        let (_, volume) = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap();
+        let disk = volume.disk().unwrap();
+
+        let mut stream = open_read(&state, &path).await.into_data_stream();
+        let mut got = stream.next().await.unwrap().unwrap().to_vec();
+        let writers = disk.hang_for_test();
+        while let Some(chunk) = stream.next().await {
+            got.extend(chunk.unwrap());
+        }
+        assert!(got == data);
+
+        drop(writers);
+        let mut stream = open_read(&state, &path).await.into_data_stream();
+        let _streams = disk.of_locked_reads().hang_for_test();
+        let refused = stream.next().await.unwrap().unwrap_err();
+        assert!(refused.to_string().contains("try again"), "{refused}");
     }
 
     /// With -hasSlowRead a writer gets the data-file lease between chunks; if

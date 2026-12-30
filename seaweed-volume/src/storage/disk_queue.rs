@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -41,10 +41,10 @@ pub(crate) fn peer_error(message: String) -> io::Error {
     io::Error::other(message)
 }
 
-/// How many threads the blocking pool needs so that full queues of `disks` leave
+/// How many threads the blocking pool needs so that this many full queues leave
 /// some to everything else.
-pub fn blocking_threads(disks: usize) -> usize {
-    MAX_DISK_REQUESTS * (disks + 1)
+pub fn blocking_threads(queues: usize) -> usize {
+    MAX_DISK_REQUESTS * (queues + 1)
 }
 
 #[derive(Debug)]
@@ -56,6 +56,7 @@ pub struct DiskQueue {
     /// before `created`, and 0 once one of them is free.
     full_since: AtomicU64,
     warned: AtomicU64, // the full_since that the log has
+    of_locked_reads: OnceLock<Arc<DiskQueue>>,
 }
 
 /// The place of one request, for as long as it uses the disk.
@@ -88,16 +89,26 @@ impl DiskQueue {
             .collect();
         let mut queues = QUEUES.write().unwrap();
         let known = queues.values().find(|q| q.dir == clean).cloned();
-        let queue = known.unwrap_or_else(|| {
-            Arc::new(DiskQueue {
-                dir: clean,
-                places: Arc::new(Semaphore::new(MAX_DISK_REQUESTS)),
-                created: Instant::now(),
-                full_since: AtomicU64::new(0),
-                warned: AtomicU64::new(0),
-            })
-        });
+        let queue = known.unwrap_or_else(|| Arc::new(DiskQueue::new(clean)));
         queues.entry(dir.to_string()).or_insert(queue).clone()
+    }
+
+    fn new(dir: PathBuf) -> DiskQueue {
+        DiskQueue {
+            dir,
+            places: Arc::new(Semaphore::new(MAX_DISK_REQUESTS)),
+            created: Instant::now(),
+            full_since: AtomicU64::new(0),
+            warned: AtomicU64::new(0),
+            of_locked_reads: OnceLock::new(),
+        }
+    }
+
+    /// The queue for reads by a stream that has the volume locked (-hasSlowRead=false).
+    /// The requests that wait for that lock can have all places of the other one.
+    pub(crate) fn of_locked_reads(&self) -> Arc<DiskQueue> {
+        let queue = || Arc::new(DiskQueue::new(self.dir.clone()));
+        self.of_locked_reads.get_or_init(queue).clone()
     }
 
     fn place(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> Place {

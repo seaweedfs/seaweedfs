@@ -108,8 +108,10 @@ fn main() {
 
     // Build the tokio runtime and run the async entry point
     let disks = config.folders.len() + usize::from(!config.idx_folder.is_empty());
+    let queues = disks * (1 + usize::from(!config.has_slow_read));
+    let threads = seaweed_volume::storage::disk_queue::blocking_threads(queues);
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .max_blocking_threads(seaweed_volume::storage::disk_queue::blocking_threads(disks))
+        .max_blocking_threads(threads)
         .enable_all()
         .build()
         .expect("Failed to build tokio runtime");
