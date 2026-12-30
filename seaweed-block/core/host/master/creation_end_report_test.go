@@ -10,14 +10,21 @@ import (
 // notReadyYet is a new volume's primary before its first ready report.
 var notReadyYet = rf3Slot{incarnation: "r1-b", reachable: true, eligible: true}
 
+const creationEndGrace = 10 * time.Second
+
+// graceClockAhead puts the clock of the primary's boot grace d ahead.
+func graceClockAhead(h *Host, d time.Duration) {
+	h.ctrl.SetNowForTest(func() time.Time { return time.Now().Add(d) })
+}
+
 // newVolumePastItsGrace is a volume whose stores are all attested and whose
 // primary r1 now answers ready, while its newest report still says not ready
-// and its boot grace (200 ms) ran out during the creation.
+// and its boot grace ran out during the creation.
 func newVolumePastItsGrace(t *testing.T) (*Host, *switchProbe) {
 	t.Helper()
-	h := newBootGraceMasterCreating(t, Config{ControllerConfig: authority.TopologyControllerConfig{PrimaryBootGrace: 200 * time.Millisecond}})
+	h := newBootGraceMasterCreating(t, Config{ControllerConfig: authority.TopologyControllerConfig{PrimaryBootGrace: creationEndGrace}})
 	supportedCreatingTick(t, h, notReadyYet) // the grace of this process starts
-	time.Sleep(250 * time.Millisecond)
+	graceClockAhead(h, creationEndGrace+time.Second)
 	attestAllStores(t, h)
 	p := probeOf(t, h)
 	p.mu.Lock()
@@ -65,7 +72,7 @@ func TestTheEndOfCreationStartsThePrimarysGraceAgain(t *testing.T) {
 	}
 	expectLineStaysR1(t, h, "the primary's next report has not arrived yet")
 
-	time.Sleep(200 * time.Millisecond)
+	graceClockAhead(h, 2*(creationEndGrace+time.Second))
 	supportedCreatingTick(t, h, notReadyYet)
 	if n := fenceCallsOf(p); n == 0 {
 		t.Fatal("a primary that never reports ready was not replaced after its grace")
