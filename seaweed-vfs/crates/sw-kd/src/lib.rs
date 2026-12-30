@@ -199,6 +199,8 @@ struct WriteBuf {
     dirty: bool,
     /// Another client changed the file while this was dirty. The flush drops it.
     outdated: bool,
+    /// A RELEASE could not save it and left it to the other writers.
+    kept: bool,
     /// Set by a truncate, until the flush: where the chunks stored at the time
     /// end now, by file id. The flush leaves others alone, as another client
     /// wrote them later.
@@ -230,6 +232,7 @@ impl WriteBuf {
             base: entry.chunks.clone(),
             dirty: false,
             outdated: false,
+            kept: false,
             cuts: None,
             mtime: None,
             sealing: HashSet::new(),
@@ -1570,9 +1573,20 @@ async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply
         if flushed.error != 0 {
             reply = flushed;
         }
-        if req.op == OP_RELEASE && !keep {
-            st.bufs.lock().unwrap().remove(&file);
+        if req.op == OP_RELEASE {
+            let mut bufs = st.bufs.lock().unwrap();
+            if !keep {
+                bufs.remove(&file);
+            } else if let Some(b) = bufs.get_mut(&file) {
+                b.kept = true;
+            }
         }
+    }
+    // The other writers can have had the file of a copied bucket, which has the
+    // same inode. None are left now.
+    if req.op == OP_RELEASE && req.valid & RELEASE_KEEP == 0 && req.expected_ino > 1 {
+        let mut bufs = st.bufs.lock().unwrap();
+        bufs.retain(|file, b| file.ino != req.expected_ino || !b.kept);
     }
     (reply, Vec::new())
 }
@@ -3760,6 +3774,36 @@ mod setattr_tests {
         assert!(st.serving.try_write().is_err());
         drop(serving);
         assert!(st.serving.try_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_keeps_the_buffer_while_the_inode_has_writers() {
+        let entry = file("f", 9, &["1,a"]);
+        let (_filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        st.dir_buckets = "/buckets".to_string();
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.expected_ino) = (OP_RELEASE, 9);
+        // The last writer has the same file, or the one of a copied bucket.
+        for last in ["/buckets/a/f", "/buckets/b/f"] {
+            let left = open(&st, "/buckets/a/f", 9, &entry);
+            st.bufs.lock().unwrap().get_mut(&left).unwrap().dirty = true;
+            let full = "no space".to_string();
+            st.fatal_writes.lock().unwrap().insert(left, full);
+            req.valid = RELEASE_KEEP;
+            let (reply, _, _) = dispatch(&mut st, &req, "/buckets/a/f", "", &[]).await;
+            assert_eq!((reply.error, reply.nentries), (-libc::EIO, proto::UNSAVED));
+            assert!(st.bufs.lock().unwrap().contains_key(&left));
+
+            // An older module does not say who is left.
+            let other = open(&st, "/buckets/c/f", 9, &entry);
+            req.valid = 0;
+            let (reply, _, _) = dispatch(&mut st, &req, last, "", &[]).await;
+            assert_eq!(reply.nentries, proto::SAVED);
+            let files: Vec<FileKey> = st.bufs.lock().unwrap().keys().copied().collect();
+            assert_eq!(files, [other]);
+            st.bufs.lock().unwrap().clear();
+        }
     }
 
     /// The file is written and saved after the filer read the entry for the answer.
