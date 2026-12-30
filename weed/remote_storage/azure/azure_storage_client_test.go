@@ -605,6 +605,7 @@ func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
 		{"container with a blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "", "it has blobs already"},
 		{"container with an old version", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "versions", "it has blobs already"},
 		{"container with a deleted blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "deleted", "it has blobs already"},
+		{"container with an upload that is not complete", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "uncommittedblobs", "it has blobs already"},
 		{"container that cannot be listed", http.StatusConflict, "ContainerAlreadyExists", "", "", "list its blobs"},
 		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", noBlobs, "", "ContainerBeingDeleted"},
 		{"auth failure", http.StatusForbidden, "AuthenticationFailed", noBlobs, "", "AuthenticationFailed"},
