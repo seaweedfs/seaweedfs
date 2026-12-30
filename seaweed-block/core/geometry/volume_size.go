@@ -27,8 +27,8 @@ const MaxNewVolumeBytes uint64 = newVolumeCap
 
 // MaxLegacyFormatVolumeBytes is the largest new volume at cluster format
 // level 0. A volume created there keeps the v1.0 store format, whose map
-// checkpoint refuses a volume above 256 GiB; a larger one needs format
-// level 1 (the finalize), which creates the v1.1 format.
+// checkpoint refuses a volume with a chunk layer above 256 GiB; a larger one
+// needs format level 1 (the finalize), which creates the v1.1 format.
 const MaxLegacyFormatVolumeBytes uint64 = 256 << 30
 
 // ErrSizeRequiresFormatLevel1 refuses a new volume above

@@ -102,7 +102,7 @@ flowchart LR
   A["slot A: 0..4095"] --- B["slot B: 4096..8191"] --- W["WAL: starts 8192"] --- E["block extent"]
   A -. "root hash / lineage" .-> M["owned COW chunk LSN map sidecar"]
   B -. "both valid slots pin dependencies" .-> M
-  F["extent fsync + metadata barrier"] --> C["COW map durable"] --> P["single descriptor publisher"] --> R["reuse only above both-slot floor"]
+  F["extent fsync + metadata barrier"] -->|"above 256 GiB a store with a layout identity: only in the coverage map format, except the seed of an empty copy"| C["COW map durable"] --> P["single descriptor publisher"] --> R["reuse only above both-slot floor"]
 ```
 
 The native record is a 62-byte prefix (LSN, batch count, type/flags, LBA/length, DurableLSN, absolute logical start and 128-bit WAL nonce) plus payload and an 8-byte CRC32C/size trailer: 70 bytes overhead. Appends are physically LSN-strict within an incarnation. Reads validate the entire containing record before returning a block. Recovery uses the physical trusted prefix and the mode/BASE watermark rules, then fences dropped byte ranges before reuse. Same-open Recover invalidates map proofs at both entry and exit. All runtime descriptor mutations converge through `descriptorPublisherV3.publishLockedCoreV3`; initial creation and the explicitly offline migration tool are the pre-serving exceptions.
