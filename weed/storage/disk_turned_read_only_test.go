@@ -28,6 +28,14 @@ func (f readOnlyFile) Truncate(int64) error {
 	return &os.PathError{Op: "truncate", Path: f.Name(), Err: syscall.EROFS}
 }
 
+// readOnlySync is a .dat on a filesystem that turned read-only once the page
+// cache had taken the write.
+type readOnlySync struct{ backend.BackendStorageFile }
+
+func (f readOnlySync) Sync() error {
+	return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EROFS}
+}
+
 // readOnlyIndex is an .idx on a filesystem that turned read-only.
 type readOnlyIndex struct{ NeedleMapper }
 
@@ -115,6 +123,19 @@ func TestDiskThatTurnsReadOnlyStopsTheWritesToItsVolumes(t *testing.T) {
 	require.EqualValues(t, 20, maxVolumes)
 }
 
+// newVolumeOnADisk returns a volume of a disk location with one needle in it.
+func newVolumeOnADisk(t *testing.T) (*Volume, *needle.Needle) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+	v.location = &DiskLocation{Directory: dir, IdxDirectory: dir}
+	n := newRandomNeedle(1)
+	_, _, _, err = v.writeNeedle2(n, true, false, false)
+	require.NoError(t, err)
+	return v, n
+}
+
 // The index can be on a filesystem of its own, and that one turns read-only.
 func TestIndexThatTurnsReadOnlyStopsTheWrites(t *testing.T) {
 	for name, change := range map[string]func(v *Volume, n *needle.Needle) error{
@@ -131,17 +152,42 @@ func TestIndexThatTurnsReadOnlyStopsTheWrites(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
-			require.NoError(t, err)
-			defer v.Close()
-			v.location = &DiskLocation{Directory: dir, IdxDirectory: dir}
-			n := newRandomNeedle(1)
-			_, _, _, err = v.writeNeedle2(n, true, false, false)
-			require.NoError(t, err)
-
+			v, n := newVolumeOnADisk(t)
 			v.nm = readOnlyIndex{v.nm}
 			require.Error(t, change(v, n))
+			require.True(t, v.location.isReadOnly())
+		})
+	}
+}
+
+// The page cache can take a durable change, and only its sync finds the
+// filesystem read-only.
+func TestSyncThatFindsTheDiskReadOnlyStopsTheWrites(t *testing.T) {
+	for name, change := range map[string]func(v *Volume, n *needle.Needle) error{
+		"write in a batch": func(v *Volume, _ *needle.Needle) error {
+			_, _, _, err := v.writeNeedle2(newRandomNeedle(2), true, true, false)
+			return err
+		},
+		"write on its own": func(v *Volume, _ *needle.Needle) error {
+			_, _, _, err := v.writeNeedle2(newRandomNeedle(2), true, true, true)
+			return err
+		},
+		"delete in a batch": func(v *Volume, n *needle.Needle) error {
+			_, err := v.deleteNeedle2(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, true)
+			return err
+		},
+		"delete on its own": func(v *Volume, n *needle.Needle) error {
+			_, err := v.syncDelete(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, true)
+			return err
+		},
+		"sync of the volume": func(v *Volume, _ *needle.Needle) error {
+			return v.SyncToDisk()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, n := newVolumeOnADisk(t)
+			v.DataBackend = readOnlySync{v.DataBackend}
+			require.ErrorIs(t, change(v, n), syscall.EROFS)
 			require.True(t, v.location.isReadOnly())
 		})
 	}

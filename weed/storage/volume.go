@@ -928,6 +928,12 @@ func (v *Volume) checkReadWriteError(err error) {
 	v.checkReadOnlyDisk(err)
 }
 
+// checkSyncError counts the syncs of the .dat that fail.
+func (v *Volume) checkSyncError(err error) {
+	v.IoErrorTracker.checkSyncError(err)
+	v.checkReadOnlyDisk(err)
+}
+
 // checkReadOnlyDisk stops the writes to all volumes of a disk when one finds
 // the filesystem read-only.
 func (v *Volume) checkReadOnlyDisk(err error) {
