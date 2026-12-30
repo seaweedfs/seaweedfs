@@ -206,6 +206,9 @@ func TestAnswerWaitsForTheLeaseToBeRenewed(t *testing.T) {
 		"another owner": {limit: time.Hour, failed: "got another owner", next: func(master *shardMaster) {
 			master.term, master.owner, master.upToDate = 9, "127.0.0.1:3", []string{"127.0.0.1:4"}
 		}},
+		"another owner without copies": {limit: time.Hour, failed: "got another owner", next: func(master *shardMaster) {
+			master.term, master.owner, master.upToDate = 9, string(copied), nil
+		}},
 		"back from another owner": {limit: time.Hour, failed: "got another owner", next: func(master *shardMaster) {
 			master.term, master.upToDate = 9, nil
 		}},

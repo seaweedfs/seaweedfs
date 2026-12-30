@@ -97,17 +97,15 @@ func (fs *FilerServer) awaitCopied(ctx context.Context, path util.FullPath) erro
 		if shard == nil {
 			return nil // the bucket is gone, or never had an owner
 		}
-		isOwner := fs.option.Host.Equals(pb.ServerAddress(shard.Owner))
 		if ticker == nil {
 			term = shard.Term
 		}
-		// a bucket that came back may lack what was written before it went
-		cameBack := isOwner && shard.Term != term
-		if !cameBack && c.isCopied(bucket, shard, wait.position, count) {
-			return nil
-		}
-		if !isOwner || cameBack {
+		// also if it came back: it may lack what was written before it went
+		if !fs.option.Host.Equals(pb.ServerAddress(shard.Owner)) || shard.Term != term {
 			return fmt.Errorf("bucket %s got another owner, which may not have the change", bucket)
+		}
+		if c.isCopied(bucket, shard, wait.position, count) {
+			return nil
 		}
 		// it may have run out only because no master led
 		if leased || leasedAt.IsZero() {
