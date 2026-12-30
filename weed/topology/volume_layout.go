@@ -1091,7 +1091,10 @@ func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, 
 	if !usedUp {
 		wait := max(roomLeftCheckInterval, roomLeftCheckShare*time.Since(now))
 		vl.growthCheckLock.Lock()
-		vl.growthChecks[location] = growthCheck{at: now, wait: wait}
+		// Gone if a volume became writable meanwhile: the next write looks.
+		if vl.growthChecks[location] == (growthCheck{at: now}) {
+			vl.growthChecks[location] = growthCheck{at: now, wait: wait}
+		}
 		vl.growthCheckLock.Unlock()
 	}
 	return usedUp

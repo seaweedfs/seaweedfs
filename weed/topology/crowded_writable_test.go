@@ -277,6 +277,25 @@ func TestLongLookAtALocation(t *testing.T) {
 	if last, _ := check(); last.wait < roomLeftCheckShare*roomLeftCheckInterval {
 		t.Errorf("looked at again %v after a look of more than %v", last.wait, roomLeftCheckInterval)
 	}
+
+	// A volume that becomes writable during a look outdates it.
+	forget := func() {
+		vl.growthCheckLock.Lock()
+		defer vl.growthCheckLock.Unlock()
+		clear(vl.growthChecks)
+	}
+	forget()
+	server.Lock()
+	outdated := look()
+	for looked := false; !looked; _, looked = check() {
+		time.Sleep(time.Millisecond)
+	}
+	forget()
+	server.Unlock()
+	<-outdated
+	if last, looked := check(); looked {
+		t.Errorf("an outdated look puts the next one off by %v", last.wait)
+	}
 }
 
 // Seven volumes of 1000 MB written at 500 MB/s get crowded nearly together and
