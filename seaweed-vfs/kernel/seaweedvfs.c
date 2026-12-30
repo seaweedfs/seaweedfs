@@ -2440,22 +2440,28 @@ static long seaweedvfs_fallocate(struct file *file, int mode, loff_t offset,
 				 loff_t len)
 {
 	struct inode *inode = file_inode(file);
+	struct swvfs_write_order *order = SWVFS_I(inode)->order;
 	struct iattr iattr = {};
 	long err;
 
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
 		return -EOPNOTSUPP;
-	if ((mode & FALLOC_FL_KEEP_SIZE) || offset + len <= i_size_read(inode))
+	if (mode & FALLOC_FL_KEEP_SIZE)
 		return 0;
 
 	iattr.ia_valid = ATTR_SIZE | ATTR_FILE;
 	iattr.ia_size = offset + len;
 	iattr.ia_file = file;
 
-	/* setattr expects i_rwsem held for write, as notify_change takes it. */
+	/* setattr expects i_rwsem held for write, as notify_change takes it. With an
+	 * outdated size it would cut off what another mount or client wrote. */
 	inode_lock(inode);
-	err = seaweedvfs_setattr(SWVFS_FILE_IDMAP(file), file->f_path.dentry,
-				 &iattr);
+	mutex_lock(&order->lock);
+	err = swvfs_refresh_size(file->f_path.dentry);
+	if (!err && iattr.ia_size > i_size_read(inode))
+		err = seaweedvfs_setattr(SWVFS_FILE_IDMAP(file),
+					 file->f_path.dentry, &iattr);
+	mutex_unlock(&order->lock);
 	inode_unlock(inode);
 	return err;
 }
