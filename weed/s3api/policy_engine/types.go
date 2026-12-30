@@ -369,7 +369,7 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 
 	var elements struct {
 		Version, Id json.RawMessage
-		Statement   occurrences
+		Statement   Occurrences
 	}
 	if err := UnmarshalKnownFields(data, &elements); err != nil {
 		return err
@@ -390,10 +390,10 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// occurrences has every value of an element, of which encoding/json keeps the last.
-type occurrences []json.RawMessage
+// Occurrences has every value of an element, of which encoding/json keeps the last.
+type Occurrences []json.RawMessage
 
-func (o *occurrences) UnmarshalJSON(value []byte) error {
+func (o *Occurrences) UnmarshalJSON(value []byte) error {
 	*o = append(*o, bytes.Clone(value))
 	return nil
 }
