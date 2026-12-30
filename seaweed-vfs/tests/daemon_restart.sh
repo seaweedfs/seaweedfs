@@ -66,6 +66,11 @@ u.urlopen(u.Request(sys.argv[2], data=b"new" if sys.argv[1] == "PUT" else None, 
         "$1" "http://127.0.0.1:$FILER_PORT/$2" || die "$1 $2"
 }
 
+weed_shell() { # command
+    echo "$1" | "$WEED_BIN" shell -master="127.0.0.1:$MASTER_PORT" -filer="127.0.0.1:$FILER_PORT" \
+        >"$W/shell.log" 2>&1 || die "$1: $(tail -n 3 "$W/shell.log")"
+}
+
 # The files are open in a process that starts no others: a child would close its
 # copies of the descriptors, which saves the files.
 cat >"$W/writer.py" <<'P'
@@ -261,6 +266,27 @@ for transport in "" "--io-uring"; do
     does ok close "${t}name-c"
     check "so does a replaced one" "$(cat "$M/${t}name-d")" "$(printf '%0100d' 0 | tr 0 c)"
     check "which has the new file" "$(cat "$M/${t}name-c")" over
+
+    # The files of a copied bucket have the numbers of the original.
+    b="$M/buckets/${t}orig"
+    mkdir -p "$b"
+    printf 'old' >"$b/f"
+    weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
+    python3 -c 'import sys
+data = open(sys.argv[1], "rb").read()
+open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
+    weed_shell "fs.meta.load $W/${t}meta"
+    does ok open "buckets/${t}orig/f"
+    does ok open "$M2/buckets/${t}copy/f"
+    check "both have one number" "$(stat -c %i "$b/f")" "$(stat -c %i "$M2/buckets/${t}copy/f")"
+    does ok write "buckets/${t}orig/f" 5
+    check "a write does not show in the copy" "$(cat "$M2/buckets/${t}copy/f")" old
+    does ok write "$M2/buckets/${t}copy/f" 4
+    does ok fsync "buckets/${t}orig/f"
+    does ok close "buckets/${t}orig/f"
+    does ok close "$M2/buckets/${t}copy/f"
+    check "each has what was written to it" \
+        "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
 
     # A file that is open and saved shows what another client then writes. The
     # changes are told in their order.

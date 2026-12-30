@@ -7,7 +7,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinSet;
 
 use crate::proto::{self, SwvfsReply};
-use crate::{flush_inode, State, MUTATION_CONCURRENCY};
+use crate::{flush_file, State, MUTATION_CONCURRENCY};
 
 /// On SIGTERM or SIGINT, save every write buffer and exit. A second signal exits
 /// at once.
@@ -39,26 +39,26 @@ pub(crate) fn spawn(rt: &tokio::runtime::Handle, st: State, mut dev: std::fs::Fi
 async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
     std::mem::forget(st.serving.clone().write_owned().await);
     let mut files = Vec::new();
-    for (ino, buf) in st.bufs.lock().unwrap().iter() {
-        files.push((*ino, buf.names.first().cloned().unwrap_or_default()));
+    for (file, buf) in st.bufs.lock().unwrap().iter() {
+        files.push((*file, buf.names.first().cloned().unwrap_or_default()));
     }
     let mut files = files.into_iter();
     let mut flushes = JoinSet::new();
     let mut saved_all = true;
     loop {
         while flushes.len() < MUTATION_CONCURRENCY {
-            let Some((ino, path)) = files.next() else {
+            let Some((file, path)) = files.next() else {
                 break;
             };
             let mut st = st.clone();
             flushes.spawn(async move {
-                let saved = flush_inode(&mut st, 0, &path, ino).await.error == 0;
-                (ino, saved)
+                let saved = flush_file(&mut st, 0, &path, file).await.error == 0;
+                (file.ino, saved)
             });
         }
         match flushes.join_next().await {
             Some(Ok((ino, true))) => {
-                let mut msg = st.tell_saved(SwvfsReply::ok(0), ino);
+                let mut msg = st.tell_saved(SwvfsReply::ok(0), "", ino);
                 msg.attr.ino = ino;
                 if let Err(e) = dev.write_all(proto::as_bytes(&msg)) {
                     log::error!("telling the module that inode {ino} is saved: {e}");

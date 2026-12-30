@@ -377,9 +377,7 @@ async fn follow(
 /// that time.
 fn drop_saved(bufs: &WriteBufs, ino: u64) {
     let mut bufs = bufs.lock().unwrap();
-    if bufs.get(&ino).is_some_and(|b| !b.dirty) {
-        bufs.remove(&ino);
-    }
+    bufs.retain(|file, b| file.ino != ino || b.dirty);
 }
 
 /// What a remote change makes the kernel's cache of stale.
