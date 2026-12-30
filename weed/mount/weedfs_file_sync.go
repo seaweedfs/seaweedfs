@@ -430,9 +430,9 @@ func (e *linkNameRemovedError) Unwrap() error { return e.refused }
 
 // followRemovedLink moves the handle off path, the name its flush was refused
 // at, when the filer no longer holds the handle's hard-linked file there but
-// has it at another name this mount knows. Another client removed the name, and
-// the flush ran before the delete's event arrived: the event would have moved
-// the handle the same way (followSurvivingLink). The write went through a name
+// has it at another name, which this mount knows (followSurvivingLink) or the
+// filer does (followRecordedLink). Another client removed the name, and the
+// flush ran before the delete's event arrived. The write went through a name
 // that may still exist, so it is not failed over the one that is gone. With no
 // such other name the refusal stands. The caller holds the handle's lock.
 func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) bool {
@@ -457,12 +457,16 @@ func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util
 		// still a name of the file: refused over something else
 		return false
 	}
-	if !wfs.linkedElsewhere(ctx, fh.inode, path, hardLinkId) || !wfs.followSurvivingLink(fh, fh.inode, path) {
+	if wfs.linkedElsewhere(ctx, fh.inode, path, hardLinkId) {
+		if !wfs.followSurvivingLink(fh, fh.inode, path) {
+			return false
+		}
+		// The next attempt reads the survivor's stored entry before it publishes.
+		fh.linkRefresh = hardLinkId
+	} else if !wfs.followRecordedLink(ctx, fh, path, hardLinkId) {
 		return false
 	}
 	wfs.invalidateKernelEntrySoon(path)
-	// The next attempt reads the survivor's stored entry before it publishes.
-	fh.linkRefresh = hardLinkId
 	return true
 }
 
@@ -482,6 +486,59 @@ func (wfs *WFS) linkedElsewhere(ctx context.Context, inode uint64, path util.Ful
 		}
 	}
 	return false
+}
+
+// followRecordedLink moves the handle off left to a name of its hard-linked file
+// that this mount does not know, or knows as another file's: one another client
+// linked, which nothing here has looked up. Only the handle gets the name: the
+// event of its removal may have come by now, and nothing would take it off the
+// inode then. The next flush reads the entry stored there first. It reports false
+// if the filer names none, and the write is then refused. The caller holds the
+// handle's lock.
+func (wfs *WFS) followRecordedLink(ctx context.Context, fh *FileHandle, left util.FullPath, hardLinkId []byte) bool {
+	name := wfs.recordedLink(ctx, hardLinkId)
+	if name == "" {
+		return false
+	}
+	wfs.inodeToPath.RemovePathOf(fh.inode, left)
+	fh.RememberPath(name)
+	wfs.readAuth.TrackHandle(name, fh)
+	fh.linkRefresh = hardLinkId
+	return true
+}
+
+// recordedLink returns a name within this mount that the filer has the hard-linked
+// file at, or "". The names recorded with the link count may be stale, or lack one:
+// see filer.LinkPathsKey.
+func (wfs *WFS) recordedLink(ctx context.Context, hardLinkId []byte) util.FullPath {
+	var paths []string
+	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: filer.LinkPathsKey(hardLinkId)})
+		if err == nil && resp.Error != "" {
+			err = errors.New(resp.Error)
+		}
+		paths = filer.DecodeLinkPaths(resp.GetValue())
+		return err
+	})
+	if err != nil {
+		glog.V(0).Infof("read the names of hard link %x: %v", hardLinkId, err)
+	}
+	for _, path := range paths {
+		name := util.FullPath(path)
+		if !name.IsUnder(util.FullPath(wfs.option.FilerMountRootPath)) {
+			continue
+		}
+		stored, _, err := wfs.lookupOwnerEntry(ctx, name)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// The filer may take as long over each of the others.
+			glog.V(0).Infof("look up %s, on record as a name of hard link %x: %v", name, hardLinkId, err)
+			return ""
+		}
+		if bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+			return name
+		}
+	}
+	return ""
 }
 
 // flushMetadataThrough is one attempt of flushMetadataToFiler, through the
@@ -556,6 +613,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		nameless := err == nil && fh.nameless()
 		if nameless {
 			err = wfs.lastLinkGone(linkCtx, fh.linkRefresh)
+			if errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRecordedLink(linkCtx, fh, "", fh.linkRefresh) {
+				glog.V(0).Infof("flush %s fh %d: the name is gone, publishing through %s", fileFullPath, fh.fh, fh.FullPath())
+				err = &linkNameRemovedError{refused: err}
+			}
 		}
 		end()
 		if err != nil {
