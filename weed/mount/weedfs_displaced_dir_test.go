@@ -281,16 +281,36 @@ func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
 	wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
 	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
 	peerRenamesDir(wfs, oldDirName, newDirName)
-	last, another := wfs.inodeToPath.ListedAnother(newDirName, dirNumber+1)
+	seenNs, another := wfs.inodeToPath.ListedAnother(newDirName, dirNumber+1)
 	if !another {
 		t.Fatal("the listed directory is not another one")
 	}
 	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber+2, true)
-	if wfs.inodeToPath.FoundDirectory(newDirName, last, dirNumber+1) {
+	if wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1) {
 		t.Error("the listing replaced what the lookup found")
 	}
 	if d := wfs.inodeToPath.dirStateOf(newDirName); d.fileInode != dirNumber+2 {
 		t.Errorf("the directory counts as number %d, the lookup found %d", d.fileInode, dirNumber+2)
+	}
+}
+
+// The event of the removal can come while a listing asks for what has the name now.
+// It tells of no later directory, so the one asked for counts.
+func TestListingFindsTheDirectoryAfterTheEventOfTheRemoval(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	seenNs, another := wfs.inodeToPath.ListedAnother(newDirName, dirNumber+1)
+	if !another {
+		t.Fatal("the listed directory is not another one")
+	}
+	wfs.inodeToPath.ForgetFileInode(newDirName, dirNumber)
+	if !wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1) {
+		t.Error("the listing did not note the directory it found")
+	}
+	if path, code := wfs.inodeToPath.GetPath(before); code == fuse.OK {
+		t.Errorf("the inode of the removed directory leads to %s", path)
 	}
 }
 
