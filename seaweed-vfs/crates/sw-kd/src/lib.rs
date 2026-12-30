@@ -3677,6 +3677,32 @@ mod setattr_tests {
         assert_eq!(bufs[&other].stager.size(), 10);
     }
 
+    /// Otherwise the next append goes over what the other name saved.
+    #[tokio::test]
+    async fn the_size_saved_through_one_name_shows_under_a_written_other() {
+        let entry = file("f", 9, &["1,a"]);
+        let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        let buf = open(&st, "/f", 9, &entry);
+        st.bufs.lock().unwrap().get_mut(&buf).unwrap().dirty = true;
+
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        req.expected_ino = 9;
+        (req.op, req.valid, req.size) = (OP_SETATTR, SET_SIZE, 20);
+        assert_eq!(dispatch(&mut st, &req, "/g", "", &[]).await.0.error, 0);
+        req.op = OP_FLUSH;
+        assert_eq!(dispatch(&mut st, &req, "/g", "", &[]).await.0.error, 0);
+        assert_eq!(filer.entry().unwrap().attributes.unwrap().file_size, 20);
+
+        req.op = OP_WRITE;
+        assert_eq!(dispatch(&mut st, &req, "/f", "", b"x").await.0.error, 0);
+        req.op = OP_GETATTR;
+        for name in ["/f", "/g"] {
+            let (reply, ..) = dispatch(&mut st, &req, name, "", &[]).await;
+            assert_eq!((reply.error, reply.attr.size), (0, 20), "{name}");
+        }
+    }
+
     /// Only the reply tells the module of a save by the last RELEASE.
     #[tokio::test]
     async fn the_shutdown_waits_for_the_reply_of_a_request() {
