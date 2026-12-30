@@ -1,10 +1,12 @@
 package csi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -851,13 +853,37 @@ func (r *realMountUtil) IsMounted(ctx context.Context, target string) (bool, err
 func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, error) {
 	cmd := exec.CommandContext(ctx, "blkid", "-p", device)
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 2 {
-			return false, nil
-		}
+	if err != nil && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2) {
 		return false, fmt.Errorf("blkid: %s: %w", string(out), err)
 	}
-	return strings.Contains(string(out), "TYPE="), nil
+	if err == nil && strings.Contains(string(out), "TYPE=") {
+		return true, nil
+	}
+	// blkid says the same of a device that it could not read.
+	if err := readsEmpty(device); err != nil {
+		return false, fmt.Errorf("blkid finds no filesystem on %s, but the device is not known to be empty and is not formatted: %w", device, err)
+	}
+	return false, nil
+}
+
+// readsEmpty reads the first 2 KiB of device: the boot sector, a partition
+// table and the superblock of ext2, ext3, ext4 and XFS are there. It returns
+// an error when they cannot be read or are not all zeros. An mkfs.ext4 that
+// was interrupted leaves them zero: it writes its superblock last.
+func readsEmpty(device string) error {
+	f, err := os.Open(device)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	head := make([]byte, 2048)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return fmt.Errorf("read its first 2 KiB: %w", err)
+	}
+	if !bytes.Equal(head, make([]byte, len(head))) {
+		return errors.New("its first 2 KiB hold data")
+	}
+	return nil
 }
 
 // mountedAt reports whether target is a mount point per the mountinfo file:
