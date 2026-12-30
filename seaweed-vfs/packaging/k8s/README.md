@@ -58,7 +58,9 @@ kubectl exec seaweed-consumer -- ls -la /data
   App pods use `HostToContainer` on the same host path.
 - **Mount survives pod restarts** by design: the old daemon saves unsynced writes
   before it stops, and the new one takes the mount over. File operations in
-  between fail with `ENOTCONN`. Full teardown leaves the mount;
+  between fail with `ENOTCONN`. The save has `terminationGracePeriodSeconds` (300)
+  to finish, and what is left then is lost: raise it if a node can hold more
+  unsynced data than it uploads in that time. Full teardown leaves the mount;
   set `UNMOUNT_ON_EXIT=1` (env) to unmount on stop.
 - **Ordering**: app pods should wait for the mount (the example uses an
   initContainer) since the node agent may mount slightly after node boot.
