@@ -121,6 +121,7 @@ type Filer struct {
 	metaLogClock                  keptMetaLogClock
 	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
+	replayedDeletes               replayedDeletes
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta
 	// aggregator across a replayed peer change's check-and-apply, so the two
@@ -351,7 +352,7 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			if peerTsNs == 0 {
 				peerTsNs = entry.Attr.Mtime.UnixNano()
 			}
-			return f.applyTraversedEntry(ctx, entry, peerTsNs)
+			return f.applyTraversedEntry(ctx, pb.ServerAddress(earliestNode.Address), entry, peerTsNs)
 		})
 	})
 
