@@ -1306,7 +1306,7 @@ func TestNotifyBeforeLateAttrReply(t *testing.T) {
 		sent, first, second := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		k.duringNotify = func() {
 			// The event sends none for an open file. The second open ends last.
-			k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+			k.apply(kernelAttrTestEvent(100, 1001, time.Now().UnixNano(), peer))
 			k.duringNotify = func() { close(sent); <-first }
 			go func() {
 				defer close(second)
