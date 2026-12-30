@@ -1144,7 +1144,8 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 				// The transaction may have committed the object before failing on
 				// the upload removal; a surviving entry references the manifests.
-				if s3a.objectMayExist(dirName, entryName) {
+				// After a lost answer, the next filer may not know the entry yet.
+				if filerAnswerLost(err) || s3a.objectMayExist(dirName, entryName) {
 					completionState.manifestsReferenced = true
 				}
 				glog.Errorf("completeMultipartUpload: failed to create suspended versioning object: %v", err)
@@ -1254,7 +1255,8 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			// The transaction may have committed the object before failing on
 			// the upload removal; a surviving entry references the manifests.
-			if s3a.objectMayExist(dirName, entryName) {
+			// After a lost answer, the next filer may not know the entry yet.
+			if filerAnswerLost(err) || s3a.objectMayExist(dirName, entryName) {
 				completionState.manifestsReferenced = true
 			}
 			glog.Errorf("completeMultipartUpload %s/%s error: %v", dirName, entryName, err)
