@@ -275,6 +275,25 @@ func TestLocalChangeInADirectoryShowsByBothInodes(t *testing.T) {
 	}
 }
 
+// A lookup can find a later directory while a listing still asks for the one it had.
+func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	last, another := wfs.inodeToPath.ListedAnother(newDirName, dirNumber+1)
+	if !another {
+		t.Fatal("the listed directory is not another one")
+	}
+	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber+2, true)
+	if wfs.inodeToPath.FoundDirectory(newDirName, last, dirNumber+1) {
+		t.Error("the listing replaced what the lookup found")
+	}
+	if d := wfs.inodeToPath.dirStateOf(newDirName); d.fileInode != dirNumber+2 {
+		t.Errorf("the directory counts as number %d, the lookup found %d", d.fileInode, dirNumber+2)
+	}
+}
+
 // A handle of an exported mount leads to the directory by the inode it had first,
 // long after the kernel forgot that one, so there it takes the new name over.
 func TestExportedDirectoryKeepsItsInode(t *testing.T) {
