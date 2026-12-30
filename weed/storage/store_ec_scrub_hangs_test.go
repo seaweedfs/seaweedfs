@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,8 +91,7 @@ func TestRecoverKeepsTheLocationOfARefusedShard(t *testing.T) {
 	seedShardLocations(ecVolume, startEcShardPeer(t, refusingEcShardPeer{}))
 
 	_, _, err := store.recoverOneRemoteEcShardInterval(n.Id, ecVolume, 0, make([]byte, 8), 0)
-	require.Error(t, err)
-	require.False(t, errors.Is(err, backend.ErrDiskHangs))
+	require.ErrorIs(t, err, backend.ErrDiskHangs)
 	require.Len(t, ecVolume.ShardLocations, erasure_coding.TotalShardsCount)
 	require.True(t, ecVolume.ShardLocationsStale)
 
