@@ -632,13 +632,15 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 
 	var dbErr error
-	routed := false
+	routed, unsent := false, false
 	if isAppend || isOffsetWrite {
+		unsent = true
 		key := entryRouteKey(util.FullPath(path))
 		routed, dbErr = fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				dir, _ := entry.FullPath.DirAndName()
 				forwardCtx := fs.withHTTPForwardAuthContext(context.WithoutCancel(ctx), r)
+				unsent = false
 				return filer_pb.CreateEntry(forwardCtx, client, &filer_pb.CreateEntryRequest{
 					Directory:                dir,
 					Entry:                    entry.ToProtoEntry(),
@@ -668,8 +670,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		switch {
 		case routed && errors.Is(dbErr, filer_pb.ErrPreconditionFailed):
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
-		case routed && status.Code(dbErr) == codes.Unauthenticated:
-			// The owner refused the call before running it.
+		case routed && (status.Code(dbErr) == codes.Unauthenticated || unsent):
+			// The owner refused the call before running it, or no owner was sent
+			// it. NOT_WRITE_OWNER does not tell: an earlier try can have committed.
 		case routed:
 			// The owner may have committed before the reply was lost, and a
 			// separate local store may not hold that commit yet.

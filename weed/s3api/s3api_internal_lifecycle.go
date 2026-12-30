@@ -6,16 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"path"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -609,87 +611,94 @@ func (s3a *S3ApiServer) lifecycleAbortMPU(ctx context.Context, req *s3_lifecycle
 	return retryLater("TRANSPORT_ERROR: removeUploadDir: " + s3err.GetAPIError(code).Code), nil
 }
 
+// pendingLatestPointerAge is the age up to which a delete marker can still be
+// waiting for its writer to set the latest pointer.
+const pendingLatestPointerAge = time.Minute
+
 // checkSoleSurvivorMarker returns nil to proceed with the delete, or a
 // terminal response when state has drifted: count != 1, the surviving
 // entry is a different version, the .versions/ directory's latest
 // pointer doesn't name versionId, or a bare null-version exists outside
-// .versions/. Pointer missing while a marker is present is treated as
-// retry-later — the create races with the directory metadata update.
+// .versions/. A pointer missing next to a new marker is treated as
+// retry-later — the create races with the directory metadata update. Next to
+// an older one it was lost or cleared, and the sole version is the latest
+// unless there is a null version. The pointer is not repaired on the way: that
+// could take the word of a filer that misses the null version, and hide it.
+// The versions, the pointer and the null version are read only on the object's
+// write owner, where the delete commits: a filer that lags behind can miss a
+// version, which the delete would make latest.
 func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, object, versionId string) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
 	bucketDir := s3a.bucketDir(bucket)
-	versionsDir := bucketDir + "/" + object + s3_constants.VersionsFolder
-	count := 0
-	var firstName string
-	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.SeaweedList(ctx, client, versionsDir, "", func(entry *filer_pb.Entry, _ bool) error {
-			count++
-			if count == 1 && entry != nil {
-				firstName = entry.Name
-			}
+	normalized := s3_constants.NormalizeObjectKey(object)
+	versionsName := normalized + s3_constants.VersionsFolder
+	owner := s3a.routableWriteOwner(bucket, normalized)
+	var entries []*filer_pb.Entry
+	list := func(client filer_pb.SeaweedFilerClient) error {
+		entries = nil
+		return filer_pb.SeaweedList(ctx, client, bucketDir+"/"+versionsName, "", func(entry *filer_pb.Entry, _ bool) error {
+			entries = append(entries, entry)
 			return nil
 		}, "", false, 2)
-	})
+	}
+	lookup := s3a.getEntry
+	var err error
+	if owner == "" {
+		err = s3a.withFilerClient(ctx, false, list)
+	} else {
+		err = pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, list)
+		lookup = func(dir, name string) (*filer_pb.Entry, error) {
+			return s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+		}
+	}
 	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
+		if isObjectEntryMiss(err) {
 			return noopResolved("NOT_FOUND"), nil
 		}
 		return retryLater("TRANSPORT_ERROR: sole-survivor list: " + err.Error()), nil
 	}
-	if count == 0 {
+	if len(entries) == 0 {
 		return noopResolved("NOT_FOUND"), nil
 	}
-	if count > 1 {
+	if len(entries) > 1 {
 		return noopResolved("NOT_SOLE_SURVIVOR"), nil
 	}
-	// SeaweedList delivered a single callback but with a nil entry; we
-	// can't compare names so retry rather than silently bypass the
-	// marker-replaced check.
-	if firstName == "" {
-		return retryLater("PENDING_SURVIVOR_ENTRY"), nil
-	}
-	if versionId != "" && firstName != s3a.getVersionFileName(versionId) {
+	if versionId != "" && entries[0].GetName() != s3a.getVersionFileName(versionId) {
 		return noopResolved("MARKER_REPLACED"), nil
 	}
 	// Latest-pointer check: createDeleteMarker writes the marker file
 	// and then updates the parent directory's Extended map. Reading
 	// before the second step lands would see count==1 but no pointer;
 	// retry-later rather than mistakenly delete.
-	parent, name := path.Split(versionsDir)
-	parent = strings.TrimRight(parent, "/")
-	if parent == "" {
-		parent = "/"
-	}
-	versionsEntry, err := s3a.getEntry(parent, name)
+	versionsEntry, err := lookup(bucketDir, versionsName)
 	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
+		if isObjectEntryMiss(err) {
 			return noopResolved("NOT_FOUND"), nil
 		}
 		return retryLater("TRANSPORT_ERROR: latest-pointer lookup: " + err.Error()), nil
 	}
-	if versionsEntry == nil {
-		return noopResolved("NOT_FOUND"), nil
+	latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
+	if latest == "" {
+		if time.Since(time.Unix(entries[0].GetAttributes().GetMtime(), 0)) < pendingLatestPointerAge {
+			return retryLater("PENDING_LATEST_POINTER"), nil
+		}
+		latest = versionIdFromEntry(entries[0])
 	}
-	latest, hasPointer := versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey]
-	if !hasPointer || len(latest) == 0 {
-		return retryLater("PENDING_LATEST_POINTER"), nil
-	}
-	if string(latest) != versionId {
+	if latest != versionId {
 		return noopResolved("MARKER_NOT_LATEST"), nil
 	}
 	// Null-version check: pre-versioning objects survive as the bare
 	// <bucket>/<key>. Both regular files and explicit S3 directory-key
 	// markers (object names ending in /) qualify; the listing path
 	// (s3api_object_versioning.go processExplicitDirectory) treats both
-	// as the null version. getEntry uses NewFullPath so a trailing slash
-	// in object splits the same as a regular key.
-	bareEntry, err := s3a.getEntry(bucketDir, object)
+	// as the null version. A file "dir" is not the key "dir/".
+	bareEntry, err := lookup(util.NewFullPath(bucketDir, normalized).DirAndName())
 	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
+		if isObjectEntryMiss(err) {
 			return nil, nil
 		}
 		return retryLater("TRANSPORT_ERROR: null-version lookup: " + err.Error()), nil
 	}
-	if bareEntry != nil && (!bareEntry.IsDirectory || bareEntry.IsDirectoryKeyObject()) {
+	if bareEntry.IsDirectoryKeyObject() || !bareEntry.IsDirectory && !strings.HasSuffix(normalized, "/") {
 		return noopResolved("NULL_VERSION_PRESENT"), nil
 	}
 	return nil, nil

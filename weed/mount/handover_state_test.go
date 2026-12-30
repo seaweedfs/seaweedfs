@@ -883,7 +883,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
-			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses",
+			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
 			"lostNames": "crosses", "lostNamesSwept": "dropped", "lostNamesKept": "dropped",
@@ -1013,6 +1013,7 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 // its own start time and miss what happened in between.
 func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src := newHandoverWFS(t)
+	startFakeFiler(t, src, &positionFiler{})
 	before := time.Now().UnixNano()
 	startTime, _ := src.metadataFollowStart()
 	started := startTime.UnixNano()

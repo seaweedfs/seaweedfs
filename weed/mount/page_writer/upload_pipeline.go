@@ -53,6 +53,7 @@ type SealedChunk struct {
 	// upload completion or Shutdown).
 	accountant *WriteBufferAccountant
 	chunkSize  int64
+	round      int // of the accountant when it was sealed
 }
 
 // fileRange is a range of file offsets, [start, stop).
@@ -71,7 +72,7 @@ func (sc *SealedChunk) FreeReference(messageOnFree string) {
 	if sc.referenceCounter == 0 {
 		glog.V(4).Infof("Free sealed chunk: %s", messageOnFree)
 		sc.chunk.FreeResource()
-		sc.accountant.Release(sc.chunkSize)
+		sc.accountant.ReleaseSealed(sc.chunkSize, sc.round)
 	}
 }
 
@@ -451,6 +452,7 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		referenceCounter: 2,
 		accountant:       up.accountant,
 		chunkSize:        up.ChunkSize,
+		round:            up.accountant.Sealed(up.ChunkSize),
 	}
 	// An earlier chunk of this index may still be uploading. Its bytes are
 	// neither in this chunk nor attached to the file yet, so it stays indexed
@@ -567,12 +569,16 @@ func (sc *SealedChunk) readUnmaskedAt(p []byte, off int64, tsNs int64) (maxStop 
 // Reserve loop can make progress. Strict pass picks the fullest gap-free
 // chunk (issue #9330). Fallback picks the oldest non-empty writer when
 // nothing is gap-free; without it Reserve deadlocks (cond.Wait only wakes
-// on Release, Release only fires on upload completion). Callers must not
-// hold up.chunksLock.
-func (up *UploadPipeline) EvictOneWritableChunk() bool {
+// on Release, Release only fires on upload completion). Without inUse, chunks
+// used within evictIdle do not count. Callers must not hold up.chunksLock.
+func (up *UploadPipeline) EvictOneWritableChunk(inUse bool) bool {
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
-	return up.evictOneWritableChunkLocked(nil)
+	if inUse {
+		return up.evictOneWritableChunkLocked(nil)
+	}
+	idleSince := time.Now().Add(-evictIdle).UnixNano()
+	return up.evictOneWritableChunkLocked(func(c PageChunk) bool { return c.LastUsedTsNs() <= idleSince })
 }
 
 // evictOneWritableChunkLocked is EvictOneWritableChunk with chunksLock held,

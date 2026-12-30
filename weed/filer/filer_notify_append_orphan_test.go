@@ -34,7 +34,7 @@ func TestCommitAppendedChunkReleasesChunkWhenCommitFails(t *testing.T) {
 	store.insertErr = errors.New("store unavailable")
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0)
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0, 0)
 
 	require.Error(t, err)
 	assert.True(t, queuedForDeletion(f, "7,0abc"), "a chunk no entry references must be released")
@@ -45,7 +45,7 @@ func TestCommitAppendedChunkReleasesChunkWhenLookupFails(t *testing.T) {
 	store.findErrByPath = map[string]error{string(appendTestLog): errors.New("store unavailable")}
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0)
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0, 0)
 
 	require.Error(t, err)
 	assert.True(t, queuedForDeletion(f, "7,0abc"), "a chunk no entry references must be released")
@@ -57,7 +57,7 @@ func TestCommitAppendedChunkKeepsChunkTheFailedCreateStored(t *testing.T) {
 	store.findErrByPath = map[string]error{parent: errors.New("store unavailable")}
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0)
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0, 0)
 
 	require.NoError(t, err, "a stored piece must not be appended again by the flush retry")
 	stored, findErr := store.FindEntry(context.Background(), appendTestLog)
@@ -72,8 +72,8 @@ func TestCommitAppendedChunkAppendsAfterExistingChunks(t *testing.T) {
 	ctx := context.Background()
 
 	uploaded := time.Now().Add(-time.Minute)
-	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: uploaded.UnixNano()}, 3600))
-	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abd", Size: 3, ModifiedTsNs: time.Now().UnixNano()}, 7200))
+	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: uploaded.UnixNano()}, 3600, 0))
+	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abd", Size: 3, ModifiedTsNs: time.Now().UnixNano()}, 7200, 0))
 
 	stored, err := store.FindEntry(ctx, appendTestLog)
 	require.NoError(t, err)
@@ -92,7 +92,7 @@ func TestCommitAppendedChunkNamesTheWriter(t *testing.T) {
 	f.Store = NewFilerStoreWrapper(store)
 
 	for _, fid := range []string{"7,0abc", "7,0abd"} {
-		require.NoError(t, f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: fid, Size: 5, ModifiedTsNs: time.Now().UnixNano()}, 0))
+		require.NoError(t, f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: fid, Size: 5, ModifiedTsNs: time.Now().UnixNano()}, 0, 0))
 		stored, err := store.FindEntry(context.Background(), appendTestLog)
 		require.NoError(t, err)
 		assert.Equal(t, string(host), string(stored.Extended[ExtLogWriterKey]))
@@ -106,7 +106,7 @@ func TestCommitAppendedChunkReleasesChunkWhenTheNewFileWouldExpire(t *testing.T)
 	store := newStubFilerStore()
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: time.Now().Add(-2 * time.Minute).UnixNano()}, 60)
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: time.Now().Add(-2 * time.Minute).UnixNano()}, 60, 0)
 
 	require.Error(t, err, "the flush must retry a piece whose new file would be stored expired")
 	_, findErr := store.FindEntry(context.Background(), appendTestLog)
@@ -120,7 +120,7 @@ func TestCommitAppendedChunkWaitsForExpiryCleanup(t *testing.T) {
 	lock := f.EntryLockTable.AcquireLock("deleteExpiredEntry", appendTestLog, util.ExclusiveLock)
 	done := make(chan error, 1)
 	go func() {
-		done <- f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: time.Now().UnixNano()}, 3600)
+		done <- f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: time.Now().UnixNano()}, 3600, 0)
 	}()
 	select {
 	case err := <-done:

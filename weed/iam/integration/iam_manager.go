@@ -1211,9 +1211,10 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 		roleDef.RoleName = roleName
 	}
 
-	// Set role ARN if not provided
+	// Set role ARN if not provided. It names no account, but keeps the field:
+	// without it the AWS SDKs do not take the string for an ARN.
 	if roleDef.RoleArn == "" {
-		roleDef.RoleArn = fmt.Sprintf("arn:aws:iam::role/%s", roleName)
+		roleDef.RoleArn = fmt.Sprintf("arn:aws:iam:::role/%s", roleName)
 	}
 
 	// Validate trust policy

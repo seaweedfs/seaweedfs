@@ -323,6 +323,118 @@ func TestTruncateEntryClearsDirtyPagesForOpenHandle(t *testing.T) {
 	}
 }
 
+// The caller can read as the owner in one state and as a group member in
+// the other. Access must not mix one state's mode with the other's owner.
+func TestAccessOpenFileConcurrentSetAttrRace(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	fh.entry.Attributes.Uid, fh.entry.Attributes.Gid, fh.entry.Attributes.FileMode = 1, 3, 0o400
+
+	checkWhileChangingPermissions(t, wfs, inode, func() fuse.Status {
+		in := fuse.AccessIn{InHeader: callerHeader(inode, 1, 2), Mask: fuse.R_OK}
+		return wfs.Access(nil, &in)
+	})
+}
+
+func TestAcquireHandleConcurrentSetAttr(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 0, true)
+	fh, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{
+		Name: "file", Attributes: &filer_pb.FuseAttributes{Uid: 1, Gid: 3, FileMode: 0o400, Inode: inode},
+	}, 0, 0)
+	defer wfs.ReleaseHandle(id)
+	fh.RememberPath("/file")
+	fh.dirtyMetadata.Store(true) // SetAttr updates the open entry in place.
+	checkWhileChangingPermissions(t, wfs, inode, func() fuse.Status {
+		_, opened, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDONLY, 1, 2)
+		if code == fuse.OK {
+			wfs.ReleaseHandle(opened)
+		}
+		return code
+	})
+}
+
+func checkWhileChangingPermissions(t *testing.T, wfs *WFS, inode uint64, check func() fuse.Status) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 1000 {
+			in := fuse.SetAttrIn{}
+			in.NodeId = inode
+			in.Valid = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
+			in.Owner, in.Mode = fuse.Owner{Uid: 2, Gid: 2}, 0o040
+			if i%2 != 0 {
+				in.Owner, in.Mode = fuse.Owner{Uid: 1, Gid: 3}, 0o400
+			}
+			if code := wfs.SetAttr(nil, &in, &fuse.AttrOut{}); code != fuse.OK {
+				t.Errorf("SetAttr: %v", code)
+				return
+			}
+		}
+	})
+	for range 1000 {
+		if code := check(); code != fuse.OK {
+			t.Errorf("read permission: %v, want OK", code)
+			break
+		}
+	}
+	wg.Wait()
+}
+
+// A write holds the handle lock while it downloads a remote object, which can
+// take minutes.
+func TestAccessDoesNotWaitForAWrite(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	lock := wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+
+	done := make(chan fuse.Status, 1)
+	go func() {
+		in := fuse.AccessIn{InHeader: callerHeader(inode, 1, 2), Mask: fuse.R_OK}
+		done <- wfs.Access(nil, &in)
+	}()
+	select {
+	case code := <-done:
+		if code != fuse.OK {
+			t.Fatalf("Access: %v, want OK", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Access waited for the write")
+	}
+}
+
+// Writes by a caller other than root clear the set-id bits.
+func TestAccessDuringWritesThatClearSetId(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			fh.entry.Lock()
+			fh.entry.Attributes.FileMode = 0o6644
+			fh.entry.Unlock()
+			in := fuse.WriteIn{InHeader: callerHeader(inode, 1, 2), Fh: uint64(fh.fh), Size: 1}
+			if _, code := wfs.Write(nil, &in, []byte("x")); code != fuse.OK {
+				t.Errorf("Write: %v", code)
+				return
+			}
+			if mode := fh.entry.Attributes.FileMode; mode != 0o644 {
+				t.Errorf("mode after a write: %o, want 644", mode)
+				return
+			}
+		}
+	})
+	for range 200 {
+		in := fuse.AccessIn{InHeader: callerHeader(inode, 1, 2), Mask: fuse.R_OK}
+		if code := wfs.Access(nil, &in); code != fuse.OK {
+			t.Errorf("Access: %v, want OK", code)
+			break
+		}
+	}
+	wg.Wait()
+}
+
 func TestAccessChecksPermissions(t *testing.T) {
 	wfs := newCopyRangeTestWFS()
 	oldLookupSupplementaryGroupIDs := lookupSupplementaryGroupIDs

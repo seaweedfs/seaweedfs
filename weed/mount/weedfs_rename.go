@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 )
@@ -76,6 +79,7 @@ func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) boo
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) (movedTsNs int64, err error) {
 	var answerLost atomic.Bool
 	var unchecked bool // of the last attempt
+	var lost error     // of an earlier attempt that may have moved the entry
 	var held []*filer_pb.StreamRenameEntryResponse
 	limit := 0
 	if source.GetIsDirectory() {
@@ -114,6 +118,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 			break
 		}
 		held = nil
+		if errors.Is(err, ErrStreamTransport) {
+			lost = err
+		}
 		if n == renameAttempts {
 			break
 		}
@@ -128,6 +135,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
 		movedTsNs, err = 0, nil
 	}
+	if err != nil && lost != nil {
+		err = fmt.Errorf("%w; retried: %v", lost, err)
+	}
 	if err == nil && unchecked {
 		return movedTsNs, errRenameNotChecked
 	}
@@ -135,7 +145,8 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 }
 
 // sendRename runs the rename on the filer, the mux first and unary after a
-// transport error, and sets answerLost when an attempt failed without the
+// transport error or when the filer could not reach the write owner
+// (writeOwnerDown), and sets answerLost when an attempt failed without the
 // filer's answer: such an attempt may have moved the entry all the same.
 // A retry refused after an attempt that sent the rename and failed without a
 // refusal keeps that failure in its error: the earlier attempt may have moved
@@ -150,14 +161,19 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() && !answerLost.Load() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return err // success or application error
 		}
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
-		// One that never went out has moved nothing.
-		if !errors.Is(err, errStreamNotSent) {
+		// One that never went out has moved nothing, nor has a filer that is not
+		// the write owner. An owner that went away may have, like one whose
+		// answer was lost.
+		if !errors.Is(err, errStreamNotSent) && !filer_pb.IsNotWriteOwner(err) {
 			answerLost.Store(true)
 			streamErr = err
+			if !errors.Is(err, ErrStreamTransport) {
+				streamErr = fmt.Errorf("%w: %v", ErrStreamTransport, err)
+			}
 		}
 	}
 	var lostReply error
@@ -196,8 +212,9 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 			}
 			return fmt.Errorf("dir AtomicRenameEntry %s => %s : %v", oldPath, newPath, streamErr)
 		}
+		notOwner := false // as above: nothing was moved
 		defer func() {
-			if err != nil && renameRefusal(err, request) == fuse.EIO {
+			if err != nil && !notOwner && !renameConflicted(err, request) && renameRefusal(err, request) == fuse.EIO {
 				lostReply = err
 			}
 		}()
@@ -211,7 +228,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 					answerLost.Store(true)
 					return fmt.Errorf("dir Rename %s => %s: no event for %s", oldPath, newPath, wfs.filerRPCWait())
 				}
-				if renameAnswerLost(recvErr) {
+				if notOwner = filer_pb.IsNotWriteOwner(recvErr); !notOwner && renameAnswerLost(recvErr) {
 					answerLost.Store(true)
 				}
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
@@ -228,7 +245,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		return nil
 	})
-	if err != nil && lostReply != nil && renameRefusal(err, request) != fuse.EIO {
+	if err != nil && lostReply != nil && (renameConflicted(err, request) || renameRefusal(err, request) != fuse.EIO) {
 		err = fmt.Errorf("%w: %v; retried: %v", ErrStreamTransport, lostReply, err)
 	}
 	if err != nil && streamErr != nil {
@@ -277,26 +294,30 @@ func renameAnswerLost(err error) bool {
 }
 
 // renameLandedEarlier reports whether a rename attempt whose answer was lost
-// moved the file after all, and if so applies the move to the local view as
-// that attempt's events would have.
+// moved the file or directory after all, and if so applies the move to the local
+// view as that attempt's events would have.
 //
-// A filer commits a file rename before it answers. An answer lost to a stalled
+// A filer commits a rename before it answers. An answer lost to a stalled
 // filer or a dropped connection can therefore leave the move done, and the
 // next attempt, on another filer, finds no source and fails a rename that
 // happened. It did happen when the source is gone from its name and the
-// destination holds the file source was: a rename carries an entry over whole,
-// so the destination has its stored inode and creation time (see
-// sameRenamedFile).
+// destination holds what source was: a rename carries an entry over whole, so
+// the destination has its stored inode and creation time (see sameRenamedFile
+// and sameRenamedDirectory). The old name of a directory goes last, so all that
+// was below it has moved by then (see moveRenamedBelow).
 //
-// Anything else keeps the failure: a directory, whose children's events one
-// lookup cannot rebuild; a filer that does not answer the lookups; or a
-// destination that another client has replaced or removed since.
+// Anything else keeps the failure: a filer that does not answer the lookups, or
+// a destination that another client has replaced or removed since.
 func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) bool {
-	if source == nil || source.IsDirectory {
+	if source == nil {
 		return false
 	}
+	same := sameRenamedFile
+	if source.IsDirectory {
+		same = sameRenamedDirectory
+	}
 	moved := wfs.renameOutcome(ctx, request, source)
-	if !sameRenamedFile(source, moved) || storedBefore(moved, source) {
+	if !same(source, moved) || storedBefore(moved, source) {
 		return false
 	}
 	// The destination half of the filer's rename events, at the commit stamp
@@ -331,6 +352,9 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	}
+	if source.IsDirectory {
+		wfs.moveRenamedBelow(ctx, oldPath, newPath, newPathLock)
+	}
 	// The destination's stamp may be of a write after the move, so the old
 	// name does not go with it: it goes only while this mount still holds the
 	// source there, at the version it holds it at, or at the source's own
@@ -338,18 +362,94 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// source again as it applies the removal, which may carry no stamp at
 	// all: a file put there since, by an event queued ahead of it as well, is
 	// another's and stays.
-	if cached, version, err := wfs.metaCache.FindEntry(ctx, oldPath); err == nil && cached != nil && sameRenamedFile(cached.ToProtoEntry(), moved) {
+	if cached, version, err := wfs.metaCache.FindEntry(ctx, oldPath); err == nil && cached != nil && same(cached.ToProtoEntry(), moved) {
 		removal := metadataDeleteEvent(request.OldDirectory, request.OldName, false)
 		removal.TsNs = max(version, cached.CommitTsNs)
 		options := meta_cache.LocalMetadataResponseApplyOptions
-		options.OldEntryIs = func(entry *filer_pb.Entry) bool { return sameRenamedFile(entry, moved) }
+		options.OldEntryIs = func(entry *filer_pb.Entry) bool { return same(entry, moved) }
 		if err := wfs.metaCache.ApplyMetadataResponseOwned(ctx, removal, options); err != nil {
 			glog.Warningf("Rename %s => %s: remove the moved name: %v", oldPath, newPath, err)
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(request.OldDirectory))
 		}
 	}
-	glog.V(0).Infof("Rename %s => %s: an attempt whose answer was lost moved the file; %s is gone and %s holds it", oldPath, newPath, oldPath, newPath)
+	glog.V(0).Infof("Rename %s => %s: an attempt whose answer was lost moved it; %s is gone and %s is there", oldPath, newPath, oldPath, newPath)
 	return true
+}
+
+// movedBelowLookups bounds the lookups moveRenamedBelow has under way at once.
+const movedBelowLookups = 16
+
+// moveRenamedBelow moves what this mount has below a directory it renamed from
+// oldDir to newDir when the filer's events, one for each entry there, are lost:
+// the paths its inodes are known by, with the handles open on them, and not the
+// listings, which are made again when they are asked for.
+//
+// What is there goes along when the filer has it at its new name, as with the
+// event. One that is not there stays: another client took it out, and the event
+// of that is still to come. It names the old name if that was before the move,
+// and else the new one, which is noted to lead to it. What no filer answers for
+// counts as moved, and its old name is noted.
+func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPath, newPathLock **cluster.LiveLock) {
+	below, dirs := wfs.inodeToPath.Below(oldDir)
+	var mu sync.Mutex
+	stored := make(map[util.FullPath]*filer_pb.Entry)
+	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		var failed error // one without an answer, if any, for askAfresh to ask again
+		var lookups errgroup.Group
+		lookups.SetLimit(movedBelowLookups)
+		for path := range below {
+			mu.Lock()
+			_, answered := stored[path]
+			mu.Unlock()
+			if answered {
+				continue // by an earlier attempt
+			}
+			lookups.Go(func() error {
+				dir, name := (newDir + path[len(oldDir):]).DirAndName()
+				resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+				mu.Lock()
+				defer mu.Unlock()
+				if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+					stored[path] = resp.GetEntry()
+				} else if failed == nil || renameAnswerLost(err) {
+					failed = err
+				}
+				return nil
+			})
+		}
+		_ = lookups.Wait()
+		return failed
+	})
+	for path, known := range below {
+		newPath := newDir + path[len(oldDir):]
+		held, heldLink := known.fileInode, []byte(nil)
+		if fh, open := wfs.fhMap.FindFileHandle(known.inode); open {
+			held, _, heldLink = fh.fileIdentity()
+		}
+		// Only for the note: a cached entry can be a leftover, and the number
+		// here is most often the stored one, but does not prove it.
+		fileInode := held
+		if fileInode == 0 {
+			if cached, _, err := wfs.metaCache.FindEntry(ctx, path); err == nil && cached != nil {
+				fileInode = cached.Inode
+			}
+			fileInode = cmp.Or(fileInode, known.inode)
+		}
+		entry, answered := stored[path]
+		if answered && (entry == nil || anotherFile(meta_cache.EntryInvalidation{
+			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId}, held, heldLink)) {
+			wfs.inodeToPath.NoteElsewhere(newPath, path, known.inode, fileInode)
+			continue
+		}
+		if !answered {
+			wfs.inodeToPath.NoteElsewhere(path, newPath, known.inode, fileInode)
+			entry = &filer_pb.Entry{}
+		}
+		wfs.moveRenamedLocally(path, newPath, &filer_pb.EventNotification{NewEntry: entry}, known.inode, newDir, newPathLock, entry.GetCommitTsNs())
+	}
+	for _, dir := range append(dirs, oldDir) {
+		wfs.purgeDirectoryCache(dir)
+	}
 }
 
 // catchUpMovedHandle gives the handle a replayed rename moved to path, with
@@ -464,6 +564,18 @@ func sameRenamedFile(source, moved *filer_pb.Entry) bool {
 		bytes.Equal(source.HardLinkId, moved.HardLinkId) &&
 		a.Mtime == b.Mtime && a.MtimeNs == b.MtimeNs && filer.FileSize(source) == filer.FileSize(moved) &&
 		a.SymlinkTarget == b.SymlinkTarget
+}
+
+// sameRenamedDirectory reports whether moved, found at a rename's destination,
+// is the directory source was, by its stored inode and creation time as in
+// sameRenamedFile. Its other times change with what is made in it, by this
+// mount as well, and tell nothing.
+func sameRenamedDirectory(source, moved *filer_pb.Entry) bool {
+	if !source.GetIsDirectory() || !moved.GetIsDirectory() {
+		return false
+	}
+	a, b := source.GetAttributes(), moved.GetAttributes()
+	return a.GetInode() != 0 && a.GetInode() == b.GetInode() && a.GetCrtime() == b.GetCrtime()
 }
 
 // renameSource is the entry a rename of oldPath moves, as this mount knows it

@@ -148,6 +148,9 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 				growthInFlight := !ms.option.VolumeGrowthDisabled && (initiatedGrow || vl.HasGrowRequest())
 				if growthInFlight {
 					growBlocker = ms.Topo.GrowthBlocker(option)
+					if growBlocker != nil && ms.Topo.CanGrowDegraded(option) {
+						growBlocker = nil
+					}
 				}
 				if growBlocker != nil {
 					if unserved := ms.unservedLayoutError(err, req, option); unserved != nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // unknownCallerId is the uid and gid (FUSE_INVALID_UIDGID) the kernel sends
@@ -90,17 +91,33 @@ func clearSupplementaryGroupCache() {
 func (wfs *WFS) Access(cancel <-chan struct{}, input *fuse.AccessIn) (code fuse.Status) {
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	_, _, entry, code := wfs.readNode(ctx, input.NodeId)
+	_, fh, entry, code := wfs.readNode(ctx, input.NodeId)
 	if code != fuse.OK {
 		return code
 	}
-	if entry == nil || entry.Attributes == nil {
+	uid, gid, mode, ok := wfs.accessPermissions(fh, entry)
+	if !ok {
 		return fuse.EIO
 	}
-	if hasAccess(input.Uid, input.Gid, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode, input.Mask) {
+	if hasAccess(input.Uid, input.Gid, uid, gid, mode, input.Mask) {
 		return fuse.OK
 	}
 	return fuse.EACCES
+}
+
+// accessPermissions reads owner and mode together: all that change them hold the
+// entry lock. The handle lock is not taken, a write holds it for a whole download.
+func (wfs *WFS) accessPermissions(fh *FileHandle, entry *filer_pb.Entry) (uid, gid, mode uint32, ok bool) {
+	if fh != nil {
+		fh.entry.RLock()
+		defer fh.entry.RUnlock()
+		entry = fh.entry.Entry
+	}
+	attr := entry.GetAttributes()
+	if attr == nil {
+		return 0, 0, 0, false
+	}
+	return attr.Uid, attr.Gid, attr.FileMode, true
 }
 
 func hasAccess(callerUid, callerGid, fileUid, fileGid uint32, perm uint32, mask uint32) bool {

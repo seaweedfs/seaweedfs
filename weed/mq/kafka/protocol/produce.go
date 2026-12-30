@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"slices"
 	"strings"
 	"time"
 
@@ -725,13 +727,17 @@ func (h *Handler) schemaBasedRecord(topic string, key []byte, value []byte) ([]b
 		if isSchematized {
 			var err error
 			keyDecodedMsg, err = h.schemaManager.DecodeMessage(key)
-			// a key of a schema such as "string" has no fields to add to the record
-			if err != nil && !errors.Is(err, schema.ErrNotRecord) {
+			// a key of a schema such as "string", or an empty one, has no fields to add to the record
+			if err != nil && !errors.Is(err, schema.ErrNotRecord) && !errors.Is(err, schema.ErrNoFieldSet) {
 				// Add delay before returning schema decoding error to prevent overloading
 				time.Sleep(100 * time.Millisecond)
 				return nil, nil, nil, nil, fmt.Errorf("failed to decode schematized key: %w", err)
 			}
 		}
+	}
+	// a Protobuf key with a message-index list is stored as it came, without key_ fields
+	if len(messageIndexes(keyDecodedMsg)) > 0 {
+		keyDecodedMsg = nil
 	}
 
 	// Check and decode value if schematized
@@ -793,14 +799,23 @@ func schemaOf(m *schema.DecodedMessage) *schema.DecodedMessage {
 	if m == nil {
 		return nil
 	}
-	return &schema.DecodedMessage{SchemaID: m.SchemaID, SchemaFormat: m.SchemaFormat, RecordType: m.RecordType}
+	return &schema.DecodedMessage{SchemaID: m.SchemaID, SchemaFormat: m.SchemaFormat, RecordType: m.RecordType,
+		Envelope: &schema.ConfluentEnvelope{Indexes: messageIndexes(m)}}
+}
+
+// messageIndexes is the list that says which message of a Protobuf schema m is, nil without one.
+func messageIndexes(m *schema.DecodedMessage) []int {
+	if m == nil || m.Envelope == nil {
+		return nil
+	}
+	return m.Envelope.Indexes
 }
 
 func sameSchema(a, b *schema.DecodedMessage) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.SchemaID == b.SchemaID && a.SchemaFormat == b.SchemaFormat
+	return a.SchemaID == b.SchemaID && a.SchemaFormat == b.SchemaFormat && slices.Equal(messageIndexes(a), messageIndexes(b))
 }
 
 // storeRecordSchemas records the schemas of a framed key and value for Fetch, and registers them
@@ -811,14 +826,15 @@ func (h *Handler) storeRecordSchemas(topic string, keyDecodedMsg, valueDecodedMs
 		h.storeTopicKeySchemaConfig(topic, keyDecodedMsg.SchemaID, keyDecodedMsg.SchemaFormat)
 		h.scheduleKeySchemaRegistration(topic, keyDecodedMsg.RecordType)
 	}
-	if valueDecodedMsg != nil && !h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat) {
-		h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat)
+	indexes := messageIndexes(valueDecodedMsg)
+	if valueDecodedMsg != nil && !h.hasTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat, indexes...) {
+		h.storeTopicSchemaConfig(topic, valueDecodedMsg.SchemaID, valueDecodedMsg.SchemaFormat, indexes...)
 		h.scheduleSchemaRegistration(topic, valueDecodedMsg.RecordType)
 	}
 }
 
 // hasTopicSchemaConfig checks if schema config already exists (read-only, fast path)
-func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format) bool {
+func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format, messageIndexes ...int) bool {
 	h.topicSchemaConfigMu.RLock()
 	defer h.topicSchemaConfigMu.RUnlock()
 
@@ -832,13 +848,14 @@ func (h *Handler) hasTopicSchemaConfig(topic string, schemaID uint32, schemaForm
 	}
 
 	// Check if the schema matches (avoid re-registration of same schema)
-	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat
+	return !config.valueFromRegistry && config.ValueSchemaID == schemaID && config.ValueSchemaFormat == schemaFormat &&
+		slices.Equal(config.ValueMessageIndexes, messageIndexes)
 }
 
 // storeTopicSchemaConfig stores original Kafka schema metadata (ID + format) for fetch path
 // This is kept in memory for performance when reconstructing Confluent messages during fetch.
 // The translated RecordType is persisted via background schema registration.
-func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format) error {
+func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFormat schema.Format, messageIndexes ...int) error {
 	// Store in memory cache for quick access during fetch operations
 	h.topicSchemaConfigMu.Lock()
 	defer h.topicSchemaConfigMu.Unlock()
@@ -855,6 +872,7 @@ func (h *Handler) storeTopicSchemaConfig(topic string, schemaID uint32, schemaFo
 
 	config.ValueSchemaID = schemaID
 	config.ValueSchemaFormat = schemaFormat
+	config.ValueMessageIndexes = messageIndexes
 	config.valueFromRegistry = false
 
 	return nil
@@ -1017,23 +1035,16 @@ func (h *Handler) ensureTopicKeySchemaFromRegistryCache(topicName string, schema
 	}
 }
 
-// getRecordTypeHash generates a simple hash for RecordType to use as a key
+// getRecordTypeHash tells record types apart, to register each of them once
 func (h *Handler) getRecordTypeHash(recordType *schema_pb.RecordType) uint32 {
 	if recordType == nil {
 		return 0
 	}
-
-	// Simple hash based on field count and first field name
-	hash := uint32(len(recordType.Fields))
-	if len(recordType.Fields) > 0 {
-		// Use first field name for additional uniqueness
-		firstFieldName := recordType.Fields[0].Name
-		for _, char := range firstFieldName {
-			hash = hash*31 + uint32(char)
-		}
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(recordType)
+	if err != nil {
+		return 0
 	}
-
-	return hash
+	return crc32.ChecksumIEEE(data)
 }
 
 // createCombinedRecordValue creates a RecordValue that combines fields from both key and value decoded messages

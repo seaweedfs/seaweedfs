@@ -18,7 +18,7 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte) error {
+func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte, lastTsNs int64) error {
 
 	chunk, ttlSec, err := f.assignAndUpload(ctx, targetFile, data)
 	if err != nil {
@@ -29,7 +29,7 @@ func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte
 	// expired shutdown deadline does not strand the chunk.
 	ctx = context.WithoutCancel(ctx)
 
-	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec)
+	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec, lastTsNs)
 }
 
 // These name, on a metadata log file, the filer that wrote it. The id in the
@@ -52,7 +52,7 @@ func (f *Filer) logWriterHost() string {
 
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
-func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32) error {
+func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32, lastTsNs int64) error {
 	// Expiry cleanup deletes by path under this lock, so it cannot remove the
 	// row this append writes after the old one expired.
 	if lt := f.EntryLockTable; lt != nil {
@@ -87,6 +87,10 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 	} else {
 		chunk.Offset = int64(TotalSize(entry.GetChunks()))
 	}
+
+	// A reader skips the chunk when its position is past this time, which is
+	// before the records if the clock was set back after they were stamped.
+	chunk.ModifiedTsNs = max(chunk.ModifiedTsNs, lastTsNs)
 
 	// append to existing chunks
 	entry.Chunks = append(entry.GetChunks(), chunk)

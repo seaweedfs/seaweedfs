@@ -71,6 +71,8 @@ func (c *commandEcEncode) Help() string {
 	  -batchSize: encode/rebalance/verify/delete this many volumes at a time (default 10; 0 = all in one batch)
 	  -volumeIds: comma-separated volume IDs to encode
 
+	Volumes without any live file are skipped.
+
 	Each batch is committed independently. If a later batch fails, earlier batches
 	are already encoded and their original volumes deleted.
 
@@ -160,6 +162,7 @@ func (c *commandEcEncode) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 			return err
 		}
 	}
+	volumeIds = ec.ExcludeEmptyVolumes(commandEnv.ecEnv(), writer, volumeIds, *maxParallelization)
 	if len(volumeIds) == 0 {
 		fmt.Println("No volumes, nothing to do.")
 		return nil

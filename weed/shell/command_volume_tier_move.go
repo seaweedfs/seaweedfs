@@ -612,10 +612,19 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		return fmt.Errorf("lock is lost")
 	}
 
+	// The freeze below is never saved, so a mark a server has saved is an operator's
+	// and outlasts the move, however it ends.
+	saved := make(map[string]*volume_server_pb.VolumeInfo)
+	for _, loc := range locations {
+		if saved[loc.Url], err = savedVolumeInfo(commandEnv, vid, loc.ServerAddress()); err != nil {
+			return fmt.Errorf("read the status of volume %d on %s: %w", vid, loc.Url, err)
+		}
+	}
+
 	// mark all replicas as read only
 	if marked, markErr := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, locations, false, false); markErr != nil {
 		// the failed replica may be half-marked
-		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations[:len(marked)+1], "")
+		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations[:len(marked)+1], saved, "")
 		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, locations[len(marked)].Url, markErr), restoreErr)
 	}
 	newAddress := pb.NewServerAddressFromDataNode(dst.dataNode)
@@ -633,7 +642,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		var restoreErr error
 		if !errors.Is(moveErr, volume_move.ErrSourceKeptReadonly) {
 			// mark all replicas as writable
-			restoreErr = restoreSurvivingReplicasWritable(commandEnv, vid, locations, "")
+			restoreErr = restoreSurvivingReplicasWritable(commandEnv, vid, locations, saved, "")
 		}
 
 		return errors.Join(fmt.Errorf("move volume %d %s => %s : %v", vid, locations[0].Url, dst.dataNode.Id, moveErr), restoreErr)
@@ -644,7 +653,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		if err = configureVolumeReplication(context.Background(), commandEnv.option.GrpcDialOption, vid, newAddress, *replicationString); err != nil {
 			// LiveMoveVolume already deleted sourceVolumeServer; mark surviving
 			// old replicas writable before aborting so the volume stays accessible.
-			restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
+			restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, saved, deletedSource)
 			return errors.Join(fmt.Errorf("configure replication %s on volume %d at %s: %v", *replicationString, vid, newAddress, err), restoreErr)
 		}
 	}
@@ -656,7 +665,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 	preserveServers, replicateErr := c.ensureReplicationFulfilled(ctx, commandEnv, writer, vid, toDiskType, toDataCenter, dst, *replicationString, ioBytePerSecond)
 	if replicateErr != nil {
 		// Replication not fully achieved — do NOT delete old replicas.
-		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
+		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, saved, deletedSource)
 		return errors.Join(fmt.Errorf("volume %d moved to %s but failed to fulfill replication, old replicas preserved: %v", vid, dst.dataNode.Id, replicateErr), restoreErr)
 	}
 
@@ -665,12 +674,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 	// Mark preserved pre-existing target-tier replicas as writable.
 	// They were marked read-only at the start of the move and would otherwise
 	// stay read-only since we're keeping rather than deleting them.
-	var leftReadonly []error
-	for _, loc := range kept {
-		if markErr := markVolumeWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, loc.ServerAddress(), true, false); markErr != nil {
-			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", vid, loc.Url, markErr))
-		}
-	}
+	restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, kept, saved, "")
 
 	// Remove old replicas that are NOT needed by the fulfilled replication.
 	for _, loc := range stale {
@@ -680,7 +684,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 			fmt.Fprintf(writer, "failed to delete volume %d on %s: %v\n", vid, loc.Url, err)
 		}
 	}
-	return errors.Join(leftReadonly...)
+	return restoreErr
 }
 
 // sortOldReplicas splits the replicas a finished move started from. Those on
@@ -751,15 +755,20 @@ func (c *commandVolumeTierMove) endCopy(id string) {
 }
 
 // restoreSurvivingReplicasWritable marks old replicas writable after a failure,
-// skipping the source that was already deleted by LiveMoveVolume. It returns the
-// replicas it could not mark.
-func restoreSurvivingReplicasWritable(commandEnv *CommandEnv, vid needle.VolumeId, locations []wdclient.Location, deletedSource pb.ServerAddress) error {
+// skipping the source that was already deleted by LiveMoveVolume. A replica with a
+// saved read-only mark goes back to that instead. It returns the replicas it could
+// not mark.
+func restoreSurvivingReplicasWritable(commandEnv *CommandEnv, vid needle.VolumeId, locations []wdclient.Location, saved map[string]*volume_server_pb.VolumeInfo, deletedSource pb.ServerAddress) error {
 	var leftReadonly []error
 	for _, loc := range locations {
 		if loc.ServerAddress() == deletedSource {
 			continue
 		}
-		if markErr := markVolumeWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, loc.ServerAddress(), true, false); markErr != nil {
+		readOnly, canDelete := saved[loc.Url].GetReadOnly(), saved[loc.Url].GetReadOnlyCanDelete()
+		if readOnly && !canDelete {
+			continue // which is how the freeze left it
+		}
+		if markErr := markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, vid, loc.ServerAddress(), !readOnly, canDelete, readOnly); markErr != nil {
 			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", vid, loc.Url, markErr))
 		}
 	}

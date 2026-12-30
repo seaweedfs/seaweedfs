@@ -6,9 +6,10 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -122,14 +123,14 @@ func TestScrubVolumeData(t *testing.T) {
 				t.Fatalf("failed to stat index file: %v", err)
 			}
 
-			v := Volume{
-				DataBackend: backend.NewDiskFile(datFile),
-				volumeInfo: &volume_server_pb.VolumeInfo{
-					Version: uint32(tc.version),
-				},
+			dataBackend := backend.NewDiskFile(datFile)
+			dataSize, _, err := dataBackend.GetStat()
+			if err != nil {
+				t.Fatalf("failed to stat data file: %v", err)
 			}
+			scrub := volumeScrub{version: tc.version, idxFile: idxFile, idxFileSize: idxStat.Size(), dataBackend: dataBackend, dataSize: dataSize}
 
-			got, gotErrs := v.scrubVolumeData(idxFile, idxStat.Size())
+			got, gotErrs := scrub.run()
 
 			if got != tc.want {
 				t.Errorf("expected %d files processed, got %d", tc.want, got)
@@ -561,16 +562,7 @@ func localTombstoneOffset(t *testing.T, v *Volume, id uint64) types.Offset {
 // scrubVolumeErrors runs a full scrub over the volume's current .idx.
 func scrubVolumeErrors(t *testing.T, v *Volume) []error {
 	t.Helper()
-	idxFile, err := os.OpenFile(v.FileName(".idx"), os.O_RDONLY, 0644)
-	if err != nil {
-		t.Fatalf("open .idx: %v", err)
-	}
-	defer idxFile.Close()
-	idxStat, err := idxFile.Stat()
-	if err != nil {
-		t.Fatalf("stat .idx: %v", err)
-	}
-	_, errs := v.scrubVolumeData(idxFile, idxStat.Size())
+	_, errs := v.Scrub()
 	return errs
 }
 
@@ -656,5 +648,125 @@ func TestMaxNeedleEnd(t *testing.T) {
 	badEnd := badNm.MaxNeedleEnd()
 	if badEnd <= datSize {
 		t.Fatalf("after dangling-entry inject MaxNeedleEnd (%d) should exceed dat_size (%d)", badEnd, datSize)
+	}
+}
+
+// A scrub leaves the volume to writes, deletes and a vacuum, and checks it as it
+// was when the scrub began.
+func TestScrubGoesOnWhileTheVolumeChanges(t *testing.T) {
+	if scrubHoldsLock {
+		t.Skip("a vacuum waits for a scrub here")
+	}
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	write := func(id uint64) {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id := uint64(1); id <= 10; id++ {
+		write(id)
+	}
+
+	v.dataFileAccessLock.RLock()
+	scrub, err := v.openScrub()
+	v.dataFileAccessLock.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scrub.close()
+	check := func(when string) {
+		if count, errs := scrub.run(); count != 10 || len(errs) != 0 {
+			t.Errorf("%s: %d files, errors %v", when, count, errs)
+		}
+	}
+	check("unchanged")
+	write(3)
+	write(11)
+	if _, err := v.deleteNeedle2(newEmptyNeedle(5), false); err != nil {
+		t.Fatal(err)
+	}
+	check("after writes and a delete")
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatal(err)
+	}
+	check("after a vacuum")
+	if count, errs := v.Scrub(); count != 10 || len(errs) != 0 {
+		t.Errorf("a new scrub: %d files, errors %v", count, errs)
+	}
+}
+
+type scrubOnSyncBackend struct {
+	backend.BackendStorageFile
+	onSync func()
+}
+
+func (b *scrubOnSyncBackend) Sync() error {
+	b.onSync()
+	return b.BackendStorageFile.Sync()
+}
+
+// A write that is synced is in the .dat before it is in the index.
+func TestScrubWaitsForAWriteThatIsSynced(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	var count int64
+	var errs []error
+	done := make(chan struct{})
+	v.DataBackend = &scrubOnSyncBackend{v.DataBackend, sync.OnceFunc(func() {
+		go func() {
+			defer close(done)
+			count, errs = v.Scrub()
+		}()
+		select {
+		case <-done:
+		case <-time.After(300 * time.Millisecond):
+		}
+	})}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, true, false); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if count != 1 || len(errs) != 0 {
+		t.Errorf("%d files, errors %v", count, errs)
+	}
+}
+
+// What was appended since does not complete a record that was cut short when the
+// scrub began.
+func TestScrubDoesNotReadPastTheDataItOpened(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for id := uint64(1); id <= 2; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scrub, err := v.openScrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scrub.close()
+	scrub.dataSize -= types.NeedlePaddingSize
+	_, errs := scrub.run()
+	if len(errs) != 2 || errs[0].Error() != "failed to read needle 2 on volume 1: EOF" {
+		t.Errorf("errors %v", errs)
 	}
 }

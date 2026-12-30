@@ -417,7 +417,8 @@ func forwardedWriteTsNs(event *filer_pb.SubscribeMetadataResponse, logTsNs int64
 // a cooling-off window closes, so the forward is re-routed by this filer's ring
 // until shortly after its latest window ends, then the refusal surfaces. It
 // also surfaces once this filer's ring names itself: a caller may have checked
-// the entry before routing, and that check is stale after the wait.
+// the entry before routing, and that check is stale after the wait. An owner
+// that does not know this filer yet (unknownToOwner) counts as one that refuses.
 func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send func(owner pb.ServerAddress) error) (handled bool, err error) {
 	var firstRefusal time.Time
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
@@ -434,6 +435,9 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 			// stale as after a refusal
 			err = notWriteOwnerError(key, fs.option.Host)
 			continue
+		}
+		if unknownToOwner(err) {
+			err = notWriteOwnerError(key, owner)
 		}
 		if !filer_pb.IsNotWriteOwner(err) {
 			return true, err
@@ -614,7 +618,20 @@ func (fs *FilerServer) checkMovedMarker(ctx context.Context, isMoved bool, owner
 	if !isMoved || owner == "" || owner == fs.option.Host || fs.movedFromPeer(ctx, isMoved) {
 		return nil
 	}
-	return status.Errorf(codes.PermissionDenied, "is_moved not sent by a ring member; the key's owner is %s", owner)
+	return status.Errorf(codes.PermissionDenied, movedMarkerRefusal+"; the key's owner is %s", owner)
+}
+
+// movedMarkerRefusal starts the message of checkMovedMarker's refusal.
+const movedMarkerRefusal = "is_moved not sent by a ring member"
+
+// unknownToOwner reports whether err is checkMovedMarker's refusal of a request
+// that this filer passed on: the owner does not have this filer in its ring. One
+// that starts while the filers move to a new master has an incomplete ring for a
+// second or two. The owner takes the marker for a client's then, but the client
+// did not set it, so the refusal is no verdict on its request.
+func unknownToOwner(err error) bool {
+	st, ok := util.ServerStatus(err)
+	return ok && st.Code() == codes.PermissionDenied && strings.HasPrefix(st.Message(), movedMarkerRefusal)
 }
 
 // checkForwardedWrite admits a routed write that arrived with is_moved only on

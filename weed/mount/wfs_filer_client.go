@@ -26,11 +26,22 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 }
 
 // isRetryableFilerCall decides whether withFilerClient tries a failed call
-// again. A filer verdict, such as a read-only path, and a consumer that
+// again. A filer's answer, such as a read-only path, and a consumer that
 // stopped following are final whatever their message says, and the path or
 // cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+	return !filerAnswered(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+}
+
+// filerAnswered reports whether err is what a filer said about the entry, which
+// another filer would say too: a verdict, no entry there, or an entry that is
+// not the one the request expects. An update answers the last two with a status.
+func filerAnswered(err error) bool {
+	if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) {
+		return true
+	}
+	st, answered := util.ServerStatus(err)
+	return answered && (st.Code() == codes.NotFound || st.Code() == codes.FailedPrecondition)
 }
 
 // endsFollowAttempt reports a metadata follow its consumer ended, for good or
@@ -82,12 +93,11 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 
 			if err != nil {
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
-				// A verdict or a missing entry is the filer's answer, and
-				// another filer would give the same one. Stop here, so that a
-				// later filer's transport error cannot replace it and turn it
-				// into a retry. A consumer that stopped following, or asked to
-				// resubscribe, is done with this attempt on every filer.
-				if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) || endsFollowAttempt(err) {
+				// Stop at a filer's answer, so that a later filer's transport
+				// error cannot replace it and turn it into a retry. A consumer
+				// that stopped following, or asked to resubscribe, is done with
+				// this attempt on every filer.
+				if filerAnswered(err) || endsFollowAttempt(err) {
 					atomic.StoreInt32(&wfs.option.filerIndex, answered)
 					return err
 				}
@@ -137,11 +147,19 @@ var errNoAnswer = errors.New("the filer did not answer")
 // use up the time the next connection needs. The walk runs ask once per filer
 // and the last one to run speaks for the attempt, so ask resets whatever it
 // sets.
+//
+// What lost the answer, a filer or a load balancer that restarts, also turns
+// new connections away for a while, and all attempts would be over within
+// milliseconds. So askAfresh waits after an attempt that was turned away, and
+// does not count those of the first quarter of a call bound.
+//
 // askAfresh reports whether a filer answered.
 func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) bool {
 	ctx, cancel := context.WithTimeout(ctx, askAgainAttempts*wfs.filerRPCWait())
 	defer cancel()
-	for attempt := 1; attempt <= askAgainAttempts && ctx.Err() == nil; attempt++ {
+	outageEnds := time.Now().Add(wfs.filerRPCWait() / 4)
+	pause, longestPause := wfs.filerRPCWait()/100, wfs.filerRPCWait()/20
+	for attempt := 1; attempt <= askAgainAttempts && ctx.Err() == nil; {
 		var answered bool
 		wait := wfs.filerRPCWait()
 		if deadline, ok := ctx.Deadline(); ok {
@@ -152,6 +170,7 @@ func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, cli
 		if n := len(wfs.option.FilerAddresses); n > 1 {
 			wait /= time.Duration(n)
 		}
+		asked := time.Now()
 		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			answered = false
 			attemptCtx, cancelAttempt := context.WithTimeout(ctx, wait)
@@ -167,6 +186,22 @@ func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, cli
 		})
 		if answered {
 			return true
+		}
+		turnedAway := time.Since(asked) < wait/2
+		if !turnedAway || time.Now().After(outageEnds) {
+			attempt++
+		}
+		if turnedAway && attempt <= askAgainAttempts {
+			if pause > wait {
+				pause = wait
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(pause):
+			}
+			if pause *= 2; pause > longestPause {
+				pause = longestPause
+			}
 		}
 	}
 	return false

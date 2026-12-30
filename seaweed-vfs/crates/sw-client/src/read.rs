@@ -17,6 +17,7 @@ use crate::cache::ChunkCache;
 use crate::filer::FilerClient;
 use crate::filer_pb::{Entry, FileChunk, FileChunkManifest, FileId};
 use crate::location_cache::LocationCache;
+use crate::security::SigningKey;
 use crate::transport::{HttpTransport, VolumeTransport};
 
 /// Max chunk fetches in flight per `read_file` call (the read's own chunks).
@@ -161,6 +162,8 @@ impl Drop for GateGuard {
 #[derive(Clone)]
 pub struct VolumeReader {
     transport: Arc<dyn VolumeTransport>,
+    /// Signs reads when the volume servers ask for it.
+    read_key: Option<SigningKey>,
     location_cache: Arc<LocationCache>,
     /// fileId -> whole-chunk bytes (immutable needles, coherence-safe).
     chunks: Arc<Mutex<ChunkCache>>,
@@ -203,12 +206,18 @@ impl VolumeReader {
     ) -> Self {
         Self {
             transport,
+            read_key: None,
             location_cache: Arc::new(LocationCache::new()),
             chunks: Arc::new(Mutex::new(ChunkCache::new(chunk_cache_cap_bytes))),
             prefetch_sem: Arc::new(tokio::sync::Semaphore::new(PREFETCH_CONCURRENCY)),
             streams: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_read_key(mut self, read_key: Option<SigningKey>) -> Self {
+        self.read_key = read_key;
+        self
     }
 
     async fn locations(&self, client: &mut FilerClient, vid: u32) -> Result<Vec<String>> {
@@ -276,7 +285,11 @@ impl VolumeReader {
         file_id: &str,
         range: Option<(u64, u64)>,
     ) -> Result<Vec<u8>> {
-        let result = self.transport.read(urls, file_id, range).await;
+        let auth = self.read_key.as_ref().map(|key| key.sign_file_id(file_id));
+        let result = self
+            .transport
+            .read_with_auth(urls, file_id, range, auth.as_deref().unwrap_or_default())
+            .await;
         if result.is_err() {
             self.invalidate_after_failure(file_id, urls);
         }
