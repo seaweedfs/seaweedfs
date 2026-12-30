@@ -85,6 +85,9 @@ if [ "$MODE" = secure ]; then
     ended() { ! kill -0 "${pids[-1]}" || mountpoint -q "$WORK/a"; }
     wait_for "refusal of a mount without security.toml" ended
     mountpoint -q "$WORK/a" && { echo "a mount without security.toml was let in" >&2; exit 1; }
+    wait "${pids[-1]}" && { echo "a mount without security.toml ended without an error" >&2; exit 1; }
+    grep -qE '^Error: (GetFilerConfiguration|connecting to filer)' "$WORK/refused.log" ||
+        { echo "a mount without security.toml failed before it asked the filer" >&2; exit 1; }
     unset 'pids[-1]'
 fi
 for mnt in a b; do
