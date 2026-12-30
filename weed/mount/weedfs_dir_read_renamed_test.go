@@ -338,8 +338,9 @@ func TestListingOfADirectoryThatAnotherClientRenames(t *testing.T) {
 				m.wfs.metaCache.WaitForEntryInvalidations()
 				checkDirectoryAt(t, m.wfs, m.dir, tc.path)
 				m.srv.lookups.Store(0)
-				if code := (&listedPlus{}).read(m.wfs, m.dir, dhid, true); code != fuse.OK || m.srv.lookups.Load() > 2 {
-					t.Errorf("listed again: %v, after %d lookups", code, m.srv.lookups.Load())
+				again := &listedPlus{}
+				if code := again.read(m.wfs, m.dir, dhid, true); code != fuse.OK || !slices.Equal(again.names, m.names) || m.srv.lookups.Load() > 2 {
+					t.Errorf("listed again: %d of %d names, %v, after %d lookups", len(again.names), len(m.names), code, m.srv.lookups.Load())
 				}
 				if tc.path != newDirName {
 					return // the first rename can still be the last that a reply knows of
