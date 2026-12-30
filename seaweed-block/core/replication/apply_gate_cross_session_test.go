@@ -58,7 +58,7 @@ func TestApplyGate_CloseAndLowerSeedNeverEraseReplicaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate.CloseSession(1)
-	if _, _, _, found := gate.SessionState(1); found {
+	if _, _, found := gate.SessionState(1); found {
 		t.Fatal("closed session coverage retained")
 	}
 	if err := gate.ApplyRecovery(recoveryLineage(2, 120), 5, makeData(0xAA), 95); err != nil {

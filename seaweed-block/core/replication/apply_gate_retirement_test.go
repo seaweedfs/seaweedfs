@@ -42,7 +42,7 @@ func TestApplyGate_WireSessionTurnoverRetiresSettledCoverage(t *testing.T) {
 			t.Fatal(err)
 		}
 		if session > 1 {
-			if _, _, _, found := gate.SessionState(session - 1); found {
+			if _, _, found := gate.SessionState(session - 1); found {
 				t.Fatalf("settled session coverage survived turnover: session=%d", session-1)
 			}
 		}

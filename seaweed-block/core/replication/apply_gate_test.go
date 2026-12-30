@@ -265,7 +265,7 @@ func TestApplyGate_OptionCHybrid_BlockStoreFallback_NoSeed(t *testing.T) {
 		t.Fatalf("BlockStore-backed gate failed first apply: %v", err)
 	}
 	// SessionState should reflect 1 applied + 1 covered.
-	a, _, c, found := gate.SessionState(7)
+	a, c, found := gate.SessionState(7)
 	if !found {
 		t.Fatal("session state missing after first apply")
 	}
@@ -410,11 +410,11 @@ func TestApplyGate_CloseSession_ReleasesState(t *testing.T) {
 	gate, _ := newGate(t)
 	lin := recoveryLineage(7, 100)
 	gate.ApplyRecovery(lin, 5, makeData(0xAA), 30)
-	if _, _, _, found := gate.SessionState(7); !found {
+	if _, _, found := gate.SessionState(7); !found {
 		t.Fatal("session 7 should exist before close")
 	}
 	gate.CloseSession(7)
-	if _, _, _, found := gate.SessionState(7); found {
+	if _, _, found := gate.SessionState(7); found {
 		t.Fatal("session 7 should be gone after close")
 	}
 }

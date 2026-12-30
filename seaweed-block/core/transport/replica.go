@@ -52,6 +52,9 @@ type RecoveryPrefixHook interface {
 	CertifiedPrefix() uint64
 }
 
+// LivePrefixHook is told that the store holds every entry through lsn.
+type LivePrefixHook interface{ HoldsThrough(lsn uint64) }
+
 type ApplyHook interface {
 	// ApplyRecovery routes the entry through the recovery-lane apply
 	// path. Stale entries (LSN <= per-LBA applied) skip data + advance
@@ -537,6 +540,12 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					err := apply(func() error {
 						if lane == mutationLaneRecovery {
 							return r.applyHook.ApplyRecovery(entry.Lineage, entry.LBA, entry.Data, entry.LSN)
+						}
+						// The epoch table is valid here: no recovery is under way
+						// and none was cut short, so the store holds every entry
+						// below its next LSN. Without a table nothing says so.
+						if hook, ok := r.applyHook.(LivePrefixHook); ok && r.epochs != nil {
+							hook.HoldsThrough(r.store.NextLSN() - 1)
 						}
 						return r.applyHook.ApplyLive(entry.Lineage, entry.LBA, entry.Data, entry.LSN)
 					})
