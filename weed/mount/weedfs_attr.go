@@ -1013,7 +1013,10 @@ func (wfs *WFS) mayMakeNameIn(ctx context.Context, inode uint64, dir util.FullPa
 	if wfs.removedDirAt(inode, dir) == nil {
 		return fuse.OK
 	}
-	_, _, status := wfs.maybeLoadEntry(ctx, dir) // it may be there again
+	entry, _, status := wfs.maybeLoadEntry(ctx, dir) // it may be there again
+	if status == fuse.OK && !entry.IsDirectory {
+		return fuse.ENOENT // the filer would make the name below a file
+	}
 	return status
 }
 
