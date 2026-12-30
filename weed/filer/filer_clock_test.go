@@ -491,6 +491,31 @@ func TestAFilerFarOffGoesByTheTimeOfMost(t *testing.T) {
 	expect(0, "while as many have another time")
 }
 
+// What a filer saves of its log's clock, and what it goes on from when it starts
+// again, are by the time of most, too.
+func TestTheKeptClockGoesByTheTimeOfMost(t *testing.T) {
+	for name, most := range map[string]time.Duration{"ahead": 140 * time.Second, "behind": -140 * time.Second} {
+		t.Run(name, func(t *testing.T) {
+			store := newStubFilerStore()
+			for _, run := range []string{"first", "second"} {
+				f := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.1:8888", "", "", "", "", 255, nil)
+				t.Cleanup(func() { close(f.deletionQuit) })
+				for _, clock := range addTestMasters(t, f, 3) {
+					clock.Store(int64(most))
+				}
+				f.SetStore(store)
+				f.StartClock("10.0.0.1:8888", nil)
+				for what, tsNs := range map[string]int64{"start": f.startedTsNs, "stamp": f.LogFenceTsNs()} {
+					if ahead := time.Until(time.Unix(0, tsNs)); (ahead - most).Abs() > 5*time.Second {
+						t.Errorf("%s run: its %s is %v ahead of the host's clock, want %v", run, what, ahead, most)
+					}
+				}
+				f.keepMetaLogClock(0)
+			}
+		})
+	}
+}
+
 // follow returns a filer with a store of its own, and its subscription to p.
 func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan struct{}) error) {
 	address := serveTestPeer(t, p)
@@ -590,6 +615,7 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	start := func(host pb.ServerAddress) *Filer {
 		f := NewFiler(pb.ServerDiscovery{}, nil, host, "", "", "", "", 255, nil)
 		f.SetStore(store)
+		f.StartClock(host, nil)
 		followSelf(f, host)
 		return f
 	}
@@ -605,9 +631,9 @@ func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T
 	}
 
 	first := start("10.0.0.1:8888")
-	// what a filer stamps right after it got its store is covered already
+	// what a filer stamps right after its start is covered already
 	if _, err := store.KvGet(context.Background(), []byte(first.metaLogClockKey())); err != nil {
-		t.Fatalf("nothing is saved yet when the store is set: %v", err)
+		t.Fatalf("nothing is saved yet when the clock is started: %v", err)
 	}
 	reported := first.LocalDeliveredThroughTsNs(time.Now().Add(5 * time.Minute).UnixNano())
 	stop(first)

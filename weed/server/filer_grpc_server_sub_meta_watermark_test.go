@@ -181,7 +181,7 @@ func TestIdleHeartbeatGoesByTheTimeOfMost(t *testing.T) {
 	const ahead = 140 * time.Second
 	lb := log_buffer.NewLogBuffer("hb-clock-test", time.Minute, nil, nil, nil)
 	defer lb.ShutdownLogBuffer()
-	f := &filer.Filer{LocalMetaLogBuffer: lb}
+	f := &filer.Filer{LocalMetaLogBuffer: lb, Store: filer.NewFilerStoreWrapper(newRenameTestStore())}
 	setTimeOfMost(t, f, ahead)
 	fs := &FilerServer{filer: f}
 	req := &filer_pb.SubscribeMetadataRequest{ClientSupportsIdleHeartbeat: true}

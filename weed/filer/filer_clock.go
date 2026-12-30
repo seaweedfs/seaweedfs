@@ -172,6 +172,9 @@ func (f *Filer) StartClock(self pb.ServerAddress, nodes []*master_pb.ClusterNode
 		}
 	}
 	f.startedTsNs += int64(f.metaLogInflight.clock.offset)
+	// Not before: the first save is a stamp, too.
+	f.restoreMetaLogClock()
+	f.keepMetaLogClock(LogFlushInterval)
 }
 
 // LoopCheckClock asks them again every now and then: a clock can also run too fast
@@ -391,7 +394,7 @@ func (f *Filer) keepMetaLogClock(untilNext time.Duration) {
 	reached := f.metaLogInflight.fence()
 	end := reached
 	if untilNext > 0 {
-		end = max(reached, time.Now().Add(untilNext).UnixNano()) + int64(time.Second)
+		end = max(reached, f.Now().Add(untilNext).UnixNano()) + int64(time.Second)
 	}
 	value := make([]byte, 16)
 	util.Uint64toBytes(value, uint64(reached))
@@ -421,7 +424,7 @@ func (f *Filer) restoreMetaLogClock() {
 		return
 	}
 	reached, end := int64(util.BytesToUint64(value[:8])), int64(util.BytesToUint64(value[8:]))
-	if behind := time.Duration(reached - time.Now().UnixNano()); behind > 0 {
+	if behind := time.Duration(reached - f.Now().UnixNano()); behind > 0 {
 		glog.Warningf("the clock is %v behind what this filer has already reported: changes are stamped after that until the clock has passed it", behind)
 		f.metaLogInflight.delivered(end)
 		f.startedTsNs = max(f.startedTsNs, end) // what the last run wrote is from before this start
