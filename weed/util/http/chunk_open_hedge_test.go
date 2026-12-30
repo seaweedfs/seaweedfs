@@ -141,17 +141,28 @@ func TestOpenChunkEndsWithItsContext(t *testing.T) {
 		t.Fatalf("error %v, want that of the context", err)
 	}
 	waitFor(t, "both requests to be given up", func() bool { return silent[0].abandoned.Load()+silent[1].abandoned.Load() == 2 })
+}
 
-	// also when a location has failed before
-	ctx, cancel = context.WithCancel(context.Background())
+// A location that failed earlier does not hide that the context has ended.
+func TestOpenChunkReportsItsContextAfterAFailure(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 10*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	broken := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { http.Error(w, "disk error", 500) })
-	last := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
-		cancel()
-		<-r.Context().Done()
+	failure := errors.New("disk error")
+	hedged, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	_, _, err := OpenChunk(ctx, []string{"http://broken/3,abc", "http://silent/3,abc"}, func(_ context.Context, url string) (*http.Response, error) {
+		if strings.Contains(url, "broken") {
+			<-hedged
+			return nil, failure
+		}
+		close(hedged)
+		time.AfterFunc(50*time.Millisecond, cancel)
+		<-release
+		return nil, errors.New("released")
 	})
-	_, _, err := openFrom(ctx, broken.url(), last.url())
-	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "500") {
-		t.Fatalf("error %v, want that of the context and of the location that failed", err)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, failure) {
+		t.Fatalf("error %v, want that of the context and of the location", err)
 	}
 }
