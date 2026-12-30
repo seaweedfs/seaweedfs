@@ -1725,8 +1725,8 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 }
 
 /* Fetch the attributes of `dentry` unless that was done within the TTL (e.g. by the
- * lookup/readdir that just populated this inode). An error means that it is gone
- * or names another object now. */
+ * lookup/readdir that just populated this inode). -ENOENT and -ESTALE mean that it
+ * is gone or names another object now, -EAGAIN that it changed meanwhile. */
 static int swvfs_refresh_attr(struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
@@ -1740,7 +1740,7 @@ static int swvfs_refresh_attr(struct dentry *dentry)
 		return 0;
 	r = swvfs_req_from_dentry(SWVFS_OP_GETATTR, dentry);
 	if (IS_ERR(r))
-		return 0;
+		return PTR_ERR(r);
 	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
 
 	/* The identity this stat targets, AND its type. The daemon
@@ -1763,15 +1763,41 @@ static int swvfs_refresh_attr(struct dentry *dentry)
 	}
 	err = swvfs_send(r);
 
-	if (err == 0 && r->reply.attr.ino) {
-		/* Drop the reply if an invalidation raced this
-		 * upcall: it may predate the change, and applying
-		 * it would re-stamp stale attrs as fresh. Leaving
-		 * i_private clear makes the next getattr re-fetch. */
-		if (atomic_read(&SWVFS_I(inode)->cache_gen) == gen)
-			swvfs_apply_attr(inode, &r->reply.attr);
-	}
+	/* Drop the reply if an invalidation raced this
+	 * upcall: it may predate the change, and applying
+	 * it would re-stamp stale attrs as fresh. Leaving
+	 * i_private clear makes the next getattr re-fetch. */
+	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) != gen)
+		err = -EAGAIN;
+	else if (err == 0 && r->reply.attr.ino)
+		swvfs_apply_attr(inode, &r->reply.attr);
 	swvfs_free_req(r);
+	return err;
+}
+
+/* The size that an append goes after has to be the current one: a cached size
+ * would put it over what another client appended. */
+static int swvfs_refresh_for_append(struct dentry *dentry)
+{
+	int tries = 30, err;
+
+	do {
+		err = swvfs_refresh_attr(dentry);
+	} while (err == -EAGAIN && --tries);
+	return err;
+}
+
+static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
+			      struct kstat *stat, u32 request_mask,
+			      unsigned int flags)
+{
+	int err = swvfs_refresh_attr(path->dentry);
+
+	if (err == -ENOENT || err == -ESTALE) {
+		/* Stop serving the cached inode: re-resolve the name. */
+		d_drop(path->dentry);
+		return err;
+	}
 	/* Any OTHER upcall failure — a transient RPC timeout
 	 * (-ETIMEDOUT), a brief daemon reconnect (-ENOTCONN),
 	 * -EINTR, or an -EIO from a failed identity re-lookup —
@@ -1782,20 +1808,6 @@ static int swvfs_refresh_attr(struct dentry *dentry)
 	 * `ls -l` from erroring mid-directory on a momentary hiccup.
 	 * Only a DEFINITE identity/existence error
 	 * refuses to serve the cache. */
-	return err == -ENOENT || err == -ESTALE ? err : 0;
-}
-
-static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
-			      struct kstat *stat, u32 request_mask,
-			      unsigned int flags)
-{
-	int err = swvfs_refresh_attr(path->dentry);
-
-	if (err) {
-		/* Stop serving the cached inode: re-resolve the name. */
-		d_drop(path->dentry);
-		return err;
-	}
 	SWVFS_FILLATTR(idmap, request_mask, d_inode(path->dentry), stat);
 	return 0;
 }
@@ -2371,14 +2383,13 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	plen = strlen(path);
 
 	inode_lock(inode);
-	/* An append goes after what another client appended. The write itself
-	 * finds out if the file is gone. */
 	if (iocb->ki_flags & IOCB_APPEND)
-		swvfs_refresh_attr(file->f_path.dentry);
+		err = swvfs_refresh_for_append(file->f_path.dentry);
 	/* As in generic_file_write_iter, which this replaces: the position of an
 	 * append and the size limits, then the set-id bits and capabilities that
 	 * a write clears. */
-	written = generic_write_checks(iocb, from);
+	if (!err)
+		written = generic_write_checks(iocb, from);
 	if (written > 0)
 		err = file_remove_privs(file);
 	/* That may have brought a new size, which is where an append goes. */
