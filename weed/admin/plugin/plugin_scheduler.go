@@ -89,7 +89,8 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 
 		r.setLaneLoopState(ls, "", "sleeping")
 		idleSleep := LaneIdleSleep(ls.lane)
-		if nextRun := r.earliestLaneDetectionAt(ls.lane, ls.runningJobTypes()); !nextRun.IsZero() {
+		// Without a worker nothing that is due can start. One that connects wakes the lane.
+		if nextRun := r.earliestLaneDetectionAt(ls.lane, ls.runningJobTypes()); !nextRun.IsZero() && len(r.detectableLaneJobTypes(ls.lane)) > 0 {
 			if until := time.Until(nextRun); until <= 0 {
 				idleSleep = 0
 			} else if until < idleSleep {
@@ -130,14 +131,7 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 func (r *Plugin) runLaneSchedulerIteration(ls *schedulerLaneState) bool {
 	r.expireStaleJobs(time.Now().UTC())
 
-	allJobTypes := r.registry.DetectableJobTypes()
-	// Filter to only job types belonging to this lane.
-	var jobTypes []string
-	for _, jt := range allJobTypes {
-		if JobTypeLane(jt) == ls.lane {
-			jobTypes = append(jobTypes, jt)
-		}
-	}
+	jobTypes := r.detectableLaneJobTypes(ls.lane)
 	if len(jobTypes) == 0 {
 		r.setLaneLoopState(ls, "", "idle")
 		return false
@@ -150,6 +144,13 @@ func (r *Plugin) runLaneSchedulerIteration(ls *schedulerLaneState) bool {
 		return r.runLaneSchedulerIterationSequential(ls, jobTypes)
 	}
 	return r.runLaneSchedulerIterationConcurrent(ls, jobTypes)
+}
+
+// detectableLaneJobTypes returns the job types of the lane that a connected worker can detect.
+func (r *Plugin) detectableLaneJobTypes(lane SchedulerLane) []string {
+	return slices.DeleteFunc(r.registry.DetectableJobTypes(), func(jobType string) bool {
+		return JobTypeLane(jobType) != lane
+	})
 }
 
 // dueJobType pairs a job type with its resolved scheduling policy.

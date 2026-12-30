@@ -139,3 +139,29 @@ func TestRunningJobTypeStartsAgainOnlyAfterItEnds(t *testing.T) {
 	awaitSignal(t, "detection of the long job type once its run ended", worker.detections[longJobType])
 	awaitSignal(t, "second long job", worker.started)
 }
+
+// Without a worker the lane rests, also when a detection is due, and it keeps its
+// detection times for the worker that connects next.
+func TestLaneWithoutAWorkerRests(t *testing.T) {
+	p, worker := newConcurrentLanePlugin(t)
+	awaitSignal(t, "long job", worker.started)
+	awaitSignal(t, "first detection of the short job type", worker.detections[shortJobType])
+	worker.finish <- struct{}{}
+	ls := p.lanes[LaneIceberg]
+	require.Eventually(t, func() bool { return len(ls.runningJobTypes()) == 0 }, 5*time.Second, time.Millisecond)
+
+	p.registry.Remove("worker-a")
+	due := time.Now().UTC().Add(-time.Second)
+	setNextDetection(p, shortJobType, due)
+	time.Sleep(50 * time.Millisecond)
+	before := p.snapshotLaneLoopState(ls).lastIterationCompleted
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, before, p.snapshotLaneLoopState(ls).lastIterationCompleted, "the lane does not rest without a worker")
+	require.Equal(t, due, p.earliestLaneDetectionAt(LaneIceberg, nil))
+
+	p.registry.UpsertFromHello(&plugin_pb.WorkerHello{WorkerId: "worker-a", Capabilities: []*plugin_pb.JobTypeCapability{
+		{JobType: shortJobType, CanDetect: true, MaxDetectionConcurrency: 1},
+	}})
+	p.wakeScheduler()
+	awaitSignal(t, "detection of the due job type once a worker is there", worker.detections[shortJobType])
+}
