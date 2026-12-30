@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"runtime"
@@ -27,8 +28,18 @@ const (
 // peerRenamesDir applies the event of another client's rename of the directory
 // stored with the number dirNumber.
 func peerRenamesDir(wfs *WFS, from, to util.FullPath) {
+	peerRenamesNumberedDir(wfs, from, to, dirNumber)
+}
+
+func peerRenamesNumberedDir(wfs *WFS, from, to util.FullPath, number uint64) {
+	peerRenamedDirAt(wfs, from, to, number, time.Now().UnixNano())
+}
+
+// peerRenamedDirAt is peerRenamesNumberedDir for a rename with this commit stamp, 0
+// from a filer that stamps none.
+func peerRenamedDirAt(wfs *WFS, from, to util.FullPath, number uint64, renamedNs int64) {
 	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{
-		Path: from, RenamedTo: to, WasDirectory: true, Inode: dirNumber, TsNs: time.Now().UnixNano(),
+		Path: from, RenamedTo: to, WasDirectory: true, Inode: number, TsNs: cmp.Or(renamedNs, time.Now().UnixNano()), RenamedNs: renamedNs,
 	})
 }
 
@@ -286,7 +297,7 @@ func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
 		t.Fatal("the listed directory is not another one")
 	}
 	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber+2, true)
-	if wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1) {
+	if wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1, 0) {
 		t.Error("the listing replaced what the lookup found")
 	}
 	if d := wfs.inodeToPath.dirStateOf(newDirName); d.fileInode != dirNumber+2 {
@@ -306,7 +317,7 @@ func TestListingFindsTheDirectoryAfterTheEventOfTheRemoval(t *testing.T) {
 		t.Fatal("the listed directory is not another one")
 	}
 	wfs.inodeToPath.ForgetFileInode(newDirName, dirNumber)
-	if !wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1) {
+	if !wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1, 0) {
 		t.Error("the listing did not note the directory it found")
 	}
 	if path, code := wfs.inodeToPath.GetPath(before); code == fuse.OK {

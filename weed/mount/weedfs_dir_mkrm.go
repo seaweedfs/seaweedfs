@@ -148,7 +148,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	wfs.mapPbIdFromFilerToLocal(newEntry)
 
 	wfs.releaseDeletedName(entryFullPath)
-	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true)
+	inode = wfs.inodeToPath.LookupStored(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true, madeTsNs)
 
 	// A new directory is empty, so it is cached right away: the first Lookup
 	// or ReadDir inside it needs no filer round-trip.

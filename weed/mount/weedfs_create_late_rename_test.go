@@ -772,7 +772,7 @@ func TestMoveLeavesALaterInodeAtTheName(t *testing.T) {
 			table := NewInodeToPath("/", 0)
 			table.Lookup("/tmp", 1, directory, false, has, true)
 			if directory {
-				table.MoveDirectory(found, "/tmp", "/tmp.1", has, time.Now().UnixNano())
+				table.MoveDirectory(found, "/tmp", "/tmp.1", has, time.Now().UnixNano(), 0)
 			} else {
 				table.MoveSeenPath(found, "/tmp", "/tmp.1")
 			}

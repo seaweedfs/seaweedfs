@@ -24,6 +24,8 @@ import (
 //	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
 //	dirStates.sameAs, heldAs                dropped: a request in the inode without the path has
 //	                                        the directory looked up again.
+//	dirStates.moves, storedNs               dropped, as are dirMoves and dirMoved: the events
+//	                                        still to come move what is in a renamed directory.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still

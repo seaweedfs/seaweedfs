@@ -264,7 +264,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	defer func() {
 		for _, dir := range another {
 			if entry, _, status := wfs.maybeLoadEntry(ctx, dir.path); status == fuse.OK && entry.IsDirectory {
-				wfs.inodeToPath.FoundDirectory(dir.path, dir.seenNs, entry.GetAttributes().GetInode())
+				wfs.inodeToPath.FoundDirectory(dir.path, dir.seenNs, entry.GetAttributes().GetInode(), entry.CommitTsNs)
 			}
 		}
 	}()
@@ -302,7 +302,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 		var inode uint64
 		if takesLookupRef {
-			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId))
+			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), entry.CommitTsNs)
 			wfs.indexInode(ctx, childPath, entry)
 			if entry.IsDirectory() {
 				if seenNs, found := wfs.inodeToPath.ListedAnother(childPath, entry.Inode); found {
