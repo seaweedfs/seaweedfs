@@ -79,6 +79,7 @@ func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) boo
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) (movedTsNs int64, err error) {
 	var answerLost atomic.Bool
 	var unchecked bool // of the last attempt
+	var lost error     // of an earlier attempt that may have moved the entry
 	var held []*filer_pb.StreamRenameEntryResponse
 	limit := 0
 	if source.GetIsDirectory() {
@@ -117,6 +118,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 			break
 		}
 		held = nil
+		if errors.Is(err, ErrStreamTransport) {
+			lost = err
+		}
 		if n == renameAttempts {
 			break
 		}
@@ -131,6 +135,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
 		movedTsNs, err = 0, nil
 	}
+	if err != nil && lost != nil {
+		err = fmt.Errorf("%w; retried: %v", lost, err)
+	}
 	if err == nil && unchecked {
 		return movedTsNs, errRenameNotChecked
 	}
@@ -138,7 +145,8 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 }
 
 // sendRename runs the rename on the filer, the mux first and unary after a
-// transport error, and sets answerLost when an attempt failed without the
+// transport error or when the filer could not reach the write owner
+// (writeOwnerDown), and sets answerLost when an attempt failed without the
 // filer's answer: such an attempt may have moved the entry all the same.
 // A retry refused after an attempt that sent the rename and failed without a
 // refusal keeps that failure in its error: the earlier attempt may have moved
@@ -153,14 +161,19 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() && !answerLost.Load() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return err // success or application error
 		}
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
-		// One that never went out has moved nothing.
-		if !errors.Is(err, errStreamNotSent) {
+		// One that never went out has moved nothing, nor has a filer that is not
+		// the write owner. An owner that went away may have, like one whose
+		// answer was lost.
+		if !errors.Is(err, errStreamNotSent) && !filer_pb.IsNotWriteOwner(err) {
 			answerLost.Store(true)
 			streamErr = err
+			if !errors.Is(err, ErrStreamTransport) {
+				streamErr = fmt.Errorf("%w: %v", ErrStreamTransport, err)
+			}
 		}
 	}
 	var lostReply error
@@ -199,8 +212,9 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 			}
 			return fmt.Errorf("dir AtomicRenameEntry %s => %s : %v", oldPath, newPath, streamErr)
 		}
+		notOwner := false // as above: nothing was moved
 		defer func() {
-			if err != nil && renameRefusal(err, request) == fuse.EIO {
+			if err != nil && !notOwner && !renameConflicted(err, request) && renameRefusal(err, request) == fuse.EIO {
 				lostReply = err
 			}
 		}()
@@ -214,7 +228,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 					answerLost.Store(true)
 					return fmt.Errorf("dir Rename %s => %s: no event for %s", oldPath, newPath, wfs.filerRPCWait())
 				}
-				if renameAnswerLost(recvErr) {
+				if notOwner = filer_pb.IsNotWriteOwner(recvErr); !notOwner && renameAnswerLost(recvErr) {
 					answerLost.Store(true)
 				}
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
@@ -231,7 +245,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		return nil
 	})
-	if err != nil && lostReply != nil && renameRefusal(err, request) != fuse.EIO {
+	if err != nil && lostReply != nil && (renameConflicted(err, request) || renameRefusal(err, request) != fuse.EIO) {
 		err = fmt.Errorf("%w: %v; retried: %v", ErrStreamTransport, lostReply, err)
 	}
 	if err != nil && streamErr != nil {
