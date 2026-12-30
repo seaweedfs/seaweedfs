@@ -89,10 +89,6 @@ impl DiskQueue {
         queues.entry(dir.to_string()).or_insert(queue).clone()
     }
 
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     fn place(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> Place {
         Place {
             queue: self.clone(),
@@ -100,16 +96,10 @@ impl DiskQueue {
         }
     }
 
-    /// A place, if one is free.
-    pub(crate) fn try_enter(self: &Arc<Self>) -> Option<Place> {
-        let permit = self.places.clone().try_acquire_owned().ok()?;
-        Some(self.place(permit))
-    }
-
     /// Waits for a place, for as long as others get free.
     pub(crate) async fn enter(self: &Arc<Self>) -> io::Result<Place> {
-        if let Some(place) = self.try_enter() {
-            return Ok(place);
+        if let Ok(permit) = self.places.clone().try_acquire_owned() {
+            return Ok(self.place(permit));
         }
         let mut permit = pin!(self.places.clone().acquire_owned());
         loop {
@@ -146,7 +136,9 @@ impl DiskQueue {
     /// Takes all places, as requests that do not end do.
     #[cfg(test)]
     pub(crate) fn hang_for_test(self: &Arc<Self>) -> Vec<Place> {
-        std::iter::from_fn(|| self.try_enter()).collect()
+        std::iter::from_fn(|| self.places.clone().try_acquire_owned().ok())
+            .map(|permit| self.place(permit))
+            .collect()
     }
 }
 

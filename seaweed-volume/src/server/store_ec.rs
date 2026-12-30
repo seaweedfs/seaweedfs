@@ -144,14 +144,14 @@ impl LocalIntervals {
     }
 }
 
-/// Runs `read`, which waits for `disks`, on the blocking pool.
+/// Runs `read`, which waits for `disk`, on the blocking pool.
 async fn read_blocking<T: Send + 'static>(
-    disks: impl IntoIterator<Item = Arc<DiskQueue>>,
+    disk: Option<Arc<DiskQueue>>,
     state: &Arc<VolumeServerState>,
     read: impl FnOnce(&Arc<VolumeServerState>) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     let state = state.clone();
-    disk_io::run(disks, move || read(&state)).await?
+    disk_io::run(disk, move || read(&state)).await?
 }
 
 /// An index to begin a lookup with.
@@ -188,7 +188,9 @@ async fn read_from_ec_index<T: Send + 'static>(
             index: index.clone(),
             deleted: false,
         };
-        let done = read_blocking([disk], state, move |state| read_here(state, Some(lookup)));
+        let done = read_blocking(Some(disk), state, move |state| {
+            read_here(state, Some(lookup))
+        });
         match done.await {
             Err(e) if disk_queue::is_refused(&e) => {
                 if index.has_deleted(needle_id) {
@@ -785,24 +787,44 @@ pub(crate) async fn journal_delete_local(
             format!("ec volume {} unmounted", vid.0),
         ));
     }
-    let disks: Vec<_> = journals.iter().map(|(index, _)| index.disk()).collect();
-    read_blocking(disks, state, move |state| {
-        let Some(appenders) = journals_of_live_needle(journals, needle_id)? else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("needle {} not in local ecx", needle_id),
-            ));
+    match journal_delete(state, vid, needle_id, journals).await? {
+        true => Ok(()),
+        false => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("needle {} not in local ecx", needle_id),
+        )),
+    }
+}
+
+/// Journals a delete in each of `journals` that has the needle live, the first one
+/// last. `false` when that one does not know the needle. The lookups come first, so a
+/// disk that hangs refuses the delete before any has it. Goes on without its caller.
+pub(crate) async fn journal_delete(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+    journals: Vec<(EcIndex, EcJournalAppender)>,
+) -> io::Result<bool> {
+    let state = state.clone();
+    let delete = async move {
+        let Some(appenders) = journals_of_live_needle(journals, needle_id).await? else {
+            return Ok(false);
         };
-        // Membership is read under the journal lock: a decode claims the
-        // publishing tail before it takes that lock for its catch-up, so a check
-        // taken earlier would be stale by commit time.
-        appenders.iter().rev().try_for_each(|appender| {
-            appender.journal_delete(needle_id, || {
-                crate::server::grpc_server::ec_decode_tail_contains(state, vid)
-            })
-        })
-    })
-    .await
+        for (disk, appender) in appenders.into_iter().rev() {
+            let state = state.clone();
+            // Membership is read under the journal lock: a decode claims the
+            // publishing tail before it takes that lock for its catch-up, so a check
+            // taken earlier would be stale by commit time.
+            let append = move || {
+                appender.journal_delete(needle_id, || {
+                    crate::server::grpc_server::ec_decode_tail_contains(&state, vid)
+                })
+            };
+            disk_io::run(Some(disk), append).await??;
+        }
+        Ok(true)
+    };
+    tokio::spawn(delete).await.map_err(io::Error::other)?
 }
 
 /// The index and the journal of each disk's runtime of an EC volume here.
@@ -817,25 +839,29 @@ pub(crate) fn ec_journals(store: &Store, vid: VolumeId) -> Vec<(EcIndex, EcJourn
 /// have it live. `None` when the first one does not know it. Reads the indexes. A
 /// runtime closed meanwhile, whose index can be rewritten, gives `NotFound`:
 /// here when it does not have the needle live, else in `journal_delete`.
-pub(crate) fn journals_of_live_needle(
+pub(crate) async fn journals_of_live_needle(
     journals: Vec<(EcIndex, EcJournalAppender)>,
     needle_id: NeedleId,
-) -> io::Result<Option<Vec<EcJournalAppender>>> {
+) -> io::Result<Option<Vec<(Arc<DiskQueue>, EcJournalAppender)>>> {
     let mut appenders = Vec::new();
     for (i, (index, appender)) in journals.into_iter().enumerate() {
-        let entry = index.find(needle_id);
-        let live = matches!(&entry, Ok(Some((_, size))) if !size.is_deleted());
-        if !live && appender.is_closed() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "ec volume closed during the lookup",
-            ));
+        let disk = index.disk();
+        let lookup = move || {
+            let entry = index.find(needle_id);
+            let live = matches!(&entry, Ok(Some((_, size))) if !size.is_deleted());
+            if !live && appender.is_closed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "ec volume closed during the lookup",
+                ));
+            }
+            Ok((entry?.is_some(), live.then_some(appender)))
+        };
+        let (known, live) = disk_io::run(Some(disk.clone()), lookup).await??;
+        if !known && i == 0 {
+            return Ok(None);
         }
-        match entry? {
-            None if i == 0 => return Ok(None),
-            _ if live => appenders.push(appender),
-            _ => {}
-        }
+        appenders.extend(live.map(|appender| (disk, appender)));
     }
     Ok(Some(appenders))
 }
@@ -1821,7 +1847,7 @@ async fn read_quarantined_local_interval(
         }
         ecv.shard_file(iv.shard_id)?
     };
-    let read = read_blocking([file.disk()], state, move |_| {
+    let read = read_blocking(Some(file.disk()), state, move |_| {
         let _held = held;
         let mut buf = vec![0u8; iv.size];
         let n = file.read_at(&mut buf, iv.shard_offset as u64)?;
@@ -2080,7 +2106,7 @@ async fn gather_ec_shard_intervals(
             .partition(|(_, file)| Arc::ptr_eq(&file.disk(), &disk));
         local = others;
         let (held, missing) = (permit.clone(), want - available);
-        let reads = read_blocking([disk], state, move |_| {
+        let reads = read_blocking(Some(disk), state, move |_| {
             let _held = held;
             let shards = here.into_iter().filter_map(|(sid, file)| {
                 let mut buf = vec![0u8; size];

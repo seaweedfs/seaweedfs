@@ -31,7 +31,7 @@ use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
 };
-use super::store_ec::{ec_journals, journals_of_live_needle};
+use super::store_ec::{ec_journals, journal_delete};
 use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -4666,20 +4666,7 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let shard_id = shard_id_try_from(req.shard_id).map_err(Status::invalid_argument)?;
 
-        let state = self.state.clone();
-        let disks = {
-            let store = self.store_read();
-            let ec_vol = store.find_ec_volume_with_shard(vid, shard_id);
-            ec_vol.map_or_else(Vec::new, |v| {
-                let shard = v.shard_file(shard_id).map(|shard| shard.disk());
-                shard.into_iter().chain([v.index().disk()]).collect()
-            })
-        };
-        let results = disk_io::run(disks, move || {
-            read_ec_shard_for_peer(&state, &req, vid, shard_id)
-        })
-        .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        let results = read_ec_shard_for_peer(&self.state, req, vid, shard_id).await?;
         Ok(Response::new(Box::pin(tokio_stream::iter(results))))
     }
 
@@ -4707,19 +4694,7 @@ impl VolumeServer for VolumeGrpcService {
             // through the first runtime, so it records last: a failure on
             // any other leaves it live and the retry fans out again.
             let journals = ec_journals(&self.state.store.read().unwrap(), vid);
-            let state = self.state.clone();
-            let disks: Vec<_> = journals.iter().map(|(index, _)| index.disk()).collect();
-            let committed = disk_io::run(disks, move || -> std::io::Result<bool> {
-                let Some(appenders) = journals_of_live_needle(journals, needle_id)? else {
-                    return Ok(false);
-                };
-                for appender in appenders.iter().rev() {
-                    appender.journal_delete(needle_id, || ec_decode_tail_contains(&state, vid))?;
-                }
-                Ok(true)
-            })
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            let committed = journal_delete(&self.state, vid, needle_id, journals).await;
             match committed {
                 Ok(true) => {
                     return Ok(Response::new(
@@ -5026,7 +5001,7 @@ impl VolumeServer for VolumeGrpcService {
             };
 
             // Walk .ecx index to compute file counts and total size (matching Go's WalkIndex)
-            let (index, stats) = disk_io::run([index.disk()], move || {
+            let (index, stats) = disk_io::run(Some(index.disk()), move || {
                 let stats = index.walk_ecx_stats();
                 (index, stats)
             })
@@ -8405,9 +8380,9 @@ type EcShardReadChunk = Result<volume_server_pb::VolumeEcShardReadResponse, Stat
 
 /// Reads a range of an EC shard for a peer. This waits for the shard's disk, so
 /// the store lock only resolves the shard.
-fn read_ec_shard_for_peer(
+async fn read_ec_shard_for_peer(
     state: &VolumeServerState,
-    req: &volume_server_pb::VolumeEcShardReadRequest,
+    req: volume_server_pb::VolumeEcShardReadRequest,
     vid: VolumeId,
     shard_id: ShardId,
 ) -> Result<Vec<EcShardReadChunk>, Status> {
@@ -8456,7 +8431,10 @@ fn read_ec_shard_for_peer(
 
     // Check if the requested needle is deleted (via .ecx index, matching Go)
     if req.file_key > 0 {
-        let entry = index.find(NeedleId(req.file_key));
+        let entry = disk_io::run(Some(index.disk()), move || {
+            index.find(NeedleId(req.file_key))
+        });
+        let entry = entry.await.unwrap_or_else(Err);
         if let Some((_offset, size)) = entry.map_err(|e| Status::internal(e.to_string()))?
             && size.is_deleted()
         {
@@ -8468,40 +8446,43 @@ fn read_ec_shard_for_peer(
         }
     }
 
-    let total_size = if req.size > 0 {
-        req.size as usize
-    } else {
-        1024 * 1024
-    };
+    let read = disk_io::run(Some(shard.disk()), move || {
+        let total_size = if req.size > 0 {
+            req.size as usize
+        } else {
+            1024 * 1024
+        };
 
-    // Stream in 2MB chunks (matching Go's BufferSizeLimit)
-    const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
-    let mut results = Vec::new();
-    let mut bytes_read: usize = 0;
-    let mut current_offset = req.offset as u64;
+        // Stream in 2MB chunks (matching Go's BufferSizeLimit)
+        const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+        let mut results = Vec::new();
+        let mut bytes_read: usize = 0;
+        let mut current_offset = req.offset as u64;
 
-    while bytes_read < total_size {
-        let chunk_size = std::cmp::min(BUFFER_SIZE_LIMIT, total_size - bytes_read);
-        let mut buf = vec![0u8; chunk_size];
-        let n = shard
-            .read_at(&mut buf, current_offset)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        if n == 0 {
-            break;
+        while bytes_read < total_size {
+            let chunk_size = std::cmp::min(BUFFER_SIZE_LIMIT, total_size - bytes_read);
+            let mut buf = vec![0u8; chunk_size];
+            let n = shard
+                .read_at(&mut buf, current_offset)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            buf.truncate(n);
+            bytes_read += n;
+            current_offset += n as u64;
+            results.push(Ok(volume_server_pb::VolumeEcShardReadResponse {
+                data: buf,
+                is_deleted: false,
+                encode_ts_ns: served_encode_ts_ns,
+            }));
+            if n < chunk_size {
+                break; // short read means EOF
+            }
         }
-        buf.truncate(n);
-        bytes_read += n;
-        current_offset += n as u64;
-        results.push(Ok(volume_server_pb::VolumeEcShardReadResponse {
-            data: buf,
-            is_deleted: false,
-            encode_ts_ns: served_encode_ts_ns,
-        }));
-        if n < chunk_size {
-            break; // short read means EOF
-        }
-    }
-    Ok(results)
+        Ok(results)
+    });
+    read.await.map_err(|e| Status::internal(e.to_string()))?
 }
 
 fn read_vif_encode_run(path: &str) -> i64 {
@@ -18876,6 +18857,10 @@ mod tests {
         assert_eq!(miss, EcMiss::Deleted, "as the disk that hangs has it");
         let delete = journal_delete_local(state, VolumeId(1), NeedleId(2)).await;
         assert!(is_refused(&delete.unwrap_err()));
+        for volume in state.store.read().unwrap().find_all_ec_volumes(VolumeId(1)) {
+            let deleted = volume.deleted_needles_for_test();
+            assert!(!deleted.read().unwrap().contains(&NeedleId(2)));
+        }
         let peer_read = service
             .volume_ec_shard_read(Request::new(volume_server_pb::VolumeEcShardReadRequest {
                 volume_id: 1,
@@ -18890,6 +18875,60 @@ mod tests {
 
         let _both_hang = DiskQueue::of(&dirs[1]).hang_for_test();
         assert!(is_refused(&read(2).await.unwrap_err()));
+    }
+
+    /// The reads of a shard whose disk hangs have looked the needle up in an index on
+    /// another disk, which goes on with the requests of others.
+    #[tokio::test(start_paused = true)]
+    async fn test_ec_shard_reads_that_hang_leave_the_disk_of_the_index() {
+        use crate::storage::disk_queue::{DiskQueue, MAX_DISK_REQUESTS};
+        let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
+        let service = Arc::new(service);
+        let path = |d: &str| tmp.path().join(d).to_str().unwrap().to_string();
+        let disk = |d: &str| DiskQueue::of(&path(d));
+        std::fs::create_dir(path("idx")).unwrap();
+        for ext in ["ecx", "ecj"] {
+            let of_data = path(&format!("data1/1.{ext}"));
+            std::fs::rename(of_data, path(&format!("idx/1.{ext}"))).unwrap();
+            let _ = std::fs::remove_file(path(&format!("data0/1.{ext}")));
+        }
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        for dir in ["data0", "data1"] {
+            let free = MinFreeSpace::Percent(0.0);
+            let (dir, idx) = (path(dir), path("idx"));
+            store
+                .add_location(&dir, &idx, 100, DiskType::HardDrive, free, Vec::new())
+                .unwrap();
+        }
+        let volume = store.find_ec_volume_with_shard(VolumeId(1), 0).unwrap();
+        assert!(Arc::ptr_eq(&volume.index().disk(), &disk("idx")));
+        *service.state.store.write().unwrap() = store;
+        let hangs = disk("data0").hang_for_test();
+        let reads: Vec<_> = (0..MAX_DISK_REQUESTS + 100)
+            .map(|_| {
+                let service = service.clone();
+                tokio::spawn(async move {
+                    let read = service.volume_ec_shard_read(Request::new(
+                        volume_server_pb::VolumeEcShardReadRequest {
+                            volume_id: 1,
+                            shard_id: 0,
+                            size: 8,
+                            file_key: 2,
+                            ..Default::default()
+                        },
+                    ));
+                    read.await.map(|_| ())
+                })
+            })
+            .collect();
+        // over once all of them wait
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(disk("idx").hang_for_test().len(), MAX_DISK_REQUESTS);
+        assert!(reads.iter().all(|read| !read.is_finished()));
+        drop(hangs);
+        for read in reads {
+            read.await.unwrap().unwrap();
+        }
     }
 
     /// The index of an EC volume can wait for its disk while it is counted, so that
@@ -18972,20 +19011,25 @@ mod tests {
     /// The index of an EC volume can be rewritten once the volume is closed. A
     /// delete that still reads it then finds the volume gone, not the needle or a
     /// broken index.
-    #[test]
-    fn test_ec_delete_whose_volume_is_closed_during_the_lookup() {
+    #[tokio::test]
+    async fn test_ec_delete_whose_volume_is_closed_during_the_lookup() {
+        use crate::server::store_ec::journals_of_live_needle;
         let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
         let journals = || ec_journals(&service.state.store.read().unwrap(), VolumeId(1));
         let (of_mounted, of_closed) = (journals(), [journals(), journals()]);
-        let lookup_error = |journals| match journals_of_live_needle(journals, NeedleId(2)) {
-            Ok(_) => panic!("the lookup counts"),
-            Err(e) => e.kind(),
-        };
+        let lookup_error =
+            async |journals| match journals_of_live_needle(journals, NeedleId(2)).await {
+                Ok(_) => panic!("the lookup counts"),
+                Err(e) => e.kind(),
+            };
 
         let ecx = tmp.path().join("data1/1.ecx");
         let size = std::fs::metadata(&ecx).unwrap().len();
         std::fs::File::create(&ecx).unwrap();
-        assert_eq!(lookup_error(of_mounted), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            lookup_error(of_mounted).await,
+            std::io::ErrorKind::UnexpectedEof
+        );
         for shard_id in 0..14 {
             let mut store = service.state.store.write().unwrap();
             store.unmount_ec_shard(VolumeId(1), shard_id, 0).unwrap();
@@ -18993,7 +19037,7 @@ mod tests {
         let other_needles = vec![0; size as usize];
         for (journals, index) in of_closed.into_iter().zip([Vec::new(), other_needles]) {
             std::fs::write(&ecx, index).unwrap();
-            assert_eq!(lookup_error(journals), std::io::ErrorKind::NotFound);
+            assert_eq!(lookup_error(journals).await, std::io::ErrorKind::NotFound);
         }
     }
 
