@@ -28,6 +28,7 @@ type tableFiler struct {
 	reads  int
 	second chan struct{}
 	full   bool // takes no writes
+	lost   bool // takes writes, but the answers are lost
 }
 
 func (f *tableFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -56,6 +57,9 @@ func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReq
 		return nil, errors.New("no space left on device")
 	}
 	f.table = req.Entry.Content
+	if f.lost {
+		return nil, errors.New("connection reset by peer")
+	}
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
@@ -252,6 +256,38 @@ func TestUnsavedMountEndsWithTheStream(t *testing.T) {
 	require.Nil(t, option.mountOf("/buckets/gold"))
 	require.NoError(t, process(tableEvent(nil)))
 	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// A deletion whose table could not be saved is tried again with the same mount.
+func TestDeletedBucketIsUnmountedWhenTriedAgain(t *testing.T) {
+	deleteGold := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets", TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	for _, saved := range []bool{false, true} {
+		t.Run("saved "+strconv.FormatBool(saved), func(t *testing.T) {
+			option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+				"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"},
+			})
+			mounted := fake.table
+			fake.full, fake.lost = !saved, saved
+			require.Error(t, process(deleteGold))
+			fake.full, fake.lost = false, false
+			if saved {
+				require.NoError(t, process(tableChange(mounted, fake.table, 2)))
+			}
+			require.NoError(t, process(deleteGold))
+			mappings, err := filer.UnmarshalRemoteStorageMappings(fake.table)
+			require.NoError(t, err)
+			require.Empty(t, mappings.Mappings)
+			require.Nil(t, option.mountOf("/buckets/gold"))
+
+			if !saved {
+				require.NoError(t, process(tableChange(mounted, fake.table, 2)))
+			}
+			require.NoError(t, process(tableChange(fake.table, mounted, 3)))
+			require.NotNil(t, option.mountOf("/buckets/gold"), "mounted again with remote.mount")
+		})
+	}
 }
 
 // Without a primary storage new buckets go to the storage of the only mount.
