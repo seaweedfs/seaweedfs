@@ -277,7 +277,11 @@ func TestDownloadChunkDataSkipsUndecryptableReplica(t *testing.T) {
 		{"no replica decrypts", []string{diverged.URL, short.URL}, "do not decrypt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
 			data, err := s3a.downloadChunkData(tc.sources, "1,test", 0, int64(len(plaintext)), key)
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("the download waited %v for a replica", took)
+			}
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("download error=%v, want it to mention %q", err, tc.wantErr)
