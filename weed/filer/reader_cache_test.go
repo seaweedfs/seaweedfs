@@ -1231,3 +1231,45 @@ func TestChunkDownloadWithinBudgetFallbackSkipsTriedLocations(t *testing.T) {
 	assert.ErrorIs(t, err, util_http.ErrTooManyRequests)
 	assert.Equal(t, [][]string{lookup.staleUrls}, fetches)
 }
+
+// A range that every known location refuses is read from fresh locations, as a
+// whole chunk is, but not again from locations the read already moved to.
+func TestFetchChunkRangeRetriesFreshLocations(t *testing.T) {
+	fileId := "3077,02c3475d67aaf564"
+	for _, tc := range []struct {
+		name      string
+		refreshes bool // the read itself moves to the fresh locations and fails there
+		fetches   int
+	}{{"refused", false, 2}, {"moved already", true, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := &stagedLookup{
+				staleUrls: []string{"http://stale/" + fileId},
+				freshUrls: []string{"http://fresh/" + fileId},
+			}
+			rc := NewReaderCache(10, newMockChunkCacheForReaderCache(), lookup.lookup, &countingInvalidator{})
+			defer rc.destroy()
+			refused := fmt.Errorf("403 Forbidden")
+			fetches := 0
+			rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, urlStrings []string, _ []byte, _ bool, _ bool, _ int64, _ string, refreshUrls util_http.RefreshUrlsFunc) (int, error) {
+				fetches++
+				if tc.refreshes {
+					refreshUrls()
+					return 0, refused
+				}
+				if urlStrings[0] != lookup.freshUrls[0] {
+					return 0, refused
+				}
+				return len(buffer), nil
+			}
+
+			n, err := rc.fetchChunkRange(context.Background(), make([]byte, 100), &ChunkView{FileId: fileId}, 0)
+			if tc.refreshes {
+				assert.ErrorIs(t, err, refused)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, 100, n)
+			}
+			assert.Equal(t, tc.fetches, fetches)
+		})
+	}
+}
