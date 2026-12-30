@@ -232,6 +232,75 @@ func TestStreamChunkWaitsForTheBudget(t *testing.T) {
 	stream(ctx, p, len(payload), stalling.url(), live.url()).mustBe(t, payload)
 }
 
+// The hedge of one stream shows that a server does not answer. The others that
+// wait for it move on as well then, before it has answered or in the middle of
+// the chunk, and skip another server that is known not to answer.
+func TestStreamChunksAllLeaveAServerThatHangs(t *testing.T) {
+	shortStreamDelays(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	const reads = 40
+	p := readPath{name: "direct", body: payload, isFullChunk: true}
+	for _, sent := range []int{0, len(payload) / 2} {
+		forgetUnreachable(t)
+		chunkReadHedges.tokens.Store(-reads * hedgeTokenEarn) // the streams earn that much
+		var hanging, alsoHanging *chunkServer
+		hanging = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			if sent > 0 {
+				stallsAfter(&hanging, payload, sent, false)(n, w, r)
+				return
+			}
+			hanging.wait(r)
+		})
+		alsoHanging = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { alsoHanging.wait(r) })
+		live := newChunkServer(t, stored(p, payload))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		recordUnreachable(hostOf(alsoHanging.url()), errNoAnswer)
+		results := make(chan streamed, reads)
+		for range reads {
+			go func() { results <- stream(ctx, p, len(payload), hanging.url(), alsoHanging.url(), live.url()) }()
+		}
+		waitFor(t, "all streams to wait", func() bool { return hanging.requests.Load() == reads })
+		for left := reads; left > 0; {
+			// as other reads find out, more than once: an answer of before clears it
+			recordUnreachable(hostOf(hanging.url()), errNoAnswer)
+			select {
+			case s := <-results:
+				s.mustBe(t, payload)
+				left--
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if n := alsoHanging.requests.Load(); n != 0 {
+			t.Fatalf("after %d bytes: the other server that hangs was asked %d times", sent, n)
+		}
+	}
+}
+
+// When the next location has not answered lately either, only the budget lets a
+// stream ask it.
+func TestStreamChunkStaysWhenNoServerAnswers(t *testing.T) {
+	shortStreamDelays(t, 50*time.Millisecond)
+	payload := testPayload(1000)
+	p := readPath{body: payload, isFullChunk: true}
+	slow := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * chunkReadAnswerDelay)
+		answers(payload, false)(n, w, r)
+	})
+	other := newChunkServer(t, answers(payload, false))
+	for _, known := range [][]*chunkServer{{}, {other}, {slow, other}} {
+		forgetUnreachable(t)
+		for _, s := range known {
+			recordUnreachable(hostOf(s.url()), errNoAnswer)
+		}
+		chunkReadHedges.tokens.Store(0)
+		stream(context.Background(), p, len(payload), slow.url(), other.url()).mustBe(t, payload)
+		if n := other.requests.Load(); n != 0 {
+			t.Fatalf("%d servers known not to answer: second location asked %d times without budget, want never", len(known), n)
+		}
+	}
+}
+
 // A replica that is too busy for the extra request does not end the read of the
 // first one, which only takes its time.
 func TestStreamChunkWithABusySecondLocation(t *testing.T) {

@@ -156,6 +156,111 @@ func TestPutBucketRequestPaymentRequesterRejected(t *testing.T) {
 	}
 }
 
+// A client that asks for BucketOwnerEnforced wants no ACLs in its bucket. Dropped,
+// the header would leave a bucket in which a public-read upload is public.
+func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		ownership, acl string
+		status         int
+		code           string
+	}{
+		{ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusOK},
+		{ownership: s3_constants.OwnershipBucketOwnerEnforced, acl: "private", status: http.StatusOK},
+		{ownership: s3_constants.OwnershipBucketOwnerEnforced, acl: "public-read", status: http.StatusBadRequest, code: "InvalidBucketAclWithObjectOwnership"},
+		{ownership: s3_constants.OwnershipBucketOwnerPreferred, status: http.StatusOK},
+		{ownership: s3_constants.OwnershipObjectWriter, status: http.StatusOK},
+		{ownership: "Bogus", status: http.StatusBadRequest, code: "InvalidArgument"},
+		{ownership: "", status: http.StatusOK},
+	} {
+		f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+		s3a := newPutTestServer(t, startFakeFiler(t, f))
+		s3a.iam = &IdentityAccessManagement{}
+		s3a.bucketRegistry = NewBucketRegistry(s3a)
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/new-bucket", nil), map[string]string{"bucket": "new-bucket"})
+		for name, value := range map[string]string{s3_constants.AmzObjectOwnership: tc.ownership, s3_constants.AmzCannedAcl: tc.acl} {
+			if value != "" {
+				r.Header.Set(name, value)
+			}
+		}
+		w := httptest.NewRecorder()
+		s3a.PutBucketHandler(w, r)
+		require.Equal(t, tc.status, w.Code, "%+v: %s", tc, w.Body)
+		require.Contains(t, w.Body.String(), tc.code)
+		entry := f.entries["/buckets/new-bucket"]
+		require.Equal(t, tc.status == http.StatusOK, entry != nil, "%+v", tc)
+		if entry != nil {
+			require.Equal(t, tc.ownership, string(entry.Extended[s3_constants.ExtOwnershipKey]))
+		}
+	}
+}
+
+// The ownership header needs s3:PutBucketOwnershipControls besides
+// s3:CreateBucket, as PUT ?ownershipControls does.
+func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
+	const bucket = "app-uploads"
+	allowCreate := `{"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::app-*"}`
+	for _, tc := range []struct {
+		name, statements, ownership string
+		actions                     []Action
+		status                      int
+	}{
+		{name: "create only", statements: allowCreate, ownership: s3_constants.OwnershipObjectWriter, status: http.StatusForbidden},
+		{name: "create only, no header", statements: allowCreate, status: http.StatusOK},
+		{name: "both allowed", statements: allowCreate + `,{"Effect":"Allow","Action":"s3:PutBucketOwnershipControls","Resource":"arn:aws:s3:::app-*"}`,
+			ownership: s3_constants.OwnershipObjectWriter, status: http.StatusOK},
+		{name: "allowed on another bucket", statements: allowCreate + `,{"Effect":"Allow","Action":"s3:PutBucketOwnershipControls","Resource":"arn:aws:s3:::other"}`,
+			ownership: s3_constants.OwnershipObjectWriter, status: http.StatusForbidden},
+		{name: "explicit deny", statements: `{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:PutBucketOwnershipControls","Resource":"*"}`,
+			ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusForbidden},
+		{name: "scoped admin action", actions: []Action{"Admin:app-*"}, ownership: s3_constants.OwnershipObjectWriter, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			identity := &Identity{Name: "app", Account: &AccountAdmin, Actions: tc.actions}
+			if tc.statements != "" {
+				require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
+				identity.PolicyNames = []string{"app-policy"}
+			}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			if tc.ownership != "" {
+				r.Header.Set(s3_constants.AmzObjectOwnership, tc.ownership)
+			}
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			entry := f.entries["/buckets/"+bucket]
+			require.Equal(t, tc.status == http.StatusOK, entry != nil)
+			if entry != nil {
+				require.Equal(t, tc.ownership, string(entry.Extended[s3_constants.ExtOwnershipKey]))
+			}
+		})
+	}
+}
+
+// The checks before the creation look the name up. What they cached must not
+// hide the new bucket until the metadata subscription catches up.
+func TestNewBucketAnswersItsOwnershipAtOnce(t *testing.T) {
+	const bucket = "new-bucket"
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	r := newBucketRequest(http.MethodPut, bucket, "", "")
+	r.Header.Set(s3_constants.AmzObjectOwnership, s3_constants.OwnershipObjectWriter)
+	w := httptest.NewRecorder()
+	s3a.PutBucketHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, "%s", w.Body)
+
+	w = httptest.NewRecorder()
+	s3a.GetBucketOwnershipControls(w, newBucketRequest(http.MethodGet, bucket, "ownershipControls", ""))
+	require.Equal(t, http.StatusOK, w.Code, "%s", w.Body)
+	require.Contains(t, w.Body.String(), s3_constants.OwnershipObjectWriter)
+}
+
 func TestPutBucketOwnershipControlsRejectsRuleWithoutObjectOwnership(t *testing.T) {
 	ownerID := AccountAdmin.Id
 	s3a := &S3ApiServer{

@@ -1353,14 +1353,14 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 					if ctx.Value(lookupWritesContextKey{}) != nil {
 						return nil, false, ErrLookupNeedsWrite
 					}
-					if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
-						glog.ErrorfCtx(ctx, "FindEntry doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
-					} else {
-						gone = true
+					var delErr error
+					if gone, delErr = f.deleteIfS3Expired(ctx, entry); delErr != nil {
+						glog.ErrorfCtx(ctx, "FindEntry deleteIfS3Expired %s failed: %v", entry.FullPath, delErr)
 					}
 				}
-				// The row still stands where the transaction keeps it or the delete
-				// failed, and a write replacing it owes that entry its hard link.
+				// The row still stands where the transaction keeps it, the delete
+				// failed or another filer wrote it again, and a write replacing it
+				// owes that entry its hard link.
 				return nil, gone, filer_pb.ErrNotFound
 			}
 		} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {

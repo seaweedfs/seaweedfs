@@ -2680,6 +2680,16 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	var checked *filer.Entry
 	if len(req.ExpectedExtended) > 0 {
 		entry, err := fs.filer.FindEntry(ctx, fullpath)
+		if err == nil {
+			var release func()
+			if ctx, entry, release, err = fs.filer.HoldLinkOfName(ctx, fullpath, entry); err != nil {
+				return &filer_pb.DeleteEntryResponse{}, status.Errorf(codes.Unavailable, "DeleteEntry %s: %v", fullpath, err)
+			}
+			defer release()
+			if entry == nil {
+				err = filer_pb.ErrNotFound
+			}
+		}
 		if err != nil {
 			return &filer_pb.DeleteEntryResponse{}, status.Errorf(codes.FailedPrecondition, "extended attribute precondition %s: %v", fullpath, err)
 		}
