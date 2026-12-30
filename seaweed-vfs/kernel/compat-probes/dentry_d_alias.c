@@ -7,7 +7,8 @@
 #include <linux/dcache.h>
 #include <linux/module.h>
 
-struct hlist_node *swvfs_probe_d_alias(struct dentry *d)
+static __maybe_unused struct hlist_node *
+swvfs_probe_d_alias(struct dentry *d)
 {
 	return &d->d_alias;
 }
