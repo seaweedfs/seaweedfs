@@ -281,6 +281,8 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     check "both have one number" "$(stat -c %i "$b/f")" "$(stat -c %i "$M2/buckets/${t}copy/f")"
     does ok write "buckets/${t}orig/f" 5
     check "a write does not show in the copy" "$(cat "$M2/buckets/${t}copy/f")" old
+    mv "$M/buckets" "$M/${t}archive" 2>"$W/mv.log"
+    check "the buckets do not move from under a write" "$(grep -o "resource busy" "$W/mv.log")" "resource busy"
     does ok write "$M2/buckets/${t}copy/f" 4
     does ok fsync "buckets/${t}orig/f"
     does ok close "buckets/${t}orig/f"

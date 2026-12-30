@@ -1927,6 +1927,16 @@ fn rekey_renamed(old: &str, new: &str, key: &str) -> Option<String> {
         .map(|rest| format!("{new}/{rest}"))
 }
 
+/// Whether a file that is being written would be in another bucket after the rename,
+/// as when the directory of all buckets moves. Its write buffer would not be found.
+fn changes_bucket(st: &State, old: &str, new: &str) -> bool {
+    let bufs = st.bufs.lock().unwrap();
+    bufs.iter().any(|(file, b)| {
+        let mut moved = b.names.iter().filter_map(|n| rekey_renamed(old, new, n));
+        moved.any(|n| st.key(&n, file.ino) != *file)
+    })
+}
+
 async fn handle_rename(
     st: &mut State,
     req: &SwvfsReq,
@@ -1940,6 +1950,9 @@ async fn handle_rename(
     }
     invalidate_read_entry(st, old);
     invalidate_read_entry(st, new);
+    if changes_bucket(st, old, new) {
+        return (SwvfsReply::err(req.tag, -libc::EBUSY), Vec::new());
+    }
     let replaced = match save_replaced(st, req.tag, new).await {
         Ok(file) => file,
         Err(reply) => return (reply, Vec::new()),
