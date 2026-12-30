@@ -722,6 +722,9 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	}
 	if checksumHeaderName != "" {
 		algo := checksumAlgorithmFromHeaderName(checksumHeaderName)
+		if algo.refusedByFips140() {
+			return nil, nil, s3err.ErrNotImplemented
+		}
 		requestedType := ""
 		if pentry.Extended != nil {
 			requestedType = string(pentry.Extended[s3_constants.ExtChecksumType])
