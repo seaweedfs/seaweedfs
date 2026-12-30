@@ -41,10 +41,12 @@ use crate::pb::master_pb::{self, LookupEcVolumeRequest};
 use crate::pb::volume_server_pb::{
     CopyFileRequest, VolumeEcBlobDeleteRequest, VolumeEcShardReadRequest, VolumeEcShardReadResponse,
 };
+use crate::server::disk_io;
 use crate::server::grpc_client::{
     GrpcDialOptions, connect_channel, master_client, parse_grpc_address, volume_server_client,
 };
 use crate::server::volume_server::{VolumeServerState, to_http_address};
+use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::erasure_coding::EcVolume;
 use crate::storage::erasure_coding::ec_locate;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
@@ -110,42 +112,149 @@ impl LocalInterval {
     }
 }
 
-/// Runs `read`, which waits for a disk, on the blocking pool.
+/// The intervals of one needle, all of whose local shards are on one disk.
+struct LocalIntervals(Vec<LocalInterval>);
+
+impl LocalIntervals {
+    fn disk(&self) -> Option<Arc<DiskQueue>> {
+        self.0.iter().find_map(|i| Some(i.file.as_ref()?.disk()))
+    }
+
+    /// On a disk that hangs the shards count as not local. `metas` are the same
+    /// intervals.
+    async fn read(
+        self,
+        state: &Arc<VolumeServerState>,
+        metas: &[EcInterval],
+    ) -> io::Result<Vec<IntervalResult>> {
+        let read = read_blocking(self.disk(), state, |_| {
+            Ok(self.0.into_iter().map(LocalInterval::read).collect())
+        });
+        match read.await {
+            Err(e) if disk_queue::is_refused(&e) => Ok(metas
+                .iter()
+                .map(|iv| IntervalResult::NeedRemote {
+                    shard_id: iv.shard_id,
+                    shard_offset: iv.shard_offset,
+                    size: iv.size,
+                })
+                .collect()),
+            read => read,
+        }
+    }
+}
+
+/// Runs `read`, which waits for `disk`, on the blocking pool.
 async fn read_blocking<T: Send + 'static>(
+    disk: Option<Arc<DiskQueue>>,
     state: &Arc<VolumeServerState>,
     read: impl FnOnce(&Arc<VolumeServerState>) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     let state = state.clone();
-    tokio::task::spawn_blocking(move || read(&state))
-        .await
-        .map_err(io::Error::other)?
+    disk_io::run(disk, move || read(&state)).await?
+}
+
+/// An index to begin a lookup with.
+struct EcLookup {
+    index: EcIndex,
+    /// The needle is deleted, as is known without a read.
+    deleted: bool,
+}
+
+/// Runs `read`, which begins with a lookup of the needle, on the disk with the
+/// index of the EC volume. When that one hangs, another disk can have the index as
+/// well, but not every delete. Mirrors Go's `ReadEcShardNeedle`.
+async fn read_from_ec_index<T: Send + 'static>(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+    read: impl FnOnce(&Arc<VolumeServerState>, Option<EcLookup>) -> io::Result<T>
+    + Clone
+    + Send
+    + 'static,
+) -> io::Result<T> {
+    'lookup: loop {
+        let indexes: Vec<(EcIndex, i64)> = {
+            let store = state.store.read().unwrap();
+            let volumes = store.find_all_ec_volumes(vid).into_iter();
+            volumes.map(|v| (v.index(), v.encode_ts_ns)).collect()
+        };
+        let mut refused = None;
+        for (index, encode_ts_ns) in indexes {
+            if matches!(refused, Some((_, run)) if run != encode_ts_ns) {
+                continue; // its index is of another encode run
+            }
+            let (disk, read_here) = (index.disk(), read.clone());
+            let lookup = EcLookup {
+                index: index.clone(),
+                deleted: false,
+            };
+            let mut done = read_blocking(Some(disk), state, move |state| {
+                read_here(state, Some(lookup))
+            })
+            .await;
+            if done.as_ref().is_err_and(disk_queue::is_refused) && index.has_deleted(needle_id) {
+                let (deleted, read_here) = (true, read.clone());
+                let lookup = EcLookup { index, deleted };
+                done = read_blocking(None, state, |state| read_here(state, Some(lookup))).await;
+            }
+            match done {
+                Err(e) if disk_queue::is_refused(&e) => refused = Some((e, encode_ts_ns)),
+                Err(e) if is_index_unmounted(&e) => continue 'lookup,
+                done => return done,
+            }
+        }
+        if let Some((e, _)) = refused {
+            return Err(e);
+        }
+        let read_here = read.clone();
+        match read_blocking(None, state, |state| read_here(state, None)).await {
+            Err(e) if is_index_unmounted(&e) => {}
+            done => return done,
+        }
+    }
+}
+
+/// The volume has another index than the lookup began with, maybe on another disk,
+/// so the lookup begins again there.
+#[derive(Debug, thiserror::Error)]
+#[error("the index of the ec volume was unmounted")]
+struct IndexUnmounted;
+
+fn is_index_unmounted(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<IndexUnmounted>())
 }
 
 /// Hands `then` the EC volume with what its index says of the needle, `None` when
 /// the volume is not mounted. The lookup reads without the store lock. `then` has
-/// that lock, so it must not read.
+/// that lock, so it must not read. Fails with `IndexUnmounted` when the volume is
+/// mounted, but not with the index of `lookup`.
 fn with_ec_index_entry<T>(
     state: &VolumeServerState,
     vid: VolumeId,
     needle_id: NeedleId,
+    lookup: Option<EcLookup>,
     then: impl FnOnce(&EcVolume, Option<(Offset, Size)>) -> T,
 ) -> io::Result<Option<T>> {
-    loop {
-        let index = {
-            let store = state.store.read().unwrap();
-            let Some(ecv) = store.find_ec_volume(vid) else {
-                return Ok(None);
-            };
-            ecv.index()
+    let found = lookup.map(|EcLookup { index, deleted }| {
+        let entry = if deleted {
+            Ok(Some((Offset::default(), TOMBSTONE_FILE_SIZE)))
+        } else {
+            index.find(needle_id)
         };
-        let entry = index.find(needle_id);
-        let store = state.store.read().unwrap();
-        match store.find_ec_volume(vid) {
-            Some(ecv) if ecv.has_index(&index) => return Ok(Some(then(ecv, entry?))),
-            Some(_) => {} // unmounted and mounted again since
-            None => return Ok(None),
-        }
+        (index, entry)
+    });
+    let store = state.store.read().unwrap();
+    let volumes = store.find_all_ec_volumes(vid);
+    if volumes.is_empty() {
+        return Ok(None);
     }
+    if let Some((index, entry)) = found
+        && let Some(ecv) = volumes.iter().find(|ecv| ecv.has_index(&index))
+    {
+        return Ok(Some(then(ecv, entry?)));
+    }
+    Err(io::Error::other(IndexUnmounted))
 }
 
 /// Snapshot extracted under the Store read lock so Phases B/C can run
@@ -199,9 +308,15 @@ pub async fn read_ec_shard_needle_or_miss(
 ) -> io::Result<Result<Needle, EcMiss>> {
     // Phase A — locate the needle, compute intervals, and read any
     // locally-mounted shard intervals.
-    let phase_a = read_blocking(state, move |state| snapshot_needle(state, vid, needle_id));
+    let phase_a = read_from_ec_index(state, vid, needle_id, move |state, lookup| {
+        snapshot_needle(state, vid, needle_id, lookup)
+    });
     let mut snapshot = match phase_a.await? {
-        Ok(s) => s,
+        Ok((snapshot, None)) => snapshot,
+        Ok((mut snapshot, Some(on_other_disk))) => {
+            snapshot.intervals = on_other_disk.read(state, &snapshot.metas).await?;
+            snapshot
+        }
         Err(miss) => return Ok(Err(miss)),
     };
 
@@ -323,6 +438,7 @@ pub async fn read_ec_shard_needle_or_miss(
         // A shard that served an interval can be silently corrupt: rebuild the
         // suspect ranges from the surviving shards and let a successful parse
         // arbitrate which copy was wrong. Mirrors Go's rebuildEcShardNeedle.
+        let mut refused = None;
         let (rebuilt, is_deleted) = rebuild_ec_shard_needle(
             state,
             &snapshot.metas,
@@ -336,6 +452,7 @@ pub async fn read_ec_shard_needle_or_miss(
             snapshot.size_for_parse,
             snapshot.version,
             needle_id,
+            &mut refused,
         )
         .await;
         // A holder reporting the needle deleted is authoritative -- deletes are
@@ -344,7 +461,8 @@ pub async fn read_ec_shard_needle_or_miss(
             return Ok(Err(EcMiss::Deleted));
         }
         let Some(rebuilt) = rebuilt else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}", e)));
+            let corrupt = || io::Error::new(io::ErrorKind::InvalidData, format!("{}", e));
+            return Err(refused.unwrap_or_else(corrupt));
         };
         let mut n = Needle {
             id: needle_id,
@@ -368,11 +486,15 @@ fn gather_intervals(fetched: Vec<io::Result<(Vec<u8>, bool)>>) -> io::Result<Opt
     if fetched.iter().any(|r| matches!(r, Ok((_, true)))) {
         return Ok(None);
     }
-    fetched
-        .into_iter()
-        .map(|r| r.map(|(buf, _)| buf))
-        .collect::<io::Result<_>>()
-        .map(Some)
+    let mut bufs = Vec::with_capacity(fetched.len());
+    let mut failed = None;
+    for read in fetched {
+        match read {
+            Ok((buf, _)) => bufs.push(buf),
+            Err(e) => disk_queue::keep_refusal(&mut failed, e),
+        }
+    }
+    failed.map_or(Ok(Some(bufs)), Err)
 }
 
 /// What one EC delete RPC carries — `VolumeEcBlobDeleteRequest` minus tonic.
@@ -384,27 +506,45 @@ struct EcDeleteTarget<'a> {
 }
 
 /// Hands `then` the volume and the first interval of a live needle, under the
-/// store lock. `NotFound` when either is gone.
+/// store lock. `NotFound` when either is gone. Asks only the first index here, as
+/// Go does: a delete that failed part way can be in the others, and then it is not
+/// over.
 async fn locate_for_delete<T: Send + 'static>(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     needle_id: NeedleId,
-    then: impl FnOnce(&EcVolume, &ec_locate::Interval) -> T + Send + 'static,
+    then: impl FnOnce(&EcVolume, &ec_locate::Interval) -> T + Clone + Send + 'static,
 ) -> io::Result<T> {
     let not_found = |what: String| io::Error::new(io::ErrorKind::NotFound, what);
-    read_blocking(state, move |state| {
-        with_ec_index_entry(state, vid, needle_id, |ecv, entry| {
-            let (_, _, intervals) = ecv.locate_entry(entry).ok_or_else(|| {
-                not_found(format!("needle {} not in ec volume {}", needle_id, vid.0))
-            })?;
-            let first = intervals
-                .first()
-                .ok_or_else(|| not_found("no intervals for needle".to_string()))?;
-            Ok(then(ecv, first))
-        })?
-        .ok_or_else(|| not_found(format!("ec volume {} not mounted", vid.0)))?
-    })
-    .await
+    loop {
+        let index = {
+            let store = state.store.read().unwrap();
+            store.find_ec_volume(vid).map(|ecv| ecv.index())
+        };
+        let lookup = index.map(|index| EcLookup {
+            deleted: index.has_deleted(needle_id),
+            index,
+        });
+        let waits_for = lookup.as_ref().filter(|lookup| !lookup.deleted);
+        let disk = waits_for.map(|lookup| lookup.index.disk());
+        let then = then.clone();
+        let located = read_blocking(disk, state, move |state| {
+            with_ec_index_entry(state, vid, needle_id, lookup, |ecv, entry| {
+                let (_, _, intervals) = ecv.locate_entry(entry).ok_or_else(|| {
+                    not_found(format!("needle {} not in ec volume {}", needle_id, vid.0))
+                })?;
+                let first = intervals
+                    .first()
+                    .ok_or_else(|| not_found("no intervals for needle".to_string()))?;
+                Ok(then(ecv, first))
+            })?
+            .ok_or_else(|| not_found(format!("ec volume {} not mounted", vid.0)))?
+        });
+        match located.await {
+            Err(e) if is_index_unmounted(&e) => {}
+            located => return located,
+        }
+    }
 }
 
 /// `Store.doDeleteNeedleFromAtLeastOneRemoteEcShards` in Go: journal the
@@ -483,6 +623,7 @@ pub async fn delete_ec_shard_needle_distributed(
         Ok(false) => {}
     }
 
+    let mut last_err = None;
     for shard_id in 0..total_shards {
         let Ok(shard_id) = shard_id_try_from(shard_id) else {
             continue;
@@ -490,17 +631,21 @@ pub async fn delete_ec_shard_needle_distributed(
         if shard_id == primary_shard_id {
             continue;
         }
-        if let Ok(true) =
-            delete_on_ec_shard_holders(state, &locations, &local_shards, shard_id, &target).await
+        match delete_on_ec_shard_holders(state, &locations, &local_shards, shard_id, &target).await
         {
-            return Ok(());
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => disk_queue::keep_refusal(&mut last_err, e),
         }
     }
 
-    Err(io::Error::other(format!(
-        "ec volume {}: no shard holder could journal the delete",
-        vid.0
-    )))
+    let refused = last_err.filter(disk_queue::is_refused);
+    Err(refused.unwrap_or_else(|| {
+        io::Error::other(format!(
+            "ec volume {}: no shard holder could journal the delete",
+            vid.0
+        ))
+    }))
 }
 
 /// A delete whose read found the needle deleted, best effort. A holder's read
@@ -508,19 +653,25 @@ pub async fn delete_ec_shard_needle_distributed(
 /// its other disks live, so the delete goes to the primary shard holders whose
 /// read answers deleted, which skip the disks already recording it. Normal
 /// routing could stop at another copy instead; it is used only when no holder
-/// answers deleted. `forwardEcDeleteOfDeletedNeedle` in Go.
+/// answers deleted. `forwardEcDeleteOfDeletedNeedle` in Go. An error means that a
+/// disk that hangs refused it: the needle is not known to be deleted there.
 pub async fn forward_ec_delete_of_deleted_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     needle_id: NeedleId,
-) {
-    if let Err(e) = forward_ec_delete_to_holders_reading_deleted(state, vid, needle_id).await {
-        tracing::debug!(
-            "re-forward delete of deleted ec needle {}.{}: {}",
-            vid.0,
-            needle_id,
-            e
-        );
+) -> io::Result<()> {
+    match forward_ec_delete_to_holders_reading_deleted(state, vid, needle_id).await {
+        Err(e) if disk_queue::is_refused(&e) => Err(e),
+        Err(e) => {
+            tracing::debug!(
+                "re-forward delete of deleted ec needle {}.{}: {}",
+                vid.0,
+                needle_id,
+                e
+            );
+            Ok(())
+        }
+        Ok(()) => Ok(()),
     }
 }
 
@@ -556,26 +707,26 @@ async fn forward_ec_delete_to_holders_reading_deleted(
     };
     let mut reported = false;
     let mut last_err = None;
+    let mut unknown = None;
     for addr in &holders {
-        if !matches!(
-            tokio::time::timeout(
-                EC_READ_HINT_TIMEOUT,
-                do_read_remote_ec_shard_interval(state, addr, probe),
-            )
-            .await,
-            Ok(Ok((_, true)))
-        ) {
-            continue;
+        let read = do_read_remote_ec_shard_interval(state, addr, probe);
+        match tokio::time::timeout(EC_READ_HINT_TIMEOUT, read).await {
+            Ok(Ok((_, true))) => {}
+            Ok(Err(e)) if disk_queue::is_refused(&e) => {
+                unknown = Some(e);
+                continue;
+            }
+            _ => continue,
         }
         reported = true;
         if let Err(e) = delete_on_remote_ec_shard(state, addr, &target).await {
-            last_err = Some(e);
+            disk_queue::keep_refusal(&mut last_err, e);
         }
     }
     if !reported {
         return delete_ec_shard_needle_distributed(state, vid, needle_id).await;
     }
-    last_err.map_or(Ok(()), Err)
+    last_err.map_or(Ok(()), |e| Err(unknown.unwrap_or(e)))
 }
 
 /// `doDeleteNeedleFromRemoteEcShardServers` in Go. `Ok(false)` is the
@@ -625,7 +776,7 @@ async fn delete_on_ec_shard_holders(
             }
             match delete_on_remote_ec_shard(state, addr, target).await {
                 Ok(()) => return Ok(true),
-                Err(e) => last_err = Some(e),
+                Err(e) => disk_queue::keep_refusal(&mut last_err, e),
             }
         }
     }
@@ -659,7 +810,7 @@ async fn delete_on_remote_ec_shard(
             version: target.version.0 as u32,
         }))
         .await
-        .map_err(|e| io::Error::other(format!("volume_ec_blob_delete on {}: {}", addr, e)))?;
+        .map_err(|e| disk_queue::peer_error(format!("volume_ec_blob_delete on {}: {}", addr, e)))?;
     Ok(())
 }
 
@@ -682,23 +833,44 @@ pub(crate) async fn journal_delete_local(
             format!("ec volume {} unmounted", vid.0),
         ));
     }
-    read_blocking(state, move |state| {
-        let Some(appenders) = journals_of_live_needle(journals, needle_id)? else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("needle {} not in local ecx", needle_id),
-            ));
+    match journal_delete(state, vid, needle_id, journals).await? {
+        true => Ok(()),
+        false => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("needle {} not in local ecx", needle_id),
+        )),
+    }
+}
+
+/// Journals a delete in each of `journals` that has the needle live, the first one
+/// last. `false` when that one does not know the needle. The lookups come first, so a
+/// disk that hangs refuses the delete before any has it. Goes on without its caller.
+pub(crate) async fn journal_delete(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+    journals: Vec<(EcIndex, EcJournalAppender)>,
+) -> io::Result<bool> {
+    let state = state.clone();
+    let delete = async move {
+        let Some(appenders) = journals_of_live_needle(journals, needle_id).await? else {
+            return Ok(false);
         };
-        // Membership is read under the journal lock: a decode claims the
-        // publishing tail before it takes that lock for its catch-up, so a check
-        // taken earlier would be stale by commit time.
-        appenders.iter().rev().try_for_each(|appender| {
-            appender.journal_delete(needle_id, || {
-                crate::server::grpc_server::ec_decode_tail_contains(state, vid)
-            })
-        })
-    })
-    .await
+        for (disk, appender) in appenders.into_iter().rev() {
+            let state = state.clone();
+            // Membership is read under the journal lock: a decode claims the
+            // publishing tail before it takes that lock for its catch-up, so a check
+            // taken earlier would be stale by commit time.
+            let append = move || {
+                appender.journal_delete(needle_id, || {
+                    crate::server::grpc_server::ec_decode_tail_contains(&state, vid)
+                })
+            };
+            disk_io::run(Some(disk), append).await??;
+        }
+        Ok(true)
+    };
+    tokio::spawn(delete).await.map_err(io::Error::other)?
 }
 
 /// The index and the journal of each disk's runtime of an EC volume here.
@@ -713,25 +885,29 @@ pub(crate) fn ec_journals(store: &Store, vid: VolumeId) -> Vec<(EcIndex, EcJourn
 /// have it live. `None` when the first one does not know it. Reads the indexes. A
 /// runtime closed meanwhile, whose index can be rewritten, gives `NotFound`:
 /// here when it does not have the needle live, else in `journal_delete`.
-pub(crate) fn journals_of_live_needle(
+pub(crate) async fn journals_of_live_needle(
     journals: Vec<(EcIndex, EcJournalAppender)>,
     needle_id: NeedleId,
-) -> io::Result<Option<Vec<EcJournalAppender>>> {
+) -> io::Result<Option<Vec<(Arc<DiskQueue>, EcJournalAppender)>>> {
     let mut appenders = Vec::new();
     for (i, (index, appender)) in journals.into_iter().enumerate() {
-        let entry = index.find(needle_id);
-        let live = matches!(&entry, Ok(Some((_, size))) if !size.is_deleted());
-        if !live && appender.is_closed() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "ec volume closed during the lookup",
-            ));
+        let disk = index.disk();
+        let lookup = move || {
+            let entry = index.find(needle_id);
+            let live = matches!(&entry, Ok(Some((_, size))) if !size.is_deleted());
+            if !live && appender.is_closed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "ec volume closed during the lookup",
+                ));
+            }
+            Ok((entry?.is_some(), live.then_some(appender)))
+        };
+        let (known, live) = disk_io::run(Some(disk.clone()), lookup).await??;
+        if !known && i == 0 {
+            return Ok(None);
         }
-        match entry? {
-            None if i == 0 => return Ok(None),
-            _ if live => appenders.push(appender),
-            _ => {}
-        }
+        appenders.extend(live.map(|appender| (disk, appender)));
     }
     Ok(Some(appenders))
 }
@@ -742,6 +918,22 @@ fn local_shard_ids(ecv: &EcVolume) -> HashSet<ShardId> {
         .enumerate()
         .filter_map(|(i, s)| s.as_ref().map(|_| i as ShardId))
         .collect()
+}
+
+/// How long a scrub waits before it repeats a read that a disk that hangs refused,
+/// which says nothing of the shard.
+const SCRUB_RETRY_TIME: Duration = Duration::from_secs(1);
+
+/// Waits before a scrub asks a disk that hangs again. Fails when the volume was
+/// unmounted meanwhile.
+async fn wait_to_scrub_again(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    encode_ts_ns: i64,
+) -> io::Result<()> {
+    tokio::time::sleep(SCRUB_RETRY_TIME).await;
+    let store = state.store.read().unwrap();
+    find_scrubbed_ec_volume(&store, vid, encode_ts_ns).map(drop)
 }
 
 /// FULL EC scrub: verify every needle's bytes across local AND remote shards,
@@ -983,10 +1175,13 @@ pub async fn scrub_ec_volume_distributed(
     let mut broken_shards: HashMap<ShardId, crate::pb::volume_server_pb::EcShardInfo> =
         HashMap::new();
 
-    for (id, offset, size) in needles {
+    let unmounted = |e: io::Error| format!("EC volume {} unmounted during scrub: {}", vid.0, e);
+    'needles: for (id, offset, size) in needles {
         // Per-needle snapshot from the RAW .ecx (offset, size) so
         // logically-deleted needles are still verified.
-        let snapshot = read_blocking(state, move |state| {
+        // One read at a time, which waits for a disk that hangs: a refusal would
+        // pass for a broken shard.
+        let snapshot = read_blocking(None, state, move |state| {
             scrub_snapshot(state, vid, offset, size, encode_ts_ns)
         });
         let snapshot = match snapshot.await {
@@ -995,7 +1190,7 @@ pub async fn scrub_ec_volume_distributed(
             // abort with an error rather than skipping every remaining needle,
             // which would report a false-CLEAN result.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                errs.push(format!("EC volume {} unmounted during scrub: {}", vid.0, e));
+                errs.push(unmounted(e));
                 break;
             }
             Err(e) => {
@@ -1027,7 +1222,19 @@ pub async fn scrub_ec_volume_distributed(
                         size: *ssize,
                         expected_encode_ts_ns: snapshot.encode_ts_ns,
                     };
-                    match read_remote_ec_shard_interval(state, sources, iv).await {
+                    let read = loop {
+                        match read_remote_ec_shard_interval(state, sources, iv).await {
+                            Err(e) if disk_queue::is_refused(&e) => {
+                                if let Err(e) = wait_to_scrub_again(state, vid, encode_ts_ns).await
+                                {
+                                    errs.push(unmounted(e));
+                                    break 'needles;
+                                }
+                            }
+                            read => break read,
+                        }
+                    };
+                    match read {
                         // A deleted shard yields no bytes; zero-fill the interval so
                         // the assembled needle reaches read_bytes -> SizeMismatch{0}
                         // -> the delete-state suppression (mirrors Go's pre-zeroed buffer).
@@ -1053,18 +1260,28 @@ pub async fn scrub_ec_volume_distributed(
                                 ));
                                 break;
                             }
-                            match recover_one_remote_ec_shard_interval(
-                                state,
-                                iv,
-                                EcShardMap {
-                                    locations: &locations,
-                                    data_shards,
-                                    parity_shards: total_shards - data_shards,
-                                },
-                                &HashSet::from([iv.shard_id]),
-                            )
-                            .await
-                            {
+                            let map = EcShardMap {
+                                locations: &locations,
+                                data_shards,
+                                parity_shards: total_shards - data_shards,
+                            };
+                            let exclude = HashSet::from([iv.shard_id]);
+                            let recovered = loop {
+                                match recover_one_remote_ec_shard_interval(state, iv, map, &exclude)
+                                    .await
+                                {
+                                    Err(e) if disk_queue::is_refused(&e) => {
+                                        if let Err(e) =
+                                            wait_to_scrub_again(state, vid, encode_ts_ns).await
+                                        {
+                                            errs.push(unmounted(e));
+                                            break 'needles;
+                                        }
+                                    }
+                                    recovered => break recovered,
+                                }
+                            };
+                            match recovered {
                                 // Same as the direct read above: a holder reporting the
                                 // needle deleted is authoritative and answers with no
                                 // bytes, so zero-fill and let the delete-state
@@ -1127,8 +1344,10 @@ fn snapshot_needle(
     state: &VolumeServerState,
     vid: VolumeId,
     needle_id: NeedleId,
-) -> io::Result<Result<Snapshot, EcMiss>> {
-    let located = with_ec_index_entry(state, vid, needle_id, |ecv, entry| {
+    lookup: Option<EcLookup>,
+) -> io::Result<Result<(Snapshot, Option<LocalIntervals>), EcMiss>> {
+    let disk = lookup.as_ref().map(|lookup| lookup.index.disk());
+    let located = with_ec_index_entry(state, vid, needle_id, lookup, |ecv, entry| {
         // Reuse EcVolume::locate_entry for the per-needle shard-interval
         // math — it's the same routine the local-only read path uses, so we
         // stay byte-identical on the shard-size + interval boundaries. The
@@ -1147,26 +1366,26 @@ fn snapshot_needle(
     match located {
         None => Ok(Err(EcMiss::VolumeNotFound)),
         Some(snapshot) => Ok(snapshot?.map(|(mut snapshot, local)| {
-            snapshot.intervals = local.into_iter().map(LocalInterval::read).collect();
-            snapshot
+            let local = LocalIntervals(local);
+            if local
+                .disk()
+                .is_some_and(|d| !disk.is_some_and(|of_index| Arc::ptr_eq(&d, &of_index)))
+            {
+                return (snapshot, Some(local));
+            }
+            snapshot.intervals = local.0.into_iter().map(LocalInterval::read).collect();
+            (snapshot, None)
         })),
     }
 }
 
-/// Like `snapshot_needle`, but locates intervals from the RAW .ecx
-/// (offset, size) the FULL-scrub walk supplies — NOT `locate_needle`, which
-/// masks runtime-deleted needles. EC deletes are logical (the shard bytes stay
-/// until re-encode), so the scrub must still byte-verify them, matching Go's
-/// `Store.ScrubEcVolume` which walks the unmasked index.
-fn scrub_snapshot(
-    state: &VolumeServerState,
+/// The volume a scrub began with, `NotFound` when it is gone.
+fn find_scrubbed_ec_volume(
+    store: &crate::storage::store::Store,
     vid: VolumeId,
-    offset: Offset,
-    size: Size,
     expected_encode_ts: i64,
-) -> io::Result<ScrubSnapshot> {
-    let store = state.store.read().unwrap();
-    let ecv = match find_ec_volume_for_scrub(&store, vid, expected_encode_ts) {
+) -> io::Result<&EcVolume> {
+    let ecv = match find_ec_volume_for_scrub(store, vid, expected_encode_ts) {
         Some(v) => v,
         // Volume unmounted mid-scan: a distinct NotFound so the caller aborts
         // with an error rather than silently skipping (which would false-CLEAN).
@@ -1199,6 +1418,23 @@ fn scrub_snapshot(
             ),
         ));
     }
+    Ok(ecv)
+}
+
+/// Like `snapshot_needle`, but locates intervals from the RAW .ecx
+/// (offset, size) the FULL-scrub walk supplies — NOT `locate_needle`, which
+/// masks runtime-deleted needles. EC deletes are logical (the shard bytes stay
+/// until re-encode), so the scrub must still byte-verify them, matching Go's
+/// `Store.ScrubEcVolume` which walks the unmasked index.
+fn scrub_snapshot(
+    state: &VolumeServerState,
+    vid: VolumeId,
+    offset: Offset,
+    size: Size,
+    expected_encode_ts: i64,
+) -> io::Result<ScrubSnapshot> {
+    let store = state.store.read().unwrap();
+    let ecv = find_scrubbed_ec_volume(&store, vid, expected_encode_ts)?;
     let intervals = ecv.locate_ec_shard_needle_interval(offset.to_actual_offset(), size);
     if intervals.is_empty() {
         return Err(io::Error::new(
@@ -1611,6 +1847,7 @@ async fn fetch_one_interval(
     let EcInterval { vid, shard_id, .. } = iv;
     let mut result = read_or_recover_ec_shard_interval(state, iv, map).await;
     let mut relocated = None;
+    let mut refused = None;
     for _ in 0..EC_RELOCATE_RETRIES {
         let Err(e) = &result else { break };
         let known = relocated.as_ref().unwrap_or(map.locations);
@@ -1627,20 +1864,29 @@ async fn fetch_one_interval(
             locations: relocated.insert(locations),
             ..map
         };
-        result = read_or_recover_ec_shard_interval(state, iv, map).await;
+        let next = read_or_recover_ec_shard_interval(state, iv, map).await;
+        if let Err(e) = std::mem::replace(&mut result, next)
+            && disk_queue::is_refused(&e)
+        {
+            refused = Some(e);
+        }
     }
     if result.is_err() {
         note_ec_reconstructed_interval(iv, &result);
-        if let Some(buf) = read_quarantined_local_interval(state, iv, None).await {
-            tracing::info!(
-                "read ec shard {}.{} from its quarantined disk: no healthy copy answered",
-                vid.0,
-                shard_id
-            );
-            return Ok((buf, false));
+        match read_skipped_local_interval(state, iv, None).await {
+            Ok(Some(buf)) => {
+                tracing::info!(
+                    "read ec shard {}.{} from the disk here: no other copy answered",
+                    vid.0,
+                    shard_id
+                );
+                return Ok((buf, false));
+            }
+            Ok(None) => {}
+            Err(e) => refused = Some(e),
         }
     }
-    result
+    result.map_err(|e| refused.unwrap_or(e))
 }
 
 async fn read_or_recover_ec_shard_interval(
@@ -1655,6 +1901,7 @@ async fn read_or_recover_ec_shard_interval(
     {
         return Ok((Vec::new(), true));
     }
+    let mut refused = None;
     // Direct peer read against the cached locations for this shard.
     if let Some(sources) = map.locations.get(&shard_id)
         && !sources.is_empty()
@@ -1674,6 +1921,7 @@ async fn read_or_recover_ec_shard_interval(
                 // Reconstruction below skips this very shard, so nothing else
                 // invalidates the location that just failed.
                 mark_shard_locations_stale(state, vid);
+                refused = Some(e).filter(disk_queue::is_refused);
             }
         }
     }
@@ -1685,44 +1933,48 @@ async fn read_or_recover_ec_shard_interval(
     if result.is_ok() {
         note_ec_reconstructed_interval(iv, &result);
     }
-    result
+    result.map_err(|e| refused.unwrap_or(e))
 }
 
 /// Last resort once peers and reconstruction failed: the interval from a local
-/// shard skipped because its disk is quarantined. Mirrors the tail of Go's
-/// `readOneEcShardInterval`.
-async fn read_quarantined_local_interval(
+/// shard skipped because its disk is quarantined, or is not the one with the index.
+/// Mirrors Go's `readOneEcShardInterval`. An error means that the disk hangs and
+/// refused it.
+async fn read_skipped_local_interval(
     state: &Arc<VolumeServerState>,
     iv: EcInterval,
     held: Option<RecoverPermit>,
-) -> Option<Vec<u8>> {
+) -> io::Result<Option<Vec<u8>>> {
     let file = {
         let store = state.store.read().unwrap();
-        let ecv = store.find_ec_volume_with_shard(iv.vid, iv.shard_id)?;
-        if !ecv.get_io_error_state().2
-            || (iv.expected_encode_ts_ns != 0 && ecv.encode_ts_ns != iv.expected_encode_ts_ns)
-        {
-            return None;
-        }
-        ecv.shard_file(iv.shard_id)?
+        store
+            .find_ec_volume_with_shard(iv.vid, iv.shard_id)
+            .filter(|ecv| {
+                iv.expected_encode_ts_ns == 0 || ecv.encode_ts_ns == iv.expected_encode_ts_ns
+            })
+            .and_then(|ecv| ecv.shard_file(iv.shard_id))
     };
-    let read = read_blocking(state, move |_| {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let read = read_blocking(Some(file.disk()), state, move |_| {
         let _held = held;
         let mut buf = vec![0u8; iv.size];
         let n = file.read_at(&mut buf, iv.shard_offset as u64)?;
         Ok((n, buf))
     });
     match read.await {
-        Ok((n, buf)) if n == iv.size => Some(buf),
+        Ok((n, buf)) if n == iv.size => Ok(Some(buf)),
+        Err(e) if disk_queue::is_refused(&e) => Err(e),
         result => {
             tracing::info!(
-                "read quarantined ec shard {}.{} offset {}: {:?}",
+                "read skipped local ec shard {}.{} offset {}: {:?}",
                 iv.vid.0,
                 iv.shard_id,
                 iv.shard_offset,
                 result.map(|(n, _)| n)
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -1765,7 +2017,7 @@ async fn read_remote_ec_shard_interval(
     for src in sources {
         match do_read_remote_ec_shard_interval(state, src, iv).await {
             Ok(res) => return Ok(res),
-            Err(e) => last_err = Some(e),
+            Err(e) => disk_queue::keep_refusal(&mut last_err, e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -1821,7 +2073,7 @@ async fn do_read_remote_ec_shard_interval(
         .volume_ec_shard_read(Request::new(req))
         .await
         .map_err(|e| {
-            io::Error::other(format!(
+            disk_queue::peer_error(format!(
                 "volume_ec_shard_read {}.{} from {}: {}",
                 vid.0, shard_id, source, e
             ))
@@ -1848,7 +2100,7 @@ async fn collect_ec_shard_read(
     while let Some(msg) = stream
         .message()
         .await
-        .map_err(|e| io::Error::other(format!("recv: {}", e)))?
+        .map_err(|e| disk_queue::peer_error(format!("recv: {}", e)))?
     {
         // Validate the served shard's identity client-side, so the guard holds even
         // against a pre-upgrade server that ignored the request field (returns 0).
@@ -1892,7 +2144,8 @@ async fn collect_ec_shard_read(
 
 /// Gather `iv`'s interval from every shard outside `exclude`, returning one
 /// buffer per shard and `None` where the shard could not be read, plus whether
-/// any holder reported the needle deleted. Stops once `want` buffers are in
+/// any holder reported the needle deleted and the refusal of a disk that hangs, if
+/// any. Stops once `want` buffers are in
 /// hand: reconstruction consumes no more than `data_shards`, so callers pass
 /// that unless a retry needs the wider set.
 /// Mirrors Go's `gatherEcShardIntervals`.
@@ -1903,7 +2156,7 @@ async fn gather_ec_shard_intervals(
     exclude: &HashSet<ShardId>,
     want: usize,
     permit: &RecoverPermit,
-) -> (Vec<Option<Vec<u8>>>, bool) {
+) -> (Vec<Option<Vec<u8>>>, bool, Option<io::Error>) {
     let EcInterval {
         vid,
         needle_id,
@@ -1926,6 +2179,7 @@ async fn gather_ec_shard_intervals(
     // shard_locations cache or a failed master lookup, local
     // survivors still contribute.
     let mut available = 0usize;
+    let mut refused = None;
     let mut quarantined = Vec::new();
     let mut local = Vec::new();
     {
@@ -1957,19 +2211,33 @@ async fn gather_ec_shard_intervals(
             }
         }
     }
-    let held = permit.clone();
-    let reads = read_blocking(state, move |_| {
-        let _held = held;
-        let shards = local.into_iter().filter_map(|(sid, file)| {
-            let mut buf = vec![0u8; size];
-            let read = file.read_at(&mut buf, shard_offset as u64);
-            read.is_ok_and(|n| n == size).then_some((sid, buf))
+    while available < want
+        && let Some(disk) = local.first().map(|(_, file)| file.disk())
+    {
+        let (here, others): (Vec<_>, Vec<_>) = local
+            .into_iter()
+            .partition(|(_, file)| Arc::ptr_eq(&file.disk(), &disk));
+        local = others;
+        let (held, missing) = (permit.clone(), want - available);
+        let reads = read_blocking(Some(disk), state, move |_| {
+            let _held = held;
+            let shards = here.into_iter().filter_map(|(sid, file)| {
+                let mut buf = vec![0u8; size];
+                let read = file.read_at(&mut buf, shard_offset as u64);
+                read.is_ok_and(|n| n == size).then_some((sid, buf))
+            });
+            Ok(shards.take(missing).collect::<Vec<_>>())
         });
-        Ok(shards.take(want).collect::<Vec<_>>())
-    });
-    for (sid, buf) in reads.await.unwrap_or_default() {
-        bufs[sid as usize] = Some(buf);
-        available += 1;
+        let read = reads.await.unwrap_or_else(|e| {
+            if disk_queue::is_refused(&e) {
+                refused = Some(e);
+            }
+            Vec::new()
+        });
+        for (sid, buf) in read {
+            bufs[sid as usize] = Some(buf);
+            available += 1;
+        }
     }
 
     // Phase 1: remote fan-out over the shard locations we DON'T already have
@@ -2031,6 +2299,9 @@ async fn gather_ec_shard_intervals(
                         e
                     );
                     mark_shard_locations_stale(state, vid);
+                    if disk_queue::is_refused(&e) {
+                        refused = Some(e);
+                    }
                 }
             }
         }
@@ -2048,27 +2319,26 @@ async fn gather_ec_shard_intervals(
         if bufs[sid as usize].is_some() {
             continue;
         }
-        if let Some(buf) = read_quarantined_local_interval(
-            state,
-            EcInterval {
-                shard_id: sid,
-                ..iv
-            },
-            Some(permit.clone()),
-        )
-        .await
-        {
-            tracing::debug!(
-                "recover: read ec shard {}.{} from its quarantined disk",
-                vid.0,
-                sid
-            );
-            bufs[sid as usize] = Some(buf);
-            available += 1;
+        let shard = EcInterval {
+            shard_id: sid,
+            ..iv
+        };
+        match read_skipped_local_interval(state, shard, Some(permit.clone())).await {
+            Ok(Some(buf)) => {
+                tracing::debug!(
+                    "recover: read ec shard {}.{} from its quarantined disk",
+                    vid.0,
+                    sid
+                );
+                bufs[sid as usize] = Some(buf);
+                available += 1;
+            }
+            Ok(None) => {}
+            Err(e) => refused = Some(e),
         }
     }
 
-    (bufs, any_deleted)
+    (bufs, any_deleted, refused)
 }
 
 /// Rebuild `iv.shard_id`'s interval from the shards outside `exclude`, which
@@ -2110,7 +2380,7 @@ async fn recover_one_remote_ec_shard_interval(
             ))
         })?;
 
-    let (mut bufs, any_deleted) =
+    let (mut bufs, any_deleted, refused) =
         gather_ec_shard_intervals(state, iv, map, exclude, data_shards, &permit).await;
     let available = bufs.iter().filter(|b| b.is_some()).count();
 
@@ -2120,6 +2390,9 @@ async fn recover_one_remote_ec_shard_interval(
         // failure to gather shards of a needle that is gone.
         if any_deleted {
             return Ok((Vec::new(), true));
+        }
+        if let Some(refused) = refused {
+            return Err(refused);
         }
         return Err(io::Error::other(format!(
             "cannot recover ec shard {}.{}: only {} shards available, need at least {}",
@@ -2224,16 +2497,22 @@ async fn try_ec_shard_needle_candidate(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let mut candidate = vec![0u8; corrupted.len()];
     let mut pos = 0usize;
     for iv in metas {
         let end = pos + iv.size;
         if exclude.contains(&iv.shard_id) {
-            let Ok((buf, is_deleted)) =
-                recover_one_remote_ec_shard_interval(state, *iv, map, exclude).await
-            else {
-                return (None, false);
+            let recovered = recover_one_remote_ec_shard_interval(state, *iv, map, exclude).await;
+            let (buf, is_deleted) = match recovered {
+                Ok(recovered) => recovered,
+                Err(e) => {
+                    if disk_queue::is_refused(&e) {
+                        *refused = Some(e);
+                    }
+                    return (None, false);
+                }
             };
             if is_deleted {
                 return (None, true);
@@ -2273,7 +2552,7 @@ async fn try_ec_shard_needle_candidate(
 /// the sets of shards that may be corrupt, then rebuild one suspect at a time,
 /// and let a successful parse arbitrate which copy was corrupt. A holder's
 /// deleted report stops the search: the needle is gone whatever the local index
-/// says.
+/// says. `refused` is set when a disk that hangs can have what the search lacked.
 async fn rebuild_ec_shard_needle(
     state: &Arc<VolumeServerState>,
     metas: &[EcInterval],
@@ -2283,11 +2562,12 @@ async fn rebuild_ec_shard_needle(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let suspects: HashSet<ShardId> = metas.iter().map(|iv| iv.shard_id).collect();
     if suspects.len() <= map.parity_shards {
         let (candidate, is_deleted) = try_ec_shard_needle_candidate(
-            state, metas, map, corrupted, &suspects, offset, size, version, needle_id,
+            state, metas, map, corrupted, &suspects, offset, size, version, needle_id, refused,
         )
         .await;
         if is_deleted {
@@ -2301,7 +2581,7 @@ async fn rebuild_ec_shard_needle(
         // budget, retry while dropping one gathered input at a time.
         if suspects.len() < map.parity_shards {
             let (candidate, is_deleted) = rebuild_ec_needle_from_dropped_inputs(
-                state, metas, map, corrupted, &suspects, offset, size, version, needle_id,
+                state, metas, map, corrupted, &suspects, offset, size, version, needle_id, refused,
             )
             .await;
             if is_deleted {
@@ -2313,7 +2593,7 @@ async fn rebuild_ec_shard_needle(
         }
     }
     let (candidate, is_deleted) = rebuild_ec_needle_from_corrupt_sets(
-        state, metas, map, corrupted, &suspects, offset, size, version, needle_id,
+        state, metas, map, corrupted, &suspects, offset, size, version, needle_id, refused,
     )
     .await;
     if is_deleted {
@@ -2336,6 +2616,7 @@ async fn rebuild_ec_shard_needle(
             size,
             version,
             needle_id,
+            refused,
         )
         .await;
         if is_deleted {
@@ -2366,6 +2647,7 @@ async fn rebuild_ec_needle_from_dropped_inputs(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let EcShardMap {
         data_shards,
@@ -2385,11 +2667,12 @@ async fn rebuild_ec_needle_from_dropped_inputs(
     let mut gathers: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(metas.len());
     let mut picked: HashSet<ShardId> = HashSet::new();
     for iv in metas {
-        let (bufs, is_deleted) =
+        let (bufs, is_deleted, e) =
             gather_ec_shard_intervals(state, *iv, map, suspects, total_shards, &permit).await;
         if is_deleted {
             return (None, true);
         }
+        *refused = e.or(refused.take());
         let mut taken = 0;
         for (sid, slot) in bufs.iter().enumerate() {
             if taken >= data_shards {
@@ -2490,6 +2773,7 @@ async fn rebuild_ec_needle_from_corrupt_sets(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let EcShardMap {
         data_shards,
@@ -2512,11 +2796,12 @@ async fn rebuild_ec_needle_from_corrupt_sets(
     let mut gathers: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(metas.len());
     for iv in metas {
         let exclude = HashSet::from([iv.shard_id]);
-        let (bufs, is_deleted) =
+        let (bufs, is_deleted, e) =
             gather_ec_shard_intervals(state, *iv, map, &exclude, total_shards, &permit).await;
         if is_deleted {
             return (None, true);
         }
+        *refused = e.or(refused.take());
         gathers.push(bufs);
     }
 
@@ -3016,6 +3301,14 @@ mod tests {
                 .is_none()
         );
         assert!(gather_intervals(vec![failed(), Ok((vec![1], false))]).is_err());
+        let refused = || {
+            let hangs = "the disk does not answer, try again later";
+            Err(disk_queue::peer_error(hangs.to_string()))
+        };
+        for fetched in [vec![failed(), refused()], vec![refused(), failed()]] {
+            let e = gather_intervals(fetched).unwrap_err();
+            assert!(disk_queue::is_refused(&e), "{e}");
+        }
         assert_eq!(
             gather_intervals(vec![Ok((vec![1], false)), Ok((vec![2], false))]).unwrap(),
             Some(vec![vec![1], vec![2]])
