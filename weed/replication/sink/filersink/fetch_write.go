@@ -370,11 +370,16 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 
 // isTransientResolveError reports whether a manifest resolve failure belongs to
 // the classes that clear on their own during a write burst — volume-lookup
-// races and network interruptions. Anything else (corrupt manifest data, bad
-// file ids) is permanent and must propagate rather than retry forever.
+// races, network interruptions and a failure status of the source. Anything
+// else (corrupt manifest data, bad file ids, a 404) must propagate rather than
+// retry forever.
 func isTransientResolveError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var statusErr *util_http.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode != http.StatusNotFound
 	}
 	if isRetryableNetworkError(err) {
 		return true

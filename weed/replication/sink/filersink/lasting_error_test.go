@@ -15,7 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -128,4 +130,78 @@ func TestLastingErrorGateWaitsOutNetworkErrors(t *testing.T) {
 	gate.since = time.Now().Add(-2 * time.Minute)
 	require.False(t, gate.isLasting(fmt.Errorf("read: %w", util_http.ErrNotFound)), "missing chunks have their own wait")
 	require.True(t, gate.isLasting(lasting))
+}
+
+func TestManifestResolveGateJudgesSourceStatus(t *testing.T) {
+	prevGrace := sourceRecoveryGrace
+	t.Cleanup(func() { sourceRecoveryGrace = prevGrace })
+
+	filerSrc := startSourceFiler(t, 5, "")
+	answered := func(host string, status int) error {
+		return fmt.Errorf("fail to read manifest 3,01: %w", &util_http.HTTPStatusError{
+			StatusCode: status, Err: fmt.Errorf("http://%s/3,01: %d", host, status)})
+	}
+	for _, tc := range []struct {
+		name              string
+		err               error
+		grace             time.Duration
+		disableErrorRetry bool
+		incremental       bool
+		retries           bool
+	}{
+		{"500 within the grace", answered("volume", 500), time.Hour, true, false, true},
+		{"500 past the grace", answered("volume", 500), 0, true, false, false},
+		{"500 past the grace, keyword in the host", answered("unavailable.example", 500), 0, true, false, false},
+		{"500 past the grace, caller replays", answered("volume", 500), 0, false, false, true},
+		{"503 past the grace", answered("volume", 503), 0, true, false, true},
+		{"404, keyword in the host", answered("unavailable.example", 404), time.Hour, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sourceRecoveryGrace = tc.grace
+			fs := &FilerSink{filerSource: filerSrc, dir: "/dst", isIncremental: tc.incremental, disableErrorRetry: tc.disableErrorRetry}
+			gate := fs.manifestResolveRetryGate("/dst/2026-07-10/f", nil, "3,01", fs.newMissingSourceChunkGate("3,01"))
+			retries := true
+			for i := 0; i < maxUnverifiableResolveAttempts && retries; i++ {
+				retries = gate(tc.err)
+			}
+			require.Equal(t, tc.retries, retries)
+		})
+	}
+}
+
+func TestManifestReadWaitsOutFailingSource(t *testing.T) {
+	for _, cipherKey := range [][]byte{nil, util.GenCipherKey()} {
+		t.Run(fmt.Sprintf("encrypted %v", cipherKey != nil), func(t *testing.T) {
+			manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{})
+			require.NoError(t, err)
+			if cipherKey != nil {
+				manifest, err = util.Encrypt(manifest, cipherKey)
+				require.NoError(t, err)
+			}
+			var reads atomic.Int32
+			volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if reads.Add(1) == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Write(manifest)
+			}))
+			defer volume.Close()
+
+			fs := &FilerSink{
+				filerSource:       startSourceFiler(t, 5, strings.TrimPrefix(volume.URL, "http://"), "5617"),
+				dir:               "/dst",
+				disableErrorRetry: true,
+			}
+			missingGate := fs.newMissingSourceChunkGate("5617,01637037d6")
+			gate := fs.manifestResolveRetryGate("/dst/f", nil, "5617,01637037d6", missingGate)
+			err = util.RetryUntil("resolve manifest", func() error {
+				_, e := filer.ResolveOneChunkManifestWithFilerJwt(t.Context(), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(),
+					&filer_pb.FileChunk{FileId: "5617,01637037d6", IsChunkManifest: true, CipherKey: cipherKey}, nil)
+				return e
+			}, gate)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, reads.Load())
+		})
+	}
 }

@@ -465,7 +465,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	progress.answer()
 	if r.StatusCode >= 400 {
 		if r.StatusCode == http.StatusNotFound {
-			return true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
+			return true, &HTTPStatusError{StatusCode: r.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)}
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
 			return tooManyRequestsRetryable(), tooManyRequestsError(fileUrl, r)
@@ -646,7 +646,7 @@ func statusErrorOf(fileUrl string, r *http.Response) error {
 
 // tooManyRequestsError is a 429 read refusal, matching ErrTooManyRequests.
 func tooManyRequestsError(fileUrl string, r *http.Response) error {
-	return withRetryAfter(fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests), r)
+	return withRetryAfter(&HTTPStatusError{StatusCode: r.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)}, r)
 }
 
 // tooManyRequestsRetryable reports whether a read refused with 429 is retried.
@@ -680,7 +680,7 @@ func withRetryAfter(err error, r *http.Response) error {
 // at most unwantedBodyTimeout for that message and otherwise returns the
 // status alone. A 429 or 503 is marked as a refusal.
 func StatusError(fileUrl string, r *http.Response) error {
-	err := statusText(fileUrl, r)
+	err := &HTTPStatusError{StatusCode: r.StatusCode, Err: statusText(fileUrl, r)}
 	switch r.StatusCode {
 	case http.StatusTooManyRequests:
 		return refusedError{err, ErrTooManyRequests}
