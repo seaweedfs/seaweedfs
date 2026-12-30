@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -12,9 +13,10 @@ import (
 
 // No rollback takes back what a rename writes outside the store's transaction.
 // Once it has written something, it goes on to its end when its client goes
-// away, and the other clients hear of everything it moved.
+// away, and all clients, this one if it is still there, hear of everything it
+// moved.
 func TestStreamRenameEndsWithoutItsClient(t *testing.T) {
-	const files = 4
+	const files, mount = 4, 77
 	for _, pathSpecific := range []bool{false, true} {
 		for after := 0; after <= 2*(files+1); after++ {
 			t.Run(fmt.Sprintf("path-specific store %v/client gone after %d writes", pathSpecific, after), func(t *testing.T) {
@@ -53,6 +55,7 @@ func TestStreamRenameEndsWithoutItsClient(t *testing.T) {
 
 				err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
 					OldDirectory: "/ckpt/archive", OldName: "tmp", NewDirectory: "/ckpt/archive", NewName: "step-1",
+					Signatures: []int32{mount},
 				}, &canceledRenameStream{ctx: ctx})
 				if err == nil {
 					t.Error("StreamRenameEntry = nil, want why the client was not answered")
@@ -68,6 +71,11 @@ func TestStreamRenameEndsWithoutItsClient(t *testing.T) {
 					}
 				}
 				events := len(queue.snapshot())
+				for _, event := range queue.snapshot() {
+					if slices.Contains(event.notification.Signatures, mount) {
+						t.Errorf("the client is not sent the event of %s, whose response it missed", event.key)
+					}
+				}
 				if after == 0 && (stayed != files || moved != 0 || writes != 0 || events != 0) {
 					t.Errorf("%d files stayed and %d moved with %d writes and %d events, want nothing done", stayed, moved, writes, events)
 				}

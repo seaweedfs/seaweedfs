@@ -438,9 +438,15 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	// gives up the rename's path locks, once both are done.
 	finished := make(chan struct{})
 	var lastEventTsNs int64
+	signatures := req.Signatures
+	if shown != nil && shown.err != nil || renameClientErr(stream) != nil {
+		// A client that missed responses hears of the rename as the others do:
+		// it is not sent events with its own signature.
+		signatures = nil
+	}
 	go func() {
 		defer close(finished)
-		lastEventTsNs = fs.finishRename(afterCommitCtx, newParent.Child(req.NewName), effects, req.Signatures)
+		lastEventTsNs = fs.finishRename(afterCommitCtx, newParent.Child(req.NewName), effects, signatures)
 	}()
 	if held != nil {
 		err = held.release()
