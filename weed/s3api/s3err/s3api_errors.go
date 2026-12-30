@@ -184,6 +184,7 @@ const (
 	ErrRenameDestinationSameAsSource
 	ErrIdempotentParameterMismatch
 	ErrAccessControlListNotSupported
+	ErrInvalidBucketAclWithObjectOwnership
 	// The request's snapshot changed during a conditional write; clients can retry.
 	ErrConditionalRequestConflict
 	ErrNoSuchPublicAccessBlockConfiguration
@@ -624,6 +625,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrInvalidArgument: {
 		Code:           "InvalidArgument",
 		Description:    "Invalid Argument",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidBucketAclWithObjectOwnership: {
+		Code:           "InvalidBucketAclWithObjectOwnership",
+		Description:    "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrAccessControlListNotSupported: {

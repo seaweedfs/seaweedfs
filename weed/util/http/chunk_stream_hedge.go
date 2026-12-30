@@ -221,8 +221,16 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 			if time.Now().Before(quietAt()) {
 				continue // something arrived meanwhile
 			}
-			if !chunkReadHedges.Spend() {
-				noHedgeTil = time.Now().Add(streamStallDelay)
+			// other reads may have found out since which servers do not answer
+			urls = append(urls[:next:next], ReachableFirst(urls[next:])...)
+			var waitsFor []string
+			for _, a := range attempts {
+				if !a.finished && !a.abandoned {
+					waitsFor = append(waitsFor, a.url)
+				}
+			}
+			if !leavesUnanswering(waitsFor, urls[next]) && !chunkReadHedges.Spend() {
+				noHedgeTil = time.Now().Add(chunkReadAnswerDelay)
 				continue
 			}
 			hedges++

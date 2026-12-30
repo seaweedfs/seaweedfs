@@ -89,6 +89,7 @@ const (
 
 	// S3 Object Lock headers
 	AmzBucketObjectLockEnabled   = "X-Amz-Bucket-Object-Lock-Enabled"
+	AmzObjectOwnership           = "X-Amz-Object-Ownership"
 	AmzObjectLockMode            = "X-Amz-Object-Lock-Mode"
 	AmzObjectLockRetainUntilDate = "X-Amz-Object-Lock-Retain-Until-Date"
 	AmzObjectLockLegalHold       = "X-Amz-Object-Lock-Legal-Hold"
@@ -103,6 +104,11 @@ const (
 	AmzChecksumCRC64NVME    = "X-Amz-Checksum-Crc64nvme"
 	AmzChecksumSHA1         = "X-Amz-Checksum-Sha1"
 	AmzChecksumSHA256       = "X-Amz-Checksum-Sha256"
+	AmzChecksumSHA512       = "X-Amz-Checksum-Sha512"
+	AmzChecksumMD5          = "X-Amz-Checksum-Md5"
+	AmzChecksumXXHASH64     = "X-Amz-Checksum-Xxhash64"
+	AmzChecksumXXHASH3      = "X-Amz-Checksum-Xxhash3"
+	AmzChecksumXXHASH128    = "X-Amz-Checksum-Xxhash128"
 	AmzTrailer              = "X-Amz-Trailer"
 	AmzSdkChecksumAlgorithm = "X-Amz-Sdk-Checksum-Algorithm"
 	AmzChecksumType         = "X-Amz-Checksum-Type"
