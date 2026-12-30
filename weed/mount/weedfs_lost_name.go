@@ -98,7 +98,7 @@ func (wfs *WFS) awaitLostName(header *fuse.InHeader, name util.FullPath, since t
 // what is written would be refused. Not for a request the kernel sends with a
 // directory locked, which an event may be waiting for.
 func (wfs *WFS) awaitMove(cancel <-chan struct{}, inode uint64) {
-	for wfs.inodeToPath.MoveToCome(inode) {
+	for start := time.Now(); wfs.inodeToPath.MoveToCome(inode) && time.Since(start) < lostNameWait; {
 		select {
 		case <-cancel:
 			return

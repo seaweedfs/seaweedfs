@@ -681,6 +681,23 @@ func TestRequestThatWaitsForNoMove(t *testing.T) {
 	}
 }
 
+// Renames that keep coming do not make a request wait longer.
+func TestWaitForAMoveEnds(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/run", 1, true, false, 7, true)
+	wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	inode := wfs.inodeToPath.Lookup(oldDirName+"/f", 1, false, false, dirNumber+1, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	wfs.inodeToPath.dirMoves[0].at = time.Now().Add(time.Minute)
+	cancel := make(chan struct{})
+	defer time.AfterFunc(5*lostNameWait, func() { close(cancel) }).Stop()
+	began := time.Now()
+	wfs.awaitMove(cancel, inode)
+	if took := time.Since(began); took < lostNameWait || took >= 5*lostNameWait {
+		t.Errorf("it took %v", took)
+	}
+}
+
 // A file found by its new name before its event has an inode of its own there. While
 // that one is open to write it keeps the name, and what is written is stored there.
 func TestFileFoundInARenamedOneIsWrittenThere(t *testing.T) {
