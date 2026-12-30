@@ -39,6 +39,8 @@ type countingMaster struct {
 	located atomic.Int64
 	// partialPort is the port of the server those shards are placed on; 0 is 1.
 	partialPort atomic.Int64
+	// holder, when set, is where a full answer places every shard.
+	holder atomic.Pointer[master_pb.Location]
 }
 
 func partialLocation(port int64) *master_pb.Location {
@@ -71,10 +73,14 @@ func (m *countingMaster) LookupEcVolume(_ context.Context, req *master_pb.Lookup
 		}
 		return resp, nil
 	}
+	holder := m.holder.Load()
+	if holder == nil {
+		holder = &master_pb.Location{Url: "127.0.0.1:1", GrpcPort: 2}
+	}
 	for shardId := 0; shardId < erasure_coding.TotalShardsCount; shardId++ {
 		resp.ShardIdLocations = append(resp.ShardIdLocations, &master_pb.LookupEcVolumeResponse_EcShardIdLocation{
 			ShardId:   uint32(shardId),
-			Locations: []*master_pb.Location{{Url: "127.0.0.1:1", GrpcPort: 2}},
+			Locations: []*master_pb.Location{holder},
 		})
 	}
 	return resp, nil
@@ -678,5 +684,115 @@ func TestReadOneEcShardIntervalBoundsAndScopesAFailedReadHint(t *testing.T) {
 	read()
 	if got, want := hint(), []pb.ServerAddress{replacing}; !slices.Equal(got, want) {
 		t.Errorf("read hint %v, want the reinstalled %v kept", got, want)
+	}
+}
+
+func peerLocation(t *testing.T, peer pb.ServerAddress) *master_pb.Location {
+	t.Helper()
+	addr, err := net.ResolveTCPAddr("tcp", peer.ToGrpcAddress())
+	if err != nil {
+		t.Fatalf("resolve %s: %v", peer, err)
+	}
+	return &master_pb.Location{Url: "127.0.0.1:1", GrpcPort: uint32(addr.Port)}
+}
+
+// While shards move from server to server, a map learned a moment ago can miss
+// too many of them for a read to rebuild anything. The read asks the master where
+// they are now instead of failing until the map's window is over.
+func TestReadOneEcShardIntervalFollowsShardsThatMoved(t *testing.T) {
+	master, masterAddr := startCountingMaster(t)
+	baseFileName, n := writeEcVolumeFiles(t, t.TempDir(), 7)
+	holder := startEcShardPeer(t, &oneBadShardPeer{baseFileName: baseFileName, badShard: 13})
+	left := startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{})
+	master.holder.Store(peerLocation(t, holder))
+
+	store := &Store{
+		MasterFn:       func() pb.ServerAddress { return masterAddr },
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	ecVolume := &erasure_coding.EcVolume{
+		VolumeId:       7,
+		ShardLocations: make(map[erasure_coding.ShardId][]pb.ServerAddress),
+	}
+	seedShardLocations(ecVolume, left)
+
+	read := func() error {
+		interval := erasure_coding.Interval{BlockIndex: 3, Size: 4096, IsLargeBlock: true}
+		_, err := store.readOneEcShardInterval(n.Id, ecVolume, interval, make([]byte, interval.Size))
+		return err
+	}
+	if err := read(); err != nil {
+		t.Fatalf("read after the shards moved: %v", err)
+	}
+	if got := master.lookups.Load(); got != 1 {
+		t.Errorf("the read asked the master %d times, want 1", got)
+	}
+
+	// What another read has learned meanwhile is used without asking again.
+	known := make(map[erasure_coding.ShardId][]pb.ServerAddress)
+	for shardId := range erasure_coding.ShardId(erasure_coding.TotalShardsCount) {
+		known[shardId] = []pb.ServerAddress{left}
+	}
+	if !store.relocateEcShards(ecVolume, known) {
+		t.Error("the holders in the map went unnoticed")
+	}
+	if got := master.lookups.Load(); got != 1 {
+		t.Errorf("%d lookups, want no other one", got)
+	}
+
+	// Shards that are nowhere else fail the reads, which share their lookups.
+	master.holder.Store(peerLocation(t, left))
+	master.onLookup = func() { time.Sleep(200 * time.Millisecond) }
+	master.lookups.Store(0)
+	seedShardLocations(ecVolume, left)
+	errs := make(chan error)
+	for range 20 {
+		go func() { errs <- read() }()
+	}
+	for range 20 {
+		if err := <-errs; err == nil {
+			t.Error("a read succeeded without any shard")
+		}
+	}
+	if got := master.lookups.Load(); got > 4 {
+		t.Errorf("20 failing reads asked the master %d times", got)
+	}
+}
+
+// A master that takes the lookup but never answers does not hold the read.
+func TestReadOneEcShardIntervalGivesUpOnASilentMaster(t *testing.T) {
+	defer func(d time.Duration) { ecShardLookupTimeout = d }(ecShardLookupTimeout)
+	ecShardLookupTimeout = 100 * time.Millisecond
+	master, masterAddr := startCountingMaster(t)
+	silent := make(chan struct{})
+	defer close(silent)
+	master.onLookup = func() { <-silent }
+
+	store := &Store{
+		MasterFn:       func() pb.ServerAddress { return masterAddr },
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	ecVolume := &erasure_coding.EcVolume{
+		VolumeId:       7,
+		ShardLocations: make(map[erasure_coding.ShardId][]pb.ServerAddress),
+	}
+	seedShardLocations(ecVolume, startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{}))
+
+	done := make(chan error, 1)
+	go func() {
+		interval := erasure_coding.Interval{BlockIndex: 3, Size: 4096, IsLargeBlock: true}
+		_, err := store.readOneEcShardInterval(1, ecVolume, interval, make([]byte, interval.Size))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("the read succeeded without any shard")
+		}
+		if master.lookups.Load() == 0 {
+			t.Error("the read never asked the master")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read still waits for the master")
 	}
 }

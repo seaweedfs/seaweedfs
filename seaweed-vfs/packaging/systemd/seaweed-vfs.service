@@ -1,0 +1,22 @@
+[Unit]
+Description=SeaweedFS kernel VFS daemon (sw-kd), standalone (filer from config file)
+Documentation=https://github.com/seaweedfs/seaweedfs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# OPTIONAL standalone daemon: a boot-time sw-kd bound to a single filer with NO
+# mount of its own. The normal path instead names the filer at mount and uses the
+# templated seaweed-vfs@<filer>.service. Only one daemon can own /dev/seaweedvfs,
+# so when you enable this, mount WITHOUT a filer: `mount -t seaweedvfs none /mnt`.
+EnvironmentFile=/etc/seaweedfs-vfs/config
+# /dev/seaweedvfs is a misc device; udev creates it once the module is loaded.
+ExecStartPre=/sbin/modprobe seaweedvfs
+ExecStart=/usr/sbin/sw-kd --filer ${FILER} $EXTRA_ARGS
+# The daemon is stateless (path-based); a restart is transparent to live mounts.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

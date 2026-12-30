@@ -246,7 +246,7 @@ type FilerServer struct {
 
 	// subscriptionsStopped is cancelled by StopSubscriptions when the filer
 	// starts shutting down; every metadata subscription derives its context
-	// from it as well as from its stream.
+	// from it as well as from its stream, and mounts' write streams end with it.
 	subscriptionsStopped context.Context
 	stopSubscriptions    context.CancelFunc
 	// posixLockReadyAt is the unix-nanos when this filer began serving POSIX
@@ -481,6 +481,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	go fs.startBuckets(fs.masterCtx)
 	go fs.repeatBucketEvents(fs.masterCtx)
 	go fs.keepBucketLoads(fs.masterCtx)
+	go fs.watchStore(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this

@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -63,13 +64,9 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		}
 		resp = answer
 		var header metadata.MD
-		var sentTo peer.Peer
 		err = pb.WithGrpcClient(sendCtx, false, 0, func(conn *grpc.ClientConn) error {
-			return conn.Invoke(sendCtx, info.FullMethod, req, answer, grpc.Header(&header), grpc.Peer(&sentTo))
+			return ownerConn{conn}.Invoke(sendCtx, info.FullMethod, req, answer, grpc.Header(&header))
 		}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
-		if err != nil {
-			err = unlessSent(err, &sentTo)
-		}
 		if named := header.Get(pb.BucketOwnerKey); len(named) > 0 {
 			grpc.SetHeader(ctx, metadata.MD{pb.BucketOwnerKey: named})
 		}
@@ -91,6 +88,27 @@ func unlessSent(err error, sentTo *peer.Peer) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", errNotSent, err)
+}
+
+// ownerConn is a connection to the owner of a bucket that marks the errors of
+// the calls which did not get there.
+type ownerConn struct {
+	grpc.ClientConnInterface
+}
+
+func (c ownerConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	var sentTo peer.Peer
+	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, append(opts, grpc.Peer(&sentTo))...)
+	if err != nil {
+		return unlessSent(err, &sentTo)
+	}
+	return nil
+}
+
+func (fs *FilerServer) withBucketOwner(owner pb.ServerAddress, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+		return fn(filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(ownerConn{conn}, nil)))
+	}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
 }
 
 // callAtBucketOwner makes a call that came inside another one, as the

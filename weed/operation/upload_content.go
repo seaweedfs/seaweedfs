@@ -31,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
+	"google.golang.org/grpc/codes"
 )
 
 // GenUploadUrlProxy returns a function that builds a chunk upload URL via the
@@ -75,6 +76,10 @@ type UploadOption struct {
 	// stall watchdog, and the no-progress bound (uploadNoProgressTimeout) when
 	// their ctx has no deadline.
 	BodyDeadline bool
+
+	// Reassigns says that the caller sends a failed upload to another volume, so
+	// a server that does not answer is not asked a second time.
+	Reassigns bool
 
 	// stallWatchdogDisarmed turns the watchdog off for this upload's later
 	// attempts once it fired: a re-arm could burn every retry. The body
@@ -278,6 +283,13 @@ func ShouldReassignUpload(err error) bool {
 	if errors.As(err, &se) {
 		return se.StatusCode == 0 || se.StatusCode >= 500 || se.StatusCode == http.StatusTooManyRequests || (se.StatusCode == http.StatusConflict && se.refusedBeforeAppend) || (se.StatusCode == http.StatusUnauthorized && se.expiredBeforeAppend)
 	}
+	// An assign that got no answer. Not every such error names the transport:
+	// not that of a filer that went away with the request, nor that of a
+	// connection another caller closed. Any other status is a refusal, whatever
+	// words its message has.
+	if st, ok := util.ServerStatus(err); ok && (st.Code() == codes.Unavailable || st.Code() == codes.Canceled) && util.IsTransientError(err) {
+		return true
+	}
 	return strings.Contains(err.Error(), "transport")
 }
 
@@ -337,6 +349,11 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 	if err != nil {
 		return "", nil, err
 	}
+	// Reassigns holds for this call, not for what the caller does with its
+	// option afterwards.
+	option := *uploadOption
+	option.Reassigns = true
+	uploadOption = &option
 	doUploadFunc := func() error {
 		var host string
 		var auth security.EncodedJwt
@@ -377,7 +394,7 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 				jwt = filerWriteJwt(uploadOption)
 			}
 			pendingChunkCleanups.Go(func() {
-				uploader.deleteAbandonedChunk(chunkUrl, jwt)
+				uploader.deleteAbandonedChunk(context.Background(), chunkUrl, jwt)
 			})
 		}
 		return err
@@ -426,8 +443,8 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 // deleteAbandonedChunk best-effort deletes the needle a failed upload may have
 // left under a file id nobody will use. The volume server passes the delete on
 // to the other replicas.
-func (uploader *Uploader) deleteAbandonedChunk(chunkUrl string, jwt security.EncodedJwt) {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupDeleteTimeout)
+func (uploader *Uploader) deleteAbandonedChunk(ctx context.Context, chunkUrl string, jwt security.EncodedJwt) {
+	ctx, cancel := context.WithTimeout(ctx, cleanupDeleteTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, chunkUrl, nil)
 	if err != nil {
@@ -616,10 +633,11 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
 				return nil, err
 			}
-			// A holder that stopped taking the body is not asked again: a
-			// fresh conn reaches the same stopped process. The caller's
-			// reassign loop moves the chunk to another volume instead.
-			if statusErr.noProgress {
+			// A holder that stopped taking the body, or took it and does not
+			// answer, is not asked again: a fresh conn reaches the same stopped
+			// process. The caller's reassign loop moves the chunk to another
+			// volume instead.
+			if statusErr.noProgress || statusErr.unanswered && option.Reassigns {
 				return nil, err
 			}
 			if statusErr.stalled {

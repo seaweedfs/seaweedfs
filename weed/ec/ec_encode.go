@@ -63,6 +63,54 @@ func ChunkVolumeIds(volumeIds []needle.VolumeId, batchSize int) [][]needle.Volum
 	return batches
 }
 
+// emptyCheckTimeout bounds the check of one volume.
+var emptyCheckTimeout = 30 * time.Second
+
+// ExcludeEmptyVolumes drops the volumes that no replica holds a live file of.
+// Their .ecx would be empty, which the servers refuse to copy, and that fails
+// the whole batch. A volume with a replica that does not answer is kept.
+func ExcludeEmptyVolumes(env *Env, writer io.Writer, volumeIds []needle.VolumeId, maxParallelization int) (kept []needle.VolumeId) {
+	empty := make([]bool, len(volumeIds))
+	ewg := util.NewErrorWaitGroup(maxParallelization)
+	for i, vid := range volumeIds {
+		ewg.Add(func() error {
+			locations, _ := env.GetVolumeLocations(uint32(vid))
+			ctx, cancel := context.WithTimeout(context.Background(), emptyCheckTimeout)
+			defer cancel()
+			empty[i] = len(locations) > 0 && !slices.ContainsFunc(locations, func(location wdclient.Location) bool {
+				return mayHoldFiles(ctx, env.GrpcDialOption, vid, location)
+			})
+			return nil
+		})
+	}
+	ewg.Wait()
+	for i, vid := range volumeIds {
+		if empty[i] {
+			fmt.Fprintf(writer, "skip volume %d: it has no files to encode\n", vid)
+			continue
+		}
+		kept = append(kept, vid)
+	}
+	return kept
+}
+
+// mayHoldFiles reports whether a replica has a live file, or cannot tell. The
+// counts of a volume loaded read-only are estimates that can miss a live file,
+// so the index has the last word.
+func mayHoldFiles(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location) bool {
+	status := volume_replica.GetReplicaStatus(ctx, grpcDialOption, vid, location)
+	if status.Error != nil || status.FileCount > status.FileDeletedCount {
+		return true
+	}
+	index, err := volume_replica.ReadReplicaIndex(ctx, grpcDialOption, vid, "", location.ServerAddress())
+	if err != nil {
+		return true
+	}
+	defer index.Close()
+	live, err := volume_replica.LiveNeedlesFromIndex(index)
+	return err != nil || len(live) > 0
+}
+
 func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeId, rp *super_block.ReplicaPlacement, diskType types.DiskType, maxParallelization int, applyBalancing bool, collectionForMessage string) (err error) {
 	topologyInfo, _, err := env.FetchTopology(0)
 	if err != nil {

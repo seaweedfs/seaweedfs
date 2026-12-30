@@ -38,12 +38,30 @@ type InodeToPath struct {
 	wasCachedDirs  map[util.FullPath]uint64
 	wasCachedOrder []wasCachedEntry
 	wasCachedGen   uint64
+	// elsewhere has names that events may still give an inode which the table
+	// has at another; see NoteElsewhere.
+	elsewhere *lru.Cache[eventName, knownElsewhere]
 	// lostNames has the inodes another client took a name from, until the
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
 	lostNamesSwept time.Time
 	lostNamesKept  bool // see KeepLostNames
 }
+
+// eventName is what an event calls a file: a name, and the number it is stored with.
+type eventName struct {
+	name      util.FullPath
+	fileInode uint64
+}
+
+// knownElsewhere is an inode and the path the table has it at.
+type knownElsewhere struct {
+	path  util.FullPath
+	inode uint64
+}
+
+// maxElsewhere bounds the names NoteElsewhere keeps.
+const maxElsewhere = 1 << 14
 
 // lostNameWait is how long a request the kernel resolved by a name before it
 // was taken may take to arrive.
@@ -194,6 +212,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		lostNames:       make(map[uint64]lostName),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
+	t.elsewhere, _ = lru.New[eventName, knownElsewhere](maxElsewhere)
 	t.inode2path[1] = &InodeEntry{
 		path:    root,
 		nlookup: 1,
@@ -1156,6 +1175,62 @@ func (i *InodeToPath) MoveForgotten(sourcePath, targetPath util.FullPath, fileIn
 	}
 	i.dropMovedOver(targetPath)
 	return true
+}
+
+// pathBelow is the inode at a path, and the number its directory or forgotten
+// file is stored with, 0 if the table cannot tell.
+type pathBelow struct {
+	inode, fileInode uint64
+}
+
+// Below returns the paths the table has below dir with their inodes, those of
+// forgotten inodes too, and which of them are directories.
+func (i *InodeToPath) Below(dir util.FullPath) (known map[util.FullPath]pathBelow, dirs []util.FullPath) {
+	i.RLock()
+	defer i.RUnlock()
+	known = make(map[util.FullPath]pathBelow)
+	for path, inode := range i.forgottenInodes {
+		if path.IsUnder(dir) {
+			known[path] = pathBelow{inode, inode}
+		}
+	}
+	for path, inode := range i.path2inode {
+		if path.IsUnder(dir) {
+			known[path] = pathBelow{inode: inode}
+		}
+	}
+	for path, d := range i.dirPaths {
+		if path.IsUnder(dir) {
+			dirs = append(dirs, path)
+			if at, found := known[path]; found {
+				known[path] = pathBelow{at.inode, d.fileInode}
+			}
+		}
+	}
+	return known, dirs
+}
+
+// NoteElsewhere notes that an event may name the file stored with the number
+// fileInode at name, while the table has its inode at path.
+func (i *InodeToPath) NoteElsewhere(name, path util.FullPath, inode, fileInode uint64) {
+	i.elsewhere.Add(eventName{name, fileInode}, knownElsewhere{path, inode})
+}
+
+// TakeElsewhere returns the path the table has for the file fileInode that an
+// event took from name, if NoteElsewhere noted one and it is still there.
+func (i *InodeToPath) TakeElsewhere(name util.FullPath, fileInode uint64) (util.FullPath, bool) {
+	at, noted := i.elsewhere.Peek(eventName{name, fileInode})
+	if !noted {
+		return "", false
+	}
+	i.elsewhere.Remove(eventName{name, fileInode})
+	i.RLock()
+	defer i.RUnlock()
+	inode, found := i.path2inode[at.path]
+	if !found {
+		inode, found = i.forgottenInodes[at.path]
+	}
+	return at.path, found && inode == at.inode
 }
 
 // dropMovedOver drops the name a rename moved over, returning its inode, 0 if

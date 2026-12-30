@@ -1,0 +1,20 @@
+[package]
+name = "sw-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SeaweedFS userspace VFS daemon (FUSE front end)"
+
+[[bin]]
+name = "sw-fuse"
+path = "src/main.rs"
+
+[dependencies]
+sw-client = { path = "../sw-client" }
+fuser.workspace = true
+tokio.workspace = true
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+libc.workspace = true

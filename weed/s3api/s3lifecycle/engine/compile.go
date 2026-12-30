@@ -54,8 +54,19 @@ func (e *Engine) Compile(inputs []CompileInput, opts CompileOptions) *Snapshot {
 		bi := &BucketIndex{bucket: in.Bucket, versioned: in.Versioned, objectLock: in.ObjectLock}
 		snap.buckets[in.Bucket] = bi
 
+		enabled := make(map[[8]byte]bool, len(in.Rules))
+		for _, rule := range in.Rules {
+			if rule != nil && rule.Status == s3lifecycle.StatusEnabled {
+				enabled[s3lifecycle.RuleHash(rule)] = true
+			}
+		}
 		for _, rule := range in.Rules {
 			ruleHash := s3lifecycle.RuleHash(rule)
+			// The hash leaves out the status: a disabled rule must not take
+			// the place of an enabled one that is otherwise the same.
+			if rule != nil && rule.Status != s3lifecycle.StatusEnabled && enabled[ruleHash] {
+				continue
+			}
 			for _, kind := range s3lifecycle.RuleActionKinds(rule) {
 				key := s3lifecycle.ActionKey{Bucket: in.Bucket, RuleHash: ruleHash, ActionKind: kind}
 				// Durable Mode wins; decideMode is only the seed for new

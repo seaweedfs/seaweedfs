@@ -491,7 +491,7 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 				continue
 			}
 			deleteCtx := ctx
-			if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) >= snapshotTsNs {
+			if mc.linksCountedSinceLocked(ctx, entry.HardLinkId, snapshotTsNs) {
 				// The links are counted without the name already, as above.
 				deleteCtx = context.WithValue(ctx, "OP", "MV")
 			}

@@ -511,6 +511,7 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 			uploadOption.UploadUrl = uploadUrl
 			uploadOption.Jwt = jwt
 			uploadOption.Md5 = md5b64
+			uploadOption.Reassigns = true
 			r, e := uploader.retriedUploadData(ctx, prepared, uploadOption)
 			outcomes <- outcome{host, r, e}
 		}(host)

@@ -3610,7 +3610,7 @@ func (s3a *S3ApiServer) checkConditionalHeadersForReads(r *http.Request, bucket,
 			entry = nil
 		} else {
 			glog.Errorf("checkConditionalHeadersForReads: error resolving object entry for %s/%s: %v", bucket, object, err)
-			return ConditionalHeaderResult{ErrorCode: s3err.ErrInternalError, Entry: nil}
+			return ConditionalHeaderResult{ErrorCode: failedLookupCode(err), Entry: nil}
 		}
 	}
 	// A named version that resolves to nothing is the handler's answer to give: only it

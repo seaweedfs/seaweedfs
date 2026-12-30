@@ -6,12 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::MinFreeSpace;
 use crate::pb::master_pb;
-use crate::storage::disk_location::DiskLocation;
+use crate::storage::disk_location::{DiskLocation, VolumePlace};
 use crate::storage::erasure_coding::ec_shard::{EcVolumeShard, MAX_SHARD_COUNT, ShardId};
 use crate::storage::erasure_coding::ec_volume::{
     ECJ_COMPACT_TMP_EXT, EcVolume, is_usable_ecx_file, read_ec_shard_config_across_dirs,
@@ -20,6 +20,7 @@ use crate::storage::needle::needle::{Needle, get_actual_size};
 use crate::storage::needle_map::NeedleMapKind;
 use crate::storage::super_block::{ReplicaPlacement, SUPER_BLOCK_SIZE, SuperBlock};
 use crate::storage::types::*;
+use crate::storage::vid_stamp::VidStamps;
 use crate::storage::volume::{
     CompactionJob, PREALLOCATE_SUPPORTED, VifVolumeInfo, Volume, VolumeError, VolumeSpec,
 };
@@ -108,10 +109,7 @@ pub struct Store {
     /// reporting the heartbeat that saw it.
     pub reported_collections: Mutex<HashSet<String>>,
     pub reported_ec_collections: Mutex<HashSet<String>>,
-    pub max_volume_id_seen: AtomicU32,
-    pub last_seen_topology_id: Mutex<String>,
-    pub vid_stamp_lock: Mutex<()>,
-    pub vid_stamp_dirty: std::sync::atomic::AtomicBool,
+    pub vid_stamps: Arc<VidStamps>,
     /// Reads (total, free) for a directory; a field so a test can stand in
     /// for a disk that is full or near its floor. Go: diskStatusOf.
     disk_stats_of: fn(&str) -> (u64, u64),
@@ -147,10 +145,7 @@ impl Store {
             rack: String::new(),
             reported_collections: Mutex::new(HashSet::new()),
             reported_ec_collections: Mutex::new(HashSet::new()),
-            max_volume_id_seen: AtomicU32::new(0),
-            last_seen_topology_id: Mutex::new(String::new()),
-            vid_stamp_lock: Mutex::new(()),
-            vid_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
+            vid_stamps: Arc::default(),
             disk_stats_of: super::disk_location::get_disk_stats,
             load_guard: None,
             replaced_collections: Arc::default(),
@@ -221,10 +216,6 @@ impl Store {
         self.reconcile_ec_shards_across_disks();
 
         self.fold_location_into_vid_stamp(self.locations.last().unwrap());
-        // Write the combined bound back to every dir, including ones whose
-        // own stamp or volumes sit below it — a lost disk must not restart
-        // the server below the bound its remaining dirs once reached.
-        self.save_vid_stamps();
 
         Ok(())
     }
@@ -315,7 +306,8 @@ impl Store {
     /// Find the location with the fewest writable volumes of `collection`, so
     /// they do not share one disk's write bandwidth, then the most free slots
     /// (load-balance) of the given disk type. Matches Go's FindFreeLocation:
-    /// accounts for EC shards when computing free slots.
+    /// accounts for EC shards when computing free slots. A disk where a volume
+    /// is still being created comes after the others: it may hang.
     fn find_free_location(
         &self,
         disk_type: &DiskType,
@@ -325,7 +317,7 @@ impl Store {
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
 
         let volume_size_limit = self.volume_size_limit.load(Ordering::Relaxed);
-        let mut best: Option<(usize, usize, i64)> = None; // (index, writable, effective_free)
+        let mut best: Option<(usize, (usize, usize), i64)> = None; // (index, load, effective_free)
         for (i, loc) in self.locations.iter().enumerate() {
             if &loc.disk_type != disk_type {
                 continue;
@@ -337,7 +329,7 @@ impl Store {
             } else {
                 // Go formula: currentFreeCount = (MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()
                 //             currentFreeCount /= DataShardsCount
-                let free_count = (max - loc.volumes_len() as i64) * DATA_SHARDS_COUNT as i64
+                let free_count = (max - loc.slots_taken() as i64) * DATA_SHARDS_COUNT as i64
                     - loc.ec_shard_count() as i64;
                 free_count / DATA_SHARDS_COUNT as i64
             };
@@ -355,11 +347,14 @@ impl Store {
             ) {
                 continue;
             }
-            let writable = loc.writable_collection_volumes_len(collection, volume_size_limit);
-            if best.is_none_or(|(_, min_writable, max_free)| {
-                writable < min_writable || (writable == min_writable && effective_free > max_free)
+            let load = (
+                loc.volumes_in_creation(),
+                loc.writable_collection_volumes_len(collection, volume_size_limit),
+            );
+            if best.is_none_or(|(_, min_load, max_free)| {
+                load < min_load || (load == min_load && effective_free > max_free)
             }) {
-                best = Some((i, writable, effective_free));
+                best = Some((i, load, effective_free));
             }
         }
         best.map(|(i, _, _)| i)
@@ -390,7 +385,7 @@ impl Store {
             let effective_free = if max == 0 {
                 i64::MAX
             } else {
-                let mut free_slots = max - loc.volumes_len() as i64;
+                let mut free_slots = max - loc.slots_taken() as i64;
                 if replace_vid.is_some_and(|vid| loc.find_volume(vid).is_some()) {
                     free_slots += 1;
                 }
@@ -669,6 +664,21 @@ impl Store {
         spec: &VolumeSpec<'_>,
     ) -> Result<(), VolumeError> {
         self.stamp_allocated_vid(vid);
+        let place = self.place_volume(vid, disk_type, spec)?;
+        let volume = place.create(vid, spec)?;
+        self.add_created_volume(place, vid, volume)
+    }
+
+    /// Picks the disk for a new volume. `VolumePlace::create` makes the files
+    /// without the store, and `add_created_volume` takes the volume in: a disk
+    /// that hangs would keep the lock on the store for as long. With `&mut self`
+    /// two volumes cannot both take the last slot.
+    pub fn place_volume(
+        &mut self,
+        vid: VolumeId,
+        disk_type: DiskType,
+        spec: &VolumeSpec<'_>,
+    ) -> Result<VolumePlace, VolumeError> {
         if self.find_volume(vid).is_some() {
             return Err(VolumeError::AlreadyExists);
         }
@@ -680,8 +690,24 @@ impl Store {
                     disk_type
                 )))
             })?;
+        Ok(self.locations[loc_idx].place_volume(self.needle_map_kind, spec.preallocate))
+    }
 
-        self.locations[loc_idx].create_volume(vid, self.needle_map_kind, spec)
+    pub fn add_created_volume(
+        &mut self,
+        place: VolumePlace,
+        vid: VolumeId,
+        volume: Volume,
+    ) -> Result<(), VolumeError> {
+        if self.find_volume(vid).is_some() {
+            return Err(VolumeError::AlreadyExists);
+        }
+        self.locations
+            .iter_mut()
+            .find(|loc| place.is_on(loc))
+            .ok_or(VolumeError::NotFound)?
+            .add_created_volume(vid, volume);
+        Ok(())
     }
 
     /// Delete a volume from any location. When keep_remote_data is true the
@@ -2221,12 +2247,12 @@ fn ec_free_shard_count(loc: &DiskLocation, data_shard_count: u32) -> i64 {
         // the less-loaded one. Clamp to ≥ 1 so the disk stays eligible
         // for placement no matter how loaded it is.
         const UNLIMITED_FREE: i64 = 1 << 60;
-        let used = (loc.volumes_len() as i64)
+        let used = (loc.slots_taken() as i64)
             .saturating_mul(dsc)
             .saturating_add(loc.ec_shard_count() as i64);
         return UNLIMITED_FREE.saturating_sub(used).max(1);
     }
-    let mut free = (max - loc.volumes_len() as i64) * dsc;
+    let mut free = (max - loc.slots_taken() as i64) * dsc;
     free -= loc.ec_shard_count() as i64;
     if free < 0 {
         return 0;
@@ -2484,6 +2510,67 @@ mod tests {
                 .is_err()
         );
         assert!(!store.has_volume(VolumeId(1)));
+    }
+
+    /// A volume in creation has not taken its space from the disk yet.
+    #[test]
+    fn test_place_volume_leaves_the_space_of_a_creation_in_progress() {
+        let _g = FAKE_DISK_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let floor = 1000 * MIB;
+        let mut store = headroom_store(tmp.path().to_str().unwrap(), floor + 20 * MIB, floor);
+
+        let spec = VolumeSpec {
+            preallocate: 8 * MIB,
+            ..VolumeSpec::default()
+        };
+        let in_creation = store.place_volume(VolumeId(1), DiskType::HardDrive, &spec);
+        assert!(in_creation.is_ok());
+        assert!(
+            store
+                .place_volume(VolumeId(2), DiskType::HardDrive, &spec)
+                .is_err()
+        );
+        drop(in_creation);
+        assert!(
+            store
+                .place_volume(VolumeId(2), DiskType::HardDrive, &spec)
+                .is_ok()
+        );
+    }
+
+    /// The slot of a volume that is being created is taken for copies and EC shards
+    /// as well.
+    #[test]
+    fn test_a_creation_in_progress_takes_its_slot() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                1,
+                DiskType::HardDrive,
+                MinFreeSpace::Bytes(0),
+                Vec::new(),
+            )
+            .unwrap();
+        let free = |store: &Store| {
+            (
+                store.find_free_location_predicate(|_| true, None),
+                ec_free_shard_count(&store.locations[0], 10),
+            )
+        };
+
+        let spec = VolumeSpec::default();
+        let in_creation = store.place_volume(VolumeId(1), DiskType::HardDrive, &spec);
+        assert!(in_creation.is_ok());
+        assert_eq!(free(&store), (None, 0));
+        let second = store.place_volume(VolumeId(2), DiskType::HardDrive, &spec);
+        assert!(second.is_err());
+        drop(in_creation);
+        assert_eq!(free(&store), (Some(0), 10));
     }
 
     // Mirrors Go's TestAddVolumeAllowsPreallocationWhereUnsupported: where
@@ -3518,6 +3605,36 @@ mod tests {
         assert_ne!(location_of(&store, 4), first);
     }
 
+    /// The disk of a creation that does not end may hang: the others come first.
+    #[test]
+    fn test_add_volume_prefers_disks_without_a_creation_in_progress() {
+        let tmp1 = TempDir::new().unwrap();
+        let tmp2 = TempDir::new().unwrap();
+        let mut store =
+            make_test_store(&[tmp1.path().to_str().unwrap(), tmp2.path().to_str().unwrap()]);
+        add_spread_test_volume(&mut store, 1, "spread");
+        let first = location_of(&store, 1);
+
+        let spec = VolumeSpec {
+            collection: "spread",
+            ..VolumeSpec::default()
+        };
+        let in_creation = store
+            .place_volume(VolumeId(2), DiskType::HardDrive, &spec)
+            .unwrap();
+        let place = store
+            .locations
+            .iter()
+            .position(|loc| in_creation.is_on(loc));
+        assert_ne!(place, first);
+        add_spread_test_volume(&mut store, 3, "spread");
+        assert_eq!(location_of(&store, 3), first);
+
+        drop(in_creation);
+        add_spread_test_volume(&mut store, 4, "spread");
+        assert_ne!(location_of(&store, 4), first);
+    }
+
     // Mirrors Go's TestAddVolumeIgnoresFullVolumesOfCollection.
     #[test]
     fn test_add_volume_ignores_full_volumes_of_collection() {
@@ -4183,6 +4300,7 @@ mod tests {
 
         let during = vol.collect_status();
         let footprint_during = vol.disk_footprint();
+        let size_during = vol.dat_file_size_if_known();
         release.send(()).unwrap();
         commit
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -4190,6 +4308,7 @@ mod tests {
             .unwrap();
         assert_eq!(during, before);
         assert_eq!(footprint_during, footprint);
+        assert_eq!(size_during, Some(before.dat_file_size));
         let after = vol.collect_status();
         assert_eq!(after.file_count, 1);
         assert!(after.dat_file_size > 0);

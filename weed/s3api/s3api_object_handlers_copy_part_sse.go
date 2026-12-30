@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -32,12 +33,12 @@ func isTransientFilerError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, errFilerConnNotReady) {
 		return true
 	}
 	if s, ok := status.FromError(err); ok {
 		switch s.Code() {
-		case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
+		case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
 			return true
 		}
 	}
@@ -525,6 +526,7 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 		return "", SSEResponseMetadata{}, MapKMSErrorToS3Error(err)
 	}
 	defer srcReader.Close()
+	srcReader = &rc{Reader: &s3_sse.FullLengthReader{LimitedReader: io.LimitedReader{R: srcReader, N: sliceLen}}, Closer: srcReader}
 
 	cloned := fakeContentRequest(r, srcReader, sliceLen)
 	if err := s3a.applyDestSSEHeadersToCopyRequest(cloned, uploadEntry, uploadID); err != nil {
@@ -535,6 +537,10 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 
 	filePath := s3a.genPartUploadPath(dstBucket, uploadID, partID)
 	tag, code, putSSE := s3a.putToFiler(withMultipartPart(cloned, s3a.uploadFiler(dstBucket, dstObject)), filePath, srcReader, dstBucket, "", partID, 0, nil, false, s3a.toFilerPath(dstBucket, dstObject))
+	if code == s3err.ErrIncompleteBody {
+		// The body that ended early is the source, not the client's.
+		code = s3err.ErrInternalError
+	}
 	if code != s3err.ErrNone {
 		return "", SSEResponseMetadata{}, code
 	}
