@@ -357,9 +357,11 @@ static void swvfs_track_reply(struct swvfs_request *r)
 		return;
 	ino = r->si->vfs_inode.i_ino;
 	/* A release drops the daemon's buffer even if it could not save it, unless
-	 * told to keep it, and a flush drops one whose file was replaced. */
+	 * told to keep it, and both drop one whose file was replaced. UNSAVED can
+	 * be about a copied bucket's file with this number. */
 	if (r->req.op == SWVFS_OP_RELEASE && r->reply.error) {
 		if (!(r->req.valid & SWVFS_RELEASE_KEEP) ||
+		    r->reply.error == -ESTALE ||
 		    r->reply.nentries != SWVFS_UNSAVED)
 			swvfs_note_lost(ino, r->si);
 	} else if (r->req.op == SWVFS_OP_FLUSH) {
