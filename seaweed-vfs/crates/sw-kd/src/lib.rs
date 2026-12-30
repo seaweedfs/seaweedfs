@@ -264,6 +264,9 @@ impl WriteBuf {
     }
 }
 
+/// The write buffers, by inode.
+type WriteBufs = Arc<Mutex<HashMap<u64, WriteBuf>>>;
+
 /// Daemon state, cloned per request so handlers run concurrently. Networking
 /// clients are cheap clones (HTTP/2 multiplexes); the caches are interior-mutable
 /// (`Arc<Mutex<…>>`) so all clones share them. No inode map — stateless on paths.
@@ -272,8 +275,7 @@ struct State {
     client: FilerClient,
     volumes: VolumeReader,
     writer: Writer,
-    /// By inode.
-    bufs: Arc<Mutex<HashMap<u64, WriteBuf>>>,
+    bufs: WriteBufs,
     chunk_size: usize,
     /// Volume class used for STATFS (filer Statistics RPC), from filer config.
     collection: String,
@@ -1307,6 +1309,13 @@ async fn wait_sealed(st: &State, ino: u64) {
     wait_seal(st, ino, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
 }
 
+/// Keep the write buffer of `ino` for a write: one that is saved goes when another
+/// client changes the file. False if there is none.
+fn mark_unsaved(st: &State, ino: u64) -> bool {
+    let mut bufs = st.bufs.lock().unwrap();
+    bufs.get_mut(&ino).map(|b| b.dirty = true).is_some()
+}
+
 async fn handle_write(
     st: &mut State,
     req: &SwvfsReq,
@@ -1318,8 +1327,8 @@ async fn handle_write(
     // On first write, capture the entry's size + chunk *metadata* (never the
     // file's data — large files are never loaded into memory) to seed the buffer.
     let (ino, new_buf) = match buffered.first() {
-        Some(&ino) => (ino, None),
-        None => {
+        Some(&ino) if mark_unsaved(st, ino) => (ino, None),
+        _ => {
             let (dir, name) = split_path(path);
             let entry = match st.client.lookup_entry(dir, name).await {
                 Ok(Some(e)) => e,
@@ -1352,7 +1361,8 @@ async fn handle_write(
         log::error!("write blocked after fatal write state {path}: {reason}");
         return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
     }
-    if let Some(buf) = new_buf {
+    if let Some(mut buf) = new_buf {
+        buf.dirty = true;
         st.bufs.lock().unwrap().entry(ino).or_insert(buf);
     }
     // A write that would modify a chunk still uploading must wait for that seal,
@@ -2472,6 +2482,7 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
         dev.try_clone().context("dup device fd for invalidation")?,
         inval_since_ns,
         st.read_entry.clone(),
+        st.bufs.clone(),
     );
 
     if args.io_uring {

@@ -262,6 +262,19 @@ for transport in "" "--io-uring"; do
     check "so does a replaced one" "$(cat "$M/${t}name-d")" "$(printf '%0100d' 0 | tr 0 c)"
     check "which has the new file" "$(cat "$M/${t}name-c")" over
 
+    # A file that is open and saved shows what another client then writes. The
+    # changes are told in their order.
+    does ok open "${t}saved-a"
+    does ok write "${t}saved-a" 100
+    does ok fsync "${t}saved-a"
+    echo old >"$M/${t}marker"
+    check "marker" "$(cat "$M/${t}marker")" old
+    elsewhere PUT "${t}saved-a?op=append"
+    elsewhere PUT "${t}marker"
+    until_true $$ "" grep -q new "$M/${t}marker"
+    check "a saved file shows an append elsewhere" "$(tail -c 5 "$M/${t}saved-a")" aanew
+    does ok close "${t}saved-a"
+
     # A flush that finds the file replaced drops what all have written.
     does ok open "${t}gone-a"
     does ok open "$M2/${t}gone-a"
