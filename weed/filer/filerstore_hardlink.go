@@ -948,7 +948,9 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx, outerCtx context.Context, p ut
 			// a rename may have brought the link back to p since
 			again, err := fsw.linkedPaths(ctx, outerCtx, hardLinkId, []string{string(p)})
 			if err != nil {
-				return err
+				// kept unread: the paths are looked up again before the record goes
+				glog.WarningfCtx(ctx, "hard link %x keeps the path %s: %v", hardLinkId, p, err)
+				again = []string{string(p)}
 			}
 			paths = append(paths, again...)
 		}
