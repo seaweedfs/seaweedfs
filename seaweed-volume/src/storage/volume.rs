@@ -6782,6 +6782,7 @@ impl Volume {
         size: Size,
     ) -> Result<(), VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
         // nm.put on a read-only volume fails only after the blob is appended to .dat.
         if self.is_read_only() {

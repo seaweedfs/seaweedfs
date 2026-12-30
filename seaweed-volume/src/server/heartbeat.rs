@@ -2307,7 +2307,8 @@ mod tests {
     /// TestHeartbeatNamesAStalledDisk.
     #[test]
     fn test_heartbeat_names_a_stalled_disk() {
-        use crate::storage::needle::needle::Needle;
+        use crate::storage::needle::needle::{Needle, get_actual_size};
+        use crate::storage::types::{COOKIE_SIZE, NEEDLE_ID_SIZE, Size};
         use crate::storage::volume::Volume;
 
         let needle = || Needle {
@@ -2317,7 +2318,7 @@ mod tests {
             ..Needle::default()
         };
         type Mutation = fn(&Volume, Needle);
-        let mutations: [(&str, Mutation); 4] = [
+        let mutations: [(&str, Mutation); 5] = [
             ("write", |v, mut n| {
                 v.write_needle(&mut n, true, false).unwrap();
             }),
@@ -2329,6 +2330,11 @@ mod tests {
             }),
             ("delete", |v, mut n| {
                 v.delete_needle(&mut n, false).unwrap();
+            }),
+            ("blob", |v, n| {
+                let mut blob = vec![0; get_actual_size(Size(0), v.version()) as usize];
+                n.id.to_bytes(&mut blob[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
+                v.write_needle_blob_and_index(n.id, &blob, Size(0)).unwrap();
             }),
         ];
         for (name, mutate) in mutations {

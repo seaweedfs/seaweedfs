@@ -995,6 +995,8 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
+	v.writingSince.Store(time.Now().UnixNano())
+	defer v.writingSince.Store(0)
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 

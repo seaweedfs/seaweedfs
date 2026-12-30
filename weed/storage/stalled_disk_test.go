@@ -31,6 +31,10 @@ func TestHeartbeatNamesAStalledDisk(t *testing.T) {
 			_, err := v.deleteNeedle2(newEmptyNeedle(1), false)
 			return err
 		},
+		"blob": func(v *Volume) error {
+			blob := make([]byte, needle.GetActualSize(0, v.Version()))
+			return v.WriteNeedleBlob(1, withNeedleId(blob, 1), 0)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
