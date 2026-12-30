@@ -208,7 +208,7 @@ static LIST_HEAD(swvfs_mounts);
 static DECLARE_RWSEM(swvfs_sb_sem);
 
 /* Per-inode state beyond the generic struct inode. cache_gen counts invalidations
- * pushed for this inode; a slow getattr upcall snapshots it before the call and
+ * pushed for this inode, and its writes and setattrs; a slow getattr upcall snapshots it before the call and
  * re-checks after, dropping a reply that raced an invalidation instead of
  * re-stamping stale attrs as fresh (see seaweedvfs_getattr). */
 struct swvfs_inode {
@@ -422,9 +422,17 @@ efault:
 	return -EFAULT;
 }
 
+/* Replies to requests from before now are not to be applied to the inode. */
+static void swvfs_outdate_replies(struct inode *inode)
+{
+	spin_lock(&inode->i_lock);
+	atomic_inc(&SWVFS_I(inode)->cache_gen);
+	spin_unlock(&inode->i_lock);
+}
+
 static void swvfs_drop_cached(struct inode *inode)
 {
-	atomic_inc(&SWVFS_I(inode)->cache_gen);
+	swvfs_outdate_replies(inode);
 	inode->i_private = NULL; /* next getattr re-fetches */
 	/* another client may have set capabilities, which a write has to remove */
 	inode_set_flags(inode, 0, S_NOSEC);
@@ -1767,10 +1775,12 @@ static int swvfs_refresh_attr(struct dentry *dentry)
 	 * upcall: it may predate the change, and applying
 	 * it would re-stamp stale attrs as fresh. Leaving
 	 * i_private clear makes the next getattr re-fetch. */
+	spin_lock(&inode->i_lock);
 	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) != gen)
 		err = -EAGAIN;
 	else if (err == 0 && r->reply.attr.ino)
 		swvfs_apply_attr(inode, &r->reply.attr);
+	spin_unlock(&inode->i_lock);
 	swvfs_free_req(r);
 	return err;
 }
@@ -2106,6 +2116,7 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
 	err = swvfs_send(r);
 	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) == gen) {
+		swvfs_outdate_replies(inode);
 		if ((iattr->ia_valid & ATTR_SIZE) &&
 		    iattr->ia_size != i_size_read(inode))
 			truncate_setsize(inode, iattr->ia_size);
@@ -2456,6 +2467,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (pos > start) {
 		if (written > 0) {
+			swvfs_outdate_replies(inode);
 			if (start + written > i_size_read(inode))
 				i_size_write(inode, start + written);
 			SWVFS_INODE_SET_MTIME_TS(inode,
