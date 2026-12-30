@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
 // startAggregatorWithoutPeers gives the harness an aggregator that tracks
@@ -112,5 +113,39 @@ func TestSubscribeMetadataLocalStreamPersistsWithoutPeers(t *testing.T) {
 	case err := <-r.done:
 		t.Fatalf("local stream ended (%v) on a standalone filer; it must keep serving", err)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestSubscribeMetadataAfterTheLastPeerLeft: a client comes over from a filer that
+// died to the only one that is left. What the dead one logged last is in the
+// aggregated log alone, so the local log must not be what the client is served.
+func TestSubscribeMetadataAfterTheLastPeerLeft(t *testing.T) {
+	h := newSubscribeHarness(t)
+
+	ma := h.startAggregatorWithoutPeers()
+	trackPeerOnStore(ma, testPeerAddress)
+
+	heardTs := time.Now().Add(-time.Second).UnixNano()
+	h.append(heardTs)
+	h.appendAggregated(heardTs)
+	peerTs := heardTs + int64(time.Millisecond) // the client's filer died before it was sent
+	h.appendAggregated(peerTs)
+	reportPeers(ma, peerTs)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(testPeerAddress)}, time.Now())
+
+	r := h.subscribeAggregated(heardTs)
+	waitForEventsAtLeastOnce(t, r, []int64{peerTs}, 3*time.Second)
+
+	// The peer is back: the stream goes on, with what both log from now on.
+	trackPeerOnStore(ma, testPeerAddress)
+	moreTs := time.Now().UnixNano()
+	h.append(moreTs)
+	h.appendAggregated(moreTs)
+	reportPeers(ma, moreTs)
+	waitForEventsAtLeastOnce(t, r, []int64{peerTs, moreTs}, 3*time.Second)
+	select {
+	case err := <-r.done:
+		t.Fatalf("the stream ended (%v) as the peer came back", err)
+	default:
 	}
 }

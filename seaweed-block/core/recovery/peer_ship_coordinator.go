@@ -90,6 +90,14 @@ const (
 type PeerShipCoordinator struct {
 	mu     sync.Mutex
 	states map[ReplicaID]*peerShipState
+	// closing holds the recycle floor of each completed session whose close
+	// the host still handles (CompleteSession), by session.
+	closing map[closingSession]uint64
+}
+
+type closingSession struct {
+	replicaID ReplicaID
+	sessionID uint64
 }
 
 type peerShipState struct {
@@ -150,7 +158,10 @@ type peerShipState struct {
 // NewPeerShipCoordinator constructs a fresh coordinator with no active
 // peers.
 func NewPeerShipCoordinator() *PeerShipCoordinator {
-	return &PeerShipCoordinator{states: make(map[ReplicaID]*peerShipState)}
+	return &PeerShipCoordinator{
+		states:  make(map[ReplicaID]*peerShipState),
+		closing: make(map[closingSession]uint64),
+	}
 }
 
 // StartSession begins a recover session for the peer.
@@ -423,6 +434,28 @@ func (c *PeerShipCoordinator) EndSession(id ReplicaID) {
 	delete(c.states, id)
 }
 
+// CompleteSession is EndSession for a session whose barrier proved the replica
+// through achievedLSN. The peer is idle, but the recycle floor stays, now at
+// achievedLSN, until ReleaseFloor: the replica lacks what the guest wrote after
+// the session's cut, and the host, which sends it from the log while it handles
+// the close, has no other hold on it.
+func (c *PeerShipCoordinator) CompleteSession(id ReplicaID, achievedLSN uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st, ok := c.states[id]; ok {
+		c.closing[closingSession{id, st.sessionID}] = achievedLSN
+		delete(c.states, id)
+	}
+}
+
+// ReleaseFloor drops the floor CompleteSession left for the session: its close
+// was handled. A no-op without one.
+func (c *PeerShipCoordinator) ReleaseFloor(id ReplicaID, sessionID uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.closing, closingSession{id, sessionID})
+}
+
 // RouteLocalWrite tells the WAL shipper which lane a freshly produced
 // local write must take for this peer at the moment of the call.
 // Spec §3.2 #3 + CHK-NO-FAKE-LIVE-DURING-BACKLOG.
@@ -474,7 +507,8 @@ func (c *PeerShipCoordinator) PinFloor(id ReplicaID) uint64 {
 }
 
 // MinPinAcrossActiveSessions returns the smallest pinFloor across
-// all peers that currently have an active session, or 0 if none.
+// all peers that currently have an active session, or a completed one whose
+// close is still handled (CompleteSession), or 0 if none.
 // The Primary's WAL recycle path consults this to gate truncation
 // (INV-RECYCLE-GATED-BY-MIN-ACTIVE-PIN).
 func (c *PeerShipCoordinator) MinPinAcrossActiveSessions() (floor uint64, anyActive bool) {
@@ -490,6 +524,11 @@ func (c *PeerShipCoordinator) MinPinAcrossActiveSessions() (floor uint64, anyAct
 			first = false
 		}
 		anyActive = true
+	}
+	for _, achieved := range c.closing {
+		if !anyActive || achieved < floor {
+			floor, anyActive = achieved, true
+		}
 	}
 	return floor, anyActive
 }

@@ -317,8 +317,7 @@ func newGuardedHTTPClientPolicy(endpoint string, policy netguard.Policy) *http.C
 func newGuardedPeerHTTPClient(endpoint string) *http.Client {
 	globalClient := util_http.GetGlobalHttpClient()
 	client := newGuardedHTTPClientPolicy(endpoint, netguard.Private)
-	client.Transport.(*http.Transport).TLSClientConfig =
-		globalClient.GetClientTransport().TLSClientConfig
+	client.Transport.(*http.Transport).TLSClientConfig = globalClient.TLSConfig()
 	client.CheckRedirect = globalClient.Client.CheckRedirect
 	return client
 }

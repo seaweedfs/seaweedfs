@@ -677,8 +677,8 @@ func (az *azureRemoteStorageClient) CreateBucket(name string) (err error) {
 // isEmptyContainer tells whether a container that is there already can be taken
 // for a new bucket. DeleteBucket deletes a container with all its blobs, where
 // other storages refuse, so the blobs of someone else would go with the bucket,
-// and so would the versions and deleted blobs that the container retains, and
-// the blocks of an upload that is not committed yet.
+// and so would the versions and deleted blobs that the container retains and
+// uploads that are not complete yet.
 func isEmptyContainer(containerClient *container.Client) (bool, error) {
 	pager := containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Include:    container.ListBlobsInclude{Versions: true, Deleted: true, UncommittedBlobs: true},

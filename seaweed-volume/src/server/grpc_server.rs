@@ -6026,7 +6026,7 @@ impl VolumeServer for VolumeGrpcService {
         for fid_str in &req.from_file_ids {
             let file_id = needle::FileId::parse(fid_str).map_err(Status::internal)?;
 
-            let mut n = Needle {
+            let n = Needle {
                 id: file_id.key,
                 cookie: file_id.cookie,
                 ..Needle::default()
@@ -6037,8 +6037,11 @@ impl VolumeServer for VolumeGrpcService {
                 let store = self.state.store.read().unwrap();
                 store.find_volume(file_id.volume_id).map(|(_, v)| v)
             };
-            vol.ok_or(crate::storage::volume::VolumeError::NotFound)
-                .and_then(|vol| vol.read_needle(&mut n))
+            let vol = vol.ok_or_else(|| {
+                Status::internal(crate::storage::volume::VolumeError::NotFound.to_string())
+            })?;
+            let n = read_needle(vol, n)
+                .await
                 .map_err(|e| Status::internal(e.to_string()))?;
 
             // Cookie mismatch: log and return empty stream (matching Go behavior where err is nil)
@@ -6186,12 +6189,12 @@ impl VolumeServer for VolumeGrpcService {
                 store.find_volume(vid).map(|(_, v)| v)
             };
             if let Some(vol) = vol {
-                let mut n = Needle {
+                let n = Needle {
                     id: needle_id,
                     ..Needle::default()
                 };
-                match vol.read_needle(&mut n) {
-                    Ok(_) => {
+                match read_needle(vol, n).await {
+                    Ok(n) => {
                         let ttl_str = n.ttl.as_ref().map_or(String::new(), |t| t.to_string());
                         return Ok(Response::new(
                             volume_server_pb::VolumeNeedleStatusResponse {
@@ -9412,6 +9415,13 @@ fn fetch_and_write_replica_timeout(body_len: usize) -> std::time::Duration {
 /// of either volume server, as Go's operation.IsFileIdTaken reads it.
 fn says_file_id_taken(err: &str) -> bool {
     err.contains("mismatching cookie") || err.contains("cookie mismatch")
+}
+
+async fn read_needle(
+    vol: Arc<crate::storage::volume::Volume>,
+    mut n: Needle,
+) -> Result<Needle, crate::storage::volume::VolumeError> {
+    disk_io::run(vol.disk(), move || vol.read_needle(&mut n).map(|_| n)).await?
 }
 
 /// Counts a needle read over gRPC that failed.

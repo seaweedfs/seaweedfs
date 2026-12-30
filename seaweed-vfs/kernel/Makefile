@@ -8,6 +8,10 @@
 
 obj-m += seaweedvfs.o
 
+# kbuild reads this file too, where the probes would fail. DKMS sets KERNELRELEASE
+# itself, so that does not tell.
+ifndef KBUILD_EXTMOD
+
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 
@@ -45,3 +49,5 @@ clean:
 
 FORCE:
 .PHONY: all clean FORCE
+
+endif
