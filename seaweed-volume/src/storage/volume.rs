@@ -5741,12 +5741,14 @@ impl Volume {
     /// the .dat size against the needles it indexes. Mirrors Go's Volume.Scrub.
     /// Returns (rows_walked, broken_needles).
     pub fn scrub(&self) -> Result<(u64, Vec<String>), VolumeError> {
-        // declared first, so that the files are closed before the lease ends
+        let sync_guard = self.data_file_sync_lock.lock().unwrap();
+        // declared before the scrub, so that its files are closed before the lease ends
         let mut guard = Some(self.data_file_access_control.read_lock());
         let scrub = match self.open_scrub()? {
             Ok(scrub) => scrub,
             Err(msgs) => return Ok((0, msgs)),
         };
+        drop(sync_guard);
         // the object of a volume on a remote tier goes with its download
         if !SCRUB_HOLDS_LOCK && !matches!(scrub.source, NeedleStreamSource::Remote(_)) {
             drop(guard.take());
@@ -5754,8 +5756,9 @@ impl Volume {
         Ok(scrub.run())
     }
 
-    /// For a caller that holds a read lease on the data file. The inner error is
-    /// what a scrub reports of an index that it cannot use.
+    /// For a caller that holds the sync lock, without which the .dat can have a
+    /// record that the index has not yet, and a read lease on the data file. The
+    /// inner error is what a scrub reports of an index that it cannot use.
     fn open_scrub(&self) -> Result<Result<VolumeScrub, Vec<String>>, VolumeError> {
         // Matches Go's openScrub: a volume with no data backend can't be
         // scrubbed (and a zero dat_size would flag every needle out of range).
@@ -12936,6 +12939,30 @@ mod tests {
         v.commit_compact().unwrap();
         assert_eq!(scrub.run(), (10, Vec::new()), "after a vacuum");
         assert_eq!(v.scrub().unwrap(), (10, Vec::new()), "a new scrub");
+    }
+
+    /// A write that is synced is in the .dat before it is in the index. Mirrors
+    /// Go's test of the same name.
+    #[test]
+    fn test_scrub_waits_for_a_write_that_is_synced() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scrubbed = v.clone();
+        *v.on_flush_dat_for_test.lock().unwrap() = Some(Box::new(move |_| {
+            let scrub = std::thread::spawn(move || scrubbed.scrub().unwrap());
+            for _ in 0..30 {
+                if scrub.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            tx.send(scrub).unwrap();
+        }));
+        v.write_needle(&mut status_test_needle(1), true, true)
+            .unwrap();
+        let scrub = rx.recv().unwrap();
+        assert_eq!(scrub.join().unwrap(), (1, Vec::new()));
     }
 
     /// What was appended since does not complete a record that was cut short when
