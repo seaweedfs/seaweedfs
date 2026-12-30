@@ -1712,7 +1712,10 @@ async fn save_writes(
                 if let Some(b) = st.bufs.lock().unwrap().get_mut(&file) {
                     SentSave::note(&mut b.sent, b.uploaded.len(), b.stager.size());
                     if b.sent_cuts.is_none() {
-                        b.sent_cuts = read.map(|read| (read, b.stager.size()));
+                        // Uploads that replace inline content tell it themselves.
+                        b.sent_cuts = read
+                            .filter(|_| b.inline.is_empty() || b.uploaded.is_empty())
+                            .map(|read| (read, b.stager.size()));
                     }
                 }
                 return Err(SwvfsReply::err(tag, -libc::EIO));
@@ -3982,6 +3985,33 @@ mod setattr_tests {
         let stored = filer.entry().unwrap();
         assert_eq!(chunks(&stored), [("3,c", 1)]);
         assert_eq!(stored.attributes.unwrap().file_size, 1);
+    }
+
+    /// Another client removed the content that the first save had stored.
+    #[tokio::test]
+    async fn cut_inline_content_does_not_come_back_when_sent_again() {
+        let mut entry = file("f", 9, &[]);
+        entry.content = b"hello".to_vec();
+        entry.attributes.as_mut().unwrap().file_size = 5;
+        let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        let file = open(&st, "/f", 9, &entry);
+        {
+            let mut bufs = st.bufs.lock().unwrap();
+            let b = bufs.get_mut(&file).unwrap();
+            b.stager = StreamingWriteBuffer::with_size(1024, 5);
+            b.truncate(1, &entry);
+            b.uploaded.push(overwrite("3,c", 7));
+            b.dirty = true;
+        }
+        filer.lose_answers(2);
+        for _ in 0..2 {
+            assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, -libc::EIO);
+        }
+        assert_eq!(chunks(&filer.entry().unwrap()), [("3,c", 1)]);
+        filer.change(|stored| truncate_entry(stored, 0));
+        assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, -libc::EIO);
+        assert!(filer.entry().unwrap().chunks.is_empty());
     }
 
     /// The save had "3,c" and "3,d", and another client cut "3,d" off.
