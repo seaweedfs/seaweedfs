@@ -869,9 +869,15 @@ func (vl *VolumeLayout) avoidStalledDisk(picked needle.VolumeId, count uint64, o
 		return picked, count, vl.vid2location[picked]
 	}
 	var others []needle.VolumeId
-	for _, vid := range vl.writables {
-		if !vl.onStalledDisk(vid) && slices.ContainsFunc(vl.vid2location[vid].list, func(dn *DataNode) bool { return dn.matchesLocation(option) }) {
-			others = append(others, vid)
+	start := rand.IntN(len(vl.writables))
+	for i := range vl.writables {
+		vid := vl.writables[(start+i)%len(vl.writables)]
+		if vl.onStalledDisk(vid) || !slices.ContainsFunc(vl.vid2location[vid].list, func(dn *DataNode) bool { return dn.matchesLocation(option) }) {
+			continue
+		}
+		others = append(others, vid)
+		if vl.maxWritableVolumes <= 0 && len(others) == pickSampleSize {
+			break // only the fullest ones need all of them
 		}
 	}
 	if len(others) == 0 {

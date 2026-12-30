@@ -93,6 +93,38 @@ func TestAssignAvoidsAStalledDisk(t *testing.T) {
 	}
 }
 
+// With many other volumes left each of them gets writes, and the fullest one all
+// of them if one volume is to be filled at a time.
+func TestAssignBesideAStalledDiskUsesAllOtherVolumes(t *testing.T) {
+	topo, dn, vl := sizeTrackingLayout(t)
+	var volumes []*master_pb.VolumeInformationMessage
+	var others []needle.VolumeId
+	for vid := uint32(1); vid <= 9; vid++ {
+		v := sizeTrackingVolume(vid, uint64(vid), false)
+		if vid > 1 {
+			v.DiskId = 1
+			others = append(others, needle.VolumeId(vid))
+		}
+		volumes = append(volumes, v)
+	}
+	volumes[0].Size = 100
+	topo.SyncDataNodeRegistration(volumes, dn)
+	topo.SetStalledDisks(dn, diskTags(true, false))
+	picked := make(map[needle.VolumeId]bool)
+	for range 20 {
+		for _, vid := range pickedVolumes(t, vl, &VolumeGrowOption{}) {
+			picked[vid] = true
+		}
+	}
+	if got := slices.Sorted(maps.Keys(picked)); !slices.Equal(got, others) {
+		t.Errorf("picked %v, want %v", got, others)
+	}
+	vl.maxWritableVolumes = 1
+	if got := pickedVolumes(t, vl, &VolumeGrowOption{}); !slices.Equal(got, []needle.VolumeId{9}) {
+		t.Errorf("picked %v, want the fullest one that is not stalled", got)
+	}
+}
+
 // The file ids a filer has in stock would keep going to the disk.
 func TestClientsDropFileIdsOnAStalledDiskOnce(t *testing.T) {
 	topo, two, _, vl := stalledDiskTopology(t)
