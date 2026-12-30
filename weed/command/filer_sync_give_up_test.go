@@ -7,6 +7,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestSyncMovesPastOnlyWhatTheSinkGaveUpOn(t *testing.T) {
@@ -17,6 +19,9 @@ func TestSyncMovesPastOnlyWhatTheSinkGaveUpOn(t *testing.T) {
 		moves bool
 	}{
 		{"gave up", fmt.Errorf("create entry1 : %w", fmt.Errorf("%w: file over the limited 1048576 bytes", filersink.ErrGaveUp)), true},
+		{"name refused", fmt.Errorf("create entry1 : %w", filer_pb.ErrEntryNameTooLong), true},
+		{"rename refused", fmt.Errorf("move /t/f => /t/g: %w", status.Errorf(codes.InvalidArgument, "/t/g: %v", filer_pb.ErrEntryNameTooLong)), true},
+		{"rename failed", fmt.Errorf("move /t/f => /t/g: %w", status.Error(codes.InvalidArgument, "bad path")), false},
 		{"target is down", errors.New("create entry1 : the filer does not answer"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

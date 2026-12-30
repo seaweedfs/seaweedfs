@@ -18,6 +18,8 @@ import (
 
 	"github.com/schollz/progressbar/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -150,6 +152,13 @@ func (g *lastingErrorGate) isLasting(err error) bool {
 // ErrGaveUp marks an entry that no later attempt is expected to copy. Only a
 // sink whose caller disabled the retries returns it.
 var ErrGaveUp = errors.New("gave up")
+
+// IsNameTooLong reports that the target refuses a name for its length. A rename
+// tells it only in the message.
+func IsNameTooLong(err error) bool {
+	return errors.Is(err, filer_pb.ErrEntryNameTooLong) ||
+		status.Code(err) == codes.InvalidArgument && strings.HasSuffix(err.Error(), ": "+filer_pb.ErrEntryNameTooLong.Error())
+}
 
 // gaveUp marks the error that ended the retries, unless it is a missing source
 // chunk: that can be an outage of the source.

@@ -423,7 +423,10 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	filerSink.SetTwoWay(!*syncOptions.isActivePassive)
 	filerSink.SetDisableErrorRetry(*syncOptions.disableErrorRetry)
 
-	persistEventFn := skipGivenUp(genProcessFunction(sourcePath, targetPath, sourceExcludePaths, nil, nil, nil, filerSink, doDeleteFiles, debug))
+	persistEventFn := genProcessFunction(sourcePath, targetPath, sourceExcludePaths, nil, nil, nil, filerSink, doDeleteFiles, debug)
+	if *syncOptions.disableErrorRetry {
+		persistEventFn = skipGivenUp(persistEventFn)
+	}
 
 	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
 		message := resp.EventNotification
@@ -767,12 +770,13 @@ func onlyTimesChanged(oldEntry, newEntry *filer_pb.Entry) bool {
 	return proto.Equal(oldEntry, newEntry)
 }
 
-// skipGivenUp logs the entries that the sink gave up on. Other errors go back to
-// the processor, which replays the event.
+// skipGivenUp logs the entries that the sink gave up on and those the target
+// refuses for their name. Other errors go back to the processor, which replays
+// the event.
 func skipGivenUp(process func(*filer_pb.SubscribeMetadataResponse) error) func(*filer_pb.SubscribeMetadataResponse) error {
 	return func(resp *filer_pb.SubscribeMetadataResponse) error {
 		err := process(resp)
-		if errors.Is(err, filersink.ErrGaveUp) {
+		if errors.Is(err, filersink.ErrGaveUp) || filersink.IsNameTooLong(err) {
 			glog.Errorf("skip %s -> %s ts_ns=%d, it is not synced: %v", filer_pb.MetadataEventSourceFullPath(resp), filer_pb.MetadataEventTargetFullPath(resp), resp.TsNs, err)
 			return nil
 		}

@@ -133,6 +133,16 @@ func TestGaveUpMarksOnlyWhatIsNotRetried(t *testing.T) {
 	require.NotErrorIs(t, replaying.gaveUp(refused), ErrGaveUp)
 }
 
+func TestFailedCleanupIsNotGivenUpOn(t *testing.T) {
+	fs := &FilerSink{disableErrorRetry: true}
+	refused, down := fs.gaveUp(errors.New("refused")), errors.New("target is down")
+
+	require.NoError(t, joinCleanup(nil, nil))
+	require.ErrorIs(t, joinCleanup(refused, nil), ErrGaveUp)
+	require.ErrorIs(t, joinCleanup(refused, down), down)
+	require.NotErrorIs(t, joinCleanup(refused, down), ErrGaveUp)
+}
+
 func TestUpdateEntryWithCorruptManifest(t *testing.T) {
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("not a manifest"))
