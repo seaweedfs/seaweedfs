@@ -567,6 +567,29 @@ func TestAzureDeleteBucketOfAMissingContainerSucceeds(t *testing.T) {
 	}
 }
 
+func TestAzureCreateBucketOfAnExistingContainerSucceeds(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		code       string
+		wantErr    bool
+	}{
+		{"existing container", http.StatusConflict, "ContainerAlreadyExists", false},
+		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", true},
+		{"auth failure", http.StatusForbidden, "AuthenticationFailed", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &azureErrorRoundTripper{statusCode: tt.statusCode, code: tt.code}})
+			require.NoError(t, err)
+
+			err = rs.CreateBucket("container")
+			require.Equal(t, tt.wantErr, err != nil, "CreateBucket: %v", err)
+		})
+	}
+}
+
 // oneBlobContainer answers for a container with one blob as Azure does: the ETag
 // of a listing has no quotes, that of a response header has.
 type oneBlobContainer struct {

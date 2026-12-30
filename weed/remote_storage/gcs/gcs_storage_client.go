@@ -488,9 +488,22 @@ func (gcs *gcsRemoteStorageClient) CreateBucket(name string) (err error) {
 	}
 	err = gcs.client.Bucket(name).Create(context.Background(), gcs.projectID, &storage.BucketAttrs{})
 	if err != nil {
+		var gerr *googleapi.Error
+		if errors.As(err, &gerr) && gerr.Code == http.StatusConflict && gcs.hasBucket(name) {
+			return nil
+		}
 		return fmt.Errorf("create bucket %s: %v", name, err)
 	}
 	return
+}
+
+// hasBucket tells whether the bucket is one of the project's. All projects share
+// the names, so a conflict can also mean that another project has it.
+func (gcs *gcsRemoteStorageClient) hasBucket(name string) bool {
+	iter := gcs.client.Buckets(context.Background(), gcs.projectID)
+	iter.Prefix = name
+	first, err := iter.Next() // in the order of the names
+	return err == nil && first.Name == name
 }
 
 func (gcs *gcsRemoteStorageClient) DeleteBucket(name string) (err error) {

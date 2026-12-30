@@ -656,6 +656,9 @@ func (az *azureRemoteStorageClient) CreateBucket(name string) (err error) {
 	containerClient := az.client.ServiceClient().NewContainerClient(name)
 	_, err = containerClient.Create(context.Background(), nil)
 	if err != nil {
+		if bloberror.HasCode(err, bloberror.ContainerAlreadyExists) {
+			return nil
+		}
 		return fmt.Errorf("create bucket %s: %w", name, err)
 	}
 	return
