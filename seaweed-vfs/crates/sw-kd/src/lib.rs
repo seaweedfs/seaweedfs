@@ -1723,7 +1723,8 @@ async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply
         Ok(files) => files,
         Err(e) => {
             log::error!("flush lookup {path}: {e:#}");
-            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            reply = SwvfsReply::err(req.tag, -libc::EIO);
+            Vec::new()
         }
     };
     for file in files {
@@ -4111,6 +4112,18 @@ mod setattr_tests {
             let (reply, ..) = dispatch(&mut st, &req, name, "", &[]).await;
             assert_eq!((reply.error, reply.attr.size), (0, 20), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_last_release_drops_what_is_kept_also_if_the_filer_is_gone() {
+        let (_filer, mut st) = written_to_a().await;
+        st.client = FilerClient::connect_lazy("127.0.0.1:1").unwrap();
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.expected_ino, req.valid) = (OP_RELEASE, 9, RELEASE_KEEP);
+        let kept = dispatch(&mut st, &req, "/a", "", &[]).await.0;
+        assert_eq!((kept.error, names(&st).len()), (-libc::EIO, 1));
+        let last = ask(&mut st, OP_RELEASE, "/b", &[]).await;
+        assert_eq!((last.error, names(&st).len()), (-libc::EIO, 0));
     }
 
     /// The change can come after our update, whose reply is still to be handled.
