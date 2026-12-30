@@ -351,7 +351,7 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			if peerTsNs == 0 {
 				peerTsNs = entry.Attr.Mtime.UnixNano()
 			}
-			return f.applyTraversedEntry(ctx, entry, peerTsNs)
+			return f.applyTraversedEntry(ctx, pb.ServerAddress(earliestNode.Address), entry, peerTsNs)
 		})
 	})
 

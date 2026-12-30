@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -34,16 +35,16 @@ import (
 // filer server's local writes hold, so they cannot be split by a concurrent
 // local update or by another peer's replay.
 func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) error {
-	return f.replay(resp, nil)
+	return f.replay("", resp, nil)
 }
 
 // handOnFunc adds an event to the log that clients follow and returns its
 // position there.
 type handOnFunc func(event *filer_pb.SubscribeMetadataResponse) (tsNs int64, err error)
 
-// replay is Replay. handOn, if not nil, gets what is taken of the event, while no
+// replay is Replay of an event from the log of peer. handOn, if not nil, gets what is taken of the event, while no
 // write here can come in between.
-func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFunc) (err error) {
+func (f *Filer) replay(peer pb.ServerAddress, resp *filer_pb.SubscribeMetadataResponse, handOn handOnFunc) (err error) {
 	inBucket := util.FullPath(resp.Directory)
 	inBucketLog := f.bucketLogHas(inBucket, eventMutationTsNs(resp))
 	if inBucketLog && handOn == nil {
@@ -68,7 +69,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 	defer unlock()
 
 	if handOn != nil {
-		taken, err := f.notReplaced(ctx, resp)
+		taken, err := f.notReplaced(ctx, peer, resp)
 		if err != nil {
 			return err
 		}
@@ -94,7 +95,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 
 	samePath := oldPath != "" && oldPath == newPath
 	if samePath {
-		newer, err := f.replayedEntryBlocked(ctx, oldPath, mutationTsNs)
+		newer, err := f.replayedEntryBlocked(ctx, peer, oldPath, mutationTsNs)
 		if err != nil || newer {
 			return err
 		}
@@ -102,7 +103,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 		newEntry.CommitTsNs = mutationTsNs
 		if message.OldEntry.IsDirectory {
 			glog.V(4).Infof("updating %v", newPath)
-			return f.updateExistingEntry(ctx, oldPath, newEntry)
+			return f.updateExistingEntry(ctx, peer, oldPath, newEntry)
 		}
 		glog.V(4).Infof("deleting %v", oldPath)
 		if err := f.Store.DeleteEntry(ctx, oldPath); err != nil {
@@ -120,7 +121,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 		if f.MetaAggregator != nil {
 			throughTsNs = f.MetaAggregator.ReplayedThroughTsNs()
 		}
-		f.replayedDeletes.add(oldPath, message.OldEntry.IsDirectory, mutationTsNs, throughTsNs)
+		f.replayedDeletes.add(peer, oldPath, message.OldEntry.IsDirectory, mutationTsNs, throughTsNs)
 		newer, err := f.replayBlockedByLocal(ctx, oldPath, mutationTsNs)
 		if err != nil {
 			return err
@@ -147,7 +148,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 	}
 
 	if message.NewEntry != nil {
-		newer, err := f.replayedEntryBlocked(ctx, newPath, mutationTsNs)
+		newer, err := f.replayedEntryBlocked(ctx, peer, newPath, mutationTsNs)
 		if err != nil {
 			return err
 		}
@@ -167,18 +168,20 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 // notReplaced returns what Replay takes of an event: nothing if the store holds
 // something newer at each of its paths, and one half of a move if it does at the
 // other path. Something newer in a folder keeps the folder too.
-func (f *Filer) notReplaced(ctx context.Context, event *filer_pb.SubscribeMetadataResponse) (*filer_pb.SubscribeMetadataResponse, error) {
+func (f *Filer) notReplaced(ctx context.Context, peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) (*filer_pb.SubscribeMetadataResponse, error) {
 	message := event.EventNotification
 	if filer_pb.IsEmpty(event) {
 		return event, nil
 	}
 	mutationTsNs := eventMutationTsNs(event)
 	source, target := filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)
-	replaced := f.replayBlockedByLocal
+	var sourceReplaced bool
+	var err error
 	if source == target && message.NewEntry != nil {
-		replaced = f.replayedEntryBlocked
+		sourceReplaced, err = f.replayedEntryBlocked(ctx, peer, util.FullPath(source), mutationTsNs)
+	} else {
+		sourceReplaced, err = f.replayBlockedByLocal(ctx, util.FullPath(source), mutationTsNs)
 	}
-	sourceReplaced, err := replaced(ctx, util.FullPath(source), mutationTsNs)
 	if err == nil && !sourceReplaced && message.OldEntry.GetIsDirectory() && (source != target || message.NewEntry == nil) {
 		sourceReplaced, err = f.holdsNewer(ctx, util.FullPath(source), mutationTsNs)
 	}
@@ -191,7 +194,7 @@ func (f *Filer) notReplaced(ctx context.Context, event *filer_pb.SubscribeMetada
 		}
 		return event, nil
 	}
-	targetReplaced, err := f.replayedEntryBlocked(ctx, util.FullPath(target), mutationTsNs)
+	targetReplaced, err := f.replayedEntryBlocked(ctx, peer, util.FullPath(target), mutationTsNs)
 	if err != nil {
 		return nil, err
 	}
@@ -260,11 +263,11 @@ func eventMutationTsNs(event *filer_pb.SubscribeMetadataResponse) int64 {
 // write is verified by re-reading the entry, and each pass re-checks the
 // recorded commit order so a newer peer change wins instead of being
 // resurrected over.
-func (f *Filer) updateExistingEntry(ctx context.Context, path util.FullPath, newEntry *Entry) error {
+func (f *Filer) updateExistingEntry(ctx context.Context, peer pb.ServerAddress, path util.FullPath, newEntry *Entry) error {
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
-			newer, err := f.replayedEntryBlocked(ctx, path, newEntry.CommitTsNs)
+			newer, err := f.replayedEntryBlocked(ctx, peer, path, newEntry.CommitTsNs)
 			if err != nil {
 				return err
 			}
@@ -488,10 +491,10 @@ func (f *Filer) replayBlockedByLocal(ctx context.Context, path util.FullPath, ts
 }
 
 // replayedEntryBlocked is replayBlockedByLocal for an event that leaves an entry
-// at path: a peer can also have deleted the path after it. That does not hold
-// back an older delete, as what it removes is older still.
-func (f *Filer) replayedEntryBlocked(ctx context.Context, path util.FullPath, tsNs int64) (bool, error) {
-	if tsNs > 0 && f.replayedDeletes.after(path, tsNs) {
+// at path: another peer can also have deleted the path after it. That does not
+// hold back an older delete, as what it removes is older still.
+func (f *Filer) replayedEntryBlocked(ctx context.Context, peer pb.ServerAddress, path util.FullPath, tsNs int64) (bool, error) {
+	if tsNs > 0 && f.replayedDeletes.after(peer, path, tsNs) {
 		return true, nil
 	}
 	return f.replayBlockedByLocal(ctx, path, tsNs)

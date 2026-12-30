@@ -58,8 +58,12 @@ func TestReplayOfChangeOlderThanPeersDelete(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newReplayTestFiler(newStubFilerStore())
-			for _, event := range tt.events {
-				if err := f.Replay(event); err != nil {
+			for i, event := range tt.events {
+				peer := pb.ServerAddress("filer-b:8888")
+				if i == 0 {
+					peer = "filer-a:8888"
+				}
+				if err := f.replay(peer, event, nil); err != nil {
 					t.Fatalf("replay: %v", err)
 				}
 			}
@@ -82,21 +86,25 @@ func TestReplayOfChangeOlderThanPeersDelete(t *testing.T) {
 func TestReplayOfDeleteOlderThanTheFoldersDelete(t *testing.T) {
 	base := time.Now().Add(-time.Minute).UnixNano()
 	f := newReplayTestFiler(newStubFilerStore())
-	for _, event := range []*filer_pb.SubscribeMetadataResponse{
+	for i, event := range []*filer_pb.SubscribeMetadataResponse{
 		replayEvent("/d", "", "x", false, base+1),
 		replayEvent("/", "", "d", true, base+4),
 		replayEvent("/", "d", "", true, base+3),
 		replayEvent("/d", "x", "", false, base+2),
 		replayEvent("/d", "", "y", false, base+2),
 	} {
-		taken, err := f.notReplaced(context.Background(), event)
+		peer := pb.ServerAddress("filer-b:8888")
+		if i == 2 {
+			peer = "filer-a:8888"
+		}
+		taken, err := f.notReplaced(context.Background(), peer, event)
 		if err != nil {
 			t.Fatalf("notReplaced: %v", err)
 		}
 		if message := event.EventNotification; message.OldEntry.GetName() == "x" && taken == nil {
 			t.Error("the delete of /d/x is not handed on")
 		}
-		if err := f.Replay(event); err != nil {
+		if err := f.replay(peer, event, nil); err != nil {
 			t.Fatalf("replay: %v", err)
 		}
 	}
@@ -114,7 +122,7 @@ func TestReplayOfDeleteOlderThanTheFoldersDelete(t *testing.T) {
 func TestTraversedEntryOlderThanPeersDelete(t *testing.T) {
 	base := time.Now().Add(-time.Minute).UnixNano()
 	f := newReplayTestFiler(newStubFilerStore())
-	if err := f.Replay(replayEvent("/", "d", "", true, base+2)); err != nil {
+	if err := f.replay("filer-a:8888", replayEvent("/", "d", "", true, base+2), nil); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
 	for _, tt := range []struct {
@@ -128,7 +136,7 @@ func TestTraversedEntryOlderThanPeersDelete(t *testing.T) {
 		{"/d/unstamped", 0, false},
 	} {
 		entry := &Entry{FullPath: tt.path, Attr: Attr{Mtime: time.Unix(0, base)}, CommitTsNs: tt.stampTsNs}
-		if err := f.applyTraversedEntry(context.Background(), entry, max(tt.stampTsNs, base)); err != nil {
+		if err := f.applyTraversedEntry(context.Background(), "filer-b:8888", entry, max(tt.stampTsNs, base)); err != nil {
 			t.Fatalf("applyTraversedEntry %s: %v", tt.path, err)
 		}
 		if _, err := f.Store.FindEntry(context.Background(), tt.path); errors.Is(err, filer_pb.ErrNotFound) != tt.wantMissing {
@@ -137,23 +145,54 @@ func TestTraversedEntryOlderThanPeersDelete(t *testing.T) {
 	}
 }
 
+// A peer's delete does not hold back what the same peer logged after it, also
+// when it is followed under the other form of its address by then.
+func TestReplayOfOlderStampAfterDeleteOfTheSamePeer(t *testing.T) {
+	base := time.Now().Add(-time.Minute).UnixNano()
+	ctx := context.Background()
+	f := newReplayTestFiler(newStubFilerStore())
+	if err := f.replay("filer-a:8888", replayEvent("/", "d", "", true, base+2), nil); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	for _, tt := range []struct {
+		peer   pb.ServerAddress
+		name   string
+		stored bool
+	}{
+		{"filer-a:8888", "k", true},
+		{"filer-a:8888.18888", "l", true},
+		{"filer-b:8888", "m", false},
+	} {
+		event := replayEvent("/d", "", tt.name, false, base+1)
+		if taken, err := f.notReplaced(ctx, tt.peer, event); err != nil || (taken != nil) != tt.stored {
+			t.Errorf("%s from %s is handed on: %v, %v", tt.name, tt.peer, taken != nil, err)
+		}
+		if err := f.replay(tt.peer, event, nil); err != nil {
+			t.Fatalf("replay: %v", err)
+		}
+		if _, err := f.Store.FindEntry(ctx, util.FullPath("/d").Child(tt.name)); (err == nil) != tt.stored {
+			t.Errorf("%s from %s: %v, want stored %v", tt.name, tt.peer, err, tt.stored)
+		}
+	}
+}
+
 func TestReplayedDeletesAreBounded(t *testing.T) {
 	var d replayedDeletes
 	base := time.Now().UnixNano()
-	d.add("/old", false, base, 0)
-	d.add("/dir", true, base, 0)
+	d.add("filer-a:8888", "/old", false, base, 0)
+	d.add("filer-a:8888", "/dir", true, base, 0)
 	d.prunedAt = time.Time{}
-	d.add("/new", false, base+1, base)
-	if d.after("/old", base-1) || d.after("/dir/x", base-1) || !d.after("/new", base) {
+	d.add("filer-a:8888", "/new", false, base+1, base)
+	if d.after("filer-b:8888", "/old", base-1) || d.after("filer-b:8888", "/dir/x", base-1) || !d.after("filer-b:8888", "/new", base) {
 		t.Fatalf("kept %v and %v, want only /new", d.files, d.dirs)
 	}
 	for i := range int64(replayedDeletesLimit) {
-		d.add(util.FullPath(fmt.Sprintf("/f%d", i)), false, base+2+i, 0)
+		d.add("filer-a:8888", util.FullPath(fmt.Sprintf("/f%d", i)), false, base+2+i, 0)
 	}
 	if n := len(d.files) + len(d.dirs); n > replayedDeletesLimit {
 		t.Fatalf("%d deletes recorded, want at most %d", n, replayedDeletesLimit)
 	}
-	if last := base + 1 + replayedDeletesLimit; d.after("/new", base) || !d.after(util.FullPath(fmt.Sprintf("/f%d", replayedDeletesLimit-1)), last-1) {
+	if last := base + 1 + replayedDeletesLimit; d.after("filer-b:8888", "/new", base) || !d.after("filer-b:8888", util.FullPath(fmt.Sprintf("/f%d", replayedDeletesLimit-1)), last-1) {
 		t.Fatal("at the limit, the oldest deletes make room for the newest")
 	}
 }

@@ -1363,7 +1363,7 @@ func replicateMetadataChange(f *Filer, peer pb.ServerAddress, event *filer_pb.Su
 			return errPeerSubscriptionStopped
 		default:
 		}
-		if err = f.replay(event, handOn); err == nil {
+		if err = f.replay(peer, event, handOn); err == nil {
 			return nil
 		}
 		if !util.IsTransientError(err) {
@@ -1423,7 +1423,7 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 			if peerTsNs == 0 {
 				peerTsNs = entry.Attr.Mtime.UnixNano()
 			}
-			if applyErr := f.applyTraversedEntry(ctx, entry, peerTsNs); applyErr != nil {
+			if applyErr := f.applyTraversedEntry(ctx, peer, entry, peerTsNs); applyErr != nil {
 				return applyErr
 			}
 			count++
@@ -1440,7 +1440,7 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 // locks, keeping local state when its commit is newer than the sender's.
 // An applied entry keeps the sender's commit time on its stamp so a later
 // peer replay orders against it rather than the entry's mtime.
-func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs int64) error {
+func (f *Filer) applyTraversedEntry(ctx context.Context, peer pb.ServerAddress, entry *Entry, peerTsNs int64) error {
 	if dir, _ := entry.DirAndName(); f.bucketLogHas(util.FullPath(dir), peerTsNs) {
 		return nil
 	}
@@ -1448,7 +1448,7 @@ func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs 
 	defer unlock()
 	// Without a stamp, only its mtime is known, which can be from before the delete
 	// although the entry was made after it.
-	if entry.CommitTsNs != 0 && f.replayedDeletes.after(entry.FullPath, entry.CommitTsNs) {
+	if entry.CommitTsNs != 0 && f.replayedDeletes.after(peer, entry.FullPath, entry.CommitTsNs) {
 		return nil
 	}
 	localTsNs, err := f.localCommitTsNs(ctx, entry.FullPath)
