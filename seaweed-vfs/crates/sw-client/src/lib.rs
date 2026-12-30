@@ -21,6 +21,8 @@ pub mod location_cache;
 pub mod lock;
 pub mod mode;
 pub mod read;
+pub mod security;
+pub mod tls;
 pub mod transport;
 pub mod wbuf;
 pub mod write;
@@ -34,7 +36,7 @@ pub const MAX_READ_BYTES: u64 = 1 << 30; /* 1 GiB */
 
 pub use filer::{
     enforce_inode_condition, is_unavailable, seek_page, AssignVolumeOptions, Assignment, EntryPage,
-    FilerClient, FilerConfig, GrpcTls, LogPos, PatchRefused, Seek, VolumeLocation, XattrMust,
+    FilerClient, FilerConfig, LogPos, PatchRefused, Seek, VolumeLocation, XattrMust,
 };
 pub use inode::{bucket_dir, in_different_buckets, new_inode, only_indexed, shown_inode};
 pub use location_cache::{LocationCache, DEFAULT_RETAIN_GENERATIONS};
@@ -43,8 +45,10 @@ pub use read::{
     compact_shadowed, read_file, read_file_with, read_resolved, resolve_chunks,
     unpublished_covered, ChunkDecoder, ReadOptions, ResolvedChunks, VolumeReader,
 };
+pub use security::{Security, SigningKey};
+pub use tls::{GrpcTls, HttpsTls};
 pub use transport::{
-    install_crypto_provider, is_not_written, CommitAmbiguous, HttpTransport, HttpsTls, NotWritten,
+    install_crypto_provider, is_not_written, CommitAmbiguous, HttpTransport, NotWritten,
     VolumeTransport, VolumeWriteReceipt,
 };
 pub use wbuf::{SealPiece, StreamingWriteBuffer};
