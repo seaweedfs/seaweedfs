@@ -16,14 +16,14 @@ use std::time::Duration;
 use hyper::http::Uri;
 use rustls::client::danger::ServerCertVerifier;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
 
 use crate::config::VolumeServerConfig;
 use crate::pb::filer_pb::seaweed_filer_client::SeaweedFilerClient;
 use crate::pb::master_pb::seaweed_client::SeaweedClient;
 use crate::pb::volume_server_pb::volume_server_client::VolumeServerClient;
-use crate::security::tls::build_grpc_server_verifier;
+use crate::security::tls::{ReloadableIdentity, build_grpc_server_verifier};
 use crate::server::request_id::outgoing_request_id_interceptor;
 
 pub const GRPC_MAX_MESSAGE_SIZE: usize = 1 << 30;
@@ -43,8 +43,7 @@ const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct OutgoingGrpcTlsConfig {
-    cert_pem: String,
-    key_pem: String,
+    identity: Arc<ReloadableIdentity>,
     verifier: Arc<dyn ServerCertVerifier>,
 }
 
@@ -87,38 +86,23 @@ pub fn load_outgoing_grpc_tls(
         ));
     }
 
-    let cert_pem = std::fs::read_to_string(cert_file).map_err(|e| {
-        GrpcClientError(format!(
-            "Failed to read outgoing gRPC cert '{}': {}",
-            cert_file, e
-        ))
-    })?;
-    let key_pem = std::fs::read_to_string(key_file).map_err(|e| {
-        GrpcClientError(format!(
-            "Failed to read outgoing gRPC key '{}': {}",
-            key_file, e
-        ))
-    })?;
+    let identity = ReloadableIdentity::new(cert_file, key_file)
+        .map_err(|e| GrpcClientError(format!("outgoing gRPC TLS: {}", e)))?;
     let verifier = build_grpc_server_verifier(&config.grpc_ca_file, &config.grpc_server_auth)
         .map_err(|e| GrpcClientError(format!("outgoing gRPC TLS: {}", e)))?;
 
-    Ok(Some(OutgoingGrpcTlsConfig {
-        cert_pem,
-        key_pem,
-        verifier,
-    }))
+    Ok(Some(OutgoingGrpcTlsConfig { identity, verifier }))
 }
 
 #[cfg(test)]
 impl OutgoingGrpcTlsConfig {
     pub(crate) fn self_signed_for_test() -> Self {
-        let ca = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(ca.path(), tests::TEST_CERT_PEM).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cert = tests::write_file(&dir, "cert.pem", tests::TEST_CERT_PEM);
+        let key = tests::write_file(&dir, "key.pem", tests::TEST_KEY_PEM);
         Self {
-            cert_pem: tests::TEST_CERT_PEM.to_string(),
-            key_pem: tests::TEST_KEY_PEM.to_string(),
-            verifier: build_grpc_server_verifier(ca.path().to_str().unwrap(), &Default::default())
-                .unwrap(),
+            identity: ReloadableIdentity::new(&cert, &key).unwrap(),
+            verifier: build_grpc_server_verifier(&cert, &Default::default()).unwrap(),
         }
     }
 }
@@ -150,10 +134,7 @@ fn build_grpc_endpoint(
             .host()
             .ok_or_else(|| GrpcClientError(format!("missing host in gRPC endpoint {}", uri)))?;
         let tls_config = ClientTlsConfig::new()
-            .identity(Identity::from_pem(
-                tls.cert_pem.clone(),
-                tls.key_pem.clone(),
-            ))
+            .identity(tls.identity.current())
             .domain_name(host.trim_matches(|c| c == '[' || c == ']'));
         endpoint = endpoint
             .tls_config_with_verifier(tls_config, tls.verifier.clone())
@@ -383,7 +364,9 @@ pub(crate) mod tests {
     };
     use crate::config::{NeedleMapKind, ReadMode, VolumeServerConfig};
     use crate::pb::volume_server_pb;
-    use crate::security::tls::{TlsPolicy, build_rustls_server_config_with_grpc_client_auth};
+    use crate::security::tls::{
+        TlsPolicy, build_rustls_server_config_with_grpc_client_auth, reload_all,
+    };
     use crate::server::request_id::scope_request_id;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -515,15 +498,16 @@ pub(crate) mod tests {
         assert!(load_outgoing_grpc_tls(&config).is_err());
     }
 
+    pub(crate) fn write_file(dir: &tempfile::TempDir, name: &str, content: &str) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
     fn write_pem_files(dir: &tempfile::TempDir, config: &mut VolumeServerConfig) {
-        let write = |name: &str, content: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, content).unwrap();
-            path.to_str().unwrap().to_string()
-        };
-        config.grpc_cert_file = write("server.pem", "server-cert");
-        config.grpc_key_file = write("server.key", "server-key");
-        config.grpc_ca_file = write("ca.pem", "ca");
+        config.grpc_cert_file = write_file(dir, "server.pem", COMPONENT_CERT_PEM);
+        config.grpc_key_file = write_file(dir, "server.key", COMPONENT_KEY_PEM);
+        config.grpc_ca_file = write_file(dir, "ca.pem", CA_PEM);
     }
 
     #[test]
@@ -540,21 +524,22 @@ pub(crate) mod tests {
         );
     }
 
+    /// tonic's `Identity` shows its contents through Debug only.
+    fn presents(tls: &super::OutgoingGrpcTlsConfig, cert_pem: &str) -> bool {
+        let bytes = format!("{:?}", cert_pem.as_bytes());
+        format!("{:?}", tls.identity.current()).contains(&bytes)
+    }
+
     #[test]
     fn test_load_outgoing_grpc_tls_prefers_client_cert() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut config = sample_config();
         write_pem_files(&dir, &mut config);
-        let client_cert = dir.path().join("client.pem");
-        let client_key = dir.path().join("client.key");
-        std::fs::write(&client_cert, "client-cert").unwrap();
-        std::fs::write(&client_key, "client-key").unwrap();
-        config.grpc_client_cert_file = client_cert.to_str().unwrap().to_string();
-        config.grpc_client_key_file = client_key.to_str().unwrap().to_string();
+        config.grpc_client_cert_file = write_file(&dir, "client.pem", TEST_CERT_PEM);
+        config.grpc_client_key_file = write_file(&dir, "client.key", TEST_KEY_PEM);
 
         let tls = load_outgoing_grpc_tls(&config).unwrap().unwrap();
-        assert_eq!(tls.cert_pem, "client-cert");
-        assert_eq!(tls.key_pem, "client-key");
+        assert!(presents(&tls, TEST_CERT_PEM));
     }
 
     #[test]
@@ -564,25 +549,42 @@ pub(crate) mod tests {
         write_pem_files(&dir, &mut config);
 
         let tls = load_outgoing_grpc_tls(&config).unwrap().unwrap();
-        assert_eq!(tls.cert_pem, "server-cert");
-        assert_eq!(tls.key_pem, "server-key");
+        assert!(presents(&tls, COMPONENT_CERT_PEM));
     }
 
-    /// A certificate that does not name the address dialed is accepted, as in
-    /// Go, unless grpc.verify_server_host is set.
-    #[tokio::test]
-    async fn test_connect_to_a_server_whose_certificate_names_only_the_component() {
+    #[test]
+    fn test_load_outgoing_grpc_tls_rejects_files_that_do_not_parse() {
+        for (name, content) in [
+            ("server.pem", "not a certificate"),
+            ("server.key", TEST_KEY_PEM),
+            ("ca.pem", ""),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut config = sample_config();
+            write_pem_files(&dir, &mut config);
+            write_file(&dir, name, content);
+            assert!(load_outgoing_grpc_tls(&config).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_outgoing_grpc_tls_debug_omits_the_private_key() {
+        let tls = super::OutgoingGrpcTlsConfig::self_signed_for_test();
+        let key = format!("{:?}", TEST_KEY_PEM.as_bytes());
+        let printed = format!("{tls:?}");
+        assert!(printed.contains("key.pem"), "{printed}");
+        assert!(!printed.contains(&key[1..40]), "{printed}");
+        assert!(!printed.contains("PRIVATE KEY"), "{printed}");
+    }
+
+    /// A server that presents the component certificate and requires a client
+    /// certificate under `CA_PEM`. The receiver tells for each connection
+    /// whether the handshake succeeded on the server side.
+    async fn serve_mutual_tls() -> (String, tokio::sync::mpsc::UnboundedReceiver<bool>) {
         crate::security::tls::install_default_crypto_provider();
         let dir = tempfile::TempDir::new().unwrap();
-        let write = |name: &str, content: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, content).unwrap();
-            path.to_str().unwrap().to_string()
-        };
         let mut config = sample_config();
-        config.grpc_cert_file = write("cert.pem", COMPONENT_CERT_PEM);
-        config.grpc_key_file = write("key.pem", COMPONENT_KEY_PEM);
-        config.grpc_ca_file = write("ca.pem", CA_PEM);
+        write_pem_files(&dir, &mut config);
         let mut server = build_rustls_server_config_with_grpc_client_auth(
             &config.grpc_cert_file,
             &config.grpc_key_file,
@@ -595,13 +597,27 @@ pub(crate) mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let server = tokio::spawn(async move {
+        let (sender, accepted) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
             let mut open = Vec::new();
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                open.extend(acceptor.accept(stream).await.ok());
+                let stream = acceptor.accept(stream).await.ok();
+                let _ = sender.send(stream.is_some());
+                open.extend(stream);
             }
         });
+        (addr, accepted)
+    }
+
+    /// A certificate that does not name the address dialed is accepted, as in
+    /// Go, unless grpc.verify_server_host is set.
+    #[tokio::test]
+    async fn test_connect_to_a_server_whose_certificate_names_only_the_component() {
+        let (addr, _accepted) = serve_mutual_tls().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = sample_config();
+        write_pem_files(&dir, &mut config);
 
         let tls = load_outgoing_grpc_tls(&config).unwrap();
         connect_channel(&addr, tls.as_ref(), GrpcDialOptions::unary())
@@ -614,7 +630,71 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("certificate"), "{err}");
-        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_reload_all_verifies_dialed_servers_against_the_rotated_ca() {
+        let (addr, _accepted) = serve_mutual_tls().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = sample_config();
+        write_pem_files(&dir, &mut config);
+        let rotate = |content: &str| {
+            write_file(&dir, "ca.pem", content);
+            reload_all();
+        };
+        write_file(&dir, "ca.pem", TEST_CERT_PEM);
+        config.grpc_server_auth.allowed_common_names = "master01.dev".to_string();
+        let tls = load_outgoing_grpc_tls(&config).unwrap();
+        config.grpc_server_auth.allowed_common_names = "filer01.dev".to_string();
+        let other_name = load_outgoing_grpc_tls(&config).unwrap();
+        config.grpc_server_auth.allowed_common_names = String::new();
+        config.grpc_server_auth.verify_host = true;
+        let host_checked = load_outgoing_grpc_tls(&config).unwrap();
+        let trusts = async |tls: &Option<super::OutgoingGrpcTlsConfig>| {
+            connect_channel(&addr, tls.as_ref(), GrpcDialOptions::unary())
+                .await
+                .is_ok()
+        };
+        assert!(!trusts(&tls).await, "another CA");
+
+        rotate(CA_PEM);
+        assert!(trusts(&tls).await);
+        assert!(!trusts(&other_name).await, "not in the allowlist");
+        assert!(!trusts(&host_checked).await, "another host");
+
+        for bad in ["", "not a certificate"] {
+            rotate(bad);
+            assert!(trusts(&tls).await, "the previous CA stays");
+        }
+
+        rotate(TEST_CERT_PEM);
+        assert!(!trusts(&tls).await, "the CA was removed");
+    }
+
+    #[tokio::test]
+    async fn test_reload_all_dials_with_the_rotated_client_pair() {
+        let (addr, mut accepted) = serve_mutual_tls().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = sample_config();
+        write_pem_files(&dir, &mut config);
+        write_file(&dir, "server.pem", TEST_CERT_PEM);
+        write_file(&dir, "server.key", TEST_KEY_PEM);
+        let tls = load_outgoing_grpc_tls(&config).unwrap();
+        // In TLS 1.3 the client may finish before the server refuses it, so
+        // only the server's answer counts.
+        let mut accepts = async || {
+            let _channel = connect_channel(&addr, tls.as_ref(), GrpcDialOptions::unary()).await;
+            accepted.recv().await.unwrap()
+        };
+        assert!(!accepts().await, "a pair under another CA");
+
+        write_file(&dir, "server.pem", COMPONENT_CERT_PEM);
+        reload_all();
+        assert!(!accepts().await, "half a rotation keeps the previous pair");
+
+        write_file(&dir, "server.key", COMPONENT_KEY_PEM);
+        reload_all();
+        assert!(accepts().await);
     }
 
     #[test]

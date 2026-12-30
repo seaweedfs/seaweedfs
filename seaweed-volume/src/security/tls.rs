@@ -21,6 +21,7 @@ use rustls::{
     ServerConfig, SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
 };
 use seaweed_common::fips::FipsMode;
+use tonic::transport::Identity;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -171,7 +172,8 @@ impl ClientCertVerifier for CommonNameVerifier {
 /// `Authenticator.AuthenticateServer`.
 #[derive(Debug)]
 struct ServerIdentityVerifier {
-    roots: RootCertStore,
+    ca_path: String,
+    roots: RwLock<Arc<RootCertStore>>,
     provider: Arc<CryptoProvider>,
     verify_host: bool,
     allowed_common_names: HashSet<String>,
@@ -188,9 +190,10 @@ impl ServerCertVerifier for ServerIdentityVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let cert = ParsedCertificate::try_from(end_entity)?;
+        let roots = self.roots.read().unwrap().clone();
         verify_server_cert_signed_by_trust_anchor(
             &cert,
-            &self.roots,
+            &roots,
             intermediates,
             now,
             self.provider.signature_verification_algorithms.all,
@@ -258,6 +261,18 @@ impl ServerCertVerifier for ServerIdentityVerifier {
     }
 }
 
+impl Reloadable for ServerIdentityVerifier {
+    fn describe(&self) -> String {
+        format!("CA {}", self.ca_path)
+    }
+
+    fn reload(&self) -> Result<(), TlsPolicyError> {
+        let next = read_root_store(&self.ca_path)?;
+        *self.roots.write().unwrap() = Arc::new(next);
+        Ok(())
+    }
+}
+
 /// The certificate check of outgoing gRPC connections.
 pub fn build_grpc_server_verifier(
     ca_path: &str,
@@ -278,13 +293,17 @@ pub fn build_grpc_server_verifier(
             "{key} is set, but grpc.volume dials every server with one allowlist: set grpc.volume.allowed_server_commonNames"
         )));
     }
-    Ok(Arc::new(ServerIdentityVerifier {
-        roots: read_root_store(ca_path)?,
+    let verifier = Arc::new(ServerIdentityVerifier {
+        ca_path: ca_path.to_string(),
+        roots: RwLock::new(Arc::new(read_root_store(ca_path)?)),
         provider: Arc::new(seaweed_common::tls::crypto_provider()),
         verify_host: policy.verify_host,
         allowed_common_names,
         allowed_wildcard_domain: policy.allowed_wildcard_domain.clone(),
-    }))
+    });
+    let weak: Weak<ServerIdentityVerifier> = Arc::downgrade(&verifier);
+    register_reloadable(weak);
+    Ok(verifier)
 }
 
 // aws-lc-rs and ring both get linked transitively, so rustls can't auto-select
@@ -470,6 +489,57 @@ impl Reloadable for ReloadableCert {
     }
 }
 
+/// The client pair of outgoing gRPC connections, as the PEM that tonic takes.
+/// Re-read on `reload_all`; a new connection presents the current pair.
+pub struct ReloadableIdentity {
+    cert_path: String,
+    key_path: String,
+    provider: CryptoProvider,
+    current: RwLock<Identity>,
+}
+
+impl ReloadableIdentity {
+    pub fn new(cert_path: &str, key_path: &str) -> Result<Arc<Self>, TlsPolicyError> {
+        let provider = seaweed_common::tls::crypto_provider();
+        let current = load_identity(cert_path, key_path, &provider)?;
+        let identity = Arc::new(Self {
+            cert_path: cert_path.to_string(),
+            key_path: key_path.to_string(),
+            provider,
+            current: RwLock::new(current),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&identity);
+        register_reloadable(weak);
+        Ok(identity)
+    }
+
+    pub fn current(&self) -> Identity {
+        self.current.read().unwrap().clone()
+    }
+}
+
+/// Without the pair: tonic's `Identity` prints the private key.
+impl fmt::Debug for ReloadableIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReloadableIdentity")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Reloadable for ReloadableIdentity {
+    fn describe(&self) -> String {
+        format!("cert {}", self.cert_path)
+    }
+
+    fn reload(&self) -> Result<(), TlsPolicyError> {
+        let next = load_identity(&self.cert_path, &self.key_path, &self.provider)?;
+        *self.current.write().unwrap() = next;
+        Ok(())
+    }
+}
+
 /// Verifies client certificates against the CA file read from disk and re-reads
 /// it on `reload_all`, mirroring Go's AttachReloadingClientCAs.
 #[derive(Debug)]
@@ -647,15 +717,8 @@ fn load_server_verifier(
     ca_path: &str,
     provider: &Arc<CryptoProvider>,
 ) -> Result<Arc<WebPkiServerVerifier>, TlsPolicyError> {
-    let ca = read_root_store(ca_path)?;
-    if ca.is_empty() {
-        return Err(TlsPolicyError(format!(
-            "No certificate found in TLS CA file '{}'",
-            ca_path
-        )));
-    }
     let mut roots = web_pki_roots();
-    roots.extend(ca.roots);
+    roots.extend(read_root_store(ca_path)?.roots);
     WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|e| TlsPolicyError(format!("build server verifier failed: {}", e)))
@@ -686,8 +749,42 @@ fn load_certified_key(
     key_path: &str,
     provider: &CryptoProvider,
 ) -> Result<CertifiedKey, TlsPolicyError> {
-    let cert_chain = read_cert_chain(cert_path)?;
-    let private_key = read_private_key(key_path)?;
+    let (cert_pem, key_pem) = read_pem_pair(cert_path, key_path)?;
+    parse_certified_key(cert_path, &cert_pem, key_path, &key_pem, provider)
+}
+
+fn load_identity(
+    cert_path: &str,
+    key_path: &str,
+    provider: &CryptoProvider,
+) -> Result<Identity, TlsPolicyError> {
+    let (cert_pem, key_pem) = read_pem_pair(cert_path, key_path)?;
+    parse_certified_key(cert_path, &cert_pem, key_path, &key_pem, provider)?;
+    Ok(Identity::from_pem(cert_pem, key_pem))
+}
+
+fn read_pem_pair(cert_path: &str, key_path: &str) -> Result<(Vec<u8>, Vec<u8>), TlsPolicyError> {
+    let cert_pem = std::fs::read(cert_path).map_err(|e| {
+        TlsPolicyError(format!(
+            "Failed to read TLS cert file '{}': {}",
+            cert_path, e
+        ))
+    })?;
+    let key_pem = std::fs::read(key_path).map_err(|e| {
+        TlsPolicyError(format!("Failed to read TLS key file '{}': {}", key_path, e))
+    })?;
+    Ok((cert_pem, key_pem))
+}
+
+fn parse_certified_key(
+    cert_path: &str,
+    cert_pem: &[u8],
+    key_path: &str,
+    key_pem: &[u8],
+    provider: &CryptoProvider,
+) -> Result<CertifiedKey, TlsPolicyError> {
+    let cert_chain = parse_cert_chain(cert_path, cert_pem)?;
+    let private_key = parse_private_key(key_path, key_pem)?;
     CertifiedKey::from_der(cert_chain, private_key, provider).map_err(|e| {
         TlsPolicyError(format!(
             "load TLS cert '{}' and key '{}' failed: {}",
@@ -696,7 +793,7 @@ fn load_certified_key(
     })
 }
 
-/// Re-reads the cert/key and CA files of every live TLS server and HTTPS client
+/// Re-reads the cert/key and CA files of every live TLS server and client
 /// config.
 /// A file that fails to load keeps the previous one in use.
 pub fn reload_all() {
@@ -713,14 +810,11 @@ pub fn reload_all() {
     }
 }
 
-fn read_cert_chain(cert_path: &str) -> Result<Vec<CertificateDer<'static>>, TlsPolicyError> {
-    let cert_pem = std::fs::read(cert_path).map_err(|e| {
-        TlsPolicyError(format!(
-            "Failed to read TLS cert file '{}': {}",
-            cert_path, e
-        ))
-    })?;
-    rustls_pemfile::certs(&mut &cert_pem[..])
+fn parse_cert_chain(
+    cert_path: &str,
+    mut cert_pem: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, TlsPolicyError> {
+    rustls_pemfile::certs(&mut cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
             TlsPolicyError(format!(
@@ -730,11 +824,11 @@ fn read_cert_chain(cert_path: &str) -> Result<Vec<CertificateDer<'static>>, TlsP
         })
 }
 
-fn read_private_key(key_path: &str) -> Result<PrivateKeyDer<'static>, TlsPolicyError> {
-    let key_pem = std::fs::read(key_path).map_err(|e| {
-        TlsPolicyError(format!("Failed to read TLS key file '{}': {}", key_path, e))
-    })?;
-    rustls_pemfile::private_key(&mut &key_pem[..])
+fn parse_private_key(
+    key_path: &str,
+    mut key_pem: &[u8],
+) -> Result<PrivateKeyDer<'static>, TlsPolicyError> {
+    rustls_pemfile::private_key(&mut key_pem)
         .map_err(|e| TlsPolicyError(format!("Failed to parse TLS key PEM '{}': {}", key_path, e)))?
         .ok_or_else(|| TlsPolicyError(format!("No private key found in '{}'", key_path)))
 }
@@ -750,6 +844,12 @@ fn read_root_store(ca_path: &str) -> Result<RootCertStore, TlsPolicyError> {
         roots
             .add(cert)
             .map_err(|e| TlsPolicyError(format!("Failed to add CA cert '{}': {}", ca_path, e)))?;
+    }
+    if roots.is_empty() {
+        return Err(TlsPolicyError(format!(
+            "No certificate found in TLS CA file '{}'",
+            ca_path
+        )));
     }
     Ok(roots)
 }
