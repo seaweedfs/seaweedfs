@@ -1063,6 +1063,14 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         .await;
     let reply = match changed {
         Ok(EntryChange::Stored(entry, _)) => {
+            if req.valid & SET_MTIME != 0 {
+                let ino = ino_for_entry(path, &entry);
+                if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
+                    if b.ino == ino {
+                        b.mtime = set_mtime(req);
+                    }
+                }
+            }
             let mut reply = SwvfsReply::ok(req.tag);
             reply.attr = unflushed_attr(st, path, &entry);
             reply
@@ -1076,6 +1084,11 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         }
     };
     (reply, Vec::new())
+}
+
+/// The mtime that a SETATTR sets, for the flush to keep.
+fn set_mtime(req: &SwvfsReq) -> Option<(i64, i32)> {
+    (req.valid & SET_MTIME != 0).then_some((req.mtime_sec, req.mtime_nsec as i32))
 }
 
 /// Apply a SETATTR to `entry` and to the write buffer open on it. `Err` is the
@@ -1106,15 +1119,6 @@ fn apply_setattr(
             a.atime_ns = req.atime_nsec as i32;
         }
     }
-    if req.valid & (SET_MTIME | SET_SIZE) != 0 {
-        let ino = ino_for_entry(path, entry);
-        if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
-            if b.ino == ino {
-                b.mtime =
-                    (req.valid & SET_MTIME != 0).then_some((req.mtime_sec, req.mtime_nsec as i32));
-            }
-        }
-    }
     if req.valid & SET_SIZE != 0 {
         truncate_entry(entry, req.size);
         // Keep an open write buffer consistent with an explicit truncate: trim
@@ -1130,6 +1134,7 @@ fn apply_setattr(
         if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
             if b.ino == cur_ino {
                 b.truncate(req.size);
+                b.mtime = set_mtime(req);
                 b.dirty = true;
                 open_write = true;
             }
@@ -3277,6 +3282,28 @@ mod setattr_tests {
             assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10)]);
             let a = stored.attributes.unwrap();
             assert_eq!((a.file_mode, a.uid, a.gid), (mode, uid, gid));
+        }
+    }
+
+    /// The next flush of the file must not store times whose change failed.
+    #[tokio::test]
+    async fn the_buffer_takes_new_times_only_once_they_are_stored() {
+        for (contended, error, mtime) in [(false, 0, Some((7, 0))), (true, -libc::EAGAIN, None)] {
+            let entry = file("f", 9, &["1,a"]);
+            let (_filer, client) = FakeFiler::serve(entry.clone(), move |stored| {
+                if contended {
+                    append(stored.as_mut().unwrap(), "2,b");
+                }
+            })
+            .await;
+            let mut st = state(client);
+            let buf = WriteBuf::from_entry(9, &entry, st.chunk_size);
+            st.bufs.lock().unwrap().insert("/f".to_string(), buf);
+            let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+            (req.valid, req.mtime_sec) = (SET_MTIME, 7);
+            let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
+            assert_eq!(reply.error, error);
+            assert_eq!(st.bufs.lock().unwrap()["/f"].mtime, mtime);
         }
     }
 
