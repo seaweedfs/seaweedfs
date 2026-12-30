@@ -1,8 +1,11 @@
 package s3api
 
 import (
+	"crypto/md5"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -319,6 +322,9 @@ func TestCopyFromASuspendedBucketReadsTheCurrentVersion(t *testing.T) {
 					t.Errorf("copied version %q, want %q", got, tc.want)
 				}
 				if request == "UploadPartCopy" {
+					if etag := fmt.Sprintf("%x", md5.Sum([]byte(tc.body))); !strings.Contains(rr.Body.String(), etag) {
+						t.Errorf("the part is not a copy of %q, whose ETag is %s: %s", tc.body, etag, rr.Body.String())
+					}
 					return
 				}
 				filer.mu.Lock()
