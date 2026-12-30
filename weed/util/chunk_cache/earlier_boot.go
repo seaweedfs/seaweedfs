@@ -66,8 +66,14 @@ func (c *TieredChunkCache) emptyDiskFiles(dir string) bool {
 			continue
 		}
 		seen[name] = true
-		v, openErr := LoadOrCreateChunkCacheVolume(filepath.Join(dir, name), 0)
-		emptied = openErr == nil && v.doReset() == nil && emptied
+		v, err := LoadOrCreateChunkCacheVolume(filepath.Join(dir, name), 0)
+		if err == nil {
+			err = v.doReset()
+		}
+		if err != nil {
+			glog.V(0).Infof("chunk cache %s: starts empty next time, cannot empty %s: %v", dir, name, err)
+			emptied = false
+		}
 	}
 	return emptied && err == nil
 }

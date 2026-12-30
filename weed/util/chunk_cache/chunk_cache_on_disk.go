@@ -125,18 +125,16 @@ func (v *ChunkCacheVolume) doReset() error {
 	// From here on the file holds no chunks and no disk space, even if it
 	// cannot be opened again.
 	v.fileSize, v.reserved = 0, 0
+	// Chunks left in the index would be looked up in what is written next.
 	fn = v.fileName + ".idx"
-	err := os.Truncate(fn, 0)
-	if err != nil {
-		glog.Errorf("ChunkCacheVolume.doReset: truncate %q failed: %s", fn, err)
+	if err := os.Truncate(fn, 0); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("truncate %s: %w", fn, err)
 	}
 	fn = v.fileName + ".ldb"
-	err = os.RemoveAll(fn)
-	if err != nil {
-		glog.Errorf("ChunkCacheVolume.doReset: remove %q failed: %s", fn, err)
-	} else {
-		glog.V(4).Infof("cache removed %s", fn)
+	if err := os.RemoveAll(fn); err != nil {
+		return fmt.Errorf("remove %s: %w", fn, err)
 	}
+	glog.V(4).Infof("cache removed %s", fn)
 	return nil
 }
 

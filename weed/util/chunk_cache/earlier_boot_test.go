@@ -238,3 +238,56 @@ func TestBootThatCouldNotBeReadIsNotNoted(t *testing.T) {
 		t.Errorf("found chunks %s of the earlier boot", got)
 	}
 }
+
+// A file whose map cannot be removed is not empty, whether this cache uses it
+// or a larger one did.
+func TestBootIsNotNotedWhileTheMapOfAFileStays(t *testing.T) {
+	for _, name := range []string{"c2_2_0", "c2_2_10"} {
+		t.Run(name, func(t *testing.T) {
+			setBoot(t, "first")
+			dir := t.TempDir()
+			open := func() *TieredChunkCache { return NewTieredChunkCache(0, dir, 256, 1<<20, nil) }
+			open().Shutdown()
+			v, err := LoadOrCreateChunkCacheVolume(filepath.Join(dir, name), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.WriteNeedle(1, []byte("chunk")); err != nil {
+				t.Fatal(err)
+			}
+			v.Shutdown()
+			stays := filepath.Join(dir, name+".ldb", "stays")
+			if err := os.MkdirAll(filepath.Join(stays, "file"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(stays, 0555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(stays, 0755) })
+			if os.Remove(filepath.Join(stays, "file")) == nil {
+				t.Skip("permissions do not keep this user from removing files")
+			}
+
+			notedBoot := func() string {
+				noted, err := os.ReadFile(filepath.Join(dir, bootIdFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(noted)
+			}
+			setBoot(t, "second")
+			open().Shutdown()
+			if got := notedBoot(); got != "first" {
+				t.Errorf("noted boot %q while the map stays", got)
+			}
+
+			if err := os.Chmod(stays, 0755); err != nil {
+				t.Fatal(err)
+			}
+			open().Shutdown()
+			if got := notedBoot(); got != "second" {
+				t.Errorf("noted boot %q once the map was removed", got)
+			}
+		})
+	}
+}
