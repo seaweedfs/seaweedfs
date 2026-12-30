@@ -1674,6 +1674,24 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		}
 	}
 
+	// The scan does not find the null version for the one that follows when the
+	// latest goes. Its object is stored at the key's own path, and its delete marker
+	// has a name that sorts last, whenever it was written. The times are in seconds:
+	// at a tie the other version counts, as in the gateway's listings.
+	nullIsLatest := false
+	if s3Versions && rc.OnlyIfCurrentName != "" {
+		object, marker, err := fs.findNullVersion(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		if marker != nil && marker.Name() != rc.ExcludeName && (chosen == nil || marker.Mtime.Unix() > chosen.Mtime.Unix()) {
+			chosen = marker
+		}
+		if object != nil && (chosen == nil || chosenID == "null" || object.Mtime.Unix() > chosen.Mtime.Unix()) {
+			chosen, nullIsLatest = nil, true
+		}
+	}
+
 	cleared := []string{rc.NameToKey, rc.SizeToKey, rc.MtimeToKey}
 	if chosen == nil {
 		for pointerKey := range rc.CopyExtended {
@@ -1683,6 +1701,9 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			if k != "" {
 				delete(pointer.Extended, k)
 			}
+		}
+		if nullIsLatest {
+			pointer.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 		}
 	} else {
 		for pointerKey, sourceKey := range rc.CopyExtended {
@@ -1747,6 +1768,34 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			}
 		}
 	}, stampErr
+}
+
+// findNullVersion returns the null version of the key whose versions are in
+// versionsDir: the object stored at the key's own path, or else the delete marker
+// that a delete in a suspended bucket leaves among the versions. Both are nil for a
+// key without one.
+func (fs *FilerServer) findNullVersion(ctx context.Context, versionsDir util.FullPath) (object, marker *filer.Entry, err error) {
+	key, found := strings.CutSuffix(string(versionsDir), s3_constants.VersionsFolder)
+	if !found {
+		return nil, nil, nil
+	}
+	object, err = fs.filer.FindEntryWithoutRemoteFetch(ctx, util.FullPath(strings.TrimSuffix(key, "/")))
+	if err == nil {
+		// A directory stores the object of the key "dir", that of the key "dir/", or none.
+		if entry := object.ToProtoEntry(); !entry.IsDirectory || entry.IsDirectoryKeyObject() && entry.IsPrefixObject() != strings.HasSuffix(key, "/") {
+			return object, nil, nil
+		}
+	} else if !errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, nil, err
+	}
+	marker, err = fs.filer.FindEntryWithoutRemoteFetch(ctx, versionsDir.Child("v_null"))
+	if err != nil {
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			err = nil
+		}
+		return nil, nil, err
+	}
+	return nil, marker, nil
 }
 
 // tryLockEntry takes the entry lock that writers of path hold, only if it is

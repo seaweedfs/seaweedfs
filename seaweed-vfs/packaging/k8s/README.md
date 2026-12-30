@@ -24,7 +24,7 @@ security posture and wire image build/push before production.
 
 - `Dockerfile` — node-agent image: `sw-kd` + module/mount tooling + `entrypoint.sh`.
 - `entrypoint.sh` — load module → start daemon → mount; keeps the mount across pod
-  restarts (transparent daemon reconnect), tears down only if `UNMOUNT_ON_EXIT=1`.
+  restarts (the new daemon takes it over), tears down only if `UNMOUNT_ON_EXIT=1`.
 - `daemonset.yaml` — Namespace + ConfigMap (set `FILER`) + the DaemonSet.
 - `example-app.yaml` — a pod consuming the mount via `HostToContainer`.
 
@@ -56,8 +56,11 @@ kubectl exec seaweed-consumer -- ls -la /data
   host `/dev` + `/lib/modules`.
 - **Bidirectional propagation** must be enabled in the kubelet (it is by default).
   App pods use `HostToContainer` on the same host path.
-- **Mount survives pod restarts** by design (daemon reconnect is transparent), so
-  rolling the DaemonSet doesn't disrupt consumers. Full teardown leaves the mount;
+- **Mount survives pod restarts** by design: the old daemon saves unsynced writes
+  before it stops, and the new one takes the mount over. File operations in
+  between fail with `ENOTCONN`. The save has `terminationGracePeriodSeconds` (300)
+  to finish, and what is left then is lost: raise it if a node can hold more
+  unsynced data than it uploads in that time. Full teardown leaves the mount;
   set `UNMOUNT_ON_EXIT=1` (env) to unmount on stop.
 - **TLS and JWT**: for a cluster with a `security.toml`, mount the file and the
   certificates it names into the pod, the file at `/etc/seaweedfs/security.toml`.

@@ -43,7 +43,7 @@ pub use inode::{bucket_dir, in_different_buckets, new_inode, only_indexed, shown
 pub use location_cache::{LocationCache, DEFAULT_RETAIN_GENERATIONS};
 pub use lock::{LiveLock, LockClient, LIVE_LOCK_TTL};
 pub use read::{
-    compact_shadowed, read_file, read_file_with, read_resolved, resolve_chunks,
+    compact_shadowed, file_id_string, read_file, read_file_with, read_resolved, resolve_chunks,
     unpublished_covered, ChunkDecoder, ReadOptions, ResolvedChunks, VolumeReader,
 };
 pub use security::{Security, SigningKey};

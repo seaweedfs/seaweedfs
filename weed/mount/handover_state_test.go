@@ -892,7 +892,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 		"dirState": {
 			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
 			"lastAccess": "dropped", "lastRefresh": "dropped", "lastRebuildAttempt": "dropped",
-			"lastSectionAttempts": "dropped", "subdirCount": "crosses",
+			"lastSectionAttempts": "dropped", "subdirCount": "crosses", "sameAs": "dropped", "heldAs": "dropped",
 		},
 		"DirectoryHandle": {
 			"Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",

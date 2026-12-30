@@ -30,6 +30,11 @@ type tableFiler struct {
 	full   bool // takes no writes
 	lost   bool // takes writes, but the answers are lost
 	onFull func()
+	ahead  time.Duration // of the clock here
+}
+
+func (f *tableFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	return &filer_pb.PingResponse{StartTimeNs: time.Now().Add(f.ahead).UnixNano()}, nil
 }
 
 func (f *tableFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -107,6 +112,7 @@ func newTableGateway(t *testing.T, mounts map[string]*remote_pb.RemoteStorageLoc
 		mappings:    &remote_pb.RemoteStorageMapping{PrimaryBucketStorageName: tableStorage, Mappings: mounts},
 		remoteConfs: map[string]*remote_pb.RemoteConf{tableStorage: {Name: tableStorage, Type: tableStorage}},
 	}
+	require.NoError(t, option.noteStart())
 	process, err := option.makeBucketedEventProcessor(nil)
 	require.NoError(t, err)
 	return option, fake, process
@@ -322,4 +328,130 @@ func TestNewBucketGoesToTheOnlyMountedStorage(t *testing.T) {
 	option.mappings.PrimaryBucketStorageName = ""
 	require.NoError(t, process(folderEvent("/buckets", "gold")))
 	require.Equal(t, tableStorage, option.mountOf("/buckets/gold").GetName())
+}
+
+// A stream that starts again replays events from before a bucket was created
+// again. They neither take its mount nor reach its remote bucket.
+func TestReplayKeepsTheMountsOfTheGateway(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	*option.createBucketRandomSuffix = true
+	at := func(tsNs int64, resp *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
+		resp.TsNs = tsNs
+		return resp
+	}
+	remove := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets", EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	empty := fake.table
+	require.NoError(t, process(at(10, folderEvent("/buckets", "gold"))))
+	first := fake.table
+	require.NoError(t, process(at(20, remove)))
+	require.NoError(t, process(at(30, folderEvent("/buckets", "gold"))))
+	mount := option.mountOf("/buckets/gold")
+
+	mappings, err := filer.UnmarshalRemoteStorageMappings(fake.table)
+	require.NoError(t, err)
+	mappings.PrimaryBucketStorageName = tableStorage
+	option.mappings, option.ownMounts = mappings, nil
+	process, err = option.makeBucketedEventProcessor(nil)
+	require.NoError(t, err)
+	reads := fake.reads
+	for _, resp := range []*filer_pb.SubscribeMetadataResponse{
+		at(5, tableEvent(empty)), at(10, folderEvent("/buckets", "gold")), at(15, tableEvent(first)), at(20, remove), at(25, tableEvent(empty)),
+		at(30, folderEvent("/buckets", "gold")), at(35, tableEvent(empty)), at(40, tableEvent(fake.table)),
+	} {
+		require.NoError(t, process(resp))
+		require.Equal(t, mount.Bucket, option.mountOf("/buckets/gold").GetBucket(), "after the event at %d", resp.TsNs)
+	}
+	require.Equal(t, reads, fake.reads, "the bucket is not made again")
+	require.NoError(t, process(at(50, tableEvent(empty))))
+	require.Nil(t, option.mountOf("/buckets/gold"), "unmounted after all")
+}
+
+// The mount of an older gateway has no time. The replayed creation leaves it, and
+// the bucket on the remote, as they are.
+func TestReplayedCreationOfABucketMountedWithoutATime(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"},
+	})
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	require.Zero(t, fake.reads, "the bucket is not made again")
+	require.NoError(t, process(tableChange(fake.table, nil, 2)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// The table of a new bucket is written some time after its creation, and one that
+// is written for another bucket in between does not have it. A replay that starts
+// there still knows the mount.
+func TestReplayOfATableBetweenACreationAndItsMount(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/", MountedAtNs: 30},
+	})
+	require.NoError(t, process(tableChange(nil, nil, 35)))
+	require.Equal(t, "gold-1", option.mountOf("/buckets/gold").GetBucket())
+	require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: 36, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE},
+	}}))
+	require.Equal(t, "gold-1", option.mountOf("/buckets/gold").GetBucket(), "the table was deleted before the mount")
+	require.NoError(t, process(tableChange(nil, fake.table, 40)))
+	require.NoError(t, process(tableChange(fake.table, nil, 50)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// The clock of the filer tells whether a table is from before the start: here it
+// is an hour ahead.
+func TestReplayOfATableStampedByAFilerWhoseClockIsAhead(t *testing.T) {
+	option, fake, _ := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/", MountedAtNs: 30},
+	})
+	fake.ahead = time.Hour
+	require.NoError(t, option.noteStart())
+	process, err := option.makeBucketedEventProcessor(nil)
+	require.NoError(t, err)
+	now := time.Now().Add(fake.ahead)
+	require.NoError(t, process(tableChange(nil, nil, now.Add(-time.Minute).UnixNano())))
+	require.Equal(t, "gold-1", option.mountOf("/buckets/gold").GetBucket(), "a table from before the start")
+	require.NoError(t, process(tableChange(nil, nil, now.Add(time.Minute).UnixNano())))
+	require.Nil(t, option.mountOf("/buckets/gold"), "a table from after it")
+}
+
+// A job of the last stream can still run when the next one has started.
+func TestNextStreamLeavesTheStartOfTheLastOne(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/", MountedAtNs: 30},
+	})
+	unmounted := tableChange(nil, nil, time.Now().Add(time.Minute).UnixNano())
+	fake.ahead = time.Hour
+	require.NoError(t, option.noteStart())
+	require.NoError(t, process(unmounted))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// A creation that is tried again is one mount, which one table brings.
+func TestUnmountAfterACreationTriedAgain(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	fake.full = true
+	require.Error(t, process(folderEvent("/buckets", "gold")))
+	require.Error(t, process(folderEvent("/buckets", "gold")))
+	fake.full = false
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	require.NoError(t, process(tableChange(nil, fake.table, 2)))
+	require.NoError(t, process(tableChange(fake.table, nil, 3)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// Without the random suffix a bucket that is created again has the same place on
+// the remote, and only the time tells its mount from the one before.
+func TestTableOfTheDeletedBucketDoesNotBringTheNewMount(t *testing.T) {
+	option, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	first, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/", MountedAtNs: 10},
+	}})
+	require.NoError(t, err)
+	create := folderEvent("/buckets", "gold")
+	create.TsNs = 30
+	require.NoError(t, process(create))
+	require.NoError(t, process(tableChange(first, first, 31)))
+	require.NoError(t, process(tableChange(first, nil, 32)))
+	require.Equal(t, int64(30), option.mountOf("/buckets/gold").GetMountedAtNs())
 }

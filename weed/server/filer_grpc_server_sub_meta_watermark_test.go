@@ -277,8 +277,8 @@ func TestLocalReaderLeavesStampsToTheTimeOfMost(t *testing.T) {
 // share, so it is not done for an entry that the last answer lets through. An
 // entry is never held on an old answer.
 func TestLastKnownHoldAsksOnlyForLaterEntries(t *testing.T) {
-	watermark, asked := int64(100), 0
-	hold := lastKnownHold(func() int64 { asked++; return watermark })
+	watermark, joins, asked := int64(100), int64(0), 0
+	hold := lastKnownHold(func() int64 { asked++; return watermark }, func() int64 { return joins })
 	check := func(entryTsNs int64, wantHeld bool, wantAsked int) {
 		t.Helper()
 		if held := entryTsNs > hold(entryTsNs); held != wantHeld || asked != wantAsked {
@@ -293,9 +293,11 @@ func TestLastKnownHoldAsksOnlyForLaterEntries(t *testing.T) {
 	watermark = 200
 	check(101, false, 4)
 	check(200, false, 4)
-	watermark = 0 // a peer joins: what was complete through 200 still is
-	check(150, false, 4)
-	check(201, true, 5)
+	watermark, joins = 0, 1 // the peer may still bring an entry from before 150
+	check(150, true, 5)
+	watermark = 300
+	check(150, false, 6)
+	check(300, false, 6)
 }
 
 func TestPreviousMinuteEndTsNs(t *testing.T) {

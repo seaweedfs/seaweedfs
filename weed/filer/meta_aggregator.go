@@ -72,6 +72,9 @@ type MetaAggregator struct {
 	leftSharedStore map[pb.ServerAddress]int64
 	// storeShared stays set once any followed peer has shared this store.
 	storeShared atomic.Bool
+	// peerJoins counts the peers that joined with an unknown watermark, which
+	// lowers the delivery low-watermark.
+	peerJoins atomic.Int64
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
 	// on deliveryAdvanced and flushAdvanced, each broadcast when its own
 	// minimum rises. Held readers park on the one that bounds them:
@@ -515,6 +518,7 @@ func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	}
 	if _, found := ma.peerWatermarks[peer]; !found {
 		ma.peerWatermarks[peer] = 0
+		ma.peerJoins.Add(1)
 	}
 	if _, found := ma.peerFlushWatermarks[peer]; !found {
 		ma.peerFlushWatermarks[peer] = 0
@@ -693,6 +697,12 @@ func (ma *MetaAggregator) PeerLowWatermarkTsNs() int64 {
 	defer ma.peerWatermarksLock.Unlock()
 	ma.dropExpiredRemovedPeersLocked()
 	return observeLowWatermark("delivery", ma.deliveryLowWatermarkLocked())
+}
+
+// PeerJoins changes when a peer joins, which lowers PeerLowWatermarkTsNs. It
+// takes no lock.
+func (ma *MetaAggregator) PeerJoins() int64 {
+	return ma.peerJoins.Load()
 }
 
 // RemoteLowWatermarkTsNs returns how far every other filer has delivered its

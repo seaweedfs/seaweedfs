@@ -40,6 +40,7 @@ type RemoteGatewayOptions struct {
 	bucketsDir       string
 	clientId         int32
 	clientEpoch      int64
+	startedAtNs      int64 // by the clock of the filer, see noteStart
 	resumeTsNs       int64
 	filerTokenSource security.FilerTokenSource
 }
