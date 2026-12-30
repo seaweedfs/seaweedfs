@@ -137,11 +137,16 @@ func TestChunkStreamReaderShortChunkFailsSparseRead(t *testing.T) {
 
 	data, err := io.ReadAll(reader)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	assert.Equal(t, "AB", string(data))
+	assert.Empty(t, data)
 
 	_, err = reader.ReadAt(make([]byte, 1), 3)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.ErrorIs(t, ReaderSourceError(reader), io.ErrUnexpectedEOF)
+
+	// without a file size it used to take the chunk again and again
+	plain := NewChunkStreamReaderFromLookup(context.Background(), lookup, []*filer_pb.FileChunk{{FileId: "1,aa", Offset: 0, Size: 4}})
+	_, err = io.ReadAll(plain)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
 func TestChunkStreamReaderSparseRejectsNegativeOffset(t *testing.T) {

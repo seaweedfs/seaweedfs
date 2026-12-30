@@ -35,12 +35,7 @@ func TestReadOfAFileWhileAVolumeServerHangs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	// earlier tests of this process may have used the hedge budget up
-	for range 100 {
-		_, _, _, err := util_http.StreamChunk(ctx, []string{live.URL + "/1,01"}, func() string { return "" }, nil, false, false, 0, 1, 0, io.Discard.Write)
-		require.NoError(t, err)
-	}
-
+	fillHedgeBudget(t, ctx, live.URL+"/1,01")
 	for _, sent := range []int{0, chunkSize / 2} {
 		hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body := stored[r.URL.Path[1:]]
@@ -68,5 +63,48 @@ func TestReadOfAFileWhileAVolumeServerHangs(t *testing.T) {
 		require.NoError(t, write(&got))
 		require.True(t, bytes.Equal(data[1000:len(data)-1000], got.Bytes()), "%d bytes", got.Len())
 		require.Less(t, time.Since(start), 10*time.Second)
+	}
+}
+
+// Nor does it hold up the reader that log files are read with. That one goes on
+// for good otherwise: nobody waits for it who could give up.
+func TestChunkStreamReaderWhileAVolumeServerHangs(t *testing.T) {
+	data := make([]byte, 1<<20)
+	rand.New(rand.NewSource(1)).Read(data)
+	live := createMockVolumeServer(map[string][]byte{"1,01": data}, 0)
+	defer live.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	fillHedgeBudget(t, ctx, live.URL+"/1,01")
+
+	for _, sent := range []int{0, len(data) / 2} {
+		hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sent > 0 {
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Write(data[:sent])
+				w.(http.Flusher).Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer hanging.Close()
+		lookup := func(_ context.Context, fileId string) ([]string, error) {
+			return []string{hanging.URL + "/" + fileId, live.URL + "/" + fileId}, nil
+		}
+
+		start := time.Now()
+		reader := NewChunkStreamReaderFromLookup(ctx, lookup, []*filer_pb.FileChunk{{FileId: "1,01", Size: uint64(len(data)), ModifiedTsNs: 1}})
+		got, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(data, got), "%d bytes", len(got))
+		require.Less(t, time.Since(start), 10*time.Second)
+	}
+}
+
+// fillHedgeBudget: earlier tests of this process may have used it up.
+func fillHedgeBudget(t *testing.T, ctx context.Context, url string) {
+	t.Helper()
+	for range 100 {
+		_, _, _, err := util_http.StreamChunk(ctx, []string{url}, func() string { return "" }, nil, false, false, 0, 1, 0, io.Discard.Write)
+		require.NoError(t, err)
 	}
 }
