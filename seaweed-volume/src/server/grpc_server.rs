@@ -4665,7 +4665,15 @@ impl VolumeServer for VolumeGrpcService {
         let shard_id = shard_id_try_from(req.shard_id).map_err(Status::invalid_argument)?;
 
         let state = self.state.clone();
-        let results = tokio::task::spawn_blocking(move || {
+        let disks = {
+            let store = self.store_read();
+            let ec_vol = store.find_ec_volume_with_shard(vid, shard_id);
+            ec_vol.map_or_else(Vec::new, |v| {
+                let shard = v.shard_file(shard_id).map(|shard| shard.disk());
+                shard.into_iter().chain([v.index().disk()]).collect()
+            })
+        };
+        let results = disk_io::run(disks, move || {
             read_ec_shard_for_peer(&state, &req, vid, shard_id)
         })
         .await
@@ -4698,7 +4706,8 @@ impl VolumeServer for VolumeGrpcService {
             // any other leaves it live and the retry fans out again.
             let journals = ec_journals(&self.state.store.read().unwrap(), vid);
             let state = self.state.clone();
-            let committed = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            let disks: Vec<_> = journals.iter().map(|(index, _)| index.disk()).collect();
+            let committed = disk_io::run(disks, move || -> std::io::Result<bool> {
                 let Some(appenders) = journals_of_live_needle(journals, needle_id)? else {
                     return Ok(false);
                 };
@@ -5015,7 +5024,7 @@ impl VolumeServer for VolumeGrpcService {
             };
 
             // Walk .ecx index to compute file counts and total size (matching Go's WalkIndex)
-            let (index, stats) = tokio::task::spawn_blocking(move || {
+            let (index, stats) = disk_io::run([index.disk()], move || {
                 let stats = index.walk_ecx_stats();
                 (index, stats)
             })
@@ -18791,9 +18800,10 @@ mod tests {
                 .await
         });
         // The volume and this test have the set, and so does each lookup from when it
-        // has let go of the store; the delete has it for its journal as well.
+        // has let go of the store; the delete has it for its journal as well, and the
+        // read in case the disk hangs.
         for _ in 0..500 {
-            if Arc::strong_count(&deleted_needles) == 6 {
+            if Arc::strong_count(&deleted_needles) == 7 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -18803,12 +18813,81 @@ mod tests {
         drop(disk_hangs);
 
         assert!(store_is_free, "the store waits for the disk");
-        assert_eq!(lookups, 6, "not all of them wait for the disk");
+        assert_eq!(lookups, 7, "not all of them wait for the disk");
         let needle = read.await.unwrap().unwrap().unwrap();
         assert!(needle.data.starts_with(b"test data for needle 2"));
         peer_read.await.unwrap().unwrap();
         delete.await.unwrap().unwrap();
         assert!(deleted_needles.read().unwrap().contains(&NeedleId(3)));
+    }
+
+    /// EC volume 1 with the shards 0-2 on one disk, the others on a second one, and
+    /// the index on both, with the directories.
+    fn make_service_with_an_ec_index_on_two_disks() -> (VolumeGrpcService, TempDir, [String; 2]) {
+        let (service, tmp) = make_service_with_two_disk_complete_ec_volume(1);
+        let dirs = ["data0", "data1"].map(|d| tmp.path().join(d).to_str().unwrap().to_string());
+        for id in 3..7 {
+            let shard = format!("1.ec{id:02}");
+            std::fs::rename(
+                format!("{}/{shard}", dirs[0]),
+                format!("{}/{shard}", dirs[1]),
+            )
+            .unwrap();
+        }
+        for ext in ["ecx", "ecj", "vif"] {
+            std::fs::copy(
+                format!("{}/1.{ext}", dirs[1]),
+                format!("{}/1.{ext}", dirs[0]),
+            )
+            .unwrap();
+        }
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        for dir in &dirs {
+            let free = MinFreeSpace::Percent(0.0);
+            store
+                .add_location(dir, dir, 100, DiskType::HardDrive, free, Vec::new())
+                .unwrap();
+        }
+        *service.state.store.write().unwrap() = store;
+        (service, tmp, dirs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ec_requests_while_a_disk_hangs() {
+        use crate::server::store_ec::{EcMiss, journal_delete_local, read_ec_shard_needle_or_miss};
+        use crate::storage::disk_queue::{DiskQueue, is_refused};
+        let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+        let state = &service.state;
+        let read = |id| read_ec_shard_needle_or_miss(state, VolumeId(1), NeedleId(id));
+        {
+            let store = state.store.read().unwrap();
+            let volumes = store.find_all_ec_volumes(VolumeId(1));
+            assert_eq!(volumes.len(), 2);
+            let deleted = volumes[0].deleted_needles_for_test();
+            deleted.write().unwrap().insert(NeedleId(3));
+        }
+
+        let _hangs = DiskQueue::of(&dirs[0]).hang_for_test();
+        let needle = read(2).await.unwrap().unwrap();
+        assert!(needle.data.starts_with(b"test data for needle 2"));
+        let miss = read(3).await.unwrap().unwrap_err();
+        assert_eq!(miss, EcMiss::Deleted, "as the disk that hangs has it");
+        let delete = journal_delete_local(state, VolumeId(1), NeedleId(2)).await;
+        assert!(is_refused(&delete.unwrap_err()));
+        let peer_read = service
+            .volume_ec_shard_read(Request::new(volume_server_pb::VolumeEcShardReadRequest {
+                volume_id: 1,
+                shard_id: 0,
+                size: 8,
+                file_key: 2,
+                ..Default::default()
+            }))
+            .await;
+        let refused = peer_read.err().expect("shard 0 is on the disk that hangs");
+        assert!(refused.message().contains("does not answer"), "{refused}");
+
+        let _both_hang = DiskQueue::of(&dirs[1]).hang_for_test();
+        assert!(is_refused(&read(2).await.unwrap_err()));
     }
 
     /// The index of an EC volume can wait for its disk while it is counted, so that
