@@ -1105,6 +1105,9 @@ func (p *DurableProvider) openOrCreate(volumeID string, hold *HostHold) (*volHan
 		}
 		hold.storeOpening()
 		h, err := p.openExisting(volumeID, path, impl)
+		if errors.Is(err, ErrImplKindMismatch) {
+			hold.storeClosed() // refused before anything was written
+		}
 		if err == nil && !p.cfg.ExpectStoreID.IsZero() {
 			if got := storage.StoreIDOf(h.storage); got != p.cfg.ExpectStoreID {
 				_ = h.storage.Close()
@@ -1220,7 +1223,10 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, SpaceBack: p.spaceBack(impl), OnFault: p.cfg.OnDiskFault, RecordSyncStops: p.cfg.OnDiskFault != nil})
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, SpaceBack: p.spaceBack(impl), OnFault: p.cfg.OnDiskFault, RecordSyncStops: p.cfg.OnDiskFault != nil, RefuseLayoutCopy: impl != ImplWALStoreChunk})
+		}
+		if errors.Is(err, storage.ErrLayoutCopy) {
+			return nil, fmt.Errorf("%w: %s: %w, and what it has not loaded would read as zeros: set --durable-impl=walstore-chunk with its remote configuration", ErrImplKindMismatch, path, err)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)

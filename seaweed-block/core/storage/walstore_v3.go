@@ -401,6 +401,16 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		_ = f.Close()
 		return nil, err
 	}
+	otherRaw := b
+	if id == slotB {
+		otherRaw = a
+	}
+	od, oerr := decodeSlotV3(otherRaw, accept)
+	// Either header may say it: the half-fence fallback can go over to the other.
+	if opts.RefuseLayoutCopy && (d.LayoutSet || oerr == nil && od.LayoutSet) {
+		_ = f.Close()
+		return nil, ErrLayoutCopy
+	}
 	// Side files are discarded only by an open that selected a slot: an open
 	// refused at slot selection (a newer format, no valid descriptor) leaves
 	// the directory as it was. A later refusal (a corrupt map) may follow the
@@ -412,11 +422,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		}
 	}
 	var other *descriptorV3
-	otherRaw := b
-	if id == slotB {
-		otherRaw = a
-	}
-	if od, oerr := decodeSlotV3(otherRaw, accept); oerr == nil && od.MigrationPhase == MigrationNormal {
+	if oerr == nil && od.MigrationPhase == MigrationNormal {
 		other = &od
 	}
 	var ownedMap *chunkLSNMapV3
