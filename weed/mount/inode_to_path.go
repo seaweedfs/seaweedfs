@@ -1089,21 +1089,18 @@ func (i *InodeToPath) NoteRemoved(path util.FullPath, entry *filer_pb.Entry, tsN
 	}
 }
 
-// RemovedFrom returns the entry that NoteRemoved got for the directory inode was
-// looked up as at path, nil if none. A lookup that the filer answered before the
+// RemovedFrom hands found the entry that NoteRemoved got for the directory inode
+// was looked up as at path, if any. found runs under the table lock, so that no
+// later directory is found or removed there before it is done. A lookup that the filer answered before the
 // removal can enter the inode after it was noted. A directory stored without a
 // number cannot be told from a later one.
-func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64) *filer_pb.Entry {
+func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64, found func(entry *filer_pb.Entry)) {
+	i.Lock()
+	defer i.Unlock()
 	entry, noted := i.removedNames.Peek(path)
-	if !noted {
-		return nil
+	if d := i.dirStates[inode]; noted && d != nil && d.fileInode != 0 && d.fileInode == entry.GetAttributes().GetInode() {
+		found(entry)
 	}
-	i.RLock()
-	defer i.RUnlock()
-	if d := i.dirStates[inode]; d == nil || d.fileInode == 0 || d.fileInode != entry.GetAttributes().GetInode() {
-		return nil
-	}
-	return entry
 }
 
 // IsOtherDirectory reports whether the directory last seen by inode is not the

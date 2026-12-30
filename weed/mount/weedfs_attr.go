@@ -1005,9 +1005,11 @@ func (wfs *WFS) removedDirAt(inode uint64, path util.FullPath) *filer_pb.Entry {
 		}
 		return entry
 	}
-	if entry := wfs.inodeToPath.RemovedFrom(path, inode); entry != nil {
-		wfs.rememberRemovedDir(inode, entry)
-	}
+	wfs.inodeToPath.RemovedFrom(path, inode, func(entry *filer_pb.Entry) {
+		if wfs.removedDirEntry(inode) == nil { // else noted or changed since
+			wfs.rememberRemovedDir(inode, entry)
+		}
+	})
 	return wfs.removedDirEntry(inode)
 }
 

@@ -342,6 +342,37 @@ func TestDirectoryLookedUpAsTheEventOfItsRemovalCameIsARemovedOne(t *testing.T) 
 	}
 }
 
+// What a request finds noted of a removal does not replace what is remembered by the
+// time it gets to remember it: a later removal, or a change by another request.
+func TestRemovedDirectoryIsNotRememberedOverALaterChange(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.removeOnFiler()
+	r.wfs.inodeToPath.NoteRemoved("/sub", removedDirEntryOf(5), time.Now().UnixNano(), func(uint64) {})
+
+	table := r.wfs.inodeToPath
+	table.Lock()
+	got := make(chan *filer_pb.Entry)
+	go func() { got <- r.wfs.removedDirAt(r.sub, "/sub") }()
+	time.Sleep(50 * time.Millisecond) // it saw nothing remembered, and waits for the table
+	r.wfs.rememberRemovedDir(r.sub, removedDirEntryOf(7))
+	table.Unlock()
+	if entry := <-got; entry.GetAttributes().GetMtime() != 7 {
+		t.Errorf("remembered: %v", entry)
+	}
+
+	called := false
+	table.RemovedFrom("/sub", r.sub, func(*filer_pb.Entry) {
+		called = true
+		if table.TryLock() {
+			table.Unlock()
+			t.Error("a later directory can be found before the removed one is remembered")
+		}
+	})
+	if !called {
+		t.Error("the removal is not noted")
+	}
+}
+
 // This mount can remove the name as well while a stat waits for the event.
 func TestStatOfAnOpenDirectorySeesItsRemovalHere(t *testing.T) {
 	r := newRemovedDirTest(t, false)
