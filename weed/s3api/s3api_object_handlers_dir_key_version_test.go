@@ -428,3 +428,34 @@ func TestCopyFromDirectoryKeyStoredAsAVersionInASuspendedBucket(t *testing.T) {
 	require.Equal(t, version, rr.Header().Get("x-amz-copy-source-version-id"))
 	requireDirKeyReads(t, s3a, "copy", "", large, "null")
 }
+
+// The pointer can be lost, or reach a filer after the versions do.
+func TestDirectoryKeyStoredAsAVersionWithoutAPointer(t *testing.T) {
+	large := largeBody(2200)
+	for _, read := range []string{"get", "list"} {
+		t.Run(read, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			version := putDirKeyBody(t, s3a, "dir/", large)
+			f.mu.Lock()
+			f.entries["/buckets/b/dir/.versions"].Extended = map[string][]byte{"other": []byte("x")}
+			f.mu.Unlock()
+			if read == "get" {
+				requireDirKeyReads(t, s3a, "dir/", "", large, version)
+			} else {
+				require.Equal(t, map[string]int64{"dir/": int64(len(large))}, listedSizes(t, s3a, ""))
+			}
+		})
+	}
+	t.Run("no version left", func(t *testing.T) {
+		s3a, f := newVersionedDirKeyServer(t)
+		f.mu.Lock()
+		for _, dir := range []string{"dir", "dir/.versions"} {
+			f.entries["/buckets/b/"+dir] = &filer_pb.Entry{Name: dir[strings.LastIndex(dir, "/")+1:], IsDirectory: true,
+				Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}, Extended: map[string][]byte{"other": []byte("x")}}
+		}
+		f.mu.Unlock()
+		putDirKeyBody(t, s3a, "a", "1234567")
+		requireDirKeyReads(t, s3a, "dir/", "", "", "")
+		require.Equal(t, map[string]int64{"a": 7}, listedSizes(t, s3a, ""))
+	})
+}

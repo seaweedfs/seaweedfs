@@ -49,8 +49,13 @@ import (
 // what the directory's own entry stores. A delete marker there is from an older
 // build and leaves the key to the directory.
 func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
-	if !hasLatestVersionPointer(versionsEntry) || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
+	if versionsEntry == nil || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
 		return false
+	}
+	if !hasLatestVersionPointer(versionsEntry) {
+		// The pointer can be lost, or replicate after the versions. A marker wins
+		// then, as a null version does for any other key.
+		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
 	}
 	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {
 		// There is no marker, or its write cleared the pointer, which a later
@@ -87,7 +92,21 @@ func (s3a *S3ApiServer) directoryKeyReadsVersion(bucket, object, versionId strin
 		return false, nil
 	case "":
 		versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
-		return err == nil && directoryKeyHoldsVersion(directory, versionsEntry), err
+		if err != nil || !directoryKeyHoldsVersion(directory, versionsEntry) {
+			return false, err
+		}
+		if hasLatestVersionPointer(versionsEntry) {
+			return true, nil
+		}
+		// Only the folder's files tell whether there is a version.
+		latest, err := s3a.getLatestObjectVersion(bucket, object)
+		if err != nil {
+			if isObjectEntryMiss(err) {
+				err = nil
+			}
+			return false, err
+		}
+		return string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true", nil
 	}
 	return s3a.isVersioningConfigured(bucket)
 }
