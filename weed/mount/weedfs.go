@@ -1614,15 +1614,13 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 		return
 	}
 	dir, name := path.DirAndName()
-	dirInode, found := wfs.inodeToPath.GetInode(util.FullPath(dir))
-	if !found {
-		return
+	for _, dirInode := range wfs.inodeToPath.InodesOf(util.FullPath(dir)) {
+		wfs.sendKernelNotify(func() {
+			if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+				glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
+			}
+		})
 	}
-	wfs.sendKernelNotify(func() {
-		if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
-			glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
-		}
-	})
 }
 
 // invalidateKernelEntrySoon is invalidateKernelEntry for a name taken off its
@@ -1652,14 +1650,12 @@ func (wfs *WFS) invalidateKernelDirListing(dir util.FullPath) {
 	if server == nil {
 		return
 	}
-	dirInode, found := wfs.inodeToPath.GetInode(dir)
-	if !found {
-		return
-	}
-	// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
-	// notify; neither is worth a line.
-	if status := kernelInodeNotify(server, dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
-		glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
+	for _, dirInode := range wfs.inodeToPath.InodesOf(dir) {
+		// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
+		// notify; neither is worth a line.
+		if status := kernelInodeNotify(server, dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+			glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
+		}
 	}
 }
 

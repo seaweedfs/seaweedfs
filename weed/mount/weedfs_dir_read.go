@@ -146,8 +146,11 @@ func (wfs *WFS) OpenDir(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.Op
 	// reopening the directory does not reach the mount at all. Local mutations
 	// drop that cache in the kernel; remote ones arrive through the metadata
 	// subscription, which notifies the kernel per changed directory. A kernel
-	// too old for the flag ignores it.
-	out.OpenFlags |= fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
+	// too old for the flag ignores it. A local change drops it for the inode it
+	// is made through only: a directory held by several is listed here every time.
+	if !wfs.inodeToPath.HeldBySeveral(input.NodeId) {
+		out.OpenFlags |= fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
+	}
 	return fuse.OK
 }
 

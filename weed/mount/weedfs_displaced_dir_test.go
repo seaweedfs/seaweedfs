@@ -15,21 +15,188 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+const (
+	oldDirName = util.FullPath("/run/ckpt.tmp")
+	newDirName = util.FullPath("/run/ckpt")
+	dirNumber  = 42
+)
+
+// peerRenamesDir applies the event of another client's rename of the directory
+// stored with the number dirNumber.
+func peerRenamesDir(wfs *WFS, from, to util.FullPath) {
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{
+		Path: from, RenamedTo: to, WasDirectory: true, Inode: dirNumber, TsNs: time.Now().UnixNano(),
+	})
+}
+
 // Another client renames a directory this mount knows. A lookup of the new name
 // can reach the filer before the event of the rename reaches the mount: the new
-// name then gets an inode number of its own, as the old name still has the
-// directory's. With the event the old name's inode takes the new name over, and
-// the kernel goes on with the one the lookup gave it for as long as it trusts
-// that lookup. What it asks of that inode has to send it back to the name, which
-// is there: ENOENT, or an unlink that reports success and removes nothing, is
-// what the program would see instead.
-func TestDirectoryFoundBeforeTheEventOfItsRenameIsResolvedAgain(t *testing.T) {
+// name then gets an inode of its own, as the old name still has the
+// directory's. The kernel goes on with both, and the event must take the
+// directory from neither: every request in it would fail with ENOENT, a listing
+// would end at once without an error, and an unlink would report success.
+func TestDirectoryFoundBeforeTheEventOfItsRenameKeepsBothInodes(t *testing.T) {
+	const movedOn = util.FullPath("/run/ckpt-1")
+	for name, tc := range map[string]struct {
+		then func(wfs *WFS, before, found uint64)
+		path util.FullPath // of the directory afterwards, empty if it has none
+	}{
+		"nothing more": {then: func(*WFS, uint64, uint64) {}, path: newDirName},
+		"renamed here": {then: func(wfs *WFS, _, _ uint64) { wfs.inodeToPath.MovePath(newDirName, movedOn, 0) }, path: movedOn},
+		"renamed by a peer again": {then: func(wfs *WFS, _, _ uint64) {
+			peerRenamesDir(wfs, newDirName, movedOn)
+		}, path: movedOn},
+		"found and renamed by a peer again": {then: func(wfs *WFS, _, _ uint64) {
+			wfs.inodeToPath.Lookup(movedOn, 1, true, false, dirNumber, true)
+			peerRenamesDir(wfs, newDirName, movedOn)
+		}, path: movedOn},
+		"found and renamed back": {then: func(wfs *WFS, _, _ uint64) {
+			wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+			peerRenamesDir(wfs, newDirName, oldDirName)
+		}, path: oldDirName},
+		"removed": {then: func(wfs *WFS, _, _ uint64) { wfs.inodeToPath.RemovePath(newDirName, nil) }},
+	} {
+		for forgotten, forget := range map[string]func(wfs *WFS, before, found uint64) []uint64{
+			"both held":             func(_ *WFS, before, found uint64) []uint64 { return []uint64{before, found} },
+			"the earlier forgotten": func(wfs *WFS, before, found uint64) []uint64 { wfs.Forget(before, 1); return []uint64{found} },
+			"the later forgotten":   func(wfs *WFS, before, found uint64) []uint64 { wfs.Forget(found, 1); return []uint64{before} },
+		} {
+			t.Run(name+", "+forgotten, func(t *testing.T) {
+				wfs := newInvalidateTestWFS(t)
+				before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+				found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+				if before == found {
+					t.Fatal("both names got one inode: the case is gone")
+				}
+				peerRenamesDir(wfs, oldDirName, newDirName)
+				held := forget(wfs, before, found)
+				tc.then(wfs, before, found)
+
+				for _, inode := range held {
+					if path, _ := wfs.inodeToPath.GetPath(inode); path != tc.path {
+						t.Errorf("inode %d leads to %q, want %q (looked up before the rename %d, after it %d)", inode, path, tc.path, before, found)
+					}
+				}
+				for _, path := range []util.FullPath{oldDirName, newDirName, movedOn} {
+					inode, taken := wfs.inodeToPath.GetInode(path)
+					if taken != (path == tc.path) {
+						t.Errorf("%s has an inode: %v, the directory is at %q", path, taken, tc.path)
+					}
+					if d := wfs.inodeToPath.dirStateOf(path); taken && (d == nil || d.path != path || d.sameAs != 0) {
+						t.Errorf("the state of inode %d, which has %s: %+v", inode, path, d)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A program can have the directory open by either inode, and the kernel keeps the
+// names and the listing it got there by the inode the program uses: a change in
+// the directory has it drop them for both.
+func TestChangeInADirectoryReachesTheKernelByBothInodes(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+
+	var listings, lookups []uint64
+	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	kernelEntryNotify = func(_ *fuse.Server, parent uint64, _ string) fuse.Status {
+		lookups = append(lookups, parent)
+		return fuse.OK
+	}
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, _, _ int64) fuse.Status {
+		listings = append(listings, inode)
+		return fuse.OK
+	}
+	wfs.fuseServer = &fuse.Server{}
+	wfs.invalidateKernelDirListing(newDirName)
+	wfs.invalidateKernelEntry(newDirName.Child("f"))
+	both := slices.Sorted(slices.Values([]uint64{before, found}))
+	for what, got := range map[string][]uint64{"listing": listings, "lookup": lookups} {
+		if slices.Sort(got); !slices.Equal(got, both) {
+			t.Errorf("the kernel drops the %s of inodes %v, the directory has %d and %d", what, got, before, found)
+		}
+	}
+}
+
+// The kernel drops the listing it keeps for a change made here only by the inode
+// the change is made through. A program in the directory by the other inode would
+// go on without a file made on the same machine, so nothing is kept for either.
+func TestListingOfADirectoryHeldByTwoInodesIsNotKept(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	check := func(when string, keeps bool, inodes ...uint64) {
+		t.Helper()
+		for _, inode := range inodes {
+			out := &fuse.OpenOut{}
+			if code := wfs.OpenDir(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode}}, out); code != fuse.OK {
+				t.Fatalf("%s: opendir = %v", when, code)
+			}
+			if kept := out.OpenFlags&fuse.FOPEN_CACHE_DIR != 0; kept != keeps {
+				t.Errorf("%s: the kernel keeps the listing of inode %d: %v, want %v", when, inode, kept, keeps)
+			}
+		}
+	}
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	check("before the event", true, before, found)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	check("both held", false, before, found)
+	wfs.Forget(found, 1)
+	check("one forgotten", true, before)
+}
+
+// A lookup can find another directory at the new name before the event arrives
+// that took the renamed one away from there. The inode of that name goes on with
+// it. The one from before the rename must not: a program that is in the renamed
+// directory would write into the other one.
+func TestInodeOfARenamedDirectoryDoesNotLeadToALaterOne(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	for _, tc := range []struct {
+		number uint64
+		path   util.FullPath
+	}{{dirNumber, newDirName}, {dirNumber + 10, ""}, {dirNumber, ""}} {
+		wfs.inodeToPath.Lookup(newDirName, 1, true, false, tc.number, true)
+		if path, _ := wfs.inodeToPath.GetPath(before); path != tc.path {
+			t.Errorf("after a lookup found directory %d, the earlier inode leads to %q, want %q", tc.number, path, tc.path)
+		}
+		if path, _ := wfs.inodeToPath.GetPath(found); path != newDirName {
+			t.Errorf("after a lookup found directory %d, the inode of the name leads to %q", tc.number, path)
+		}
+	}
+	wfs.Forget(found, 4)
+	if inode, taken := wfs.inodeToPath.GetInode(newDirName); taken {
+		t.Errorf("inode %d has the name of the forgotten directory", inode)
+	}
+}
+
+// A handle of an exported mount leads to the directory by the inode it had first,
+// long after the kernel forgot that one, so there it takes the new name over.
+func TestExportedDirectoryKeepsItsInode(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.RetainForgotten(16)
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	wfs.Forget(before, 1)
+	if path, retained := wfs.inodeToPath.GetForgottenPath(before); !retained || path != newDirName {
+		t.Errorf("the forgotten inode leads to %q, want %s", path, newDirName)
+	}
+}
+
+// Another client renames a directory over an empty one that this mount knows. The
+// kernel goes on with the inode of the empty one for as long as it trusts its
+// lookup, and what it asks of that inode has to send it back to the name.
+func TestDirectoryAnotherClientRenamedOverIsResolvedAgain(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("only Linux resolves a name again on ESTALE")
 	}
-	const stored = 42
-	oldPath, newPath := util.FullPath("/run/ckpt.tmp"), util.FullPath("/run/ckpt")
-
 	for _, tc := range []struct {
 		name string
 		call func(wfs *WFS, dir uint64) fuse.Status
@@ -70,25 +237,14 @@ func TestDirectoryFoundBeforeTheEventOfItsRenameIsResolvedAgain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
-			before := wfs.inodeToPath.Lookup(oldPath, 1, true, false, stored, true)
-			found := wfs.inodeToPath.Lookup(newPath, 1, true, false, stored, true)
-			if before == found {
-				t.Fatal("both names got one inode: the case is gone")
+			moved := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+			empty := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber+10, true)
+			peerRenamesDir(wfs, oldDirName, newDirName)
+			if path, _ := wfs.inodeToPath.GetPath(moved); path != newDirName {
+				t.Fatalf("the renamed directory is at %q, want %s", path, newDirName)
 			}
-
-			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{
-				Path:         oldPath,
-				RenamedTo:    newPath,
-				WasDirectory: true,
-				Inode:        stored,
-				TsNs:         time.Now().UnixNano(),
-			})
-			if path, code := wfs.inodeToPath.GetPath(before); code != fuse.OK || path != newPath {
-				t.Fatalf("the renamed directory is at %q (%v), want %s", path, code, newPath)
-			}
-
-			if code := tc.call(wfs, found); code != fuse.Status(syscall.ESTALE) {
-				t.Errorf("%s in the inode the lookup gave out = %v, want ESTALE", tc.name, code)
+			if code := tc.call(wfs, empty); code != fuse.Status(syscall.ESTALE) {
+				t.Errorf("%s in the replaced directory = %v, want ESTALE", tc.name, code)
 			}
 		})
 	}
@@ -97,45 +253,66 @@ func TestDirectoryFoundBeforeTheEventOfItsRenameIsResolvedAgain(t *testing.T) {
 // The kernel does not redo a mkdir, mknod, symlink or link when the lookup of the
 // new name in the directory ends with ESTALE, so the event has it drop the name
 // of the directory as well: the next one looks the directory up again.
-func TestRenameEventDropsTheKernelsLookupOfTheNewDirectoryName(t *testing.T) {
-	const stored = 42
-	oldPath, newPath := util.FullPath("/run/ckpt.tmp"), util.FullPath("/run/ckpt")
-	event := meta_cache.EntryInvalidation{
-		Path:         oldPath,
-		RenamedTo:    newPath,
-		WasDirectory: true,
-		Inode:        stored,
-	}
-
-	for _, foundBefore := range []bool{true, false} {
+func TestRenameEventDropsTheKernelsLookupOfTheReplacedDirectory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		atNewName uint64 // the number of the directory seen there before the event
+		dropped   bool
+	}{
+		"nothing seen there":      {0, false},
+		"the directory itself":    {dirNumber, false},
+		"an empty one it is over": {dirNumber + 10, true},
+	} {
 		wfs := newInvalidateTestWFS(t)
 		dropped := recordKernelDrops(t, wfs)
 		wfs.inodeToPath.Lookup("/run", 1, true, false, 7, true)
-		wfs.inodeToPath.Lookup(oldPath, 1, true, false, stored, true)
-		if foundBefore {
-			wfs.inodeToPath.Lookup(newPath, 1, true, false, stored, true)
+		wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+		if tc.atNewName != 0 {
+			wfs.inodeToPath.Lookup(newDirName, 1, true, false, tc.atNewName, true)
 		}
-		event.TsNs = time.Now().UnixNano()
-		wfs.onEntryInvalidation(event)
-		if got := slices.Contains(dropped(), "ckpt"); got != foundBefore {
-			t.Errorf("new name looked up before the event: %v; dropped in the kernel: %v", foundBefore, dropped())
+		peerRenamesDir(wfs, oldDirName, newDirName)
+		if got := dropped(); slices.Contains(got, "ckpt") != tc.dropped || !slices.Contains(got, "ckpt.tmp") {
+			t.Errorf("%s: dropped in the kernel: %v", name, got)
 		}
 	}
 }
 
 // A directory that is gone keeps its answer: a program still in it finds
-// nothing there.
+// nothing there. rm -rf passes over ENOENT, which it gets where another client
+// was faster, and not over ESTALE.
 func TestRemovedDirectoryHasNothingInIt(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
-	path := util.FullPath("/run/gone")
-	inode := wfs.inodeToPath.Lookup(path, 1, true, false, 42, true)
+	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
 	entry := flushConditionEntry(1)
-	wfs.inodeToPath.RemovePath(path, func(inode uint64) { wfs.rememberRemovedDir(inode, entry) })
+	wfs.inodeToPath.RemovePath(newDirName, func(inode uint64) { wfs.rememberRemovedDir(inode, entry) })
 
-	if code := wfs.Lookup(nil, &fuse.InHeader{NodeId: inode}, "f", &fuse.EntryOut{}); code != fuse.ENOENT {
-		t.Errorf("lookup in a removed directory = %v, want ENOENT", code)
+	for _, inode := range []uint64{before, found} {
+		if code := wfs.Lookup(nil, &fuse.InHeader{NodeId: inode}, "f", &fuse.EntryOut{}); code != fuse.ENOENT {
+			t.Errorf("lookup in a removed directory = %v, want ENOENT", code)
+		}
+		if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: inode}, Mode: 0o755}, "d", &fuse.EntryOut{}); code != fuse.ENOENT {
+			t.Errorf("mkdir in a removed directory = %v, want ENOENT", code)
+		}
+		if code := wfs.GetAttr(nil, &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: inode}}, &fuse.AttrOut{}); code != fuse.OK {
+			t.Errorf("stat of a removed directory a program is in = %v", code)
+		}
 	}
-	if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: inode}, Mode: 0o755}, "d", &fuse.EntryOut{}); code != fuse.ENOENT {
-		t.Errorf("mkdir in a removed directory = %v, want ENOENT", code)
+}
+
+// The same for one that another client removed: its inode keeps the name, and
+// what is asked for in it is looked for there.
+func TestDirectoryAnotherClientRemovedIsNotStale(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	inode := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{
+		Path: newDirName, Deleted: true, WasDirectory: true, Inode: dirNumber, TsNs: time.Now().UnixNano(),
+	})
+	if path, _ := wfs.inodeToPath.GetPath(inode); path != newDirName {
+		t.Errorf("the inode of the removed directory leads to %q, want %s", path, newDirName)
+	}
+	if code := wfs.OpenDir(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode}}, &fuse.OpenOut{}); code != fuse.OK {
+		t.Errorf("opendir of a directory another client removed = %v", code)
 	}
 }
