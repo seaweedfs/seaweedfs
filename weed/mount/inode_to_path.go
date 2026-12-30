@@ -1474,6 +1474,10 @@ func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.Fu
 	if d := i.dirStates[inode]; d != nil {
 		d.storedNs = max(d.storedNs, renamedNs)
 	}
+	// It can have been removed from the new name before it came to have that here.
+	if removed, _ := i.removedNames.Peek(targetPath); fileInode != 0 && removed.GetAttributes().GetInode() == fileInode {
+		i.directoryFound(targetPath, inode, fileInode)
+	}
 	// Not one that went along with a directory above it: that has left its name.
 	parent, _ := sourcePath.DirAndName()
 	if _, found := i.path2inode[util.FullPath(parent)]; found && inode != 0 {
@@ -1481,6 +1485,17 @@ func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.Fu
 		i.dirMoved++
 	}
 	return targetInode, true
+}
+
+// DirectoryNumber returns the number the directory inode is stored with, zero if
+// that is not known.
+func (i *InodeToPath) DirectoryNumber(inode uint64) uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	if d := i.dirStates[inode]; d != nil {
+		return d.fileInode
+	}
+	return 0
 }
 
 // IsDirectoryOf reports whether inode was found to be the directory stored with the
