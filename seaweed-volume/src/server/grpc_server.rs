@@ -19263,6 +19263,55 @@ mod tests {
         });
     }
 
+    /// The index on the other disk is not read in a place of the first one, or the
+    /// other disk takes these places as well when it hangs.
+    #[test]
+    fn test_ec_lookup_goes_on_as_a_request_of_the_other_disk() {
+        use crate::server::store_ec::{
+            delete_ec_shard_needle_distributed, read_ec_shard_needle_or_miss,
+        };
+        use crate::storage::disk_queue::{DiskQueue, is_refused};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for deletes in [false, true] {
+                let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let holder = tokio::task::spawn_blocking(move || held.recv());
+                let state = &service.state;
+                let request = async {
+                    match deletes {
+                        true => delete_ec_shard_needle_distributed(state, VolumeId(1), NeedleId(2))
+                            .await
+                            .unwrap_err(),
+                        false => read_ec_shard_needle_or_miss(state, VolumeId(1), NeedleId(2))
+                            .await
+                            .unwrap_err(),
+                    }
+                };
+                let mut request = std::pin::pin!(request);
+                assert!(futures::poll!(&mut request).is_pending());
+                {
+                    let mut store = state.store.write().unwrap();
+                    for shard_id in 0..3 {
+                        store.unmount_ec_shard(VolumeId(1), shard_id, 0).unwrap();
+                    }
+                    assert_eq!(store.find_all_ec_volumes(VolumeId(1)).len(), 1);
+                }
+                // What a read of this index finds is not a refusal.
+                std::fs::write(format!("{}/1.ecx", dirs[1]), b"").unwrap();
+                let _hangs = DiskQueue::of(&dirs[1]).refuse_for_test();
+                release.send(()).unwrap();
+                holder.await.unwrap().unwrap();
+                let e = request.await;
+                assert!(is_refused(&e), "{e}");
+            }
+        });
+    }
+
     /// The index of an EC volume can be rewritten once the volume is closed. A
     /// delete that still reads it then finds the volume gone, not the needle or a
     /// broken index.

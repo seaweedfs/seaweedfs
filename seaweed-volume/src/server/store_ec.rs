@@ -173,78 +173,88 @@ async fn read_from_ec_index<T: Send + 'static>(
     + Send
     + 'static,
 ) -> io::Result<T> {
-    let indexes: Vec<(EcIndex, i64)> = {
-        let store = state.store.read().unwrap();
-        let volumes = store.find_all_ec_volumes(vid).into_iter();
-        volumes.map(|v| (v.index(), v.encode_ts_ns)).collect()
-    };
-    let mut refused = None;
-    for (index, encode_ts_ns) in indexes {
-        if matches!(refused, Some((_, run)) if run != encode_ts_ns) {
-            continue; // its index is of another encode run
-        }
-        let (disk, read_here) = (index.disk(), read.clone());
-        let lookup = EcLookup {
-            index: index.clone(),
-            deleted: false,
+    'lookup: loop {
+        let indexes: Vec<(EcIndex, i64)> = {
+            let store = state.store.read().unwrap();
+            let volumes = store.find_all_ec_volumes(vid).into_iter();
+            volumes.map(|v| (v.index(), v.encode_ts_ns)).collect()
         };
-        let done = read_blocking(Some(disk), state, move |state| {
-            read_here(state, Some(lookup))
-        });
-        match done.await {
-            Err(e) if disk_queue::is_refused(&e) => {
-                if index.has_deleted(needle_id) {
-                    let deleted = true;
-                    let lookup = EcLookup { index, deleted };
-                    return read_blocking(None, state, |state| read(state, Some(lookup))).await;
-                }
-                refused = Some((e, encode_ts_ns));
+        let mut refused = None;
+        for (index, encode_ts_ns) in indexes {
+            if matches!(refused, Some((_, run)) if run != encode_ts_ns) {
+                continue; // its index is of another encode run
             }
+            let (disk, read_here) = (index.disk(), read.clone());
+            let lookup = EcLookup {
+                index: index.clone(),
+                deleted: false,
+            };
+            let mut done = read_blocking(Some(disk), state, move |state| {
+                read_here(state, Some(lookup))
+            })
+            .await;
+            if done.as_ref().is_err_and(disk_queue::is_refused) && index.has_deleted(needle_id) {
+                let (deleted, read_here) = (true, read.clone());
+                let lookup = EcLookup { index, deleted };
+                done = read_blocking(None, state, |state| read_here(state, Some(lookup))).await;
+            }
+            match done {
+                Err(e) if disk_queue::is_refused(&e) => refused = Some((e, encode_ts_ns)),
+                Err(e) if is_index_unmounted(&e) => continue 'lookup,
+                done => return done,
+            }
+        }
+        if let Some((e, _)) = refused {
+            return Err(e);
+        }
+        let read_here = read.clone();
+        match read_blocking(None, state, |state| read_here(state, None)).await {
+            Err(e) if is_index_unmounted(&e) => {}
             done => return done,
         }
     }
-    match refused {
-        Some((e, _)) => Err(e),
-        None => read_blocking(None, state, |state| read(state, None)).await,
-    }
+}
+
+/// The volume has another index than the lookup began with, maybe on another disk,
+/// so the lookup begins again there.
+#[derive(Debug, thiserror::Error)]
+#[error("the index of the ec volume was unmounted")]
+struct IndexUnmounted;
+
+fn is_index_unmounted(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<IndexUnmounted>())
 }
 
 /// Hands `then` the EC volume with what its index says of the needle, `None` when
 /// the volume is not mounted. The lookup reads without the store lock. `then` has
-/// that lock, so it must not read.
+/// that lock, so it must not read. Fails with `IndexUnmounted` when the volume is
+/// mounted, but not with the index of `lookup`.
 fn with_ec_index_entry<T>(
     state: &VolumeServerState,
     vid: VolumeId,
     needle_id: NeedleId,
-    mut lookup: Option<EcLookup>,
+    lookup: Option<EcLookup>,
     then: impl FnOnce(&EcVolume, Option<(Offset, Size)>) -> T,
 ) -> io::Result<Option<T>> {
-    loop {
-        let EcLookup { index, deleted } = match lookup.take() {
-            Some(lookup) => lookup,
-            None => {
-                let store = state.store.read().unwrap();
-                let Some(ecv) = store.find_ec_volume(vid) else {
-                    return Ok(None);
-                };
-                let index = ecv.index();
-                let deleted = false;
-                EcLookup { index, deleted }
-            }
-        };
+    let found = lookup.map(|EcLookup { index, deleted }| {
         let entry = if deleted {
             Ok(Some((Offset::default(), TOMBSTONE_FILE_SIZE)))
         } else {
             index.find(needle_id)
         };
-        let store = state.store.read().unwrap();
-        let volumes = store.find_all_ec_volumes(vid);
-        match volumes.iter().find(|ecv| ecv.has_index(&index)) {
-            Some(ecv) => return Ok(Some(then(ecv, entry?))),
-            None if volumes.is_empty() => return Ok(None),
-            None => {} // unmounted and mounted again since
-        }
+        (index, entry)
+    });
+    let store = state.store.read().unwrap();
+    let volumes = store.find_all_ec_volumes(vid);
+    if volumes.is_empty() {
+        return Ok(None);
     }
+    if let Some((index, entry)) = found
+        && let Some(ecv) = volumes.iter().find(|ecv| ecv.has_index(&index))
+    {
+        return Ok(Some(then(ecv, entry?)));
+    }
+    Err(io::Error::other(IndexUnmounted))
 }
 
 /// Snapshot extracted under the Store read lock so Phases B/C can run
@@ -503,32 +513,38 @@ async fn locate_for_delete<T: Send + 'static>(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     needle_id: NeedleId,
-    then: impl FnOnce(&EcVolume, &ec_locate::Interval) -> T + Send + 'static,
+    then: impl FnOnce(&EcVolume, &ec_locate::Interval) -> T + Clone + Send + 'static,
 ) -> io::Result<T> {
     let not_found = |what: String| io::Error::new(io::ErrorKind::NotFound, what);
-    let index = {
-        let store = state.store.read().unwrap();
-        store.find_ec_volume(vid).map(|ecv| ecv.index())
-    };
-    let lookup = index.map(|index| EcLookup {
-        deleted: index.has_deleted(needle_id),
-        index,
-    });
-    let waits_for = lookup.as_ref().filter(|lookup| !lookup.deleted);
-    let disk = waits_for.map(|lookup| lookup.index.disk());
-    read_blocking(disk, state, move |state| {
-        with_ec_index_entry(state, vid, needle_id, lookup, |ecv, entry| {
-            let (_, _, intervals) = ecv.locate_entry(entry).ok_or_else(|| {
-                not_found(format!("needle {} not in ec volume {}", needle_id, vid.0))
-            })?;
-            let first = intervals
-                .first()
-                .ok_or_else(|| not_found("no intervals for needle".to_string()))?;
-            Ok(then(ecv, first))
-        })?
-        .ok_or_else(|| not_found(format!("ec volume {} not mounted", vid.0)))?
-    })
-    .await
+    loop {
+        let index = {
+            let store = state.store.read().unwrap();
+            store.find_ec_volume(vid).map(|ecv| ecv.index())
+        };
+        let lookup = index.map(|index| EcLookup {
+            deleted: index.has_deleted(needle_id),
+            index,
+        });
+        let waits_for = lookup.as_ref().filter(|lookup| !lookup.deleted);
+        let disk = waits_for.map(|lookup| lookup.index.disk());
+        let then = then.clone();
+        let located = read_blocking(disk, state, move |state| {
+            with_ec_index_entry(state, vid, needle_id, lookup, |ecv, entry| {
+                let (_, _, intervals) = ecv.locate_entry(entry).ok_or_else(|| {
+                    not_found(format!("needle {} not in ec volume {}", needle_id, vid.0))
+                })?;
+                let first = intervals
+                    .first()
+                    .ok_or_else(|| not_found("no intervals for needle".to_string()))?;
+                Ok(then(ecv, first))
+            })?
+            .ok_or_else(|| not_found(format!("ec volume {} not mounted", vid.0)))?
+        });
+        match located.await {
+            Err(e) if is_index_unmounted(&e) => {}
+            located => return located,
+        }
+    }
 }
 
 /// `Store.doDeleteNeedleFromAtLeastOneRemoteEcShards` in Go: journal the
