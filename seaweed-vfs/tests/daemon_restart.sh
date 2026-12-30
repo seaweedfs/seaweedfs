@@ -60,10 +60,16 @@ daemon() {
     until_true "$swkd" "sw-kd ended" grep -q '^daemon: connected' "$STATUS"
 }
 
-elsewhere() { # method, name: another client deletes the file or makes a new one
+request() { # method, name
     python3 -I -c 'import sys, urllib.request as u
 u.urlopen(u.Request(sys.argv[2], data=b"new" if sys.argv[1] == "PUT" else None, method=sys.argv[1]))' \
-        "$1" "http://127.0.0.1:$FILER_PORT/$2" || die "$1 $2"
+        "$1" "http://127.0.0.1:$FILER_PORT/$2"
+}
+elsewhere() { # method, name: another client deletes the file or makes a new one
+    request "$@" || die "$1 $2"
+}
+refuses() { # name
+    ! request PUT "$1"
 }
 
 weed_shell() { # command
@@ -329,6 +335,24 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     until_true $$ "" grep -q new "$M/${t}saved-b"
     does ok close "${t}saved-b"
     check "a saved file shows both writes" "$(cat "$M/${t}saved-b")" "$(printf '%0100d' 0 | tr 0 b)new"
+
+    # A close that cannot save leaves that to who still has the file open, by any
+    # name and in any mount.
+    does ok open "${t}keep-a"
+    ln "$M/${t}keep-a" "$M/${t}keep-b"
+    does ok open "${t}keep-b"
+    does ok open "$M2/${t}keep-a"
+    does ok write "${t}keep-a" 100
+    weed_shell "fs.configure -locationPrefix=/${t}keep- -readOnly=true -apply"
+    until_true $$ "" refuses "${t}keep-c"
+    does EIO close "${t}keep-b"
+    does EIO close "$M2/${t}keep-a"
+    does EIO fsync "${t}keep-a"
+    weed_shell "fs.configure -locationPrefix=/${t}keep- -readOnly=false -apply"
+    until_true $$ "" request PUT "${t}keep-c"
+    does ok fsync "${t}keep-a"
+    does ok close "${t}keep-a"
+    content "${t}keep-a" 100
 
     # A flush that finds the file replaced drops what all have written.
     does ok open "${t}gone-a"

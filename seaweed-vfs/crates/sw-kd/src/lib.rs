@@ -40,8 +40,9 @@ use proto::{
     MAX_WRITE, MODE_NO_CAPS, MODE_STORED_INO, OP_CREATE, OP_FLUSH, OP_GETATTR, OP_GETXATTR,
     OP_INDEX, OP_LINK, OP_LISTXATTR, OP_LOCK, OP_LOOKUP, OP_MKDIR, OP_MKNOD, OP_READ, OP_READDIR,
     OP_READLINK, OP_RELEASE, OP_RENAME, OP_RESOLVE, OP_RMDIR, OP_SETATTR, OP_SETXATTR, OP_STATFS,
-    OP_SYMLINK, OP_UNLINK, OP_WRITE, PATH_MAX, RESOLVE_FILE, RING_BUF, RING_QD, SET_ATIME, SET_GID,
-    SET_MODE, SET_MTIME, SET_SIZE, SET_UID, URING_COMMIT_AND_FETCH, URING_FETCH, XATTR_REMOVE,
+    OP_SYMLINK, OP_UNLINK, OP_WRITE, PATH_MAX, RELEASE_KEEP, RESOLVE_FILE, RING_BUF, RING_QD,
+    SET_ATIME, SET_GID, SET_MODE, SET_MTIME, SET_SIZE, SET_UID, URING_COMMIT_AND_FETCH,
+    URING_FETCH, XATTR_REMOVE,
 };
 
 /// filer_pb::PosixLockOp values we use (TRY_LOCK=0, UNLOCK=1, KEEP_ALIVE=5).
@@ -1565,10 +1566,11 @@ async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply
     let mut reply = SwvfsReply::ok(req.tag);
     for file in st.buffered(path, req.expected_ino) {
         let flushed = flush_file(st, req.tag, path, file).await;
+        let keep = flushed.error != 0 && req.valid & RELEASE_KEEP != 0;
         if flushed.error != 0 {
             reply = flushed;
         }
-        if req.op == OP_RELEASE {
+        if req.op == OP_RELEASE && !keep {
             st.bufs.lock().unwrap().remove(&file);
         }
     }

@@ -229,6 +229,7 @@ struct swvfs_inode {
 	 * if it goes away, as of its count; told, if an fsync() or close() has
 	 * failed since the last of them. Under swvfs_lock. */
 	unsigned int writers;
+	unsigned int closing; /* those of them whose RELEASE is under way */
 	struct hlist_node writers_node;
 	bool unsaved;
 	bool told;
@@ -355,10 +356,12 @@ static void swvfs_track_reply(struct swvfs_request *r)
 	if (!r->si)
 		return;
 	ino = r->si->vfs_inode.i_ino;
-	/* A release drops the daemon's buffer even if it could not save it, and a
-	 * flush drops one whose file was replaced. */
+	/* A release drops the daemon's buffer even if it could not save it, unless
+	 * told to keep it, and a flush drops one whose file was replaced. */
 	if (r->req.op == SWVFS_OP_RELEASE && r->reply.error) {
-		swvfs_note_lost(ino, r->si);
+		if (!(r->req.valid & SWVFS_RELEASE_KEEP) ||
+		    r->reply.nentries != SWVFS_UNSAVED)
+			swvfs_note_lost(ino, r->si);
 	} else if (r->req.op == SWVFS_OP_FLUSH) {
 		if (r->reply.error == -ESTALE)
 			swvfs_note_lost(ino, NULL);
@@ -2600,7 +2603,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return written > 0 ? generic_write_sync(iocb, written) : err;
 }
 
-static int swvfs_buffer_op(struct file *file, u32 op)
+static int swvfs_buffer_op(struct file *file, u32 op, u32 valid)
 {
 	struct inode *inode = file_inode(file);
 	struct swvfs_request *r;
@@ -2613,6 +2616,7 @@ static int swvfs_buffer_op(struct file *file, u32 op)
 		return PTR_ERR(r);
 	r->si = SWVFS_I(inode);
 	r->told = true;
+	r->req.valid = valid;
 	r->req.expected_ino = inode->i_ino;
 	err = swvfs_send(r);
 	swvfs_free_req(r);
@@ -2628,7 +2632,7 @@ static int seaweedvfs_flush(struct file *file, fl_owner_t id)
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
-	err = swvfs_buffer_op(file, SWVFS_OP_FLUSH);
+	err = swvfs_buffer_op(file, SWVFS_OP_FLUSH, 0);
 	lost = errseq_check_and_advance(&file->f_mapping->wb_err, &since);
 	return err ? err : lost;
 }
@@ -2636,7 +2640,7 @@ static int seaweedvfs_flush(struct file *file, fl_owner_t id)
 static int seaweedvfs_fsync(struct file *file, loff_t start, loff_t end,
 			    int datasync)
 {
-	int err = swvfs_buffer_op(file, SWVFS_OP_FLUSH);
+	int err = swvfs_buffer_op(file, SWVFS_OP_FLUSH, 0);
 
 	return err ? err : file_check_and_advance_wb_err(file);
 }
@@ -2666,13 +2670,25 @@ static int seaweedvfs_open_file(struct inode *inode, struct file *file)
 
 static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 {
-	struct swvfs_inode *si = SWVFS_I(inode);
+	struct swvfs_inode *si = SWVFS_I(inode), *other;
+	u32 valid = 0;
 	int err;
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
-	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE); /* close() ignores it */
 	mutex_lock(&swvfs_lock);
+	si->closing++;
+	hash_for_each_possible(swvfs_writers, other, writers_node,
+			       (u64)inode->i_ino) {
+		if (other->vfs_inode.i_ino == inode->i_ino &&
+		    other->writers > other->closing)
+			valid = SWVFS_RELEASE_KEEP;
+	}
+	mutex_unlock(&swvfs_lock);
+	/* close() ignores the error */
+	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE, valid);
+	mutex_lock(&swvfs_lock);
+	si->closing--;
 	if (err == -ETIMEDOUT) /* no reply, which would have done this */
 		swvfs_note_lost(inode->i_ino, si);
 	if (!--si->writers) {
@@ -3131,6 +3147,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	si->stored = false;
 	si->indexed = 0;
 	si->writers = 0;
+	si->closing = 0;
 	si->unsaved = false;
 	si->told = false;
 	si->save_count = 0;
