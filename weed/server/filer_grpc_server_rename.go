@@ -604,7 +604,10 @@ func (fs *FilerServer) writtenAnyway(ctx context.Context, entry *filer.Entry, ol
 // other. A delete that failed can have taken effect, and another client have
 // written to the name since: that stays.
 func (fs *FilerServer) dropCutOffName(ctx context.Context, event metadataEvent) bool {
-	ctx = filer.WithSuppressedMetadataEvents(context.WithValue(ctx, "OP", "MV"))
+	ctx = filer.WithSuppressedMetadataEvents(ctx)
+	if !event.dropsLink {
+		ctx = context.WithValue(ctx, "OP", "MV")
+	}
 	if event.deleteOldRemote { // only once a rename has succeeded
 		ctx = filer.WithKeepRemoteObject(ctx)
 	}
@@ -622,6 +625,10 @@ func (fs *FilerServer) dropCutOffName(ctx context.Context, event metadataEvent) 
 		}
 		if n == renameAttempts {
 			glog.ErrorfCtx(ctx, "%s was renamed to %s and is still there: %v", old.FullPath, event.newEntry.FullPath, err)
+			if event.dropsLink {
+				event.newEntry.HardLinkCounter++ // counted still
+				return false
+			}
 			if err = fs.filer.CountLinkName(ctx, old); err != nil {
 				glog.ErrorfCtx(ctx, "hard link %x counts %s and %s as one name: %v", old.HardLinkId, old.FullPath, event.newEntry.FullPath, err)
 			}
@@ -878,6 +885,8 @@ type metadataEvent struct {
 	dropOldName, keepOldRemote bool
 	// The old name is not deleted yet.
 	oldStays bool
+	// The old name is counted off its file as it is deleted.
+	dropsLink bool
 	// The old entry is a file the rename replaces. Its event is marked once the
 	// rename has succeeded: the event that brings the new file follows only then.
 	replaced bool
@@ -1147,11 +1156,13 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	// else keeps delete-then-create: any other store, among them those with
 	// transactions, which hide the gap and fail cleanly if the target went
 	// meanwhile; a target in a path-specific store; directories; and entries
-	// with a remote object. So does another name of the same file, which is one
-	// name less afterwards.
+	// with a remote object.
 	inPlace := existingTarget != nil && !entry.IsDirectory() && !existingTarget.IsDirectory() &&
-		(len(entry.HardLinkId) == 0 || !bytes.Equal(entry.HardLinkId, existingTarget.HardLinkId)) &&
 		entry.Remote == nil && existingTarget.Remote == nil && fs.filer.OverwritesAtOnce(newPath)
+
+	// Written over another name of the same file, the file still counts both
+	// names: the old one is counted off as it is deleted.
+	dropsLink := inPlace && len(entry.HardLinkId) > 0 && bytes.Equal(entry.HardLinkId, existingTarget.HardLinkId)
 
 	// Each event is queued once the store has the change: a move that fails on
 	// the way leaves those of what it has done (endFailedRename).
@@ -1287,12 +1298,16 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		targetGone()
 	}
+	if dropsLink && newEntry.HardLinkCounter > 1 {
+		newEntry.HardLinkCounter-- // what is announced
+	}
 	*metadataEvents = append(*metadataEvents, metadataEvent{
 		oldEntry:        sourceEntry,
 		newEntry:        newEntry,
 		deleteOldRemote: copiedRemote != nil || deferredCopy,
 		checkParents:    !skipTargetLookup && fs.filer.TransactionCovers(ctx, newPath),
 		oldStays:        true,
+		dropsLink:       dropsLink,
 	})
 	selfEvent = len(*metadataEvents) - 1
 	if writeErr != nil {
@@ -1368,7 +1383,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if fs.dropsOldNameLate(ctx, oldPath) {
 		(*metadataEvents)[selfEvent].dropOldName, (*metadataEvents)[selfEvent].keepOldRemote = true, keepOldRemote
 	} else {
-		ctx = context.WithValue(ctx, "OP", "MV")
+		if !dropsLink {
+			ctx = context.WithValue(ctx, "OP", "MV")
+		}
 		deleteCtx := filer.WithSuppressedMetadataEvents(ctx)
 		if keepOldRemote {
 			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)

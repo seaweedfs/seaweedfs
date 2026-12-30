@@ -2,15 +2,18 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/notification"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -19,6 +22,8 @@ import (
 // newLinkingFiler is one filer that has its store to itself.
 func newLinkingFiler(t *testing.T, store filer.FilerStore) *linkingFilers {
 	h := newLinkingFilers(t, store)
+	h.fsA.filer.Store = filer.NewFilerStoreWrapper(store) // the gate hides OverwritesAtOnce
+	filer.CountLinksForTesting(h.fsA.filer)
 	setRing(h.fsA, 0, []pb.ServerAddress{h.addrA})
 	return h
 }
@@ -69,6 +74,13 @@ func TestRenameOverAnotherNameOfTheFile(t *testing.T) {
 				if err := r.rename(from, "z"); err != nil {
 					t.Fatal(err)
 				}
+				if _, err := r.lookup(h.addrA, from); err == nil {
+					t.Fatalf("%s renamed to z is still there", from)
+				}
+				events := notification.Queue.(*captureQueue).snapshot()
+				if last := events[len(events)-1].notification.GetNewEntry(); last.GetName() != "z" || last.GetHardLinkCounter() != int32(2-i) {
+					t.Fatalf("%s renamed to z: the last event has %v, want z with %d links", from, last, 2-i)
+				}
 				if count, want := r.recordedCount(), int32(2-i); count != want {
 					t.Fatalf("%s renamed to z: the record counts %d, want %d", from, count, want)
 				}
@@ -88,10 +100,17 @@ func TestRenameOverAnotherNameOfTheFile(t *testing.T) {
 
 // Links, unlinks, renames and writes of the same few names, all at once.
 func TestLinkCountAfterChangesAtOnce(t *testing.T) {
+	for _, atOnce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("overwrites at once %v", atOnce), func(t *testing.T) { checkLinkCountAfterChangesAtOnce(t, atOnce) })
+	}
+}
+
+func checkLinkCountAfterChangesAtOnce(t *testing.T, atOnce bool) {
 	store := newMapStore(t).(*renameTestStore)
+	store.overwritesAtOnce = atOnce
 	h := newLinkingFiler(t, store)
 	names := []string{"a", "b", "c", "d", "e", "f"}
-	for range 100 {
+	for range 60 {
 		r := h.newFile(77)
 		var wg sync.WaitGroup
 		for range 6 {
@@ -140,5 +159,41 @@ func TestLinkCountAfterChangesAtOnce(t *testing.T) {
 				t.Fatalf("%s: a record outlived the names", r.dir)
 			}
 		}
+	}
+}
+
+// fullStore overwrites at once, and takes no entry while full.
+type fullStore struct {
+	*renameTestStore
+	full atomic.Bool
+}
+
+func (s *fullStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if s.full.Load() {
+		return errors.New("full")
+	}
+	return s.renameTestStore.InsertEntry(ctx, entry)
+}
+
+// The store has the file under the new name already, but refuses the write of
+// it. However the rename ends, the names left are those counted.
+func TestRefusedRenameOverAnotherNameKeepsTheCount(t *testing.T) {
+	store := &fullStore{renameTestStore: newMapStore(t).(*renameTestStore)}
+	store.overwritesAtOnce = true
+	h := newLinkingFiler(t, store)
+	r := h.newRound()
+	store.full.Store(true)
+	if err := r.rename("x", "y"); err == nil {
+		t.Fatal("the store took the name")
+	}
+	if _, err := r.lookup(h.addrA, "y"); err != nil {
+		t.Errorf("y: %v", err)
+	}
+	names := int32(1)
+	if _, err := r.lookup(h.addrA, "x"); err == nil {
+		names++
+	}
+	if count := r.recordedCount(); count != names {
+		t.Errorf("the file has %d names, its record counts %d", names, count)
 	}
 }
