@@ -138,7 +138,7 @@ func TestGrowthWithAStalledDisk(t *testing.T) {
 	}
 	check("no stalled disk", false, false, false, true, true)
 	topo.SetStalledDisks(two, diskTags(true, false))
-	check("one stalled disk", false, false, true, true, true)
+	check("one stalled disk", false, false, false, true, true)
 	vl.SetVolumeCrowded(2)
 	vl.SetVolumeCrowded(3)
 	check("the other volumes are crowded", true, false, true, true, true)
@@ -149,6 +149,9 @@ func TestGrowthWithAStalledDisk(t *testing.T) {
 	check("the only disk of the second server is stalled", true, true, true, true, false)
 	topo.SetStalledDisks(two, diskTags(true, true))
 	check("all disks are stalled", true, true, true, false, false)
+	if vl.usedUpBy(1, option, time.Hour) {
+		t.Error("the next write to a stalled disk looked again at whether growth can run")
+	}
 }
 
 // The free slots of a stalled disk are no room, and neither is another disk

@@ -1029,19 +1029,16 @@ func (vl *VolumeLayout) ShouldGrowVolumes() bool {
 
 // usedUpBy reports whether a write just placed on vid left the option's
 // location with no writable volume that is not crowded. One on a stalled disk
-// counts as crowded, and is picked only when nothing else is left. Writes keep
-// landing on crowded volumes while growth is refused or nobody claims it, so a
-// location is looked at once every interval at most.
+// counts as crowded. Writes keep landing on crowded volumes while growth is
+// refused or nobody claims it, so a location is looked at once every interval at
+// most.
 func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, interval time.Duration) bool {
 	vl.accessLock.RLock()
 	_, crowded := vl.crowded[vid]
 	_, writable := vl.writableMembers[vid]
 	stalled := vl.onStalledDisk(vid)
 	vl.accessLock.RUnlock()
-	if stalled {
-		return true
-	}
-	if writable && !crowded {
+	if writable && !crowded && !stalled {
 		return false
 	}
 	location := growthLocation{option.DataCenter, option.Rack, option.DataNode}
