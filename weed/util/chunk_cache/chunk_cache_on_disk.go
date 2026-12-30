@@ -3,9 +3,11 @@ package chunk_cache
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	leveldb_storage "github.com/syndtr/goleveldb/leveldb/storage"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -117,6 +119,15 @@ func (v *ChunkCacheVolume) isOpen() bool {
 
 func (v *ChunkCacheVolume) doReset() error {
 	v.Shutdown()
+	// Another cache may have opened the file since v closed it. The lock on
+	// the map keeps it out until the file is empty.
+	ldb := v.fileName + ".ldb"
+	lock, err := leveldb_storage.OpenFile(ldb, true)
+	if err == nil {
+		defer lock.Close()
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("lock %s: %w", ldb, err)
+	}
 	fn := v.fileName + ".dat"
 	if err := os.Truncate(fn, 0); err != nil && !os.IsNotExist(err) {
 		// Its chunks would stay on the disk with no map to find them.
@@ -125,18 +136,25 @@ func (v *ChunkCacheVolume) doReset() error {
 	// From here on the file holds no chunks and no disk space, even if it
 	// cannot be opened again.
 	v.fileSize, v.reserved = 0, 0
+	// Chunks left in the index would be looked up in what is written next.
 	fn = v.fileName + ".idx"
-	err := os.Truncate(fn, 0)
-	if err != nil {
-		glog.Errorf("ChunkCacheVolume.doReset: truncate %q failed: %s", fn, err)
+	if err := os.Truncate(fn, 0); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("truncate %s: %w", fn, err)
 	}
-	fn = v.fileName + ".ldb"
-	err = os.RemoveAll(fn)
-	if err != nil {
-		glog.Errorf("ChunkCacheVolume.doReset: remove %q failed: %s", fn, err)
-	} else {
-		glog.V(4).Infof("cache removed %s", fn)
+	entries, err := os.ReadDir(ldb)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", ldb, err)
 	}
+	for _, entry := range entries {
+		// Without its LOCK file another cache could lock a new one.
+		if entry.Name() == "LOCK" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(ldb, entry.Name())); err != nil {
+			return fmt.Errorf("empty %s: %w", ldb, err)
+		}
+	}
+	glog.V(4).Infof("cache emptied %s", ldb)
 	return nil
 }
 
