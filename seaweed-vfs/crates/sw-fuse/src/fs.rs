@@ -246,6 +246,18 @@ impl StreamWrite {
         trim_chunks(&mut self.base, new_size);
         trim_chunks(&mut self.uploaded, new_size);
     }
+
+    /// The filer's entry got `new_size`: it was `read`, and is `stored` now. A
+    /// save without an answer that `read` shows to be stored is settled with it.
+    fn resized(&mut self, new_size: u64, read: &filer_pb::Entry, stored: &filer_pb::Entry) {
+        let settled = SentSave::settle(&mut self.sent, &mut self.uploaded, read);
+        self.truncate(new_size);
+        self.saved_size = new_size;
+        if settled {
+            self.base = stored.chunks.clone();
+            self.inline.clear();
+        }
+    }
 }
 
 /// Drop chunks at/after `size` and trim a straddling chunk to end at `size`,
@@ -1681,11 +1693,15 @@ impl Filesystem for SeaweedFs {
         };
         let (dir, name) = split_path(&path);
         let mut client = self.client.clone();
+        let mut read = filer_pb::Entry::default();
         let changed = self
             .rt
             .block_on(client.change_entry(dir, name, self.signature, |entry| {
                 if self.lost_name(ino, &path, entry) {
                     return Err(());
+                }
+                if size.is_some() {
+                    read = entry.clone();
                 }
                 apply_setattr(entry, req.uid(), mode, uid, gid, size, atime, mtime, ctime);
                 Ok(())
@@ -1701,9 +1717,7 @@ impl Filesystem for SeaweedFs {
                 for h in self.file_handles.lock().unwrap().values_mut() {
                     if child_path(&h.dir, &h.entry.name) == path {
                         if let (Some(w), Some(ns)) = (h.write.as_mut(), size) {
-                            w.truncate(ns);
-                            w.saved_size = ns;
-                            w.sent.clear();
+                            w.resized(ns, &read, &entry);
                             h.dirty = true;
                         }
                         if let (Some(w), Some(_)) = (h.write.as_mut(), mtime) {
@@ -2978,6 +2992,64 @@ mod tests {
         let stored = filer.entry().unwrap();
         assert_eq!(stored.chunks.len(), 32);
         assert_eq!(chunks(&stored).last(), Some(&("3,c", 1)));
+    }
+
+    /// Handle 1 has sent its uploads in a save whose answer was lost, and then a
+    /// setattr reads the entry as `read` and sets `size`.
+    fn resize_after_a_lost_answer(
+        fs: &SeaweedFs,
+        read: &filer_pb::Entry,
+        size: u64,
+    ) -> filer_pb::Entry {
+        let mut stored = read.clone();
+        truncate_entry(&mut stored, size);
+        let mut handles = fs.file_handles.lock().unwrap();
+        let h = handles.get_mut(&1).unwrap();
+        let w = h.write.as_mut().unwrap();
+        SentSave::note(&mut w.sent, w.uploaded.len(), w.stager.size());
+        w.resized(size, read, &stored);
+        h.entry = stored.clone();
+        stored
+    }
+
+    #[test]
+    fn a_write_after_a_resize_is_sent_again_when_its_save_failed() {
+        let first = file("f", 9, &["3,c"]);
+        let mut updates = 0;
+        let (filer, mut fs) =
+            mount_with_unsaved(first.clone(), vec![overwrite("3,c", 7)], move |stored| {
+                updates += 1;
+                if updates <= 30 {
+                    stored.as_mut().unwrap().attributes.as_mut().unwrap().gid += 1;
+                }
+            });
+        resize_after_a_lost_answer(&fs, &first, 10);
+        {
+            let mut handles = fs.file_handles.lock().unwrap();
+            let w = handles.get_mut(&1).unwrap().write.as_mut().unwrap();
+            assert_eq!(w.read_view().chunks, first.chunks);
+            w.uploaded.push(overwrite("3,d", 8));
+        }
+        assert!(fs.flush_handle(1).is_err());
+        fs.flush_handle(1).unwrap();
+        assert_eq!(chunks(&filer.entry().unwrap()), [("3,c", 10), ("3,d", 1)]);
+    }
+
+    #[test]
+    fn a_resize_does_not_bring_back_what_another_client_removed() {
+        // The save had "3,c" and "3,d", and another client cut "3,d" off.
+        let cut = file("f", 9, &["3,c"]);
+        let mut removed = overwrite("3,d", 8);
+        removed.offset = 10;
+        let uploaded = vec![overwrite("3,c", 7), removed];
+        let mut grown = cut.clone();
+        truncate_entry(&mut grown, 40);
+        let (filer, mut fs) = mount_with_unsaved(grown, uploaded, |_| {});
+        resize_after_a_lost_answer(&fs, &cut, 40);
+        fs.flush_handle(1).unwrap();
+        let stored = filer.entry().unwrap();
+        assert_eq!(chunks(&stored), [("3,c", 10)]);
+        assert_eq!(stored.attributes.unwrap().file_size, 40);
     }
 
     fn entry(name: &str, size: u64) -> filer_pb::Entry {

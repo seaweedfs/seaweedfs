@@ -51,6 +51,30 @@ impl SentSave {
             sent.push(Self { uploads, size });
         }
     }
+
+    /// The last save in `sent` that `entry` shows to be stored. What it sent
+    /// and `entry` does not have was removed since, so it is not new.
+    fn stored(sent: &[Self], uploaded: &[FileChunk], entry: &Entry) -> Option<Self> {
+        let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
+        let (mut start, mut stored) = (0, None);
+        for save in sent {
+            let mut own = uploaded[start..save.uploads].iter();
+            if own.any(|c| file_id_string(c).is_some_and(|f| named.contains(&f))) {
+                stored = Some(*save);
+            }
+            start = save.uploads;
+        }
+        stored
+    }
+
+    /// Forget the saves in `sent`, and the uploads of those that `entry` shows to
+    /// be stored. Returns whether there were any.
+    pub fn settle(sent: &mut Vec<Self>, uploaded: &mut Vec<FileChunk>, entry: &Entry) -> bool {
+        let stored = Self::stored(sent, uploaded, entry);
+        sent.clear();
+        uploaded.drain(..stored.map_or(0, |s| s.uploads));
+        stored.is_some()
+    }
 }
 
 /// What a write session has not saved yet.
@@ -78,7 +102,7 @@ impl UnsavedWrites<'_> {
     /// get shorter. The chunk list also names the uploads that newer ones
     /// cover, for the filer to delete; [`compact_shadowed`] drops them.
     pub fn apply(&self, entry: &mut Entry) -> std::result::Result<(), InlineChanged> {
-        let stored = self.stored(entry);
+        let stored = SentSave::stored(self.sent, self.uploaded, entry);
         let (known_uploads, known_size) =
             stored.map_or((0, self.saved_size), |s| (s.uploads, s.size));
         let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
@@ -105,21 +129,6 @@ impl UnsavedWrites<'_> {
         let covered = unpublished_covered(&new, &before, &entry.chunks);
         entry.chunks.extend(covered);
         Ok(())
-    }
-
-    /// The last save without an answer that `entry` shows to be stored. What it
-    /// sent and `entry` does not have was removed since, so it is not new.
-    pub fn stored(&self, entry: &Entry) -> Option<SentSave> {
-        let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
-        let (mut start, mut stored) = (0, None);
-        for save in self.sent {
-            let mut own = self.uploaded[start..save.uploads].iter();
-            if own.any(|c| file_id_string(c).is_some_and(|f| named.contains(&f))) {
-                stored = Some(*save);
-            }
-            start = save.uploads;
-        }
-        stored
     }
 }
 
