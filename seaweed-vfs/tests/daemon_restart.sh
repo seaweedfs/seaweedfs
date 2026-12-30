@@ -393,7 +393,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
     # So does a directory copied within the bucket.
     mkdir "$b/dir-a"
-    for f in f g h; do printf 'old' >"$b/dir-a/$f"; done
+    for f in f g h p; do printf 'old' >"$b/dir-a/$f"; done
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
@@ -427,6 +427,20 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     does ok close "$c/h"
     check "a renamed file and its copy have their writes" \
         "$(saved "$a/was") $(saved "buckets/${t}orig/dir-b/h")" "hhhhhhh hld"
+    # A link made here and replaced elsewhere by the copy: other links are still found.
+    does ok open "$a/p"
+    does ok write "$a/p" 5
+    does ok fsync "$a/p"
+    does ok has "$a/p" 5
+    ln "$M/$a/p" "$M/$a/pp" || die "ln pp"
+    rm "$M2/$a/pp" || die "rm pp"
+    ln "$c/p" "$M2/$a/pp" || die "ln the copy to pp"
+    ln "$M2/$a/p" "$M2/$a/ppp" || die "ln ppp"
+    does ok open "$a/ppp"
+    does ok write "$a/ppp" 7
+    does ok has "$a/p" 7
+    does ok close "$a/ppp"
+    does ok close "$a/p"
     # A release that finds its file replaced tells the others that have it open,
     # also if there are unsaved changes in the copy.
     does ok open "buckets/${t}orig/f"

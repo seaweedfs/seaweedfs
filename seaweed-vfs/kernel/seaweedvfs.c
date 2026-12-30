@@ -1899,8 +1899,11 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 			}
 			dput(alias);
 		}
-		if (!other)
+		if (!other) {
+			if (!SWVFS_I(inode)->link_id)
+				SWVFS_I(inode)->link_id = swvfs_link_id(a);
 			return inode;
+		}
 		iput(inode);
 		if (other < 0)
 			return ERR_PTR(other);
@@ -2412,9 +2415,9 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	return err;
 }
 
-/* The name `dentry` of a file is about to go. If the file stays in use, get its
- * current link count, as another client may have linked it: with a count of 0, a
- * lookup of the other name would not find this inode. */
+/* The name `dentry` of a file is new or about to go. If the file stays in use, get
+ * its current link count and id, by which a lookup of another name finds this inode:
+ * another client may have linked it. */
 static void swvfs_refresh_links(struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
@@ -2782,6 +2785,7 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 		ihold(inode);
 		d_instantiate(new_dentry, inode);
 		swvfs_stamp_dentry(new_dentry, gen);
+		swvfs_refresh_links(new_dentry);
 	}
 	swvfs_free_req(r);
 	return err;
