@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // SetLinkLock has this filer take lock, which the filers on one store share,
@@ -51,6 +53,20 @@ func CheckLinkHeld(ctx context.Context, hardLinkId HardLinkId) error {
 	return nil
 }
 
+// FirstLinkLock is what HoldLink takes for the file at p that has no hard link:
+// its first one, and a rename that moves or replaces the file, keep each other
+// out. A rename would store the file without the link, next to a name that has it.
+func FirstLinkLock(p util.FullPath) HardLinkId {
+	return HardLinkId("file " + string(p))
+}
+
+// FirstLinksLock is FirstLinkLock for all files in dir, for a rename of the
+// directory. A first link takes both, and this one before the other. Either is
+// taken before the lock of a hard-linked file.
+func FirstLinksLock(dir util.FullPath) HardLinkId {
+	return HardLinkId("dir " + string(dir))
+}
+
 // secondLinkWait bounds the wait for a file while another is held: whoever
 // holds the one may wait for the other.
 const secondLinkWait = 10 * time.Second
@@ -72,7 +88,7 @@ func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkI
 	refusing, _ := fsw.defaultStore.(ConflictRefusingStore)
 	if fsw.linkLock != nil && !fsw.inIsolatedTransaction(ctx) && (refusing == nil || !refusing.RefusesConflictingCommits()) {
 		lockCtx := ctx
-		if len(others) > 0 {
+		if slices.ContainsFunc(others, func(link heldLink) bool { return IsHardLinkId([]byte(link.id)) }) {
 			var cancel context.CancelFunc
 			lockCtx, cancel = context.WithTimeout(ctx, secondLinkWait)
 			defer cancel()

@@ -130,17 +130,50 @@ func (fs *FilerServer) lockLinkOnRing(ctx context.Context, hardLinkId filer.Hard
 
 // lockLinksAt is lockLinkWrite for a file a write brings, if any, and those that
 // have the paths it changes. Without a lock that filers share, those are locked
-// as they are changed. The caller holds the path locks.
+// as they are changed. A file at paths that has no hard link is kept from
+// getting its first one meanwhile, or from being renamed when the write brings
+// that link. The caller holds the path locks.
 func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLinkId []byte, paths ...util.FullPath) (held context.Context, unlock func(), err error) {
-	ids := [][]byte{hardLinkId}
-	if fs.ringPeerSharesStore() && !fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
-		for _, p := range paths {
-			if entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p); findErr == nil {
-				ids = append(ids, entry.HardLinkId)
+	if !fs.ringPeerSharesStore() || fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
+		return fs.lockLinkWrite(ctx, intention, hardLinkId)
+	}
+	linkIds, firstLinks := fs.linksAt(ctx, hardLinkId, paths)
+	held, unlockFirst, err := fs.lockLinkWrite(ctx, intention, firstLinks...)
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	if len(firstLinks) > 0 {
+		linkIds, _ = fs.linksAt(held, hardLinkId, paths)
+	}
+	held, unlockLinks, err := fs.lockLinkWrite(held, intention, append(linkIds, hardLinkId)...)
+	if err != nil {
+		unlockFirst()
+		return ctx, func() {}, err
+	}
+	return held, func() { unlockLinks(); unlockFirst() }, nil
+}
+
+// linksAt returns the links of the files at paths, and the locks for those that
+// have none. hardLinkId is the link a write brings; a rename, from the first
+// path to the second, brings none.
+func (fs *FilerServer) linksAt(ctx context.Context, hardLinkId []byte, paths []util.FullPath) (linkIds, firstLinks [][]byte) {
+	for i, p := range paths {
+		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
+		switch {
+		case err != nil:
+		case len(entry.HardLinkId) > 0:
+			linkIds = append(linkIds, entry.HardLinkId)
+		case !entry.IsDirectory():
+			firstLinks = append(firstLinks, filer.FirstLinkLock(p))
+			if len(hardLinkId) > 0 {
+				dir, _ := p.DirAndName()
+				firstLinks = append(firstLinks, filer.FirstLinksLock(util.FullPath(dir)))
 			}
+		case i == 0 && len(hardLinkId) == 0:
+			firstLinks = append(firstLinks, filer.FirstLinksLock(p))
 		}
 	}
-	return fs.lockLinkWrite(ctx, intention, ids...)
+	return linkIds, firstLinks
 }
 
 // lockWrittenLink is lockLinksAt for the write of one name. Only a linked file
@@ -1021,6 +1054,12 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 	newDirPath := newParent.Child(newName)
 
 	glog.V(1).Infof("moving folder %s => %s", currentDirPath, newDirPath)
+
+	ctx, release, err := fs.filer.HoldLink(ctx, filer.FirstLinksLock(currentDirPath))
+	if err != nil {
+		return fmt.Errorf("lock the files in %s: %w", currentDirPath, err)
+	}
+	defer release()
 
 	lastFileName := ""
 	includeLastFile := false
