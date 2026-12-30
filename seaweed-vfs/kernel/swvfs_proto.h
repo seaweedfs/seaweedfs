@@ -227,7 +227,12 @@ struct swvfs_statfs {
  * loses if it goes away. eof and datalen are the halves of a count that grows
  * with each such answer, as replies can overtake each other. 0 is a daemon that
  * does not say. A tag-0 push with SWVFS_SAVED tells the same before the daemon
- * exits; an older module takes it for an invalidation. */
+ * exits; an older module takes it for an invalidation.
+ *
+ * The module relies on the daemon for this: replies for one path come in the
+ * order of the requests, so a failed RELEASE comes after the writes that it
+ * drops. And only a file open for writing has unsaved changes: a RELEASE saves
+ * or drops them, and without a write buffer a truncate is saved at once. */
 #define SWVFS_SAVED 1
 #define SWVFS_UNSAVED 2
 struct swvfs_reply {
