@@ -1039,7 +1039,10 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		return fmt.Errorf("volume size limit %d exceeded! current size is %d", MaxPossibleVolumeSize, v.nm.ContentSize())
 	}
 
-	nv, ok := v.nm.Get(needleId)
+	nv, ok, err := v.lookup(needleId)
+	if err != nil {
+		return err
+	}
 	if ok && nv.Size == size {
 		oldNeedle := new(needle.Needle)
 		err := oldNeedle.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version())

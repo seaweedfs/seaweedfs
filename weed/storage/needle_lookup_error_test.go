@@ -72,6 +72,16 @@ func TestLookupInAnIndexThatCannotBeRead(t *testing.T) {
 				other.Cookie = stored.Cookie + 1
 				_, _, _, err = v.writeNeedle2(other, true, false, false)
 				require.Error(t, err, "a write with another cookie")
+
+				datSize, _, err := v.DataBackend.GetStat()
+				require.NoError(t, err)
+				blob := make([]byte, needle.GetActualSize(stored.Size, v.Version()))
+				_, err = v.DataBackend.ReadAt(blob, int64(super_block.SuperBlockSize))
+				require.NoError(t, err)
+				require.Error(t, v.WriteNeedleBlob(1, blob, stored.Size), "a record of another replica")
+				after, _, err := v.DataBackend.GetStat()
+				require.NoError(t, err)
+				require.Equal(t, datSize, after, "nothing is appended")
 			}
 		})
 	}
