@@ -533,10 +533,17 @@ static void swvfs_outdate_replies(struct inode *inode)
 	spin_unlock(&inode->i_lock);
 }
 
-static void swvfs_drop_cached(struct inode *inode)
+/* The next getattr re-fetches. Also for a link count that was changed here, as a
+ * change through another name or mount may be in it already, or not yet. */
+static void swvfs_outdate_attr(struct inode *inode)
 {
 	swvfs_outdate_replies(inode);
-	inode->i_private = NULL; /* next getattr re-fetches */
+	inode->i_private = NULL;
+}
+
+static void swvfs_drop_cached(struct inode *inode)
+{
+	swvfs_outdate_attr(inode);
 	/* another client may have set capabilities, which a write has to remove */
 	inode_set_flags(inode, 0, S_NOSEC);
 	invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
@@ -2212,6 +2219,8 @@ static int swvfs_remove(struct inode *dir, struct dentry *dentry, u32 op)
 		else if (inode->i_nlink)
 			drop_nlink(inode);
 		inode_set_ctime_current(inode);
+		if (inode->i_nlink)
+			swvfs_outdate_attr(inode);
 		swvfs_tell_other_mounts(dir);
 		swvfs_tell_other_mounts(inode);
 	}
@@ -2465,6 +2474,8 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 		else if (target->i_nlink)
 			drop_nlink(target);
 		inode_set_ctime_current(target);
+		if (target->i_nlink)
+			swvfs_outdate_attr(target);
 		swvfs_tell_other_mounts(target);
 	}
 	/*
@@ -2531,6 +2542,7 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 			set_nlink(inode, r->reply.attr.nlink);
 		else
 			inc_nlink(inode);
+		swvfs_outdate_attr(inode);
 		inode_set_ctime_current(inode);
 		ihold(inode);
 		d_instantiate(new_dentry, inode);
