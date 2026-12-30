@@ -17,20 +17,22 @@ pub(crate) async fn run<T: Send + 'static>(
     disks: impl IntoIterator<Item = Arc<DiskQueue>>,
     io: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    // In one order, so that no two requests wait for each other.
     let mut disks: Vec<_> = disks.into_iter().collect();
     disks.sort_by(|a, b| a.dir().cmp(b.dir()));
     disks.dedup_by(|a, b| Arc::ptr_eq(a, b));
-    if disks.len() > 1 {
-        // A disk that hangs refuses the request here, while it has no place of
-        // another disk.
-        for disk in &disks {
-            disk.enter().await?;
-        }
-    }
     let mut places = Vec::with_capacity(disks.len());
-    for disk in &disks {
-        places.push(disk.enter().await?);
+    for disk in disks.iter().cycle() {
+        if places.len() == disks.len() {
+            break;
+        }
+        let place = match disk.try_enter() {
+            Some(place) => place,
+            None => {
+                places.clear(); // the requests of the other disks need them meanwhile
+                disk.enter().await?
+            }
+        };
+        places.push(place);
     }
     tokio::task::spawn_blocking(move || {
         let _places = places;
@@ -92,5 +94,24 @@ mod tests {
         }
         drop(places);
         run([good, hangs], || ()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_leaves_its_disk_when_the_next_one_fills_up_meanwhile() {
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(1));
+        let [first, second] = ["/fills/1", "/fills/2"].map(DiskQueue::of);
+        let of_second = second.hang_for_test();
+        let request = tokio::spawn(run([first.clone(), second.clone()], || ()));
+        settle().await;
+        let of_first = first.hang_for_test();
+        drop(of_second);
+        settle().await;
+        let of_second = second.hang_for_test();
+        drop(of_first);
+        settle().await;
+        assert!(!request.is_finished());
+        assert_eq!(first.hang_for_test().len(), MAX_DISK_REQUESTS);
+        drop(of_second);
+        request.await.unwrap().unwrap();
     }
 }
