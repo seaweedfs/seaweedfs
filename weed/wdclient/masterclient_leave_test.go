@@ -106,3 +106,46 @@ func TestReconnectAfterLeaveStaysOutOfLockRing(t *testing.T) {
 		t.Fatalf("reconnect registration must stay out of the lock ring, got %+v", reconnect)
 	}
 }
+
+// A master adds a client to the lock ring when it registers, so one that stayed
+// out for a while registers again to be back.
+func TestStayOutOfLockRingUntilTheClientIsBack(t *testing.T) {
+	srv := &fakeKeepConnectedServer{requests: make(chan *master_pb.KeepConnectedRequest, 4)}
+	mc := startLeaveTestClient(t, srv, nil)
+
+	nextRequest(t, srv.requests)
+	for range 2 {
+		if err := mc.StayOutOfLockRing(true); err != nil {
+			t.Fatalf("StayOutOfLockRing(true): %v", err)
+		}
+		if leave := nextRequest(t, srv.requests); leave.ClientType != "" || !leave.LeaveLockRing {
+			t.Fatalf("expected a leave message, got %+v", leave)
+		}
+		if err := mc.StayOutOfLockRing(false); err != nil {
+			t.Fatalf("StayOutOfLockRing(false): %v", err)
+		}
+		if back := nextRequest(t, srv.requests); back.ClientType != "filer" || back.LeaveLockRing {
+			t.Fatalf("expected a registration that joins the lock ring, got %+v", back)
+		}
+	}
+}
+
+func TestReconnectWhileOutStaysOutOfLockRing(t *testing.T) {
+	srv := &fakeKeepConnectedServer{requests: make(chan *master_pb.KeepConnectedRequest, 4), closeAfterLeave: true}
+	mc := startLeaveTestClient(t, srv, nil)
+
+	nextRequest(t, srv.requests)
+	if err := mc.StayOutOfLockRing(true); err != nil {
+		t.Fatalf("StayOutOfLockRing(true): %v", err)
+	}
+	nextRequest(t, srv.requests)
+	if reconnect := nextRequest(t, srv.requests); reconnect.ClientType != "filer" || !reconnect.LeaveLockRing {
+		t.Fatalf("reconnect registration must stay out of the lock ring, got %+v", reconnect)
+	}
+	if err := mc.StayOutOfLockRing(false); err != nil {
+		t.Fatalf("StayOutOfLockRing(false): %v", err)
+	}
+	if back := nextRequest(t, srv.requests); back.ClientType != "filer" || back.LeaveLockRing {
+		t.Fatalf("expected a registration that joins the lock ring, got %+v", back)
+	}
+}
