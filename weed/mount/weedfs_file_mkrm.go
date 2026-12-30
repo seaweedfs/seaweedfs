@@ -602,7 +602,7 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		}
 	}
 	var answerLost atomic.Bool
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq, &answerLost)
+	resp, replaced, err := wfs.streamDeleteEntry(context.Background(), deleteReq, entry, &answerLost)
 	if err != nil {
 		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
@@ -634,6 +634,10 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	}
 	if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 		glog.Warningf("unlink %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
+		replaced = true
+	}
+	if replaced {
+		// The filer has something else at the name than the cache.
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 	}
 	wfs.inodeToPath.TouchDirectory(dirFullPath)
