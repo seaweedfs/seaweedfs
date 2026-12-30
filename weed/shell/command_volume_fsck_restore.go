@@ -317,14 +317,14 @@ func (s volumeServerNeedles) remove(rep *restoreReplica, volumeId uint32, key ty
 
 func (s volumeServerNeedles) makeWritable(rep *restoreReplica, volumeId uint32) (putBack func() error, err error) {
 	persisted := false // in the volume's .vif, where it outlives a restart
-	marked := true
+	marked, canDelete := true, rep.vinfo.canDelete
 	if err := s.call(rep, func(ctx context.Context, client volume_server_pb.VolumeServerClient) error {
 		status, err := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: volumeId})
 		if err != nil {
 			return fmt.Errorf("read volume file status: %w", err)
 		}
 		persisted = status.GetVolumeInfo().GetReadOnly()
-		if persisted || !rep.vinfo.canDelete {
+		if persisted {
 			return nil
 		}
 		// Low disk space makes a volume read-only without a mark: one that is
@@ -337,6 +337,16 @@ func (s volumeServerNeedles) makeWritable(rep *restoreReplica, volumeId uint32) 
 			return errDiskSpaceLow
 		}
 		marked = check.CanDeleteMark
+		if marked || canDelete {
+			canDelete = true
+			return nil
+		}
+		// A mark that refuses deletes may be gone since the volumes were listed.
+		volumeStatus, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeId})
+		if err != nil {
+			return fmt.Errorf("read volume status: %w", err)
+		}
+		marked = volumeStatus.IsReadOnly
 		return nil
 	}); err != nil || !marked {
 		return nil, err
@@ -344,7 +354,7 @@ func (s volumeServerNeedles) makeWritable(rep *restoreReplica, volumeId uint32) 
 	mark := func(writable bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), restoreCallTime)
 		defer cancel()
-		return markVolumeState(ctx, s.grpcDialOption, needle.VolumeId(volumeId), rep.vinfo.server, writable, rep.vinfo.canDelete, persisted)
+		return markVolumeState(ctx, s.grpcDialOption, needle.VolumeId(volumeId), rep.vinfo.server, writable, canDelete, persisted)
 	}
 	return func() error { return mark(false) }, mark(true)
 }

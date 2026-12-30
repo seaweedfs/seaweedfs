@@ -528,7 +528,11 @@ func TestFsckRestorePutsBackTheMarkThatWasThere(t *testing.T) {
 		{"a mark until the restart", true, &restoreVolumeServer{canDeleteMark: true}, "", []string{"writable", "read-only, persist false, can delete true"}},
 		{"a mark until the restart, and low disk space", true, &restoreVolumeServer{canDeleteMark: true, diskLow: true}, "", []string{"writable", "read-only, persist false, can delete true"}},
 		{"a mark in the .vif, and low disk space", true, &restoreVolumeServer{canDeleteMark: true, diskLow: true, info: inVif}, "", []string{"writable", "read-only, persist true, can delete true"}},
-		{"a mark that refuses deletes, and low disk space", false, &restoreVolumeServer{diskLow: true}, "", []string{"writable", "read-only, persist false, can delete false"}},
+		{"a mark that refuses deletes, and low disk space", false, &restoreVolumeServer{strictMark: true, diskLow: true}, "", []string{"writable", "read-only, persist false, can delete false"}},
+		{"a mark that refuses deletes in the .vif", false, &restoreVolumeServer{strictMark: true, info: &volume_server_pb.VolumeInfo{ReadOnly: true}}, "", []string{"writable", "read-only, persist true, can delete false"}},
+		{"a mark that refused deletes until now", false, &restoreVolumeServer{}, "", nil},
+		{"a mark that refused deletes until now, and low disk space", false, &restoreVolumeServer{diskLow: true}, errDiskSpaceLow.Error(), nil},
+		{"a mark that takes deletes now", false, &restoreVolumeServer{canDeleteMark: true}, "", []string{"writable", "read-only, persist false, can delete true"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rep := &restoreReplica{vinfo: VInfo{server: startRestoreVolumeServer(t, c.server), isReadOnly: true, canDelete: c.canDelete}}
@@ -568,9 +572,9 @@ type restoreVolumeServer struct {
 	deleted      []string
 	info         *volume_server_pb.VolumeInfo
 
-	diskLow, canDeleteMark bool
-	checkErr               error
-	changes                []string // the marks it was told, one call at a time
+	diskLow, canDeleteMark, strictMark bool
+	checkErr                           error
+	changes                            []string // the marks it was told, one call at a time
 }
 
 func (s *restoreVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -578,7 +582,11 @@ func (s *restoreVolumeServer) ReadVolumeFileStatus(context.Context, *volume_serv
 }
 
 func (s *restoreVolumeServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
-	return &volume_server_pb.VacuumVolumeCheckResponse{DiskSpaceLow: s.diskLow && !s.canDeleteMark, CanDeleteMark: s.canDeleteMark}, s.checkErr
+	return &volume_server_pb.VacuumVolumeCheckResponse{DiskSpaceLow: s.diskLow && !s.canDeleteMark && !s.strictMark, CanDeleteMark: s.canDeleteMark}, s.checkErr
+}
+
+func (s *restoreVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.diskLow || s.canDeleteMark || s.strictMark}, nil
 }
 
 func (s *restoreVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
