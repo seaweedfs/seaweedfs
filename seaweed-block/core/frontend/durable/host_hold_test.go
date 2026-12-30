@@ -93,6 +93,17 @@ func TestHostHoldTheGuardStaysUnlessTheStoreWasClosedClean(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, false},
+		{"the copy of a stored volume, opened as walstore", func(t *testing.T, root string, cfg *durable.ProviderConfig, open func() *durable.DurableProvider) {
+			makeStore(t, root)
+			right := *cfg
+			cfg.Impl, cfg.ChunkLayoutHeadFor, cfg.ChunkLayoutRemoteFor = durable.ImplWALStore, nil, nil
+			p := open()
+			if _, err := p.EnsureStorage("v1"); !errors.Is(err, durable.ErrImplKindMismatch) {
+				t.Errorf("%v; want %v", err, durable.ErrImplKindMismatch)
+			}
+			_ = p.Close()
+			*cfg = right
+		}, false},
 		{"refused before the store", func(t *testing.T, _ string, cfg *durable.ProviderConfig, open func() *durable.DurableProvider) {
 			cfg.CheckRoot = func() error { return refused }
 			p := open()
