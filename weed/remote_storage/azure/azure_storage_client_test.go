@@ -567,6 +567,65 @@ func TestAzureDeleteBucketOfAMissingContainerSucceeds(t *testing.T) {
 	}
 }
 
+// existingContainer refuses to create the container and lists blobs, or refuses
+// the listing too when that is empty. It lists what it only retains when asked to.
+type existingContainer struct {
+	azureErrorRoundTripper
+	blobs    string
+	retained string // what has to be included for blobs to be listed
+}
+
+func (c *existingContainer) RoundTrip(req *http.Request) (*http.Response, error) {
+	if c.blobs == "" || req.URL.Query().Get("comp") != "list" {
+		return c.azureErrorRoundTripper.RoundTrip(req)
+	}
+	blobs := c.blobs
+	if !strings.Contains(req.URL.Query().Get("include"), c.retained) {
+		blobs = "<Blobs></Blobs>"
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/xml"}},
+		Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><EnumerationResults>` + blobs + `<NextMarker/></EnumerationResults>`)),
+		Request:    req,
+	}, nil
+}
+
+func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
+	const noBlobs, oneBlob = "<Blobs></Blobs>", "<Blobs><Blob><Name>b</Name></Blob></Blobs>"
+	tests := []struct {
+		name       string
+		statusCode int
+		code       string
+		blobs      string
+		retained   string
+		wantErr    string
+	}{
+		{"empty container", http.StatusConflict, "ContainerAlreadyExists", noBlobs, "", ""},
+		{"container with a blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "", "it has blobs already"},
+		{"container with an old version", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "versions", "it has blobs already"},
+		{"container with a deleted blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "deleted", "it has blobs already"},
+		{"container with an upload that is not complete", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "uncommittedblobs", "it has blobs already"},
+		{"container that cannot be listed", http.StatusConflict, "ContainerAlreadyExists", "", "", "list its blobs"},
+		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", noBlobs, "", "ContainerBeingDeleted"},
+		{"auth failure", http.StatusForbidden, "AuthenticationFailed", noBlobs, "", "AuthenticationFailed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &existingContainer{azureErrorRoundTripper{tt.statusCode, tt.code}, tt.blobs, tt.retained}})
+			require.NoError(t, err)
+
+			err = rs.CreateBucket("container")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // oneBlobContainer answers for a container with one blob as Azure does: the ETag
 // of a listing has no quotes, that of a response header has.
 type oneBlobContainer struct {
