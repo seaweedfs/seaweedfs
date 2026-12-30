@@ -75,8 +75,8 @@ type ISCSIAuth struct {
 
 type MountUtil interface {
 	// FormatAndMount mounts the fsType filesystem of device at target with
-	// mountOptions. A device with no filesystem gets one first: mkfs runs with
-	// mkfsOptions then, and never on a device that has one.
+	// mountOptions. A device that reads empty gets one first, from mkfs with
+	// mkfsOptions. Without a filesystem, data on it or a failed read is an error.
 	FormatAndMount(ctx context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
