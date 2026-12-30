@@ -138,6 +138,11 @@ does() { # want, op, name, [arg]
     file "$@"
     check "$*" "$answer" "$want"
 }
+empty() { # what, file
+    local x
+    x=$(cat "$2") || die "$1"
+    check "$1" "$x" ""
+}
 content() { # name, size: that many of the name's last letter
     check "$1 has its $2 bytes" "$(cmp "$M/$1" <(head -c "$2" /dev/zero | tr '\0' "${1: -1}") 2>&1)" ""
 }
@@ -334,7 +339,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok write "buckets/${t}orig/h" 7
     check "the original has the write" "$(cat "$b/h")" hhhhhhh
     rm "$b/h"
-    check "the copy of a removed file is still empty" "$(cat "$M/buckets/${t}copy/h")" ""
+    empty "the copy of a removed file is still empty" "$M/buckets/${t}copy/h"
     does ok open "buckets/${t}copy/h"
     does ok write "buckets/${t}copy/h" 5
     does ok close "buckets/${t}copy/h"
@@ -346,7 +351,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     ln "$b/j" "$b/k"
     ln "$M2/buckets/${t}orig/j" "$M2/buckets/${t}orig/l"
     ln "$M2/buckets/${t}copy/j" "$M2/buckets/${t}copy/k"
-    check "a link to the copy has its content" "$(cat "$M/buckets/${t}copy/k")" ""
+    empty "a link to the copy has its content" "$M/buckets/${t}copy/k"
     check "the links to the original have the write" "$(cat "$b/k") $(cat "$b/l")" "jjjjjjj jjjjjjj"
     does ok open "buckets/${t}copy/k"
     does ok write "buckets/${t}copy/k" 5
