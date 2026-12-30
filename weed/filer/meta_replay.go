@@ -94,7 +94,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 
 	samePath := oldPath != "" && oldPath == newPath
 	if samePath {
-		newer, err := f.replayBlockedByLocal(ctx, oldPath, mutationTsNs)
+		newer, err := f.replayedEntryBlocked(ctx, oldPath, mutationTsNs)
 		if err != nil || newer {
 			return err
 		}
@@ -147,7 +147,7 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 	}
 
 	if message.NewEntry != nil {
-		newer, err := f.replayBlockedByLocal(ctx, newPath, mutationTsNs)
+		newer, err := f.replayedEntryBlocked(ctx, newPath, mutationTsNs)
 		if err != nil {
 			return err
 		}
@@ -174,7 +174,11 @@ func (f *Filer) notReplaced(ctx context.Context, event *filer_pb.SubscribeMetada
 	}
 	mutationTsNs := eventMutationTsNs(event)
 	source, target := filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event)
-	sourceReplaced, err := f.replayBlockedByLocal(ctx, util.FullPath(source), mutationTsNs)
+	replaced := f.replayBlockedByLocal
+	if source == target && message.NewEntry != nil {
+		replaced = f.replayedEntryBlocked
+	}
+	sourceReplaced, err := replaced(ctx, util.FullPath(source), mutationTsNs)
 	if err == nil && !sourceReplaced && message.OldEntry.GetIsDirectory() && (source != target || message.NewEntry == nil) {
 		sourceReplaced, err = f.holdsNewer(ctx, util.FullPath(source), mutationTsNs)
 	}
@@ -187,7 +191,7 @@ func (f *Filer) notReplaced(ctx context.Context, event *filer_pb.SubscribeMetada
 		}
 		return event, nil
 	}
-	targetReplaced, err := f.replayBlockedByLocal(ctx, util.FullPath(target), mutationTsNs)
+	targetReplaced, err := f.replayedEntryBlocked(ctx, util.FullPath(target), mutationTsNs)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +264,7 @@ func (f *Filer) updateExistingEntry(ctx context.Context, path util.FullPath, new
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
-			newer, err := f.replayBlockedByLocal(ctx, path, newEntry.CommitTsNs)
+			newer, err := f.replayedEntryBlocked(ctx, path, newEntry.CommitTsNs)
 			if err != nil {
 				return err
 			}
@@ -468,8 +472,7 @@ func (f *Filer) deleteSweptChild(ctx context.Context, sub *Entry, message *filer
 }
 
 // replayBlockedByLocal reports whether the local store already holds a
-// version of path committed after the event's timestamp, or a peer has deleted
-// the path after it. Lookup failures are
+// version of path committed after the event's timestamp. Lookup failures are
 // propagated: a replayed change must not be applied on the guess that the
 // path was simply absent, or a transient read error could let a stale event
 // overwrite a newer entry past the point of no return.
@@ -477,14 +480,21 @@ func (f *Filer) replayBlockedByLocal(ctx context.Context, path util.FullPath, ts
 	if tsNs <= 0 {
 		return false, nil
 	}
-	if f.replayedDeletes.after(path, tsNs) {
-		return true, nil
-	}
 	localTsNs, err := f.localCommitTsNs(ctx, path)
 	if err != nil {
 		return false, err
 	}
 	return localTsNs > tsNs, nil
+}
+
+// replayedEntryBlocked is replayBlockedByLocal for an event that leaves an entry
+// at path: a peer can also have deleted the path after it. That does not hold
+// back an older delete, as what it removes is older still.
+func (f *Filer) replayedEntryBlocked(ctx context.Context, path util.FullPath, tsNs int64) (bool, error) {
+	if tsNs > 0 && f.replayedDeletes.after(path, tsNs) {
+		return true, nil
+	}
+	return f.replayBlockedByLocal(ctx, path, tsNs)
 }
 
 // lockReplayPaths holds the shared entry locks for every path the event

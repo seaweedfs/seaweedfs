@@ -77,6 +77,39 @@ func TestReplayOfChangeOlderThanPeersDelete(t *testing.T) {
 	}
 }
 
+// A delete that leaves its folder in place, as the folder was made again since,
+// does not hold back a delete below it that comes later.
+func TestReplayOfDeleteOlderThanTheFoldersDelete(t *testing.T) {
+	base := time.Now().Add(-time.Minute).UnixNano()
+	f := newReplayTestFiler(newStubFilerStore())
+	for _, event := range []*filer_pb.SubscribeMetadataResponse{
+		replayEvent("/d", "", "x", false, base+1),
+		replayEvent("/", "", "d", true, base+4),
+		replayEvent("/", "d", "", true, base+3),
+		replayEvent("/d", "x", "", false, base+2),
+		replayEvent("/d", "", "y", false, base+2),
+	} {
+		taken, err := f.notReplaced(context.Background(), event)
+		if err != nil {
+			t.Fatalf("notReplaced: %v", err)
+		}
+		if message := event.EventNotification; message.OldEntry.GetName() == "x" && taken == nil {
+			t.Error("the delete of /d/x is not handed on")
+		}
+		if err := f.Replay(event); err != nil {
+			t.Fatalf("replay: %v", err)
+		}
+	}
+	for _, p := range []util.FullPath{"/d/x", "/d/y"} {
+		if _, err := f.Store.FindEntry(context.Background(), p); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Errorf("%s is stored: %v", p, err)
+		}
+	}
+	if _, err := f.Store.FindEntry(context.Background(), "/d"); err != nil {
+		t.Errorf("the new folder is missing: %v", err)
+	}
+}
+
 func TestReplayedDeletesAreBounded(t *testing.T) {
 	var d replayedDeletes
 	base := time.Now().UnixNano()
