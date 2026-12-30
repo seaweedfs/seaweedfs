@@ -197,7 +197,7 @@ Do these steps before you start blockvolume:
    see the
    [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)), a durability
    shortfall becomes an I/O error once the host's retries run out, and
-   `sync-all` refuses writes while any replica is down (see
+   `sync-all` refuses writes while a replica it counts is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).
    - **One replicated factor per cluster.** `--expected-slots-per-volume` is one
      number for the whole cluster, and blockmaster decides only replicated
@@ -227,13 +227,17 @@ Do these steps before you start blockvolume:
        probe round and the fencing round wait at most 2 s each, on the
        lifecycle loop's next tick. The guest's I/O waits for that time plus
        its own reconnect to the new primary.
+     - Do not count on the new primary to hold every flushed write. In v1.1.4
+       and v1.2.x a former primary could come back with old blocks and serve
+       them later; v1.3.0 repairs that, and we have not run the repair
+       ([known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)).
      - With `best-effort` (the default of `--replication-ack`) a write is
        acknowledged after the primary's own sync, with no replica, so
        blockmaster does not replace a lost primary by itself: the volume
        waits and is shown as `best_effort_no_automatic_failover`, and
-       `sw-block ops failover` refuses it. For a replicated volume whose
-       acknowledged writes must survive the loss of its primary, set
-       `--replication-ack` to `sync-quorum` (or `sync-all`).
+       `sw-block ops failover` refuses it. For a replicated volume that
+       has to fail over, set `--replication-ack` to `sync-quorum` (or
+       `sync-all`), and read the same known issue first.
      - A volume whose replicas answer with no profile, or with another one
        than blockmaster's `--launcher-replication-ack`, is not replaced by
        itself either: it waits and is shown as `ack_profile_mismatch`, and

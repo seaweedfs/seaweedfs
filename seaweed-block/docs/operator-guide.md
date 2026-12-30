@@ -530,7 +530,8 @@ space of files it deleted. Run `fstrim` in the guest, over NVMe/TCP.
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
 `sync-all`), after an unplanned failover, writes the guest saw complete after its last successful flush (`fsync`)
-may be missing on the promoted replica: stop the workload and recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
+may be missing on the promoted replica, and in v1.1.4 and v1.2.x flushed
+writes too ([known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)): stop the workload and recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
 target stopped can be reported successful
 ([known issue](releases/v1.1.4.md#known-issue-a-flush-in-flight-when-the-target-stops-can-be-reported-successful-over-nvmetcp-native-multipath)),
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
@@ -563,10 +564,12 @@ acts. The limits, as they show on a running system:
   SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
-- **`sync-all` refuses every write while any replica is down.** It needs every replica for each write.
+- **`sync-all` refuses every write while a replica that the primary counts is down.** A replica that was already down
+  when this primary took over may not be counted (by the code, not tried).
 - **Under `best-effort` (the default), a replica can fall behind while it shows `healthy`.** A `best-effort` write
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
-  while it misses writes. Use `sync-quorum` when the replicas must hold the data.
+  while it misses writes. `sync-quorum` waits for a majority. For what a
+  failover can lose, see the [known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes).
 - **No path failover in the guest.** A guest on one target has no replica path to switch to. When an NVMe/TCP target
   returns a stale-primary completion, it sets Do Not Retry. No path failover in a standalone setup or any
   Kubernetes install: Stage 2 mounted failover (iSCSI ALUA/dm-multipath) is
