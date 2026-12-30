@@ -1600,7 +1600,16 @@ async fn handle_write(
     data: &[u8],
 ) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
-    let buffered = match st.buffered(path, req.expected_ino).await {
+    let mut buffered = st.buffered(path, req.expected_ino).await;
+    let mut first = None;
+    if req.expected_ino <= 1 && matches!(&buffered, Ok(files) if files.is_empty()) {
+        // Without the inode, the scheduler lets writes through two names of a file run
+        // at once. The first makes the buffer for both.
+        static FIRST_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        first = Some(FIRST_WRITE.lock().await);
+        buffered = st.buffered_by_inode(path, req.expected_ino).await;
+    }
+    let buffered = match buffered {
         Ok(files) => files,
         Err(e) => {
             log::error!("write lookup {path}: {e:#}");
@@ -1638,8 +1647,10 @@ async fn handle_write(
     }
     if let Some(mut buf) = new_buf {
         buf.dirty = true;
+        buf.names.insert(path.to_string());
         st.bufs.lock().unwrap().insert(file, buf);
     }
+    drop(first);
     // A write that would modify a chunk still uploading must wait for that seal,
     // so its bytes aren't dropped when the seal completes. Sequential writes append
     // past the sealed chunks, so this never blocks them.
@@ -3914,6 +3925,21 @@ mod setattr_tests {
         assert_eq!((reply.error, reply.attr.size), (0, 10));
         let bufs = st.bufs.lock().unwrap();
         assert!(bufs.values().all(|b| b.mtime.is_none()));
+    }
+
+    #[tokio::test]
+    async fn writes_without_an_inode_share_the_buffer_of_the_file() {
+        let (_filer, client) = FakeFiler::serve(linked("f", "id"), |_| ()).await;
+        let st = state(client);
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        req.op = OP_WRITE;
+        let write = |path: &'static str| {
+            let mut st = st.clone();
+            async move { dispatch(&mut st, &req, path, "", b"x").await.0.error }
+        };
+        assert_eq!(tokio::join!(write("/a"), write("/b")), (0, 0));
+        assert_eq!(write("/c").await, 0);
+        assert_eq!(names(&st), [["/a", "/b", "/c"]]);
     }
 
     #[tokio::test]
