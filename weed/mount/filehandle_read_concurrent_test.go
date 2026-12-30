@@ -17,7 +17,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 )
 
-const remoteReadData = "0123456789abcdefghijABCDEFGHIJ9876543210"
+const (
+	remoteReadData  = "0123456789abcdefghijABCDEFGHIJ9876543210"
+	remoteReadChunk = "3,01637037d6"
+)
 
 type concurrentCacheFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
@@ -29,7 +32,7 @@ func (s *concurrentCacheFiler) CacheRemoteObjectToLocalCluster(ctx context.Conte
 	return &filer_pb.CacheRemoteObjectToLocalClusterResponse{LogTsNs: 1, Entry: &filer_pb.Entry{
 		Name:       req.Name,
 		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(remoteReadData))},
-		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: uint64(len(remoteReadData))}},
+		Chunks:     []*filer_pb.FileChunk{{FileId: remoteReadChunk, Size: uint64(len(remoteReadData))}},
 	}}, nil
 }
 
@@ -51,7 +54,8 @@ func openRemoteReadHandle(t *testing.T, beforeReply func()) *FileHandle {
 	startProxyFiler(t, wfs, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Protecting only the pointer load would let SetEntry close the group
 		// here, even if the in-flight read still returned the right bytes.
-		if fh.entryLock.TryLock() {
+		// Read-ahead of an uploaded chunk needs no pin: Close waits for it.
+		if r.URL.Query().Get("proxyChunkId") == remoteReadChunk && fh.entryLock.TryLock() {
 			fh.entryLock.Unlock()
 			t.Error("chunk group not pinned during fetch")
 		}
