@@ -255,6 +255,8 @@ func TestStreamChunksAllLeaveAServerThatHangs(t *testing.T) {
 		live := newChunkServer(t, stored(p, payload))
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		// known from the start: the streams earn some budget of their own
+		recordUnreachable(hostOf(alsoHanging.url()), errNoAnswer)
 		results := make(chan streamed, reads)
 		for range reads {
 			go func() { results <- stream(ctx, p, len(payload), hanging.url(), alsoHanging.url(), live.url()) }()
@@ -262,7 +264,6 @@ func TestStreamChunksAllLeaveAServerThatHangs(t *testing.T) {
 		waitFor(t, "all streams to wait", func() bool { return hanging.requests.Load() == reads })
 		for left := reads; left > 0; {
 			// as other reads find out, more than once: an answer of before clears it
-			recordUnreachable(hostOf(alsoHanging.url()), errNoAnswer)
 			recordUnreachable(hostOf(hanging.url()), errNoAnswer)
 			select {
 			case s := <-results:
