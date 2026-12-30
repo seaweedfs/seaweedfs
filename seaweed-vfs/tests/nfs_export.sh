@@ -169,6 +169,19 @@ if ! bash "${SCRIPT_DIR}/posix_itest.sh" "${MOUNT_DIR}"; then
   exit 1
 fi
 
+echo "==> O_SYNC writes are saved before the file is closed"
+if ! python3 - "${MOUNT_DIR}/synced" "http://127.0.0.1:${FILER_PORT}/synced" <<'PY'
+import os, sys, urllib.request
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_SYNC)
+os.write(fd, b"synced")
+got = urllib.request.urlopen(sys.argv[2]).read()
+sys.exit(0 if got == b"synced" else f"the filer has {got}")
+PY
+then
+  echo "FAIL: an O_SYNC write was not saved"
+  exit 1
+fi
+
 # ---- 3. NFS server + export ------------------------------------------------
 modprobe nfsd 2>/dev/null || true
 mountpoint -q /proc/fs/nfsd 2>/dev/null || mount -t nfsd nfsd /proc/fs/nfsd 2>/dev/null || true

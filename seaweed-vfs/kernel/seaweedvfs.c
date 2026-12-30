@@ -2362,16 +2362,19 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	plen = strlen(path);
 
 	inode_lock(inode);
-	/* POSIX: a write by an unprivileged process clears S_ISUID/S_ISGID. Our
-	 * custom write_iter bypasses generic_file_write_iter, so strip them here
-	 * (no-op fast path when the file has no set-id bits). */
-	err = file_remove_privs(file);
-	if (err) {
+	/* As in generic_file_write_iter, which this replaces: the position of an
+	 * append and the size limits, then the set-id bits and capabilities that
+	 * a write clears. */
+	written = generic_write_checks(iocb, from);
+	if (written > 0)
+		err = file_remove_privs(file);
+	if (written <= 0 || err) {
 		inode_unlock(inode);
 		kfree(pbuf);
-		return err;
+		return err ? err : written;
 	}
-	pos = (file->f_flags & O_APPEND) ? i_size_read(inode) : iocb->ki_pos;
+	written = 0;
+	pos = iocb->ki_pos;
 	start = pos;
 
 	while (iov_iter_count(from) > 0 && !err) {
@@ -2438,7 +2441,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	}
 	inode_unlock(inode);
 	kfree(pbuf);
-	return written > 0 ? written : err;
+	return written > 0 ? generic_write_sync(iocb, written) : err;
 }
 
 static int swvfs_buffer_op(struct file *file, u32 op)
