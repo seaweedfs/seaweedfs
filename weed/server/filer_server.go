@@ -481,6 +481,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	go fs.startBuckets(fs.masterCtx)
 	go fs.repeatBucketEvents(fs.masterCtx)
 	go fs.keepBucketLoads(fs.masterCtx)
+	go fs.watchStore(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	// A peer replaying its backlog applies the old owner's events over this

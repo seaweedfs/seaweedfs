@@ -746,7 +746,7 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 // matchesResources checks if any resource in the list matches the requested resource
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
 	for _, resource := range resources {
-		if awsIAMResourceMatch(resource, requestedResource, evalCtx) {
+		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
 			return true
 		}
 	}

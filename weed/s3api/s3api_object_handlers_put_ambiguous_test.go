@@ -236,6 +236,7 @@ type ambiguousPutFiler struct {
 	ignoreAltKey  bool
 	createErr     error
 	respError     string
+	respCode      filer_pb.FilerError
 	lookupErr     error
 	lookupFailKey string
 	updateErr     error
@@ -315,7 +316,7 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
-	return &filer_pb.CreateEntryResponse{Error: f.respError}, nil
+	return &filer_pb.CreateEntryResponse{Error: f.respError, ErrorCode: f.respCode}, nil
 }
 
 // putConditionSatisfied mirrors the filer's clauseSatisfied for the condition

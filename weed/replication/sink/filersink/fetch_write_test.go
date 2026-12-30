@@ -1,6 +1,7 @@
 package filersink
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -2739,5 +2740,580 @@ func TestUpdateEntryKeepsFailingOnUnreadableManifest(t *testing.T) {
 				t.Errorf("the destination must be left as it is, got %+v", updated)
 			}
 		})
+	}
+}
+
+// A target that refuses an upload with a 4xx verdict (such as the configured
+// file size limit) will refuse the same bytes on every attempt. fetchAndWrite
+// must return that error to a caller that logs it and moves on.
+func TestFetchAndWriteStopsOnPermanentUploadRejection(t *testing.T) {
+	var sourceHits atomic.Int32
+	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceHits.Add(1)
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer sourceVolume.Close()
+
+	var uploadHits atomic.Int32
+	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploadHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"file over the limited 10 bytes"}`)
+	}))
+	defer targetVolume.Close()
+
+	targetAddr := strings.TrimPrefix(targetVolume.URL, "http://")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	targetServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(targetServer, &cipherTargetFiler{cipher: false, volume: targetAddr})
+	go targetServer.Serve(listener)
+	t.Cleanup(func() { targetServer.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+
+	live := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: uint64(len("chunk bytes"))}},
+	}
+	fs := &FilerSink{
+		filerSource:    startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+		grpcAddress:    listener.Addr().String(),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		dir:            "/dst",
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.SetDisableErrorRetry(true)
+
+	done := make(chan error, 1)
+	go func() {
+		_, fetchErr := fs.fetchAndWrite(live.Chunks[0], "/dst/x.bin", live, "")
+		done <- fetchErr
+	}()
+	select {
+	case fetchErr := <-done:
+		if fetchErr == nil {
+			t.Fatal("expected the target rejection to propagate")
+		}
+		if !operation.IsUploadRejected(fetchErr) {
+			t.Fatalf("expected a permanent upload rejection, got %v", fetchErr)
+		}
+		if !strings.Contains(fetchErr.Error(), "file over the limited") {
+			t.Fatalf("error lost the target reason: %v", fetchErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fetchAndWrite kept retrying a permanent target rejection")
+	}
+	if got := sourceHits.Load(); got != 1 {
+		t.Fatalf("source chunk was fetched %d times, want 1: the rejected upload must not be retried", got)
+	}
+	if got := uploadHits.Load(); got == 0 {
+		t.Fatal("the target upload was never attempted")
+	}
+}
+
+// A target that is briefly out of upload capacity answers with backpressure
+// (503 or 429). That answer says "retry later", not "this chunk can never be
+// written": the sink keeps waiting for capacity and replication resumes once the
+// target clears.
+func TestFetchAndWriteKeepsRetryingTargetBackpressure(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = time.Millisecond // one upload attempt per sink attempt; the sink loop's wait paces the test
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+	var waits []time.Duration
+	prevSleep := transientBackoffSleep
+	transientBackoffSleep = func(d time.Duration) { waits = append(waits, d) }
+	t.Cleanup(func() { transientBackoffSleep = prevSleep })
+
+	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer sourceVolume.Close()
+
+	var uploadHits atomic.Int32
+	const busyAnswers = 3
+	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if uploadHits.Add(1) <= busyAnswers {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":"reject because inflight upload data reached the limit, retry later"}`)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"size":11}`)
+	}))
+	defer targetVolume.Close()
+
+	targetAddr := strings.TrimPrefix(targetVolume.URL, "http://")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	targetServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(targetServer, &cipherTargetFiler{cipher: false, volume: targetAddr})
+	go targetServer.Serve(listener)
+	t.Cleanup(func() { targetServer.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+
+	live := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: uint64(len("chunk bytes"))}},
+	}
+	fs := &FilerSink{
+		filerSource:    startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+		grpcAddress:    listener.Addr().String(),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		dir:            "/dst",
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	done := make(chan error, 1)
+	go func() {
+		_, fetchErr := fs.fetchAndWrite(live.Chunks[0], "/dst/x.bin", live, "")
+		done <- fetchErr
+	}()
+	select {
+	case fetchErr := <-done:
+		if fetchErr != nil {
+			t.Fatalf("backpressure that cleared must not fail replication: %v", fetchErr)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("fetchAndWrite did not resume after target backpressure cleared")
+	}
+	if got := uploadHits.Load(); got <= busyAnswers {
+		t.Fatalf("target was uploaded %d times, want the %d busy answers plus the successful one", got, busyAnswers)
+	}
+	if len(waits) != busyAnswers {
+		t.Fatalf("target backpressure backed off %d times, want %d", len(waits), busyAnswers)
+	}
+	for i := 1; i < len(waits); i++ {
+		if waits[i] <= waits[i-1] {
+			t.Fatalf("backpressure wait did not grow: %v", waits)
+		}
+	}
+}
+
+// The transient classifier matches keywords in the whole error text, and a
+// source read error carries the source URL and the server's message. A
+// persistent HTTP status must be classified by its status code, so neither a
+// hostname containing "unavailable" nor a 500 whose message says so counts as a
+// network error. Backpressure refusals stay retryable.
+func TestIsRetryableSourceError(t *testing.T) {
+	wrapped := func(status int, text string) error {
+		return fmt.Errorf("read part 5617,01abc: %w", &util_http.HTTPStatusError{
+			StatusCode: status,
+			Err:        errors.New(text),
+		})
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"503 refusal", wrapped(http.StatusServiceUnavailable, "http://unavailable.example:8080/5617,01abc: 503 Service Unavailable: retry later"), true},
+		{"429 refusal", wrapped(http.StatusTooManyRequests, "http://127.0.0.1:8080/5617,01abc: 429 Too Many Requests"), true},
+		{"502 of a proxy", wrapped(http.StatusBadGateway, "http://127.0.0.1:8080/5617,01abc: 502 Bad Gateway"), true},
+		{"504 of a proxy", wrapped(http.StatusGatewayTimeout, "http://127.0.0.1:8080/5617,01abc: 504 Gateway Timeout"), true},
+		{"500 with transient message", wrapped(http.StatusInternalServerError, "http://127.0.0.1:8080/5617,01abc: 500 Internal Server Error: service unavailable"), false},
+		{"500 behind transient hostname", wrapped(http.StatusInternalServerError, "http://unavailable.example:8080/5617,01abc: 500 Internal Server Error"), false},
+		{"404", wrapped(http.StatusNotFound, "http://unavailable.example:8080/5617,01abc: 404 Not Found"), false},
+		{"redirect 301", wrapped(http.StatusMovedPermanently, "http://127.0.0.1:8080/5617,01abc: 301 Moved Permanently"), false},
+		{"eof", io.EOF, true},
+		{"connection reset", errors.New("read tcp: connection reset by peer"), true},
+		{"unrelated", errors.New("size mismatch"), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableSourceError(tc.err); got != tc.want {
+				t.Fatalf("isRetryableSourceError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// A source answering 500 with a message that names a transient keyword is
+// still a persistent answer: it must come back like any other non-network
+// source failure instead of retrying forever through the keyword matcher.
+func TestFetchAndWriteBoundsSourceStatusWithTransientMessage(t *testing.T) {
+	prevGrace := sourceRecoveryGrace
+	sourceRecoveryGrace = 0
+	t.Cleanup(func() { sourceRecoveryGrace = prevGrace })
+
+	var sourceHits atomic.Int32
+	sourceListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { sourceListener.Close() })
+	go func() {
+		for {
+			conn, err := sourceListener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				sourceHits.Add(1)
+				// A raw status line puts "unavailable" into response.Status, the
+				// only transient keyword path DownloadFileWithClient keeps.
+				fmt.Fprint(conn, "HTTP/1.1 500 unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			}(conn)
+		}
+	}()
+
+	live := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: 10}},
+	}
+	fs := &FilerSink{
+		filerSource: startSourceFilerWithEntry(t, live, sourceListener.Addr().String(), "5617"),
+		dir:         "/dst",
+		executor:    util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.SetDisableErrorRetry(true)
+
+	done := make(chan error, 1)
+	go func() {
+		_, fetchErr := fs.fetchAndWrite(&filer_pb.FileChunk{FileId: "5617,01abc", Size: 10}, "/dst/x.bin", live, "")
+		done <- fetchErr
+	}()
+	select {
+	case fetchErr := <-done:
+		if fetchErr == nil {
+			t.Fatal("expected the source 500 to propagate")
+		}
+		if !strings.Contains(fetchErr.Error(), "500") {
+			t.Fatalf("error lost the source status: %v", fetchErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fetchAndWrite kept retrying a persistent source status with a transient keyword")
+	}
+	if got := sourceHits.Load(); got != 1 {
+		t.Fatalf("source was read %d times, want 1", got)
+	}
+}
+
+// A 201 response whose body is cut off is still an interrupted transport
+// reply, not an answered upload failure: it must stay retryable so temporary
+// connection errors are waited out.
+func TestInterruptedSuccessReplyRemainsRetryableUploadError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("{"))
+	}))
+	defer server.Close()
+
+	uploader := operation.NewUploaderWithHttpClient(&http.Client{})
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   server.URL + "/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the truncated 201 response")
+	}
+	if !operation.IsUploadAnswered(err) {
+		t.Fatalf("expected a 201 reply to count as answered, got %v", err)
+	}
+	if operation.IsUploadAnsweredFailure(err) {
+		t.Fatalf("truncated 201 reply must not count as an answered failure, got %v", err)
+	}
+	if !operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("truncated 201 reply should count as interrupted, got %v", err)
+	}
+	if !isRetryableUploadError(err) {
+		t.Fatalf("truncated 201 reply should remain a retryable upload error, got %v", err)
+	}
+}
+
+// An HTTP/2 stream reset after the 201 headers is the same transport
+// interruption as a truncated HTTP/1 reply and must stay retryable.
+func TestHTTP2StreamResetRemainsRetryableUploadError(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("{"))
+		w.(http.Flusher).Flush()
+		time.Sleep(50 * time.Millisecond)
+		panic(http.ErrAbortHandler)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	uploader := operation.NewUploaderWithHttpClient(server.Client())
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   server.URL + "/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the HTTP/2 stream reset")
+	}
+	if operation.IsUploadAnsweredFailure(err) {
+		t.Fatalf("HTTP/2 stream reset must not count as an answered failure, got %v", err)
+	}
+	if !operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("HTTP/2 stream reset should count as interrupted, got %v", err)
+	}
+	if !isRetryableUploadError(err) {
+		t.Fatalf("HTTP/2 stream reset should remain a retryable upload error, got %v", err)
+	}
+}
+
+// A deterministic decoding failure from a complete compressed reply is not a
+// transport interruption and must not be waited out as one.
+func TestInvalidCompressedReplyIsNotRetryable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("not-gzip", 4)))
+	}))
+	defer server.Close()
+
+	uploader := operation.NewUploaderWithHttpClient(&http.Client{})
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   server.URL + "/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the invalid compressed reply")
+	}
+	if !operation.IsUploadAnswered(err) {
+		t.Fatalf("expected a 200 reply to count as answered, got %v", err)
+	}
+	if operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("deterministic gzip failure must not count as interrupted, got %v", err)
+	}
+	if isRetryableUploadError(err) {
+		t.Fatalf("deterministic gzip failure must not count as a network error, got %v", err)
+	}
+}
+
+// A complete reply with an invalid payload is an answered non-network failure,
+// even when the target host name contains a word matching the transient matcher.
+func TestMalformedReplyCannotBypassAttemptBoundByHostname(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{not json"))
+	}))
+	defer server.Close()
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(server.URL, "http://"))
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	uploader := operation.NewUploaderWithHttpClient(&http.Client{Transport: transport})
+	_, err := uploader.UploadData(context.Background(), []byte("chunk bytes"), &operation.UploadOption{
+		UploadUrl:   "http://transport-volume.example/1,01abc",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded despite the malformed 200 reply")
+	}
+	if !operation.IsUploadAnswered(err) {
+		t.Fatalf("expected a 200 reply to count as answered, got %v", err)
+	}
+	if operation.IsUploadResponseInterrupted(err) {
+		t.Fatalf("complete malformed reply must not count as interrupted, got %v", err)
+	}
+	if isRetryableUploadError(err) {
+		t.Fatalf("malformed reply must not count as a network error via its host name, got %v", err)
+	}
+}
+
+// An upload failure the target answered with an HTTP status is not a network
+// interruption: matching keywords in the formatted target URL would let a
+// host name containing "unavailable" make both loops retry it forever. Use a
+// 409 without the refused-before-append marker so the uploader returns it
+// without its own long reassignment loop, keeping this regression test fast.
+func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
+	prevRetryWaitTime, prevGrace := util.RetryWaitTime, sourceRecoveryGrace
+	util.RetryWaitTime, sourceRecoveryGrace = time.Millisecond, 0
+	t.Cleanup(func() { util.RetryWaitTime, sourceRecoveryGrace = prevRetryWaitTime, prevGrace })
+
+	sourceVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer sourceVolume.Close()
+
+	var uploads atomic.Int32
+	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		uploads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"error":"checksum failed"}`)
+	}))
+	defer targetVolume.Close()
+	targetAddr := strings.TrimPrefix(targetVolume.URL, "http://")
+
+	// The assigned host contains "unavailable", a transient keyword, while the
+	// connection still reaches the local target that answers 409.
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, targetAddr)
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	uploadClient := &http.Client{Transport: transport}
+
+	targetServer := func(t *testing.T) string {
+		t.Helper()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		server := grpc.NewServer()
+		filer_pb.RegisterSeaweedFilerServer(server, &cipherTargetFiler{cipher: false, volume: "unavailable-target.example:8080"})
+		go server.Serve(listener)
+		t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+		return listener.Addr().String()
+	}
+
+	t.Run("chunk upload", func(t *testing.T) {
+		live := &filer_pb.Entry{
+			Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "5617,01abc", Size: uint64(len("chunk bytes"))}},
+		}
+		fs := &FilerSink{
+			filerSource:    startSourceFilerWithEntry(t, live, strings.TrimPrefix(sourceVolume.URL, "http://"), "5617"),
+			grpcAddress:    targetServer(t),
+			grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			dir:            "/dst",
+			executor:       util.NewLimitedConcurrentExecutor(1),
+		}
+		fs.SetUploader(operation.NewUploaderWithHttpClient(uploadClient))
+		fs.SetDisableErrorRetry(true)
+
+		done := make(chan error, 1)
+		go func() {
+			_, fetchErr := fs.fetchAndWrite(live.Chunks[0], "/dst/x.bin", live, "")
+			done <- fetchErr
+		}()
+		select {
+		case fetchErr := <-done:
+			require.ErrorContains(t, fetchErr, "checksum failed")
+			require.NotZero(t, uploads.Swap(0), "the target answered the upload")
+		case <-time.After(10 * time.Second):
+			t.Fatal("fetchAndWrite kept retrying an answered upload failure because the target host contains a transient keyword")
+		}
+	})
+
+	t.Run("manifest upload", func(t *testing.T) {
+		live := &filer_pb.Entry{
+			Name:       "x.bin",
+			Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "7,01abc", Size: 11}},
+		}
+		fs := &FilerSink{
+			filerSource:    startSourceFilerWithEntry(t, live, "", "7"),
+			grpcAddress:    targetServer(t),
+			grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			dir:            "/dst",
+			executor:       util.NewLimitedConcurrentExecutor(1),
+		}
+		fs.SetUploader(operation.NewUploaderWithHttpClient(uploadClient))
+		fs.SetDisableErrorRetry(true)
+
+		done := make(chan error, 1)
+		go func() {
+			_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11))
+			done <- uploadErr
+		}()
+		select {
+		case uploadErr := <-done:
+			require.ErrorContains(t, uploadErr, "checksum failed")
+			require.NotZero(t, uploads.Swap(0), "the target answered the upload")
+		case <-time.After(10 * time.Second):
+			t.Fatal("uploadManifestChunk kept retrying an answered upload failure because the target host contains a transient keyword")
+		}
+	})
+}
+
+// A busy target (503 backpressure) does not end the manifest upload either: the
+// manifest is uploaded once capacity returns.
+func TestUploadManifestChunkKeepsRetryingTargetBackpressure(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = time.Millisecond
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+
+	var uploadHits atomic.Int32
+	const busyAnswers = 3
+	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if uploadHits.Add(1) <= busyAnswers {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":"refused: container memory is near its limit, retry later"}`)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"size":11}`)
+	}))
+	defer targetVolume.Close()
+
+	targetAddr := strings.TrimPrefix(targetVolume.URL, "http://")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	targetServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(targetServer, &cipherTargetFiler{cipher: false, volume: targetAddr})
+	go targetServer.Serve(listener)
+	t.Cleanup(func() { targetServer.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
+
+	live := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "7,01abc", Size: 11, IsChunkManifest: true}},
+	}
+	fs := &FilerSink{
+		filerSource:    startSourceFilerWithEntry(t, live, "", "7"),
+		grpcAddress:    listener.Addr().String(),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		dir:            "/dst",
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	done := make(chan error, 1)
+	go func() {
+		_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11))
+		done <- uploadErr
+	}()
+	select {
+	case uploadErr := <-done:
+		if uploadErr != nil {
+			t.Fatalf("backpressure that cleared must not fail the manifest upload: %v", uploadErr)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("uploadManifestChunk did not resume after target backpressure cleared")
+	}
+	if got := uploadHits.Load(); got <= busyAnswers {
+		t.Fatalf("target was uploaded %d times, want the %d busy answers plus the successful one", got, busyAnswers)
 	}
 }

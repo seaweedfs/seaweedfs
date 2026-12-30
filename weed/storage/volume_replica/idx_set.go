@@ -2,6 +2,7 @@ package volume_replica
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"time"
@@ -93,11 +94,11 @@ func SelectSourceIfIndexesMatch(grpcDialOption grpc.DialOption, vid needle.Volum
 		}
 	}()
 	for _, loc := range locations {
-		status := GetReplicaStatus(grpcDialOption, vid, loc)
+		status := GetReplicaStatus(context.Background(), grpcDialOption, vid, loc)
 		if status.Error != nil {
 			return wdclient.Location{}, fmt.Errorf("volume %d: replica status %s: %w", vid, loc.Url, status.Error)
 		}
-		data, err := copyReplicaIndex(grpcDialOption, vid, collection, loc.ServerAddress())
+		data, err := copyReplicaIndex(context.Background(), grpcDialOption, vid, collection, loc.ServerAddress())
 		if err != nil {
 			return wdclient.Location{}, fmt.Errorf("volume %d: read .idx from %s: %w", vid, loc.Url, err)
 		}
@@ -315,12 +316,12 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 }
 
 // ReadReplicaIndex streams a replica's .idx into an in-memory compact map.
-func ReadReplicaIndex(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) (*needle_map.MemDb, error) {
+func ReadReplicaIndex(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) (*needle_map.MemDb, error) {
 	db := needle_map.NewMemDb()
 	if db == nil {
 		return nil, fmt.Errorf("failed to allocate in-memory needle DB")
 	}
-	if err := loadReplicaIndex(db, grpcDialOption, vid, collection, server); err != nil {
+	if err := loadReplicaIndex(ctx, db, grpcDialOption, vid, collection, server); err != nil {
 		db.Close()
 		return nil, err
 	}

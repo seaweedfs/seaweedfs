@@ -814,6 +814,24 @@ func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
 	}
 }
 
+func TestDownloadFileRangeNotFoundWrapsErrNotFound(t *testing.T) {
+	InitGlobalHttpClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	_, _, resp, err := DownloadFileWithClient(GetGlobalHttpClient(), server.URL+"/3,01637037d6", "", 10)
+	CloseResponse(resp)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("resumed range 404: err = %v, want ErrNotFound", err)
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("resumed range 404: err = %v, want HTTPStatusError with status 404", err)
+	}
+}
+
 // A 404's headers tell whether a volume server not holding the volume caused
 // it; DownloadFile must return them with ErrNotFound.
 func TestDownloadFileNotFoundReturnsHeaders(t *testing.T) {

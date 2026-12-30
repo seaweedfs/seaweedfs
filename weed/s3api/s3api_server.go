@@ -227,12 +227,31 @@ func isWildcardHost(host string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
+// metadataFollowStart is where the subscription to the metadata log starts: how
+// far the reads of the filer go now.
+func metadataFollowStart(option *S3ApiServerOption) int64 {
+	startTsNs := time.Now().UnixNano()
+	if err := pb.WithOneOfGrpcFilerClients(false, option.Filers, option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tsNs, err := filer_pb.LogPosition(ctx, client, "/")
+		if tsNs > 0 {
+			startTsNs = tsNs
+		}
+		return err
+	}); err != nil {
+		glog.Warningf("the filer does not say where to follow its changes from, starting at the time here: %v", err)
+	}
+	return startTsNs
+}
+
 func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, explicitStore string) (s3ApiServer *S3ApiServer, err error) {
 	if len(option.Filers) == 0 {
 		return nil, fmt.Errorf("at least one filer address is required")
 	}
 
-	startTsNs := time.Now().UnixNano()
+	// Before the first read that the subscription keeps current.
+	startTsNs := metadataFollowStart(option)
 
 	v := util.GetViper()
 	signingKey := v.GetString("jwt.filer_signing.key")

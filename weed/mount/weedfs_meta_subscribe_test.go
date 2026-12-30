@@ -359,3 +359,46 @@ func TestHandoverResumesWhereTheStreamWould(t *testing.T) {
 		t.Fatalf("a successor resumes from %v, want the marker's %v", time.Unix(0, resumeTsNs).UTC(), time.Unix(0, marker).UTC())
 	}
 }
+
+// positionFiler tells with a lookup how far its reads go.
+type positionFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	logTsNs int64
+}
+
+func (f *positionFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, IsDirectory: true}, LogTsNs: f.logTsNs}, nil
+}
+
+// The clock of the mount can be ahead of the filer's, and the filer can be
+// behind the other ones. The changes that the first reads do not show yet then
+// have an earlier time than it is here, and the mount would never get them.
+func TestSubscriptionStartsWhereTheReadsOfTheFilerEnd(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	position := time.Now().Add(-time.Hour).UnixNano()
+	startFakeFiler(t, wfs, &positionFiler{logTsNs: position})
+	if got, _ := wfs.metadataFollowStart(); got.UnixNano() != position {
+		t.Fatalf("the subscription starts at %v, want the position of the filer %v", got, time.Unix(0, position))
+	}
+	if got := wfs.metaCache.SubscribedTsNs(); got != position {
+		t.Fatalf("the position handed over before the first event is %v, want %v", time.Unix(0, got), time.Unix(0, position))
+	}
+}
+
+// Without a position, of an older filer or one that reads from replicas, the
+// time here has to do.
+func TestSubscriptionStartsNowWithoutAPosition(t *testing.T) {
+	for name, filer := range map[string]filer_pb.SeaweedFilerServer{
+		"no position":  &positionFiler{},
+		"a failed one": &filer_pb.UnimplementedSeaweedFilerServer{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			startFakeFiler(t, wfs, filer)
+			before := time.Now()
+			if got, _ := wfs.metadataFollowStart(); got.Before(before) || got.After(time.Now()) {
+				t.Fatalf("the subscription starts at %v, want now, %v", got, before)
+			}
+		})
+	}
+}

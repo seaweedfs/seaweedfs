@@ -1142,11 +1142,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
 				}
-				// The transaction may have committed the object before failing on
-				// the upload removal; a surviving entry references the manifests.
-				if s3a.objectMayExist(dirName, entryName) {
-					completionState.manifestsReferenced = true
-				}
+				// The object may be stored, and reference the manifests, unless
+				// the request was never sent. Another filer may not know it yet.
+				completionState.manifestsReferenced = !errors.Is(err, errFilerConnNotReady)
 				glog.Errorf("completeMultipartUpload: failed to create suspended versioning object: %v", err)
 				return s3err.ErrInternalError
 			}
@@ -1252,11 +1250,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
 			}
-			// The transaction may have committed the object before failing on
-			// the upload removal; a surviving entry references the manifests.
-			if s3a.objectMayExist(dirName, entryName) {
-				completionState.manifestsReferenced = true
-			}
+			// The object may be stored, and reference the manifests, unless
+			// the request was never sent. Another filer may not know it yet.
+			completionState.manifestsReferenced = !errors.Is(err, errFilerConnNotReady)
 			glog.Errorf("completeMultipartUpload %s/%s error: %v", dirName, entryName, err)
 			return s3err.ErrInternalError
 		}
