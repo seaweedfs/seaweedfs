@@ -20,8 +20,8 @@ use sw_client::mode;
 use sw_client::{
     compact_shadowed, in_different_buckets, new_inode, now_ns, now_unix, read_file, seek_page,
     shown_inode, upload_pieces, EntryChange, FilerClient, FilerConfig, LiveLock, LockClient,
-    LogPos, SealPiece, Security, Seek, StreamingWriteBuffer, UnsavedWrites, VolumeReader, Writer,
-    LIVE_LOCK_TTL,
+    LogPos, SealPiece, Security, Seek, SentSave, StreamingWriteBuffer, UnsavedWrites, VolumeReader,
+    Writer, LIVE_LOCK_TTL,
 };
 use tokio::runtime::Runtime;
 
@@ -176,8 +176,8 @@ struct StreamWrite {
     mtime_set: bool,
     /// The file's size when this session began or last met the stored entry.
     saved_size: u64,
-    /// The size sent by the first save since then that got no answer.
-    sent_size: Option<u64>,
+    /// The saves since then that got no answer.
+    sent: Vec<SentSave>,
     /// Inline content of the entry this session began with, staged since.
     inline: Vec<u8>,
 }
@@ -191,7 +191,7 @@ impl StreamWrite {
             base: Vec::new(),
             mtime_set: false,
             saved_size: 0,
-            sent_size: None,
+            sent: Vec::new(),
             inline: Vec::new(),
         }
     }
@@ -210,7 +210,7 @@ impl StreamWrite {
             base: entry.chunks.clone(),
             mtime_set: false,
             saved_size: size,
-            sent_size: None,
+            sent: Vec::new(),
             inline: entry.content.clone(),
         }
     }
@@ -236,6 +236,9 @@ impl StreamWrite {
     /// `uploaded`/`base` chunks, so data beyond the new end can't reappear in a
     /// hole if the file is later grown or sparse-written.
     fn truncate(&mut self, new_size: u64) {
+        if new_size < self.stager.size() {
+            self.sent.clear();
+        }
         self.stager.truncate(new_size);
         self.mtime_set = false;
         self.inline
@@ -874,7 +877,7 @@ impl SeaweedFs {
         };
         self.seal_handle(fh, remaining)?;
 
-        let (dir, name, stored_inode, uploaded, inline, saved_size, sent_size, size, mtime_set) = {
+        let (dir, name, stored_inode, uploaded, inline, saved_size, sent, size, mtime_set) = {
             let mut handles = self.file_handles.lock().unwrap();
             match handles.get_mut(&fh) {
                 // Re-check orphaned: a remote delete or rename-over may have
@@ -884,8 +887,8 @@ impl SeaweedFs {
                         return Ok(());
                     };
                     let size = w.stager.size();
-                    let sent_size = w.sent_size;
-                    w.sent_size.get_or_insert(size);
+                    let sent = w.sent.clone();
+                    SentSave::note(&mut w.sent, w.uploaded.len(), size);
                     (
                         h.dir.clone(),
                         h.entry.name.clone(),
@@ -893,7 +896,7 @@ impl SeaweedFs {
                         w.uploaded.clone(),
                         w.inline.clone(),
                         w.saved_size,
-                        sent_size,
+                        sent,
                         size,
                         w.mtime_set,
                     )
@@ -906,7 +909,7 @@ impl SeaweedFs {
             inline: &inline,
             saved_size,
             size,
-            sent_size,
+            sent: &sent,
             mtime: (!mtime_set).then(now_unix),
         };
         let saved =
@@ -1691,7 +1694,7 @@ impl Filesystem for SeaweedFs {
                         if let (Some(w), Some(ns)) = (h.write.as_mut(), size) {
                             w.truncate(ns);
                             w.saved_size = ns;
-                            w.sent_size = None;
+                            w.sent.clear();
                             h.dirty = true;
                         }
                         if let (Some(w), Some(_)) = (h.write.as_mut(), mtime) {

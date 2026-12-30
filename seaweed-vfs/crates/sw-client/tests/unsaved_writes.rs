@@ -4,7 +4,7 @@
 mod fake_filer;
 use fake_filer::{append, chunks, file, FakeFiler};
 use sw_client::filer_pb::{Entry, FileChunk};
-use sw_client::{EntryChange, InlineChanged, UnsavedWrites};
+use sw_client::{EntryChange, InlineChanged, SentSave, UnsavedWrites};
 
 fn chunk(fid: &str, offset: i64, size: u64, ts: i64) -> FileChunk {
     FileChunk {
@@ -16,12 +16,21 @@ fn chunk(fid: &str, offset: i64, size: u64, ts: i64) -> FileChunk {
     }
 }
 
-/// The same writes, after a save that sent `sent_size` got no answer.
-fn again(uploaded: &[FileChunk], size: u64, sent_size: u64) -> UnsavedWrites<'_> {
+/// The same writes, after saves that got no answer.
+fn again<'a>(uploaded: &'a [FileChunk], size: u64, sent: &'a [SentSave]) -> UnsavedWrites<'a> {
     UnsavedWrites {
-        sent_size: Some(sent_size),
+        sent,
         ..writes(uploaded, size)
     }
+}
+
+/// Saves of so many uploads and of the size.
+fn sent(saves: &[(usize, u64)]) -> Vec<SentSave> {
+    let mut sent = Vec::new();
+    for &(uploads, size) in saves {
+        SentSave::note(&mut sent, uploads, size);
+    }
+    sent
 }
 
 /// Writes of a session that began with a file of 10 bytes.
@@ -31,7 +40,7 @@ fn writes(uploaded: &[FileChunk], size: u64) -> UnsavedWrites<'_> {
         inline: &[],
         saved_size: 10,
         size,
-        sent_size: None,
+        sent: &[],
         mtime: Some((5, 6)),
     }
 }
@@ -100,7 +109,9 @@ fn a_save_sent_again_grows_the_file_as_far_as_it_grew_since_the_first() {
     let mut entry = file("f", 9, &["1,a"]);
     writes(&uploaded, 15).apply(&mut entry).unwrap();
     // Its answer is lost, and the session makes the file longer.
-    again(&uploaded, 40, 15).apply(&mut entry).unwrap();
+    again(&uploaded, 40, &sent(&[(1, 15)]))
+        .apply(&mut entry)
+        .unwrap();
     assert_eq!(size(&entry), 40);
 }
 
@@ -114,15 +125,40 @@ fn a_save_sent_again_does_not_undo_a_cut_that_came_after_the_first() {
     entry.chunks[0].size = 5;
     entry.attributes.as_mut().unwrap().file_size = 5;
     let cut = entry.clone();
-    again(&uploaded, 15, 15).apply(&mut entry).unwrap();
+    again(&uploaded, 15, &sent(&[(1, 15)]))
+        .apply(&mut entry)
+        .unwrap();
     assert_eq!(entry, cut);
 
     uploaded.push(chunk("3,d", 7, 1, 8));
-    again(&uploaded, 15, 15).apply(&mut entry).unwrap();
+    again(&uploaded, 15, &sent(&[(1, 15)]))
+        .apply(&mut entry)
+        .unwrap();
     assert_eq!(
         (size(&entry), chunks(&entry)),
         (8, vec![("3,c", 5), ("3,d", 1)])
     );
+}
+
+/// The filer has deleted what the cut removed.
+#[test]
+fn a_save_sent_again_does_not_bring_back_what_was_removed_since() {
+    let uploaded = [chunk("3,c", 0, 10, 7), chunk("3,d", 10, 10, 8)];
+    let mut cut = file("f", 9, &["1,a"]);
+    writes(&uploaded, 20).apply(&mut cut).unwrap();
+    cut.chunks.retain(|c| c.file_id == "3,c");
+    cut.attributes.as_mut().unwrap().file_size = 10;
+    let mut entry = cut.clone();
+    again(&uploaded, 20, &sent(&[(2, 20)]))
+        .apply(&mut entry)
+        .unwrap();
+    assert_eq!(entry, cut);
+
+    // The first of two saves was stored, and only it: "3,d" is new.
+    let two = sent(&[(1, 10), (2, 20)]);
+    again(&uploaded, 20, &two).apply(&mut entry).unwrap();
+    assert_eq!(chunks(&entry), [("3,c", 10), ("3,d", 10)]);
+    assert_eq!(size(&entry), 20);
 }
 
 #[test]
