@@ -172,8 +172,9 @@ func (f *Filer) StartClock(self pb.ServerAddress, nodes []*master_pb.ClusterNode
 		}
 	}
 	f.startedTsNs += int64(f.metaLogInflight.clock.offset)
-	// Not before: the first save is a stamp, too.
+	// Not before: the first save is a stamp, too, and so is a flush of the restored log.
 	f.restoreMetaLogClock()
+	f.replayUnflushedMetaLog()
 	f.keepMetaLogClock(LogFlushInterval)
 }
 

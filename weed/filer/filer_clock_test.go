@@ -516,6 +516,48 @@ func TestTheKeptClockGoesByTheTimeOfMost(t *testing.T) {
 	}
 }
 
+// A start can wait for the masters for longer than the log buffer waits to flush. The
+// log that the last shutdown kept is not to be stamped by the host's clock then.
+func TestTheRestoredLogIsFlushedByTheTimeOfMost(t *testing.T) {
+	const most = -140 * time.Second
+	store := newStubFilerStore()
+	kept := time.Now().Add(-time.Hour).UnixNano()
+	last := &Filer{Store: NewFilerStoreWrapper(store)}
+	if err := last.keepUnflushedMetaLog(encodeLogRecord(t, &filer_pb.LogEntry{TsNs: kept, Data: []byte("event")})); err != nil {
+		t.Fatal(err)
+	}
+
+	f := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.1:8888", "", "", "", "", 255, nil)
+	f.LocalMetaLogBuffer.ShutdownLogBuffer()
+	const logFile = SystemLogDir + "/2026-01-01/00-00.00000001"
+	f.LocalMetaLogBuffer = log_buffer.NewLogBuffer("local", time.Hour, func(_ *log_buffer.LogBuffer, _, stopTime time.Time, _ []byte, _, _ int64) {
+		if err := f.commitAppendedChunk(context.Background(), logFile, &filer_pb.FileChunk{FileId: "1,01"}, 0, stopTime.UnixNano()); err != nil {
+			t.Error(err)
+		}
+	}, nil, nil)
+	t.Cleanup(func() {
+		close(f.deletionQuit)
+		f.LocalMetaLogBuffer.ShutdownLogBuffer()
+	})
+	for _, clock := range addTestMasters(t, f, 3) {
+		clock.Store(int64(most))
+	}
+	f.SetStore(store)
+	f.LocalMetaLogBuffer.ForceFlush()
+	f.StartClock("10.0.0.1:8888", nil)
+	f.LocalMetaLogBuffer.ForceFlush()
+
+	entry, err := f.FindEntry(context.Background(), logFile)
+	if err != nil {
+		t.Fatalf("the restored log is not flushed: %v", err)
+	}
+	for what, tsNs := range map[string]int64{"flushed chunk": entry.GetChunks()[0].ModifiedTsNs, "next stamp": f.LogFenceTsNs()} {
+		if ahead := time.Until(time.Unix(0, tsNs)); (ahead - most).Abs() > 5*time.Second {
+			t.Errorf("the %s is %v ahead of the host's clock, want %v", what, ahead, most)
+		}
+	}
+}
+
 // follow returns a filer with a store of its own, and its subscription to p.
 func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan struct{}) error) {
 	address := serveTestPeer(t, p)
