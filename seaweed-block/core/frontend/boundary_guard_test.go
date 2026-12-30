@@ -19,8 +19,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -59,9 +59,9 @@ var forbiddenMinters = []forbiddenMinter{
 }
 
 func TestFrontendCannotMintAuthority_BoundaryGuard(t *testing.T) {
-	root, err := findFrontendPkgRoot(t)
+	root, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("findFrontendPkgRoot: %v", err)
+		t.Fatalf("package directory: %v", err)
 	}
 
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
@@ -178,19 +178,3 @@ func importAliasMap(f *ast.File) map[string]string {
 	}
 	return m
 }
-
-// findFrontendPkgRoot returns the directory containing the
-// core/frontend package. Uses runtime.Caller so the walk starts
-// at the package root regardless of the `go test` cwd.
-func findFrontendPkgRoot(t *testing.T) (string, error) {
-	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return "", &pkgRootError{"runtime.Caller failed"}
-	}
-	return filepath.Dir(file), nil
-}
-
-type pkgRootError struct{ msg string }
-
-func (e *pkgRootError) Error() string { return e.msg }
