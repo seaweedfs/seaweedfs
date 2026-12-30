@@ -130,6 +130,29 @@ func checkNullPartitions(groups []equalityDeleteGroup, bin compactionBin, specs 
 	return nil
 }
 
+// equalityDeleteScopes is the groups checkNullPartitions needs, for planning:
+// where the equality deletes apply, without reading the delete files. One whose
+// scope cannot be decided is left to execution, which reports it.
+func equalityDeleteScopes(entries []iceberg.ManifestEntry, predicate *partitionPredicate, specs map[int]iceberg.PartitionSpec, current, schema *iceberg.Schema) ([]equalityDeleteGroup, error) {
+	var groups []equalityDeleteGroup
+	for _, entry := range entries {
+		if entry.DataFile().ContentType() != iceberg.EntryContentEqDeletes {
+			continue
+		}
+		inScope, err := deleteInPredicateScope(entry, predicate, specs, current, schema)
+		if err != nil {
+			return nil, err
+		}
+		if !inScope {
+			continue
+		}
+		if scope, err := deleteFileScope(entry.DataFile(), specs, schema); err == nil {
+			groups = append(groups, equalityDeleteGroup{Scope: scope})
+		}
+	}
+	return groups, nil
+}
+
 // lostPartitionFields names the fields of a partition key whose null may be a
 // lost value: the current schema lacks their column.
 func lostPartitionFields(spec iceberg.PartitionSpec, partKey string, current *iceberg.Schema) []string {

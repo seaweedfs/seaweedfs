@@ -596,6 +596,51 @@ func TestCompactionWithAWhereFilterLeavesPartitionsThatWereLostAlone(t *testing.
 	}
 }
 
+// Planning proposes no compaction that would leave every bin alone, and still
+// proposes one for a table whose partitions are intact.
+func TestCompactionIsNotPlannedForPartitionsThatWereLost(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	for _, tc := range []struct {
+		name  string
+		lost  func(wholePassFile) bool
+		where string
+		want  bool
+	}{
+		{"intact", func(wholePassFile) bool { return false }, "", true},
+		{"intact, where", func(wholePassFile) bool { return false }, "name_again = 'a'", true},
+		{"data files lost", func(f wholePassFile) bool { return f.Content == iceberg.EntryContentData }, "", false},
+		{"deletes lost", func(f wholePassFile) bool { return f.Content != iceberg.EntryContentData }, "", false},
+		{"deletes lost, where", func(f wholePassFile) bool { return f.Content != iceberg.EntryContentData }, "name_again = 'a'", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			files := slices.DeleteFunc(wholePassFiles(), func(f wholePassFile) bool { return slices.Contains(f.EqFields, 2) || f.SpecID == 0 })
+			for i := range files {
+				if tc.lost(files[i]) {
+					files[i].Partition = map[int]any{wholePassNameField: nil}
+				}
+			}
+			meta := populateWholePassTable(t, fs, files, table.UnsortedSortOrder,
+				iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}))
+			manifests, err := loadCurrentManifests(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.dataPath(), meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			predicate, err := parsePartitionPredicate(tc.where, meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := compactionEligibility(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.dataPath(), manifests, wholePassConfig("binpack"), meta, predicate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("planned = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // A v1 table keeps a removed partition field as void, and its value is null by
 // definition: no partition was lost there, so the bin compacts. The same null
 // under an identity field may be a lost value.
