@@ -374,7 +374,7 @@ func (f *positionFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Lo
 // behind the other ones. The changes that the first reads do not show yet then
 // have an earlier time than it is here, and the mount would never get them.
 func TestSubscriptionStartsWhereTheReadsOfTheFilerEnd(t *testing.T) {
-	wfs := newHandoverWFS(t)
+	wfs := newInvalidateTestWFS(t)
 	position := time.Now().Add(-time.Hour).UnixNano()
 	startFakeFiler(t, wfs, &positionFiler{logTsNs: position})
 	if got, _ := wfs.metadataFollowStart(); got.UnixNano() != position {
@@ -393,7 +393,7 @@ func TestSubscriptionStartsNowWithoutAPosition(t *testing.T) {
 		"a failed one": &filer_pb.UnimplementedSeaweedFilerServer{},
 	} {
 		t.Run(name, func(t *testing.T) {
-			wfs := newHandoverWFS(t)
+			wfs := newInvalidateTestWFS(t)
 			startFakeFiler(t, wfs, filer)
 			before := time.Now()
 			if got, _ := wfs.metadataFollowStart(); got.Before(before) || got.After(time.Now()) {
