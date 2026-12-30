@@ -16,13 +16,13 @@ pub mod filer_pb {
 
 mod cache;
 pub mod filer;
-pub mod grpc_tls;
 pub mod inode;
 pub mod location_cache;
 pub mod lock;
 pub mod mode;
 pub mod read;
 pub mod security;
+pub mod tls;
 pub mod transport;
 pub mod wbuf;
 pub mod write;
@@ -38,7 +38,6 @@ pub use filer::{
     enforce_inode_condition, is_unavailable, seek_page, AssignVolumeOptions, Assignment, EntryPage,
     FilerClient, FilerConfig, LogPos, PatchRefused, Seek, VolumeLocation, XattrMust,
 };
-pub use grpc_tls::GrpcTls;
 pub use inode::{bucket_dir, in_different_buckets, new_inode, only_indexed, shown_inode};
 pub use location_cache::{LocationCache, DEFAULT_RETAIN_GENERATIONS};
 pub use lock::{LiveLock, LockClient, LIVE_LOCK_TTL};
@@ -47,8 +46,9 @@ pub use read::{
     unpublished_covered, ChunkDecoder, ReadOptions, ResolvedChunks, VolumeReader,
 };
 pub use security::{Security, SigningKey};
+pub use tls::{GrpcTls, HttpsTls};
 pub use transport::{
-    install_crypto_provider, is_not_written, CommitAmbiguous, HttpTransport, HttpsTls, NotWritten,
+    install_crypto_provider, is_not_written, CommitAmbiguous, HttpTransport, NotWritten,
     VolumeTransport, VolumeWriteReceipt,
 };
 pub use wbuf::{SealPiece, StreamingWriteBuffer};

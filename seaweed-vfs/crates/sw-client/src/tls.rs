@@ -1,20 +1,23 @@
-//! gRPC TLS as weed clients do it: the server's certificate has to chain to
+//! TLS as weed clients do it. For gRPC the server's certificate has to chain to
 //! `grpc.ca`, and is checked against the host dialed only with
 //! `verify_server_host`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
+use rustls::client::{
+    verify_server_cert_signed_by_trust_anchor, verify_server_name, ResolvesClientCert,
+};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -41,6 +44,32 @@ pub struct GrpcTls {
     pub allowed_wildcard_domain: String,
 }
 
+/// `https.client` in security.toml, for the volume servers.
+#[derive(Clone, Debug, Default)]
+pub struct HttpsTls {
+    /// The system roots without one.
+    pub ca: Option<PathBuf>,
+    /// Certificate and key, looked at for every connection, so that renewed ones
+    /// are taken up.
+    pub identity: Option<(PathBuf, PathBuf)>,
+    pub insecure_skip_verify: bool,
+}
+
+fn roots(ca: &Path) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for cert in certificates(ca)? {
+        roots.add(cert).with_context(|| ca.display().to_string())?;
+    }
+    Ok(roots)
+}
+
+fn certified_key(cert: &Path, key: &Path) -> Result<CertifiedKey> {
+    let certs = certificates(cert)?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| anyhow!("{}: {e}", key.display()))?;
+    CertifiedKey::from_der(certs, key, &rustls::crypto::ring::default_provider())
+        .with_context(|| cert.display().to_string())
+}
+
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let found: Vec<_> = CertificateDer::pem_file_iter(path)
         .and_then(|certs| certs.collect())
@@ -54,24 +83,16 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 impl GrpcTls {
     pub(crate) fn client_config(&self) -> Result<ClientConfig> {
         crate::transport::install_crypto_provider();
-        let mut roots = RootCertStore::empty();
-        for ca in certificates(&self.ca)? {
-            roots
-                .add(ca)
-                .with_context(|| self.ca.display().to_string())?;
-        }
-        let key = PrivateKeyDer::from_pem_file(&self.key)
-            .map_err(|e| anyhow!("{}: {e}", self.key.display()))?;
+        let identity = certified_key(&self.cert, &self.key)?;
         let mut config = ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier {
-                roots,
+                roots: roots(&self.ca)?,
                 algorithms: rustls::crypto::ring::default_provider()
                     .signature_verification_algorithms,
-                tls: self.clone(),
+                tls: Some(self.clone()),
             }))
-            .with_client_auth_cert(certificates(&self.cert)?, key)
-            .with_context(|| self.cert.display().to_string())?;
+            .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(identity)));
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(config)
     }
@@ -109,11 +130,79 @@ impl GrpcTls {
     }
 }
 
+impl HttpsTls {
+    pub(crate) fn client_config(&self) -> Result<ClientConfig> {
+        crate::transport::install_crypto_provider();
+        let builder = ClientConfig::builder();
+        let builder = if self.insecure_skip_verify {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Verifier {
+                    roots: RootCertStore::empty(),
+                    algorithms: rustls::crypto::ring::default_provider()
+                        .signature_verification_algorithms,
+                    tls: None,
+                }))
+        } else if let Some(ca) = &self.ca {
+            builder.with_root_certificates(roots(ca)?)
+        } else {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            builder.with_root_certificates(roots)
+        };
+        Ok(match &self.identity {
+            Some((cert, key)) => {
+                builder.with_client_cert_resolver(Arc::new(Identity::load(cert, key)?))
+            }
+            None => builder.with_no_client_auth(),
+        })
+    }
+}
+
+/// A client certificate that follows its files. While they do not fit each
+/// other, the last ones that did are used.
+#[derive(Debug)]
+struct Identity {
+    cert: PathBuf,
+    key: PathBuf,
+    last: Mutex<Arc<CertifiedKey>>,
+}
+
+impl Identity {
+    fn load(cert: &Path, key: &Path) -> Result<Self> {
+        Ok(Self {
+            cert: cert.into(),
+            key: key.into(),
+            last: Mutex::new(Arc::new(certified_key(cert, key)?)),
+        })
+    }
+
+    fn current(&self) -> Arc<CertifiedKey> {
+        let mut last = self.last.lock().unwrap();
+        match certified_key(&self.cert, &self.key) {
+            Ok(identity) => *last = Arc::new(identity),
+            Err(e) => log::warn!("keeping the last client certificate: {e:#}"),
+        }
+        last.clone()
+    }
+}
+
+impl ResolvesClientCert for Identity {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        Some(self.current())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug)]
 struct Verifier {
     roots: RootCertStore,
     algorithms: WebPkiSupportedAlgorithms,
-    tls: GrpcTls,
+    /// `None` accepts every certificate.
+    tls: Option<GrpcTls>,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -125,6 +214,9 @@ impl ServerCertVerifier for Verifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        let Some(tls) = &self.tls else {
+            return Ok(ServerCertVerified::assertion());
+        };
         let cert = ParsedCertificate::try_from(end_entity)?;
         verify_server_cert_signed_by_trust_anchor(
             &cert,
@@ -133,10 +225,10 @@ impl ServerCertVerifier for Verifier {
             now,
             self.algorithms.all,
         )?;
-        if self.tls.verify_host {
+        if tls.verify_host {
             verify_server_name(&cert, server_name)?;
         }
-        if !self.tls.allows(end_entity)? {
+        if !tls.allows(end_entity)? {
             return Err(rustls::Error::General(
                 "the server's certificate has none of the allowed_server_commonNames".into(),
             ));
@@ -209,7 +301,27 @@ fn in_domain(name: &str, domain: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::in_domain;
+    use super::{in_domain, Identity};
+
+    #[test]
+    fn a_renewed_certificate_is_taken_up() {
+        let certs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tls");
+        let read = |name: &str| std::fs::read_to_string(format!("{certs}/{name}")).unwrap();
+        let dir = std::env::temp_dir().join(format!("sw-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, read("cert.pem")).unwrap();
+        std::fs::write(&key, read("key.pem")).unwrap();
+        let identity = Identity::load(&cert, &key).unwrap();
+        let first = identity.current().cert.len();
+        std::fs::write(&cert, read("cert.pem") + &read("ca.pem")).unwrap();
+        let renewed = identity.current().cert.len();
+        // Not the certificate of the key.
+        std::fs::write(&cert, read("ca.pem")).unwrap();
+        let kept = identity.current().cert.len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((first, renewed, kept), (1, 2, 2));
+    }
 
     #[test]
     fn a_name_is_in_a_domain() {

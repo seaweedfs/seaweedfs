@@ -2,6 +2,7 @@
 //! gRPC and the volume servers' HTTPS, and the keys that sign volume reads and
 //! metadata subscriptions.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,8 +11,8 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
-use crate::grpc_tls::GrpcTls;
-use crate::transport::{HttpTransport, HttpsTls};
+use crate::tls::{GrpcTls, HttpsTls};
+use crate::transport::HttpTransport;
 
 const FILE_NAME: &str = "security.toml";
 
@@ -88,18 +89,20 @@ impl Security {
     /// it. No file is fine. One that cannot be read is an error: going on without
     /// it would be in plaintext.
     pub fn load() -> Result<Self> {
-        let env = |name: &str| std::env::var(name).ok();
+        let env = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
         let current_dir = std::env::current_dir().ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let path = find(&candidates(current_dir.as_deref(), home.as_deref()))?;
-        let security = Self::read(path.as_deref(), &env)?;
+        let security = Self::read(path.as_deref(), env)?;
         if let Some(path) = path {
             log::info!("security settings from {}", path.display());
         }
         Ok(security)
     }
 
-    fn read(path: Option<&Path>, env: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+    fn read(path: Option<&Path>, env: HashMap<String, String>) -> Result<Self> {
         let table = match path {
             // The parser's own message can quote a key.
             Some(path) => std::fs::read_to_string(path)
@@ -160,18 +163,18 @@ fn find(candidates: &[PathBuf]) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-struct Settings<'a> {
+struct Settings {
     table: toml::Table,
-    env: &'a dyn Fn(&str) -> Option<String>,
+    env: HashMap<String, String>,
 }
 
-impl Settings<'_> {
+impl Settings {
     /// A dotted key, from its `WEED_` variable or else the file. Empty is unset,
     /// and case does not matter, as for viper.
     fn get(&self, key: &str) -> Option<String> {
         let name = format!("WEED_{}", key.to_uppercase().replace('.', "_"));
-        if let Some(value) = (self.env)(&name).filter(|v| !v.is_empty()) {
-            return Some(value);
+        if let Some(value) = self.env.get(&name).filter(|v| !v.is_empty()) {
+            return Some(value.clone());
         }
         fn entry<'t>(table: &'t toml::Table, key: &str) -> Option<&'t toml::Value> {
             table
@@ -229,41 +232,66 @@ impl Settings<'_> {
                 .or_else(|| self.get(&format!("grpc.{name}")))
                 .unwrap_or_default()
         };
+        let allowed_names = first("allowed_server_commonNames");
+        let allowed_wildcard_domain = first("allowed_server_wildcard_domain");
+        if allowed_names.is_empty() && allowed_wildcard_domain.is_empty() {
+            if let Some(key) = self.per_target_allowlist() {
+                bail!("{key} is set, but a mount has one allowlist for every server: set grpc.client.allowed_server_commonNames");
+            }
+        }
         let tls = GrpcTls {
             ca: ca.into(),
             cert,
             key,
             verify_host: self.get_bool("grpc.client.verify_server_host")
                 || self.get_bool("grpc.verify_server_host"),
-            allowed_names: first("allowed_server_commonNames")
+            allowed_names: allowed_names
                 .split(',')
                 .map(|name| name.trim().to_string())
                 .filter(|name| !name.is_empty())
                 .collect(),
-            allowed_wildcard_domain: first("allowed_server_wildcard_domain"),
+            allowed_wildcard_domain,
         };
         tls.client_config()?;
         Ok(Some(tls))
+    }
+
+    /// A `grpc.client.<target>_allowed_server_*` that is set. Nothing applies it
+    /// here, and passing it over would let any server in, so weed refuses it too.
+    fn per_target_allowlist(&self) -> Option<String> {
+        let section = |table: &toml::Table, key: &str| {
+            let found = table
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key));
+            found.and_then(|(_, value)| value.as_table().cloned())
+        };
+        let client = section(&self.table, "grpc").and_then(|grpc| section(&grpc, "client"));
+        let in_file = client.iter().flat_map(|client| client.keys().cloned());
+        let in_env = self
+            .env
+            .keys()
+            .filter_map(|name| name.strip_prefix("WEED_GRPC_CLIENT_").map(str::to_string));
+        in_file
+            .chain(in_env)
+            .map(|name| format!("grpc.client.{}", name.to_lowercase()))
+            .filter(|key| {
+                key.ends_with("_allowed_server_commonnames")
+                    || key.ends_with("_allowed_server_wildcard_domain")
+            })
+            .find(|key| self.get(key).is_some())
     }
 
     fn https_tls(&self) -> Result<Option<HttpsTls>> {
         if !self.get_bool("https.client.enabled") {
             return Ok(None);
         }
-        let read = |path: PathBuf| {
-            std::fs::read(&path).with_context(|| format!("https.client: {}", path.display()))
-        };
-        let (cert_pem, key_pem) = match self.pair("https.client.cert", "https.client.key")? {
-            Some((cert, key)) => (Some(read(cert)?), Some(read(key)?)),
-            None => (None, None),
-        };
-        let ca = self.get("https.client.ca");
-        Ok(Some(HttpsTls {
-            ca_pem: ca.map(|ca| read(ca.into())).transpose()?,
-            cert_pem,
-            key_pem,
+        let tls = HttpsTls {
+            ca: self.get("https.client.ca").map(PathBuf::from),
+            identity: self.pair("https.client.cert", "https.client.key")?,
             insecure_skip_verify: self.get_bool("https.client.insecure_skip_verify"),
-        }))
+        };
+        tls.client_config().context("https.client")?;
+        Ok(Some(tls))
     }
 }
 
@@ -275,11 +303,11 @@ mod tests {
 
     fn read(content: &str, env: &[(&str, &str)]) -> Result<Security> {
         let table = content.replace("$CERTS", CERTS).parse().unwrap();
-        let env = |name: &str| {
-            let found = env.iter().find(|(n, _)| *n == name);
-            found.map(|(_, value)| value.to_string())
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let settings = Settings {
+            table,
+            env: env.collect(),
         };
-        let settings = Settings { table, env: &env };
         Ok(Security {
             grpc_tls: settings.grpc_tls()?,
             https_tls: settings.https_tls()?,
@@ -314,8 +342,24 @@ mod tests {
         assert_eq!(grpc.allowed_names, ["b", "c"]);
         assert!(grpc.verify_host);
         let https = s.https_tls.unwrap();
-        assert!(https.ca_pem.is_some() && https.cert_pem.is_none());
+        assert!(https.ca.is_some() && https.identity.is_none());
         assert!(s.read_key.is_some());
+    }
+
+    #[test]
+    fn an_allowlist_that_nothing_applies_is_an_error() {
+        let client = "[grpc]\nca = \"$CERTS/ca.pem\"\n[grpc.client]\n\
+                      cert = \"$CERTS/cert.pem\"\nkey = \"$CERTS/key.pem\"\n";
+        let in_file = format!("{client}filer_allowed_server_commonNames = \"a\"\n");
+        let in_env = [("WEED_GRPC_CLIENT_FILER_ALLOWED_SERVER_COMMONNAMES", "a")];
+        assert!(read(client, &[]).is_ok());
+        assert!(read(&in_file, &[]).is_err());
+        assert!(read(client, &in_env).is_err());
+        assert!(read(
+            &format!("{in_file}allowed_server_commonNames = \"b\"\n"),
+            &[]
+        )
+        .is_ok());
     }
 
     #[test]
@@ -338,8 +382,7 @@ mod tests {
         let found = find(&[dir.join("none").join(FILE_NAME), path.clone()]);
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "[jwt.signing.read]\nkey = secret\n").unwrap();
-        let env = |_: &str| None;
-        let error = Security::read(Some(&path), &env).unwrap_err();
+        let error = Security::read(Some(&path), HashMap::new()).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(found.is_err());
         assert!(!format!("{error:#}").contains("secret"), "{error:#}");
