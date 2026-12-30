@@ -240,7 +240,7 @@ func (t *Target) enterAdmin(ctx context.Context, s *Session, cd *ConnectData) (*
 			return nil, busy
 		}
 		t.logger.Printf("nvme: a new login of %s ends its login cntlid=%d", t.hostText(cd), old.cntlID)
-		t.endLogin(old)
+		t.endLogin(old, nil)
 		select {
 		case <-old.ended:
 		case <-ctx.Done():
@@ -318,18 +318,21 @@ func (t *Target) claimed(cd *ConnectData) (*adminController, uint16, string) {
 }
 
 // endLogin marks the login of ctrl closing and closes its connections. It does
-// not wait: each session leaves when its commands have ended.
-func (t *Target) endLogin(ctrl *adminController) {
+// not wait: each session leaves when its commands have ended. answering, if any,
+// still sends the answer to its Disconnect and then closes by itself.
+func (t *Target) endLogin(ctrl *adminController, answering *Session) {
 	t.ctrlMu.Lock()
 	defer t.ctrlMu.Unlock()
-	ctrl.endLogin()
+	ctrl.endLogin(answering)
 }
 
 // endLogin: the caller holds the target's ctrlMu.
-func (c *adminController) endLogin() {
+func (c *adminController) endLogin(answering *Session) {
 	c.closing = true
 	for s := range c.sessions {
-		_ = s.conn.Close()
+		if s != answering {
+			_ = s.conn.Close()
+		}
 	}
 }
 
