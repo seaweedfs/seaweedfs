@@ -1096,21 +1096,6 @@ func isVectorsRequest(r *http.Request) bool {
 	return strings.Contains(r.URL.Query().Get("X-Amz-Credential"), "/s3vectors/")
 }
 
-func loadClientCAPool(caCertFile string) (*x509.CertPool, error) {
-	pool := x509.NewCertPool()
-	if caCertFile == "" {
-		return pool, nil
-	}
-	pem, err := os.ReadFile(caCertFile)
-	if err != nil {
-		return nil, fmt.Errorf("error reading CA certificate: %w", err)
-	}
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("no valid certificates found in %s", caCertFile)
-	}
-	return pool, nil
-}
-
 // deriveLanceStorageEndpoint picks the endpoint the Lance namespace puts in
 // storage_options. It falls back to the advertised -ip where the Iceberg
 // derivation gives up, because the two clients are not in the same position: a
