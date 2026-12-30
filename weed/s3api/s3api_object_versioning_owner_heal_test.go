@@ -3,6 +3,8 @@ package s3api
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,14 +16,26 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// laggingFiler calls afterList when it has answered a listing.
+// laggingFiler calls afterList when it has answered a listing, and afterRefetch
+// when it has answered a lookup of a .versions directory after that.
 type laggingFiler struct {
 	*ambiguousPutFiler
-	afterList func()
+	afterList    func()
+	afterRefetch func()
+	listed       atomic.Bool
+}
+
+func (f *laggingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := f.ambiguousPutFiler.LookupDirectoryEntry(ctx, req)
+	if f.listed.Load() && strings.HasSuffix(req.Name, s3_constants.VersionsFolder) {
+		f.afterRefetch()
+	}
+	return resp, err
 }
 
 func (f *laggingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	err := f.ambiguousPutFiler.ListEntries(req, stream)
+	f.listed.Store(true)
 	f.afterList()
 	return err
 }
@@ -50,6 +64,9 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 	}
 
 	const (
+		// refetched: a repair that asks the lagging filer once more after the
+		// listing gets the owner from there on; one that does not never does.
+		refetched   = "owner back after a lagging re-fetch"
 		reachable   = "owner reachable"
 		unreachable = "owner unreachable"
 		back        = "owner back after the lagging listing"
@@ -60,15 +77,18 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 		shared    *filer_pb.Entry
 		ownerOnly *filer_pb.Entry
 		ownerPath string
+		// ownerPointer is a latest pointer that the lagging filer misses.
+		ownerPointer string
 	}{
 		{name: "null object", shared: marker, ownerOnly: null, ownerPath: "/buckets/b/obj"},
 		{name: "null object over a null marker", shared: nullMarker, ownerOnly: null, ownerPath: "/buckets/b/obj"},
 		{name: "newer version", shared: version(olderId), ownerOnly: version(newerId), ownerPath: versionsDir + "/v_" + newerId},
 		{name: "version the pointer names", pointer: newerId, shared: version(olderId), ownerOnly: version(newerId), ownerPath: versionsDir + "/v_" + newerId},
+		{name: "null object and the pointer over it", shared: version(newerId), ownerOnly: null, ownerPath: "/buckets/b/obj", ownerPointer: newerId},
 		{name: "nothing missed", shared: version(olderId)},
 		{name: "nothing missed, stale pointer", pointer: newerId, shared: version(olderId)},
 	} {
-		for _, state := range []string{reachable, unreachable, back} {
+		for _, state := range []string{reachable, unreachable, back, refetched} {
 			t.Run(fmt.Sprintf("%s,%s", tc.name, state), func(t *testing.T) {
 				entries := func() map[string]*filer_pb.Entry {
 					dir := &filer_pb.Entry{
@@ -90,6 +110,11 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 				if tc.ownerOnly != nil {
 					owner.entries[tc.ownerPath] = proto.Clone(tc.ownerOnly).(*filer_pb.Entry)
 				}
+				if tc.ownerPointer != "" {
+					extended := owner.entries[versionsDir].Extended
+					extended[s3_constants.ExtLatestVersionIdKey] = []byte(tc.ownerPointer)
+					extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_" + tc.ownerPointer)
+				}
 				ownerAddr := startFakeFiler(t, owner)
 				var s3a *S3ApiServer
 				lagging := &laggingFiler{
@@ -101,6 +126,11 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 					},
 					afterList: func() {
 						if state == back {
+							s3a.unreachableOwners.Delete(ownerAddr)
+						}
+					},
+					afterRefetch: func() {
+						if state == refetched {
 							s3a.unreachableOwners.Delete(ownerAddr)
 						}
 					},
@@ -116,7 +146,7 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 				require.NoError(t, err)
 
 				current := tc.ownerOnly
-				if current == nil || state == unreachable {
+				if current == nil || state == unreachable || state == refetched || tc.ownerPointer != "" {
 					current = tc.shared
 				}
 				require.Equal(t, current.Attributes.FileSize, got.Attributes.FileSize)
@@ -127,12 +157,13 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 					defer owner.mu.Unlock()
 					return string(owner.entries[versionsDir].Extended[s3_constants.ExtLatestVersionIdKey])
 				}
-				repaired := tc.pointer
+				before := tc.pointer + tc.ownerPointer
+				repaired := before
 				if current != null {
 					repaired = string(current.Extended[s3_constants.ExtVersionIdKey])
 				}
-				if state == unreachable || state == back && tc.ownerOnly != nil {
-					require.Equal(t, tc.pointer, pointer(), "a lagging read must not set the pointer")
+				if state == unreachable || state == refetched || state == back && tc.ownerOnly != nil {
+					require.Equal(t, before, pointer(), "a lagging read must not set the pointer")
 				} else {
 					require.Equal(t, repaired, pointer())
 				}

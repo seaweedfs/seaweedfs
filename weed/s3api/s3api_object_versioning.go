@@ -2625,11 +2625,22 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 	// still returns the scanned entry, and the winner's pointer needs no
 	// repair. Write the live Extended map so fields a concurrent writer
 	// updated between the re-fetch and the persist are preserved.
-	liveEntry, liveErr := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsObjectPath)
+	// The repair commits on the write owner, while the reads above may have
+	// failed over to a filer that lags behind it, so from here on only the
+	// owner is asked.
+	owner := s3a.routableWriteOwner(bucket, normalizedObject)
+	var liveEntry *filer_pb.Entry
+	var liveErr error
+	if owner == "" {
+		liveEntry, liveErr = s3a.getEntry(bucketDir, versionsObjectPath)
+	} else {
+		liveEntry, liveErr = s3a.lookupEntryOnOwner(owner, bucketDir, versionsObjectPath)
+	}
 	if liveErr != nil {
-		// The directory is gone (e.g. a concurrent delete's teardown); nothing
-		// to repair, and this read still returns the scanned entry.
-		versioningHealInfof("abandoned", "bucket=%s key=%s mode=versions_dir_gone err=%v", bucket, normalizedObject, liveErr)
+		// The directory is gone (e.g. a concurrent delete's teardown) or the
+		// owner cannot be asked: nothing to repair now, and this read still
+		// returns the scanned entry.
+		versioningHealInfof("abandoned", "bucket=%s key=%s mode=versions_dir_unread err=%v", bucket, normalizedObject, liveErr)
 		return latestEntry, nil
 	}
 	observedId := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
@@ -2648,10 +2659,8 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 		return latestEntry, nil
 	}
 
-	// The repair commits on the write owner, while the reads above may have
-	// failed over to a filer that lags behind it. Asked after the re-fetch, so
-	// that a later write fails the precondition.
-	if owner := s3a.routableWriteOwner(bucket, normalizedObject); owner != "" {
+	// Asked after the re-fetch, so that a later write fails the precondition.
+	if owner != "" {
 		ownerEntry, ownerFile, ownerErr := s3a.latestVersionOnOwner(owner, bucket, normalizedObject, stalePointerFile == "")
 		if ownerErr != nil {
 			versioningHealInfof("deferred", "bucket=%s key=%s mode=owner_unconfirmed err=%v", bucket, normalizedObject, ownerErr)
@@ -2696,20 +2705,26 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 	return latestEntry, nil
 }
 
-// latestVersionOnOwner asks the write owner alone, without failover, for the
-// object's current version: the null object, unless nullCounts is false, or else
-// the newest version file. versionFile is empty for the null object, and entry
-// is nil when the owner has neither.
-func (s3a *S3ApiServer) latestVersionOnOwner(owner pb.ServerAddress, bucket, normalizedObject string, nullCounts bool) (entry *filer_pb.Entry, versionFile string, err error) {
+// lookupEntryOnOwner reads dir/name on the write owner alone, without failover,
+// and fails at once while the owner is skipped as unreachable.
+func (s3a *S3ApiServer) lookupEntryOnOwner(owner pb.ServerAddress, dir, name string) (*filer_pb.Entry, error) {
 	if s3a.ownerRecentlyUnreachable(owner) {
-		return nil, "", errFilerConnNotReady
+		return nil, errFilerConnNotReady
 	}
+	ctx, cancel := s3a.routedProbeContext(owner)
+	defer cancel()
+	return s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+}
+
+// latestVersionOnOwner asks the write owner alone for the current version of an
+// object without a usable latest pointer: the null object, unless nullCounts is
+// false, or else the newest version file. versionFile is empty for the null
+// object, and entry is nil when the owner has neither.
+func (s3a *S3ApiServer) latestVersionOnOwner(owner pb.ServerAddress, bucket, normalizedObject string, nullCounts bool) (entry *filer_pb.Entry, versionFile string, err error) {
 	bucketDir := s3a.bucketDir(bucket)
 	if nullCounts {
 		dir, name := util.NewFullPath(bucketDir, normalizedObject).DirAndName()
-		ctx, cancel := s3a.routedProbeContext(owner)
-		nullEntry, nullErr := s3a.lookupEntryOnFiler(ctx, owner, dir, name)
-		cancel()
+		nullEntry, nullErr := s3a.lookupEntryOnOwner(owner, dir, name)
 		if nullErr != nil && !isObjectEntryMiss(nullErr) {
 			return nil, "", nullErr
 		}
