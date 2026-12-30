@@ -30,6 +30,7 @@
 #endif
 #include <linux/fs.h>
 #include <linux/fs_context.h>
+#include <linux/hashtable.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
@@ -116,6 +117,8 @@ struct swvfs_request {
 	u32 max_dirents;
 	void *data; /* READ reply buffer, or NULL */
 	u32 max_data;
+	struct swvfs_inode *si; /* the reply says if its changes are saved */
+	bool told; /* fsync() or close() returns its error */
 	bool on_pending;
 	bool on_inflight;
 	bool answered;
@@ -221,8 +224,21 @@ struct swvfs_inode {
 		    * rename-stable — see swvfs_iget_key) and the root. */
 	bool stored; /* a directory whose ino is the stored one */
 	s64 indexed; /* daemon connection told of a handle (SWVFS_OP_INDEX), or 0 */
+	/* Files open for writing. While there are some, the inode is in
+	 * swvfs_writers, and unsaved says if the daemon has changes that it loses
+	 * if it goes away, as of its count; told, if an fsync() or close() has
+	 * failed since the last of them. Under swvfs_lock. */
+	unsigned int writers;
+	struct hlist_node writers_node;
+	bool unsaved;
+	bool told;
+	u64 save_count;
 };
 static struct kmem_cache *swvfs_inode_cachep;
+
+/* The inodes open for writing in all mounts, by number: the daemon shares its
+ * buffers between the mounts. Under swvfs_lock. */
+static DEFINE_HASHTABLE(swvfs_writers, 10);
 
 static inline struct swvfs_inode *SWVFS_I(struct inode *inode)
 {
@@ -296,6 +312,85 @@ static struct swvfs_request *swvfs_req_from_dentry(u32 op, struct dentry *dentry
 	return r ? r : ERR_PTR(-ENOMEM);
 }
 
+/* Take up, in every mount, what a reply or a push says of the inode's changes.
+ * Replies can overtake each other, so the count decides which is newer. Under
+ * swvfs_lock. */
+static void swvfs_note_saved(u64 ino, const struct swvfs_reply *hdr)
+{
+	u64 count = (u64)hdr->eof << 32 | hdr->datalen;
+	struct swvfs_inode *si;
+
+	if (!hdr->nentries)
+		return;
+	hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
+		if (si->vfs_inode.i_ino != ino || count <= si->save_count)
+			continue;
+		si->save_count = count;
+		si->unsaved = hdr->nentries == SWVFS_UNSAVED;
+	}
+}
+
+/* The daemon dropped changes that it could not save: the next fsync() and close()
+ * of the inode fail in every mount. After the last close of a mount, which is
+ * `released`, that is for who opens it next, unless it was told. Under
+ * swvfs_lock. */
+static void swvfs_note_lost(u64 ino, struct swvfs_inode *released)
+{
+	struct swvfs_inode *si;
+
+	hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
+		if (si->vfs_inode.i_ino == ino && si->unsaved &&
+		    (si != released || si->writers > 1 || !si->told))
+			mapping_set_error(si->vfs_inode.i_mapping, -EIO);
+	}
+}
+
+/* Done with the reply and not by the waiter, so that it is before a daemon that
+ * answers and exits is gone. Under swvfs_lock. */
+static void swvfs_track_reply(struct swvfs_request *r)
+{
+	struct swvfs_inode *si;
+	u64 ino;
+
+	if (!r->si)
+		return;
+	ino = r->si->vfs_inode.i_ino;
+	/* A release drops the daemon's buffer even if it could not save it, and a
+	 * flush drops one whose file was replaced. */
+	if (r->req.op == SWVFS_OP_RELEASE && r->reply.error) {
+		swvfs_note_lost(ino, r->si);
+	} else if (r->req.op == SWVFS_OP_FLUSH) {
+		if (r->reply.error == -ESTALE)
+			swvfs_note_lost(ino, NULL);
+		if (r->reply.error && r->told)
+			r->si->told = true;
+	} else if (r->req.op != SWVFS_OP_RELEASE) {
+		hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
+			if (si->vfs_inode.i_ino == ino)
+				si->told = false;
+		}
+	}
+	swvfs_note_saved(ino, &r->reply);
+}
+
+/* The daemon is gone, and with it what it had not saved: the next fsync() and
+ * close() of these files fail. Under swvfs_lock. */
+static void swvfs_track_disconnect(void)
+{
+	struct swvfs_inode *si;
+	int bkt;
+
+	hash_for_each(swvfs_writers, bkt, si, writers_node) {
+		if (si->unsaved) {
+			pr_warn_ratelimited("seaweedvfs: unsaved writes to inode %llu were lost with the daemon\n",
+					    (unsigned long long)si->vfs_inode.i_ino);
+			mapping_set_error(si->vfs_inode.i_mapping, -EIO);
+		}
+		si->unsaved = false;
+		si->save_count = 0;
+	}
+}
+
 /* Queue a request for the daemon without blocking. Returns 0, or -ENOTCONN if
  * no daemon is connected. Pairs with swvfs_wait(); several requests can be in
  * flight at once (the daemon, which is concurrent, replies by tag). */
@@ -327,9 +422,17 @@ static int swvfs_submit(struct swvfs_request *r)
  * negative errno on timeout/interrupt. */
 static int swvfs_wait(struct swvfs_request *r)
 {
-	long left = wait_for_completion_killable_timeout(
-		&r->done, msecs_to_jiffies(SWVFS_TIMEOUT_MS));
+	unsigned long timeout = msecs_to_jiffies(SWVFS_TIMEOUT_MS);
+	long left;
 	int err;
+
+	/* A kill does not end the wait for a RELEASE: one that is not delivered
+	 * leaves the daemon's buffer behind, and only the reply says whether the
+	 * buffer was saved. */
+	if (r->req.op == SWVFS_OP_RELEASE)
+		left = wait_for_completion_timeout(&r->done, timeout);
+	else
+		left = wait_for_completion_killable_timeout(&r->done, timeout);
 
 	if (left > 0) {
 		err = r->reply.error;
@@ -535,10 +638,16 @@ static ssize_t swvfs_dev_write(struct file *f, const char __user *buf,
 	if (copy_from_user(&hdr, buf, sizeof(hdr)))
 		return -EFAULT;
 
-	/* tag 0 is never a request tag (they start at 2): a daemon-pushed cache
-	 * invalidation for the inode in hdr.attr.ino, not a reply. */
+	/* tag 0 is never a request tag (they start at 2): a message about the
+	 * inode in hdr.attr.ino, not a reply. */
 	if (hdr.tag == 0) {
-		swvfs_invalidate(hdr.attr.ino);
+		if (hdr.nentries == SWVFS_SAVED) {
+			mutex_lock(&swvfs_lock);
+			swvfs_note_saved(hdr.attr.ino, &hdr);
+			mutex_unlock(&swvfs_lock);
+		} else {
+			swvfs_invalidate(hdr.attr.ino);
+		}
 		return len;
 	}
 
@@ -600,6 +709,7 @@ static ssize_t swvfs_dev_write(struct file *f, const char __user *buf,
 
 	mutex_lock(&swvfs_lock);
 	if (!r->answered) {
+		swvfs_track_reply(r);
 		r->answered = true;
 		complete(&r->done);
 	}
@@ -691,6 +801,7 @@ static void swvfs_commit_ingest(const struct swvfs_cmd_pdu *pdu)
 
 	mutex_lock(&swvfs_lock);
 	if (!r->answered) {
+		swvfs_track_reply(r);
 		r->answered = true;
 		complete(&r->done);
 	}
@@ -964,6 +1075,7 @@ static int swvfs_dev_release(struct inode *inode, struct file *f)
 	mutex_lock(&swvfs_lock);
 	swvfs_connected = false;
 	swvfs_transport = SWVFS_TP_NONE;
+	swvfs_track_disconnect();
 	list_for_each_entry_safe(r, tmp, &swvfs_pending, list) {
 		list_del_init(&r->list);
 		r->on_pending = false;
@@ -2105,6 +2217,7 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 	 * the suid-strip file_remove_privs runs before a WRITE) can't mutate a
 	 * recreated file. Mirrors the WRITE/READ expected_ino stamp. */
 	r->req.expected_ino = inode->i_ino;
+	r->si = SWVFS_I(inode);
 
 	/* Snapshot the generation before the RPC. If a remote invalidation races this
 	 * setattr, apply NONE of the local state — not truncate_setsize, not the reply
@@ -2435,6 +2548,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 				suberr = PTR_ERR(r);
 				break;
 			}
+			r->si = SWVFS_I(inode);
 			if (swvfs_submit(r)) {
 				swvfs_free_req(r);
 				suberr = -ENOTCONN;
@@ -2488,6 +2602,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 static int swvfs_buffer_op(struct file *file, u32 op)
 {
+	struct inode *inode = file_inode(file);
 	struct swvfs_request *r;
 	int err;
 
@@ -2496,6 +2611,9 @@ static int swvfs_buffer_op(struct file *file, u32 op)
 	r = swvfs_req_from_dentry(op, file->f_path.dentry);
 	if (IS_ERR(r))
 		return PTR_ERR(r);
+	r->si = SWVFS_I(inode);
+	r->told = true;
+	r->req.expected_ino = inode->i_ino;
 	err = swvfs_send(r);
 	swvfs_free_req(r);
 	return err;
@@ -2503,18 +2621,67 @@ static int swvfs_buffer_op(struct file *file, u32 op)
 
 static int seaweedvfs_flush(struct file *file, fl_owner_t id)
 {
-	return swvfs_buffer_op(file, SWVFS_OP_FLUSH);
+	/* A copy, so that an error is told at every close of this file, but not
+	 * to who opens the inode later. */
+	errseq_t since = READ_ONCE(file->f_wb_err);
+	int err, lost;
+
+	if (!(file->f_mode & FMODE_WRITE))
+		return 0;
+	err = swvfs_buffer_op(file, SWVFS_OP_FLUSH);
+	lost = errseq_check_and_advance(&file->f_mapping->wb_err, &since);
+	return err ? err : lost;
 }
 
 static int seaweedvfs_fsync(struct file *file, loff_t start, loff_t end,
 			    int datasync)
 {
-	return swvfs_buffer_op(file, SWVFS_OP_FLUSH);
+	int err = swvfs_buffer_op(file, SWVFS_OP_FLUSH);
+
+	return err ? err : file_check_and_advance_wb_err(file);
+}
+
+static int seaweedvfs_open_file(struct inode *inode, struct file *file)
+{
+	struct swvfs_inode *si = SWVFS_I(inode), *other;
+
+	if (!(file->f_mode & FMODE_WRITE))
+		return 0;
+	mutex_lock(&swvfs_lock);
+	if (!si->writers++) {
+		/* It may have been written through another mount. */
+		hash_for_each_possible(swvfs_writers, other, writers_node,
+				       (u64)inode->i_ino) {
+			if (other->vfs_inode.i_ino == inode->i_ino &&
+			    other->save_count > si->save_count) {
+				si->save_count = other->save_count;
+				si->unsaved = other->unsaved;
+			}
+		}
+		hash_add(swvfs_writers, &si->writers_node, (u64)inode->i_ino);
+	}
+	mutex_unlock(&swvfs_lock);
+	return 0;
 }
 
 static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 {
-	swvfs_buffer_op(file, SWVFS_OP_RELEASE); /* close() ignores the result */
+	struct swvfs_inode *si = SWVFS_I(inode);
+	int err;
+
+	if (!(file->f_mode & FMODE_WRITE))
+		return 0;
+	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE); /* close() ignores it */
+	mutex_lock(&swvfs_lock);
+	if (err == -ETIMEDOUT) /* no reply, which would have done this */
+		swvfs_note_lost(inode->i_ino, si);
+	if (!--si->writers) {
+		hash_del(&si->writers_node);
+		si->unsaved = false;
+		si->told = false;
+		si->save_count = 0;
+	}
+	mutex_unlock(&swvfs_lock);
 	return 0;
 }
 
@@ -2551,6 +2718,8 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 		if (IS_ERR(fr)) {
 			ferr = PTR_ERR(fr);
 		} else {
+			fr->si = SWVFS_I(file_inode(file));
+			fr->req.expected_ino = file_inode(file)->i_ino;
 			ferr = swvfs_send(fr);
 			swvfs_free_req(fr);
 		}
@@ -2836,6 +3005,7 @@ static const struct file_operations seaweedvfs_file_ops = {
 	.write_iter = seaweedvfs_write_iter,
 	.llseek = generic_file_llseek,
 	.mmap = generic_file_readonly_mmap,
+	.open = seaweedvfs_open_file,
 	.flush = seaweedvfs_flush,
 	.fsync = seaweedvfs_fsync,
 	.fallocate = seaweedvfs_fallocate,
@@ -2849,6 +3019,7 @@ static const struct file_operations seaweedvfs_file_ops_dlm = {
 	.write_iter = seaweedvfs_write_iter,
 	.llseek = generic_file_llseek,
 	.mmap = generic_file_readonly_mmap,
+	.open = seaweedvfs_open_file,
 	.flush = seaweedvfs_flush,
 	.fsync = seaweedvfs_fsync,
 	.fallocate = seaweedvfs_fallocate,
@@ -2959,6 +3130,10 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	si->ident = 0;
 	si->stored = false;
 	si->indexed = 0;
+	si->writers = 0;
+	si->unsaved = false;
+	si->told = false;
+	si->save_count = 0;
 	return &si->vfs_inode;
 }
 

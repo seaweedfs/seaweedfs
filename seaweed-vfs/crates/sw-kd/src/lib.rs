@@ -22,16 +22,17 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use sw_client::filer_pb::{Entry, FileChunk, FuseAttributes, PosixLockRange};
 use sw_client::{
-    compact_shadowed, in_different_buckets, mode, new_inode, now_ns, now_unix, read_file,
-    seek_page, shown_inode, unpublished_covered, upload_pieces_with_options, AssignVolumeOptions,
-    EntryChange, FilerClient, PatchRefused, SealPiece, Seek, StreamingWriteBuffer, VolumeReader,
-    Writer, XattrMust,
+    compact_shadowed, file_id_string, in_different_buckets, mode, new_inode, now_ns, now_unix,
+    read_file, seek_page, shown_inode, unpublished_covered, upload_pieces_with_options,
+    AssignVolumeOptions, EntryChange, FilerClient, PatchRefused, SealPiece, Seek,
+    StreamingWriteBuffer, VolumeReader, Writer, XattrMust,
 };
 
 mod fwd;
 mod index;
 mod invalidate;
 mod proto;
+mod shutdown;
 use proto::{
     ino_for, SwvfsAttr, SwvfsDirent, SwvfsReply, SwvfsReq, SwvfsStatfs, SwvfsUringCmd, CREATE_EXCL,
     EXPECT_DIR, FEATURE_STORED_DIR_INO, GETATTR_DIR, HDR_LEN, LOCK_FLOCK, LOCK_GETLK, LOCK_UNLOCK,
@@ -195,6 +196,10 @@ struct WriteBuf {
     base: Vec<FileChunk>,
     /// Session has changes not yet persisted via UpdateEntry.
     dirty: bool,
+    /// Set by a truncate, until the flush: where the chunks stored at the time
+    /// end now, by file id. The flush leaves others alone, as they were written
+    /// later through another name.
+    cuts: Option<HashMap<String, u64>>,
     /// The mtime set since the last write, which the flush keeps.
     mtime: Option<(i64, i32)>,
     /// Chunk indices whose bytes are uploading in a background seal. They stay in
@@ -221,6 +226,7 @@ impl WriteBuf {
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
             dirty: false,
+            cuts: None,
             mtime: None,
             sealing: HashSet::new(),
             inflight_bytes: 0,
@@ -247,8 +253,13 @@ impl WriteBuf {
     /// Truncate to `new_size`: trim staged bytes AND the already-sealed
     /// `uploaded`/`base` chunks, so data beyond the new end can't reappear in a
     /// hole if the file is later grown or sparse-written.
-    fn truncate(&mut self, new_size: u64) {
+    fn truncate(&mut self, new_size: u64, stored: &[FileChunk]) {
         self.stager.truncate(new_size);
+        let cuts = self.cuts.get_or_insert_with(HashMap::new);
+        cuts.values_mut().for_each(|end| *end = new_size.min(*end));
+        for id in stored.iter().filter_map(file_id_string) {
+            cuts.entry(id).or_insert(new_size);
+        }
         trim_chunks(&mut self.base, new_size);
         trim_chunks(&mut self.uploaded, new_size);
     }
@@ -298,6 +309,39 @@ struct State {
     /// backpressure or a sealing chunk — and flush/truncate waiting for all seals
     /// to land — can re-check its condition.
     seal_notify: Arc<tokio::sync::Notify>,
+    /// Held shared by each request until the module has its reply. The shutdown takes
+    /// it for good, so what arrives later goes unanswered and fails when the device
+    /// closes.
+    serving: Arc<tokio::sync::RwLock<()>>,
+    /// Orders what the kernel module is told of unsaved changes. Starts at the
+    /// time, to be above what the last daemon told. Moved under the `bufs` lock.
+    save_count: Arc<AtomicU64>,
+    /// Inodes whose changes were dropped by a request for the file that replaced
+    /// them. Their next FLUSH or RELEASE fails. Changed under the `bufs` lock.
+    lost: Arc<Mutex<HashSet<u64>>>,
+}
+
+impl State {
+    /// Drop the write buffer of a file that was replaced, in a request for `ino`.
+    fn drop_replaced(&self, bufs: &mut HashMap<String, WriteBuf>, path: &str, ino: u64) {
+        if let Some(b) = bufs.remove(path) {
+            if b.dirty && ino > 1 && b.ino != ino {
+                self.lost.lock().unwrap().insert(b.ino);
+            }
+        }
+    }
+
+    /// Say in `reply` whether `ino` has changes left to save. It can have buffers
+    /// under several paths.
+    fn tell_saved(&self, reply: SwvfsReply, path: &str, ino: u64) -> SwvfsReply {
+        let bufs = self.bufs.lock().unwrap();
+        let unsaved = |b: &WriteBuf| b.dirty && b.ino == ino;
+        let saved = !(bufs.get(path).is_some_and(unsaved)
+            || bufs.values().any(unsaved)
+            || self.lost.lock().unwrap().contains(&ino));
+        let count = self.save_count.fetch_add(1, Ordering::Relaxed) + 1;
+        reply.saved(saved, count)
+    }
 }
 
 /// A directory listing in progress: the one page of entries currently in hand,
@@ -362,17 +406,14 @@ fn clear_fatal_write(st: &State, path: &str) {
 /// Drop chunks at/after `size` and trim a straddling chunk to end at `size`,
 /// in place (u64 math, so no overflow on a huge size).
 fn trim_chunks(chunks: &mut Vec<FileChunk>, size: u64) {
-    chunks.retain_mut(|c| {
-        let offset = c.offset.max(0) as u64;
-        if offset >= size {
-            return false;
-        }
-        let remaining = size - offset;
-        if c.size > remaining {
-            c.size = remaining;
-        }
-        true
-    });
+    chunks.retain_mut(|c| trim_chunk(c, size));
+}
+
+/// False if nothing of the chunk is before `size`.
+fn trim_chunk(c: &mut FileChunk, size: u64) -> bool {
+    let left = size.saturating_sub(c.offset.max(0) as u64);
+    c.size = c.size.min(left);
+    left > 0
 }
 
 fn truncate_entry(entry: &mut Entry, new_size: u64) {
@@ -1090,17 +1131,35 @@ async fn handle_remove(
     }
 }
 
+/// Truncate what is written but not saved under any name of the file.
+fn truncate_bufs(st: &State, ino: u64, new_size: u64, stored: &[FileChunk]) {
+    let mut bufs = st.bufs.lock().unwrap();
+    for b in bufs.values_mut().filter(|b| b.ino == ino) {
+        b.truncate(new_size, stored);
+    }
+}
+
 async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
     let (dir, name) = split_path(path);
     if req.valid & SET_SIZE != 0 {
         // Wait for background seals to land first, so a chunk uploaded past the new
-        // size can't reappear in `uploaded` after we trim the buffer below.
-        wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+        // size can't reappear in `uploaded` after we trim the buffer below. The
+        // other names of the file can have buffers too; an old module sends no inode.
+        let names: Vec<String> = {
+            let bufs = st.bufs.lock().unwrap();
+            let same = |b: &WriteBuf| req.expected_ino <= 1 || b.ino == req.expected_ino;
+            let bufs = bufs.iter().filter(|(_, b)| same(b));
+            bufs.map(|(name, _)| name.clone()).collect()
+        };
+        for name in &names {
+            wait_seal(st, name, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+        }
     }
     // The filer's stored inode of the object first read. Distinct from
     // `ino_for_entry` (which is a path hash for directories).
     let mut stored_inode = None;
+    let mut uncut = Vec::new();
     let mut client = st.client.clone();
     let changed = client
         .change_entry(dir, name, st.signature, |entry| {
@@ -1115,13 +1174,16 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             {
                 return Err(SwvfsReply::err(req.tag, -libc::ESTALE));
             }
-            apply_setattr(st, req, path, entry)
+            apply_setattr(st, req, path, entry, &mut uncut)
         })
         .await;
     let mut reply = match changed {
         Ok(EntryChange::Stored(entry, _)) => {
+            let ino = ino_for_entry(path, &entry);
+            if req.valid & SET_SIZE != 0 {
+                truncate_bufs(st, ino, req.size, &uncut);
+            }
             if req.valid & SET_MTIME != 0 {
-                let ino = ino_for_entry(path, &entry);
                 if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
                     if b.ino == ino {
                         b.mtime = set_mtime(req);
@@ -1153,12 +1215,14 @@ fn set_mtime(req: &SwvfsReq) -> Option<(i64, i32)> {
 }
 
 /// Apply a SETATTR to `entry` and to the write buffer open on it. `Err` is the
-/// reply when the entry is not to be stored now.
+/// reply when the entry is not to be stored now. A truncate leaves the chunks from
+/// before it in `uncut`.
 fn apply_setattr(
     st: &State,
     req: &SwvfsReq,
     path: &str,
     entry: &mut Entry,
+    uncut: &mut Vec<FileChunk>,
 ) -> std::result::Result<(), SwvfsReply> {
     {
         let a = entry.attributes.get_or_insert_with(Default::default);
@@ -1181,6 +1245,7 @@ fn apply_setattr(
         }
     }
     if req.valid & SET_SIZE != 0 {
+        *uncut = entry.chunks.clone();
         truncate_entry(entry, req.size);
         // Keep an open write buffer consistent with an explicit truncate: trim
         // staged bytes AND already-sealed/base chunks, so a later grow/sparse
@@ -1194,13 +1259,13 @@ fn apply_setattr(
         let mut open_write = false;
         if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
             if b.ino == cur_ino {
-                b.truncate(req.size);
                 b.mtime = set_mtime(req);
                 b.dirty = true;
                 open_write = true;
             }
         }
         if open_write {
+            truncate_bufs(st, cur_ino, req.size, uncut);
             // Do not publish a size update while a streaming write is open. The
             // fetched entry omits chunks sealed in this session but not yet
             // flushed; sending it to the filer can make cleanup delete those
@@ -1371,16 +1436,13 @@ async fn handle_write(
         return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
     }
     // Identity gate for an existing buffer: a writer expecting a different
-    // object (stale NFS handle / pre-invalidation dentry after a remote
-    // delete+recreate) must not append into this buffer.
-    if let Some(buf_ino) = st.bufs.lock().unwrap().get(path).map(|b| b.ino) {
-        if req.expected_ino > 1 && buf_ino != req.expected_ino {
-            return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
-        }
-    }
+    // object must not append into it. Either the writer is stale (NFS handle /
+    // pre-invalidation dentry after a remote delete+recreate) or the buffer is.
+    let usable = |b: &WriteBuf| req.expected_ino <= 1 || b.ino == req.expected_ino;
+    let has_buf = st.bufs.lock().unwrap().get(path).is_some_and(usable);
     // On first write, capture the entry's size + chunk *metadata* (never the
     // file's data — large files are never loaded into memory) to seed the buffer.
-    if !st.bufs.lock().unwrap().contains_key(path) {
+    if !has_buf {
         let (dir, name) = split_path(path);
         let entry = match st.client.lookup_entry(dir, name).await {
             Ok(Some(e)) => e,
@@ -1397,11 +1459,11 @@ async fn handle_write(
             return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
         }
         let buf = WriteBuf::from_entry(ino, &entry, st.chunk_size);
-        st.bufs
-            .lock()
-            .unwrap()
-            .entry(path.to_string())
-            .or_insert(buf);
+        // In one step, so that a seal of the old buffer cannot find none and
+        // poison the path.
+        let mut bufs = st.bufs.lock().unwrap();
+        st.drop_replaced(&mut bufs, path, ino);
+        bufs.insert(path.to_string(), buf);
     }
     // A write that would modify a chunk still uploading must wait for that seal,
     // so its bytes aren't dropped when the seal completes. Sequential writes append
@@ -1462,15 +1524,36 @@ async fn handle_write(
     (SwvfsReply::ok(req.tag), Vec::new())
 }
 
-async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+/// FLUSH and RELEASE. The buffer under `path` can be that of a file which had the
+/// path before or has it now: how saving that goes is for its own writers.
+async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let ino = req.expected_ino;
+    let of_other = |b: &WriteBuf| ino > 1 && b.ino != ino;
+    let other = st.bufs.lock().unwrap().get(path).is_some_and(of_other);
+    let (mut reply, data) = flush_path(st, req.tag, path, ino).await;
+    if other {
+        reply.error = 0;
+    }
+    let mut bufs = st.bufs.lock().unwrap();
+    if req.op == OP_RELEASE && !bufs.get(path).is_some_and(|b| of_other(b) && b.dirty) {
+        bufs.remove(path);
+    }
+    if st.lost.lock().unwrap().remove(&ino) {
+        reply.error = -libc::ESTALE;
+    }
+    drop(bufs);
+    (reply, data)
+}
+
+async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
     if let Some(reason) = fatal_write_reason(st, path) {
         log::error!("flush blocked after fatal write state {path}: {reason}");
-        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
     }
     match st.bufs.lock().unwrap().get(path) {
         Some(b) if b.dirty => {}
-        _ => return (SwvfsReply::ok(req.tag), Vec::new()),
+        _ => return (SwvfsReply::ok(tag), Vec::new()),
     }
     // Let background seals land so their chunks are in `uploaded` (and durable on
     // the volumes) before we commit the chunk list; a seal that poisoned the path
@@ -1478,7 +1561,7 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
     wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
     if let Some(reason) = fatal_write_reason(st, path) {
         log::error!("flush blocked after fatal write state {path}: {reason}");
-        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
     }
     // Seal the partial tail (and anything still staged) so the whole file is on
     // the volumes before we persist the chunk list.
@@ -1493,18 +1576,18 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
         if is_commit_unknown_error(&e) {
             remember_fatal_write(st, path, &e);
             log::error!("flush seal {path}: {e:#} (fatal; no retry)");
-            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
         }
         log::error!("flush seal {path}: {e:#}");
-        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
     }
     let (dir, name) = split_path(path);
     let mut entry = match st.client.lookup_entry(dir, name).await {
         Ok(Some(e)) => e,
-        Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Ok(None) => return (SwvfsReply::err(tag, -libc::ENOENT), Vec::new()),
         Err(e) => {
             log::error!("flush lookup {path}: {e:#}");
-            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
         }
     };
     // Identity gate: if the path now names a DIFFERENT object than the one this
@@ -1518,20 +1601,32 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
                 log::warn!(
                     "flush {path}: object replaced under the write session; dropping buffer"
                 );
-                st.bufs.lock().unwrap().remove(path);
-                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+                st.drop_replaced(&mut st.bufs.lock().unwrap(), path, ino);
+                return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
         }
     }
     // Append this session's overlay chunks, drop fully-shadowed ones (a full
     // rewrite leaves the old chunks reclaimable), then trim to the logical size.
-    let (session_chunks, size, mtime) = {
+    let (session_chunks, mut size, cuts, mtime) = {
         let bufs = st.bufs.lock().unwrap();
         let b = bufs.get(path).unwrap();
-        (b.uploaded.clone(), b.stager.size(), b.mtime)
+        let size = b.stager.size();
+        (b.uploaded.clone(), size, b.cuts.clone(), b.mtime)
     };
-    let stored_chunks = std::mem::take(&mut entry.chunks);
-    let mut chunks = stored_chunks.clone();
+    let stored_chunks = entry.chunks.clone();
+    if let Some(cuts) = cuts {
+        entry.chunks.retain_mut(|c| {
+            let cut = file_id_string(c).and_then(|id| cuts.get(&id));
+            if cut.is_none() {
+                size = size.max(c.offset.max(0) as u64 + c.size);
+            }
+            cut.is_none_or(|&end| trim_chunk(c, end))
+        });
+    } else {
+        size = size.max(entry.attributes.as_ref().map_or(0, |a| a.file_size));
+    }
+    let mut chunks = std::mem::take(&mut entry.chunks);
     chunks.extend(session_chunks.iter().cloned());
     entry.chunks = compact_shadowed(chunks);
     entry.chunks.sort_by(|a, b| {
@@ -1568,20 +1663,22 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
             if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
                 b.base = entry.chunks.clone();
                 b.uploaded.clear();
+                b.stager.truncate(size);
+                b.cuts = None;
                 st.saves.note(b.ino);
                 b.dirty = false;
             }
-            (SwvfsReply::ok(req.tag), Vec::new())
+            (SwvfsReply::ok(tag), Vec::new())
         }
         Err(e) => {
             let msg = format!("{e:#}");
             if msg.contains("stale inode") {
                 log::warn!("flush {path}: object replaced under the write session");
-                st.bufs.lock().unwrap().remove(path);
-                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+                st.drop_replaced(&mut st.bufs.lock().unwrap(), path, ino);
+                return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
             log::error!("flush {path}: {msg}");
-            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+            (SwvfsReply::err(tag, -libc::EIO), Vec::new())
         }
     }
 }
@@ -2163,10 +2260,21 @@ fn paths_conflict(a: &[String], b: &[String]) -> bool {
     })
 }
 
+/// Marks, with its path, a request on a write buffer that came without the inode,
+/// as an older kernel module sends them.
+const NO_INODE: &str = "\0noino";
+
+fn inode_key(ino: u64) -> String {
+    format!("\0ino{ino}")
+}
+
 /// The paths a mutation touches, used for conflict detection. Rename and link act
 /// on two paths (both must be free of conflicts); READDIR uses the shared
-/// sentinel; everything else touches its single target path.
-fn touched_paths(op: u32, path1: &str, path2: &str) -> Vec<String> {
+/// sentinel; everything else touches its single target path. What changes a
+/// file's data or size also touches its inode, as a truncate reaches the write
+/// buffers of all its names. If the kernel did not send `ino`,
+/// [`MutationScheduler::find_inodes`] adds it.
+fn touched_paths(op: u32, ino: u64, path1: &str, path2: &str) -> Vec<String> {
     match op {
         OP_READDIR => vec![READDIR_KEY.to_string()],
         OP_RENAME | OP_LINK => {
@@ -2176,6 +2284,10 @@ fn touched_paths(op: u32, path1: &str, path2: &str) -> Vec<String> {
             }
             v
         }
+        OP_WRITE | OP_FLUSH | OP_RELEASE | OP_SETATTR if ino > 1 => {
+            vec![path1.to_string(), inode_key(ino)]
+        }
+        OP_FLUSH | OP_RELEASE => vec![path1.to_string(), format!("{NO_INODE}{path1}")],
         _ => vec![path1.to_string()],
     }
 }
@@ -2223,6 +2335,18 @@ impl<T> MutationScheduler<T> {
         });
     }
 
+    /// Look up the inodes that the kernel did not send. What can start has no
+    /// earlier request on its path left, so its write buffer is the one it works on.
+    fn find_inodes(&mut self, bufs: &Mutex<HashMap<String, WriteBuf>>) {
+        for p in &mut self.queue {
+            if p.touched.get(1).is_some_and(|k| k.starts_with(NO_INODE)) {
+                p.touched.truncate(2);
+                let ino = bufs.lock().unwrap().get(&p.touched[0]).map(|b| b.ino);
+                p.touched.extend(ino.map(inode_key));
+            }
+        }
+    }
+
     /// Mark an in-flight mutation finished, freeing its concurrency slot and any
     /// ops that were blocked behind it.
     fn complete(&mut self, id: u64) {
@@ -2264,8 +2388,29 @@ impl<T> MutationScheduler<T> {
     }
 }
 
-/// Route one request to its handler.
+/// A request that the shutdown waits for.
+type Serving = tokio::sync::OwnedRwLockReadGuard<()>;
+
+/// Route one request to its handler. Drop the guard once the module has the reply.
 async fn dispatch(
+    st: &mut State,
+    req: &SwvfsReq,
+    path1: &str,
+    path2: &str,
+    data: &[u8],
+) -> (SwvfsReply, Vec<u8>, Serving) {
+    let serving = st.serving.clone().read_owned().await;
+    let (reply, payload) = serve(st, req, path1, path2, data).await;
+    let buffers = matches!(req.op, OP_WRITE | OP_FLUSH | OP_RELEASE)
+        || req.op == OP_SETATTR && req.valid & SET_SIZE != 0;
+    if buffers {
+        let reply = st.tell_saved(reply, path1, req.expected_ino);
+        return (reply, payload, serving);
+    }
+    (reply, payload, serving)
+}
+
+async fn serve(
     st: &mut State,
     req: &SwvfsReq,
     path1: &str,
@@ -2282,12 +2427,7 @@ async fn dispatch(
         OP_RMDIR => handle_remove(st, req, path1, true).await,
         OP_SETATTR => handle_setattr(st, req, path1).await,
         OP_WRITE => handle_write(st, req, path1, data).await,
-        OP_FLUSH => flush_path(st, req, path1).await,
-        OP_RELEASE => {
-            let r = flush_path(st, req, path1).await;
-            st.bufs.lock().unwrap().remove(path1);
-            r
-        }
+        OP_FLUSH | OP_RELEASE => handle_flush(st, req, path1).await,
         OP_RENAME => handle_rename(st, req, path1, path2).await,
         OP_SYMLINK => handle_symlink(st, req, path1, path2).await,
         OP_READLINK => handle_readlink(st, req, path1).await,
@@ -2422,7 +2562,15 @@ pub fn run(
         signature,
         locks: locks.clone(),
         seal_notify: Arc::new(tokio::sync::Notify::new()),
+        serving: Arc::new(tokio::sync::RwLock::new(())),
+        save_count: Arc::new(AtomicU64::new(now_ns() as u64)),
+        lost: Arc::new(Mutex::new(HashSet::new())),
     };
+    shutdown::spawn(
+        rt.handle(),
+        st.clone(),
+        dev.try_clone().context("dup device fd for the shutdown")?,
+    )?;
 
     // Renew held lock leases well within the filer's session TTL (~15s).
     if let Some(mut kc) = keepalive_client {
@@ -2499,9 +2647,9 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
     // writer thread; replies are matched by tag, so out-of-order writes from
     // concurrent handlers are fine.
     let mut dev_w = dev.try_clone().context("dup device fd")?;
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(Vec<u8>, Option<Serving>)>();
     let writer = std::thread::spawn(move || {
-        while let Ok(bytes) = reply_rx.recv() {
+        while let Ok((bytes, _serving)) = reply_rx.recv() {
             if let Err(e) = dev_w.write_all(&bytes) {
                 log::error!("writing reply: {e}");
             }
@@ -2540,13 +2688,15 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
                         None => break,
                     },
                 }
+                sched.find_inodes(&st.bufs);
                 for (id, (req, p1, p2, data)) in sched.drain_runnable() {
                     let mut sst = st.clone();
                     let reply_tx = reply_tx.clone();
                     let done_tx = done_tx.clone();
                     rt_handle.spawn(async move {
-                        let (reply, payload) = dispatch(&mut sst, &req, &p1, &p2, &data).await;
-                        let _ = reply_tx.send(encode_reply(&reply, &payload));
+                        let (reply, payload, serving) =
+                            dispatch(&mut sst, &req, &p1, &p2, &data).await;
+                        let _ = reply_tx.send((encode_reply(&reply, &payload), Some(serving)));
                         let _ = done_tx.send(id);
                     });
                 }
@@ -2587,7 +2737,8 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
         ) {
             Ok(paths) => paths,
             Err(errno) => {
-                let _ = reply_tx.send(encode_reply(&SwvfsReply::err(req.tag, -errno), &[]));
+                let reply = encode_reply(&SwvfsReply::err(req.tag, -errno), &[]);
+                let _ = reply_tx.send((reply, None));
                 continue;
             }
         };
@@ -2601,14 +2752,15 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
             let mut st = st.clone();
             let tx = reply_tx.clone();
             rt.spawn(async move {
-                let (reply, payload) = dispatch(&mut st, &req, &path1, &path2, &data).await;
-                let _ = tx.send(encode_reply(&reply, &payload));
+                let (reply, payload, serving) =
+                    dispatch(&mut st, &req, &path1, &path2, &data).await;
+                let _ = tx.send((encode_reply(&reply, &payload), Some(serving)));
             });
         } else {
             // Mutations + READDIR: hand to the scheduler, which orders conflicting
             // ones and runs the rest concurrently. If the scheduler is gone the
             // daemon is tearing down, so dropping the request is fine.
-            let touched = touched_paths(req.op, &path1, &path2);
+            let touched = touched_paths(req.op, req.expected_ino, &path1, &path2);
             let _ = mut_tx.send((touched, (req, path1, path2, data)));
         }
     }
@@ -2665,9 +2817,9 @@ fn push_sqe(ring: &mut Ring, sqe: &io_uring::squeue::Entry128) {
 /// scheduler can compute conflicts before a handler runs. SAFETY: as for
 /// `serve_slot`, the caller owns [addr, addr+req_len) until the slot's COMMIT.
 #[cfg(target_os = "linux")]
-unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, String, String) {
+unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, u64, String, String) {
     if req_len < HDR_LEN {
-        return (0, String::new(), String::new());
+        return (0, 0, String::new(), String::new());
     }
     let inbuf = std::slice::from_raw_parts(addr as *const u8, req_len);
     let req: SwvfsReq = std::ptr::read_unaligned(inbuf.as_ptr() as *const SwvfsReq);
@@ -2676,11 +2828,11 @@ unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, String, String) {
     // out-of-bounds-slice) on a 32-bit usize.
     let end = HDR_LEN.checked_add(p1).and_then(|s| s.checked_add(p2));
     if end.is_none_or(|need| req_len < need) {
-        return (req.op, String::new(), String::new());
+        return (req.op, req.expected_ino, String::new(), String::new());
     }
     let path1 = String::from_utf8_lossy(&inbuf[HDR_LEN..HDR_LEN + p1]).into_owned();
     let path2 = String::from_utf8_lossy(&inbuf[HDR_LEN + p1..HDR_LEN + p1 + p2]).into_owned();
-    (req.op, path1, path2)
+    (req.op, req.expected_ino, path1, path2)
 }
 
 /// Decode the request in slot buffer [addr, addr+req_len), dispatch it, and write
@@ -2689,15 +2841,24 @@ unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, String, String) {
 /// the duration (the kernel owns it only while a FETCH/COMMIT for the slot is
 /// in flight, which is not the case between its delivery CQE and our COMMIT).
 #[cfg(target_os = "linux")]
-async unsafe fn serve_slot(st: &mut State, addr: usize, cap: usize, req_len: usize) -> usize {
+async unsafe fn serve_slot(
+    st: &mut State,
+    addr: usize,
+    cap: usize,
+    req_len: usize,
+) -> (usize, Option<Serving>) {
+    let refuse = |tag, errno: i32| {
+        let n = unsafe { write_reply(addr, cap, &SwvfsReply::err(tag, -errno), &[]) };
+        (n, None)
+    };
     if req_len < HDR_LEN {
-        return write_reply(addr, cap, &SwvfsReply::err(0, -libc::EIO), &[]);
+        return refuse(0, libc::EIO);
     }
     let inbuf = std::slice::from_raw_parts(addr as *const u8, req_len);
     let req: SwvfsReq = std::ptr::read_unaligned(inbuf.as_ptr() as *const SwvfsReq);
     let (p1, p2, dl) = (req.plen1 as usize, req.plen2 as usize, req.dlen as usize);
     if req_len < HDR_LEN + p1 + p2 + dl {
-        return write_reply(addr, cap, &SwvfsReply::err(req.tag, -libc::EIO), &[]);
+        return refuse(req.tag, libc::EIO);
     }
     let (path1, path2) = match request_paths(
         &req,
@@ -2705,12 +2866,12 @@ async unsafe fn serve_slot(st: &mut State, addr: usize, cap: usize, req_len: usi
         &inbuf[HDR_LEN + p1..HDR_LEN + p1 + p2],
     ) {
         Ok(paths) => paths,
-        Err(errno) => return write_reply(addr, cap, &SwvfsReply::err(req.tag, -errno), &[]),
+        Err(errno) => return refuse(req.tag, errno),
     };
     let data = inbuf[HDR_LEN + p1 + p2..HDR_LEN + p1 + p2 + dl].to_vec();
     // We no longer read inbuf; safe to overwrite the slot with the reply below.
-    let (reply, payload) = dispatch(st, &req, &path1, &path2, &data).await;
-    write_reply(addr, cap, &reply, &payload)
+    let (reply, payload, serving) = dispatch(st, &req, &path1, &path2, &data).await;
+    (write_reply(addr, cap, &reply, &payload), Some(serving))
 }
 
 /// Write a reply header + payload directly into the slot buffer; returns bytes
@@ -2768,9 +2929,10 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
         .context("register_eventfd")?;
     let async_efd = AsyncFd::new(efd).context("AsyncFd")?;
 
-    // Replies flow back from handlers as (slot, reply_len); only this driver
+    // Replies flow back from handlers as (slot, (reply_len, guard)); only this driver
     // submits to the ring.
-    let (compl_tx, mut compl_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, usize)>();
+    let (compl_tx, mut compl_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u32, (usize, Option<Serving>))>();
     // Mutations + READDIR go to the conflict-gated scheduler: non-conflicting ops
     // run concurrently, while same-path and parent/child ops keep arrival order
     // (so the single-slot readdir cache and per-path write buffer stay correct and
@@ -2797,8 +2959,8 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                         // SAFETY: we own the slot at `addr` until its COMMIT, which
                         // only happens after the handler we'll spawn replies.
                         Some((slot, addr, req_len)) => {
-                            let (op, p1, p2) = unsafe { read_req_paths(addr, req_len) };
-                            sched.submit(touched_paths(op, &p1, &p2), (slot, addr, req_len));
+                            let (op, ino, p1, p2) = unsafe { read_req_paths(addr, req_len) };
+                            sched.submit(touched_paths(op, ino, &p1, &p2), (slot, addr, req_len));
                         }
                         None => shutting_down = true,
                     },
@@ -2807,6 +2969,7 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                         None => break,
                     },
                 }
+                sched.find_inodes(&st.bufs);
                 for (id, (slot, addr, req_len)) in sched.drain_runnable() {
                     let mut sst = st.clone();
                     let ctx = ctx.clone();
@@ -2830,8 +2993,11 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
     ring.submit().context("initial submit")?;
 
     let mut shutting_down = false;
+    let mut replied = Vec::new();
     loop {
         ring.submit().context("submit")?;
+        // The module took the replies before the call above returned.
+        replied.clear();
         if shutting_down {
             break;
         }
@@ -2843,9 +3009,11 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                 let _ = unsafe { libc::read(efd_raw, cnt.as_mut_ptr().cast(), 8) };
                 g.clear_ready();
             }
-            Some((slot, len)) = compl_rx.recv() => {
+            Some((slot, (len, serving))) = compl_rx.recv() => {
+                replied.push(serving);
                 push_sqe(&mut ring, &build_cmd(dev_fd, URING_COMMIT_AND_FETCH, slot as usize, addrs[slot as usize], buf_len, len));
-                while let Ok((slot, len)) = compl_rx.try_recv() {
+                while let Ok((slot, (len, serving))) = compl_rx.try_recv() {
+                    replied.push(serving);
                     push_sqe(&mut ring, &build_cmd(dev_fd, URING_COMMIT_AND_FETCH, slot as usize, addrs[slot as usize], buf_len, len));
                 }
                 continue;
@@ -2889,7 +3057,8 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                 let _ = mut_tx.send((slot as u32, addr, req_len));
             }
         }
-        while let Ok((slot, len)) = compl_rx.try_recv() {
+        while let Ok((slot, (len, serving))) = compl_rx.try_recv() {
+            replied.push(serving);
             push_sqe(
                 &mut ring,
                 &build_cmd(
@@ -3168,7 +3337,7 @@ mod sched_tests {
 
     #[test]
     fn readdir_sentinel_isolated() {
-        let rd = touched_paths(OP_READDIR, "/x", "");
+        let rd = touched_paths(OP_READDIR, 0, "/x", "");
         assert!(!paths_conflict(&rd, &p("/x"))); // readdir does not order against a path
         assert!(!paths_conflict(&rd, &p("/"))); // ...not even root
         assert!(paths_conflict(&rd, &rd)); // but two readdirs serialize
@@ -3176,11 +3345,48 @@ mod sched_tests {
 
     #[test]
     fn touched_for_rename_is_both_paths() {
-        let t = touched_paths(OP_RENAME, "/a", "/b");
+        let t = touched_paths(OP_RENAME, 0, "/a", "/b");
         assert_eq!(t, vec!["/a".to_string(), "/b".to_string()]);
         assert!(paths_conflict(&t, &p("/a/x"))); // an op under the source serializes
         assert!(paths_conflict(&t, &p("/b/y"))); // ...and under the destination
         assert!(!paths_conflict(&t, &p("/c"))); // unrelated subtree runs concurrently
+    }
+
+    #[test]
+    fn names_of_one_inode_serialize() {
+        let a = touched_paths(OP_SETATTR, 12, "/a", "");
+        assert!(paths_conflict(&a, &touched_paths(OP_FLUSH, 12, "/b", "")));
+        assert!(!paths_conflict(&a, &touched_paths(OP_FLUSH, 1, "/b", "")));
+        assert!(!paths_conflict(&a, &touched_paths(OP_FLUSH, 0, "/b", "")));
+        assert!(!paths_conflict(&a, &touched_paths(OP_WRITE, 123, "/b", "")));
+    }
+
+    #[test]
+    fn flush_without_inode_waits_for_other_names() {
+        let entry = Entry::default();
+        let bufs = Mutex::new(HashMap::new());
+        let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
+        s.submit(touched_paths(OP_WRITE, 12, "/b", ""), "write b");
+        s.submit(touched_paths(OP_FLUSH, 0, "/b", ""), "flush b");
+        s.submit(touched_paths(OP_FLUSH, 0, "/c", ""), "flush c");
+        s.find_inodes(&bufs);
+        let r = s.drain_runnable();
+        let names = |r: &[(u64, &'static str)]| r.iter().map(|(_, v)| *v).collect::<Vec<_>>();
+        assert_eq!(names(&r), vec!["write b", "flush c"]);
+
+        // The write has made the buffer that tells the inode.
+        let buf = WriteBuf::from_entry(12, &entry, 1 << 20);
+        bufs.lock().unwrap().insert("/b".to_string(), buf);
+        s.complete(r[0].0);
+        s.find_inodes(&bufs);
+        let flush = s.drain_runnable();
+        assert_eq!(names(&flush), vec!["flush b"]);
+        s.submit(touched_paths(OP_SETATTR, 12, "/a", ""), "truncate a");
+        s.submit(touched_paths(OP_SETATTR, 13, "/d", ""), "truncate d");
+        s.find_inodes(&bufs);
+        assert_eq!(names(&s.drain_runnable()), vec!["truncate d"]);
+        s.complete(flush[0].0);
+        assert_eq!(names(&s.drain_runnable()), vec!["truncate a"]);
     }
 
     #[test]
@@ -3326,6 +3532,9 @@ mod setattr_tests {
             signature: 1,
             locks: Default::default(),
             seal_notify: Default::default(),
+            serving: Default::default(),
+            save_count: Default::default(),
+            lost: Default::default(),
         }
     }
 
@@ -3404,6 +3613,33 @@ mod setattr_tests {
         assert_eq!(chunks(&stored), [("3,c", 4)]);
     }
 
+    /// Also with what another client wrote meanwhile, which the buffer then has.
+    #[tokio::test]
+    async fn a_truncate_cuts_the_buffers_of_the_other_names() {
+        let entry = file("f", 9, &["1,a"]);
+        let mut raced = false;
+        let (_filer, client) = FakeFiler::serve(entry.clone(), move |stored| {
+            if !std::mem::replace(&mut raced, true) {
+                append(stored.as_mut().unwrap(), "2,b");
+            }
+        })
+        .await;
+        let mut st = state(client);
+        for (name, ino) in [("/link", 9), ("/other", 8)] {
+            let buf = WriteBuf::from_entry(ino, &entry, st.chunk_size);
+            st.bufs.lock().unwrap().insert(name.to_string(), buf);
+        }
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.valid, req.size, req.expected_ino) = (SET_SIZE, 4, 9);
+        let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
+        assert_eq!((reply.error, reply.attr.size), (0, 4));
+        let bufs = st.bufs.lock().unwrap();
+        assert_eq!(bufs["/link"].stager.size(), 4);
+        let cuts = bufs["/link"].cuts.as_ref().unwrap();
+        assert_eq!((cuts.get("1,a"), cuts.get("2,b")), (Some(&4), Some(&4)));
+        assert_eq!(bufs["/other"].stager.size(), 10);
+    }
+
     /// `/f` and `/g` are names of one file, open for writing through both.
     #[tokio::test]
     async fn a_truncate_tells_the_size_it_cut_to() {
@@ -3419,6 +3655,25 @@ mod setattr_tests {
         (req.valid, req.size) = (SET_SIZE, 4);
         let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
         assert_eq!((reply.error, reply.attr.size), (0, 4));
+    }
+
+    /// Only the reply tells the module of a save by the last RELEASE.
+    #[tokio::test]
+    async fn the_shutdown_waits_for_the_reply_of_a_request() {
+        let entry = file("f", 9, &["1,a"]);
+        let (_filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        let mut buf = WriteBuf::from_entry(9, &entry, st.chunk_size);
+        buf.dirty = true;
+        st.bufs.lock().unwrap().insert("/f".to_string(), buf);
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.expected_ino) = (OP_RELEASE, 9);
+        let (reply, _, serving) = dispatch(&mut st, &req, "/f", "", &[]).await;
+        assert_eq!((reply.error, reply.nentries), (0, proto::SAVED));
+        assert!(st.bufs.lock().unwrap().is_empty());
+        assert!(st.serving.try_write().is_err());
+        drop(serving);
+        assert!(st.serving.try_write().is_ok());
     }
 
     /// The file is written and saved after the filer read the entry for the answer.
@@ -3440,11 +3695,10 @@ mod setattr_tests {
             {
                 let mut bufs = st.bufs.lock().unwrap();
                 let b = bufs.get_mut("/f").unwrap();
-                b.truncate(20);
+                b.truncate(20, &[]);
                 b.dirty = true;
             }
-            let flush: SwvfsReq = unsafe { std::mem::zeroed() };
-            assert_eq!(flush_path(&mut st, &flush, "/f").await.0.error, 0);
+            assert_eq!(flush_path(&mut st, 0, "/f", 9).await.0.error, 0);
             assert!(!st.bufs.lock().unwrap()["/f"].dirty);
             answer.send(()).unwrap();
 
