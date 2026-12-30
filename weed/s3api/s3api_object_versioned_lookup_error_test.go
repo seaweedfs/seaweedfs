@@ -139,3 +139,44 @@ func readVersionedObject(s3a *S3ApiServer, method, ifMatch string) *httptest.Res
 	handler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "o"}))
 	return w
 }
+
+// The same for every operation that reads a version, whether or not the request
+// names one.
+func TestVersionLookupFailureIsNotAMiss(t *testing.T) {
+	f := &failingPathFiler{anonymousReadFiler: &anonymousReadFiler{}}
+	s3a := newVersionedReadServer(t, s3_constants.VersioningEnabled, f)
+	for _, tc := range []struct {
+		name, method, body string
+		handler            http.HandlerFunc
+	}{
+		{"GetObject", http.MethodGet, "", s3a.GetObjectHandler},
+		{"HeadObject", http.MethodHead, "", s3a.HeadObjectHandler},
+		{"GetObjectTagging", http.MethodGet, "", s3a.GetObjectTaggingHandler},
+		{"PutObjectTagging", http.MethodPut, `<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>`, s3a.PutObjectTaggingHandler},
+		{"DeleteObjectTagging", http.MethodDelete, "", s3a.DeleteObjectTaggingHandler},
+		{"GetObjectAcl", http.MethodGet, "", s3a.GetObjectAclHandler},
+		{"PutObjectAcl", http.MethodPut, "", s3a.PutObjectAclHandler},
+		{"GetObjectAttributes", http.MethodGet, "", s3a.GetObjectAttributesHandler},
+	} {
+		for _, lookup := range []struct{ versionId, failPath string }{
+			{"", "/buckets/b/o"},
+			{"null", "/buckets/b/o"},
+			{"null", readVersionsDir + "/v_null"},
+			{readOldVersion, readVersionsDir + "/v_" + readOldVersion},
+		} {
+			for _, ifMatch := range []string{"", "*"} {
+				t.Run(tc.name+"/versionId="+lookup.versionId+"/"+path.Base(lookup.failPath)+"/if-match="+ifMatch, func(t *testing.T) {
+					f.failPath = lookup.failPath
+					r := objectRequest(tc.method, "o", "versionId="+lookup.versionId, tc.body)
+					r.Header.Set(s3_constants.AmzObjectAttributes, "ETag")
+					if ifMatch != "" {
+						r.Header.Set(s3_constants.IfMatch, ifMatch)
+					}
+					w := httptest.NewRecorder()
+					tc.handler(w, r)
+					require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+				})
+			}
+		}
+	}
+}
