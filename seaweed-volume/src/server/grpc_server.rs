@@ -18710,6 +18710,40 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The read goes on where the master says that the shards are now, and fails
+    /// there in another way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_read_stays_refused_when_the_shards_moved() {
+        use crate::server::store_ec::read_ec_shard_needle_or_miss;
+        use crate::storage::disk_queue::{DiskQueue, is_refused};
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        generate_and_mount_ec_1(&service, vec![1]).await;
+        let (peer, peer_tmp, _shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, (0..14).collect(), false).await;
+        {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+            let holders = (0u8..14).map(|id| (id, vec![peer.clone()])).collect();
+            let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+            volume.merge_shard_locations(holders);
+        }
+        let holders = (0..14).map(|shard_id| EcShardIdLocation {
+            shard_id,
+            locations: vec![master_pb::Location {
+                url: "127.0.0.1:255".to_string(),
+                grpc_port: 1,
+                ..Default::default()
+            }],
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+        let _hangs = DiskQueue::of(peer_tmp.path().to_str().unwrap()).refuse_for_test();
+        let read = read_ec_shard_needle_or_miss(&service.state, VolumeId(1), NeedleId(11));
+        let e = read.await.unwrap_err();
+        assert!(is_refused(&e), "{e}");
+    }
+
     /// Needle meta answers carry the crc in Go's form, so callers comparing a
     /// needle across Go and Rust servers see the same value.
     #[tokio::test]

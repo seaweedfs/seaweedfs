@@ -1847,6 +1847,7 @@ async fn fetch_one_interval(
     let EcInterval { vid, shard_id, .. } = iv;
     let mut result = read_or_recover_ec_shard_interval(state, iv, map).await;
     let mut relocated = None;
+    let mut refused = None;
     for _ in 0..EC_RELOCATE_RETRIES {
         let Err(e) = &result else { break };
         let known = relocated.as_ref().unwrap_or(map.locations);
@@ -1863,7 +1864,12 @@ async fn fetch_one_interval(
             locations: relocated.insert(locations),
             ..map
         };
-        result = read_or_recover_ec_shard_interval(state, iv, map).await;
+        let next = read_or_recover_ec_shard_interval(state, iv, map).await;
+        if let Err(e) = std::mem::replace(&mut result, next)
+            && disk_queue::is_refused(&e)
+        {
+            refused = Some(e);
+        }
     }
     if result.is_err() {
         note_ec_reconstructed_interval(iv, &result);
@@ -1877,10 +1883,10 @@ async fn fetch_one_interval(
                 return Ok((buf, false));
             }
             Ok(None) => {}
-            Err(refused) => result = Err(refused),
+            Err(e) => refused = Some(e),
         }
     }
-    result
+    result.map_err(|e| refused.unwrap_or(e))
 }
 
 async fn read_or_recover_ec_shard_interval(
