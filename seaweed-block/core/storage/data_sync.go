@@ -45,14 +45,19 @@ type DataSyncStatus struct {
 func (s *WALStore) DataSyncPolicy() DataSyncStatus { return s.dataSyncStatus }
 
 func newDataFileSync(f *os.File) (func() error, error) {
-	sync, _, err := bindDataFileSync(f)
+	sync, _, err := bindDataFileSync(f, false)
 	return sync, err
 }
 
-func bindDataFileSync(f *os.File) (func() error, DataSyncStatus, error) {
+// bindDataFileSync chooses the one sync of the data file. holes: the store makes
+// holes in it, and only a full fsync makes a hole safe.
+func bindDataFileSync(f *os.File, holes bool) (func() error, DataSyncStatus, error) {
 	mode, reason, err := selectedDataSyncMode(f)
 	if err != nil {
 		return nil, DataSyncStatus{}, err
+	}
+	if holes && mode != "fsync" {
+		mode, reason = "fsync", "holes need a full fsync"
 	}
 	status := DataSyncStatus{Mode: mode, Reason: reason}
 	log.Printf("storage: WAL/extent sync=%s file=%s reason=%s", mode, f.Name(), reason)

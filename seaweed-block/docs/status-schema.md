@@ -23,6 +23,16 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 | `Healthy` | bool | the replica may serve I/O at this epoch |
 | `FormatLevel` | uint32 | FormatLevel is the cluster format level the master's assignment carries (0 when absent: an older master, or none yet): an attach may raise a store to the v1.1 format only at level 1. |
 | `Version` | string | Version is the build revision plus modified flag, matching master product_revision. Unknown provenance does not prove that two builds are equal. |
+| `covered` | bool | Covered: every write answered before is in the store. |
+| `unprotectedSince` | time (RFC 3339) | UnprotectedSince: the store holds everything up to here. Null: unknown. |
+| `unprotectedBytes` | uint64 | UnprotectedBytes were written after that point; a block written twice counts twice. |
+| `unsaved` | object | Unsaved: how long writes have been unsaved, the limit and the alarm. (omitted when empty) |
+| `unsaved.state` | string | State: saved, within or over the limit, or not_known: the volume was opened with unsaved writes and their age is not known. |
+| `unsaved.seconds` | int64 | Seconds since that moment; with not_known since the volume was opened, and then the writes can be older. |
+| `unsaved.limitSeconds` | int64 | LimitSeconds: the limit; 0: none (the timer is off), and no alarm. |
+| `unsaved.alarm` | bool | Alarm: over, or not_known for longer than the limit. |
+| `unsaved.reason` | string | Reason, with the alarm: the last failed save since the last good one. (omitted when empty) |
+| `unsaved.copy` | string | Copy: the id of the local copy that this is about. (omitted when empty) |
 | `Memory` | object | Memory is the process's memory use at the time of the request. |
 | `Memory.HeapAllocBytes` | uint64 | Go heap bytes in live objects (runtime.MemStats.HeapAlloc) |
 | `Memory.HeapInuseBytes` | uint64 | Go heap bytes in in-use spans (HeapInuse) |
@@ -405,7 +415,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.LastCutFailure.Repeats` | uint64 | failures with this code in a row, this one included |
 | `Volumes[].Chunk.Stats.StoreSyncRefused` | bool | StoreSyncRefused: a cut failed because an upload was refused for the store's rule not fsyncing (store_not_synced), and no cut has committed an upload since. Its own state: another failure does not clear it and a no-op cut does not either. (omitted when empty) |
 | `Volumes[].Chunk.Stats.UnprotectedBytes` | uint64 | UnprotectedBytes is the log distance (HeadLSN - RemoteLSN) in bytes: what was written after the barrier of the last committed cut, where its content was fixed. Status only: the scheduler does not read it. |
-| `Volumes[].Chunk.Stats.UnprotectedSinceNs` | int64 | UnprotectedSinceNs is the BARRIER time of the last committed cut (wall clock, Unix ns): what was written after it is unprotected. An aborted cut does not move it. 0 = unknown: no committed cut since start, or the last commit was installed later by a settlement (its reply was lost) until the next committed cut; unprotected data may exist. |
+| `Volumes[].Chunk.Stats.UnprotectedSinceNs` | int64 | UnprotectedSinceNs is the last moment known at which nothing was unprotected (wall clock, Unix ns): the BARRIER time of the last committed cut, also of one whose lost reply was settled later, or a later look that found nothing to cut. An aborted cut does not move it. 0 = unknown: neither since the start; unprotected data may exist. |
 | `Volumes[].Chunk.Stats.CutsStarted{}` | uint64 | CutsStarted counts cuts that started, by reason: level, periodic, pause, snapshot, command. |
 | `Volumes[].Chunk.Stats.CutsAbortedByClass{}` | uint64 | CutsAbortedByClass counts aborted cuts by class: save_budget, saver_slot, budget_revoked, other. CutsFailed is never summed with it. |
 | `Volumes[].Chunk.Stats.AbortedUploadedBytes` | uint64 | AbortedUploadedBytes is the logical payload uploaded by aborted cuts; AbortedSavedBytes the bytes their copy windows saved. |
@@ -437,6 +447,13 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.SpillCeiling` | int64 | the cut side file's configured ceiling in bytes; -1: none (the free-space probe alone); 0: the storage default (1 GiB); set once attached |
 | `Volumes[].Chunk.SpillCeilingFrom` | string | where the ceiling came from: flag, named-default or default; set once attached (omitted when empty) |
 | `Volumes[].Chunk.storeSync` | string | StoreSync is a named volume's store sync POLICY: "fsync-required" from the start (its uploads refuse a rule that does not fsync), or "fsync-required-REFUSED" from a cut refused for it until a cut commits an upload. Absent for a legacy volume. Not a proof of bytes on disk. (omitted when empty) |
+| `Volumes[].Chunk.unsaved` | object | Unsaved: how long writes have been unsaved; absent until attached. (omitted when empty) |
+| `Volumes[].Chunk.unsaved.state` | string | State: saved, within or over the limit, or not_known: the volume was opened with unsaved writes and their age is not known. |
+| `Volumes[].Chunk.unsaved.seconds` | int64 | Seconds since that moment; with not_known since the volume was opened, and then the writes can be older. |
+| `Volumes[].Chunk.unsaved.limitSeconds` | int64 | LimitSeconds: the limit; 0: none (the timer is off), and no alarm. |
+| `Volumes[].Chunk.unsaved.alarm` | bool | Alarm: over, or not_known for longer than the limit. |
+| `Volumes[].Chunk.unsaved.reason` | string | Reason, with the alarm: the last failed save since the last good one. (omitted when empty) |
+| `Volumes[].Chunk.unsaved.copy` | string | Copy: the id of the local copy that this is about. (omitted when empty) |
 | `Volumes[].Warnings[]` | string | Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 | `Volumes[].HolesSuspected` | uint64 | (group of `Warnings`) Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 
@@ -503,6 +520,8 @@ NVMe/TCP frontend counters. Go type `volume.NVMeStatus`.
 | `stats.sessions_accepted` | uint64 | TCP sessions accepted |
 | `stats.admin_connects` | uint64 | admin-queue Connect commands |
 | `stats.io_connects` | uint64 | I/O-queue Connect commands |
+| `stats.logins_failed` | uint64 | connections that ended before their login was through |
+| `stats.logins_without_place` | uint64 | connections closed at once: too many were not logged in |
 | `stats.read_commands` | uint64 | Read commands received |
 | `stats.write_commands` | uint64 | Write commands received |
 | `stats.flush_commands` | uint64 | Flush commands received |

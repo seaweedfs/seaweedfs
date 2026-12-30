@@ -17,6 +17,7 @@ package nvme
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -41,6 +42,8 @@ const (
 	ioFlush uint8 = 0x00
 	ioWrite uint8 = 0x01
 	ioRead  uint8 = 0x02
+	// ioDatasetManagement is the guest's discard.
+	ioDatasetManagement uint8 = 0x09
 )
 
 // IOCommand is the T2 normalized form of an NVMe IO command.
@@ -168,12 +171,13 @@ func (h *IOHandler) ANAProvider() ANAProvider {
 }
 
 // Handle dispatches one IOCommand. Minimal T2 opcode set:
-// Read, Write, Flush. Everything else → Invalid Opcode.
+// Read, Write, Flush, and Dataset Management when the backend takes discards.
+// Everything else → Invalid Opcode.
 func (h *IOHandler) Handle(ctx context.Context, cmd IOCommand) (result IOResult) {
 	kind := ""
 	if cmd.Opcode == ioFlush {
 		kind = "flush"
-	} else if cmd.Opcode == ioWrite {
+	} else if cmd.Opcode == ioWrite || cmd.Opcode == ioDatasetManagement {
 		kind = "write"
 		if cmd.FUA {
 			kind = "fua"
@@ -216,12 +220,24 @@ func (h *IOHandler) Handle(ctx context.Context, cmd IOCommand) (result IOResult)
 			return mapBackendError(ctx, err, "flush")
 		}
 		return IOResult{SCT: SCTGeneric, SC: SCSuccess}
-	default:
-		return IOResult{
-			SCT:    SCTGeneric,
-			SC:     SCInvalidOpcode,
-			Reason: fmt.Sprintf("unsupported opcode 0x%02x", cmd.Opcode),
+	case ioDatasetManagement:
+		if h.discardUnit() == 0 {
+			return unsupportedOpcode(cmd.Opcode)
 		}
+		if r := h.metadataOnlyReject("discard"); r != nil {
+			return *r
+		}
+		return h.discard(ctx, cmd)
+	default:
+		return unsupportedOpcode(cmd.Opcode)
+	}
+}
+
+func unsupportedOpcode(op uint8) IOResult {
+	return IOResult{
+		SCT:    SCTGeneric,
+		SC:     SCInvalidOpcode,
+		Reason: fmt.Sprintf("unsupported opcode 0x%02x", op),
 	}
 }
 
@@ -291,6 +307,52 @@ func (h *IOHandler) write(ctx context.Context, cmd IOCommand) IOResult {
 		if err := h.backend.Sync(ctx); err != nil {
 			return mapBackendError(ctx, err, "FUA sync")
 		}
+	}
+	return IOResult{SCT: SCTGeneric, SC: SCSuccess}
+}
+
+// discardRangeSize is one range of a Dataset Management command on the wire:
+// context attributes, length in blocks, first block.
+const (
+	discardRangeSize = 16
+	maxDiscardRanges = 256
+)
+
+// discardUnit is the piece in bytes that the volume gives back, or 0 when it
+// takes no discard.
+func (h *IOHandler) discardUnit() uint32 {
+	if h == nil {
+		return 0
+	}
+	if d, ok := h.backend.(frontend.Discarder); ok {
+		return d.DiscardUnit()
+	}
+	return 0
+}
+
+// discard checks every range and the total before the first write.
+func (h *IOHandler) discard(ctx context.Context, cmd IOCommand) IOResult {
+	ctx, cancel := frontend.WithBackendWriteBudget(ctx, time.Time{}, h.backend)
+	defer cancel()
+	if len(cmd.Data)%discardRangeSize != 0 || len(cmd.Data) > maxDiscardRanges*discardRangeSize {
+		return IOResult{SCT: SCTGeneric, SC: SCInvalidField, Reason: "bad range list of a discard"}
+	}
+	totalBlocks, bs := h.volumeSize/uint64(h.blockSize), uint64(h.blockSize)
+	var ranges []frontend.ByteRange
+	var sum uint64
+	for d := cmd.Data; len(d) > 0; d = d[discardRangeSize:] {
+		n, first := uint64(binary.LittleEndian.Uint32(d[4:])), binary.LittleEndian.Uint64(d[8:])
+		if first > totalBlocks || n > totalBlocks-first {
+			return IOResult{SCT: SCTGeneric, SC: SCLBAOutOfRange, Reason: "discard LBA out of range"}
+		}
+		sum += n * bs
+		ranges = append(ranges, frontend.ByteRange{Offset: first * bs, Length: n * bs})
+	}
+	if sum > frontend.DiscardLimit {
+		return IOResult{SCT: SCTGeneric, SC: SCInvalidField, Reason: "discard above the size limit"}
+	}
+	if err := h.backend.(frontend.Discarder).Discard(ctx, ranges); err != nil {
+		return mapBackendError(ctx, err, "discard")
 	}
 	return IOResult{SCT: SCTGeneric, SC: SCSuccess}
 }

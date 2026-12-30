@@ -188,6 +188,35 @@ func TestTheBlock12TraceIsCompleteAndPinned(t *testing.T) {
 	}
 }
 
+// A label for another module hides nothing: a changed file outside the scope stays a gap whatever the trace says of
+// it, and inside the scope the label is refused, unless this file and this action are admitted by name.
+func TestAnotherModulesLabelHidesNoScopeGap(t *testing.T) {
+	const file, admitted = "core/storage/flusher.go", "WALHold.Reclaim"
+	text := map[string]string{tracePath: "core/new.go\t" + admitted + "\n" + file + "\t" + admitted + "\n"}
+	read := func(p string) (string, error) {
+		if s, ok := text[p]; ok {
+			return s, nil
+		}
+		return "package x\n", nil
+	}
+	if gaps, excluded := scopeGaps([]string{"core/new.go", file}, nil, read); len(gaps) != 2 || len(excluded) != 0 {
+		t.Errorf("gaps %v excluded %v, want both files as gaps", gaps, excluded)
+	}
+	b := fixtureB12()
+	b.scope = map[string]bool{"core/new.go": true, file: true}
+	for row, refused := range map[string]bool{
+		file + "\t" + admitted:        false, // by name
+		"core/new.go\t" + admitted:    true,  // the same label on another file
+		file + "\tWALHold.Stall":      true,  // another label on the same file
+		file + "\tRecoveryProgress.X": true,
+	} {
+		p := strings.Join(b.checkTrace(row+"\n"), "\n")
+		if got := strings.Contains(p, "a module other than the signed Block12"); got != refused {
+			t.Errorf("%q refused %v, want %v: %s", row, got, refused, p)
+		}
+	}
+}
+
 // The scope check (receipt rule): a changed non-test production Go file missing from the scope fails, except by a
 // stated rule: a file carrying Go's generated-code header, a file of the test helpers (the trace gate's
 // paths: testutil below the module root, internal/weedtest), and a file under .github.

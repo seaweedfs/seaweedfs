@@ -32,6 +32,24 @@ var causeForwarders = map[string]bool{
 	"runTransition": true, "RunAbort": true, "RunEndClean": true, "RunCommit": true,
 	// Block 1.2 rule 2: a bound store sends a lost write again with its own cause.
 	"resendPending": true,
+	// A named data disk's store asks that the disk is mounted, then forwards.
+	// By its receiver: no other type's UpdateHead may forward.
+	"diskHeadStore.UpdateHead": true,
+}
+
+// forwarderKey is the function's name, with its receiver's type when only
+// that type's method is in causeForwarders.
+func forwarderKey(d *ast.FuncDecl) string {
+	if d.Recv != nil && len(d.Recv.List) == 1 {
+		x := d.Recv.List[0].Type
+		if star, ok := x.(*ast.StarExpr); ok {
+			x = star.X
+		}
+		if id, ok := x.(*ast.Ident); ok && causeForwarders[id.Name+"."+d.Name.Name] {
+			return id.Name + "." + d.Name.Name
+		}
+	}
+	return d.Name.Name
 }
 
 // censusScan is what the scan of a set of files found: the census causes
@@ -67,7 +85,7 @@ func scanCensus(fset *token.FileSet, files map[string]*ast.File) censusScan {
 					continue
 				}
 				forwarder := ""
-				if causeForwarders[d.Name.Name] && hasCauseParam(d) {
+				if causeForwarders[forwarderKey(d)] && hasCauseParam(d) {
 					forwarder = d.Name.Name
 					if why := causeRebound(d.Body); why != "" {
 						r.bad = append(r.bad, pos(file, d)+" "+d.Name.Name+": the forwarded cause is "+why)
@@ -297,6 +315,9 @@ func TestTheCensusScanRefusesEachEscape(t *testing.T) {
 		{"unchecked forwarder", `func helper(cause HeadWriteCause) { st.UpdateHead(ctx, 1, h, cause) }`, "not a census constant or a forwarded cause"},
 		{"forwarder reassigns its cause", `func RunAbort(ctx, st, me, s interface{}, cause HeadWriteCause) { cause = "x"; runTransition(ctx, st, cause, nil) }`, "reassigned"},
 		{"forwarder redeclares its cause", `func RunEndClean(ctx, st, me, s interface{}, cause HeadWriteCause) { if true { cause := HeadWriteCause("x"); runTransition(ctx, st, cause, nil) } }`, "redeclared"},
+		{"another type's method forwards its cause", `func (s otherStore) UpdateHead(ctx, g, h interface{}, cause HeadWriteCause) { s.st.UpdateHead(ctx, g, h, cause) }`, "not a census constant or a forwarded cause"},
+		{"the data disk's store changes the cause", `func (s diskHeadStore) UpdateHead(ctx, g, h interface{}, cause HeadWriteCause) { cause = "x"; s.st.UpdateHead(ctx, g, h, cause) }`, "reassigned"},
+		{"the data disk's store forwards its cause (control)", `func (s diskHeadStore) UpdateHead(ctx, g, h interface{}, cause HeadWriteCause) { s.st.UpdateHead(ctx, g, h, cause) }`, ""},
 		{"wrong argument count", `func f() { st.UpdateHead(ctx, 1, h) }`, "arguments, not the writer's"},
 		{"forwarder passing its cause (control)", `func RunAbort(ctx, st, me, s interface{}, cause HeadWriteCause) { runTransition(ctx, st, cause, nil) }`, ""},
 	} {

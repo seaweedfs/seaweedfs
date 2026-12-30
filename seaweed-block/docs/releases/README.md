@@ -6,6 +6,7 @@ is still outside the supported boundary.
 
 What each release line supports, in one table: [Capabilities by release](capabilities.md).
 
+- [v1.3.0](v1.3.0.md) (the first version of the 1.3 line; the upgrade is one way, and from v1.2.2 only)
 - [v1.2.2](v1.2.2.md) (a checkpoint no longer misses a write)
 - [v1.2.1](v1.2.1.md) (repairs for v1.2.0)
 - [v1.2.0](v1.2.0.md) (the first version of the 1.2 line)

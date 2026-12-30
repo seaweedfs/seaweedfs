@@ -48,9 +48,9 @@ func TestANamedStoreRefusesAWriteWithAnotherBirth(t *testing.T) {
 // site fails this test: it must be added here with its reason.
 func TestNamedRecordSitesCensus(t *testing.T) {
 	want := map[string]map[string]int{
-		"headAt()":              {"layout_store.go": 3},                                                                                             // ReadHeadObserved; the one conditional write, in its two halves (headEntry builds the entry, sendHead sends it)
-		"layout.NamedRecordDir": {"catalog_b.go": 2, "named_create.go": 1, "layout_verify.go": 1, "list_published.go": 1, "start_named_from.go": 1}, // OpenNamed and Store; the one exclusive create (createNamedRecord: a plain create's and a start from an image's); verify's refusal of the namespace; the listing of published images (a read: it lists the directory and opens each record by name); a start's check of the id it drew (a read: it lists the directory and compares each entry's id attribute; no record is decoded)
-		"decodeNamedHeadEntry(": {"catalog_b.go": 1, "layout_store.go": 1},                                                                          // the cold open; every later read
+		"headAt()":              {"layout_store.go": 3},                                                               // ReadHeadObserved; the one conditional write, in its two halves (headEntry builds the entry, sendHead sends it)
+		"layout.NamedRecordDir": {"catalog_b.go": 2, "named_create.go": 2, "layout_verify.go": 1, "list_named.go": 1}, // OpenNamed and Store; the one exclusive create (createNamedRecord: a plain create's and a start from an image's) and the question before it (newRecordSyncs: it reads and writes no record); verify's refusal of the namespace; the list of named volumes and of published images (a read: it lists the directory, and the records come with it)
+		"decodeNamedHeadEntry(": {"catalog_b.go": 1, "layout_store.go": 1, "list_named.go": 1},                        // the cold open; every later read; a listed record
 	}
 	files, err := os.ReadDir(".")
 	if err != nil {

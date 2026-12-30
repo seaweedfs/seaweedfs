@@ -253,7 +253,7 @@ func chunkNamedPublish(args []string, stdout, stderr io.Writer) int {
 		}
 		g, _ := h.Birth()
 		out := namedAnswer("PUBLISHED", name, h.VolumeID, h.State, h.Gen, g)
-		out.Note = "the volume is a published image at this id and generation; it is permanent in 1.2; start volumes from it by its name"
+		out.Note = "the volume is a published image at this id and generation; it is permanent: this version has no command that changes or deletes it; start volumes from it by its name"
 		return out, nil
 	})
 }
@@ -270,12 +270,14 @@ func chunkNamedPublish(args []string, stdout, stderr io.Writer) int {
 // volume started from the same image is at the name: not claimed to be this
 // caller's; exit 0, so a rerun is idempotent); CONFLICT (another birth is at
 // the name: reported, exit non-zero). The name is read before anything is
-// written: EXISTS, CONFLICT and a deleted volume's name write nothing at all,
-// so a rerun is free. A source that is not a published image is refused and
-// nothing is written. A start that found the name free and then stops before
-// its create, or loses the name to another start in between, leaves the
-// manifest objects it wrote under an id no record names (they are not
-// removed in 1.2).
+// written: a name that is taken at that read is answered with nothing
+// written. If another start takes it between that read and this call's
+// create, EXISTS or CONFLICT comes after this call wrote its manifest
+// objects. If the reply to this call's create was lost, EXISTS can come from
+// its own record. A source that is not a published image is refused and
+// nothing is written. The new volume's id is computed from the image's id and
+// the name: a start that stopped before its create is run again and goes on
+// with the manifest objects it wrote.
 func chunkNamedStartFrom(args []string, stdout, stderr io.Writer) int {
 	c := newBCommand("named-start-from", 120*time.Second, stdout, stderr)
 	c.requireStoreSync = true // its segments and root are a named volume's objects

@@ -6,7 +6,9 @@ the volume's identity directory beneath the supplied root. The record has
 version 1, `code`, `reason`, `detail`, `facts`, and `decided_at`. Facts include
 the process id and configured volume, replica, server and layout identities;
 where available they also include the deciding startup generation, fence or
-store-admission facts. The registry below assigns each reason to one code.
+store-admission facts. A process started with `--wish` adds `wish_number`, the
+host's `boot_id` and, in a unit, systemd's `invocation_id`: together they name
+one run. The registry below assigns each reason to one code.
 
 Parser notices and help retain their plain multiline form in the bounded output worker; they are not embedded in the record's detail.
 
@@ -62,11 +64,11 @@ diagnostic sentinel, not a reason assigned to any status class.
 | Code | Reasons |
 |---|---|
 | 0 | `completed`, `named_detached`, `released`, `signal`, `stop_covered` |
-| 1 | `configfs_missing`, `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `named_open_failed`, `nbd_module_missing`, `nvme_rdma_listener_disabled`, `nvme_rdma_transport_unsupported`, `nvme_start_failed`, `nvmet_rdma_module_missing`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_bind_address_invalid`, `rdma_bind_address_unassigned`, `rdma_device_missing`, `rdma_port_conflict`, `rdma_preflight_failed`, `rdma_subsystem_conflict`, `rdma_target_permission_denied`, `rdma_target_start_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_publish_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
+| 1 | `configfs_missing`, `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `named_open_failed`, `nbd_module_not_loaded`, `nvme_rdma_listener_disabled`, `nvme_rdma_transport_unsupported`, `nvme_start_failed`, `nvmet_rdma_module_not_loaded`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_bind_address_invalid`, `rdma_bind_address_unassigned`, `rdma_device_missing`, `rdma_port_conflict`, `rdma_preflight_failed`, `rdma_subsystem_conflict`, `rdma_target_permission_denied`, `rdma_target_start_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_publish_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
 | 2 | `invalid_arguments`, `invalid_logging` |
-| 74 | `durability_unknown` |
-| 75 | `assignment_timeout`, `binding_lost`, `lease_expired`, `master_too_old`, `master_unreachable`, `named_local_copy_unknown`, `named_record_absent`, `named_store_unavailable`, `opening_stopped`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `stop_not_committed`, `stop_outcome_unknown`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
-| 78 | `deleted`, `geometry_refused`, `head_fenced`, `head_newer_version`, `layout_identity_mismatch`, `missing_local_root`, `moved`, `named_open_refused`, `opening_refused`, `store_format_newer`, `store_lost`, `superseded` |
+| 74 | `disk_fault_held`, `durability_unknown` |
+| 75 | `assignment_timeout`, `binding_lost`, `disk_unknown`, `guard_unknown`, `hold_unknown`, `lease_expired`, `master_too_old`, `master_unreachable`, `named_local_copy_unknown`, `named_record_absent`, `named_store_unavailable`, `not_clean`, `opening_stopped`, `remote_full`, `remote_unavailable`, `restart_note_stuck`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `stop_not_committed`, `stop_outcome_unknown`, `store_record_unreadable`, `store_sync_unknown`, `volume_not_listed`, `volume_record_unavailable`, `wish_unknown` |
+| 78 | `deleted`, `disk_refused`, `geometry_refused`, `head_fenced`, `head_newer_version`, `held`, `layout_identity_mismatch`, `missing_local_root`, `moved`, `named_open_refused`, `opening_refused`, `started_by_hand`, `store_format_newer`, `store_lost`, `store_not_synced`, `superseded`, `unclean_end`, `wish_changed`, `wish_not_understood` |
 | 79 | `revoked` |
 
 Two reasons concern the question a holder asks blockmaster before it opens its
