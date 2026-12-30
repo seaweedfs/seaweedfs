@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // dirKeyFiler stores chunks on a volume that serves them, under file ids in the form
@@ -368,6 +369,48 @@ func TestCopyOfADirectoryKeyStoredAsAVersionOntoItself(t *testing.T) {
 	}
 }
 
+// The PUT of a version does not wait for a copy of the key onto itself. One that is
+// stored while the copy runs stays what the key holds.
+func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T) {
+	for name, source := range map[string]string{"the marker": "/b/dir/", "the null version": "/b/dir/?versionId=null"} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", "small")
+			if name == "the null version" {
+				putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			}
+			stored := func() map[string]*filer_pb.Entry {
+				entries := map[string]*filer_pb.Entry{}
+				for key, entry := range f.entries {
+					entries[key] = proto.Clone(entry).(*filer_pb.Entry)
+				}
+				return entries
+			}
+			f.mu.Lock()
+			before := stored()
+			f.mu.Unlock()
+			version := putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			f.mu.Lock()
+			after := stored()
+			f.entries = before
+			f.beforeUpdate = func() {
+				for key, entry := range after {
+					if strings.HasPrefix(key, "/buckets/b/dir/.versions") {
+						f.entries[key] = entry
+					}
+				}
+			}
+			f.mu.Unlock()
+
+			rr := copyOntoItself(s3a, "dir/", map[string]string{"X-Amz-Copy-Source": source, s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Color": "red"})
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+			null := dirKeyRequest(t, s3a.HeadObjectHandler, http.MethodHead, "dir/", "versionId=null", "")
+			require.Equal(t, []string{"red"}, userMetadata(null, "x-amz-meta-color"))
+		})
+	}
+}
+
 // A marker written by an older build has no version id and left the pointer of the
 // key's versions as it was, so only the times tell which was written last. That of
 // the directory is no help once the marker has an id: a mount sets it when it adds
@@ -405,6 +448,16 @@ func TestDirectoryKeyWithAMarkerAndAPointer(t *testing.T) {
 
 			requireDirKeyReads(t, s3a, "dir/", "", tc.body, version)
 			require.Equal(t, map[string]int64{"dir/": int64(len(tc.body))}, listedSizes(t, s3a, ""))
+			require.ElementsMatch(t, latest, listedVersions(t, s3a))
+
+			// The conditions of a copy onto itself are those of the same body.
+			rr := copyOntoItself(s3a, "dir/", map[string]string{"If-Match": fmt.Sprintf(`"%x"`, md5.Sum([]byte(tc.body))), s3_constants.AmzUserMetaDirective: DirectiveReplace})
+			if tc.body == small {
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			} else {
+				requireS3Error(t, rr, s3err.ErrNotImplemented)
+			}
+			requireDirKeyReads(t, s3a, "dir/", "", tc.body, version)
 			require.ElementsMatch(t, latest, listedVersions(t, s3a))
 		})
 	}
