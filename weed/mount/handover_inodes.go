@@ -34,6 +34,9 @@ import (
 //	elsewhere                               dropped: an event it waits for comes within moments. After
 //	                                        one that comes later, the old path is stale until
 //	                                        the name is looked up again.
+//	removedNames                            dropped: for a lookup under way when the event of the
+//	                                        removal came.
+//	onDirectoryFound                        rebuilt: the new process sets its own.
 //	inodes                                  rebuilt: the new process counts from its own start.
 //	cacheMetaTtlSec                         configuration of the new process.
 

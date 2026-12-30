@@ -3470,6 +3470,12 @@ func (h *Handler) parseDescribeConfigsRequest(requestBody []byte, apiVersion uin
 					configNames = append(configNames, configName)
 				}
 			}
+
+			_, consumed, err = DecodeTaggedFields(requestBody[offset:])
+			if err != nil {
+				return nil, fmt.Errorf("decode resource tagged fields: %w", err)
+			}
+			offset += consumed
 		} else {
 			// Regular array: length is int32
 			if offset+4 > len(requestBody) {

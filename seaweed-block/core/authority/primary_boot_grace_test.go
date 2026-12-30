@@ -297,3 +297,45 @@ func TestPrimaryBootGrace_NewerReadyThenOlderUnreadyDecidesNothing(t *testing.T)
 	g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
 	expectFailoverToR2(t, g.ctrl, "fresh unready B after its grace ended")
 }
+
+// The end of a volume's creation starts the grace again for a primary that
+// never reported ready, once its first grace is over; not for one whose
+// newest report is ready, and not for a flapper.
+func TestPrimaryBootGrace_RestartedAtTheEndOfCreation(t *testing.T) {
+	restart := func(g *bootGraceRig, ready bool) {
+		fact := r1Slot("r1-b", "d1-old", "c1-old", ready)
+		fact.ObservedAt = g.now
+		g.ctrl.RestartPrimaryBootGrace("v1", fact)
+		g.now = g.now.Add(time.Second)
+	}
+	t.Run("not ready yet", func(t *testing.T) {
+		g := newBootGraceRig(t)
+		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
+		g.now = g.now.Add(testBootGrace + time.Second)
+		restart(g, false)
+		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
+		expectNoNext(t, g.ctrl)
+		g.now = g.now.Add(testBootGrace)
+		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
+		expectFailoverToR2(t, g.ctrl, "not ready past the restarted grace")
+	})
+	t.Run("newest report ready", func(t *testing.T) {
+		g := newBootGraceRig(t)
+		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
+		g.now = g.now.Add(time.Second)
+		restart(g, true)
+		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
+		expectFailoverToR2(t, g.ctrl, "not ready after a ready report")
+	})
+	t.Run("flapper", func(t *testing.T) {
+		g := newBootGraceRig(t)
+		for _, inc := range []string{"r1-x", "r1-y"} {
+			g.submit(r1Slot(inc, "d1-old", "c1-old", true))
+			expectNoNext(t, g.ctrl)
+			g.now = g.now.Add(time.Second)
+		}
+		restart(g, false) // the third start within the window
+		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
+		expectFailoverToR2(t, g.ctrl, "a flapping primary at the end of creation")
+	})
+}

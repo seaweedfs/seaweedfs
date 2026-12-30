@@ -372,13 +372,14 @@ func (s *storeAttestations) awaitingFirstReady(volumeID string) bool {
 }
 
 // noteFirstReady records, durably and for good, that the volume's creation
-// ended. It reports whether creation has ended.
-func (s *storeAttestations) noteFirstReady(volumeID string) (bool, error) {
+// ended, and reports whether this call ended it. onEnd (may be nil) runs then,
+// under the lock: before any caller can see that creation ended.
+func (s *storeAttestations) noteFirstReady(volumeID string, onEnd func()) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, had := s.vols[volumeID]
 	if !had || !v.AwaitingFirstReady {
-		return true, nil
+		return false, nil
 	}
 	vols := make(map[string]attestedStores, len(s.vols))
 	for k, x := range s.vols {
@@ -390,6 +391,9 @@ func (s *storeAttestations) noteFirstReady(volumeID string) (bool, error) {
 		return false, err
 	}
 	s.vols = vols
+	if onEnd != nil {
+		onEnd()
+	}
 	s.notifyLocked(volumeID)
 	return true, nil
 }

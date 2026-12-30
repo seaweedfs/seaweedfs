@@ -53,4 +53,7 @@ pub use transport::{
     VolumeTransport, VolumeWriteReceipt,
 };
 pub use wbuf::{SealPiece, StreamingWriteBuffer};
-pub use write::{flush_file, now_ns, now_unix, upload_pieces, upload_pieces_with_options, Writer};
+pub use write::{
+    flush_file, now_ns, now_unix, upload_pieces, upload_pieces_with_options, InlineChanged,
+    SentSave, UnsavedWrites, Writer,
+};

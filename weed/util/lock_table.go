@@ -11,7 +11,7 @@ import (
 // LockTable is a table of locks that can be acquired.
 // Locks are acquired in order of request.
 type LockTable[T comparable] struct {
-	lockIdSeq     int64
+	lockIdSeq     atomic.Int64
 	mu            sync.Mutex
 	locks         map[T]*LockEntry
 	locksInFlight map[T]int
@@ -53,7 +53,7 @@ func NewLockTable[T comparable]() *LockTable[T] {
 }
 
 func (lt *LockTable[T]) NewActiveLock(intention string, lockType LockType) *ActiveLock {
-	id := atomic.AddInt64(&lt.lockIdSeq, 1)
+	id := lt.lockIdSeq.Add(1)
 	l := &ActiveLock{ID: id, intention: intention, lockType: lockType}
 	return l
 }

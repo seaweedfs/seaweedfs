@@ -21,7 +21,10 @@ import "time"
 //     heartbeats never extend it), ends for good the moment the
 //     replica reports ready, and is refused to a flapping replica
 //     (PrimaryBootFlapRestarts incarnations within
-//     PrimaryBootFlapWindow).
+//     PrimaryBootFlapWindow);
+//  5. the end of its volume's creation starts it once more for a replica
+//     that does not report ready yet: it could not turn ready while the
+//     creation waited (RestartPrimaryBootGrace).
 //
 // Ordering: a fact changes the history only if its ObservedAt is
 // strictly newer than the last fact recorded for that replica, so a
@@ -46,6 +49,7 @@ type primaryBootGrace struct {
 	incarnation    string
 	lastObservedAt time.Time   // newest fact recorded for this replica
 	lastPlaceable  bool        // whether that newest fact was placeable
+	lastReady      bool        // whether that newest fact was ready
 	graceStart     time.Time   // controller clock when the incarnation was first recorded
 	ended          bool        // reported ready, expired, or never granted
 	starts         []time.Time // incarnation starts within the flap window
@@ -141,7 +145,7 @@ func (c *TopologyController) recordBootFactLocked(volumeID string, slot ReplicaC
 		c.bootGrace[key] = g
 	}
 	g.lastObservedAt = slot.ObservedAt
-	g.lastPlaceable = placeable
+	g.lastPlaceable, g.lastReady = placeable, slot.ReadyForPrimary
 	if slot.ReadyForPrimary {
 		g.ended = true
 	}
@@ -230,6 +234,21 @@ func (c *TopologyController) RecordPrimaryBootFact(volumeID string, current Repl
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.recordBootFactLocked(volumeID, current, ownPlaceable(current))
+}
+
+// RestartPrimaryBootGrace records the current primary's fresh slot fact and
+// starts its boot grace again from now, unless the newest fact is ready or
+// the replica is a flapper. The master calls it once, when the volume's
+// creation ends. Same caller contract as PrimaryBootGraceHolds.
+func (c *TopologyController) RestartPrimaryBootGrace(volumeID string, current ReplicaCandidate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recordBootFactLocked(volumeID, current, ownPlaceable(current))
+	g := c.bootGrace[bootGraceKey(volumeID, current.ReplicaID)]
+	if g == nil || g.lastReady || len(g.starts) >= c.config.PrimaryBootFlapRestarts {
+		return
+	}
+	g.graceStart, g.ended = c.now(), false
 }
 
 // ownPlaceable reports placeability from a slot that already carries

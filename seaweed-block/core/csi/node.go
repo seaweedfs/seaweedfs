@@ -88,6 +88,17 @@ type MountUtil interface {
 	// target (IQN or NQN) of the block device mounted at target. A device
 	// whose target is unreadable or not unique is an error.
 	MountedTarget(ctx context.Context, target string) (transport, iqnOrNQN string, err error)
+	// FilesystemUsage reads how full the filesystem holding path is; a path
+	// that does not exist is os.ErrNotExist.
+	FilesystemUsage(ctx context.Context, path string) (FilesystemUsage, error)
+}
+
+// FilesystemUsage is what statfs reports of a filesystem. The available bytes
+// are those an unprivileged user can still write, so used and available may
+// add up to less than the total.
+type FilesystemUsage struct {
+	TotalBytes, UsedBytes, AvailableBytes int64
+	TotalInodes, UsedInodes, FreeInodes   int64
 }
 
 type stagedVolumeInfo struct {
@@ -1228,9 +1239,46 @@ func (s *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csipb.NodeUnp
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }
 
+// NodeGetVolumeStats reports how full a mounted volume is. Kubelet asks for the
+// path it published and exports the answer as kubelet_volume_stats_*.
+func (s *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csipb.NodeGetVolumeStatsRequest) (*csipb.NodeGetVolumeStatsResponse, error) {
+	volumeID, path := req.GetVolumeId(), req.GetVolumePath()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	if path == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume path is required")
+	}
+	if s.mountUtil == nil {
+		return nil, status.Error(codes.FailedPrecondition, "mount utility is not configured")
+	}
+	usage, err := s.mountUtil.FilesystemUsage(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, status.Errorf(codes.NotFound, "volume %s has no path %q", volumeID, path)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read usage of %s: %v", path, err)
+	}
+	// Asked after the read: when an unpublish came first, the figures are those
+	// of the filesystem under the mount point, and the path is not mounted now.
+	// Kubelet asks only for a path whose publish has returned.
+	mounted, err := s.mountUtil.IsMounted(ctx, path)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
+	}
+	if !mounted {
+		return nil, status.Errorf(codes.NotFound, "volume %s is not mounted at %q", volumeID, path)
+	}
+	return &csipb.NodeGetVolumeStatsResponse{Usage: []*csipb.VolumeUsage{
+		{Unit: csipb.VolumeUsage_BYTES, Total: usage.TotalBytes, Used: usage.UsedBytes, Available: usage.AvailableBytes},
+		{Unit: csipb.VolumeUsage_INODES, Total: usage.TotalInodes, Used: usage.UsedInodes, Available: usage.FreeInodes},
+	}}, nil
+}
+
 func (s *NodeServer) NodeGetCapabilities(context.Context, *csipb.NodeGetCapabilitiesRequest) (*csipb.NodeGetCapabilitiesResponse, error) {
 	caps := []csipb.NodeServiceCapability_RPC_Type{
 		csipb.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+		csipb.NodeServiceCapability_RPC_GET_VOLUME_STATS,
 	}
 	out := make([]*csipb.NodeServiceCapability, 0, len(caps))
 	for _, capType := range caps {

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/Shopify/sarama"
+	"github.com/IBM/sarama"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification/kafka"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -40,6 +40,7 @@ func newKafka(t *Target) *kafkaDestination {
 			config := sarama.NewConfig()
 			config.ClientID = "seaweedfs-s3-notification"
 			config.Producer.RequiredAcks = sarama.WaitForAll
+			config.Producer.MaxMessageBytes = kafka.MaxMessageBytes
 			config.Producer.Partitioner = sarama.NewHashPartitioner
 			config.Producer.Return.Successes = true
 			config.Producer.Return.Errors = true

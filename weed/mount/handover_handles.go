@@ -252,6 +252,7 @@ func (wfs *WFS) captureDirHandles() (records []*hpb.DirHandle, blockers handover
 			IsFinished:        dh.isFinished,
 			LastListedName:    dh.lastListedName,
 			SnapshotTsNs:      dh.snapshotTsNs,
+			Inode:             dh.inode.Load(),
 		}
 		for _, entry := range dh.entryStream {
 			dir, _ := entry.FullPath.DirAndName()
@@ -272,6 +273,7 @@ func restoreDirHandles(records []*hpb.DirHandle) map[DirectoryHandleId]*Director
 			lastListedName:    rec.LastListedName,
 			snapshotTsNs:      rec.SnapshotTsNs,
 		}
+		dh.inode.Store(rec.Inode)
 		for _, se := range rec.Entries {
 			dh.entryStream = append(dh.entryStream, filer.FromPbEntry(se.Dir, se.Entry))
 		}
