@@ -678,16 +678,17 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 	// An entry newer than the renamed file is replaced only as inspected: a write
 	// made on the target since fails the update, and the retried event decides again.
+	// That holds for the linked file such an entry becomes too, whatever its mtime.
 	renamedMtimeNs := getEntryMtimeNs(newEntry)
+	var condition *filer_pb.WriteCondition
 	asInspected := func(existing *filer_pb.Entry) *filer_pb.WriteCondition {
-		if movingTo == "" || getEntryMtimeNs(existing) <= renamedMtimeNs {
+		if movingTo == "" || condition == nil && getEntryMtimeNs(existing) <= renamedMtimeNs {
 			return nil
 		}
 		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
 			{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(existing).(*filer_pb.Entry)},
 		}}
 	}
-	var condition *filer_pb.WriteCondition
 	if action != updateSkip {
 		condition = asInspected(existingEntry)
 	}

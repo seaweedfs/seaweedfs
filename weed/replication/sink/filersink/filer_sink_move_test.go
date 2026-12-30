@@ -512,7 +512,7 @@ func TestMoveEntryKeepsLocalChangeMadeWhileLinking(t *testing.T) {
 		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
 		return entry
 	}
-	for _, when := range []string{"before the link", "during the copy"} {
+	for _, when := range []string{"before the link", "during the copy", "during the copy, with an older linked file"} {
 		t.Run(when, func(t *testing.T) {
 			target, fs := newMoveCluster(t, liveAt(linked(renamed)))
 			target.put("/dst", copyOf(unfinished))
@@ -524,6 +524,13 @@ func TestMoveEntryKeepsLocalChangeMadeWhileLinking(t *testing.T) {
 			} else {
 				local.HardLinkId, local.HardLinkCounter = fs.targetLinkId(linkId), 1
 				target.onCopy = write
+			}
+			if when == "during the copy, with an older linked file" {
+				record := filer.FromPbEntry("/dst", copyOf(sourceFile("other", 40, 40, "a")))
+				record.HardLinkId, record.HardLinkCounter = fs.targetLinkId(linkId), 1
+				value, err := record.EncodeAttributesAndChunks()
+				require.NoError(t, err)
+				target.links[string(fs.targetLinkId(linkId))] = value
 			}
 			require.Error(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated), linked(renamed), nil))
 			require.Equal(t, local.Content, target.at("/dst/.m.tmp").Content)
