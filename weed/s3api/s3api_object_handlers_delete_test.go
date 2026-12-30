@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -884,7 +885,8 @@ func TestDeleteLatestVersionMakesANewerNullVersionCurrent(t *testing.T) {
 	}
 }
 
-// A list page and a rescan without a pointer take the null delete marker by its time.
+// A rescan takes the null delete marker by its time, in whatever order the store
+// lists the versions: Elasticsearch does by a hash.
 func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 	version := func(id string, mtime int64) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
@@ -903,18 +905,62 @@ func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 		{"newer than a copy that started before the other versions", 20, 30, "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entries := []*filer_pb.Entry{version("050", 50), version("100", 100), version("200", tc.newest), version("null", tc.null)}
-			for _, pageSize := range []int{4, 3, 2, 1} {
-				_, latest, _, _, err := scanLatestVersionEntry(func(_, _, startFrom string, _ bool, _ uint32) ([]*filer_pb.Entry, bool, error) {
-					from := 0
-					for from < len(entries) && startFrom != "" && entries[from].Name <= startFrom {
-						from++
-					}
-					to := min(from+pageSize, len(entries))
-					return entries[from:to], to == len(entries), nil
-				}, "/buckets/bucket/key.versions")
-				require.NoError(t, err)
-				require.Equal(t, tc.want, latest, "%d entries a page", pageSize)
+			old, mid, newest, null := version("050", 50), version("100", 100), version("200", tc.newest), version("null", tc.null)
+			for _, entries := range [][]*filer_pb.Entry{
+				{old, mid, newest, null},
+				{old, newest, null, mid},
+				{mid, null, old, newest},
+				{newest, null, mid, old},
+				{null, newest, mid, old},
+				{null, old, mid, newest},
+			} {
+				for _, pageSize := range []int{4, 3, 2, 1} {
+					_, latest, _, _, err := scanLatestVersionEntry(func(_, _, startFrom string, _ bool, _ uint32) ([]*filer_pb.Entry, bool, error) {
+						from := 1 + slices.IndexFunc(entries, func(entry *filer_pb.Entry) bool { return entry.Name == startFrom })
+						to := min(from+pageSize, len(entries))
+						return entries[from:to], to == len(entries), nil
+					}, "/buckets/bucket/key.versions")
+					require.NoError(t, err)
+					require.Equal(t, tc.want, latest, "%d entries a page of %v", pageSize, entries)
+				}
+			}
+		})
+	}
+}
+
+// Both repoints take it by its time too. The filer here lists in a random order.
+func TestDeleteLatestVersionMindsTheNullDeleteMarkerInAnyListOrder(t *testing.T) {
+	version := func(id string, mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+	}
+	for _, step := range []string{"before the delete", "after the delete"} {
+		t.Run("repointed "+step, func(t *testing.T) {
+			for range 20 {
+				filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+					"/buckets/bucket/key.versions": {
+						Name:        "key.versions",
+						IsDirectory: true,
+						Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0755) | 1<<31},
+						Extended: map[string][]byte{
+							s3_constants.ExtLatestVersionIdKey:       []byte("300"),
+							s3_constants.ExtLatestVersionFileNameKey: []byte("v_300"),
+						},
+					},
+					"/buckets/bucket/key.versions/v_100":  version("100", 100),
+					"/buckets/bucket/key.versions/v_200":  version("200", 20),
+					"/buckets/bucket/key.versions/v_null": version("null", 30),
+				}}
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				if step == "before the delete" {
+					filer.entries["/buckets/bucket/key.versions/v_300"] = version("300", 300)
+					require.NoError(t, s3a.deleteVersionFile(context.Background(), "bucket", "key", "300", false))
+				} else {
+					require.NoError(t, s3a.updateLatestVersionAfterDeletion(context.Background(), "bucket", "key"))
+				}
+				filer.mu.Lock()
+				latest := string(filer.entries["/buckets/bucket/key.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey])
+				filer.mu.Unlock()
+				require.Equal(t, "v_null", latest)
 			}
 		})
 	}
