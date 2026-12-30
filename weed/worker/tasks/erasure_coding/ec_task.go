@@ -57,6 +57,9 @@ type ErasureCodingTask struct {
 	shardAssignment  map[string][]string     // destination -> assigned shard types
 	readonlyReplicas []pb.ServerAddress      // replicas marked readonly, for rollback
 
+	// replicaFiles is what each replica held once it was readonly.
+	replicaFiles map[pb.ServerAddress]*volume_server_pb.ReadVolumeFileStatusResponse
+
 	// Replica servers whose original volume was an empty stub, deleted in the
 	// pre-distribute sweep. deleteOriginalVolume skips these so it does not
 	// re-delete and remove the now-EC .vif those servers share.
@@ -300,6 +303,10 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 		t.rollbackDistribute(ctx)
 		return fmt.Errorf("EC shard verification failed; refusing to delete source volume %d: %w", t.volumeID, err)
 	}
+	if err := t.checkReplicasUnchanged(ctx); err != nil {
+		t.rollbackDistribute(ctx)
+		return fmt.Errorf("refusing to delete source volume %d: %w", t.volumeID, err)
+	}
 	// Past verify the EC copy is recoverable; a Step 7 failure must NOT tear the
 	// shards down — the remaining source replicas are cleaned by the next
 	// detection's cleanupOrphanSourceReplicas instead.
@@ -403,6 +410,7 @@ func (t *ErasureCodingTask) replicaLocations() []wdclient.Location {
 // during encoding, recording them so rollbackReadonly can restore them all.
 func (t *ErasureCodingTask) markReplicasReadonly(ctx context.Context) error {
 	t.readonlyReplicas = t.readonlyReplicas[:0]
+	t.replicaFiles = make(map[pb.ServerAddress]*volume_server_pb.ReadVolumeFileStatusResponse)
 	for _, loc := range t.replicaLocations() {
 		addr := loc.ServerAddress()
 		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
@@ -417,6 +425,41 @@ func (t *ErasureCodingTask) markReplicasReadonly(ctx context.Context) error {
 			return fmt.Errorf("mark volume %d readonly on %s: %w", t.volumeID, addr, err)
 		}
 		t.readonlyReplicas = append(t.readonlyReplicas, addr)
+		if t.replicaFiles[addr], err = t.readVolumeFileStatus(ctx, addr); err != nil {
+			return fmt.Errorf("read file sizes of volume %d on %s: %w", t.volumeID, addr, err)
+		}
+	}
+	return nil
+}
+
+// checkReplicasUnchanged returns an error if a replica took a write or a delete
+// since markReplicasReadonly, or still can: the shards lack it. Another job of
+// the volume that fails makes the replicas writable again.
+func (t *ErasureCodingTask) checkReplicasUnchanged(ctx context.Context) error {
+	for addr, before := range t.replicaFiles {
+		if t.emptyReplicasDeleted[string(addr)] {
+			continue
+		}
+		var status *volume_server_pb.VolumeStatusResponse
+		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
+			func(client volume_server_pb.VolumeServerClient) (err error) {
+				status, err = client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: t.volumeID})
+				return err
+			})
+		if err != nil {
+			return fmt.Errorf("read status of volume %d on %s: %w", t.volumeID, addr, err)
+		}
+		if !status.GetIsReadOnly() {
+			return fmt.Errorf("volume %d on %s became writable during the encode", t.volumeID, addr)
+		}
+		now, err := t.readVolumeFileStatus(ctx, addr)
+		if err != nil {
+			return fmt.Errorf("read file sizes of volume %d on %s: %w", t.volumeID, addr, err)
+		}
+		if now.GetDatFileSize() != before.GetDatFileSize() || now.GetIdxFileSize() != before.GetIdxFileSize() {
+			return fmt.Errorf("volume %d on %s changed during the encode: .dat %d to %d bytes, .idx %d to %d bytes", t.volumeID, addr,
+				before.GetDatFileSize(), now.GetDatFileSize(), before.GetIdxFileSize(), now.GetIdxFileSize())
+		}
 	}
 	return nil
 }
@@ -591,9 +634,9 @@ func isVolumeCompactedError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "is compacted")
 }
 
-func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+func (t *ErasureCodingTask) readVolumeFileStatus(ctx context.Context, server pb.ServerAddress) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	var statusResp *volume_server_pb.ReadVolumeFileStatusResponse
-	err := operation.WithVolumeServerClient(false, pb.ServerAddress(t.server), t.grpcDialOption,
+	err := operation.WithVolumeServerClient(false, server, t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
 			var readErr error
 			statusResp, readErr = client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{
@@ -601,6 +644,11 @@ func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*vo
 			})
 			return readErr
 		})
+	return statusResp, err
+}
+
+func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	statusResp, err := t.readVolumeFileStatus(ctx, pb.ServerAddress(t.server))
 	if err != nil {
 		return nil, err
 	}

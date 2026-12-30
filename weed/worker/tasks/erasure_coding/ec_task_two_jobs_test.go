@@ -3,6 +3,7 @@ package erasure_coding
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -35,6 +36,7 @@ type jobSteps struct {
 type stop struct {
 	reached chan struct{} // closed when the job gets there
 	resume  chan struct{} // the test closes it to let the job go on
+	err     error         // the RPC fails with it
 }
 
 type jobName struct{}
@@ -64,6 +66,9 @@ func (s *jobSteps) intercept(ctx context.Context, method string, req, reply any,
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if st.err != nil {
+			return st.err
+		}
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }
@@ -85,6 +90,7 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 		// start plans a job; seen are the shards that detection saw.
 		start  func(job string, seen ...*worker_pb.TaskSource) *running
 		stop   func(job string)
+		write  func()                            // one more file, which must survive too
 		lose   func(server int, shards []uint32) // the server serves them no more
 		node   func(server int) string
 		result map[string]error
@@ -215,6 +221,19 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 			finish(t, r, "B", b)
 			require.ErrorContains(t, r.result["B"], "failed to distribute EC shards")
 		}},
+		{"B fails and opens the source to a write while A encodes", func(t *testing.T, r *run) {
+			send := r.steps.before("A", "sweep")
+			a := r.start("A")
+			wait(t, "A to have encoded the volume", send.reached)
+			mark := r.steps.before("B", "VolumeMarkReadonly")
+			mark.err = errors.New("no connection")
+			close(mark.resume)
+			finish(t, r, "B", r.start("B"))
+			require.ErrorIs(t, r.result["B"], mark.err)
+			r.write()
+			close(send.resume)
+			finish(t, r, "A", a)
+		}},
 		{"A deletes the source between B's check and its clearing", func(t *testing.T, r *run) {
 			del := r.steps.before("A", "VolumeDelete")
 			clear := r.steps.before("B", "VolumeEcShardsUnmount")
@@ -248,12 +267,16 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 			framework.AllocateVolume(t, client, volumeID, collection)
 			httpClient := framework.NewHTTPClient()
 			files := map[string][]byte{}
-			for n := 1; n <= 8; n++ {
+			write := func() {
+				n := len(files) + 1
 				fid := framework.NewFileID(volumeID, uint64(n), 0x9700CA00+uint32(n))
 				files[fid] = bytes.Repeat([]byte{byte(n)}, 4096)
 				resp := framework.UploadBytes(t, httpClient, cluster.VolumeAdminURL(0), fid, files[fid])
 				framework.ReadAllAndClose(t, resp)
 				require.Equal(t, http.StatusCreated, resp.StatusCode)
+			}
+			for len(files) < 8 {
+				write()
 			}
 
 			generation, dir := time.Now().UnixNano(), t.TempDir()
@@ -292,7 +315,7 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 						return err
 					}))
 			}
-			r := &run{steps: steps, dir: dir, start: start, stop: func(job string) { cancels[job]() }, lose: lose,
+			r := &run{steps: steps, dir: dir, start: start, stop: func(job string) { cancels[job]() }, lose: lose, write: write,
 				node: func(server int) string { return serverAddress(cluster, server) }, result: map[string]error{}}
 			tc.play(t, r)
 			t.Logf("job A: %v", r.result["A"])
