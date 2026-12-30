@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::MinFreeSpace;
 use crate::storage::erasure_coding::ec_bitrot::remove_bitrot_sidecars;
@@ -50,6 +50,13 @@ pub struct DiskLocation {
     /// filesystem. Volumes load read-only and the location offers no free
     /// slots. Fixed at startup.
     pub read_only_mount: bool,
+    /// Go's `DiskLocation.turnedReadOnly`: the filesystem of dir or idx_dir
+    /// became read-only while the server runs, as Linux does when it finds an
+    /// error in one. The volumes are read as before and take no writes or
+    /// deletes. It holds the number of the last time that was found, 0 once the
+    /// disk takes writes, so that a check does not clear what was found after it
+    /// had looked.
+    pub turned_read_only: Arc<AtomicU64>,
     pub available_space: AtomicU64,
     /// Headroom promised to in-flight copies that statfs cannot see yet.
     /// Probes keep it out of available_space so they cannot re-spend it; a
@@ -97,6 +104,7 @@ pub struct VolumePlace {
     preallocate: u64,
     in_creation: Arc<AtomicUsize>,
     reserved_space: Arc<AtomicU64>,
+    turned_read_only: Arc<AtomicU64>,
 }
 
 impl VolumePlace {
@@ -110,6 +118,14 @@ impl VolumePlace {
             self.needle_map_kind,
             spec,
         )
+        .inspect_err(|_| {
+            check_read_only(
+                &self.directory,
+                &self.idx_directory,
+                &self.turned_read_only,
+                true,
+            )
+        })
     }
 
     /// Whether files of the volume are there already: an unmount leaves them.
@@ -177,6 +193,7 @@ impl DiskLocation {
             directory: directory.to_string(),
             idx_directory: idx_dir,
             read_only_mount,
+            turned_read_only: Arc::new(AtomicU64::new(0)),
             directory_uuid,
             disk_type,
             tags,
@@ -489,6 +506,7 @@ impl DiskLocation {
                             ) {
                                 Ok(mut v) => {
                                     v.location_disk_space_low = self.is_disk_space_low.clone();
+                                    v.location_read_only = self.turned_read_only.clone();
                                     opened.lock().unwrap().push((collection.clone(), *vid, v));
                                     break;
                                 }
@@ -912,11 +930,13 @@ impl DiskLocation {
             preallocate,
             in_creation: self.volumes_in_creation.clone(),
             reserved_space: self.reserved_space.clone(),
+            turned_read_only: self.turned_read_only.clone(),
         }
     }
 
     pub(crate) fn add_created_volume(&mut self, vid: VolumeId, mut volume: Volume) {
         volume.location_disk_space_low = self.is_disk_space_low.clone();
+        volume.location_read_only = self.turned_read_only.clone();
         self.set_volume(vid, volume);
     }
 
@@ -1125,7 +1145,7 @@ impl DiskLocation {
     /// Matches Go's FindFreeLocation formula:
     ///   free = ((MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()) / DataShardsCount
     pub fn free_volume_count(&self) -> i32 {
-        if self.read_only_mount {
+        if self.is_read_only() {
             return 0;
         }
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
@@ -1190,8 +1210,21 @@ impl DiskLocation {
         is_low
     }
 
+    /// Whether the filesystem of the location takes no writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_mount || self.turned_read_only.load(Ordering::Relaxed) > 0
+    }
+
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
+        if !self.read_only_mount {
+            check_read_only(
+                &self.directory,
+                &self.idx_directory,
+                &self.turned_read_only,
+                false,
+            );
+        }
         let (total, free) = get_disk_stats(&self.directory);
         self.disk_total_bytes.store(total, Ordering::Relaxed);
         self.disk_free_bytes.store(free, Ordering::Relaxed);
@@ -1750,6 +1783,95 @@ pub(crate) fn is_read_only_mount(_path: &str) -> bool {
     false
 }
 
+/// Look whether a filesystem turned read-only, or back. On newer kernels
+/// ext4 does not say so when it has stopped the writes after an error. If
+/// there is a reason to ask, it is tried out.
+fn check_read_only(
+    directory: &str,
+    idx_directory: &str,
+    turned_read_only: &AtomicU64,
+    write_failed: bool,
+) {
+    if is_read_only_mount(directory) || is_read_only_mount(idx_directory) {
+        found_read_only(directory, turned_read_only);
+        return;
+    }
+    let seen = turned_read_only.load(Ordering::Relaxed);
+    if write_failed || seen > 0 {
+        let data = try_new_file(directory);
+        let index = try_new_file(idx_directory);
+        settle_read_only(directory, turned_read_only, seen, data, index);
+    }
+}
+
+/// Take in what trying has shown. Only a file that could be created clears
+/// the mark, and only if nothing has found the disk read-only since `seen`,
+/// before the try. Another error tells neither way.
+fn settle_read_only(
+    directory: &str,
+    turned_read_only: &AtomicU64,
+    seen: u64,
+    data: io::Result<()>,
+    index: io::Result<()>,
+) {
+    // Read-only of either folder counts, whatever the other one answers.
+    let tried = match index {
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Err(e),
+        index => data.and(index),
+    };
+    match tried {
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+            found_read_only(directory, turned_read_only)
+        }
+        Ok(())
+            if seen > 0
+                && turned_read_only
+                    .compare_exchange(seen, 0, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok() =>
+        {
+            info!("{directory} takes writes again");
+        }
+        _ => {}
+    }
+}
+
+fn found_read_only(directory: &str, turned_read_only: &AtomicU64) {
+    if mark_read_only(turned_read_only) {
+        error!(
+            "{directory} turned read-only: its volumes take no writes, and no new volumes go there"
+        );
+    }
+}
+
+/// Mark a location as found read-only and tell whether it was not yet. The
+/// findings are numbered, and no number is used twice.
+pub(crate) fn mark_read_only(turned_read_only: &AtomicU64) -> bool {
+    static FINDINGS: AtomicU64 = AtomicU64::new(0);
+    let finding = FINDINGS.fetch_add(1, Ordering::Relaxed) + 1;
+    turned_read_only.swap(finding, Ordering::Relaxed) == 0
+}
+
+/// Create a file in dir and remove it. A full disk takes writes again once
+/// there is room, so that is no failure. Go's `tryNewFile`.
+fn try_new_file(dir: &str) -> io::Result<()> {
+    let path = std::path::Path::new(dir).join(format!(".takes_writes_{}", uuid::Uuid::new_v4()));
+    match fs::File::create_new(&path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Get total and free disk space for a given path.
 /// Returns (total_bytes, free_bytes).
 pub fn get_disk_stats(path: &str) -> (u64, u64) {
@@ -2074,6 +2196,78 @@ fn parse_volume_filename(filename: &str) -> Option<(String, VolumeId)> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_only_a_later_success_clears_a_read_only_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        found_read_only(dir, &loc.turned_read_only);
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        found_read_only(dir, &loc.turned_read_only);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        assert!(loc.is_read_only(), "found read-only after the try");
+
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        let failed = || Err(io::Error::other("input/output error"));
+        settle_read_only(dir, &loc.turned_read_only, seen, failed(), Ok(()));
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), failed());
+        assert!(loc.is_read_only(), "no file could be created");
+
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        assert!(!loc.is_read_only());
+
+        found_read_only(dir, &loc.turned_read_only);
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        found_read_only(dir, &loc.turned_read_only);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+        assert!(
+            loc.is_read_only(),
+            "found again after another check had cleared the mark"
+        );
+        let seen = loc.turned_read_only.load(Ordering::Relaxed);
+        settle_read_only(dir, &loc.turned_read_only, seen, Ok(()), Ok(()));
+
+        let read_only = io::Error::from(io::ErrorKind::ReadOnlyFilesystem);
+        settle_read_only(dir, &loc.turned_read_only, 0, failed(), Err(read_only));
+        assert!(loc.is_read_only(), "the index folder is read-only");
+    }
+
+    #[test]
+    fn test_new_volumes_share_the_read_only_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        let spec = VolumeSpec::default();
+        loc.create_volume(VolumeId(1), NeedleMapKind::InMemory, &spec)
+            .unwrap();
+        found_read_only(dir, &loc.turned_read_only);
+        assert!(loc.find_volume(VolumeId(1)).unwrap().is_read_only());
+
+        // A failed creation looks at the disk, which takes files here.
+        fs::create_dir(tmp.path().join("2.dat")).unwrap();
+        let place = loc.place_volume(NeedleMapKind::InMemory, 0);
+        assert!(place.create(VolumeId(2), &spec).is_err());
+        assert!(!loc.is_read_only());
+        assert!(!loc.find_volume(VolumeId(1)).unwrap().is_read_only());
+    }
 
     #[test]
     fn test_staging_file_target() {
