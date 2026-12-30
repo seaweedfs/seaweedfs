@@ -121,6 +121,12 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 	if mime != "" {
 		put.Header.Set("Content-Type", mime)
 	}
+	// The checksum algorithm is that of the source, unless the copy names one.
+	if algorithm, _, code := detectRequestedChecksumAlgorithm(put); code == s3err.ErrNone && algorithm == ChecksumAlgorithmNone {
+		if name := checksumAlgorithmNameFromHeaderName(string(source.Extended[s3_constants.ExtChecksumAlgorithm])); name != "" {
+			put.Header.Set(s3_constants.AmzChecksumAlgorithm, name)
+		}
+	}
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
 		glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
@@ -139,10 +145,10 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 	})
 	s3a.setSSEResponseHeaders(w, put, sseMetadata)
 	setEtag(w, etag)
-	writeSuccessResponseXML(w, r, CopyObjectResult{
-		ETag:         quoteETag(etag),
-		LastModified: t,
-	})
+	result := copyObjectResult(etag, t, nil)
+	result.SetChecksum(sseMetadata.ChecksumHeaderName, sseMetadata.ChecksumValue)
+	result.ChecksumType = sseMetadata.ChecksumType
+	writeSuccessResponseXML(w, r, result)
 }
 
 // directoryMarkerEncryptionHeaders are the request headers that ask for the
@@ -298,8 +304,5 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 	setCopySourceVersionId(w, versionId)
 	setEtag(w, etag)
 	s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
-	writeSuccessResponseXML(w, r, CopyObjectResult{
-		ETag:         quoteETag(etag),
-		LastModified: t,
-	})
+	writeSuccessResponseXML(w, r, copyObjectResult(etag, t, copied))
 }
