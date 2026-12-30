@@ -224,8 +224,11 @@ Do these steps before you start blockvolume:
        every write that a successful flush (`fsync`) covered on the old one.
        The disk reports a write cache, so a write that completed after the
        last flush may be missing: recover the guest as after a crash (see the
-       [operator guide](operator-guide.md#replicated-volumes-preview), also
-       for a flush in flight over NVMe/TCP multipath). With default flags the
+       [operator guide](operator-guide.md#replicated-volumes-preview)). Over
+       NVMe/TCP with native multipath, a flush in flight when the target
+       stops can report success without being durable: there, count the writes
+       since the last flush that ended before the interruption as possibly
+       lost too. With default flags the
        new primary is assigned about 30 to 35 s after the old host is lost: its
        heartbeat counts as stale after `--freshness-window` (30 s), then the
        probe round and the fencing round wait at most 2 s each, on the
