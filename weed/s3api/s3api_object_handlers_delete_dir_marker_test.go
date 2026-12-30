@@ -463,6 +463,54 @@ func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
 	}
 }
 
+// The owner answers reads but not the delete: a default filer without the null
+// version does not make the delete a success while the owner may still hold it.
+func TestDeleteNullVersionTheOwnerDidNotCommit(t *testing.T) {
+	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	for _, tc := range []struct {
+		name      string
+		atDefault *filer_pb.Entry
+		committed bool
+		wantCode  int
+	}{
+		{name: "missing on the default filer", wantCode: http.StatusInternalServerError},
+		{name: "other key's entry on the default filer", atDefault: marker, wantCode: http.StatusInternalServerError},
+		{name: "null version on the default filer", atDefault: file, wantCode: http.StatusNoContent},
+		{name: "only the answer is lost", committed: true, wantCode: http.StatusNoContent},
+	} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", tc.name, batch), func(t *testing.T) {
+				s3a, atOwner, atDefault := suspendedDeleteServer(t)
+				s3a.iam = &IdentityAccessManagement{}
+				atOwner.txnErr, atOwner.txnNoApply = status.Error(codes.Unavailable, "filer down"), !tc.committed
+				delete(atDefault.entries, "/buckets/b/k")
+				if tc.atDefault != nil {
+					atDefault.entries["/buckets/b/k"] = proto.Clone(tc.atDefault).(*filer_pb.Entry)
+				}
+
+				if batch {
+					errs := batchDelete(t, s3a, "k", "null").Errors
+					require.Equal(t, tc.wantCode != http.StatusNoContent, len(errs) == 1, "%+v", errs)
+				} else {
+					r := httptest.NewRequest(http.MethodDelete, "/b/k?versionId=null", nil)
+					w := httptest.NewRecorder()
+					s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+					require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+				}
+
+				atDefault.mu.Lock()
+				defer atDefault.mu.Unlock()
+				if tc.atDefault == marker {
+					require.Contains(t, atDefault.entries, "/buckets/b/k")
+				} else {
+					require.NotContains(t, atDefault.entries, "/buckets/b/k")
+				}
+			})
+		}
+	}
+}
+
 // DeleteObjects deletes the null version where it was found, on the key's
 // owner, whatever the default filer has at the path.
 func TestBatchDeleteNullVersionOnTheOwner(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -199,7 +200,11 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
 			// A null version that was found is deleted on the owner too.
-			if owner := s3a.routableWriteOwner(bucket, object); versionId == "null" && versionEntry != nil && owner != "" {
+			var owner pb.ServerAddress
+			if versionId == "null" && versionEntry != nil {
+				owner = s3a.routableWriteOwner(bucket, object)
+			}
+			if owner != "" {
 				if worm, lockErr := s3a.isObjectLockEnabled(bucket); lockErr == nil {
 					if logTsNs, code, settled := s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, versionEntry, worm, worm && governanceBypassAllowed, buildDeleteCondition(ifMatch)); settled {
 						if code != s3err.ErrNone {
@@ -214,6 +219,18 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			if onlyOnOwner {
 				glog.Errorf("deleteVersionedObject: null version of %s/%s was not deleted on its owner", bucket, object)
 				return result, s3err.ErrInternalError
+			}
+			if owner != "" {
+				// With nothing to delete on the default filer, only the owner can
+				// tell that the null version is gone.
+				normalizedObject := s3_constants.NormalizeObjectKey(object)
+				entry, err := s3a.getEntry(s3a.bucketDir(bucket), normalizedObject)
+				if errors.Is(err, filer_pb.ErrNotFound) || err == nil && !isNullVersionObject(entry, normalizedObject) {
+					if _, err = s3a.nullVersionOnOwner(owner, bucket, object); !errors.Is(err, filer_pb.ErrNotFound) {
+						glog.Errorf("deleteVersionedObject: null version of %s/%s was not deleted on %s: %v", bucket, object, owner, err)
+						return result, s3err.ErrInternalError
+					}
+				}
 			}
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
 			if deleteErr == nil && versionId == "null" {
