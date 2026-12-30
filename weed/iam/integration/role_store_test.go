@@ -125,3 +125,10 @@ func TestDistributedIAMManagerWithRoleStore(t *testing.T) {
 	// but we can test through IsActionAllowed which internally uses the role store
 	assert.True(t, iamManager.initialized)
 }
+
+// The AWS SDKs take a string for an ARN only with all six of its fields.
+func TestDefaultRoleArnHasEveryField(t *testing.T) {
+	role := &RoleDefinition{}
+	require.NoError(t, PrepareRoleDefinition("app", role))
+	assert.Equal(t, "arn:aws:iam:::role/app", role.RoleArn)
+}

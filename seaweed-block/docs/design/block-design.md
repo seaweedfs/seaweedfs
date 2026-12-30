@@ -152,7 +152,7 @@ The watermarks are `WALStore.checkpointLSN` (persisted as the superblock's `WALC
 stateDiagram-v2
   [*] --> Appended: Write (pwrite, LSN assigned, dirty map)
   Appended --> Synced: covering Sync (group fsync)
-  Synced --> InExtent: flusher writes extent, fsync (a chunk store: only once its chunk layer is attached, held from before Recover; no BASE while held)
+  Synced --> InExtent: flusher writes extent, fsync (a chunk store: only once its chunk layer is attached, held from before Recover#59; no BASE while held)
   InExtent --> Checkpointed: superblock with checkpoint and released tail fsynced
   Checkpointed --> Reusable: writer may overwrite the released WAL bytes
   Appended --> Lost: crash before Sync (allowed)
@@ -281,9 +281,9 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
   [*] --> Valid
-  Valid --> Valid: live entry of a new epoch, row noted before the apply; primary role adopted at the next LSN; load drops rows above the next LSN
+  Valid --> Valid: live entry of a new epoch, row noted before the apply#59; primary role adopted at the next LSN#59; load drops rows above the next LSN
   Valid --> Invalid: catch-up lane start, rebuild's first base byte, or dual-lane SessionStart (Invalidate, new token)
-  Invalid --> Invalid: another recovery starts (new token takes the mark, marked "took over invalid"); a completion with another token, a catch-up's that took over an invalid table, or a catch-up's final barrier without the primary's rows is refused (no ack)
+  Invalid --> Invalid: another recovery starts (new token takes the mark, marked "took over invalid")#59; a completion with another token, a catch-up's that took over an invalid table, or a catch-up's final barrier without the primary's rows is refused (no ack)
   Invalid --> Valid: the token's recovery synced its data, then its final barrier or rebuild-done (dual-lane too) installs the primary's rows cut at its end
   Invalid --> Valid: primary role adopted over it: exactly [(epoch, next LSN)]
 ```

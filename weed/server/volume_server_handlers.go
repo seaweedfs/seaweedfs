@@ -102,7 +102,7 @@ func (vs *VolumeServer) tryProxyToReplica(w http.ResponseWriter, r *http.Request
 
 	volume := vs.store.GetVolume(volumeId)
 	if volume != nil && volume.ReplicaPlacement != nil && volume.ReplicaPlacement.HasReplication() {
-		answered, _ := vs.forwardRead(w, r, volumeId)
+		answered, _, _ := vs.forwardRead(w, r, volumeId)
 		return answered
 	}
 	return false // no proxy available

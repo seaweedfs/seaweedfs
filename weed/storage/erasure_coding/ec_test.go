@@ -2,6 +2,7 @@ package erasure_coding
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -27,7 +28,7 @@ func TestEncodingDecoding(t *testing.T) {
 	// Create default EC context for testing
 	ctx := NewDefaultECContext("", 0)
 
-	_, err := generateEcFiles(baseFileName, bufferSize, largeBlockSize, smallBlockSize, ctx)
+	_, err := generateEcFiles(context.Background(), baseFileName, bufferSize, largeBlockSize, smallBlockSize, ctx)
 	if err != nil {
 		t.Logf("generateEcFiles: %v", err)
 	}

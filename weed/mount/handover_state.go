@@ -183,8 +183,9 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 		Signature: wfs.signature,
 		PosixSid:  wfs.posixSid,
 
-		MetaResumeTsNs: metaResumeTsNs,
-		RoutedLocks:    wfs.crossMountLocks(),
+		MetaResumeTsNs:             metaResumeTsNs,
+		MetaResumeIsStreamPosition: wfs.handoverMetaTsNs == 0 || wfs.handoverMetaIsStreamPosition,
+		RoutedLocks:                wfs.crossMountLocks(),
 	}
 	if wfs.exportedHandles != nil {
 		identity.NfsOwner = wfs.exportedHandles.owner
@@ -436,6 +437,7 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
 	wfs.handoverMetaTsNs = imp.identity.MetaResumeTsNs
+	wfs.handoverMetaIsStreamPosition = imp.identity.MetaResumeIsStreamPosition
 	if wfs.metaCache != nil {
 		// Also what this process exports, should it hand over before its own
 		// subscription started.

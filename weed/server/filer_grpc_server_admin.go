@@ -158,7 +158,7 @@ func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.
 		MajorVersion:       version.MAJOR_VERSION,
 		MinorVersion:       version.MINOR_VERSION,
 		Digest:             util.Digest(),
-		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityAppendResend, filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameByTarget, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot},
+		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityAppendResend, filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameByTarget, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot, filer_pb.CapabilityInodeCondition},
 	}
 	if ma := fs.filer.MetaAggregator; ma != nil {
 		for _, capability := range []string{filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot} {

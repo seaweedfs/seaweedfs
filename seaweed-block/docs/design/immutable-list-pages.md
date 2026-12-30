@@ -88,7 +88,7 @@ sequenceDiagram
     Producer->>Store: StageListPage (data before exclusive entry, session-owned)
     Producer->>Store: read and validate complete chain
     Producer->>HEAD: CAS base generation + open snap session -> list cursor
-    Note over Producer,HEAD: unknown reply retains ownership; reread/retry same attempt
+    Note over Producer,HEAD: unknown reply retains ownership#59; reread/retry same attempt
     Consumer->>Store: read authenticated current page under clean session
     Consumer->>Consumer: finish idempotent, independently guarded effects
     Consumer->>HEAD: CAS observed continuation -> next page or none
@@ -158,7 +158,7 @@ sequenceDiagram
     Catalog->>HEAD: RunDeleteSnapshotWithIntent (one CAS: remove exact row + name intent)
     Note over Catalog,HEAD: receipt may retire after this step
     LaterExecutor->>HEAD: read current snapshot-delete intent, require idle live/detached
-    LaterExecutor->>Store: authenticate page; live roots; conditional mark/delete
+    LaterExecutor->>Store: authenticate page#59; live roots#59; conditional mark/delete
     LaterExecutor->>HEAD: CAS continuation only after effects finish
 ```
 

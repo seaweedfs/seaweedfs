@@ -298,8 +298,8 @@ func (v *Volume) syncWrite(n *needle.Needle, checkCookie bool, fsync bool) (offs
 	v.dataFileAccessLock.Unlock()
 	syncErr := backend.Sync()
 	v.dataFileAccessLock.Lock()
+	v.checkSyncError(syncErr)
 	if syncErr != nil {
-		v.checkReadWriteError(syncErr)
 		v.lastAppendAtNs = lastAppendAtNs
 		v.lastWriteAppendAtNs = lastWriteAppendAtNs
 		v.lastWriteNeedleKey = lastWriteNeedleKey
@@ -585,8 +585,8 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	v.dataFileAccessLock.Unlock()
 	syncErr := backend.Sync()
 	v.dataFileAccessLock.Lock()
+	v.checkSyncError(syncErr)
 	if syncErr != nil {
-		v.checkReadWriteError(syncErr)
 		v.lastAppendAtNs = lastAppendAtNs
 		if !v.HasRemoteFile() {
 			if te := v.DataBackend.Truncate(end); te != nil {
@@ -786,8 +786,8 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 	v.dataFileAccessLock.Unlock()
 	syncErr := backend.Sync()
 	v.dataFileAccessLock.Lock()
+	v.checkSyncError(syncErr)
 	if syncErr != nil {
-		v.checkReadWriteError(syncErr)
 		v.lastAppendAtNs = batchLastAppendAtNs
 		v.lastWriteAppendAtNs = batchLastWriteAppendAtNs
 		v.lastWriteNeedleKey = batchLastWriteNeedleKey

@@ -399,6 +399,8 @@ func (v *Volume) SyncToDisk() (err error) {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
 			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
+		} else {
+			v.checkSyncError(nil)
 		}
 	}
 	v.dataFileAccessLock.Lock()
@@ -460,6 +462,14 @@ func (v *Volume) swapDataBackendLocked(newBackend backend.BackendStorageFile, ha
 	v.DataBackend = newBackend
 	v.hasRemoteFile.Store(hasRemoteFile)
 	v.useDatReadMode()
+}
+
+// LoadGeneration changes when the volume's files are replaced or read again, as by
+// a vacuum. It waits for one that is replacing them.
+func (v *Volume) LoadGeneration() uint64 {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.loadGeneration.Load()
 }
 
 func (v *Volume) useDatReadMode() {

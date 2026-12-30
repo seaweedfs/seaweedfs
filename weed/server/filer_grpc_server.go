@@ -65,7 +65,7 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 func (fs *FilerServer) committedThroughTsNs() int64 {
 	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		tsNs = min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon))
+		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)))
 	}
 	return tsNs
 }
@@ -108,7 +108,7 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
 	snapshotTsNs := fs.filer.LocalDeliveredThroughTsNs(nowNs)
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		snapshotTsNs = min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon))
+		snapshotTsNs = ma.ClaimThrough(min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon)))
 	}
 	return snapshotTsNs
 }
@@ -701,10 +701,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// bounds this to one hop: a forwarded transaction is applied only by the
 	// owner in this filer's ring, and refused with a status the sender retries.
 	if req.RouteKey != "" && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, req.RouteKey); filer_pb.IsNotWriteOwner(err) {
+		if err := fs.checkForwardedWrite(ctx, req.RouteKey); err != nil {
 			return &filer_pb.ObjectTransactionResponse{}, err
-		} else if err != nil {
-			return &filer_pb.ObjectTransactionResponse{Error: err.Error()}, nil
 		}
 	}
 	if req.RouteKey != "" && !req.IsMoved {
@@ -1428,16 +1426,15 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 type pastQuotaKey struct{}
 
 // isDeleteRecord reports whether entry is what a delete in a versioned bucket
-// stores: the delete marker in a .versions folder, or that folder pointing at
-// it. Neither holds data.
+// stores: the delete marker in a .versions folder, or that folder, which names
+// the latest version that is left. Neither holds data.
 func isDeleteRecord(entry *filer.Entry) bool {
 	if len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.Remote != nil || len(entry.HardLinkId) > 0 {
 		return false
 	}
 	dir, name := entry.FullPath.DirAndName()
 	if entry.IsDirectory() {
-		return strings.HasSuffix(name, s3_constants.VersionsFolder) &&
-			string(entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true"
+		return strings.HasSuffix(name, s3_constants.VersionsFolder)
 	}
 	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && strings.HasPrefix(name, "v_") &&
 		string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true"
@@ -2243,7 +2240,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		resp, err = fs.appendToEntry(ctx, req, key)
 	}
 	if err == nil {
-		resp.ConditionsChecked = conditions
+		resp.ConditionsChecked, resp.LogSignature = conditions, fs.filer.Signature
 		return resp, nil
 	}
 	var refused *appendConditionRefused
@@ -2387,6 +2384,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
+	// A lookup makes up for a size that lacks the chunks. The reply and the event
+	// have the entry as it is here.
+	entry.FileSize = uint64(offset)
 	if len(req.Chunks) > 0 {
 		entry.ClearContentDigest()
 		// New content moves the mtime and ctime, as a write does; one ahead of
@@ -2422,7 +2422,8 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs(), ResendChecked: resend}, err
+	event := eventSink.Last()
+	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err
 }
 
 // appendResendMissing returns the chunks of req's resend that entryChunks does

@@ -260,6 +260,34 @@ func TestDLM_PendingHandoffKeepsRenewToken(t *testing.T) {
 	require.NotEqual(t, lease.RenewToken, renewed.RenewToken)
 }
 
+// A renewal reaches a filer that has no copy of the lease and does not know yet that the
+// primary is gone. The filer that comes next on the ring has the copy.
+func TestDLM_FailedForwardKeepsRenewToken(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+	listener.Close()
+
+	asked, _ := newDLMHandoffServer(t, nil)
+	next, nextAddr := newDLMHandoffServer(t, nil)
+	next.filer.Dlm.InsertBackupLock("key", time.Now().Add(time.Minute).UnixNano(), "lease/1", "", "alice", 1, 1)
+	asked.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{gone}, 1)
+	renew := &filer_pb.LockRequest{Name: "key", Owner: "alice", RenewToken: "lease/1", SecondsToLock: 60}
+	failed, err := asked.DistributedLock(context.Background(), renew)
+	require.NoError(t, err)
+	require.NotEmpty(t, failed.Error)
+	require.Equal(t, renew.RenewToken, failed.RenewToken, "a failed forward is not a rejection")
+
+	for _, fs := range []*FilerServer{asked, next} {
+		fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{nextAddr}, 2)
+	}
+	renew.RenewToken = failed.RenewToken
+	renewed, err := asked.DistributedLock(context.Background(), renew)
+	require.NoError(t, err)
+	require.Empty(t, renewed.Error)
+	require.NotEmpty(t, renewed.RenewToken)
+}
+
 func TestDLM_HandoffRetryStops(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shutdown=%v", shutdown), func(t *testing.T) {
