@@ -16,6 +16,14 @@ fn chunk(fid: &str, offset: i64, size: u64, ts: i64) -> FileChunk {
     }
 }
 
+/// The same writes, after a save that sent `sent_size` got no answer.
+fn again(uploaded: &[FileChunk], size: u64, sent_size: u64) -> UnsavedWrites<'_> {
+    UnsavedWrites {
+        sent_size: Some(sent_size),
+        ..writes(uploaded, size)
+    }
+}
+
 /// Writes of a session that began with a file of 10 bytes.
 fn writes(uploaded: &[FileChunk], size: u64) -> UnsavedWrites<'_> {
     UnsavedWrites {
@@ -23,6 +31,7 @@ fn writes(uploaded: &[FileChunk], size: u64) -> UnsavedWrites<'_> {
         inline: &[],
         saved_size: 10,
         size,
+        sent_size: None,
         mtime: Some((5, 6)),
     }
 }
@@ -86,6 +95,16 @@ fn a_save_sent_again_names_each_chunk_once() {
 }
 
 #[test]
+fn a_save_sent_again_grows_the_file_as_far_as_it_grew_since_the_first() {
+    let uploaded = [chunk("3,c", 10, 5, 7)];
+    let mut entry = file("f", 9, &["1,a"]);
+    writes(&uploaded, 15).apply(&mut entry).unwrap();
+    // Its answer is lost, and the session makes the file longer.
+    again(&uploaded, 40, 15).apply(&mut entry).unwrap();
+    assert_eq!(size(&entry), 40);
+}
+
+#[test]
 fn a_save_sent_again_does_not_undo_a_cut_that_came_after_the_first() {
     let mut uploaded = vec![chunk("3,c", 0, 15, 7)];
     let mut entry = file("f", 9, &["1,a"]);
@@ -95,11 +114,11 @@ fn a_save_sent_again_does_not_undo_a_cut_that_came_after_the_first() {
     entry.chunks[0].size = 5;
     entry.attributes.as_mut().unwrap().file_size = 5;
     let cut = entry.clone();
-    writes(&uploaded, 15).apply(&mut entry).unwrap();
+    again(&uploaded, 15, 15).apply(&mut entry).unwrap();
     assert_eq!(entry, cut);
 
     uploaded.push(chunk("3,d", 7, 1, 8));
-    writes(&uploaded, 15).apply(&mut entry).unwrap();
+    again(&uploaded, 15, 15).apply(&mut entry).unwrap();
     assert_eq!(
         (size(&entry), chunks(&entry)),
         (8, vec![("3,c", 5), ("3,d", 1)])

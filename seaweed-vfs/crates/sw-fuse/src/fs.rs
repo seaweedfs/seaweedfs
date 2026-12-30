@@ -176,6 +176,8 @@ struct StreamWrite {
     mtime_set: bool,
     /// The file's size when this session began or last met the stored entry.
     saved_size: u64,
+    /// The size sent by the first save since then that got no answer.
+    sent_size: Option<u64>,
     /// Inline content of the entry this session began with, staged since.
     inline: Vec<u8>,
 }
@@ -189,6 +191,7 @@ impl StreamWrite {
             base: Vec::new(),
             mtime_set: false,
             saved_size: 0,
+            sent_size: None,
             inline: Vec::new(),
         }
     }
@@ -207,6 +210,7 @@ impl StreamWrite {
             base: entry.chunks.clone(),
             mtime_set: false,
             saved_size: size,
+            sent_size: None,
             inline: entry.content.clone(),
         }
     }
@@ -870,15 +874,18 @@ impl SeaweedFs {
         };
         self.seal_handle(fh, remaining)?;
 
-        let (dir, name, stored_inode, uploaded, inline, saved_size, size, mtime_set) = {
-            let handles = self.file_handles.lock().unwrap();
-            match handles.get(&fh) {
+        let (dir, name, stored_inode, uploaded, inline, saved_size, sent_size, size, mtime_set) = {
+            let mut handles = self.file_handles.lock().unwrap();
+            match handles.get_mut(&fh) {
                 // Re-check orphaned: a remote delete or rename-over may have
                 // landed while the tail was sealing.
                 Some(h) if !h.orphaned => {
-                    let Some(w) = &h.write else {
+                    let Some(w) = &mut h.write else {
                         return Ok(());
                     };
+                    let size = w.stager.size();
+                    let sent_size = w.sent_size;
+                    w.sent_size.get_or_insert(size);
                     (
                         h.dir.clone(),
                         h.entry.name.clone(),
@@ -886,7 +893,8 @@ impl SeaweedFs {
                         w.uploaded.clone(),
                         w.inline.clone(),
                         w.saved_size,
-                        w.stager.size(),
+                        sent_size,
+                        size,
                         w.mtime_set,
                     )
                 }
@@ -898,6 +906,7 @@ impl SeaweedFs {
             inline: &inline,
             saved_size,
             size,
+            sent_size,
             mtime: (!mtime_set).then(now_unix),
         };
         let saved =
@@ -1669,6 +1678,7 @@ impl Filesystem for SeaweedFs {
                         if let (Some(w), Some(ns)) = (h.write.as_mut(), size) {
                             w.truncate(ns);
                             w.saved_size = ns;
+                            w.sent_size = None;
                             h.dirty = true;
                         }
                         if let (Some(w), Some(_)) = (h.write.as_mut(), mtime) {

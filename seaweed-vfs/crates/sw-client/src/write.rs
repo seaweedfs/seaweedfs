@@ -44,6 +44,8 @@ pub struct UnsavedWrites<'a> {
     /// The file's size when the session began or last saved, and now.
     pub saved_size: u64,
     pub size: u64,
+    /// The size that a save without an answer sent, the first since then.
+    pub sent_size: Option<u64>,
     /// `None` keeps the entry's.
     pub mtime: Option<(i64, i32)>,
 }
@@ -74,7 +76,11 @@ impl UnsavedWrites<'_> {
         let attributes = entry.attributes.get_or_insert_with(Default::default);
         let written = new.iter().map(|c| c.offset as u64 + c.size).max();
         attributes.file_size = attributes.file_size.max(written.unwrap_or(0));
-        if self.size > self.saved_size && saved.is_empty() {
+        let known_size = match self.sent_size {
+            Some(sent) if !saved.is_empty() => sent,
+            _ => self.saved_size,
+        };
+        if self.size > known_size {
             attributes.file_size = attributes.file_size.max(self.size);
         }
         if let Some(mtime) = self.mtime {
