@@ -394,7 +394,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(bucket)
 			if lockErr == nil {
-				logTsNs, code, settled := s3a.routedSuspendedDelete(owner, bucket, object, worm, worm && governanceBypassAllowed, condition)
+				logTsNs, code, settled := s3a.routedSuspendedDelete(r.Context(), owner, bucket, object, worm, worm && governanceBypassAllowed, condition)
 				if settled {
 					if code != s3err.ErrNone {
 						return result, code
