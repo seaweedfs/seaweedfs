@@ -265,6 +265,28 @@ for transport in "" "--io-uring"; do
     does ok fsync "${t}gone-f"
     file close "${t}gone-f"
     file close "${t}gone-g"
+    # And if the new file is written before any flush.
+    does ok open "${t}gone-h"
+    does ok write "${t}gone-h" 200
+    elsewhere DELETE "${t}gone-h"
+    elsewhere PUT "${t}gone-h"
+    does ok open "$M2/${t}gone-h"
+    does ok write "$M2/${t}gone-h" 100
+    does ok close "$M2/${t}gone-h"
+    content "../mnt2/${t}gone-h" 100
+    does ESTALE fsync "${t}gone-h"
+    file close "${t}gone-h"
+    # Nothing is lost if the old file was saved.
+    does ok open "${t}gone-i"
+    does ok write "${t}gone-i" 200
+    does ok fsync "${t}gone-i"
+    elsewhere DELETE "${t}gone-i"
+    elsewhere PUT "${t}gone-i"
+    does ok open "$M2/${t}gone-i"
+    does ok write "$M2/${t}gone-i" 100
+    does ok close "$M2/${t}gone-i"
+    does ok fsync "${t}gone-i"
+    does ok close "${t}gone-i"
     # Truncated after the close, and then the release fails: nobody was told, so
     # who opens the file next is.
     does ok open "${t}gone-b"

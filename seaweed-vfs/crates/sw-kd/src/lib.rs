@@ -321,10 +321,9 @@ struct State {
 
 impl State {
     /// Drop the write buffer of a file that was replaced, in a request for `ino`.
-    fn drop_replaced(&self, path: &str, ino: u64) {
-        let mut bufs = self.bufs.lock().unwrap();
+    fn drop_replaced(&self, bufs: &mut HashMap<String, WriteBuf>, path: &str, ino: u64) {
         if let Some(b) = bufs.remove(path) {
-            if ino > 1 && b.ino != ino {
+            if b.dirty && ino > 1 && b.ino != ino {
                 self.lost.lock().unwrap().insert(b.ino);
             }
         }
@@ -1362,16 +1361,13 @@ async fn handle_write(
         return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
     }
     // Identity gate for an existing buffer: a writer expecting a different
-    // object (stale NFS handle / pre-invalidation dentry after a remote
-    // delete+recreate) must not append into this buffer.
-    if let Some(buf_ino) = st.bufs.lock().unwrap().get(path).map(|b| b.ino) {
-        if req.expected_ino > 1 && buf_ino != req.expected_ino {
-            return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
-        }
-    }
+    // object must not append into it. Either the writer is stale (NFS handle /
+    // pre-invalidation dentry after a remote delete+recreate) or the buffer is.
+    let usable = |b: &WriteBuf| req.expected_ino <= 1 || b.ino == req.expected_ino;
+    let has_buf = st.bufs.lock().unwrap().get(path).is_some_and(usable);
     // On first write, capture the entry's size + chunk *metadata* (never the
     // file's data — large files are never loaded into memory) to seed the buffer.
-    if !st.bufs.lock().unwrap().contains_key(path) {
+    if !has_buf {
         let (dir, name) = split_path(path);
         let entry = match st.client.lookup_entry(dir, name).await {
             Ok(Some(e)) => e,
@@ -1388,11 +1384,11 @@ async fn handle_write(
             return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
         }
         let buf = WriteBuf::from_entry(ino, &entry, st.chunk_size);
-        st.bufs
-            .lock()
-            .unwrap()
-            .entry(path.to_string())
-            .or_insert(buf);
+        // In one step, so that a seal of the old buffer cannot find none and
+        // poison the path.
+        let mut bufs = st.bufs.lock().unwrap();
+        st.drop_replaced(&mut bufs, path, ino);
+        bufs.insert(path.to_string(), buf);
     }
     // A write that would modify a chunk still uploading must wait for that seal,
     // so its bytes aren't dropped when the seal completes. Sequential writes append
@@ -1530,7 +1526,7 @@ async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsRep
                 log::warn!(
                     "flush {path}: object replaced under the write session; dropping buffer"
                 );
-                st.drop_replaced(path, ino);
+                st.drop_replaced(&mut st.bufs.lock().unwrap(), path, ino);
                 return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
         }
@@ -1602,7 +1598,7 @@ async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsRep
             let msg = format!("{e:#}");
             if msg.contains("stale inode") {
                 log::warn!("flush {path}: object replaced under the write session");
-                st.drop_replaced(path, ino);
+                st.drop_replaced(&mut st.bufs.lock().unwrap(), path, ino);
                 return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
             log::error!("flush {path}: {msg}");
