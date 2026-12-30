@@ -754,8 +754,8 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string) (*remote_pb.Remo
 		glog.V(0).Infof("%s is set as the primary remote storage", *option.createBucketAt)
 	}
 	if len(option.mappings.Mappings) == 1 && *option.createBucketAt == "" {
-		for k := range option.mappings.Mappings {
-			*option.createBucketAt = k
+		for _, mount := range option.mappings.Mappings {
+			*option.createBucketAt = mount.Name
 			glog.V(0).Infof("%s is set as the only remote storage", *option.createBucketAt)
 		}
 	}

@@ -253,3 +253,13 @@ func TestUnsavedMountEndsWithTheStream(t *testing.T) {
 	require.NoError(t, process(tableEvent(nil)))
 	require.Nil(t, option.mountOf("/buckets/gold"))
 }
+
+// Without a primary storage new buckets go to the storage of the only mount.
+func TestNewBucketGoesToTheOnlyMountedStorage(t *testing.T) {
+	option, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/bronze": {Name: tableStorage, Bucket: "bronze", Path: "/"},
+	})
+	option.mappings.PrimaryBucketStorageName = ""
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	require.Equal(t, tableStorage, option.mountOf("/buckets/gold").GetName())
+}
