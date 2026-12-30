@@ -1808,7 +1808,7 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 	u64 from = 0;
 
 	while ((inode = swvfs_next_inode(dir->i_sb, a->ino, &from))) {
-		if (!((inode->i_mode ^ a->mode) & S_IFMT) &&
+		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT) &&
 		    ((!S_ISDIR(a->mode) && a->nlink > 1 && inode->i_nlink > 1) ||
 		     swvfs_cached_at(inode, dir, name)))
 			return inode;
@@ -1825,7 +1825,8 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 			iput(inode);
 			return ERR_PTR(-EAGAIN);
 		}
-		if (!((inode->i_mode ^ a->mode) & S_IFMT)) {
+		/* Removed here, it was not renamed. */
+		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT)) {
 			while ((alias = swvfs_next_alias(inode, alias))) {
 				other = swvfs_is_other_object(alias, a);
 				if (other)
