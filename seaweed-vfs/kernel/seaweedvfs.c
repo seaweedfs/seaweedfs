@@ -1724,76 +1724,79 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 	return res;
 }
 
+/* Fetch the attributes of `dentry` unless that was done within the TTL (e.g. by the
+ * lookup/readdir that just populated this inode). An error means that it is gone
+ * or names another object now. */
+static int swvfs_refresh_attr(struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	unsigned long last = (unsigned long)inode->i_private;
+	struct swvfs_request *r;
+	int gen, err;
+
+	if (inode->i_ino == SEAWEEDVFS_ROOT_INO ||
+	    (last &&
+	     time_before(jiffies, last + msecs_to_jiffies(SWVFS_ATTR_TTL_MS))))
+		return 0;
+	r = swvfs_req_from_dentry(SWVFS_OP_GETATTR, dentry);
+	if (IS_ERR(r))
+		return 0;
+	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
+
+	/* The identity this stat targets, AND its type. The daemon
+	 * must know the type the handle expected — not infer it from
+	 * whatever now sits at the path — or a file crafted with
+	 * inode == the old directory generation could satisfy a
+	 * directory handle. So mode carries it: 1 = file (identity is
+	 * i_ino), 2 = directory (identity is the generation, since a
+	 * directory's path-hash i_ino moves on rename). The daemon
+	 * rejects a type change, then compares identity, returning
+	 * -ESTALE on a mismatch. mode 0 = an older kernel that sent no
+	 * type (the daemon then infers, as before). Mirrors
+	 * READ/WRITE/SETATTR (files) and fh_to_dentry (directories). */
+	if (S_ISDIR(inode->i_mode)) {
+		r->req.mode = SWVFS_GETATTR_DIR;
+		r->req.expected_ino = inode->i_generation;
+	} else {
+		r->req.mode = SWVFS_GETATTR_FILE;
+		r->req.expected_ino = inode->i_ino;
+	}
+	err = swvfs_send(r);
+
+	if (err == 0 && r->reply.attr.ino) {
+		/* Drop the reply if an invalidation raced this
+		 * upcall: it may predate the change, and applying
+		 * it would re-stamp stale attrs as fresh. Leaving
+		 * i_private clear makes the next getattr re-fetch. */
+		if (atomic_read(&SWVFS_I(inode)->cache_gen) == gen)
+			swvfs_apply_attr(inode, &r->reply.attr);
+	}
+	swvfs_free_req(r);
+	/* Any OTHER upcall failure — a transient RPC timeout
+	 * (-ETIMEDOUT), a brief daemon reconnect (-ENOTCONN),
+	 * -EINTR, or an -EIO from a failed identity re-lookup —
+	 * degrades to the cached attrs rather than failing
+	 * the stat(): the same bounded-staleness the coherence
+	 * window already accepts (a recreated object is caught by
+	 * ESTALE or by the invalidation push), and it keeps
+	 * `ls -l` from erroring mid-directory on a momentary hiccup.
+	 * Only a DEFINITE identity/existence error
+	 * refuses to serve the cache. */
+	return err == -ENOENT || err == -ESTALE ? err : 0;
+}
+
 static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
 			      struct kstat *stat, u32 request_mask,
 			      unsigned int flags)
 {
-	struct inode *inode = d_inode(path->dentry);
-	unsigned long last = (unsigned long)inode->i_private;
-	bool fresh = last &&
-		     time_before(jiffies, last + msecs_to_jiffies(SWVFS_ATTR_TTL_MS));
+	int err = swvfs_refresh_attr(path->dentry);
 
-	/* Skip the upcall if attrs were refreshed within the TTL (e.g. by the
-	 * lookup/readdir that just populated this inode). */
-	if (inode->i_ino != SEAWEEDVFS_ROOT_INO && !fresh) {
-		struct swvfs_request *r =
-			swvfs_req_from_dentry(SWVFS_OP_GETATTR, path->dentry);
-
-		if (!IS_ERR(r)) {
-			int gen = atomic_read(&SWVFS_I(inode)->cache_gen);
-			int err;
-
-			/* The identity this stat targets, AND its type. The daemon
-			 * must know the type the handle expected — not infer it from
-			 * whatever now sits at the path — or a file crafted with
-			 * inode == the old directory generation could satisfy a
-			 * directory handle. So mode carries it: 1 = file (identity is
-			 * i_ino), 2 = directory (identity is the generation, since a
-			 * directory's path-hash i_ino moves on rename). The daemon
-			 * rejects a type change, then compares identity, returning
-			 * -ESTALE on a mismatch. mode 0 = an older kernel that sent no
-			 * type (the daemon then infers, as before). Mirrors
-			 * READ/WRITE/SETATTR (files) and fh_to_dentry (directories). */
-			if (S_ISDIR(inode->i_mode)) {
-				r->req.mode = SWVFS_GETATTR_DIR;
-				r->req.expected_ino = inode->i_generation;
-			} else {
-				r->req.mode = SWVFS_GETATTR_FILE;
-				r->req.expected_ino = inode->i_ino;
-			}
-			err = swvfs_send(r);
-
-			if (err == 0 && r->reply.attr.ino) {
-				/* Drop the reply if an invalidation raced this
-				 * upcall: it may predate the change, and applying
-				 * it would re-stamp stale attrs as fresh. Leaving
-				 * i_private clear makes the next getattr re-fetch. */
-				if (atomic_read(&SWVFS_I(inode)->cache_gen) == gen)
-					swvfs_apply_attr(inode, &r->reply.attr);
-			} else if (err == -ENOENT || err == -ESTALE) {
-				/* Removed on another client (ENOENT), or the path
-				 * now names a different object (ESTALE, from the
-				 * expected_ino check): stop serving the cached
-				 * inode. Drop the dentry so it re-resolves, and
-				 * report the error instead of stale attrs. */
-				swvfs_free_req(r);
-				d_drop(path->dentry);
-				return err;
-			}
-			/* Any OTHER upcall failure — a transient RPC timeout
-			 * (-ETIMEDOUT), a brief daemon reconnect (-ENOTCONN),
-			 * -EINTR, or an -EIO from a failed identity re-lookup —
-			 * degrades to the cached attrs below rather than failing
-			 * the stat(): the same bounded-staleness the coherence
-			 * window already accepts (a recreated object is caught by
-			 * ESTALE above or by the invalidation push), and it keeps
-			 * `ls -l` from erroring mid-directory on a momentary hiccup.
-			 * Only a DEFINITE identity/existence error (handled above)
-			 * refuses to serve the cache. */
-			swvfs_free_req(r);
-		}
+	if (err) {
+		/* Stop serving the cached inode: re-resolve the name. */
+		d_drop(path->dentry);
+		return err;
 	}
-	SWVFS_FILLATTR(idmap, request_mask, inode, stat);
+	SWVFS_FILLATTR(idmap, request_mask, d_inode(path->dentry), stat);
 	return 0;
 }
 
@@ -2368,6 +2371,10 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	plen = strlen(path);
 
 	inode_lock(inode);
+	/* An append goes after what another client appended. The write itself
+	 * finds out if the file is gone. */
+	if (iocb->ki_flags & IOCB_APPEND)
+		swvfs_refresh_attr(file->f_path.dentry);
 	/* As in generic_file_write_iter, which this replaces: the position of an
 	 * append and the size limits, then the set-id bits and capabilities that
 	 * a write clears. */
