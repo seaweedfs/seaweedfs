@@ -874,6 +874,13 @@ func (s *WALStore) FailWALWritesForTest(err error) {
 	s.v3.w.writeAt = func([]byte, int64) (int, error) { return 0, err }
 }
 
+// FailMapWritesForTest makes every later write of the map's file fail with err.
+func (s *WALStore) FailMapWritesForTest(err error) {
+	s.v3.ownedMap.mu.Lock()
+	defer s.v3.ownedMap.mu.Unlock()
+	s.v3.ownedMap.writeAt = func([]byte, int64) (int, error) { return 0, err }
+}
+
 // HoldWALWritesForTest calls hold before every later write of the log.
 func (s *WALStore) HoldWALWritesForTest(hold func()) {
 	s.v3.w.mu.Lock()
@@ -1443,6 +1450,9 @@ func (s *WALStore) Close() (err error) {
 		start := time.Now()
 		s.committer.Stop()
 		phases.CommitterStopNs = time.Since(start).Nanoseconds()
+	}
+	if IsNoSpace(flushErr) { // it may have given up before its sync; a fault that nobody saw yet shows here
+		_ = s.syncFile(nil, func() error { return s.syncExtentFile() })
 	}
 	var closeErrors []error
 	if flushErr != nil {
