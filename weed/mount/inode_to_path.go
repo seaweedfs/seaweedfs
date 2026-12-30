@@ -40,17 +40,23 @@ type InodeToPath struct {
 	wasCachedGen   uint64
 	// elsewhere has names that events may still give an inode which the table
 	// has at another; see NoteElsewhere.
-	elsewhere *lru.Cache[util.FullPath, knownElsewhere]
+	elsewhere *lru.Cache[eventName, knownElsewhere]
 	// lostNames has the inodes another client took a name from, until the
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
 	lostNamesSwept time.Time
 }
 
-// knownElsewhere is an inode at path, of the file stored with the number fileInode.
+// eventName is what an event calls a file: a name, and the number it is stored with.
+type eventName struct {
+	name      util.FullPath
+	fileInode uint64
+}
+
+// knownElsewhere is an inode and the path the table has it at.
 type knownElsewhere struct {
-	path             util.FullPath
-	inode, fileInode uint64
+	path  util.FullPath
+	inode uint64
 }
 
 // maxElsewhere bounds the names NoteElsewhere keeps.
@@ -205,7 +211,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		lostNames:       make(map[uint64]lostName),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
-	t.elsewhere, _ = lru.New[util.FullPath, knownElsewhere](maxElsewhere)
+	t.elsewhere, _ = lru.New[eventName, knownElsewhere](maxElsewhere)
 	t.inode2path[1] = &InodeEntry{
 		path:    root,
 		nlookup: 1,
@@ -1185,17 +1191,17 @@ func (i *InodeToPath) Below(dir util.FullPath) (known map[util.FullPath]pathBelo
 // NoteElsewhere notes that an event may name the file stored with the number
 // fileInode at name, while the table has its inode at path.
 func (i *InodeToPath) NoteElsewhere(name, path util.FullPath, inode, fileInode uint64) {
-	i.elsewhere.Add(name, knownElsewhere{path, inode, fileInode})
+	i.elsewhere.Add(eventName{name, fileInode}, knownElsewhere{path, inode})
 }
 
 // TakeElsewhere returns the path the table has for the file fileInode that an
 // event took from name, if NoteElsewhere noted one and it is still there.
 func (i *InodeToPath) TakeElsewhere(name util.FullPath, fileInode uint64) (util.FullPath, bool) {
-	at, noted := i.elsewhere.Peek(name)
-	if !noted || fileInode == 0 || at.fileInode != fileInode {
+	at, noted := i.elsewhere.Peek(eventName{name, fileInode})
+	if !noted {
 		return "", false
 	}
-	i.elsewhere.Remove(name)
+	i.elsewhere.Remove(eventName{name, fileInode})
 	i.RLock()
 	defer i.RUnlock()
 	inode, found := i.path2inode[at.path]

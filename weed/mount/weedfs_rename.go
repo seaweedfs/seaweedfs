@@ -409,8 +409,15 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 		if fh, open := wfs.fhMap.FindFileHandle(known.inode); open {
 			held, _, heldLink = fh.fileIdentity()
 		}
-		// The number here is most often the stored one, but does not prove it.
-		fileInode := cmp.Or(held, known.inode)
+		// Only for the note: a cached entry can be a leftover, and the number
+		// here is most often the stored one, but does not prove it.
+		fileInode := held
+		if fileInode == 0 {
+			if cached, _, err := wfs.metaCache.FindEntry(ctx, path); err == nil && cached != nil {
+				fileInode = cached.Inode
+			}
+			fileInode = cmp.Or(fileInode, known.inode)
+		}
 		entry, answered := stored[path]
 		if answered && (entry == nil || anotherFile(meta_cache.EntryInvalidation{
 			Inode: entry.GetAttributes().GetInode(), HardLinkId: entry.HardLinkId}, held, heldLink)) {

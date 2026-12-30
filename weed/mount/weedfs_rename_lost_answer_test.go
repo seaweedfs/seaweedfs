@@ -537,6 +537,35 @@ func TestDirectoryRenameReplayFollowsWhatWasTakenOutSince(t *testing.T) {
 	}
 }
 
+// The number a closed file is stored with can be another than its inode here,
+// and files of two directories renamed to one name can wait for events of the
+// same name.
+func TestDirectoryRenameReplayFollowsTheFileTheEventNames(t *testing.T) {
+	const stored = lostRenameInode + 20
+	wfs, served, _ := newLostDirRename(t, 2)
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/tmp", lostRenameFile("a", stored)), 0); err != nil {
+		t.Fatal(err)
+	}
+	served.onLost = func() {
+		served.mu.Lock()
+		defer served.mu.Unlock()
+		delete(served.entries, "/final/a")
+	}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	wfs.inodeToPath.Lookup("/tmp2/a", 100, false, false, lostRenameInode+21, true)
+	wfs.inodeToPath.NoteElsewhere("/final/a", "/tmp2/a", lostRenameInode+21, lostRenameInode+21)
+
+	wfs.onEntryInvalidation(takenOut("/final/a", "/a1", stored, false))
+	wfs.onEntryInvalidation(takenOut("/final/a", "/a2", lostRenameInode+21, false))
+	for inode, want := range map[uint64]util.FullPath{lostRenameInode + 1: "/a1", lostRenameInode + 21: "/a2"} {
+		if got, _ := wfs.inodeToPath.GetPath(inode); got != want {
+			t.Errorf("path of %d = %q, want %s", inode, got, want)
+		}
+	}
+}
+
 // So does its removal of an open file: what is written to that goes nowhere.
 func TestDirectoryRenameReplayLearnsOfARemovalSince(t *testing.T) {
 	wfs, served, fh := newLostDirRename(t, 2)
