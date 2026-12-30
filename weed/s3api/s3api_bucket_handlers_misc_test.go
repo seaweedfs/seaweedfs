@@ -194,6 +194,53 @@ func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
 	}
 }
 
+// The ownership header needs s3:PutBucketOwnershipControls besides
+// s3:CreateBucket, as PUT ?ownershipControls does.
+func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
+	const bucket = "app-uploads"
+	allowCreate := `{"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::app-*"}`
+	for _, tc := range []struct {
+		name, statements, ownership string
+		actions                     []Action
+		status                      int
+	}{
+		{name: "create only", statements: allowCreate, ownership: s3_constants.OwnershipObjectWriter, status: http.StatusForbidden},
+		{name: "create only, no header", statements: allowCreate, status: http.StatusOK},
+		{name: "both allowed", statements: allowCreate + `,{"Effect":"Allow","Action":"s3:PutBucketOwnershipControls","Resource":"arn:aws:s3:::app-*"}`,
+			ownership: s3_constants.OwnershipObjectWriter, status: http.StatusOK},
+		{name: "allowed on another bucket", statements: allowCreate + `,{"Effect":"Allow","Action":"s3:PutBucketOwnershipControls","Resource":"arn:aws:s3:::other"}`,
+			ownership: s3_constants.OwnershipObjectWriter, status: http.StatusForbidden},
+		{name: "explicit deny", statements: `{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:PutBucketOwnershipControls","Resource":"*"}`,
+			ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusForbidden},
+		{name: "scoped admin action", actions: []Action{"Admin:app-*"}, ownership: s3_constants.OwnershipObjectWriter, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			identity := &Identity{Name: "app", Account: &AccountAdmin, Actions: tc.actions}
+			if tc.statements != "" {
+				require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
+				identity.PolicyNames = []string{"app-policy"}
+			}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			if tc.ownership != "" {
+				r.Header.Set(s3_constants.AmzObjectOwnership, tc.ownership)
+			}
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			entry := f.entries["/buckets/"+bucket]
+			require.Equal(t, tc.status == http.StatusOK, entry != nil)
+			if entry != nil {
+				require.Equal(t, tc.ownership, string(entry.Extended[s3_constants.ExtOwnershipKey]))
+			}
+		})
+	}
+}
+
 func TestPutBucketOwnershipControlsRejectsRuleWithoutObjectOwnership(t *testing.T) {
 	ownerID := AccountAdmin.Id
 	s3a := &S3ApiServer{
