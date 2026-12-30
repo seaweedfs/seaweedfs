@@ -336,42 +336,52 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 }
 
 // The filer may have stored the destination when its answer is lost: the create is
-// not sent to the next filer, and the copied chunks are only deleted when no object
-// is there.
+// not sent to the next filer, and the copied chunks are kept, also when that filer
+// does not know the destination yet.
 func TestRenameKeyHoldingNestedKeysLostAnswer(t *testing.T) {
 	util_http.InitGlobalHttpClient()
+	lost := status.Error(codes.Unavailable, "error reading from server: EOF")
 	newer := &filer_pb.Entry{Name: "dst", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
 	for _, tc := range []struct {
 		name      string
-		applied   bool
+		createErr error
+		ownStores bool
 		supersede *filer_pb.Entry
+		want      s3err.ErrorCode
 		deleted   int
 	}{
-		{"stored", true, nil, 0},
-		{"replaced since", true, newer, 0},
-		{"not stored", false, nil, 1},
+		{"stored", lost, false, nil, s3err.ErrServiceUnavailable, 0},
+		{"replaced since", lost, false, newer, s3err.ErrServiceUnavailable, 0},
+		{"unknown to the next filer", lost, true, nil, s3err.ErrServiceUnavailable, 0},
+		{"refused", status.Error(codes.Internal, "refused"), false, nil, s3err.ErrInternalError, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)
 			volume.stored["3,6500000001"] = []byte("hello")
-			filerImpl := &ambiguousPutFiler{
+			first := &ambiguousPutFiler{
 				volume:    volume,
 				entries:   map[string]*filer_pb.Entry{},
-				apply:     tc.applied,
+				apply:     filerAnswerLost(tc.createErr),
 				supersede: tc.supersede,
-				createErr: status.Error(codes.Unavailable, "error reading from server: EOF"),
+				createErr: tc.createErr,
 			}
-			// two filers on one store
-			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
+			next := first
+			if tc.ownStores {
+				next = &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, next))
 			src := &filer_pb.Entry{
 				Name:       "src",
 				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
 				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
 			}
-			require.Equal(t, s3err.ErrServiceUnavailable, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
-			require.Len(t, filerImpl.conds, 1, "the create was sent again")
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+			require.Len(t, first.conds, 1, "the create was sent again")
+			if tc.ownStores {
+				require.Empty(t, next.conds, "the create was sent to the next filer")
+			}
 			if tc.supersede != nil {
-				require.Same(t, tc.supersede, filerImpl.entries["/buckets/b/dst"])
+				require.Same(t, tc.supersede, first.entries["/buckets/b/dst"])
 			}
 			require.Len(t, volume.deleted(), tc.deleted)
 		})

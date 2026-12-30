@@ -505,8 +505,9 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 		entry.Chunks = entryChunks
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
-		// After a lost answer, the object that is there may hold the copies.
-		if !filerAnswerLost(err) || !s3a.objectMayExist(dstDir, dstName) {
+		// After a lost answer the destination may hold the copies, and the next
+		// filer may not know it yet.
+		if !filerAnswerLost(err) {
 			s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
 		}
 		return filerErrorToS3Error(err)
