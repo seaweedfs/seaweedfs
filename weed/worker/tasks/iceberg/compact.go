@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"path"
@@ -39,6 +41,15 @@ type compactionBin struct {
 	// DropOnly: every row of every file is deleted; the files
 	// leave the table without being read and nothing is written for them.
 	DropOnly bool
+}
+
+// oldestSequence is the data sequence number of the bin's oldest file.
+func (b compactionBin) oldestSequence() int64 {
+	oldest := int64(math.MaxInt64)
+	for _, entry := range b.Entries {
+		oldest = min(oldest, entry.DataSequenceNumber())
+	}
+	return oldest
 }
 
 // compactDataFiles reads manifests to find small Parquet data files, groups
@@ -259,6 +270,12 @@ func (h *Handler) compactDataFiles(
 		return compactionNoEligibleMessage(config, rewritePlan, initialBinCount), nil, nil
 	}
 
+	if config.CompactMaxInputBytes > 0 {
+		// Oldest data first: in any fixed order, a bin behind one that new files
+		// keep filling would wait for ever.
+		slices.SortStableFunc(bins, func(a, b compactionBin) int { return cmp.Compare(a.oldestSequence(), b.oldestSequence()) })
+	}
+
 	// Build a lookup from spec ID to PartitionSpec for per-bin manifest writing.
 	specLookup := specsByID
 
@@ -282,6 +299,8 @@ func (h *Handler) compactDataFiles(
 	var deletedManifestEntries []iceberg.ManifestEntry
 	var summary snapshotSummary
 	totalMerged := 0
+	var mergedBytes int64 // read by the bins that were merged; one that fails does not use up the job
+	binsLeft := 0         // for the next job: this one has merged CompactMaxInputBytes
 	// written bins of a spatial plan: in spatial order, and bin-packed because the order could not be laid over them
 	spatialBins, spatialFallbackBins := 0, 0
 
@@ -355,6 +374,14 @@ func (h *Handler) compactDataFiles(
 			continue
 		}
 
+		if config.CompactMaxInputBytes > 0 && mergedBytes > 0 && mergedBytes+bin.TotalSize > config.CompactMaxInputBytes {
+			binsLeft++
+			if onProgress != nil {
+				onProgress(binIdx, len(bins))
+			}
+			continue
+		}
+
 		mergedFileName := fmt.Sprintf("compact-%d-%d-%s-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx)
 		mergedFilePath := absoluteIcebergPath(bucketName, dataPath, "data", mergedFileName)
 
@@ -393,6 +420,7 @@ func (h *Handler) compactDataFiles(
 		if recordCount == 0 {
 			// the deletes left no row: no empty file is written
 			removeBinEntries(bin)
+			mergedBytes += bin.TotalSize
 			goto binDone
 		}
 		// A default-CRS geometry column declares no CRS (geometry_crs.go). A
@@ -473,6 +501,7 @@ func (h *Handler) compactDataFiles(
 
 			// Mark original entries as deleted
 			removeBinEntries(bin)
+			mergedBytes += bin.TotalSize
 			if fellBack {
 				spatialFallbackBins++
 			} else {
@@ -649,7 +678,7 @@ func (h *Handler) compactDataFiles(
 				"maintenance":      "compact_data_files",
 				"merged-files":     fmt.Sprintf("%d", totalMerged),
 				"new-files":        fmt.Sprintf("%d", len(newManifestEntries)),
-				"compaction-bins":  fmt.Sprintf("%d", len(bins)),
+				"compaction-bins":  fmt.Sprintf("%d", len(bins)-binsLeft),
 				"rewrite-strategy": rewritePlan.strategy,
 			}),
 			SchemaID: func() *int {
@@ -687,12 +716,15 @@ func (h *Handler) compactDataFiles(
 	metrics := map[string]int64{
 		MetricFilesMerged:  int64(totalMerged),
 		MetricFilesWritten: int64(len(newManifestEntries)),
-		MetricBins:         int64(len(bins)),
+		MetricBins:         int64(len(bins) - binsLeft),
 		MetricDurationMs:   time.Since(start).Milliseconds(),
 	}
-	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins))
+	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins)-binsLeft)
 	if rewritePlan.sorts() && (rewritePlan.spatial == nil || spatialBins > 0) {
 		result = fmt.Sprintf("%s using %s", result, rewritePlan.summaryLabel())
+	}
+	if binsLeft > 0 {
+		result = fmt.Sprintf("%s, %d bin(s) left for the next run", result, binsLeft)
 	}
 	return result, metrics, nil
 }

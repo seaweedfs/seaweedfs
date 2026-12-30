@@ -186,6 +186,14 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 2}},
 						},
 						{
+							Name:        "compact_max_input_mb",
+							Label:       "Compact Max Input (MB)",
+							Description: "About the most one job merges of a table's files, whole bins, oldest data first; the next job goes on. A job that reaches its execution timeout loses all it merged, so without a limit a large backlog may never finish. Zero = no limit.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+						},
+						{
 							Name:        "apply_deletes",
 							Label:       "Apply Deletes",
 							Description: "When true, compaction applies position and equality deletes to data files. When false, tables with delete manifests are skipped.",
@@ -405,6 +413,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
 				"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
 				"spatial_open_partition_grace_minutes": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialOpenPartitionGraceMinutes}},
+				"compact_max_input_mb":                 {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 				"where":                                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
 			},
 		},
@@ -444,6 +453,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 			"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
 			"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
 			"spatial_open_partition_grace_minutes": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialOpenPartitionGraceMinutes}},
+			"compact_max_input_mb":                 {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 			"where":                                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
 		},
 	}
