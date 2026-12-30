@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -655,12 +656,26 @@ func (s *Store) UnloadEcVolume(vid needle.VolumeId) {
 }
 
 func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadSizeFn func(size types.Size)) (int, error) {
+	var indexErr error
+	var hanging *erasure_coding.EcVolume
 	for _, location := range s.Locations {
 		if localEcVolume, found := location.FindEcVolume(vid); found {
+			if hanging != nil && localEcVolume.EncodeTsNs != hanging.EncodeTsNs {
+				continue // its index is of another encode run
+			}
 
 			offset, size, intervals, err := localEcVolume.LocateEcShardNeedle(n.Id, localEcVolume.Version)
 			if err != nil {
-				return 0, fmt.Errorf("locate in local ec volume: %w", err)
+				indexErr = fmt.Errorf("locate in local ec volume: %w", err)
+				if !errors.Is(err, backend.ErrDiskHangs) {
+					return 0, indexErr
+				}
+				// Another disk can have the index as well, but not every delete.
+				if localEcVolume.IsNeedleDeleted(n.Id) {
+					return 0, ErrorDeleted
+				}
+				hanging = localEcVolume
+				continue
 			}
 			if size.IsDeleted() {
 				return 0, ErrorDeleted
@@ -701,6 +716,9 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 
 			return len(bytes), nil
 		}
+	}
+	if indexErr != nil {
+		return 0, indexErr
 	}
 	return 0, fmt.Errorf("ec shard %d not found", vid)
 }
