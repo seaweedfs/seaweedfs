@@ -3114,6 +3114,13 @@ impl Volume {
         })
     }
 
+    /// `nm.get`, with an I/O error of the index counted for the volume like
+    /// one of its .dat. Go's `Volume.lookup`.
+    fn lookup(&self, nm: &NeedleMap, id: NeedleId) -> io::Result<Option<NeedleValue>> {
+        nm.get(id)
+            .inspect_err(|e| self.check_read_write_error(Some(e)))
+    }
+
     fn load_index(&self, io: &mut VolumeIo) -> Result<(), VolumeError> {
         let use_redb = matches!(
             self.needle_map_kind,
@@ -3575,7 +3582,7 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let nm = self.nm_or_not_found(&io)?;
-        let nv = nm.get(n.id)?.ok_or(VolumeError::NotFound)?;
+        let nv = self.lookup(nm, n.id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
             return Err(VolumeError::NotFound);
@@ -3646,8 +3653,8 @@ impl Volume {
         let Some(nm) = io.nm.as_ref() else {
             return Ok(None);
         };
-        Ok(nm
-            .get(id)?
+        Ok(self
+            .lookup(nm, id)?
             .filter(|nv| !nv.offset.is_zero())
             .map(|nv| nv.size))
     }
@@ -3668,8 +3675,7 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let nv = self
-            .nm_or_not_found(&io)?
-            .get(id)?
+            .lookup(self.nm_or_not_found(&io)?, id)?
             .filter(|nv| !nv.offset.is_zero())
             .ok_or(VolumeError::NotFound)?;
         let mut size = nv.size;
@@ -3930,7 +3936,7 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let nm = self.nm_or_not_found(&io)?;
-        let nv = nm.get(id)?.ok_or(VolumeError::NotFound)?;
+        let nv = self.lookup(nm, id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
             return Err(VolumeError::NotFound);
@@ -4438,7 +4444,7 @@ impl Volume {
         }
 
         let indexed = match io.nm.as_ref() {
-            Some(nm) => nm.get(n.id),
+            Some(nm) => self.lookup(nm, n.id),
             None => Ok(None),
         };
         // The comparison the write made before the locks, if it still
@@ -4962,7 +4968,7 @@ impl Volume {
             return Ok(());
         }
         let live = match io.nm.as_ref() {
-            Some(nm) => nm.get(n.id)?.is_some_and(|nv| {
+            Some(nm) => self.lookup(nm, n.id)?.is_some_and(|nv| {
                 !nv.size.is_deleted() && nv.offset == Offset::from_actual_offset(offset as i64)
             }),
             None => false,
@@ -5072,7 +5078,7 @@ impl Volume {
             // Propagate: acknowledging the delete as a no-op because the index
             // could not be read would drop the tombstone on the floor while the
             // caller believes the needle is gone.
-            if let Some(nv) = nm.get(n.id)? {
+            if let Some(nv) = self.lookup(nm, n.id)? {
                 if !nv.size.is_deleted() {
                     (true, nv.size, nv.offset)
                 } else {
@@ -5971,7 +5977,7 @@ impl Volume {
     ) -> Result<bool, VolumeError> {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
-        let nv = self.nm_or_not_found(&io)?.get(key)?;
+        let nv = self.lookup(self.nm_or_not_found(&io)?, key)?;
         Ok(nv.is_some_and(|nv| {
             !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
         }))
@@ -6996,7 +7002,7 @@ impl Volume {
         // Dedup check: if the same needle already exists with matching content, skip the write.
         // Matches Go's WriteNeedleBlob which reads existing needle and compares cookie+checksum+data.
         if let Some(nm) = &io.nm
-            && let Some(nv) = nm.get(needle_id)?
+            && let Some(nv) = self.lookup(nm, needle_id)?
             && nv.size == size
         {
             let version = self.version();
@@ -15036,6 +15042,52 @@ mod tests {
             0,
             "the failed read reaches the I/O error tracker"
         );
+    }
+
+    #[test]
+    fn test_an_index_that_cannot_be_read_reaches_the_io_error_tracker() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        {
+            let mut v = make_test_volume(dir);
+            write_test_needle(&mut v, 1, b"stored");
+            v.set_read_only_persist(true, true).unwrap();
+            v.sync_to_disk().unwrap();
+        }
+        let v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".sdx"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        let stored = || Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        let lookups: [(&str, &dyn Fn() -> Option<VolumeError>); 5] = [
+            ("read", &|| v.read_needle(&mut stored()).err()),
+            ("plan", &|| v.needle_read_plan(NeedleId(1), false).err()),
+            ("header", &|| v.read_needle_header(NeedleId(1), false).err()),
+            ("lookup", &|| v.lookup_needle(NeedleId(1)).err()),
+            ("delete", &|| v.delete_needle(&mut stored(), false).err()),
+        ];
+        for (name, lookup) in lookups {
+            // An error that is not the disk's ends the streak of those that are.
+            v.io_errors
+                .check_read_write_error(Some(&media_error_for_test()));
+            let err = lookup();
+            assert!(matches!(err, Some(VolumeError::Io(_))), "{name}: {err:?}");
+            assert_eq!(v.get_io_error_state().1, 0, "{name}");
+        }
     }
 
     /// An empty file's read returns the stored cookie, which callers compare
