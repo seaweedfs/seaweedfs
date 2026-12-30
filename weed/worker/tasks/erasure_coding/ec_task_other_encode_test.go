@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -141,8 +142,16 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 	}
 }
 
-// Another job mounts its shards while the preflight clears the first server.
+// Another job mounts shards, too few to rebuild the volume, while the preflight
+// clears the first server.
 func TestEnsureCleanEcStartKeepsShardsMountedMeanwhile(t *testing.T) {
+	t.Run("seen", func(t *testing.T) { testShardsMountedMeanwhile(t, nil, "changed during the clean-up") })
+	t.Run("no answer", func(t *testing.T) {
+		testShardsMountedMeanwhile(t, status.Error(codes.Unavailable, "connection refused"), "connection refused")
+	})
+}
+
+func testShardsMountedMeanwhile(t *testing.T, infoErr error, refused string) {
 	holders := []*fakeEcTeardownServer{{}, {}, {}}
 	task := startEcHolders(t, holders...)
 	var once sync.Once
@@ -152,14 +161,15 @@ func TestEnsureCleanEcStartKeepsShardsMountedMeanwhile(t *testing.T) {
 				for j, other := range holders {
 					if j != i {
 						other.mu.Lock()
-						other.shards, other.generation = shardRange(j*5, min(j*5+5, 14)), otherEncode
+						other.shards, other.generation = shardRange(j*5, j*5+4), otherEncode
+						other.infoErr = infoErr
 						other.mu.Unlock()
 					}
 				}
 			})
 		}
 	}
-	require.ErrorContains(t, task.ensureCleanEcStart(context.Background()), "changed during the clean-up")
+	require.ErrorContains(t, task.ensureCleanEcStart(context.Background()), refused)
 	cleared := 0
 	for _, holder := range holders {
 		if wasCleared(holder) {
@@ -167,6 +177,48 @@ func TestEnsureCleanEcStartKeepsShardsMountedMeanwhile(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, cleared, "only the server cleared before the shards were mounted")
+}
+
+// Another job mounts the rest of its shards after the preflight looked at all
+// servers. None may be cleared then, also not one that looks as before.
+func TestEnsureCleanEcStartLooksAtAllServersAgain(t *testing.T) {
+	for first := range 3 { // whichever server is cleared first
+		holders := []*fakeEcTeardownServer{{}, {}, {}}
+		holders[first] = &fakeEcTeardownServer{shards: shardRange(0, 5), generation: otherEncode}
+		task := startEcHolders(t, holders...)
+		var asked atomic.Int32
+		for _, holder := range holders {
+			holder.onInfo = func() {
+				if asked.Add(1) != int32(len(holders)) {
+					return
+				}
+				for i := 1; i < len(holders); i++ {
+					other := holders[(first+i)%len(holders)]
+					other.mu.Lock()
+					other.shards, other.generation = shardRange(i*5, min(i*5+5, 14)), otherEncode
+					other.mu.Unlock()
+				}
+			}
+		}
+		require.ErrorContains(t, task.ensureCleanEcStart(context.Background()), "14 of 14 EC shards")
+		for _, holder := range holders {
+			require.False(t, wasCleared(holder))
+		}
+	}
+}
+
+// Once the source is gone, this attempt's shards may be the only copy.
+func TestRollbackDistributeKeepsShardsWithoutSource(t *testing.T) {
+	holders := []*fakeEcTeardownServer{
+		{shards: shardRange(0, 5), generation: ownEncode},
+		{shards: shardRange(5, 14), generation: ownEncode},
+	}
+	task := startEcHolders(t, holders...)
+	holders[0].noVolume = true
+	task.rollbackDistribute(context.Background())
+	for _, holder := range holders {
+		require.False(t, wasCleared(holder))
+	}
 }
 
 // A rollback clears this attempt's shards and leaves those of another encode,

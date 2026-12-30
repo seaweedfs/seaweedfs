@@ -1318,6 +1318,9 @@ func (t *ErasureCodingTask) ensureCleanEcStart(ctx context.Context) error {
 func (t *ErasureCodingTask) checkReplicasPresent(ctx context.Context) error {
 	for _, loc := range t.replicaLocations() {
 		addr := loc.ServerAddress()
+		if t.emptyReplicasDeleted[string(addr)] {
+			continue
+		}
 		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
 			func(client volume_server_pb.VolumeServerClient) error {
 				_, e := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: t.volumeID})
@@ -1574,7 +1577,8 @@ func (t *ErasureCodingTask) cleanupStaleEcShards(ctx context.Context) error {
 // cleanupStaleEcShards describes and returns those nodes. fenceTsNs 0 selects
 // the blanket teardown; a non-zero value removes only shards whose generation
 // is strictly older than fenceTsNs (see erasure_coding.UnmountAndDeleteEcShards),
-// and only on nodes that serve no shards of another encode.
+// and only on nodes that serve no shards of another encode. Either way it stops
+// once a source replica is gone: the shards may be the only copy then.
 func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64) ([]string, error) {
 	nodes := make(map[string]struct{})
 	for _, source := range t.sources {
@@ -1617,6 +1621,8 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 	allShards := fullShardIdRange(t.dataShards, t.parityShards)
 
 	for _, node := range touched {
+		// Clearing the nodes before this one took time, in which another job can
+		// have mounted its shards here or elsewhere, or deleted the source.
 		if fenceTsNs != 0 {
 			serving, generation, err := t.servedEcShards(ctx, node)
 			if err != nil {
@@ -1629,12 +1635,16 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 				continue
 			}
 		} else {
-			// Clearing the nodes before this one took time, in which another job
-			// can have mounted its shards.
-			_, current := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, []string{node}, t.grpcDialOption)
+			current, err := t.checkSafeToClear(ctx, touched, lookupErr)
+			if err != nil {
+				return touched, err
+			}
 			if was, now := checked[node], current[node]; now.Bits != was.Bits || now.EncodeTsNs != was.EncodeTsNs {
 				return touched, fmt.Errorf("EC shards of volume %d on %s changed during the clean-up; refusing to clear them", t.volumeID, node)
 			}
+		}
+		if err := t.checkReplicasPresent(ctx); err != nil {
+			return touched, err
 		}
 		t.GetLogger().WithFields(map[string]interface{}{
 			"volume_id":   t.volumeID,

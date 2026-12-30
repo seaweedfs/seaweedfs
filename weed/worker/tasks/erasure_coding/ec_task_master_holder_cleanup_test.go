@@ -40,9 +40,13 @@ type fakeEcTeardownServer struct {
 	ratio      [2]uint32 // data and parity shards; not reported if unset
 	infoErr    error
 	onDelete   func()
+	onInfo     func() // after an answer to VolumeEcShardsInfo
 }
 
 func (f *fakeEcTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
+	if f.onInfo != nil {
+		defer f.onInfo()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.infoErr != nil {
@@ -363,6 +367,10 @@ func (f *cancelOnUnfencedTeardownServer) VolumeEcShardsDelete(_ context.Context,
 
 func (f *cancelOnUnfencedTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
 	return nil, fmt.Errorf("EC volume %d not found", req.VolumeId)
+}
+
+func (f *cancelOnUnfencedTeardownServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId}, nil
 }
 
 func (f *cancelOnUnfencedTeardownServer) VolumeMarkWritable(_ context.Context, _ *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
