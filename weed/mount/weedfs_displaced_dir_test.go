@@ -316,3 +316,27 @@ func TestDirectoryAnotherClientRemovedIsNotStale(t *testing.T) {
 		t.Errorf("opendir of a directory another client removed = %v", code)
 	}
 }
+
+// The rename of a directory comes here as one event for each entry, the
+// directory's own first. Until that of a file in it is here, the inode the
+// kernel knew the file by goes by the old name. A link of the file by the new
+// name has Linux look it up again then, as an open does: ENOENT would be final.
+func TestLinkOfAFileWhoseDirectoryAnotherClientRenamed(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	startFakeFiler(t, wfs, &vanishedNameFiler{})
+	dir := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+	file := wfs.inodeToPath.Lookup(oldDirName.Child("f"), 1, false, false, dirNumber+1, true)
+	peerRenamesDir(wfs, oldDirName, newDirName)
+	if path, _ := wfs.inodeToPath.GetPath(dir); path != newDirName {
+		t.Fatalf("the renamed directory is at %q, want %s", path, newDirName)
+	}
+
+	link := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: dir}, Oldnodeid: file}
+	if code := wfs.Link(nil, link, "g", &fuse.EntryOut{}); code != staleStatus() {
+		t.Errorf("link = %v, want %v", code, staleStatus())
+	}
+	if path, _ := wfs.inodeToPath.GetPath(file); path != oldDirName.Child("f") {
+		t.Errorf("the file is at %q, want its old name for the event to move", path)
+	}
+}
