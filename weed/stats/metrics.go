@@ -167,6 +167,14 @@ var (
 			Help:      "Number of writable volumes of a volume layout with a replica on the disk; state=crowded counts those past the grow threshold.",
 		}, []string{"collection", "disk", "rp", "ttl", "data_center", "rack", "node", "disk_id", "state"})
 
+	MasterEcVolumes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemMaster,
+			Name:      "ec_volumes",
+			Help:      "Number of EC volumes by the shards on connected volume servers; state=healthy has all, degraded lacks some, insufficient has fewer than the data shards. Sampled about every 5 minutes, so encoding, shard moves and restarts show up too: alert on values that last for several samples.",
+		}, []string{"collection", "state"})
+
 	// MasterVolumeCreationCounter counts volume creation (growth) operations by result (success, failure).
 	// Volume growth is orchestrated by the master, so this metric is exported by the master process.
 	MasterVolumeCreationCounter = prometheus.NewCounterVec(
@@ -1453,6 +1461,7 @@ func init() {
 	Gather.MustRegister(VolumeServerEcShardCopyFailures)
 	Gather.MustRegister(MasterUnderReplicatedVolumes)
 	Gather.MustRegister(MasterWritableVolumesPerDisk)
+	Gather.MustRegister(MasterEcVolumes)
 	Gather.MustRegister(MasterVolumeCreationCounter)
 
 	Gather.MustRegister(S3RequestCounter)
@@ -1609,6 +1618,7 @@ func DeleteCollectionMetrics(collection string) {
 	c += MasterVolumeLayoutCrowded.DeletePartialMatch(labels)
 	c += MasterUnderReplicatedVolumes.DeletePartialMatch(labels)
 	c += MasterWritableVolumesPerDisk.DeletePartialMatch(labels)
+	c += MasterEcVolumes.DeletePartialMatch(labels)
 	c += VolumeServerDiskSizeGauge.DeletePartialMatch(labels)
 	c += VolumeServerVolumeGauge.DeletePartialMatch(labels)
 	c += VolumeServerReadOnlyVolumeGauge.DeletePartialMatch(labels)

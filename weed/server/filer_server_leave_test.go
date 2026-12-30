@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -84,7 +85,77 @@ func TestLeaveLockRingIsBoundedBySlowLockTransfers(t *testing.T) {
 
 	start := time.Now()
 	fs.leaveLockRingWithin(5*time.Second, 300*time.Millisecond)
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("leave blocked %v behind lock transfers, want the 300ms budget", elapsed)
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond || elapsed > 2*time.Second {
+		t.Errorf("leave took %v behind lock transfers, want the 300ms budget", elapsed)
+	}
+}
+
+// A filer that leaves keeps serving until its locks are with their new owners: also when that
+// takes longer than the prior-owner window, and when the ring changed before it began to leave.
+func TestLeaveLockRingWaitsForLockTransfers(t *testing.T) {
+	const window = 100 * time.Millisecond
+	for _, tc := range []struct {
+		name          string
+		ring          []pb.ServerAddress
+		changesBefore bool
+	}{
+		{"the ring drops the filer while it leaves", []pb.ServerAddress{"filer2:18888"}, false},
+		{"the ring had dropped the filer before", []pb.ServerAddress{"filer2:18888"}, true},
+		{"the ring takes a new filer and keeps this one", []pb.ServerAddress{"filer1:18888", "filer2:18888", "filer3:18888"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fs := newLeaveTestFilerServer(window, "filer1:18888", "filer2:18888")
+			transferring, transferred := make(chan struct{}), make(chan struct{})
+			fs.filer.Dlm.LockRing.SetTakeSnapshotCallback(func([]pb.ServerAddress) {
+				close(transferring)
+				time.Sleep(window + priorOwnerWindowSkew + 700*time.Millisecond)
+				close(transferred)
+			})
+			go func() {
+				if !tc.changesBefore {
+					time.Sleep(100 * time.Millisecond)
+				}
+				fs.filer.Dlm.LockRing.SetSnapshot(tc.ring, 2)
+			}()
+			if tc.changesBefore {
+				<-transferring
+			}
+
+			fs.leaveLockRing(500 * time.Millisecond)
+
+			select {
+			case <-transferred:
+			default:
+				t.Error("the filer left while its locks were being transferred")
+			}
+		})
+	}
+}
+
+// The ring drops a filer only once it is done with the change before. When the lock transfers of
+// that change outlast the removal timeout, the filer still has to wait until it is out of the ring.
+func TestLeaveLockRingAfterASlowRingChange(t *testing.T) {
+	const removalTimeout = 500 * time.Millisecond
+	fs := newLeaveTestFilerServer(100*time.Millisecond, "filer1:18888", "filer2:18888")
+	ring := fs.filer.Dlm.LockRing
+	transferring := make(chan struct{})
+	ring.SetTakeSnapshotCallback(func(servers []pb.ServerAddress) {
+		if slices.Contains(servers, fs.option.Host) {
+			close(transferring)
+			time.Sleep(removalTimeout + 300*time.Millisecond)
+		}
+	})
+	go func() { // as the stream from the master does, one update after the other
+		ring.SetSnapshot([]pb.ServerAddress{"filer1:18888", "filer2:18888", "filer3:18888"}, 2)
+		time.Sleep(100 * time.Millisecond)
+		ring.SetSnapshot([]pb.ServerAddress{"filer2:18888"}, 3)
+	}()
+	<-transferring
+
+	fs.leaveLockRing(removalTimeout)
+
+	if members := ring.GetSnapshot(); slices.Contains(members, fs.option.Host) {
+		t.Errorf("the filer left while it was still in the ring %v", members)
 	}
 }

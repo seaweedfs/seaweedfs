@@ -167,6 +167,8 @@ type S3ApiServer struct {
 	// teardown waits on context.Background() fetches. The chunkCache field
 	// is nil in this commit; a follow-up wires in an in-memory chunk cache.
 	readerCache *filer.ReaderCache
+	// archives has the indexes of the archives read into.
+	archives *archiveCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
 	ownerIndexReady atomic.Bool
@@ -381,9 +383,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	// Downloader slots: each slot holds one in-flight or not-yet-consumed
 	// chunk buffer (~4 MiB by default), so this caps both peak memory for
 	// in-flight chunks (s3ReaderCacheDownloaderLimit × chunkSize) and the
-	// global fetch concurrency across all S3 GET requests. WebDAV uses 32
-	// because it typically has a handful of clients; S3 serves many
-	// concurrent readers, so we pick a more generous default here.
+	// whole-chunk fetch concurrency across all S3 GET requests. A GET that
+	// finds every slot in use fetches only the slice it is about to send.
+	// WebDAV uses 32 because it typically has a handful of clients; S3 serves
+	// many concurrent readers, so we pick a more generous default here.
 	const s3ReaderCacheDownloaderLimit = 256
 
 	// A negative or overflowing CacheSizeMB is a misconfiguration; fail fast
@@ -422,6 +425,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
+		archives:              newArchiveCache(archiveCacheBytes),
 	}
 
 	if len(option.Filers) > 0 {
@@ -465,13 +469,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, code := s3ApiServer.getBucketConfig(bucket)
 		return code
 	}
-	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil {
-			return nil, errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
-		}
-		return entry.GetExtended(), true
-	}
+	iam.objectEntryForPolicy = s3ApiServer.objectEntryForPolicy
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no
 	// extra filer lookup when the answer is cached.

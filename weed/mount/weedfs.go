@@ -996,6 +996,19 @@ func (wfs *WFS) pathlessInodeStatus(inode uint64, status fuse.Status) fuse.Statu
 	return status
 }
 
+// pathlessDirStatus is pathlessInodeStatus for a request about a name in a
+// directory, or about its listing. Another client's rename can leave the kernel
+// with an inode of the directory that has no path: a lookup found the new name
+// before the event of the rename arrived here, and gave it an inode of its own,
+// as the old name still had the directory's. A directory that this mount removed
+// keeps status: a program still in it finds nothing there.
+func (wfs *WFS) pathlessDirStatus(inode uint64, status fuse.Status) fuse.Status {
+	if wfs.removedDirEntry(inode) != nil {
+		return status
+	}
+	return wfs.pathlessInodeStatus(inode, status)
+}
+
 // isLocalOnlyEntry reports whether entry holds local-only state not yet on the
 // filer — an open handle with dirty metadata, or a pending async flush. A
 // directory rebuild refills from a filer listing that omits such an entry, so it
@@ -1463,7 +1476,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if entry := invalidation.Entry; entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
 		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found {
 			if fh, open := wfs.fhMap.FindFileHandle(inode); open {
-				wfs.refreshKernelAttr(inode, wfs.handleKernelAttr(fh))
+				if !fh.formerEnd.holdsBack() { // else it asks once the page is gone
+					wfs.refreshKernelAttr(inode, wfs.handleKernelAttr(fh))
+				}
 			} else if !handled {
 				wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 			}
@@ -1552,6 +1567,12 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// no other handle's lock.
 	if replacedInode != 0 {
 		wfs.markHandleReplaced(replacedInode, invalidation)
+		if invalidation.WasDirectory {
+			// The kernel has the new name with the inode that just lost it, from
+			// a lookup that found the name before this event. It does not redo a
+			// mkdir or a symlink on ESTALE, so it looks the name up again.
+			wfs.invalidateKernelEntry(invalidation.RenamedTo)
+		}
 	}
 	if laterDirectory {
 		// The new name is the renamed directory's all the same.
@@ -1595,15 +1616,13 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 		return
 	}
 	dir, name := path.DirAndName()
-	dirInode, found := wfs.inodeToPath.GetInode(util.FullPath(dir))
-	if !found {
-		return
+	for _, dirInode := range wfs.inodeToPath.InodesOf(util.FullPath(dir)) {
+		wfs.sendKernelNotify(func() {
+			if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+				glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
+			}
+		})
 	}
-	wfs.sendKernelNotify(func() {
-		if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
-			glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
-		}
-	})
 }
 
 // invalidateKernelEntrySoon is invalidateKernelEntry for a name taken off its
@@ -1629,19 +1648,7 @@ var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fu
 // A directory the kernel has not looked up has no inode here and nothing
 // cached, so it is skipped.
 func (wfs *WFS) invalidateKernelDirListing(dir util.FullPath) {
-	server := wfs.fuseServer
-	if server == nil {
-		return
-	}
-	dirInode, found := wfs.inodeToPath.GetInode(dir)
-	if !found {
-		return
-	}
-	// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
-	// notify; neither is worth a line.
-	if status := kernelInodeNotify(server, dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
-		glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
-	}
+	wfs.invalidateKernelListingsOf(wfs.inodeToPath.InodesOf(dir))
 }
 
 // kernelInodeNotify drops the kernel's cached attributes of an inode, and its
@@ -1656,11 +1663,17 @@ var kernelInodeNotify = func(server *fuse.Server, inode uint64, off, length int6
 // Must not run on a thread serving a kernel request, for the reasons
 // invalidateKernelDirListing gives.
 func (wfs *WFS) invalidateKernelListings() {
+	wfs.invalidateKernelListingsOf(wfs.inodeToPath.DirectoryInodes())
+}
+
+func (wfs *WFS) invalidateKernelListingsOf(dirInodes []uint64) {
 	server := wfs.fuseServer
 	if server == nil {
 		return
 	}
-	for _, inode := range wfs.inodeToPath.DirectoryInodes() {
+	for _, inode := range dirInodes {
+		// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
+		// notify; neither is worth a line.
 		if status := kernelInodeNotify(server, inode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 			glog.V(4).Infof("invalidate kernel listing of inode %d: %v", inode, status)
 		}
@@ -2011,8 +2024,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		fh.dirtyPages.Destroy()
 		fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
 	}
-	fh.keepFormer(candidate)
-	fh.SetEntry(candidate)
+	fh.takePeerEntry(candidate)
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
 	fh.advanceEntryVersion(candidateTsNs, 0)
 	return

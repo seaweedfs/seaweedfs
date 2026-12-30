@@ -84,7 +84,13 @@ jobs:
       - name: Run pjdfstest
         run: seaweed-vfs/tests/pjdfstest/run.sh
 
+      - name: Test a restart of the kernel mount's daemon
+        timeout-minutes: 10
+        run: sudo env "PATH=$PATH" seaweed-vfs/tests/daemon_restart.sh
+
       - name: Test the kernel mount over NFS
+        timeout-minutes: 15
+        shell: bash # for pipefail
         run: |
           sudo env "PATH=$PATH" seaweed-vfs/tests/nfs_export.sh | tee nfs_export.log
           ! grep '^SKIP: nfs_export' nfs_export.log

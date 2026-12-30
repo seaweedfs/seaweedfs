@@ -1230,11 +1230,25 @@ func equalityKeyTypes(fieldIDs []int, icebergSchema *iceberg.Schema) []iceberg.T
 	return types
 }
 
+// equalityKeyValue returns the row's value of the leaf column idx, or null for a
+// negative index.
 func equalityKeyValue(row parquet.Row, idx int) parquet.Value {
 	if idx < 0 {
 		return parquet.NullValue()
 	}
-	return row[idx]
+	if idx < len(row) {
+		// a value made by hand, not read from a file, has no column (-1)
+		if c := row[idx].Column(); c == idx || c < 0 {
+			return row[idx]
+		}
+	}
+	// After a list or a map a row holds more values than columns.
+	for _, v := range row {
+		if v.Column() == idx {
+			return v
+		}
+	}
+	return parquet.NullValue()
 }
 
 // resolveEqualityColIndices maps Iceberg field IDs to Parquet column indices.

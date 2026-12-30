@@ -15,6 +15,8 @@ Type=simple
 EnvironmentFile=-/etc/seaweedfs-vfs/%i.conf
 ExecStartPre=/sbin/modprobe seaweedvfs
 ExecStart=/usr/sbin/sw-kd --filer %I $EXTRA_ARGS
+# Time to save what applications have not synced; it stops once it is done.
+TimeoutStopSec=300
 Restart=on-failure
 RestartSec=2
 

@@ -18,6 +18,9 @@ type LockRingSnapshot struct {
 }
 
 type LockRing struct {
+	// updateMu admits one ring change at a time, together with its callback. It
+	// is taken before the RWMutex, which no caller needs to hold for that long.
+	updateMu sync.Mutex
 	sync.RWMutex
 	snapshots        []*LockRingSnapshot
 	lastCompactTime  time.Time
@@ -50,6 +53,9 @@ func (r *LockRing) SetSnapshot(servers []pb.ServerAddress, version int64) bool {
 		return servers[i] < servers[j]
 	})
 
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+
 	r.Lock()
 	if version > 0 && version < r.version.Load() {
 		glog.V(0).Infof("LockRing: rejecting stale update v%d (current v%d)", version, r.version.Load())
@@ -75,7 +81,14 @@ func (r *LockRing) SetSnapshot(servers []pb.ServerAddress, version int64) bool {
 	// PriorOwner always sees snapshots[0] matching r.Ring (and snapshots[1] as the
 	// true prior); otherwise it could pair a new ring with a stale prior snapshot.
 	r.addOneSnapshotLocked(servers)
+	onTakeSnapshot := r.onTakeSnapshot
 	r.Unlock()
+
+	// The callback hands locks to other filers over the network. Run without the
+	// lock, it does not stop the writes that ask this ring for their owner.
+	if onTakeSnapshot != nil {
+		onTakeSnapshot(servers)
+	}
 
 	r.cleanupWg.Add(1)
 	go func() {
@@ -121,10 +134,12 @@ func (r *LockRing) addOneSnapshotLocked(servers []pb.ServerAddress) {
 		r.snapshots[i+1] = r.snapshots[i]
 	}
 	r.snapshots[0] = t
+}
 
-	if r.onTakeSnapshot != nil {
-		r.onTakeSnapshot(t.servers)
-	}
+// WaitForCallback waits for the ring change in progress, if any, to finish its callback.
+func (r *LockRing) WaitForCallback() {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
 }
 
 func (r *LockRing) compactSnapshots() {

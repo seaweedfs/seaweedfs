@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,8 @@ type fakeSubscribeStream struct {
 	ctx  context.Context
 	mu   sync.Mutex
 	msgs []*filer_pb.SubscribeMetadataResponse
+	// sending is set once an event reaches Send, also while mu holds it there.
+	sending atomic.Bool
 }
 
 func (s *fakeSubscribeStream) Send(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -53,6 +56,9 @@ func (s *fakeSubscribeStream) Send(resp *filer_pb.SubscribeMetadataResponse) err
 	case <-s.ctx.Done():
 		return s.ctx.Err()
 	default:
+	}
+	if len(eventTimestamps([]*filer_pb.SubscribeMetadataResponse{resp})) > 0 {
+		s.sending.Store(true)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

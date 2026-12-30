@@ -13,7 +13,7 @@ spec:
       command:
         - sh
         - -c
-        - 'until mountpoint -q /data; do echo "waiting for SeaweedFS mount..."; sleep 2; done'
+        - 'until grep -q " /data seaweedvfs " /proc/mounts; do echo "waiting for SeaweedFS mount..."; sleep 2; done'
       volumeMounts:
         - name: seaweed
           mountPath: /data

@@ -230,3 +230,36 @@ func TestOnPeerUpdateAfterShutdownRejected(t *testing.T) {
 		t.Fatal("peer subscription started after shutdown")
 	}
 }
+
+// A stopped subscription can still be saving its position when the peer is added
+// again. The next one must not start before that is done.
+func TestReaddedPeerWaitsForItsStoppedSubscription(t *testing.T) {
+	ma := NewMetaAggregator(nil, pb.ServerAddress("127.0.0.1:2"), nil)
+	started, saved := make(chan chan struct{}, 2), make(chan struct{})
+	ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, stopChan chan struct{}) {
+		started <- stopChan
+		<-stopChan
+		<-saved
+	}
+	peer := "127.0.0.1:1"
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: peer, IsAdd: true}, time.Now())
+	first := <-started
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: peer}, time.Now())
+	<-first
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: peer, IsAdd: true}, time.Now())
+	select {
+	case <-started:
+		t.Fatal("the next subscription started before the stopped one had ended")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(saved)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next subscription did not start")
+	}
+	ma.Shutdown()
+	if len(ma.peerEnded) != 0 {
+		t.Fatalf("%d ended subscriptions are kept", len(ma.peerEnded))
+	}
+}

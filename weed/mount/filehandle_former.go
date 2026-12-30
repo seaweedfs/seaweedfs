@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +51,27 @@ type formerContent struct {
 	mu      sync.RWMutex // held for reading while group is read
 	content []byte
 	group   *filer.ChunkGroup // nil once given up
+}
+
+// takePeerEntry has the handle serve next, which another client stored. Under
+// the handle's exclusive lock.
+func (fh *FileHandle) takePeerEntry(next *filer_pb.Entry) {
+	defer fh.beforeLonger(next)()
+	fh.keepFormer(next)
+	fh.SetEntry(next)
+}
+
+// beforeLonger is called before the handle serves next, which holds what another
+// client stored, and what it returns after that. If the file gets longer, the page
+// it ended in is dropped, see formerEnd. Under the handle's exclusive lock.
+func (fh *FileHandle) beforeLonger(next *filer_pb.Entry) (after func()) {
+	end := fh.kernelEnd(fh.servedSize())
+	if end < int64(filer.FileSize(next)) {
+		if page := fh.holdBack(end); page != nil {
+			return func() { go fh.dropFormerEnd(page) }
+		}
+	}
+	return func() {}
 }
 
 // keepFormer keeps what the handle serves if next, which another client stored
@@ -102,6 +126,7 @@ func (fh *FileHandle) kernelEnd(assumed int64) int64 {
 // here on. Under the handle's exclusive lock.
 func (fh *FileHandle) changedHere() {
 	fh.kernelSize.Store(0)
+	fh.formerEnd.forget()
 	if fh.former.Load() != nil {
 		fh.dropFormer()
 	}
@@ -213,3 +238,188 @@ func (f *formerContent) read(ctx context.Context, buff []byte, offset int64) (in
 	}
 	return int64(n), err
 }
+
+// formerEnd is for a file that another client made longer. The page it ended in
+// holds zeros behind that end. From an attribute reply the kernel takes the size
+// first and drops the pages after that, and a program that reads the page in
+// between, or that waited for another one's read of it, gets the zeros. So the
+// page goes before the kernel hears of the new size.
+type formerEnd struct {
+	mu      sync.Mutex
+	pages   []*endPage    // the notifies under way for the kernel to drop a page
+	until   time.Time     // when the kernel is told of the new size in any case
+	size    int64         // what it is told until the pages are gone, 0 for the truth
+	settled chan struct{} // closed once an open need not wait, nil if none has to
+	reads   []pageRange   // the buffered reads that are being answered
+}
+
+// endPage is a page that the kernel is to drop. It is gone once the kernel has
+// dropped it or asks for it: that it does only for a page it does not have.
+type endPage struct {
+	start int64
+	gone  bool
+}
+
+type pageRange struct{ offset, size int64 }
+
+func (r pageRange) has(start int64) bool { return r.offset <= start && start < r.offset+r.size }
+
+// holdBack has the kernel told of the size before for now, if the page at end
+// has to go before it hears of a longer file, and returns that page. Under the
+// handle's exclusive lock, with that file not installed yet.
+func (fh *FileHandle) holdBack(end int64) *endPage {
+	wfs, f, inPage := fh.wfs, &fh.formerEnd, end%int64(os.Getpagesize())
+	// With writeback caching the kernel goes by its own size.
+	if inPage == 0 || runtime.GOOS != "linux" || wfs.fuseServer == nil || wfs.option.WritebackCache {
+		return nil
+	}
+	page := &endPage{start: end - inPage}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// A read of the page that waits for the lock brings the longer file.
+	if slices.ContainsFunc(f.reads, func(r pageRange) bool { return r.has(page.start) }) {
+		return nil
+	}
+	if !f.waiting() {
+		// The kernel may go by a size it was told before for that long anyway.
+		f.until, f.size = time.Now().Add(time.Duration(wfs.attrValidSec)*time.Second), 0
+	} else if f.late() {
+		return nil
+	}
+	if f.size == 0 { // also after forget
+		f.size = max(end, fh.servedSize())
+	}
+	if f.settled == nil {
+		f.settled = make(chan struct{})
+	}
+	f.pages = append(f.pages, page)
+	return page
+}
+
+// dropFormerEnd has the kernel drop page, and then ask for the attributes. It
+// holds no lock: the kernel waits for a read of the page.
+func (fh *FileHandle) dropFormerEnd(page *endPage) {
+	wfs, f, dropped := fh.wfs, &fh.formerEnd, make(chan struct{})
+	if kept := wfs.sendKernelNotify(func() {
+		defer close(dropped)
+		if !f.isGone(page) {
+			kernelInodeNotify(wfs.fuseServer, fh.inode, page.start, int64(os.Getpagesize()))
+		}
+	}); kept { // the handover waits for the opens
+		f.mu.Lock()
+		f.settle()
+		f.mu.Unlock()
+	}
+	<-dropped
+	if f.goneIf(func(p *endPage) bool { return p == page }) {
+		fh.tellLonger()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pages = slices.DeleteFunc(f.pages, func(p *endPage) bool { return p == page })
+}
+
+// tellLonger has the kernel ask for the attributes, with the pages gone.
+func (fh *FileHandle) tellLonger() {
+	fh.wfs.refreshKernelAttr(fh.inode, fh.wfs.handleKernelAttr(fh))
+	f := &fh.formerEnd
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.waiting() { // for a later change
+		f.settle()
+	}
+}
+
+// readBegins is for a buffered read, before it takes the handle's lock. A page it
+// asks for is gone from the kernel, and the read brings the longer file. If that
+// was the last one, the caller has tellLonger run.
+func (f *formerEnd) readBegins(offset, size int64) (last bool) {
+	read := pageRange{offset, size}
+	f.mu.Lock()
+	f.reads = append(f.reads, read)
+	f.mu.Unlock()
+	return f.goneIf(func(p *endPage) bool { return read.has(p.start) })
+}
+
+// readEnds is for when it has its answer, before it lets go of the lock.
+func (f *formerEnd) readEnds(offset, size int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i, last := slices.Index(f.reads, pageRange{offset, size}), len(f.reads)-1
+	f.reads[i] = f.reads[last]
+	f.reads = f.reads[:last]
+}
+
+// goneIf marks the pages that match as gone, and reports whether the last one the
+// kernel was waiting for is among them.
+func (f *formerEnd) goneIf(match func(*endPage) bool) (last bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.pages {
+		if !p.gone && match(p) {
+			p.gone, last = true, true
+		}
+	}
+	return last && !f.waiting()
+}
+
+func (f *formerEnd) isGone(page *endPage) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return page.gone
+}
+
+// waiting reports whether a page still has to go. Under mu.
+func (f *formerEnd) waiting() bool {
+	return slices.ContainsFunc(f.pages, func(p *endPage) bool { return !p.gone })
+}
+
+// await is for an open: the program is to find all of the file, and the kernel
+// goes by the size it was told last. The caller holds no lock a read takes.
+func (f *formerEnd) await(cancel <-chan struct{}) {
+	f.mu.Lock()
+	settled, left := f.settled, time.Until(f.until)
+	f.mu.Unlock()
+	if settled == nil || left <= 0 {
+		return
+	}
+	select {
+	case <-settled:
+	case <-cancel:
+	case <-time.After(left):
+	}
+}
+
+// settle ends the wait of the opens. Under mu.
+func (f *formerEnd) settle() {
+	if f.settled != nil {
+		close(f.settled)
+		f.settled = nil
+	}
+}
+
+// forget is for a change through this mount, which the kernel knows of.
+func (f *formerEnd) forget() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.size = 0
+	f.settle()
+}
+
+// holdsBack reports whether the kernel is not to hear of a longer file yet.
+func (f *formerEnd) holdsBack() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.told(math.MaxInt64) != math.MaxInt64
+}
+
+// told returns the size to give the kernel of a file of size bytes. Under mu.
+func (f *formerEnd) told(size uint64) uint64 {
+	if f.size != 0 && f.waiting() && !f.late() {
+		return uint64(min(int64(size), f.size))
+	}
+	return size
+}
+
+// late reports whether the kernel has waited long enough. Under mu.
+func (f *formerEnd) late() bool { return !time.Now().Before(f.until) }

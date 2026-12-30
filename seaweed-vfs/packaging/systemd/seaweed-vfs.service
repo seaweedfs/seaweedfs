@@ -14,7 +14,10 @@ EnvironmentFile=/etc/seaweedfs-vfs/config
 # /dev/seaweedvfs is a misc device; udev creates it once the module is loaded.
 ExecStartPre=/sbin/modprobe seaweedvfs
 ExecStart=/usr/sbin/sw-kd --filer ${FILER} $EXTRA_ARGS
-# The daemon is stateless (path-based); a restart is transparent to live mounts.
+# Live mounts carry on after a restart. A stop saves unsynced writes first; after
+# a crash, fsync() and close() of the files that lost some fail.
+# Time to save what applications have not synced; it stops once it is done.
+TimeoutStopSec=300
 Restart=on-failure
 RestartSec=2
 

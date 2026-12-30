@@ -36,6 +36,8 @@ type txnRenameStore struct {
 	// and these a lookup and a listing
 	refuseFind func(ctx context.Context, p util.FullPath) error
 	refuseList func(ctx context.Context, dir util.FullPath) error
+
+	afterWrite func() // optional: runs after each insert, update or delete in a transaction
 }
 
 type txnRenameWrites map[util.FullPath]*filer.Entry // nil: deleted
@@ -55,6 +57,13 @@ func (s *txnRenameStore) IsolatesTransactions() bool { return true }
 func txnWrites(ctx context.Context) txnRenameWrites {
 	writes, _ := ctx.Value(txnRenameKey{}).(txnRenameWrites)
 	return writes
+}
+
+func (s *txnRenameStore) write(writes txnRenameWrites, p util.FullPath, entry *filer.Entry) {
+	writes[p] = entry
+	if s.afterWrite != nil {
+		s.afterWrite()
+	}
 }
 
 func (s *txnRenameStore) BeginTransaction(ctx context.Context) (context.Context, error) {
@@ -107,7 +116,7 @@ func (s *txnRenameStore) InsertEntry(ctx context.Context, entry *filer.Entry) er
 		}
 	}
 	if writes := txnWrites(ctx); writes != nil {
-		writes[entry.FullPath] = entry.ShallowClone()
+		s.write(writes, entry.FullPath, entry.ShallowClone())
 		return nil
 	}
 	return s.renameTestStore.InsertEntry(ctx, entry)
@@ -119,7 +128,7 @@ func (s *txnRenameStore) UpdateEntry(ctx context.Context, entry *filer.Entry) er
 
 func (s *txnRenameStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
 	if writes := txnWrites(ctx); writes != nil {
-		writes[p] = nil
+		s.write(writes, p, nil)
 		return nil
 	}
 	return s.renameTestStore.DeleteEntry(ctx, p)
@@ -961,32 +970,52 @@ func (s *canceledRenameStream) Send(*filer_pb.StreamRenameEntryResponse) error {
 	return s.ctx.Err()
 }
 
-// A rename whose client canceled before its first response is rolled back,
-// as it is when the responses go out at once, not committed unseen.
+// A rename that a transaction covers is rolled back when its client goes away
+// before the first response, not committed unseen.
 func TestStreamRenameWhoseClientCanceledIsRolledBack(t *testing.T) {
-	store := newTxnRenameStore()
-	store.entries["/ckpt/.tmpC"] = fileEntryWithChunk("/ckpt/.tmpC", 101, "1,0a01")
-	swapNotificationQueue(t, &captureQueue{})
-	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	for after := range 3 {
+		t.Run(fmt.Sprintf("client gone after %d writes", after), func(t *testing.T) {
+			store := newTxnRenameStore()
+			store.entries["/ckpt/.tmpC"] = fileEntryWithChunk("/ckpt/.tmpC", 101, "1,0a01")
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
+			server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if after == 0 {
+				cancel()
+			}
+			writes := 0
+			store.afterWrite = func() {
+				if writes++; writes == after {
+					cancel()
+				}
+			}
 
-	err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-		OldDirectory: "/ckpt", OldName: ".tmpC", NewDirectory: "/ckpt", NewName: "c.bin",
-	}, &canceledRenameStream{ctx: ctx})
-	if err == nil {
-		t.Fatal("StreamRenameEntry = nil, want the cancellation")
-	}
-	if got := store.commitCount(); got != 0 {
-		t.Fatalf("commits = %d, want the canceled rename rolled back", got)
-	}
-	if _, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/.tmpC"); err != nil {
-		t.Fatalf("source after the canceled rename: %v", err)
+			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/ckpt", OldName: ".tmpC", NewDirectory: "/ckpt", NewName: "c.bin",
+			}, &canceledRenameStream{ctx: ctx})
+			if err == nil {
+				t.Fatal("StreamRenameEntry = nil, want the cancellation")
+			}
+			if ctx.Err() == nil {
+				t.Fatalf("the client is still there after %d writes", writes)
+			}
+			if got := store.commitCount(); got != 0 {
+				t.Fatalf("commits = %d, want the canceled rename rolled back", got)
+			}
+			if got := queue.snapshot(); len(got) != 0 {
+				t.Fatalf("events of the canceled rename: %v", got)
+			}
+			if _, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/.tmpC"); err != nil {
+				t.Fatalf("source after the canceled rename: %v", err)
+			}
+		})
 	}
 }
 
 // A directory rename whose scoped token expires before its responses are
-// sent is rolled back, as it is when they go out at once.
+// sent is rolled back.
 func TestStreamRenameWhoseTokenExpiredIsRolledBack(t *testing.T) {
 	store := newRenameTestStore()
 	fs, scope := newScopeRetentionServer(t, store)

@@ -18,8 +18,14 @@ type waitingFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	name  string
 	wait  time.Duration
-	hangs bool
+	hangs atomic.Bool
 	calls atomic.Int32
+}
+
+func newHangingFiler(name string, wait time.Duration) *waitingFiler {
+	f := &waitingFiler{name: name, wait: wait}
+	f.hangs.Store(true)
+	return f
 }
 
 func (f *waitingFiler) answer(ctx context.Context) error {
@@ -33,7 +39,7 @@ func (f *waitingFiler) answer(ctx context.Context) error {
 }
 
 func (f *waitingFiler) Ping(ctx context.Context, _ *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
-	if f.hangs {
+	if f.hangs.Load() {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -111,15 +117,16 @@ func TestSilentFilerIsLeftForTheNext(t *testing.T) {
 				first *waitingFiler
 				want  string
 			}{
-				{&waitingFiler{name: "first", wait: 2 * time.Second, hangs: true}, "second"},
+				{newHangingFiler("first", 2*time.Second), "second"},
 				{&waitingFiler{name: "first", wait: 300 * time.Millisecond}, "first"}, // slow, but there
 			} {
 				second := &waitingFiler{name: "second"}
-				s3a := newFailoverTestServer(t, startFakeFiler(t, tc.first), startFakeFiler(t, second))
+				first := startFakeFiler(t, tc.first)
+				s3a := newFailoverTestServer(t, first, startFakeFiler(t, second))
 				s3a.silentFilers.times = times
 				got, err := call(s3a)
 				if err != nil || got != tc.want {
-					t.Errorf("a first filer that hangs=%v: answer of %q, error %v, want that of %q", tc.first.hangs, got, err, tc.want)
+					t.Errorf("a first filer that hangs=%v: answer of %q, error %v, want that of %q", tc.first.hangs.Load(), got, err, tc.want)
 				}
 				if tc.want == "first" {
 					if n := second.calls.Load(); n != 0 {
@@ -131,6 +138,10 @@ func TestSilentFilerIsLeftForTheNext(t *testing.T) {
 				if got, err = call(s3a); err != nil || got != "second" || time.Since(start) >= times.ping {
 					t.Errorf("the next call: answer of %q after %v, error %v, want the second filer asked at once", got, time.Since(start), err)
 				}
+				// The pings go on until there is an answer, also after the test, when
+				// the port can be that of another one's server.
+				tc.first.hangs.Store(false)
+				waitUntilHeard(t, &s3a.silentFilers, first)
 			}
 		})
 	}
@@ -148,6 +159,11 @@ func TestSilentFilerIsAskedLastUntilItAnswers(t *testing.T) {
 		}
 		pings <- status.Error(code, "")
 	}
+	waitUntilHeard(t, silent, filer)
+}
+
+func waitUntilHeard(t *testing.T, silent *silentFilers, filer pb.ServerAddress) {
+	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); silent.has(filer); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the filer is still silent after it answered a ping")
@@ -157,7 +173,7 @@ func TestSilentFilerIsAskedLastUntilItAnswers(t *testing.T) {
 
 // A change is left to finish: the filer can still make it once it goes on.
 func TestSilentFilerKeepsAChange(t *testing.T) {
-	first, second := &waitingFiler{wait: 200 * time.Millisecond, hangs: true}, &waitingFiler{}
+	first, second := newHangingFiler("", 200*time.Millisecond), &waitingFiler{}
 	s3a := newFailoverTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
 	s3a.silentFilers.times = &silenceTimes{answer: 10 * time.Millisecond, ping: 20 * time.Millisecond}
 	if err := s3a.mkFile("/buckets/b", "o", nil, nil); err != nil {

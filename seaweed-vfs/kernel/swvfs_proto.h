@@ -143,6 +143,9 @@ struct swvfs_uring_cmd {
  * a rename keeps, and not a hash of its path. A daemon sends it only to a module
  * with "stored-dir-ino" among the features of /proc/fs/seaweedvfs/status. */
 #define SWVFS_MODE_STORED_INO (1u << 31)
+/* In swvfs_attr.mode of a file: it has no security.capability, so a write has
+ * none to remove. An older module ignores it. */
+#define SWVFS_MODE_NO_CAPS (1u << 30)
 
 /* RESOLVE mode: what the inode number in the offset is */
 #define SWVFS_RESOLVE_FILE 0 /* a file's */
@@ -221,6 +224,21 @@ struct swvfs_statfs {
  * an unsolicited cache-invalidation push: `attr.ino` names the inode whose
  * metadata/data changed on another client, so the kernel drops it from the attr
  * and page caches. The daemon's metadata subscription emits these. */
+
+/* nentries of a reply to WRITE, FLUSH, RELEASE and a SETATTR of the size: whether
+ * the daemon still has changes of the inode to save, under any path, which it
+ * loses if it goes away. eof and datalen are the halves of a count that grows
+ * with each such answer, as replies can overtake each other. 0 is a daemon that
+ * does not say. A tag-0 push with SWVFS_SAVED tells the same before the daemon
+ * exits; an older module takes it for an invalidation.
+ *
+ * The module relies on the daemon for this: replies for one path come in the
+ * order of the requests, so a failed RELEASE comes after the writes that it
+ * drops. A FLUSH keeps what it could not save, unless it fails with ESTALE. And
+ * only a file open for writing has unsaved changes: a RELEASE saves or drops
+ * them, and without a write buffer a truncate is saved at once. */
+#define SWVFS_SAVED 1
+#define SWVFS_UNSAVED 2
 struct swvfs_reply {
 	__u64 tag;
 	struct swvfs_attr attr; /* LOOKUP/GETATTR result; ino = target on a tag-0 push */

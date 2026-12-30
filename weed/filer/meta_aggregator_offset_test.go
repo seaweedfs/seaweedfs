@@ -16,11 +16,13 @@ import (
 )
 
 // resumingPeer is a filer with a store of its own. It streams its responses
-// from wherever it is asked to, then sends idle heartbeats until hold closes.
+// from wherever it is asked to, then sends idle heartbeats until hold closes,
+// or nothing when it is silent.
 type resumingPeer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	responses []*filer_pb.SubscribeMetadataResponse
 	hold      chan struct{}
+	silent    bool
 }
 
 func (p *resumingPeer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -41,6 +43,9 @@ func (p *resumingPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataReque
 			return stream.Context().Err()
 		case <-time.After(50 * time.Millisecond):
 		}
+		if p.silent {
+			continue
+		}
 		if err := stream.Send(&filer_pb.SubscribeMetadataResponse{TsNs: time.Now().UnixNano()}); err != nil {
 			return err
 		}
@@ -56,6 +61,7 @@ func (p *resumingPeer) follow(t *testing.T, store *stubFilerStore, savedTsNs int
 	ma := newTestAggregator()
 	ma.filer = f
 	f.MetaAggregator = ma
+	ma.initPeerWatermark(address)
 	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	ma.MetaLogBuffer = log_buffer.NewLogBuffer("aggregated", time.Minute, nil, nil, nil)
 	t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
@@ -70,6 +76,9 @@ func (p *resumingPeer) follow(t *testing.T, store *stubFilerStore, savedTsNs int
 		return tsNs
 	}
 	return f, savedOffset, func(stop chan struct{}) error {
+		ma.peerChansLock.Lock()
+		ma.peerChans[address] = stop
+		ma.peerChansLock.Unlock()
 		_, err := ma.doSubscribeToOneFiler(f, "self:8888", address, 0, stop)
 		return err
 	}
@@ -128,6 +137,44 @@ func TestQuietPeerOffsetSavedOnceIdle(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the offset is still %d while the peer is idle, want %d", got, appliedTsNs)
 		}
+	}
+}
+
+// A busy peer sends no idle heartbeat. Its position is saved after each
+// message all the same, so a crash does not apply the changes again.
+func TestBusyPeerOffsetSavedAfterEachMessage(t *testing.T) {
+	savedTsNs := time.Now().Add(-time.Minute).UnixNano()
+	for _, tt := range []struct {
+		name      string
+		responses []*filer_pb.SubscribeMetadataResponse
+	}{
+		{"single events", []*filer_pb.SubscribeMetadataResponse{
+			createEvent("/dir", "a", savedTsNs+1),
+			createEvent("/dir", "b", savedTsNs+2),
+		}},
+		{"a batch", []*filer_pb.SubscribeMetadataResponse{{
+			Directory:         "/dir",
+			EventNotification: createEvent("/dir", "a", 0).EventNotification,
+			TsNs:              savedTsNs + 1,
+			Events:            []*filer_pb.SubscribeMetadataResponse{createEvent("/dir", "b", savedTsNs+2)},
+		}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hold := make(chan struct{})
+			_, savedOffset, subscribe := (&resumingPeer{responses: tt.responses, hold: hold, silent: true}).follow(t, newStubFilerStore(), savedTsNs)
+			ended := make(chan error, 1)
+			go func() { ended <- subscribe(make(chan struct{})) }()
+			defer func() {
+				close(hold)
+				<-ended
+			}()
+
+			for deadline := time.Now().Add(5 * time.Second); savedOffset() != savedTsNs+2; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the offset is %d while the peer is busy, want %d", savedOffset(), savedTsNs+2)
+				}
+			}
+		})
 	}
 }
 

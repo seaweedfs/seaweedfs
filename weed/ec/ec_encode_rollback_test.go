@@ -54,10 +54,12 @@ func (s *shardsOnlyVolumeServer) VolumeEcShardsDelete(context.Context, *volume_s
 // The rollback deletes the shards. Without them nothing on the server serves the
 // volume, although its files are there. If the master knows another replica, it
 // serves the volume, and why this one is not listed is not for the rollback to say.
+// Servers that the master knows for the shards only do not have the volume.
 func TestFailedEcEncodeBringsBackAVolumeItsServerDidNotLoad(t *testing.T) {
 	const url, otherUrl = "127.0.0.1:8080", "127.0.0.1:8081"
-	for _, replicated := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replicated=%v", replicated), func(t *testing.T) {
+	for _, otherHas := range []string{"nothing", "shards", "replica"} {
+		t.Run("other server has "+otherHas, func(t *testing.T) {
+			replicated := otherHas == "replica"
 			start := func(server *shardsOnlyVolumeServer) uint32 {
 				lis, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
@@ -69,13 +71,16 @@ func TestFailedEcEncodeBringsBackAVolumeItsServerDidNotLoad(t *testing.T) {
 				t.Cleanup(grpcServer.Stop)
 				return uint32(lis.Addr().(*net.TCPAddr).Port)
 			}
-			server, other := &shardsOnlyVolumeServer{}, &shardsOnlyVolumeServer{mounted: true}
+			server, other := &shardsOnlyVolumeServer{}, &shardsOnlyVolumeServer{mounted: replicated}
 			nodes := []*master_pb.DataNodeInfo{{Id: url, GrpcPort: start(server)}}
 			before := []wdclient.Location{{Url: url, GrpcPort: int(nodes[0].GrpcPort)}}
 			var now []wdclient.Location // what the master knows after the restart
-			if replicated {
+			if otherHas != "nothing" {
 				nodes = append(nodes, &master_pb.DataNodeInfo{Id: otherUrl, GrpcPort: start(other)})
 				now = []wdclient.Location{{Url: otherUrl, GrpcPort: int(nodes[1].GrpcPort)}}
+			}
+			if replicated {
+				nodes[1].DiskInfos = map[string]*master_pb.DiskInfo{"": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 1}}}}
 				before = append(before, now...)
 			}
 			env := &Env{
@@ -91,8 +96,8 @@ func TestFailedEcEncodeBringsBackAVolumeItsServerDidNotLoad(t *testing.T) {
 			if server.mounted == replicated || server.writable == replicated {
 				t.Errorf("mounted = %v, writable = %v; want both %v", server.mounted, server.writable, !replicated)
 			}
-			if replicated && !other.writable {
-				t.Error("the other replica stays read-only")
+			if other.writable != replicated {
+				t.Errorf("the other server: writable = %v, want %v", other.writable, replicated)
 			}
 		})
 	}

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,6 +50,11 @@ type hardLinkFiler struct {
 	// failKvGets refuses to read a hard link's record, denyKvGets does it the
 	// way the filer refuses a scoped token.
 	failKvGets, denyKvGets bool
+	// recordsPaths has the filer tell the names of a hard-linked file, after
+	// stalePaths, which are none of its names any more. A filer from before it
+	// recorded them does not.
+	recordsPaths bool
+	stalePaths   []string
 	// deleteEntered, when set, is closed as a delete arrives, which then
 	// waits for deleteRelease.
 	deleteEntered, deleteRelease chan struct{}
@@ -342,6 +349,15 @@ func (s *hardLinkFiler) KvGet(ctx context.Context, r *filer_pb.KvGetRequest) (*f
 	}
 	if s.failKvGets {
 		return &filer_pb.KvGetResponse{Error: "store read failed"}, nil
+	}
+	if id, found := bytes.CutPrefix(r.Key, filer.LinkPathsKey(nil)); found && s.recordsPaths {
+		paths := slices.Clone(s.stalePaths)
+		for _, name := range slices.Sorted(maps.Keys(s.records)) {
+			if bytes.Equal(s.records[name].HardLinkId, id) {
+				paths = append(paths, "/"+name)
+			}
+		}
+		return &filer_pb.KvGetResponse{Value: filer.EncodeLinkPaths(paths)}, nil
 	}
 	blob := s.blobs[string(r.Key)]
 	if blob == nil {

@@ -651,7 +651,15 @@ func MetadataDirectoryMayMatchSubscription(dir []byte, pathPrefix string, pathPr
 	}
 	// matching cleans the joined path, so only a clean dir can be ruled out
 	for i := 0; i+1 < len(dir); i++ {
-		if dir[i] == '/' && (dir[i+1] == '/' || dir[i+1] == '.') {
+		if dir[i] != '/' {
+			continue
+		}
+		// an empty name, "." or "..", but not a hidden one like ".cache"
+		end := i + 1
+		for end < len(dir) && end < i+3 && dir[end] == '.' {
+			end++
+		}
+		if end == len(dir) || dir[end] == '/' {
 			return true
 		}
 	}

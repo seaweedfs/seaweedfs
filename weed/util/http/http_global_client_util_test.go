@@ -436,6 +436,34 @@ func TestRetriedFetchChunkDataKeepsBackoffWhenLocationsAreUnchanged(t *testing.T
 	}
 }
 
+// A range answered with fewer bytes than asked for is read from another
+// location, and fails if none has them all: the caller would take the rest of
+// its buffer for data.
+func TestRetriedFetchChunkDataRejectsAShortRange(t *testing.T) {
+	forgetUnreachable(t)
+	payload := []byte("chunk contents")
+	serve := func(data []byte) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		}))
+	}
+	whole, short := serve(payload), serve(payload[:8])
+	defer whole.Close()
+	defer short.Close()
+
+	buffer := make([]byte, 10)
+	n, err := RetriedFetchChunkData(context.Background(), buffer, []string{short.URL + "/3,abc", whole.URL + "/3,abc"}, nil, false, false, 4, "3,abc", nil)
+	if err != nil || string(buffer[:n]) != string(payload[4:]) {
+		t.Errorf("got %q, %v; want %q", buffer[:n], err, payload[4:])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if n, err = RetriedFetchChunkData(ctx, buffer, []string{short.URL + "/3,abc"}, nil, false, false, 4, "3,abc", nil); err == nil {
+		t.Errorf("a range short of %d bytes was read without an error", len(buffer)-n)
+	}
+}
+
 // TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure covers a read
 // that fails on a cached dead replica and succeeds on the next one: the read
 // itself is fine, but the list it came from is stale and must be refreshed so
@@ -477,6 +505,41 @@ func TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure(t *testing.T
 		if refreshed != 0 {
 			t.Fatalf("fullChunk=%v: refresh called %d times without a failure, want none", isFullChunk, refreshed)
 		}
+	}
+}
+
+// A replica that answers with less than the chunk is skipped for the next one.
+func TestRetriedFetchChunkDataShortBody(t *testing.T) {
+	setRetryBudget(t, time.Millisecond, 0)
+	payload := bytes.Repeat([]byte("chunk contents "), 1000)
+	zipped, err := util.GzipData(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(header http.Header) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for k := range header {
+				w.Header().Set(k, header.Get(k))
+			}
+			w.Write(zipped)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	damaged := serve(http.Header{"Content-Type": {"application/octet-stream"}})
+	intact := serve(http.Header{"Content-Encoding": {"gzip"}})
+
+	for _, isFullChunk := range []bool{true, false} {
+		buffer := make([]byte, len(payload))
+		if _, err := RetriedFetchChunkData(context.Background(), buffer, []string{damaged.URL + "/3,abc"}, nil, true, isFullChunk, 0, "3,abc", nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("fullChunk=%v: got %v, want %v", isFullChunk, err, io.ErrUnexpectedEOF)
+		}
+	}
+
+	buffer := make([]byte, len(payload))
+	n, err := RetriedFetchChunkData(context.Background(), buffer, []string{damaged.URL + "/3,abc", intact.URL + "/3,abc"}, nil, true, true, 0, "3,abc", nil)
+	if err != nil || !bytes.Equal(buffer[:n], payload) {
+		t.Fatalf("got %d bytes, %v; want the %d bytes of the intact replica", n, err, len(payload))
 	}
 }
 

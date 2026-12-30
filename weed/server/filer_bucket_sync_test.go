@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -192,6 +193,72 @@ func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
 	c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Last: &filer_pb.BucketLogRecord{Position: last}})
 	require.NoError(t, <-done)
 	require.Equal(t, []string{string(copied)}, named())
+}
+
+func TestAnswerWaitsForTheLeaseToBeRenewed(t *testing.T) {
+	copied := pb.ServerAddress("127.0.0.1:2")
+	for name, tc := range map[string]struct {
+		next   func(master *shardMaster)
+		limit  time.Duration
+		failed string
+	}{
+		"renewed": {limit: time.Hour},
+		"another owner": {limit: time.Hour, failed: "got another owner", next: func(master *shardMaster) {
+			master.term, master.owner, master.upToDate = 9, "127.0.0.1:3", []string{"127.0.0.1:4"}
+		}},
+		"another owner without copies": {limit: time.Hour, failed: "got another owner", next: func(master *shardMaster) {
+			master.term, master.owner, master.upToDate = 9, string(copied), nil
+		}},
+		"back from another owner": {limit: time.Hour, failed: "got another owner", next: func(master *shardMaster) {
+			master.term, master.upToDate = 9, nil
+		}},
+		"no master": {failed: "ran out"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			limit := notWriteOwnerRetryLimit
+			notWriteOwnerRetryLimit = cmp.Or(tc.limit, 500*time.Millisecond)
+			t.Cleanup(func() { notWriteOwnerRetryLimit = limit })
+			master := &shardMaster{leaseMs: 60_000, term: 1, upToDate: []string{string(copied)}, copies: []string{string(copied)}}
+			fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
+			master.set(5, fs.option.Host, 60_000)
+			require.NoError(t, fs.renewBucketLease(t.Context()))
+			c, done := &fs.bucketCopies, make(chan error, 1)
+			s := &followStream{filer: copied, wake: make(chan struct{}, 1), sent: map[string]sentLog{"b": {}}, pending: map[string]bool{}}
+			c.mu.Lock()
+			c.streams = map[*followStream]struct{}{s: {}}
+			c.mu.Unlock()
+			require.NoError(t, fs.filer.Store.InsertEntry(t.Context(), &filer.Entry{FullPath: "/buckets/b/x"}))
+
+			// it runs out after the change was made, and before the answer
+			fs.bucketShards.mu.Lock()
+			fs.bucketShards.leaseEnd = time.Now()
+			fs.bucketShards.mu.Unlock()
+			go func() { done <- fs.awaitCopied(t.Context(), "/buckets/b/x") }()
+			if tc.limit == 0 {
+				require.ErrorContains(t, <-done, tc.failed)
+				return
+			}
+			requireWaitsForCopies(t, c, done)
+
+			if tc.next != nil {
+				master.mu.Lock()
+				tc.next(master)
+				master.version++
+				master.mu.Unlock()
+			}
+			require.NoError(t, fs.renewBucketLease(t.Context()))
+			if tc.failed != "" {
+				require.ErrorContains(t, <-done, tc.failed)
+				return
+			}
+			requireWaitsForCopies(t, c, done)
+			c.mu.Lock()
+			last := c.bucket("b").last
+			c.mu.Unlock()
+			c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Last: &filer_pb.BucketLogRecord{Position: last}})
+			require.NoError(t, <-done)
+		})
+	}
 }
 
 func TestAnswerIsAnErrorWhileNoCopyHasTheChange(t *testing.T) {
