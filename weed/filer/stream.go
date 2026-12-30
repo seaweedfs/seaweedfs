@@ -723,15 +723,11 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
 	}
-	var buffer bytes.Buffer
-	// pre-size to the known chunk size; avoids bytes.Buffer's doubling regrowth
-	buffer.Grow(int(chunkView.ViewSize))
-	jwt := ChunkReadJwt(urlStrings, chunkView.FileId)
-	_, _, _, err = util_http.StreamChunk(ctx, util_http.ReachableFirst(urlStrings), func() string { return jwt }, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), 0, buffer.Write)
-	if err != nil {
+	buffer := make([]byte, chunkView.ViewSize)
+	if err = util_http.ReadChunk(ctx, buffer, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk); err != nil {
 		return c.rememberSourceError(err)
 	}
-	c.buffer = buffer.Bytes()
+	c.buffer = buffer
 	c.bufferOffset = chunkView.ViewOffset
 	c.chunk = chunkView.FileId
 	c.rememberBufferedChunk(chunkView.ViewOffset, c.buffer)

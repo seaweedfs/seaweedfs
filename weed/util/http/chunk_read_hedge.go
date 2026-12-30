@@ -456,3 +456,23 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 	// mean the chunk is gone
 	return 0, failed, retryable, NotFoundEverywhere(err, otherErr)
 }
+
+// ReadChunk fills buffer with a chunk, or with the part of it at offset, in one
+// hedgedChunkPass over urls. All of it comes from one response that ended well:
+// a volume server finds out that a chunk is damaged only once it has sent most
+// of it, so what a failed response brought is not used.
+func ReadChunk(ctx context.Context, buffer []byte, urls []string, jwt string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64) error {
+	if len(urls) == 0 {
+		return errors.New("no location to read the chunk from")
+	}
+	_, _, _, err := hedgedChunkPass(ctx, ReachableFirst(urls), buffer, &readHedges{}, func(attemptCtx context.Context, url string, dst []byte, progress *chunkProgress) (n int, retryable bool, err error) {
+		retryable, err = readUrlAsStream(attemptCtx, AppendQueryParameter(url, "readDeleted", "true"), jwt, cipherKey, isGzipped, isFullChunk, offset, len(dst), func(data []byte) {
+			n += copy(dst[n:], data)
+		}, progress)
+		if err == nil && n < len(dst) {
+			return n, true, io.ErrUnexpectedEOF
+		}
+		return n, retryable, err
+	})
+	return err
+}
