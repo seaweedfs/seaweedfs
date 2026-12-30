@@ -77,10 +77,10 @@ func newTruncatingCreate(t *testing.T, flags uint32) (wfs *WFS, fh *FileHandle, 
 	mine = []*filer_pb.FileChunk{lostCreateChunk(1)}
 	wfs, fh = newLostCreate(t, fake, mine, nil)
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 1000, 20 })
-	fh.installCreated(fh.GetEntry().GetEntry(), true, createTruncatedBy(&fuse.CreateIn{
+	fh.installCreated(fh.GetEntry().GetEntry(), true, &fuse.CreateIn{
 		InHeader: fuse.InHeader{Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}},
 		Flags:    flags,
-	}))
+	})
 	return wfs, fh, fake, mine
 }
 

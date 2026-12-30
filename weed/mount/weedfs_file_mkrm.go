@@ -142,6 +142,11 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		wfs.exportedHandles.AcquireHandle(inode, entryFullPath)
 	}
 	if deferCreate {
+		// The event of the directory's rename can have been here before the handle.
+		wfs.followDirectoryOf(fileHandle)
+		if dir, code := wfs.inodeToPath.GetPath(in.NodeId); code == fuse.OK {
+			dirFullPath = dir
+		}
 		wfs.touchDirFor(dirFullPath, fileHandle)
 	}
 
@@ -300,7 +305,7 @@ func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bo
 	}
 	fh.changedHere()
 	fh.SetEntry(entry)
-	fh.installCreated(entry, deferred, createTruncatedBy(in))
+	fh.installCreated(entry, deferred, in)
 	return true
 }
 
@@ -1096,6 +1101,85 @@ func (wfs *WFS) markNameTaken(inode uint64, rename meta_cache.EntryInvalidation)
 	if fh.unpublishedCreate() && !fh.tookNameAfter(rename) {
 		fh.nameTaken = true
 	}
+}
+
+// followDirectories has the files that only this mount has yet go along with the
+// directories they were made in, as another client renamed one: no event tells of a
+// file that no filer has. Published at its old path, a file would be missing in the
+// renamed directory, and the filer would make one of the old name for it.
+func (wfs *WFS) followDirectories() {
+	var created []*FileHandle
+	wfs.fhMap.RLock()
+	for _, fh := range wfs.fhMap.inode2fh {
+		if fh.unpublishedCreate() {
+			created = append(created, fh)
+		}
+	}
+	wfs.fhMap.RUnlock()
+	for _, fh := range created {
+		wfs.followDirectoryOf(fh)
+	}
+}
+
+// followDirectoryOf is followDirectory for a caller without the handle's lock.
+func (wfs *WFS) followDirectoryOf(fh *FileHandle) {
+	if was, now := wfs.placeInDirectory(fh); was == now {
+		return
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("followDirectory", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	wfs.followDirectory(fh)
+}
+
+// followDirectory gives a file that only this mount has yet its path in the
+// directory it was made in, if that was renamed. If another open file has the name
+// there by now, this one has none any more, as after a rename onto it. The caller holds
+// the handle's lock.
+func (wfs *WFS) followDirectory(fh *FileHandle) {
+	was, now := wfs.placeInDirectory(fh)
+	if was == now || fh.isDeleted {
+		return
+	}
+	// One that was only looked up there may be gone, with an earlier directory of the
+	// name. If it is not, the filer refuses this one.
+	if holder, taken := wfs.inodeToPath.GetInode(now); taken && holder != fh.inode {
+		if _, open := wfs.fhMap.FindFileHandle(holder); !open {
+			wfs.inodeToPath.RemovePathOf(holder, now)
+		}
+	}
+	if !wfs.inodeToPath.MovePathOf(fh.inode, was, now) {
+		if holder, found := wfs.inodeToPath.GetInode(now); found && holder != fh.inode {
+			fh.nameTaken = true
+		}
+		return
+	}
+	glog.V(3).Infof("%s: not stored yet, goes along with its directory to %s", was, now)
+	fh.RememberPath(now)
+	wfs.readAuth.TrackHandle(now, fh)
+	dir, _ := now.DirAndName()
+	entry := fh.GetEntry().filerEntry(dir)
+	entry.Attr.Uid, entry.Attr.Gid = wfs.option.UidGidMapper.LocalToFiler(entry.Attr.Uid, entry.Attr.Gid)
+	if err := wfs.metaCache.MoveUnstored(context.Background(), was, entry); err != nil {
+		glog.Warningf("%s: insert local entry: %v", now, err)
+	}
+}
+
+// placeInDirectory returns the path that a file which only this mount has yet has
+// here, and the one it has in the directory it was made in. The two are the same for
+// any other file, and if one of them is not known.
+func (wfs *WFS) placeInDirectory(fh *FileHandle) (was, now util.FullPath) {
+	if !fh.unpublishedCreate() {
+		return "", ""
+	}
+	was, code := wfs.inodeToPath.GetPath(fh.inode)
+	if code != fuse.OK {
+		return "", ""
+	}
+	dir, code := wfs.inodeToPath.GetPath(fh.createdIn.Load())
+	if code != fuse.OK {
+		return "", ""
+	}
+	return was, dir.Child(was.Name())
 }
 
 // holdsFileAt reports whether the inode at path has an open handle on the file
