@@ -876,7 +876,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 	classified := map[string]map[string]string{
 		"FileHandle": {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
-			"entryChunkGroup": "rebuilt", "former": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
+			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
@@ -896,7 +896,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 		"dirState": {
 			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
 			"lastAccess": "dropped", "lastRefresh": "dropped", "lastRebuildAttempt": "dropped",
-			"lastSectionAttempts": "dropped", "subdirCount": "crosses",
+			"lastSectionAttempts": "dropped", "subdirCount": "crosses", "sameAs": "dropped", "heldAs": "dropped",
 		},
 		"DirectoryHandle": {
 			"inode": "crosses", "Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",

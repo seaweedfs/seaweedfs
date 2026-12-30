@@ -67,6 +67,8 @@ pub(crate) struct UploadCharge {
     state: Arc<VolumeServerState>,
     bytes: i64,
     intake: std::sync::OnceLock<crate::server::upload_intake::UploadIntakeTicket>,
+    /// Held like the intake ticket, and by the forwards to the replicas.
+    turn: std::sync::OnceLock<crate::storage::volume::ReplicatedWriteTurn>,
     received: Arc<UploadReceived>,
 }
 
@@ -4322,6 +4324,7 @@ async fn store_upload(
         state: state.clone(),
         bytes: charged,
         intake: Default::default(),
+        turn: Default::default(),
         received: Arc::default(),
     });
 
@@ -4920,12 +4923,19 @@ async fn store_upload(
 
     // Replicate to remote volume servers if this volume has replicas.
     // Matches Go's GetWritableRemoteReplications: skip if copy_count == 1.
-    let needs_replication = !is_replicate && {
+    let replicated_volume = if is_replicate {
+        None
+    } else {
         let store = state.store.read().unwrap();
         store
             .find_volume(vid)
-            .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
+            .map(|(_, v)| v)
+            .filter(|v| v.super_block().replica_placement.get_copy_count() > 1)
     };
+    let needs_replication = replicated_volume.is_some();
+    if let Some(v) = replicated_volume {
+        let _ = upload_charge.turn.set(v.replicated_write_turn(n.id).await);
+    }
 
     // A local volume that already refuses writes is refused before the
     // fan-out, so no replica keeps a needle nothing references. So is a write
@@ -10085,6 +10095,7 @@ pub(crate) mod tests {
             state: state.clone(),
             bytes,
             intake: Default::default(),
+            turn: Default::default(),
             received: Arc::default(),
         });
         write_upload_needle(state, vid, n, fsync, Some(pending), charge).await
@@ -11297,6 +11308,80 @@ pub(crate) mod tests {
     fn refused_before_append(response: &Response) -> bool {
         let outcome = response.headers().get("x-seaweed-write-outcome");
         outcome.is_some_and(|v| v == "refused-before-append")
+    }
+
+    /// Mirrors Go's TestReplicatedWriteOrdersUpdatesOfOneNeedle: while the
+    /// first forward of a needle is held, a second write of it does not reach
+    /// the replica, also when the first client has gone, and a write of another
+    /// needle does not wait.
+    #[tokio::test]
+    async fn http_replicated_write_orders_updates_of_one_needle() {
+        let (forwarded, mut forwards) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let app = {
+            let release = release.clone();
+            axum::Router::new().fallback(move |body: axum::body::Bytes| {
+                let (forwarded, release) = (forwarded.clone(), release.clone());
+                async move {
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    let held = body.contains("first");
+                    forwarded.send(body).unwrap();
+                    if held {
+                        let _ = release.acquire().await;
+                    }
+                    (StatusCode::CREATED, r#"{"size":1}"#).into_response()
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = replicated_test_state(&tmp, peer, UploadPace::default()).await;
+
+        let write = |id: u64, data: &'static str| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                use tower::ServiceExt;
+                super::super::volume_server::build_admin_router(state)
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                            .body(Body::from(data))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            })
+        };
+        let five_seconds = std::time::Duration::from_secs(5);
+        let first = write(1, "first");
+        let got = tokio::time::timeout(five_seconds, forwards.recv()).await;
+        assert!(got.unwrap().unwrap().contains("first"));
+        first.abort();
+        assert!(first.await.is_err());
+        let second = write(1, "second");
+        assert_eq!(write(2, "other").await.unwrap(), StatusCode::CREATED);
+        assert!(forwards.recv().await.unwrap().contains("other"));
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(200), forwards.recv()).await;
+        assert!(early.is_err(), "forwarded before the first was answered");
+
+        release.add_permits(1);
+        let got = tokio::time::timeout(five_seconds, forwards.recv()).await;
+        assert!(got.unwrap().unwrap().contains("second"));
+        assert_eq!(second.await.unwrap(), StatusCode::CREATED);
+        let volume = test_volume(&state);
+        let mut stored = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert_eq!(stored.data, b"second");
+        assert_eq!(volume.replicated_writes_for_test(), 0);
+        peer_server.abort();
     }
 
     /// A primary's forward to this server has no replicas of its own to check,
@@ -16853,6 +16938,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 state: state.clone(),
                 bytes: 0,
                 intake: Default::default(),
+                turn: Default::default(),
                 received: Arc::default(),
             });
             let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
@@ -16969,6 +17055,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 state: state.clone(),
                 bytes: 0,
                 intake: Default::default(),
+                turn: Default::default(),
                 received: Arc::default(),
             });
             // Handed off but not run: this test's runtime has one thread, and

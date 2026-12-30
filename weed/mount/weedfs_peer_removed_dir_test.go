@@ -538,7 +538,7 @@ func TestOldListingLeavesTheRemovedDirectory(t *testing.T) {
 }
 
 // A lookup can find a later directory while a listing still asks for the one it had.
-func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
+func TestListingLeavesTheDirectoryALookupFoundAfterARemoval(t *testing.T) {
 	r := newRemovedDirTest(t, false)
 	r.open()
 	r.remove()
@@ -564,7 +564,7 @@ func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
 
 // The event of the removal can come while a listing asks for what has the name now.
 // It tells of no later directory, so the one asked for counts.
-func TestListingFindsTheDirectoryAfterTheEventOfTheRemoval(t *testing.T) {
+func TestListingAfterTheEventOfTheRemovalForgetsTheRemovedDirectory(t *testing.T) {
 	r := newRemovedDirTest(t, false)
 	r.open()
 	r.removeOnFiler()

@@ -17,7 +17,7 @@ bounded:
 | sequential-detection map (`streams`) | `STREAM_TRACK_CAP` (4096 files); clears on overflow |
 | volume-location cache (`cache`) | number of volumes |
 | single-flight gates (`inflight`) | in-flight whole-needle fetches; dropped on every exit path |
-| write buffers (`bufs`) | files open for write; removed on `RELEASE`/unlink; staged bytes bounded per file |
+| write buffers (`bufs`) | files open for write, one for all names of a file; removed on `RELEASE`/unlink; staged bytes bounded per file |
 | `readdir_cache` / `read_entry` | one entry each |
 | io_uring slot buffers (`--io-uring` only) | `RING_QD` × `RING_BUF` ≈ 256 × ~1 MiB ≈ 260 MiB, fixed at startup |
 

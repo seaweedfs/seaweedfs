@@ -22,6 +22,8 @@ import (
 //	lastRebuildAttempt, lastSectionAttempts dropped: the meta cache starts empty, so every
 //	                                        listing reloads from the filer.
 //	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
+//	dirStates.sameAs, heldAs                dropped: a request in the inode without the path has
+//	                                        the directory looked up again.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still

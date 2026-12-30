@@ -46,7 +46,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		}
 	} else {
 		if dirPath, code = wfs.inodeToPath.GetPath(header.NodeId); code != fuse.OK {
-			return code
+			return wfs.pathlessDirStatus(header.NodeId, code)
 		}
 		fullFilePath = dirPath.Child(name)
 	}

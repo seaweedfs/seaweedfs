@@ -6,6 +6,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestFindMountedRemoteMapping(t *testing.T) {
@@ -71,4 +72,15 @@ func TestMountingAgainKeepsTheTimeOfTheMount(t *testing.T) {
 			t.Errorf("mount table has %v, want mounted at %d", got, tc.want)
 		}
 	}
+}
+
+func TestAddMappingToATableWithoutMounts(t *testing.T) {
+	table, err := proto.Marshal(&remote_pb.RemoteStorageMapping{PrimaryBucketStorageName: "cloud"})
+	require.NoError(t, err)
+	content, err := addRemoteStorageMapping(table, "/buckets/b", &remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/"})
+	require.NoError(t, err)
+	mappings, err := UnmarshalRemoteStorageMappings(content)
+	require.NoError(t, err)
+	assert.Equal(t, "cloud", mappings.PrimaryBucketStorageName)
+	assert.Contains(t, mappings.Mappings, "/buckets/b")
 }

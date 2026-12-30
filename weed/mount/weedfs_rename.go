@@ -1294,7 +1294,7 @@ func (wfs *WFS) lockResolved(lock func(paths []util.FullPath) func(), inodes ...
 		for _, inode := range inodes {
 			path, st := wfs.inodeToPath.GetPath(inode)
 			if st != fuse.OK {
-				return nil, st
+				return nil, wfs.pathlessDirStatus(inode, st)
 			}
 			paths = append(paths, path)
 		}

@@ -43,6 +43,15 @@ func recordCreatedParent(ctx context.Context, dirEntry *Entry) bool {
 	return true
 }
 
+type failedStampKeptKey struct{}
+
+// WithFailedStampKept has a CreateEntry that fails leave the entry's commit stamp
+// in flight. The write may have taken effect, and the caller's event for it then
+// has to carry the stamp of the stored entry; else the caller releases it.
+func WithFailedStampKept(ctx context.Context) context.Context {
+	return context.WithValue(ctx, failedStampKeptKey{}, true)
+}
+
 type replacedChunksKeptKey struct{}
 
 // WithReplacedChunksKept has CreateEntry leave the replaced entry's chunks for

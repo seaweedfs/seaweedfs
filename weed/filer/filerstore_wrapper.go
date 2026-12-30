@@ -594,9 +594,18 @@ func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Con
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().BeginTransaction(ctx)
+	ctx = context.WithValue(context.WithoutCancel(ctx), transactionBegunKey{}, false)
+	txCtx, err := fsw.getDefaultStore().BeginTransaction(ctx)
+	if err != nil || txCtx == ctx {
+		// a store without transactions returns the context as it is
+		return txCtx, err
+	}
+	return context.WithValue(txCtx, transactionBegunKey{}, true), nil
 }
+
+// transactionBegunKey tells in the context of BeginTransaction whether the
+// default store began a transaction.
+type transactionBegunKey struct{}
 
 func (fsw *FilerStoreWrapper) CommitTransaction(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

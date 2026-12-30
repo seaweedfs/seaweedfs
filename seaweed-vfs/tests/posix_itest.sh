@@ -177,6 +177,55 @@ else
     skip "xattr" "setfattr not installed"
 fi
 
+# ---- what a write has to check --------------------------------------------
+got=$(python3 - "$TD/limited" <<'PY' 2>&1
+import errno, os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT)
+resource.setrlimit(resource.RLIMIT_FSIZE, (1000, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+print(os.write(fd, b"x" * 1500), end=" ")
+try:
+    print(os.write(fd, b"x"))
+except OSError as e:
+    print(errno.errorcode[e.errno], os.fstat(fd).st_size)
+PY
+)
+[ "$got" = "1000 EFBIG 1000" ] && pass "RLIMIT_FSIZE" || fail "RLIMIT_FSIZE: $got"
+
+got=$(python3 - "$TD/appended" <<'PY' 2>&1
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+os.write(fd, b"one")
+os.pwritev(fd, [b"two"], 0, os.RWF_APPEND)
+print(os.pread(fd, 10, 0))
+PY
+)
+[ "$got" = "b'onetwo'" ] && pass "RWF_APPEND" || fail "RWF_APPEND: $got"
+
+# Needs root. A write drops the capabilities of an executable.
+got=$(python3 - "$TD/capable" <<'PY' 2>&1
+import errno, os, struct, sys
+path, name = sys.argv[1], "security.capability"
+with open(path, "w") as f:
+    f.write("x")
+try:
+    # cap_net_raw, permitted and effective
+    os.setxattr(path, name, struct.pack("<5I", 0x02000001, 1 << 13, 0, 0, 0))
+except OSError as e:
+    print("skip", errno.errorcode[e.errno])
+    sys.exit()
+os.chmod(path, 0o755)  # the attributes come anew
+with open(path, "a") as f:
+    f.write("y")
+print(name in os.listxattr(path))
+PY
+)
+case "$got" in
+    False) pass "a write drops security.capability" ;;
+    skip*) skip "security.capability" "$got" ;;
+    *) fail "a write drops security.capability: $got" ;;
+esac
+
 # ---- hard link (probe) ----------------------------------------------------
 ho="$TD/hl_orig" hl="$TD/hl_link"
 echo "hardlinked" >"$ho" 2>/dev/null

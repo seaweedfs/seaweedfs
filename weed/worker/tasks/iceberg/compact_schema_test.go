@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -640,5 +641,40 @@ func TestMergeParquetFilesV3ReaddedColumn(t *testing.T) {
 		map[string]int64{"narrow.parquet": 1, "re-added.parquet": 1}, nil, nil, true)
 	if err == nil || !strings.Contains(err.Error(), "cannot merge files with different schemas") {
 		t.Fatalf("merge: %v, want schema mismatch", err)
+	}
+}
+
+type listBeforeKeySchemaRow struct { // nums list<long> id=4 (element id=5), then id REQUIRED id=1
+	Nums []int64 `parquet:"nums,id(4),optional,list" parquet-element:",id(5)"`
+	ID   int64   `parquet:"id,id(1)"`
+}
+
+// A row of a file with a list holds one value per element, so the values after
+// the list are not at their column's index. An equality delete on such a column
+// must still remove the rows it names, and no row that has its value in the list.
+func TestMergeParquetFilesEqualityDeleteAfterList(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 4, Name: "nums", Type: &iceberg.ListType{ElementID: 5, Element: iceberg.PrimitiveTypes.Int64}},
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	for name, lineage := range map[string]bool{"v2": false, "v3": true} {
+		t.Run(name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			putDataFileRows(t, fs, "a.parquet", []listBeforeKeySchemaRow{{[]int64{1, 2}, 5}, {[]int64{1, 5}, 9}})
+			putDataFileRows(t, fs, "b.parquet", []listBeforeKeySchemaRow{{nil, 5}, {[]int64{7}, 6}})
+			key := buildEqualityKey(parquet.Row{parquet.ValueOf(int64(5))}, []int{0}, []iceberg.Type{iceberg.PrimitiveTypes.Int64})
+			merged, _, err := mergeNamedFiles(t, client, []string{"a.parquet", "b.parquet"},
+				map[string]int64{"a.parquet": 2, "b.parquet": 2},
+				[]equalityDeleteGroup{{FieldIDs: []int{1}, Keys: map[string]int64{key: 2}, Scope: deleteScope{global: true}}}, schema, lineage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := parquet.Read[listBeforeKeySchemaRow](bytes.NewReader(merged), int64(len(merged)))
+			if err != nil {
+				t.Fatalf("read merged: %v", err)
+			}
+			if want := []listBeforeKeySchemaRow{{[]int64{1, 5}, 9}, {[]int64{7}, 6}}; !reflect.DeepEqual(got, want) {
+				t.Errorf("merged rows = %v, want %v", got, want)
+			}
+		})
 	}
 }

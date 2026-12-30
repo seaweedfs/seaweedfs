@@ -116,13 +116,13 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 	}
 	for name, tables := range map[string][]table{
 		"a table from before the mount":             {{content, 90, true}, {content, 99, true}, {withBucket, 99, true}},
-		"a table from after an unmount":             {{content, 101, false}},
+		"a table written after the start":           {{content, 101, true}, {content, 200, false}},
 		"a table of an earlier mount of the bucket": {{earlier, 40, true}, {content, 50, true}, {withBucket, 99, true}},
 		// The time of a mount is a little ahead, so the next change can seem older.
 		"unmounted right after the mount": {{withBucket, 98, true}, {content, 99, false}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			option := &RemoteGatewayOptions{bucketsDir: "/buckets", mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
+			option := &RemoteGatewayOptions{bucketsDir: "/buckets", startedAtNs: 200, mappings: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{bucket: mount}}}
 			process, err := option.makeBucketedEventProcessor(nil)
 			require.NoError(t, err)
 			old := content

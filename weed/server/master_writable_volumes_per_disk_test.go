@@ -101,6 +101,7 @@ func TestResetLeaderLayoutGaugesClearsFollowerValues(t *testing.T) {
 	stats.MasterVolumeLayoutWritable.WithLabelValues(collection, "hdd", "000", "").Set(1)
 	stats.MasterVolumeLayoutCrowded.WithLabelValues(collection, "hdd", "000", "").Set(1)
 	stats.MasterUnderReplicatedVolumes.WithLabelValues(collection, "hdd", "000", "").Set(1)
+	updateEcVolumeGauge(nil, map[string]topology.EcVolumeHealth{collection: {Healthy: 1}})
 
 	resetLeaderLayoutGauges(series)
 
@@ -109,6 +110,7 @@ func TestResetLeaderLayoutGaugesClearsFollowerValues(t *testing.T) {
 		"volume_layout_crowded":     stats.MasterVolumeLayoutCrowded,
 		"under_replicated_volumes":  stats.MasterUnderReplicatedVolumes,
 		"writable_volumes_per_disk": stats.MasterWritableVolumesPerDisk,
+		"ec_volumes":                stats.MasterEcVolumes,
 	} {
 		if n := testutil.CollectAndCount(gauge); n != 0 {
 			t.Errorf("%s still exports %d series after the reset", name, n)
@@ -117,4 +119,32 @@ func TestResetLeaderLayoutGaugesClearsFollowerValues(t *testing.T) {
 	if len(series) != 0 {
 		t.Errorf("series still tracks %d layouts", len(series))
 	}
+}
+
+func TestEcVolumeGaugeFollowsCollections(t *testing.T) {
+	stats.MasterEcVolumes.Reset()
+	t.Cleanup(stats.MasterEcVolumes.Reset)
+	assertStates := func(collection string, healthy, degraded, insufficient float64) {
+		t.Helper()
+		for state, want := range map[string]float64{"healthy": healthy, "degraded": degraded, "insufficient": insufficient} {
+			if got := testutil.ToFloat64(stats.MasterEcVolumes.WithLabelValues(collection, state)); got != want {
+				t.Errorf("ec_volumes{collection=%q,state=%q} = %v, want %v", collection, state, got, want)
+			}
+		}
+	}
+
+	first := map[string]topology.EcVolumeHealth{"a": {Healthy: 1, Degraded: 2, Insufficient: 3}, "b": {Healthy: 4}}
+	updateEcVolumeGauge(nil, first)
+	if n := testutil.CollectAndCount(stats.MasterEcVolumes); n != 6 {
+		t.Errorf("two collections export %d series, want 6", n)
+	}
+	assertStates("a", 1, 2, 3)
+	assertStates("b", 4, 0, 0)
+
+	// a is repaired, the last EC volume of b is gone
+	updateEcVolumeGauge(first, map[string]topology.EcVolumeHealth{"a": {Healthy: 6}})
+	if n := testutil.CollectAndCount(stats.MasterEcVolumes); n != 3 {
+		t.Errorf("one collection exports %d series, want 3", n)
+	}
+	assertStates("a", 6, 0, 0)
 }

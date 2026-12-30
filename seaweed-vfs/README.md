@@ -16,7 +16,9 @@ Two mounts for SeaweedFS written in Rust, on one client library:
   resolution of chunks into byte ranges. Only the filer's address is needed; it
   also assigns and looks up volumes.
 - **`crates/sw-kd`**: the kernel module's daemon. Each request carries the path
-  of its target, so the daemon can be restarted under a live mount.
+  of its target, so the daemon can be restarted under a live mount. It saves
+  unsynced writes when it is stopped; if it crashes, `fsync()` and `close()` of
+  the files that lost some fail.
 - **`crates/sw-fuse`**: the FUSE mount.
 - **`kernel/`**: the module, and the protocol of its device in `swvfs_proto.h`.
   It is developed in
