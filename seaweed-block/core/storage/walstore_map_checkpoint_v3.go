@@ -62,8 +62,10 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 	return s.prepareMapCheckpointV3(cp, false)
 }
 
-// mapFormatV1MaxBytes is the largest volume whose map is checkpointed in its
-// first format: each such checkpoint writes the whole root.
+// mapFormatV1MaxBytes is the largest volume with a chunk layer whose map is
+// checkpointed in its first format: each such checkpoint writes the whole
+// root. A store without a chunk layer never leaves that format and is
+// checkpointed in it at every size.
 const mapFormatV1MaxBytes = 256 << 30
 
 // prepareMapCheckpointV3 prepares the map's checkpoint at cp; seed says that
@@ -99,8 +101,10 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	// initial all-Unknown creation root remains valid, and so does the one that
 	// a seed writes of the same empty map (proven on the entries captured below,
 	// under the same locks); every other large-store map publication requires
-	// the modeled first-attach coverage upgrade.
-	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && !(seed && s.provenEmptyLocked(&v.pub.cur)) {
+	// the modeled first-attach coverage upgrade. The store of a volume with a
+	// chunk layer has a layout identity from its creation on. One without has
+	// no attach to wait for: refused here, its log would never drain.
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && v.pub.cur.LayoutSet && !(seed && s.provenEmptyLocked(&v.pub.cur)) {
 		v.pub.descMu.Unlock()
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)

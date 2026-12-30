@@ -451,6 +451,9 @@ func TestMapCheckpointPhasesKeepFailedSyncAndStopError(t *testing.T) {
 
 func TestOwnedMapCheckpointRefusesAnOversizedLegacyMap(t *testing.T) {
 	s, _ := newMappedCheckpointStoreV3(t)
+	if err := s.SetLayoutIdentity("copy-1", false); err != nil {
+		t.Fatal(err)
+	}
 	// Admission depends on the already-open store's geometry, before any map I/O.
 	s.sb.VolumeSize = 257 << 30
 	if p, err := s.prepareOwnedMapCheckpointV3(0); !errors.Is(err, ErrChunkCoverageUnavailable) {
