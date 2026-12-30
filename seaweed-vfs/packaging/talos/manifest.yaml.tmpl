@@ -1,0 +1,14 @@
+version: v1alpha1
+metadata:
+  name: seaweedvfs
+  version: "{{ .VERSION }}"
+  author: SeaweedFS
+  description: |
+    [{{ .TIER }}] This system extension provides the SeaweedFS kernel VFS module
+    (seaweedvfs.ko) built against a specific Talos version. Load it with
+    `machine.kernel.modules: [{name: seaweedvfs}]` and run the sw-kd daemon
+    (DaemonSet) to mount SeaweedFS through the kernel VFS.
+  compatibility:
+    talos:
+      # Bump/verify against the Talos release whose kernel this is built for.
+      version: ">= v1.7.0"

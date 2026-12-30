@@ -1,0 +1,35 @@
+# Example pod consuming the node mount provided by the DaemonSet.
+# It hostPath-mounts the same path with HostToContainer propagation so it sees
+# the SeaweedFS filesystem (and any remount the node agent does).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: seaweed-consumer
+spec:
+  # Wait for the node agent to have mounted the filesystem before starting.
+  initContainers:
+    - name: wait-for-mount
+      image: busybox:1.36
+      command:
+        - sh
+        - -c
+        - 'until mountpoint -q /data; do echo "waiting for SeaweedFS mount..."; sleep 2; done'
+      volumeMounts:
+        - name: seaweed
+          mountPath: /data
+          mountPropagation: HostToContainer
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sh", "-c", "ls -la /data && echo hello-from-pod > /data/pod.txt && sleep 3600"]
+      volumeMounts:
+        - name: seaweed
+          mountPath: /data
+          mountPropagation: HostToContainer
+  volumes:
+    - name: seaweed
+      hostPath:
+        path: /var/lib/seaweedfs-vfs/mnt    # must match the DaemonSet's MNT
+        # DirectoryOrCreate so the consumer can be scheduled before the node
+        # agent has created the path (the initContainer then waits for the mount).
+        type: DirectoryOrCreate
