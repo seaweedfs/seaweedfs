@@ -121,9 +121,10 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 	if mime != "" {
 		put.Header.Set("Content-Type", mime)
 	}
-	// The checksum algorithm is that of the source, unless the copy names one.
+	// The checksum algorithm is that of the source, unless the copy names one
+	// or fips140=only refuses it.
 	if algorithm, _, code := detectRequestedChecksumAlgorithm(put); code == s3err.ErrNone && algorithm == ChecksumAlgorithmNone {
-		if name := checksumAlgorithmNameFromHeaderName(string(source.Extended[s3_constants.ExtChecksumAlgorithm])); name != "" {
+		if name := checksumAlgorithmNameFromHeaderName(string(source.Extended[s3_constants.ExtChecksumAlgorithm])); name != "" && !(name == "SHA1" && fips140Enforced()) {
 			put.Header.Set(s3_constants.AmzChecksumAlgorithm, name)
 		}
 	}

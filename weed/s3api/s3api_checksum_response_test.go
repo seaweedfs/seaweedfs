@@ -76,3 +76,26 @@ func TestChecksumOfPutsAndCopies(t *testing.T) {
 		require.Equal(t, s3_constants.ChecksumTypeComposite, result.ChecksumType)
 	}
 }
+
+// fips140=only refuses SHA-1, so a copy to a "dir/" key does not take it from
+// its source.
+func TestDirectoryMarkerCopyOfSHA1SourceUnderFIPS(t *testing.T) {
+	s3a, _, _ := routedNotificationServer(t, "")
+	put := objectRequest(http.MethodPut, "dir/", "", "data")
+	put.Header.Set(s3_constants.AmzSdkChecksumAlgorithm, "SHA1")
+	w := httptest.NewRecorder()
+	s3a.PutObjectHandler(w, put)
+	require.Equal(t, http.StatusOK, w.Code, w.Body)
+	require.NotEmpty(t, w.Header().Get(s3_constants.AmzChecksumSHA1))
+
+	setFIPS140Enforced(t, true)
+	r := objectRequest(http.MethodPut, "copy/", "", "")
+	r.Header.Set("X-Amz-Copy-Source", "/b/dir/")
+	w = httptest.NewRecorder()
+	s3a.CopyObjectHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body)
+	var result CopyObjectResult
+	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
+	require.Empty(t, result.ChecksumSHA1)
+	require.NotEmpty(t, result.ChecksumCRC64NVME)
+}
