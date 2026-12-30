@@ -362,6 +362,10 @@ signed is accepted. It has no counterpart of `verify_server_host` or `allowed_se
 at start (a changed CA takes a restart); the certificate and key are read at each new connection. The volume servers
 stay on plain HTTP; sw-block does not support HTTPS volume servers (`[https.volume]`).
 
+`sw-block host` has no such files in its set-up, and it refuses them as arguments of a call. With a filer whose gRPC
+has TLS on it answers a volume's first start with `store_unavailable`. Start the named volumes of such a store by hand,
+on a server without `sw-block host`.
+
 ### SeaweedFS signing keys
 
 sw-block signs its chunk uploads when SeaweedFS has a write signing key (`jwt.signing.key`, the `key` of
@@ -2676,6 +2680,16 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    sudo /usr/local/bin/sw-block volume stop v1
    ```
 
+   Where `sw-block host` runs, stop its volumes through it: `GET /list` names them, and each `POST /stop` must answer
+   `stopped`. Where `covered` is not `yes`, the last writes may be on this server alone, and step 3 deletes nothing of
+   the data disks (`/srv/d1`), so keep those until you know. Then end the program. The volumes are units of their own,
+   and ending the program first would leave them running:
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/stop -d '{"volume":"ID","seen":N}'
+   sudo systemctl disable --now sw-block-host
+   ```
+
    For iSCSI guests, also remove the node record that discovery saved for each target this manual logged in to,
    including volumes deleted in section 6 (their logout in section 6 kept the record, and it logs in again at boot).
    Name each target and its portal, so no other target's record is touched:
@@ -2690,7 +2704,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
    ```sh
    sudo systemctl disable --now sw-blockmaster
-   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+   units=$(systemctl list-units 'sw-block*.service' --state=active,activating,deactivating --no-legend) &&
      { test -z "$units" && echo "nothing runs" || echo "still running: $units"; }
    ```
 
@@ -2715,7 +2729,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    allows blockmaster's state mount itself so it can empty and unmount that filesystem first.
 
    ```sh
-   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+   units=$(systemctl list-units 'sw-block*.service' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
      printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block) &&
@@ -2728,7 +2742,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    Then remove everything else:
 
    ```sh
-   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+   units=$(systemctl list-units 'sw-block*.service' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
      printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /run/sw-block \
@@ -2738,6 +2752,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
      sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
+       /etc/systemd/system/sw-block-host.service \
        /etc/tmpfiles.d/sw-block.conf /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block &&
      sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d /run/sw-block/locks &&
      sudo systemctl daemon-reload && sudo userdel sw-block
