@@ -89,7 +89,7 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 
 		r.setLaneLoopState(ls, "", "sleeping")
 		idleSleep := LaneIdleSleep(ls.lane)
-		// Without a worker nothing that is due can start. One that connects wakes the lane.
+		// Without a worker nothing that is due can start. One that connects or is heard from again wakes the lane.
 		if nextRun := r.earliestLaneDetectionAt(ls.lane, ls.runningJobTypes()); !nextRun.IsZero() && len(r.detectableLaneJobTypes(ls.lane)) > 0 {
 			if until := time.Until(nextRun); until <= 0 {
 				idleSleep = 0

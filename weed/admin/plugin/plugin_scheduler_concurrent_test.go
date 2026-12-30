@@ -140,17 +140,48 @@ func TestRunningJobTypeStartsAgainOnlyAfterItEnds(t *testing.T) {
 	awaitSignal(t, "second long job", worker.started)
 }
 
-// Without a worker the lane rests, also when a detection is due, and it keeps its
-// detection times for the worker that connects next.
+// Without a worker the lane rests, also when a detection is due. The detection starts as
+// soon as a worker connects, or a silent one is heard from again.
 func TestLaneWithoutAWorkerRests(t *testing.T) {
-	p, worker := newConcurrentLanePlugin(t)
+	t.Run("until one connects", func(t *testing.T) {
+		p, worker := newConcurrentLanePlugin(t)
+		requireLaneRestsWithout(t, p, worker, func() { p.registry.Remove("worker-a") })
+
+		session := &streamSession{workerID: "worker-a", outgoing: make(chan *plugin_pb.AdminToWorkerMessage, 16), done: make(chan struct{})}
+		go worker.serve(p, session)
+		p.registerSession(session, &plugin_pb.WorkerHello{WorkerId: "worker-a", Capabilities: []*plugin_pb.JobTypeCapability{
+			{JobType: shortJobType, CanDetect: true, MaxDetectionConcurrency: 1},
+		}})
+		awaitSignal(t, "detection of the due job type once a worker is there", worker.detections[shortJobType])
+	})
+	t.Run("until a silent one is heard from", func(t *testing.T) {
+		p, worker := newConcurrentLanePlugin(t)
+		requireLaneRestsWithout(t, p, worker, func() {
+			p.registry.mu.Lock()
+			p.registry.sessions["worker-a"].LastSeenAt = time.Now().Add(-time.Hour)
+			p.registry.mu.Unlock()
+		})
+
+		session, ok := p.getSession("worker-a")
+		require.True(t, ok)
+		p.handleWorkerMessage(session, &plugin_pb.WorkerToAdminMessage{Body: &plugin_pb.WorkerToAdminMessage_Heartbeat{
+			Heartbeat: &plugin_pb.WorkerHeartbeat{WorkerId: "worker-a"},
+		}})
+		awaitSignal(t, "detection of the due job type once the worker is heard from", worker.detections[shortJobType])
+	})
+}
+
+// requireLaneRestsWithout takes the only worker away and leaves the lane asleep, with a
+// detection of the short job type due.
+func requireLaneRestsWithout(t *testing.T, p *Plugin, worker *concurrentLaneWorker, takeAway func()) {
+	t.Helper()
 	awaitSignal(t, "long job", worker.started)
 	awaitSignal(t, "first detection of the short job type", worker.detections[shortJobType])
 	worker.finish <- struct{}{}
 	ls := p.lanes[LaneIceberg]
 	require.Eventually(t, func() bool { return len(ls.runningJobTypes()) == 0 }, 5*time.Second, time.Millisecond)
 
-	p.registry.Remove("worker-a")
+	takeAway()
 	due := time.Now().UTC().Add(-time.Second)
 	setNextDetection(p, shortJobType, due)
 	time.Sleep(50 * time.Millisecond)
@@ -158,10 +189,4 @@ func TestLaneWithoutAWorkerRests(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, before, p.snapshotLaneLoopState(ls).lastIterationCompleted, "the lane does not rest without a worker")
 	require.Equal(t, due, p.earliestLaneDetectionAt(LaneIceberg, nil))
-
-	p.registry.UpsertFromHello(&plugin_pb.WorkerHello{WorkerId: "worker-a", Capabilities: []*plugin_pb.JobTypeCapability{
-		{JobType: shortJobType, CanDetect: true, MaxDetectionConcurrency: 1},
-	}})
-	p.wakeScheduler()
-	awaitSignal(t, "detection of the due job type once a worker is there", worker.detections[shortJobType])
 }
