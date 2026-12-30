@@ -24,6 +24,7 @@ func TestCompactFullBins(t *testing.T) {
 		{"small appends", equal(100, 5), 100, 100},
 		{"16 MB", equal(100, 16), 96, 0},
 		{"64 MB", equal(100, 64), 100, 0},
+		{"50 to 62 MB, no two the same", []int64{50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61}, 12, 0},
 		{"100 MB: two do not fit", equal(10, 100), 0, 0},
 		{"not full yet", equal(5, 16), 0, 0},
 		{"a merged file and a small one", []int64{117, 10}, 0, 0},

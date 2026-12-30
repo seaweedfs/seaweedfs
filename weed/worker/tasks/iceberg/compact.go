@@ -42,13 +42,14 @@ type compactionBin struct {
 }
 
 // full reports whether a bin is as good as full: one more file like its own would not fit targetSize, and no file of it
-// is most of it, so merging it copies no large file for the sake of a few small ones.
+// is more than 3/5 of it, so merging it copies no large file for the sake of a few small ones. A full bin is more than
+// 2/3 of targetSize: the file it makes, unless much smaller than what it read, is not merged again by this rule.
 func (b compactionBin) full(targetSize int64) bool {
 	n, largest := int64(len(b.Entries)), int64(0)
 	for _, entry := range b.Entries {
 		largest = max(largest, entry.DataFile().FileSizeBytes())
 	}
-	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/2 >= largest
+	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/5*3 >= largest
 }
 
 // compactDataFiles reads manifests to find small Parquet data files, groups
