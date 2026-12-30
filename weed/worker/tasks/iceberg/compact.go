@@ -362,6 +362,7 @@ func (h *Handler) compactDataFiles(
 		var recordCount int64
 		fellBack := false
 		rowGroupRows := rowsPerRowGroupFor(bin, config, rewritePlan)
+		identity := identitySources(specsByID[int(bin.SpecID)])
 		// Only the equality deletes of the bin's partition (or unpartitioned
 		// ones) apply to it. When that cannot be told, the bin is left as it
 		// is rather than merged without deletes that may apply.
@@ -374,17 +375,17 @@ func (h *Handler) compactDataFiles(
 			goto binDone
 		}
 		if rewritePlan.sorts() {
-			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage)
+			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage, identity...)
 			// a bin the spatial order cannot be laid over (a projected column
 			// whose files carry no bounds, a geometry column the merge cannot
 			// find) is bin-packed, in bin-pack row groups
 			if errors.Is(err, errSpatialOrderUnavailable) {
 				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
 				fellBack = true
-				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage)
+				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage, identity...)
 			}
 		} else {
-			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage)
+			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage, identity...)
 		}
 		if err != nil {
 			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
@@ -1393,22 +1394,31 @@ func mergeParquetFiles(
 	icebergSchema *iceberg.Schema,
 	rowGroupRows int64,
 	lineage bool,
+	identity ...int, // identitySources of the files' spec
 ) ([]byte, int64, error) {
 	// On a v1/v2 table the writer's schema is chosen before any row is
 	// written: the union of the bin's file schemas by field id, so a bin of
 	// progressively wider files merges in one pass instead of restarting
 	// (and rewriting every earlier file) on each wider one. The v3 merge
 	// keeps the first file's columns plus the lineage columns.
+	//
+	// Files neither rule takes, because the table's columns were renamed,
+	// moved, dropped or (v3) added, are matched by field id (evolvedLayoutFor).
 	var target *parquet.Schema
+	var evolved *lineageLayout
+	var err error
 	if !lineage {
-		var err error
-		if target, err = binWriterSchema(ctx, filerClient, bucketName, dataPath, entries); err != nil {
-			return nil, 0, err
-		}
+		target, err = binWriterSchema(ctx, filerClient, bucketName, dataPath, entries, identity)
+	}
+	if lineage || errors.Is(err, errDifferentSchemas) {
+		evolved, err = evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
+	}
+	if err != nil {
+		return nil, 0, err
 	}
 	for attempt := 0; ; attempt++ {
 		out, rows, err := mergeParquetFilesInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
-			eqDeleteGroups, icebergSchema, rowGroupRows, lineage, target)
+			eqDeleteGroups, icebergSchema, rowGroupRows, lineage, target, evolved)
 		var wider *widerSchemaError
 		if errors.As(err, &wider) && attempt < len(entries) {
 			target = wider.schema
@@ -1429,6 +1439,7 @@ func binWriterSchema(
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, dataPath string,
 	entries []iceberg.ManifestEntry,
+	identity []int,
 ) (*parquet.Schema, error) {
 	var union schemaUnion
 	var first *parquet.Schema
@@ -1451,7 +1462,14 @@ func binWriterSchema(
 			unionable = union.fold(schema, source) == nil
 		}
 		if !unionable && !allEqual {
-			return nil, fmt.Errorf("schema mismatch in %s: cannot merge files with different schemas", source)
+			return nil, fmt.Errorf("schema mismatch in %s: %w", source, errDifferentSchemas)
+		}
+	}
+	if unionable {
+		for _, e := range union.fields {
+			if !e.presentInAll && slices.Contains(identity, e.field.ID()) {
+				return nil, fmt.Errorf("schema mismatch: %w: a file lacks the column %q, whose value is in its partition", errDifferentSchemas, e.field.Name())
+			}
 		}
 	}
 	if !unionable || first == nil {
@@ -1474,6 +1492,7 @@ func mergeParquetFilesInto(
 	rowGroupRows int64,
 	lineage bool,
 	target *parquet.Schema,
+	evolved *lineageLayout,
 ) ([]byte, int64, error) {
 	if len(entries) == 0 {
 		return nil, 0, fmt.Errorf("no entries to merge")
@@ -1504,7 +1523,9 @@ func mergeParquetFilesInto(
 	// columns (row_lineage.go).
 	outputSchema := parquetSchema
 	var layout *lineageLayout
-	if lineage {
+	if evolved != nil {
+		layout, outputSchema = evolved, evolved.schema
+	} else if lineage {
 		if layout, err = newLineageLayout(parquetSchema); err != nil {
 			firstReader.Close()
 			return nil, 0, fmt.Errorf("schema of %s: %w", entries[0].DataFile().FilePath(), err)
@@ -1519,7 +1540,7 @@ func mergeParquetFilesInto(
 	// columns resolved on its own schema.
 	joins := func(reader *parquet.Reader, entry iceberg.ManifestEntry) (parquet.Conversion, []resolvedEqDeleteGroup, error) {
 		if layout != nil {
-			return nil, resolvedEqGroups, nil // a v3 merge matches files with their lineage columns set aside
+			return nil, resolvedEqGroups, nil // the layout matches files itself (prepareLineageInput)
 		}
 		source := entry.DataFile().FilePath()
 		conv, err := evolvedFileConversion(outputSchema, reader.Schema(), source)
@@ -1741,6 +1762,7 @@ func mergeParquetFilesSorted(
 	rewritePlan *compactionRewritePlan,
 	rowGroupRows int64,
 	lineage bool,
+	identity ...int, // identitySources of the files' spec
 ) ([]byte, int64, error) {
 	if len(entries) == 0 {
 		return nil, 0, fmt.Errorf("no entries to merge")
@@ -1773,8 +1795,14 @@ func mergeParquetFilesSorted(
 	}
 
 	outputSchema := parquetSchema
-	var layout *lineageLayout
-	if lineage {
+	layout, err := evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
+	if err != nil {
+		firstReader.Close()
+		return nil, 0, err
+	}
+	if layout != nil {
+		outputSchema = layout.schema
+	} else if lineage {
 		if layout, err = newLineageLayout(parquetSchema); err != nil {
 			firstReader.Close()
 			return nil, 0, fmt.Errorf("schema of %s: %w", entries[0].DataFile().FilePath(), err)
