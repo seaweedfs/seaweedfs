@@ -234,6 +234,7 @@ struct swvfs_inode {
 	bool unsaved;
 	bool told;
 	u64 save_count;
+	bool fetched; /* the times are from the daemon, and not of a write here */
 };
 static struct kmem_cache *swvfs_inode_cachep;
 
@@ -1297,6 +1298,7 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
 		inode->i_rdev = new_decode_dev(a->rdev);
 	}
 	i_size_write(inode, a->size);
+	SWVFS_I(inode)->fetched = true;
 	SWVFS_INODE_SET_MTIME(inode, a->mtime_sec, a->mtime_nsec);
 	inode_set_ctime(inode, a->ctime_sec, a->ctime_nsec);
 	SWVFS_INODE_SET_ATIME(inode, a->atime_sec, a->atime_nsec);
@@ -2706,6 +2708,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 				i_size_write(inode, start + written);
 			SWVFS_INODE_SET_MTIME_TS(inode,
 						 inode_set_ctime_current(inode));
+			SWVFS_I(inode)->fetched = false;
 			iocb->ki_pos = start + written;
 		}
 		/* Invalidate the whole attempted range, not just the reported
@@ -2722,15 +2725,32 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return written > 0 ? generic_write_sync(iocb, written) : err;
 }
 
+/* Whether the daemon has unsaved changes of the inode, from any mount. */
+static bool swvfs_is_unsaved(u64 ino)
+{
+	struct swvfs_inode *si;
+	bool unsaved = false;
+
+	mutex_lock(&swvfs_lock);
+	hash_for_each_possible(swvfs_writers, si, writers_node, ino)
+		unsaved |= si->vfs_inode.i_ino == ino && si->unsaved;
+	mutex_unlock(&swvfs_lock);
+	return unsaved;
+}
+
 /* Send a FLUSH or RELEASE. If there was something to save, that set the times of
  * the file, or a failure took back what was written. */
 static int swvfs_send_save(struct swvfs_request *r)
 {
-	bool unsaved = READ_ONCE(r->si->unsaved);
+	struct inode *inode = &r->si->vfs_inode;
+	bool unsaved = swvfs_is_unsaved(inode->i_ino);
 	int err = swvfs_send(r);
 
-	if (unsaved)
-		swvfs_tell_other_mounts(&r->si->vfs_inode);
+	if (unsaved) {
+		if (r->si->fetched)
+			swvfs_outdate_attr(inode);
+		swvfs_tell_other_mounts(inode);
+	}
 	return err;
 }
 
@@ -3270,6 +3290,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	si->unsaved = false;
 	si->told = false;
 	si->save_count = 0;
+	si->fetched = false;
 	return &si->vfs_inode;
 }
 
