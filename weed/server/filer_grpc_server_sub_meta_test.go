@@ -490,6 +490,16 @@ func TestMaybeSendIdleHeartbeat(t *testing.T) {
 		}
 	})
 
+	t.Run("sent before the clock was set back", func(t *testing.T) {
+		lb.LastTsNs.Store(recentEvent)
+		s := &collectingStream{}
+		req := &filer_pb.SubscribeMetadataRequest{ClientSupportsIdleHeartbeat: true}
+		got := fs.maybeSendIdleHeartbeat(req, s, lb, 0, recentEvent, time.Now().Add(time.Hour).UnixNano())
+		if len(s.messages) != 1 || got != s.messages[0].TsNs {
+			t.Fatalf("expected one heartbeat, got lastHeartbeat=%d msgs=%d", got, len(s.messages))
+		}
+	})
+
 	t.Run("send error keeps prior heartbeat time", func(t *testing.T) {
 		lb.LastTsNs.Store(recentEvent)
 		s := &collectingStream{err: fmt.Errorf("broken stream")}

@@ -150,6 +150,46 @@ func newTestFilerRoleStore(t *testing.T) (*FilerRoleStore, *roleStoreTestFiler) 
 	return store, filer
 }
 
+func TestFilerRoleLookupStaysInTheRoleDirectory(t *testing.T) {
+	ctx := context.Background()
+	store, filer := newTestFilerRoleStore(t)
+	require.NoError(t, store.UpdateRole(ctx, "", "app", createRole("AROA1")))
+	names := []string{"../../../buckets/b/x", "app/../../../../buckets/b/x", "x/../app", "/app", "team/app"}
+	for _, name := range names {
+		filer.entries[name+".json"] = &filer_pb.Entry{Name: "x.json", Content: []byte(`{"roleName":"x"}`)}
+	}
+
+	for _, name := range names {
+		_, err := store.GetRole(ctx, "", name)
+		assert.ErrorIs(t, err, ErrRoleNotFound, name)
+	}
+	_, err := store.GetRole(ctx, "", "app")
+	require.NoError(t, err)
+
+	overlay := &staticRoleOverlay{static: map[string]*RoleDefinition{"team/app": {RoleName: "team/app"}}, inner: store}
+	role, err := overlay.GetRole(ctx, "", "team/app")
+	require.NoError(t, err, "a config-file role may have a path in its name")
+	assert.Equal(t, "team/app", role.RoleName)
+}
+
+func TestFilerRoleWritesStayInTheRoleDirectory(t *testing.T) {
+	ctx := context.Background()
+	store, filer := newTestFilerRoleStore(t)
+	remove := func(*RoleDefinition) (*RoleDefinition, error) { return nil, nil }
+
+	for _, name := range []string{"../../../buckets/b/x", "team/app"} {
+		assert.Error(t, store.StoreRole(ctx, "", name, &RoleDefinition{RoleName: name}), name)
+		assert.Error(t, store.UpdateRole(ctx, "", name, createRole("AROA1")), name)
+		assert.Empty(t, filer.entries, name)
+
+		filer.entries[name+".json"] = &filer_pb.Entry{Name: "x.json", Content: []byte(`{"roleName":"x"}`)}
+		assert.ErrorIs(t, store.UpdateRole(ctx, "", name, remove), ErrRoleNotFound, name)
+		assert.NoError(t, store.DeleteRole(ctx, "", name), name)
+		assert.Contains(t, filer.entries, name+".json", "the entry is not a role")
+		delete(filer.entries, name+".json")
+	}
+}
+
 func attachPolicy(policyName string) RoleUpdate {
 	return func(current *RoleDefinition) (*RoleDefinition, error) {
 		if current == nil {

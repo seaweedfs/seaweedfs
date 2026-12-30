@@ -65,7 +65,7 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 func (fs *FilerServer) committedThroughTsNs() int64 {
 	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)))
+		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), fs.filer.Now().UnixNano(), metadataGapSettledHorizon)))
 	}
 	return tsNs
 }
@@ -142,7 +142,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 		listCtx = filer.WithPrimaryRead(listCtx)
 	} else if !fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
 		// a listing off a replica, which may lag, gets no position
-		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
+		snapshotTsNs = fs.listSnapshotTsNs(fs.filer.Now().UnixNano())
 	}
 	sentSnapshot := false
 	var listErr error

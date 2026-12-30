@@ -255,6 +255,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 ```mermaid
 stateDiagram-v2
   [*] --> Unknown
+  [*] --> Degraded: named late in the installed generation, and the store has an entry
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
   Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s
@@ -272,10 +273,10 @@ stateDiagram-v2
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
   Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
   CatchingUp --> NeedsRebuild: WAL recycled
-  NeedsRebuild --> [*]: terminal for this peer
+  NeedsRebuild --> CatchingUp: the probe loop reports it diverged, the engine starts a rebuild (dual-lane only)
 ```
 
-(Peer states and allowed transitions are in `core/replication/peer.go` `ReplicaState`, `replicaStateTransitionAllowed`. Every route to `Healthy` from a recovery verdict goes through `ReplicaPeer.HealIfInSync`: a barrier in this session whose (last data epoch, end) the primary's epoch table (`core/transport/epoch_table.go`, `SharedEnd`) finds in sync, and no degrade, new recovery session, divergence or rebuild refusal reached the peer after the heal began (`INV-REPL-HEAL-NOT-STALE-001`). A peer that only lacks the last entries of its epoch is sent them first: a guest writes on while a recovery session ends (`INV-REPL-HEAL-SENDS-LATER-ENTRIES-001`). Diverged history goes to `NeedsRebuild` and is never counted. `NeedsRebuild` is terminal in this state machine; the rebuild itself runs as a separate dual-lane session, and the Kubernetes line drives it through an opt-in operator path, see the [Kubernetes block design](kubernetes-block-design.md#4-replication-and-failover).)
+(Peer states and allowed transitions are in `core/replication/peer.go` `ReplicaState`, `replicaStateTransitionAllowed`. Every route to `Healthy` from a recovery verdict goes through `ReplicaPeer.HealIfInSync`: a barrier in this session whose (last data epoch, end) the primary's epoch table (`core/transport/epoch_table.go`, `SharedEnd`) finds in sync, and no degrade, new recovery session, divergence or rebuild refusal reached the peer after the heal began (`INV-REPL-HEAL-NOT-STALE-001`). A peer that only lacks the last entries of its epoch is sent them first: a guest writes on while a recovery session ends (`INV-REPL-HEAL-SENDS-LATER-ENTRIES-001`). Diverged history goes to `NeedsRebuild` and is never counted. Only the start of a recovery session leaves `NeedsRebuild`: the probe loop probes such a peer too and tells the engine that it is diverged, and the engine starts the rebuild (`INV-REPL-DIVERGED-IS-REBUILT-001`). That runs as a separate session, with `--recovery-mode=dual-lane` only: the default `legacy` executor refuses every rebuild, and the peer stays in `NeedsRebuild`. The Kubernetes line can also start one through an opt-in operator path, see the [Kubernetes block design](kubernetes-block-design.md#4-replication-and-failover).)
 
 **Epoch table** (`core/transport/epoch_table.go`): each volume's durable record of the first LSN of every epoch it holds data from; an entry's identity is (epoch, LSN). A recovery ships history whose epochs arrive only at its end, so the table is invalid from before its first byte until that end, under a random token held by the newest recovery.
 

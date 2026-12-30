@@ -48,8 +48,7 @@ type ReplicaTarget struct {
 //	CatchingUp → NeedsRebuild    (ErrWALRecycled OR retry budget exhausted)
 //	Degraded → CatchingUp        (probe after transient drop)
 //	Degraded → NeedsRebuild      (probe classifies as gap-too-large)
-//	NeedsRebuild → (terminal)    — a future Rebuilding state will
-//	                              re-enter the recovery loop.
+//	NeedsRebuild → CatchingUp    (its rebuild has started)
 //
 // Transitions are coordinator-driven, not in-shipper.
 type ReplicaState int
@@ -64,10 +63,9 @@ const (
 	// (transitions to Healthy) or escalates (transitions to
 	// NeedsRebuild).
 	ReplicaCatchingUp
-	// ReplicaNeedsRebuild — terminal in the current state machine.
-	// Reached on ErrWALRecycled (gap exceeds substrate retention) or
-	// retry-budget exhaustion. A future Rebuilding state will close
-	// the loop back to Healthy.
+	// ReplicaNeedsRebuild — the peer holds entries that the primary never
+	// had (markDiverged). Only the start of a recovery session leaves it:
+	// the probe loop reports it to the engine, which starts a rebuild.
 	ReplicaNeedsRebuild
 )
 
@@ -348,7 +346,8 @@ func (p *ReplicaPeer) SetProbeCooldownConfig(cfg PeerProbeCooldown) {
 // in-flight iff ALL of:
 //
 //   - peer is not closed (closed peers are torn-down lineage)
-//   - peer.state == ReplicaDegraded (only-on-degraded discipline)
+//   - peer.state is ReplicaDegraded or ReplicaNeedsRebuild: the two that
+//     only a recovery session ends
 //   - now >= probeNextEligible (per-peer cooldown elapsed)
 //   - !probeInFlight (single in-flight per peer)
 //
@@ -376,7 +375,7 @@ func (p *ReplicaPeer) ProbeIfDegraded(now time.Time) bool {
 	if p.closed {
 		return false
 	}
-	if p.state != ReplicaDegraded {
+	if p.state != ReplicaDegraded && p.state != ReplicaNeedsRebuild {
 		return false
 	}
 	if p.probeInFlight {
@@ -911,7 +910,7 @@ func (p *ReplicaPeer) fence(ctx context.Context, lineage transport.RecoveryLinea
 //	CatchingUp → Healthy        (catch-up done-ack)
 //	CatchingUp → NeedsRebuild   (ErrWALRecycled OR retry exhausted)
 //	Degraded   → NeedsRebuild   (probe → rebuild decision)
-//	NeedsRebuild → (no successor — terminal)
+//	NeedsRebuild → CatchingUp   (its rebuild has started)
 //
 // Called by: coordinator (catch-up flow, ErrWALRecycled escalation)
 // and engine SessionClose handler (close-with-success returns to
@@ -1067,17 +1066,15 @@ func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 }
 
 // replicaStateTransitionAllowed is the table-driven transition gate.
-// See SetState godoc for the rule list. NeedsRebuild is terminal in
-// the current machine; a future Rebuilding state will reopen the
-// recovery loop.
+// See SetState godoc for the rule list. Only the start of a recovery
+// session leaves NeedsRebuild: neither a heal nor a failure does.
 func replicaStateTransitionAllowed(prev, next ReplicaState) bool {
 	if prev == next {
 		return true // idempotent reset is harmless
 	}
 	if next == ReplicaHealthy {
-		// Anything but NeedsRebuild can resume Healthy. NeedsRebuild
-		// is terminal — a future Rebuilding path will reopen the
-		// route back to Healthy.
+		// Anything but NeedsRebuild can resume Healthy. That one goes
+		// through the session of its rebuild.
 		return prev != ReplicaNeedsRebuild
 	}
 	switch prev {
@@ -1088,7 +1085,7 @@ func replicaStateTransitionAllowed(prev, next ReplicaState) bool {
 	case ReplicaCatchingUp:
 		return next == ReplicaNeedsRebuild || next == ReplicaDegraded
 	case ReplicaNeedsRebuild:
-		return false // terminal
+		return next == ReplicaCatchingUp
 	}
 	return false
 }
@@ -1099,8 +1096,7 @@ func replicaStateTransitionAllowed(prev, next ReplicaState) bool {
 // Calling Invalidate on an already-Degraded peer is a no-op (beyond
 // the log line — still useful because the reason string may be new).
 // Calling it on a NeedsRebuild peer keeps NeedsRebuild: Invalidate obeys
-// replicaStateTransitionAllowed like SetState, and NeedsRebuild is
-// terminal.
+// replicaStateTransitionAllowed like SetState.
 //
 // Called by: ShipEntry on transport error; ReplicationVolume on
 // explicit peer-down from authority updates.
@@ -1128,19 +1124,19 @@ func (p *ReplicaPeer) invalidate(reason string, rebuildRefused bool) {
 	}
 	p.degrades++
 	if rebuildRefused {
-		// Never Healthy after this call: the state below is Degraded or the
-		// terminal NeedsRebuild, both under this lock.
+		// Never Healthy after this call: the state below is Degraded or
+		// NeedsRebuild, both under this lock.
 		p.rebuildRefused = reason
 	}
 	prev := p.state
 	// Invalidate goes through the same transition gate as SetState, so
-	// it can never move a peer out of a terminal state (NeedsRebuild).
+	// it can never move a peer out of NeedsRebuild.
 	// Every other state may move to Degraded, so their behaviour is
 	// unchanged. The log line is Invalidate's only other effect and is
 	// kept either way: the reason may be new.
 	if !replicaStateTransitionAllowed(prev, ReplicaDegraded) {
 		p.mu.Unlock()
-		log.Printf("replication: peer %s invalidated, state kept (prev=%s is terminal, reason=%s)",
+		log.Printf("replication: peer %s invalidated, state kept (prev=%s, reason=%s)",
 			p.target.ReplicaID, prev, reason)
 		return
 	}
