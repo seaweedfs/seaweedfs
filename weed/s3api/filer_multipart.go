@@ -2775,6 +2775,11 @@ var checksumTypeSupportByAlgo = map[ChecksumAlgorithm]checksumTypeSupport{
 	ChecksumAlgorithmCRC64NVMe: {fullObject: true},
 	ChecksumAlgorithmSHA1:      {composite: true}, // Technically, fullObject could be supported, but is not yet implemented
 	ChecksumAlgorithmSHA256:    {composite: true}, // Technically, fullObject could be supported, but is not yet implemented
+	ChecksumAlgorithmSHA512:    {composite: true},
+	ChecksumAlgorithmMD5:       {composite: true},
+	ChecksumAlgorithmXXHASH64:  {composite: true},
+	ChecksumAlgorithmXXHASH3:   {composite: true},
+	ChecksumAlgorithmXXHASH128: {composite: true},
 }
 
 func resolveMultipartChecksumType(algo ChecksumAlgorithm, requested string) (string, error) {

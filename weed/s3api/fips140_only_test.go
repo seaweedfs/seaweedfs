@@ -141,6 +141,27 @@ func TestFIPS140OnlySSEC(t *testing.T) {
 	})
 }
 
+func TestFIPS140OnlyMD5Checksum(t *testing.T) {
+	for _, enforced := range []bool{true, false} {
+		setFIPS140Enforced(t, enforced)
+		wantAlg, wantCode := ChecksumAlgorithmMD5, s3err.ErrNone
+		if enforced {
+			wantAlg, wantCode = ChecksumAlgorithmNone, s3err.ErrNotImplemented
+		}
+		for header, value := range map[string]string{
+			s3_constants.AmzChecksumMD5:          "1B2M2Y8AsgTpgAmY7PhCfg==",
+			s3_constants.AmzSdkChecksumAlgorithm: "MD5",
+			s3_constants.AmzTrailer:              "x-amz-checksum-md5",
+		} {
+			r, _ := http.NewRequest(http.MethodPut, "http://example.com/bucket/object", nil)
+			r.Header.Set(header, value)
+			if alg, _, code := detectRequestedChecksumAlgorithm(r); alg != wantAlg || code != wantCode {
+				t.Errorf("enforced %v, %s: got %v, %v, want %v, %v", enforced, header, alg, code, wantAlg, wantCode)
+			}
+		}
+	}
+}
+
 func TestFIPS140OnlySHA1Checksum(t *testing.T) {
 	sha1Requests := map[string]func(r *http.Request){
 		"value header":         func(r *http.Request) { r.Header.Set(s3_constants.AmzChecksumSHA1, "2jmj7l5rSw0yVb/vlWAYkK/YBwk=") },
