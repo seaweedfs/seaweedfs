@@ -137,13 +137,19 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 	if !fs.ringPeerSharesStore() || fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
 		return fs.lockLinkWrite(ctx, intention, hardLinkId)
 	}
-	linkIds, firstLinks := fs.linksAt(ctx, hardLinkId, paths)
+	linkIds, firstLinks, err := fs.linksAt(ctx, hardLinkId, paths)
+	if err != nil {
+		return ctx, func() {}, err
+	}
 	held, unlockFirst, err := fs.lockLinkWrite(ctx, intention, firstLinks...)
 	if err != nil {
 		return ctx, func() {}, err
 	}
 	if len(firstLinks) > 0 {
-		linkIds, _ = fs.linksAt(held, hardLinkId, paths)
+		if linkIds, _, err = fs.linksAt(held, hardLinkId, paths); err != nil {
+			unlockFirst()
+			return ctx, func() {}, err
+		}
 	}
 	held, unlockLinks, err := fs.lockLinkWrite(held, intention, append(linkIds, hardLinkId)...)
 	if err != nil {
@@ -156,11 +162,13 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 // linksAt returns the links of the files at paths, and the locks for those that
 // have none. hardLinkId is the link a write brings; a rename, from the first
 // path to the second, brings none.
-func (fs *FilerServer) linksAt(ctx context.Context, hardLinkId []byte, paths []util.FullPath) (linkIds, firstLinks [][]byte) {
+func (fs *FilerServer) linksAt(ctx context.Context, hardLinkId []byte, paths []util.FullPath) (linkIds, firstLinks [][]byte, err error) {
 	for i, p := range paths {
-		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
+		entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
 		switch {
-		case err != nil:
+		case errors.Is(findErr, filer_pb.ErrNotFound):
+		case findErr != nil:
+			return nil, nil, fmt.Errorf("look up %s: %w", p, findErr)
 		case len(entry.HardLinkId) > 0:
 			linkIds = append(linkIds, entry.HardLinkId)
 		case !entry.IsDirectory():
@@ -173,7 +181,7 @@ func (fs *FilerServer) linksAt(ctx context.Context, hardLinkId []byte, paths []u
 			firstLinks = append(firstLinks, filer.FirstLinksLock(p))
 		}
 	}
-	return linkIds, firstLinks
+	return linkIds, firstLinks, nil
 }
 
 // lockWrittenLink is lockLinksAt for the write of one name. Only a linked file

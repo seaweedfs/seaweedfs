@@ -205,3 +205,43 @@ func TestFirstLinksAndRenamesAtOnceThroughTwoFilers(t *testing.T) {
 		r.checkNamesKeepData(paths...)
 	}
 }
+
+// failingRead has the store fail the read of path after the first `after` ones.
+type failingRead struct {
+	path  util.FullPath
+	after int
+}
+
+type failingReadKey struct{}
+
+var errReadFailed = errors.New("the store did not answer")
+
+func (s *gatedStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if failing, ok := ctx.Value(failingReadKey{}).(*failingRead); ok && failing.path == p {
+		if failing.after--; failing.after < 0 {
+			return nil, errReadFailed
+		}
+	}
+	return s.racingStore.FindEntry(ctx, p)
+}
+
+// A file that cannot be read is not taken for none, which needs no lock.
+func TestLockLinksAtAFileThatCannotBeRead(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	r.newFile(r.dir, "f", 0x11)
+	f, z := util.NewFullPath(r.dir, "f"), util.NewFullPath(r.dir, "z")
+	for reads := range 2 {
+		ctx := context.WithValue(context.Background(), failingReadKey{}, &failingRead{path: f, after: reads})
+		if _, _, err := h.fsB.lockLinksAt(ctx, "test", nil, f, z); !errors.Is(err, errReadFailed) {
+			t.Errorf("read %d failed: %v", reads+1, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, unlock, err := h.fsB.lockLinksAt(ctx, "test", nil, f, z)
+	if err != nil {
+		t.Fatalf("the locks were kept: %v", err)
+	}
+	unlock()
+}
