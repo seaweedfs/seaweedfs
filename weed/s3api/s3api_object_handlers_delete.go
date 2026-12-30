@@ -329,7 +329,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// is deleted the same way: the raw delete below cannot handle a directory that still
 	// has children, and versioning has nothing to add to a key that is not an object.
 	deleteHandled := false
-	if versionId == "" && strings.HasSuffix(object, "/") {
+	if (versionId == "" || !versioningConfigured) && strings.HasSuffix(object, "/") {
 		deleteCode, deleteHandled = s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
 			return s3a.checkDeleteIfMatch(bucket, object, versionId, versioningState, r.Header.Get(s3_constants.IfMatch), s3err.ErrPreconditionFailed)
 		}, func() s3err.ErrorCode {
@@ -401,6 +401,14 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 					case marker != nil:
 						deleteResult.deleteMarker = true
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullMarker(owner, bucket, object, bypass, ifMatch)
+					case errors.Is(vErr, filer_pb.ErrNotFound):
+						// An entry at the key's path, if any, belongs to another key.
+						deleteCode, deleteHandled = s3err.ErrNone, true
+						if ifMatch != nil {
+							deleteCode = s3err.ErrPreconditionFailed
+						} else {
+							s3a.repointAfterNullVersionDelete(bucket, object)
+						}
 					default:
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
 						if deleteHandled && deleteCode == s3err.ErrNone {
@@ -433,16 +441,6 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			if err := s3a.enforceObjectLockProtections(r, bucket, object, "", governanceBypassAllowed); err != nil {
 				glog.V(2).Infof("DeleteObjectHandler: object lock check failed for %s/%s: %v", bucket, object, err)
 				return s3err.ErrAccessDenied
-			}
-
-			if strings.HasSuffix(object, "/") {
-				if err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-					return s3a.deleteUnversionedObjectWithClient(r.Context(), client, bucket, object, false)
-				}); err != nil {
-					glog.Errorf("DeleteObjectHandler: failed to delete %s/%s: %v", bucket, object, err)
-					return s3err.ErrInternalError
-				}
-				return s3err.ErrNone
 			}
 
 			// The entry at the key's path may be the marker of "<object>/", which

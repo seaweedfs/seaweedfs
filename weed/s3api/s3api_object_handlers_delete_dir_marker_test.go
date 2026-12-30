@@ -4,6 +4,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -342,5 +343,56 @@ func TestLockedDeleteCommitsUnderIfMatch(t *testing.T) {
 			require.Equal(t, []string{`"abc123"`}, etags)
 			require.Nil(t, filer.entries["/buckets/b/p"])
 		})
+	}
+}
+
+// Naming the null version of "p/" does not reach the object "p", nor the other
+// way round, whichever way the delete goes.
+func TestDeleteNullVersionLeavesTheOtherKeysEntry(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, routed := range []bool{false, true} {
+			for _, batch := range []bool{false, true} {
+				for _, tc := range []struct {
+					key     string
+					marker  bool
+					deleted bool
+				}{
+					{key: "p/"},
+					{key: "p", marker: true},
+					{key: "p", deleted: true},
+					{key: "p/", marker: true, deleted: true},
+				} {
+					t.Run(fmt.Sprintf("versioning=%s/routed=%v/batch=%v/key=%s/marker=%v", versioning, routed, batch, tc.key, tc.marker), func(t *testing.T) {
+						s3a, filer := newDeleteKeyPServer(t, routed)
+						s3a.iam = &IdentityAccessManagement{}
+						if tc.marker {
+							putMarkerP(t, s3a, filer, "", nil)
+						} else {
+							filer.mu.Lock()
+							filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+							filer.mu.Unlock()
+						}
+						s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+
+						if batch {
+							require.Empty(t, batchDelete(t, s3a, tc.key, "null").Errors)
+						} else {
+							r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+							w := httptest.NewRecorder()
+							s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+							require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+						}
+
+						filer.mu.Lock()
+						defer filer.mu.Unlock()
+						if tc.deleted {
+							require.Nil(t, filer.entries["/buckets/b/p"])
+						} else {
+							require.NotNil(t, filer.entries["/buckets/b/p"])
+						}
+					})
+				}
+			}
+		}
 	}
 }
