@@ -924,6 +924,18 @@ fn local_shard_ids(ecv: &EcVolume) -> HashSet<ShardId> {
 /// which says nothing of the shard.
 const SCRUB_RETRY_TIME: Duration = Duration::from_secs(1);
 
+/// Waits before a scrub asks a disk that hangs again. Fails when the volume was
+/// unmounted meanwhile.
+async fn wait_to_scrub_again(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    encode_ts_ns: i64,
+) -> io::Result<()> {
+    tokio::time::sleep(SCRUB_RETRY_TIME).await;
+    let store = state.store.read().unwrap();
+    find_scrubbed_ec_volume(&store, vid, encode_ts_ns).map(drop)
+}
+
 /// FULL EC scrub: verify every needle's bytes across local AND remote shards,
 /// without decoding (so genuine shard faults are reported rather than healed).
 /// Mirrors Go's `Store.ScrubEcVolume`. Returns (rows walked, broken shards,
@@ -1163,7 +1175,8 @@ pub async fn scrub_ec_volume_distributed(
     let mut broken_shards: HashMap<ShardId, crate::pb::volume_server_pb::EcShardInfo> =
         HashMap::new();
 
-    for (id, offset, size) in needles {
+    let unmounted = |e: io::Error| format!("EC volume {} unmounted during scrub: {}", vid.0, e);
+    'needles: for (id, offset, size) in needles {
         // Per-needle snapshot from the RAW .ecx (offset, size) so
         // logically-deleted needles are still verified.
         // One read at a time, which waits for a disk that hangs: a refusal would
@@ -1177,7 +1190,7 @@ pub async fn scrub_ec_volume_distributed(
             // abort with an error rather than skipping every remaining needle,
             // which would report a false-CLEAN result.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                errs.push(format!("EC volume {} unmounted during scrub: {}", vid.0, e));
+                errs.push(unmounted(e));
                 break;
             }
             Err(e) => {
@@ -1212,7 +1225,11 @@ pub async fn scrub_ec_volume_distributed(
                     let read = loop {
                         match read_remote_ec_shard_interval(state, sources, iv).await {
                             Err(e) if disk_queue::is_refused(&e) => {
-                                tokio::time::sleep(SCRUB_RETRY_TIME).await
+                                if let Err(e) = wait_to_scrub_again(state, vid, encode_ts_ns).await
+                                {
+                                    errs.push(unmounted(e));
+                                    break 'needles;
+                                }
                             }
                             read => break read,
                         }
@@ -1254,7 +1271,12 @@ pub async fn scrub_ec_volume_distributed(
                                     .await
                                 {
                                     Err(e) if disk_queue::is_refused(&e) => {
-                                        tokio::time::sleep(SCRUB_RETRY_TIME).await
+                                        if let Err(e) =
+                                            wait_to_scrub_again(state, vid, encode_ts_ns).await
+                                        {
+                                            errs.push(unmounted(e));
+                                            break 'needles;
+                                        }
                                     }
                                     recovered => break recovered,
                                 }
@@ -1357,20 +1379,13 @@ fn snapshot_needle(
     }
 }
 
-/// Like `snapshot_needle`, but locates intervals from the RAW .ecx
-/// (offset, size) the FULL-scrub walk supplies — NOT `locate_needle`, which
-/// masks runtime-deleted needles. EC deletes are logical (the shard bytes stay
-/// until re-encode), so the scrub must still byte-verify them, matching Go's
-/// `Store.ScrubEcVolume` which walks the unmasked index.
-fn scrub_snapshot(
-    state: &VolumeServerState,
+/// The volume a scrub began with, `NotFound` when it is gone.
+fn find_scrubbed_ec_volume(
+    store: &crate::storage::store::Store,
     vid: VolumeId,
-    offset: Offset,
-    size: Size,
     expected_encode_ts: i64,
-) -> io::Result<ScrubSnapshot> {
-    let store = state.store.read().unwrap();
-    let ecv = match find_ec_volume_for_scrub(&store, vid, expected_encode_ts) {
+) -> io::Result<&EcVolume> {
+    let ecv = match find_ec_volume_for_scrub(store, vid, expected_encode_ts) {
         Some(v) => v,
         // Volume unmounted mid-scan: a distinct NotFound so the caller aborts
         // with an error rather than silently skipping (which would false-CLEAN).
@@ -1403,6 +1418,23 @@ fn scrub_snapshot(
             ),
         ));
     }
+    Ok(ecv)
+}
+
+/// Like `snapshot_needle`, but locates intervals from the RAW .ecx
+/// (offset, size) the FULL-scrub walk supplies — NOT `locate_needle`, which
+/// masks runtime-deleted needles. EC deletes are logical (the shard bytes stay
+/// until re-encode), so the scrub must still byte-verify them, matching Go's
+/// `Store.ScrubEcVolume` which walks the unmasked index.
+fn scrub_snapshot(
+    state: &VolumeServerState,
+    vid: VolumeId,
+    offset: Offset,
+    size: Size,
+    expected_encode_ts: i64,
+) -> io::Result<ScrubSnapshot> {
+    let store = state.store.read().unwrap();
+    let ecv = find_scrubbed_ec_volume(&store, vid, expected_encode_ts)?;
     let intervals = ecv.locate_ec_shard_needle_interval(offset.to_actual_offset(), size);
     if intervals.is_empty() {
         return Err(io::Error::new(
