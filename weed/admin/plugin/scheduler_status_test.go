@@ -191,3 +191,38 @@ func TestGetLaneSchedulerStatusShowsActiveConcurrentLaneWork(t *testing.T) {
 		t.Fatalf("timed out waiting for job type iteration to finish")
 	}
 }
+
+func TestAggregateStatusStaysBusyWhileAJobTypeRuns(t *testing.T) {
+	t.Parallel()
+
+	pluginSvc, err := New(Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer pluginSvc.Shutdown()
+
+	for _, ls := range pluginSvc.lanes {
+		pluginSvc.setLaneLoopState(ls, "", "sleeping")
+	}
+	ls := pluginSvc.lanes[LaneIceberg]
+	ls.setRunning("iceberg_maintenance", true)
+	ls.setRunning("mq_topic_table", true)
+	pluginSvc.setLaneLoopState(ls, "mq_topic_table", "executing")
+
+	// The job type on show ends, the other one runs on.
+	ls.setRunning("mq_topic_table", false)
+	pluginSvc.setLaneLoopState(ls, "", "idle")
+
+	// The lanes are read in random order.
+	for i := 0; i < 100; i++ {
+		if phase := pluginSvc.GetSchedulerStatus().CurrentPhase; phase != "busy" {
+			t.Fatalf("phase %q while iceberg_maintenance runs, want busy", phase)
+		}
+	}
+
+	ls.setRunning("iceberg_maintenance", false)
+	pluginSvc.setLaneLoopState(ls, "", "sleeping")
+	if phase := pluginSvc.GetSchedulerStatus().CurrentPhase; phase != "sleeping" {
+		t.Errorf("phase %q once nothing runs, want sleeping", phase)
+	}
+}

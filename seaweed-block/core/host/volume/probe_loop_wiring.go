@@ -131,8 +131,7 @@ func productionProbeFn(router PeerAdapterRouter, prime func(peer *replication.Re
 		// Performed with peer.mu RELEASED — peer.ProbeIfDegraded
 		// returned under peer.mu but the loop's dispatchProbe has
 		// since released it.
-		exec := peer.Executor()
-		if exec == nil {
+		if peer.Executor() == nil {
 			return fmt.Errorf("ProductionProbeFn: peer %s has nil executor", t.ReplicaID)
 		}
 
@@ -158,7 +157,7 @@ func productionProbeFn(router PeerAdapterRouter, prime func(peer *replication.Re
 			return nil
 		}
 
-		result := exec.Probe(t.ReplicaID, t.DataAddr, t.ControlAddr, sessionID, t.Epoch, t.EndpointVersion)
+		result := NewPeerCommandExecutor(peer).Probe(t.ReplicaID, t.DataAddr, t.ControlAddr, sessionID, t.Epoch, t.EndpointVersion)
 
 		// (4) Forward to PER-PEER adapter — engine ingress for probe
 		// facts. The per-peer adapter's engine state tracks

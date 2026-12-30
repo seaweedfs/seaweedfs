@@ -385,7 +385,9 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 			if !namesOnly {
 				if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 					glog.V(4).Infof("readdir opened file %s", childPath)
-					entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
+					if opened := fh.GetEntry().filerEntry(string(dirPath)); opened != nil {
+						entry = opened
+					}
 				}
 				wfs.outputFilerEntry(entryOut, inode, entry)
 				replied = append(replied, inode)

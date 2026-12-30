@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"maps"
 	"sync"
 	"time"
 )
@@ -135,8 +136,9 @@ type schedulerLaneState struct {
 	lane   SchedulerLane
 	wakeCh chan struct{}
 
-	loopMu sync.Mutex
-	loop   schedulerLoopState
+	loopMu  sync.Mutex
+	loop    schedulerLoopState
+	running map[string]struct{} // job types a concurrent lane has in progress
 }
 
 // newLaneState creates a schedulerLaneState for the given lane.
@@ -144,5 +146,31 @@ func newLaneState(lane SchedulerLane) *schedulerLaneState {
 	return &schedulerLaneState{
 		lane:   lane,
 		wakeCh: make(chan struct{}, 1),
+
+		running: make(map[string]struct{}),
+	}
+}
+
+func (ls *schedulerLaneState) setRunning(jobType string, running bool) {
+	ls.loopMu.Lock()
+	defer ls.loopMu.Unlock()
+	if running {
+		ls.running[jobType] = struct{}{}
+	} else {
+		delete(ls.running, jobType)
+	}
+}
+
+func (ls *schedulerLaneState) runningJobTypes() map[string]struct{} {
+	ls.loopMu.Lock()
+	defer ls.loopMu.Unlock()
+	return maps.Clone(ls.running)
+}
+
+// wake ends the sleep of the lane's loop, or its next one if it is in a pass.
+func (ls *schedulerLaneState) wake() {
+	select {
+	case ls.wakeCh <- struct{}{}:
+	default:
 	}
 }

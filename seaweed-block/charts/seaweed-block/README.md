@@ -144,11 +144,18 @@ such as the generated host-path one, which pins blockmaster to a node; on their
 own they do not render. `replication.ackProfile` reaches the
 volumes only when `compat.launcherReplicationAckFlag` is true: without it the
 chart omits `--launcher-replication-ack` and blockmaster starts every holder
-`best-effort`, whatever `ackProfile` says. Set the gate only with an image of
-the same release as the chart. `sw-block ops
-generate-helm-values --ack-profile sync-quorum` also leaves the gate off: set
-it in the generated file. Replace the CHAP secret placeholder with a real
-secret.
+`best-effort`, so the chart refuses to render any other `ackProfile` without it.
+Set the gate only with an image of the same release as the chart. `sw-block ops
+generate-helm-values --ack-profile sync-quorum` sets it.
+
+Choose the profile at the install. blockmaster leaves a holder Deployment that
+exists as it is, so the volumes of a release keep the profile they were created
+with, and a primary does not serve a replicated volume when blockmaster's
+profile is another one. An upgrade of a release that named `sync-quorum` without
+the gate is refused, because its volumes run `best-effort`: set `ackProfile:
+best-effort` there, and leave the gate off.
+
+Replace the CHAP secret placeholder with a real secret.
 
 ```yaml
 storageClass:
@@ -262,8 +269,8 @@ replaced. It survives a container restart within the same Pod.
   65532:65532. While that runs, nobody else may move, replace, remove or mount
   anything at the state path, above it or on the way to the directory. What
   lies above the state path is yours and trusted: a link there is followed, a
-  link at the state path or below it is refused. The command does not
-  change what lies in the directory. Files of another owner there (a volume that
+  link at the state path or on the way from it to the directory is refused. The
+  command does not look at or change what lies in the directory. Files of another owner there (a volume that
   ran over NVMe/RDMA runs as root; so does a copy made by hand) end the start
   with their path. Then stop the volume, check that nothing is mounted below its
   directory and that no file in it has a second name elsewhere, and give the

@@ -104,6 +104,7 @@ func TestJudge(t *testing.T) {
 		{"the restore's record moved, seen by the opening", exit(78, "opening_refused", layout.ErrNotAtRestore.Error()+" (the restore's version check): the record is live at generation 9", 7, thisBoot), false, false, "not_at_restore"},
 		{"the restore's disk has a used copy", exit(78, "opening_refused", "this copy x carries a landed claim (its store is marked) and never claims again; start the restore with a fresh --durable-root", 7, thisBoot), false, false, "old_copy_here"},
 		{"another opening is refused", exit(78, "opening_refused", "the record names another copy", 7, thisBoot), false, false, "opening_refused"},
+		{"the address is not there yet", exit(1, "nvme_start_failed", "listen tcp 10.0.0.1:21000: bind: cannot assign requested address", 7, thisBoot), false, true, "nvme_start_failed"},
 		{"the port", exit(1, "nvme_start_failed", "listen: bind: address already in use", 7, thisBoot), false, false, "port_taken"},
 	} {
 		if v := judge(c.r, 7, thisBoot, c.guard); v.retry != c.retry || v.reason != c.reason {
@@ -377,6 +378,41 @@ func TestParseWish(t *testing.T) {
 	}
 }
 
+// A value that looks like an argument is none, and the last of two counts, as
+// for the volume's process.
+func TestTheArgumentsOfAWish(t *testing.T) {
+	w := wish{Args: []string{"--named-volume", "--status-addr", "--server-id", "--nvme-login", "--status-addr", "127.0.0.1:1",
+		"--restart-note", "--attach-rights", "--chunk-capture-interval", "0", "--chunk-capture-interval", "5m", "--unsaved-limit"}}
+	for name, want := range map[string]string{"--named-volume": "--status-addr", "--status-addr": "127.0.0.1:1",
+		"--chunk-capture-interval": "5m", "--unsaved-limit": "", "--nvme-listen": ""} {
+		if got := w.arg(name); got != want {
+			t.Errorf("%s is %q, want %q", name, got, want)
+		}
+	}
+	if w.on("--nvme-login") || !w.on("--attach-rights") || w.on("--space-back") {
+		t.Errorf("login %t, rights %t, space back %t; want only the rights", w.on("--nvme-login"), w.on("--attach-rights"), w.on("--space-back"))
+	}
+}
+
+// A wish that nobody could read again is not written, and the one before stays.
+func TestAWishThatIsTooLongIsNotWritten(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := errors.Join(root.Mkdir(wishDir, 0o755), root.WriteFile(wishDir+"/"+volumeA+".json", []byte("before"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := (&openDisk{root: root}).writeWish(volumeA, make([]byte, maxFile+1), os.Getegid())
+	if seen || err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("seen: %t, %v; want it refused for its length", seen, err)
+	}
+	if b, err := root.ReadFile(wishDir + "/" + volumeA + ".json"); err != nil || string(b) != "before" {
+		t.Errorf("the wish before is %q, %v", b, err)
+	}
+}
+
 func TestPauseGrowsToAMinute(t *testing.T) {
 	var p pause
 	if !p.over() {
@@ -417,8 +453,7 @@ func TestAllArgs(t *testing.T) {
 	if !slices.Contains(w.Args, "--allow-external-nvme-bind") {
 		t.Error("an address for other machines is not allowed to the process")
 	}
-	n.setup.Listen = "127.0.0.1"
-	if slices.Contains(n.allArgs(diskFile{}, "", "n1", 1<<30, addresses, nil), "--allow-external-nvme-bind") {
+	if slices.Contains(n.allArgs(diskFile{}, "", "n1", 1<<30, addresses[1:], nil), "--allow-external-nvme-bind") {
 		t.Error("a loopback address needs no permission")
 	}
 }

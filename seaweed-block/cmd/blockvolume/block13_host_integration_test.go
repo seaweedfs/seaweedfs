@@ -695,8 +695,10 @@ func (h *hosted) requireStopped(t *testing.T, a hostAnswer, n uint64, address st
 	}
 	// The copy of a detached volume goes by itself right after the answer, and then the
 	// wish says so with the next number.
-	if now, want := h.wishOf(t); now != n+1 || want != "gone" || h.record(t).State != layout.StateDetached {
-		h.requireWish(t, n, "stopped")
+	now, want := h.wishOf(t)
+	gone := now == n+1 && want == "gone" && h.record(t).State == layout.StateDetached
+	if !gone && (now != n || want != "stopped") {
+		t.Errorf("the wish on the disk has number %d and wants %q; want %d and stopped, or the next one and gone after a detach", now, want, n)
 	}
 	h.requireNothing(t, address, "after the answered stop")
 }

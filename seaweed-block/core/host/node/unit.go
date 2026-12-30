@@ -277,7 +277,7 @@ func judge(r *exitRecord, number uint64, boot string, guard bool) verdict {
 	v := verdict{reason: r.Reason, detail: r.Detail}
 	text := r.Detail + " " + r.Facts.Cause
 	switch {
-	case r.Code == 75:
+	case r.Code == 75, strings.Contains(text, "cannot assign requested address"): // a network may come up after the volumes
 		v.retry = true
 	case r.Code == 0:
 		v.reason, v.detail = "ended_unasked", "its process was told to end, and not by this program; a new start call starts it"

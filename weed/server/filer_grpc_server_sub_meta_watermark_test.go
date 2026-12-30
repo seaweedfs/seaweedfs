@@ -8,9 +8,16 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 // sentRecord snapshots what a Send delivered at call time - the sender clears
@@ -144,6 +151,58 @@ func TestIdleHeartbeatCappedByInflightStamp(t *testing.T) {
 	f.DoneMetaLogInflightForTest(stampTsNs)
 }
 
+// aheadMaster has a clock that is this far ahead.
+type aheadMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	ahead time.Duration
+}
+
+func (m *aheadMaster) Ping(context.Context, *master_pb.PingRequest) (*master_pb.PingResponse, error) {
+	return &master_pb.PingResponse{StartTimeNs: time.Now().Add(m.ahead).UnixNano()}, nil
+}
+
+// setTimeOfMost has the filer ask two masters for the time, whose clock is this far
+// ahead of the host's.
+func setTimeOfMost(t *testing.T, f *filer.Filer, ahead time.Duration) {
+	masters := make(map[string]pb.ServerAddress)
+	for range 2 {
+		port := serveGrpc(t, func(s *grpc.Server) { master_pb.RegisterSeaweedServer(s, &aheadMaster{ahead: ahead}) })
+		address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", port)
+		masters[string(address)] = address
+	}
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.MasterClient = wdclient.NewMasterClient(f.GrpcDialOption, "", cluster.FilerType, "self:8888", "", "", *pb.NewServiceDiscoveryFromMap(masters))
+	f.StartClock("self:8888", nil)
+}
+
+// TestIdleHeartbeatGoesByTheTimeOfMost: the claims of a filer whose host's clock is
+// far behind would hold back the changes of all filers.
+func TestIdleHeartbeatGoesByTheTimeOfMost(t *testing.T) {
+	const ahead = 140 * time.Second
+	lb := log_buffer.NewLogBuffer("hb-clock-test", time.Minute, nil, nil, nil)
+	defer lb.ShutdownLogBuffer()
+	f := &filer.Filer{LocalMetaLogBuffer: lb, Store: filer.NewFilerStoreWrapper(newRenameTestStore())}
+	setTimeOfMost(t, f, ahead)
+	fs := &FilerServer{filer: f}
+	req := &filer_pb.SubscribeMetadataRequest{ClientSupportsIdleHeartbeat: true}
+
+	s := &collectingStream{}
+	fs.maybeSendIdleHeartbeat(req, s, lb, 0, 0, 0)
+	fs.maybeSendFlushReport(req, s, time.Now().Add(time.Hour).UnixNano()) // the last was sent before the clock was set back
+	if len(s.messages) != 2 {
+		t.Fatalf("sent %d messages, want a heartbeat and a flush report", len(s.messages))
+	}
+	for name, claim := range map[string]int64{
+		"delivered":         s.messages[0].TsNs,
+		"flushed":           s.messages[0].FlushedTsNs,
+		"flushed, reported": s.messages[1].FlushedTsNs,
+	} {
+		if got := time.Until(time.Unix(0, claim)); (got - ahead).Abs() > time.Second {
+			t.Errorf("%s through %v ahead of the host's clock, want %v", name, got, ahead)
+		}
+	}
+}
+
 // TestResolveAggReadHoldTsNs pins the aggregated delivery hold point: a
 // subscriber may not read past the peers' delivery low-watermark (a source
 // that is still catching up may merge older events in late), except that a
@@ -193,6 +252,24 @@ func TestResolveAggReadHoldTsNs(t *testing.T) {
 				t.Fatalf("hold=%d want %d", got, tc.wantHoldNs)
 			}
 		})
+	}
+}
+
+// TestLocalReaderLeavesStampsToTheTimeOfMost: stamps stay above what a reader of the
+// local log was told is flushed, so it is told by the clock that gives the stamps.
+func TestLocalReaderLeavesStampsToTheTimeOfMost(t *testing.T) {
+	const ahead = -time.Hour
+	h := newSubscribeHarness(t)
+	setTimeOfMost(t, h.f, ahead)
+	first := h.f.Now().UnixNano()
+	r := h.subscribe(first-1, nil)
+	h.append(first)
+	waitForEvents(t, r, []int64{first}, 5*time.Second)
+
+	stamp := h.f.StampMetaLogInflightForTest()
+	h.f.DoneMetaLogInflightForTest(stamp)
+	if got := time.Until(time.Unix(0, stamp)); (got - ahead).Abs() > time.Second {
+		t.Errorf("a change is stamped %v ahead of the host's clock, want %v", got, ahead)
 	}
 }
 

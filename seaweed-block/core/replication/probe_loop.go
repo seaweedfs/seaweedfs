@@ -10,8 +10,8 @@ import (
 )
 
 // ProbeLoop is the per-volume primary-side degraded-peer probe loop.
-// It iterates over peers in ReplicaDegraded state at a bounded
-// interval, calls a host-injected probe function on each, and applies
+// It iterates over peers in ReplicaDegraded or ReplicaNeedsRebuild state at a
+// bounded interval, calls a host-injected probe function on each, and applies
 // per-peer cooldown (with backoff) so flapping peers do not cause a
 // retrigger storm.
 //

@@ -130,7 +130,7 @@ func (ma *MetaAggregator) appendWaitingEvents() {
 func (ma *MetaAggregator) appendWaitingEventsBatch() (more bool) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	through := max(lowWatermarkOf(ma.peerWatermarks), time.Now().Add(-waitingEventsMaxAge).UnixNano())
+	through := max(lowWatermarkOf(ma.peerWatermarks), ma.filer.Now().Add(-waitingEventsMaxAge).UnixNano())
 	for i := 0; len(ma.waitingEvents) > 0 && (ma.waitingEvents[0].tsNs <= through || ma.waitingBytes > waitingEventsMaxBytes); i++ {
 		if i == waitingEventsBatch {
 			more = true
@@ -159,7 +159,7 @@ func (ma *MetaAggregator) armWaitingReleaseLocked() {
 		return
 	}
 	ma.waitingReleaseAt = at
-	delay := time.Until(time.Unix(0, at))
+	delay := time.Unix(0, at).Sub(ma.filer.Now())
 	if ma.waitingReleaseTimer == nil {
 		ma.waitingReleaseTimer = time.AfterFunc(delay, ma.releaseAgedWaitingEvents)
 		return
@@ -251,7 +251,7 @@ func (ma *MetaAggregator) DropDeadPeer(peer pb.ServerAddress, buckets map[string
 	now := time.Now().UnixNano()
 	for known := range ma.peerWatermarks {
 		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
-			ma.superseded[known] = supersededEvents{through: now, buckets: buckets}
+			ma.superseded[known] = supersededEvents{through: ma.filer.Now().UnixNano(), buckets: buckets}
 			ma.peerRemovedAtNs[known] = now - int64(peerWatermarkRemovalGrace) - 1
 		}
 	}

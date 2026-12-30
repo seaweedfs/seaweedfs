@@ -14,18 +14,20 @@ import (
 // what to do on the host.
 func TestAKernelModuleNeedsModprobeOnlyWhenItIsNotLoaded(t *testing.T) {
 	load := func(module string) error { return Load(module, "one=1", "two=2") }
-	all, err := filepath.Glob("/sys/module/*_*")
-	if err != nil || len(all) == 0 {
-		t.Fatalf("this kernel shows no module with an underscore: %v", err)
-	}
-	loaded := strings.ReplaceAll(filepath.Base(all[0]), "_", "-") // named as modprobe and we name it
 	const absent = "no-such-module-here"
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 
-	if err := load(loaded); err != nil {
-		t.Errorf("%s is loaded and there is no modprobe: %v", loaded, err)
-	}
+	t.Run("loaded", func(t *testing.T) {
+		all, err := filepath.Glob("/sys/module/*_*")
+		if err != nil || len(all) == 0 {
+			t.Skipf("no module with an underscore is shown here: %v", err)
+		}
+		loaded := strings.ReplaceAll(filepath.Base(all[0]), "_", "-") // named as modprobe and we name it
+		if err := load(loaded); err != nil {
+			t.Errorf("%s is loaded and there is no modprobe: %v", loaded, err)
+		}
+	})
 	const want = "kernel module no-such-module-here is not loaded; on the host: modprobe no-such-module-here one=1 two=2"
 	if err := load(absent); err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("not loaded and there is no modprobe: %v; want %q", err, want)

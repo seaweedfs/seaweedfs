@@ -358,7 +358,7 @@ func (t *Target) closeDoor(expect, door string) (*adminController, error) {
 	}
 	r.door = DoorClosed
 	for _, ctrl := range t.ctrls {
-		ctrl.endLogin()
+		ctrl.endLogin(nil)
 		return ctrl, nil
 	}
 	return nil, nil

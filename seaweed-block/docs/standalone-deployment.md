@@ -926,7 +926,9 @@ After a failed attempt that sent objects, automatic cuts and scheduled snapshots
 wait 10, then 20, 40 and 60 minutes, never longer than the cut interval (5 minutes when no interval is set);
 any cut that succeeds sets the wait back to 10 minutes.
 An automatic cut that found no room on the local disk waits as long. An attempt
-that sent nothing for another reason keeps the ordinary doubling backoff. The per-attempt deadline is unchanged; retry
+that sent nothing for another reason keeps the ordinary doubling backoff. A
+scheduled snapshot that fails again and again always keeps that backoff too, and
+the longer of the two waits counts: it can reach an hour. The per-attempt deadline is unchanged; retry
 progress is in-process, and a restart recovers objects by their content names.
 
 When the layer starts dirty, its first cleaning pass waits for the first cut

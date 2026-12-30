@@ -1440,11 +1440,12 @@ func (p *DurableProvider) Close() error {
 			h.unbindHead = nil
 		}
 		p.mu.Unlock()
-		if err := h.storage.Close(); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("durable: close storage: %w", err)
-			}
-		} else if s, ok := h.storage.(interface{ WriteFailed() bool }); ok && !s.WriteFailed() {
+		err := h.storage.Close()
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("durable: close storage: %w", err)
+		}
+		// Without room for its last checkpoint the store is closed clean too: the log has it all.
+		if s, ok := h.storage.(interface{ WriteFailed() bool }); ok && !s.WriteFailed() && (err == nil || storage.OnlyNoSpace(err)) {
 			h.hostLock.storeClosed()
 		}
 		if h.chunkDetach { // also if its outcome is not known: nothing goes on here

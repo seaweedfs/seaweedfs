@@ -51,7 +51,7 @@ func TestMkfsRunsOnlyOnADeviceThatReadsEmpty(t *testing.T) {
 				if err := os.WriteFile(calls, nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				err := new(realMountUtil).FormatAndMount(context.Background(), tc.device, "/staging", "ext4")
+				err := new(realMountUtil).FormatAndMount(context.Background(), tc.device, "/staging", "ext4", nil, nil)
 				ran, readErr := os.ReadFile(calls)
 				if readErr != nil {
 					t.Fatal(readErr)

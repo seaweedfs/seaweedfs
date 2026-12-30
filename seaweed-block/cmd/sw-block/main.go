@@ -1953,6 +1953,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 			RejectLoopbackPublishTargets: multiNode || nvmeTransport == "rdma",
 		},
 		Compat: helmValuesCompat{
+			LauncherReplicationAckFlag: ackProfile != "best-effort", // without it the chart refuses the profile
 			LauncherRejectLoopbackFlag: false,
 		},
 		CHAP: helmValuesCHAP{
@@ -2041,6 +2042,9 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "nvme_transport=%s\n", nvmeTransport)
 	fmt.Fprintf(stdout, "replication_factor=%d\n", replicationFactor)
 	fmt.Fprintf(stdout, "ack_profile=%s\n", ackProfile)
+	if ackProfile != "best-effort" {
+		fmt.Fprintf(stdout, "warning=ack profile %s is for a new install: replicated volumes that already run best-effort stop serving under it\n", ackProfile)
+	}
 	fmt.Fprintf(stdout, "restart_persistence_mode=%s\n", restartPersistence)
 	if restartPersistence == "hostpath" {
 		fmt.Fprintf(stdout, "state_hostpath=%s\n", stateHostPath)

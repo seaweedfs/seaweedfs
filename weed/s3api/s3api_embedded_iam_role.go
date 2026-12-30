@@ -97,14 +97,14 @@ func parseTrustPolicy(document string) (*policy.PolicyDocument, *iamError) {
 	if strings.TrimSpace(document) == "" {
 		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: errors.New("AssumeRolePolicyDocument is required")}
 	}
-	var doc policy.PolicyDocument
-	if err := json.Unmarshal([]byte(document), &doc); err != nil {
+	var submitted policy.SubmittedPolicy
+	if err := json.Unmarshal([]byte(document), &submitted); err != nil {
 		return nil, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: fmt.Errorf("parse trust policy: %w", err)}
 	}
-	if err := policy.ValidateTrustPolicyDocument(&doc); err != nil {
+	if err := policy.ValidateTrustPolicyDocument(&submitted.PolicyDocument); err != nil {
 		return nil, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
-	return &doc, nil
+	return &submitted.PolicyDocument, nil
 }
 
 // requireRole loads the named role, mapping a missing role to NoSuchEntity.
