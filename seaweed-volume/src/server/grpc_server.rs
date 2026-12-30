@@ -1310,7 +1310,7 @@ impl VolumeGrpcService {
                         let store = self.state.store.read().unwrap();
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
-                    let mut found = read_for_delete(vol.as_ref(), &mut n).await;
+                    let mut found = read_for_delete(vol.as_ref(), &mut n, None).await;
                     let refused = matches!(&found, Err(e) if e.is_refused());
                     if !refused
                         && (found.is_err() || n.cookie != original_cookie)
@@ -1328,9 +1328,8 @@ impl VolumeGrpcService {
                             continue;
                         }
                         // the write this delete undoes can still be queued here
-                        vol.cancel_pending_writes(file_id.key, original_cookie);
-                        n.id = file_id.key; // a failed read can have found another needle
-                        found = read_for_delete(Some(vol), &mut n).await;
+                        let undo = Some((file_id.key, original_cookie));
+                        found = read_for_delete(Some(vol), &mut n, undo).await;
                     }
                     match found {
                         Ok(_) => {}

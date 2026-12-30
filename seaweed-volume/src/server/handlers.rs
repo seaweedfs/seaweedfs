@@ -5355,16 +5355,22 @@ pub(crate) fn delete_read_option() -> ReadOption {
     }
 }
 
-/// Reads what a delete needs to know of a needle into `n`.
+/// Reads what a delete needs to know of a needle into `n`. Before that, it cancels
+/// the writes of `undo` in flight, unless the disk refuses the read.
 pub(crate) async fn read_for_delete(
     vol: Option<&Arc<crate::storage::volume::Volume>>,
     n: &mut Needle,
+    undo: Option<(NeedleId, Cookie)>,
 ) -> Result<(), crate::storage::volume::VolumeError> {
     let vol = vol
         .ok_or(crate::storage::volume::VolumeError::NotFound)?
         .clone();
     let mut read = n.clone();
     let (found, read) = disk_io::run(vol.disk(), move || {
+        if let Some((id, cookie)) = undo {
+            vol.cancel_pending_writes(id, cookie);
+            read.id = id; // a failed read can have found another needle
+        }
         let found = vol.read_needle_with_option(&mut read, &mut delete_read_option());
         (found.map(|_| ()), read)
     })
@@ -5689,14 +5695,14 @@ async fn delete_needle_and_replicas(
         let replicated = vol
             .as_ref()
             .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
-        let mut found = read_for_delete(vol.as_ref(), &mut n).await;
+        let mut found = read_for_delete(vol.as_ref(), &mut n, None).await;
         if matches!(&found, Err(e) if !e.is_refused())
             && (is_replicate || replicated)
             && let Some(vol) = &vol
         {
             // the write this delete undoes can still be queued here
-            vol.cancel_pending_writes(needle_id, original_cookie);
-            found = read_for_delete(Some(vol), &mut n).await;
+            let undo = Some((needle_id, original_cookie));
+            found = read_for_delete(Some(vol), &mut n, undo).await;
         }
         match found {
             Ok(_) => {}
@@ -9706,6 +9712,62 @@ pub(crate) mod tests {
         drop(places);
         assert_eq!(get(1).await.status(), StatusCode::OK);
         assert_eq!(volume.file_count(), 1);
+    }
+
+    /// A delete that does not find the needle looks again once it has cancelled the
+    /// upload. When the disk refuses that second read, the upload goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_refused_at_its_second_read_does_not_cancel_the_upload() {
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, dir) = two_disk_test_state(&tmp);
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        drop(store);
+        let upload = volume.track_pending_write(&Needle {
+            id: NeedleId(2),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        });
+        let fid = format!("1,02{TEST_COOKIE:08x}");
+        let http = async {
+            let request = Request::delete(format!("/{fid}?type=replicate"));
+            let request = request.body(Body::empty()).unwrap();
+            let response = delete_handler(State(state.clone()), request).await;
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            String::from_utf8_lossy(&body.unwrap()).into_owned()
+        };
+        let grpc = async {
+            let service = crate::server::grpc_server::VolumeGrpcService {
+                state: state.clone(),
+            };
+            let request = volume_server_pb::BatchDeleteRequest {
+                file_ids: vec![fid.clone()],
+                ..Default::default()
+            };
+            let deleted = service.batch_delete(tonic::Request::new(request)).await;
+            deleted.unwrap().into_inner().results.remove(0).error
+        };
+        let deletes: [std::pin::Pin<Box<dyn Future<Output = String>>>; 2] =
+            [Box::pin(http), Box::pin(grpc)];
+        for mut delete in deletes {
+            let disk = DiskQueue::of(&dir);
+            let mut places = disk.hang_for_test();
+            places.pop();
+            let first_read = volume.io_write_for_test();
+            let next = loop {
+                assert!(futures::poll!(&mut delete).is_pending());
+                tokio::task::yield_now().await;
+                let mut next = Box::pin(disk.enter());
+                if futures::poll!(&mut next).is_pending() {
+                    break next; // after the first read, which has the last place
+                }
+            };
+            drop(first_read);
+            let (error, _next) = tokio::join!(delete, next);
+            assert!(error.contains("try again"), "{error}");
+            assert!(!upload.is_cancelled());
+        }
     }
 
     /// An upload that finds no budget within the wait answers 503 with
