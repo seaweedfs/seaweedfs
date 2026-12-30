@@ -200,7 +200,8 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 
 	// Tear down any EC shards this run produced. A fresh topology snapshot finds
 	// them wherever generate/balance left them; the teardown is blanket.
-	if topologyInfo, _, err := env.FetchTopology(0); err != nil {
+	topologyInfo, _, err := env.FetchTopology(0)
+	if err != nil {
 		fmt.Fprintf(writer, "rollback: collect topology to clear ec shards: %v\n", err)
 	} else if _, err := clearPreexistingEcShards(env, topologyInfo, volumeIds, volumeIdToCollection, maxParallelization); err != nil {
 		fmt.Fprintf(writer, "rollback: clear ec shards: %v\n", err)
@@ -211,10 +212,18 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	// too: a replica added or moved between the batch's initial snapshot
 	// (volumeLocationsMap) and doEcEncode's readonly-marking would otherwise be
 	// left readonly. A volume the master does not know any more is where the
-	// initial snapshot has it, see restoreVolumeReplica.
+	// initial snapshot has it, see restoreVolumeReplica. For such a volume the
+	// lookup may still answer with the servers of its shards.
+	var registered map[needle.VolumeId]string
+	if topologyInfo != nil {
+		registered = CollectVolumeIdToCollection(topologyInfo, volumeIds)
+	}
 	ewg := util.NewErrorWaitGroup(maxParallelization)
 	for _, vid := range volumeIds {
 		locations, found := env.GetVolumeLocations(uint32(vid))
+		if _, ok := registered[vid]; topologyInfo != nil && !ok {
+			found = false
+		}
 		if !found {
 			fmt.Fprintf(writer, "rollback: volume %d not found, using its pre-encode locations\n", vid)
 			locations = volumeLocationsMap[vid]

@@ -1901,3 +1901,119 @@ func TestObjectTransactionPendingMultipartCompletion(t *testing.T) {
 		}
 	})
 }
+
+// A delete of the latest version repoints to the next newest one. That can be the
+// null version, an object at the key's own path or a delete marker that sorts last:
+// it was passed over, and an older version became current.
+func TestDeleteOfTheLatestVersionMindsTheNullVersion(t *testing.T) {
+	at := func(sec int64) time.Time { return time.Unix(1700000000+sec, 0) }
+	name := func(sec int64) string { return fmt.Sprintf("v_%016x%016x", at(sec).UnixNano(), 1) }
+	stored := func(sec int64, change func(entry *filer.Entry)) *filer.Entry {
+		entry := &filer.Entry{Attr: filer.Attr{Inode: 1, Mtime: at(sec), Crtime: at(sec), Mode: 0644, Mime: "text/plain"}, Extended: map[string][]byte{}}
+		if change != nil {
+			change(entry)
+		}
+		return entry
+	}
+	directory := func(entry *filer.Entry) { entry.Mode, entry.Mime = os.ModeDir|0755, "" }
+	slashKey := func(entry *filer.Entry) { entry.Mode, entry.Mime = os.ModeDir|0755, s3_constants.FolderMimeType }
+	prefixObject := func(entry *filer.Entry) {
+		entry.Mode, entry.Extended[s3_constants.SeaweedFSPrefixObject] = os.ModeDir|0755, []byte("true")
+	}
+	versionOf := func(id string) func(entry *filer.Entry) {
+		return func(entry *filer.Entry) { entry.Extended[s3_constants.ExtVersionIdKey] = []byte(id) }
+	}
+	both := []int64{100, 300}
+	for _, tc := range []struct {
+		name          string
+		key           string
+		versions      []int64
+		object        *filer.Entry // the null version at the key's own path
+		marker        int64        // or as a delete marker, of that time
+		deleted, want string       // want is "null" for the object, and empty for none
+	}{
+		{"null version written in between", "k", both, stored(200, nil), 0, name(300), "null"},
+		{"older null version", "k", both, stored(50, nil), 0, name(300), name(100)},
+		{"null version of the same second", "k", both, stored(100, nil), 0, name(300), name(100)},
+		{"no null version", "k", both, nil, 0, name(300), name(100)},
+		{"directory of other keys", "k", both, stored(200, directory), 0, name(300), name(100)},
+		{"null version on such a directory", "k", both, stored(200, prefixObject), 0, name(300), "null"},
+		{"null version of the key with a slash", "k", both, stored(200, slashKey), 0, name(300), name(100)},
+		{"key with a slash", "k/", both, stored(200, slashKey), 0, name(300), "null"},
+		{"key with a slash next to the object", "k/", both, stored(200, prefixObject), 0, name(300), name(100)},
+		{"no other version", "k", []int64{300}, stored(50, nil), 0, name(300), "null"},
+		{"no other version and no null version", "k", []int64{300}, nil, 0, name(300), ""},
+		{"not the latest version", "k", both, stored(200, nil), 0, name(100), name(300)},
+		{"null delete marker written in between", "k", both, nil, 200, name(300), "v_null"},
+		{"older null delete marker", "k", both, nil, 50, name(300), name(100)},
+		{"null delete marker of the same second", "k", both, nil, 100, name(300), name(100)},
+		{"null delete marker on a directory of other keys", "k", both, stored(200, directory), 200, name(300), "v_null"},
+		{"no other version but a null delete marker", "k", []int64{300}, nil, 50, name(300), "v_null"},
+		{"null delete marker the null version replaced", "k", []int64{300}, stored(200, nil), 200, name(300), "null"},
+		{"the null delete marker itself", "k", []int64{100}, nil, 200, "v_null", name(100)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			versions, latest := "/buckets/b/"+tc.key+s3_constants.VersionsFolder, "v_null"
+			entries := map[string]*filer.Entry{"/buckets/b": stored(0, directory)}
+			for _, sec := range tc.versions {
+				entries[versions+"/"+name(sec)] = stored(sec, versionOf(name(sec)[2:]))
+				if sec > tc.marker {
+					latest = name(sec)
+				}
+			}
+			if tc.marker != 0 {
+				entries[versions+"/v_null"] = stored(tc.marker, func(entry *filer.Entry) {
+					versionOf("null")(entry)
+					entry.Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+				})
+			}
+			entries[versions] = stored(0, func(entry *filer.Entry) {
+				directory(entry)
+				entry.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(latest)
+				entry.Extended[s3_constants.ExtLatestVersionIdKey] = []byte(latest[2:])
+				entry.Extended[s3_constants.ExtLatestVersionSizeKey] = []byte("7")
+			})
+			if tc.object != nil {
+				entries["/buckets/b/k"] = tc.object
+			}
+			fs, store := newTxnTestServer(t, entries)
+			dir, folder := util.FullPath(versions).DirAndName()
+
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey: "/buckets/b/" + tc.key,
+				Mutations: []*filer_pb.ObjectMutation{
+					{Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: dir, Name: folder, Recompute: &filer_pb.Recompute{
+						ScanDir: versions, Descending: true, NameToKey: s3_constants.ExtLatestVersionFileNameKey, SizeToKey: s3_constants.ExtLatestVersionSizeKey,
+						CopyExtended: map[string]string{
+							s3_constants.ExtLatestVersionIdKey:          s3_constants.ExtVersionIdKey,
+							s3_constants.ExtLatestVersionIsDeleteMarker: s3_constants.ExtDeleteMarkerKey,
+							s3_constants.ExtNullVersionIsLatestKey:      s3_constants.ExtNullVersionIsLatestKey,
+						},
+						ExcludeName: tc.deleted, OnlyIfCurrentName: tc.deleted,
+					}},
+					{Type: filer_pb.ObjectMutation_DELETE, Directory: versions, Name: tc.deleted},
+				},
+			})
+			if err != nil || resp.Error != "" {
+				t.Fatalf("delete: %v %q", err, resp.GetError())
+			}
+
+			pointer := store.entries[versions].Extended
+			id, file, size := string(pointer[s3_constants.ExtLatestVersionIdKey]), string(pointer[s3_constants.ExtLatestVersionFileNameKey]), pointer[s3_constants.ExtLatestVersionSizeKey]
+			if string(pointer[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
+				if id != "" || file != "" || size != nil {
+					t.Errorf("the null version is the latest, and so is %s in %s with %s bytes", id, file, size)
+				}
+				file = "null"
+			} else if file != "" && file != "v_"+id {
+				t.Errorf("the latest version is %s, in %s", id, file)
+			}
+			if file != tc.want {
+				t.Errorf("latest version = %q, want %q", file, tc.want)
+			}
+			if deleted := string(pointer[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true"; deleted != (tc.want == "v_null") {
+				t.Errorf("latest version is a delete marker = %v", deleted)
+			}
+		})
+	}
+}

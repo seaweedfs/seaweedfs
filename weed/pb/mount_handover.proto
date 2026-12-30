@@ -146,6 +146,7 @@ message DirHandle {
     string last_listed_name = 4;
     int64 snapshot_ts_ns = 5;
     repeated StreamEntry entries = 6;
+    uint64 inode = 7; // 0 if not known
 }
 
 message Lock {

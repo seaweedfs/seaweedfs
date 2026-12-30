@@ -410,7 +410,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(input.NodeId, entry)
+	wfs.updateRemovedDir(input.NodeId, entry)
 	return fuse.OK
 
 }
@@ -951,12 +951,12 @@ func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 // rememberRemovedDir keeps the last-known entry of a directory removed while
 // the kernel still references its inode. A directory has no file handle to
 // live on through, so this is what serves fstat/fchmod/f*xattr on a still-open
-// descriptor until the final forget. Mutations publish through here as well,
-// replacing the stored entry wholesale.
+// descriptor until the final forget. Mutations replace the stored entry wholesale
+// (updateRemovedDir).
 //
 // The final forget's cleanup cannot miss an insert: Rmdir inserts inside
 // RemovePath's callback, under the same inode table lock the forget releases
-// under, and a publish runs inside a request whose open descriptor keeps the
+// under, and an update runs inside a request whose open descriptor keeps the
 // kernel from issuing that forget at all.
 func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
 	wfs.removedDirMu.Lock()
@@ -965,6 +965,103 @@ func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
 	}
 	wfs.removedDirs[inode] = entry
 	wfs.removedDirMu.Unlock()
+}
+
+// updateRemovedDir publishes a change of the entry of a removed directory, unless
+// a later directory at its name was found or removed since the entry was read.
+func (wfs *WFS) updateRemovedDir(inode uint64, entry *filer_pb.Entry) {
+	wfs.removedDirMu.Lock()
+	defer wfs.removedDirMu.Unlock()
+	if known := wfs.removedDirs[inode]; known != nil && known.GetAttributes().GetInode() == entry.GetAttributes().GetInode() {
+		wfs.removedDirs[inode] = entry
+	}
+}
+
+// noteRemovedDir remembers a directory that another client removed at tsNs, before
+// the cache stops having it. Its inode keeps the name, by which nothing is found
+// any more, but a program here can have the directory open (see openRemovedDir).
+func (wfs *WFS) noteRemovedDir(dir util.FullPath, entry *filer_pb.Entry, tsNs int64) {
+	if entry.GetAttributes() == nil {
+		return
+	}
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(entry)
+	wfs.inodeToPath.NoteRemoved(dir, entry, tsNs, func(inode uint64) { wfs.rememberRemovedDir(inode, entry) })
+}
+
+// foundDirAgain drops what noteRemovedDir remembered for an inode: a lookup, a
+// listing or a mkdir has a directory at its name now. If that is the removed one,
+// it is remembered, with what was changed in it since. removed is nil also when
+// the name was noted too long ago.
+func (wfs *WFS) foundDirAgain(inode, fileInode uint64, removed *filer_pb.Entry) {
+	if known := wfs.removedDirEntry(inode); fileInode != 0 && known.GetAttributes().GetInode() == fileInode {
+		return
+	}
+	if removed != nil {
+		wfs.rememberRemovedDir(inode, removed)
+		return
+	}
+	wfs.removedDirMu.Lock()
+	delete(wfs.removedDirs, inode)
+	wfs.removedDirMu.Unlock()
+}
+
+// openRemovedDir returns the entry of the directory that another client removed
+// from path while a program here has it open, and nil for any other inode. The
+// kernel asks for the attributes also before it looks up or removes a name in
+// the directory. On ESTALE, which has a call by path find that the name is gone,
+// one that goes by the open directory fails: two clients that run rm -rf on the
+// same tree would both give up on what the other has just removed, and leave
+// the directories above it.
+func (wfs *WFS) openRemovedDir(ctx context.Context, inode uint64, path util.FullPath) *filer_pb.Entry {
+	if wfs.dhMap == nil || !wfs.dhMap.hasOpen(inode) {
+		return nil
+	}
+	// The filer can say that the name is gone before the event says how.
+	for start := time.Now(); ; {
+		now, _ := wfs.inodeToPath.GetPath(inode) // before a removal by this mount is remembered
+		if entry := wfs.removedDirAt(inode, path); entry != nil {
+			return entry
+		}
+		if now != path || time.Since(start) > lostNameWait {
+			return nil // it was renamed, or nothing tells
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// removedDirAt returns the entry of the directory inode if it was removed from path.
+func (wfs *WFS) removedDirAt(inode uint64, path util.FullPath) *filer_pb.Entry {
+	if entry := wfs.removedDirEntry(inode); entry != nil {
+		if wfs.inodeToPath.IsOtherDirectory(inode, entry.GetAttributes().GetInode()) {
+			return nil
+		}
+		return entry
+	}
+	wfs.inodeToPath.RemovedFrom(path, inode, func(entry *filer_pb.Entry) {
+		if wfs.removedDirEntry(inode) == nil { // else noted or changed since
+			wfs.rememberRemovedDir(inode, entry)
+		}
+	})
+	return wfs.removedDirEntry(inode)
+}
+
+// mayMakeNameIn refuses to make a name in a directory that another client
+// removed: the kernel lets a program that has it open try, and the filer would
+// make the directory again.
+func (wfs *WFS) mayMakeNameIn(ctx context.Context, inode uint64, dir util.FullPath) fuse.Status {
+	if wfs.removedDirAt(inode, dir) == nil {
+		return fuse.OK
+	}
+	entry, _, status := wfs.maybeLoadEntry(ctx, dir) // it may be there again
+	if status == fuse.OK && !entry.IsDirectory {
+		return fuse.ENOENT // the filer would make the name below a file
+	}
+	return status
 }
 
 // removedDirEntry hands out a private copy: stored entries are never mutated

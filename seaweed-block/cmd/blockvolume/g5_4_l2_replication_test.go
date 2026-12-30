@@ -28,6 +28,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -407,22 +408,43 @@ func TestG15a_BlockvolumeReportsFrontendTargetsToMasterStatus(t *testing.T) {
 	}
 }
 
-// pickAddr binds a temporary listener to find a free port, then closes
-// it. Caller passes the addr to a subprocess; brief race window is
-// acceptable for a smoke test.
-var addrMu sync.Mutex
+// pickAddr returns a free loopback address for a subprocess, on a port no
+// other test process on this host is given (see claimHostPort).
+var pickedPorts struct {
+	sync.Mutex
+	used map[int]bool
+}
 
 func pickAddr(t *testing.T) string {
 	t.Helper()
-	addrMu.Lock()
-	defer addrMu.Unlock()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("pick addr: %v", err)
+	pickedPorts.Lock()
+	defer pickedPorts.Unlock()
+	eph, _ := ephemeralPorts()
+	rlo, rhi, ok := handoffRange(eph)
+	if !ok {
+		t.Fatalf("no port range below this host's ephemeral range (from %d)", eph)
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	lo, hi := testPortSpan(rlo, rhi)
+	for i := 0; i < 500; i++ {
+		p := lo + rand.Intn(hi-lo)
+		if pickedPorts.used[p] || !claimHostPort(p) {
+			continue
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", p)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			releaseHostPort(p)
+			continue
+		}
+		_ = ln.Close()
+		if pickedPorts.used == nil {
+			pickedPorts.used = map[int]bool{}
+		}
+		pickedPorts.used[p] = true
+		return addr
+	}
+	t.Fatalf("no free port in [%d, %d)", lo, hi)
+	return ""
 }
 
 func pollMasterStatus(t *testing.T, masterAddr, volumeID string, deadline time.Duration, check func(*control.StatusResponse) bool) *control.StatusResponse {
