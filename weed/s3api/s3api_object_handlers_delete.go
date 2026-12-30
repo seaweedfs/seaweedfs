@@ -158,7 +158,7 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 		return buildDeleteCondition(want.ifMatch), false, s3a.checkDeleteIfMatch(bucket, object, versionId, versioningState, want.ifMatch, missingCode)
 	}
 	var lastModified time.Time
-	var size int64
+	var size uint64
 	var err error
 	if want.lastModified != "" {
 		if lastModified, err = parseHTTPDate(want.lastModified); err != nil {
@@ -166,7 +166,7 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 		}
 	}
 	if want.size != "" && err == nil {
-		size, err = strconv.ParseInt(want.size, 10, 64)
+		size, err = strconv.ParseUint(want.size, 10, 63)
 	}
 	if err != nil {
 		return nil, false, s3err.ErrInvalidArgument
@@ -185,7 +185,7 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 		return nil, false, s3err.ErrPreconditionFailed // a delete marker has no size, and no time to read
 	}
 	etag := s3a.getObjectETag(entry)
-	if want.size != "" && size != objectEntrySize(entry) ||
+	if want.size != "" && int64(size) != objectEntrySize(entry) ||
 		want.lastModified != "" && lastModified.Unix() != entry.GetAttributes().GetMtime() ||
 		want.ifMatch != "" && want.ifMatch != "*" && !s3a.etagMatches(want.ifMatch, etag, false) {
 		return nil, false, s3err.ErrPreconditionFailed

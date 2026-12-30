@@ -122,6 +122,7 @@ func TestDeleteChecksSizeAndTimeOfItsObject(t *testing.T) {
 		{deleteOf{size: "6", lastModified: date}, "PreconditionFailed"},
 		{deleteOf{size: "5", ifMatch: `"def456"`}, "PreconditionFailed"},
 		{deleteOf{size: "five"}, "InvalidArgument"},
+		{deleteOf{size: "-1"}, "InvalidArgument"},
 		{deleteOf{lastModified: "yesterday"}, "InvalidArgument"},
 	} {
 		for _, versioning := range versioningKept {
