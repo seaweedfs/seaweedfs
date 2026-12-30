@@ -726,22 +726,8 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	var buffer bytes.Buffer
 	// pre-size to the known chunk size; avoids bytes.Buffer's doubling regrowth
 	buffer.Grow(int(chunkView.ViewSize))
-	var shouldRetry bool
 	jwt := ChunkReadJwt(urlStrings, chunkView.FileId)
-	for _, urlString := range urlStrings {
-		shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
-			buffer.Write(data)
-		})
-		if !shouldRetry {
-			break
-		}
-		if err != nil {
-			glog.V(1).Infof("read %s failed, err: %v", chunkView.FileId, err)
-			buffer.Reset()
-		} else {
-			break
-		}
-	}
+	_, _, _, err = util_http.StreamChunk(ctx, util_http.ReachableFirst(urlStrings), func() string { return jwt }, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), 0, buffer.Write)
 	if err != nil {
 		return c.rememberSourceError(err)
 	}
