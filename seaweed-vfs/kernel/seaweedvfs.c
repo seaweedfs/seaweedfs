@@ -211,6 +211,13 @@ struct swvfs_mount {
 static LIST_HEAD(swvfs_mounts);
 static DECLARE_RWSEM(swvfs_sb_sem);
 
+/* Orders the writes to a file from all mounts, as an append asks for the size and
+ * then writes there. Of the inodes in swvfs_writers with one number. */
+struct swvfs_write_order {
+	struct mutex lock;
+	unsigned int users; /* under swvfs_lock */
+};
+
 /* Per-inode state beyond the generic struct inode. cache_gen counts invalidations
  * pushed for this inode, and its writes and setattrs; a slow getattr upcall snapshots it before the call and
  * re-checks after, dropping a reply that raced an invalidation instead of
@@ -231,6 +238,7 @@ struct swvfs_inode {
 	 * failed since the last of them. Under swvfs_lock. */
 	unsigned int writers;
 	struct hlist_node writers_node;
+	struct swvfs_write_order *order;
 	bool unsaved;
 	bool told;
 	u64 save_count;
@@ -2647,6 +2655,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
+	struct swvfs_write_order *order = SWVFS_I(inode)->order;
 	char *pbuf, *path;
 	size_t plen;
 	loff_t start, pos;
@@ -2664,6 +2673,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	plen = strlen(path);
 
 	inode_lock(inode);
+	mutex_lock(&order->lock);
 	if (iocb->ki_flags & IOCB_APPEND)
 		err = swvfs_refresh_size(file->f_path.dentry);
 	/* As in generic_file_write_iter, which this replaces: the position of an
@@ -2680,6 +2690,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			written = generic_write_checks(iocb, from);
 	}
 	if (written <= 0 || err) {
+		mutex_unlock(&order->lock);
 		inode_unlock(inode);
 		kfree(pbuf);
 		return err ? err : written;
@@ -2754,8 +2765,10 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					      (pos - 1) >> PAGE_SHIFT);
 	}
 	inode_unlock(inode);
+	/* Before the next write, which may be an append in another mount. */
 	if (pos > start)
 		swvfs_tell_other_mounts(inode);
+	mutex_unlock(&order->lock);
 	kfree(pbuf);
 	return written > 0 ? generic_write_sync(iocb, written) : err;
 }
@@ -2833,23 +2846,34 @@ static int seaweedvfs_fsync(struct file *file, loff_t start, loff_t end,
 static int seaweedvfs_open_file(struct inode *inode, struct file *file)
 {
 	struct swvfs_inode *si = SWVFS_I(inode), *other;
+	struct swvfs_write_order *order;
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
+	order = kzalloc(sizeof(*order), GFP_KERNEL);
+	if (!order)
+		return -ENOMEM;
+	mutex_init(&order->lock);
 	mutex_lock(&swvfs_lock);
 	if (!si->writers++) {
+		si->order = order;
 		/* It may have been written through another mount. */
 		hash_for_each_possible(swvfs_writers, other, writers_node,
 				       (u64)inode->i_ino) {
-			if (other->vfs_inode.i_ino == inode->i_ino &&
-			    other->save_count > si->save_count) {
+			if (other->vfs_inode.i_ino != inode->i_ino)
+				continue;
+			si->order = other->order;
+			if (other->save_count > si->save_count) {
 				si->save_count = other->save_count;
 				si->unsaved = other->unsaved;
 			}
 		}
 		hash_add(swvfs_writers, &si->writers_node, (u64)inode->i_ino);
+		si->order->users++;
 	}
 	mutex_unlock(&swvfs_lock);
+	if (!order->users)
+		kfree(order);
 	return 0;
 }
 
@@ -2866,6 +2890,9 @@ static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 		swvfs_note_lost(inode->i_ino, si);
 	if (!--si->writers) {
 		hash_del(&si->writers_node);
+		if (!--si->order->users)
+			kfree(si->order);
+		si->order = NULL;
 		si->unsaved = false;
 		si->told = false;
 		si->save_count = 0;
