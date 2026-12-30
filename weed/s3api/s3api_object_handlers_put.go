@@ -1555,7 +1555,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if echoChecksum {
 		responseMetadata.ChecksumHeaderName = checksumHeaderName
 		responseMetadata.ChecksumValue = checksumBase64
-		if !isMultipartPartRequest(r) {
+		if ranges == nil && !isMultipartPartRequest(r) {
 			responseMetadata.ChecksumType = s3_constants.ChecksumTypeFullObject
 		}
 	}

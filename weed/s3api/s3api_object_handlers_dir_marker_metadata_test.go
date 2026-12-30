@@ -768,6 +768,7 @@ func TestPostObjectStoresADirectoryMarker(t *testing.T) {
 				checksumName, checksum = s3_constants.AmzChecksumCRC64NVME, base64.StdEncoding.EncodeToString(h.Sum(nil))
 			}
 			require.Equal(t, checksum, rr.Header().Get(checksumName))
+			require.Equal(t, s3_constants.ChecksumTypeFullObject, rr.Header().Get(s3_constants.AmzChecksumType))
 			require.Equal(t, checksumName, string(marker.Extended[s3_constants.ExtChecksumAlgorithm]))
 			require.Equal(t, checksum, string(marker.Extended[s3_constants.ExtChecksumValue]))
 		})
