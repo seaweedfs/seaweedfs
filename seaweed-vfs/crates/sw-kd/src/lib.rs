@@ -561,6 +561,32 @@ fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
     attr
 }
 
+fn unsaved_inos(bufs: &Mutex<HashMap<String, WriteBuf>>) -> HashSet<u64> {
+    let bufs = bufs.lock().unwrap();
+    bufs.values().filter(|b| b.dirty).map(|b| b.ino).collect()
+}
+
+/// Whether a flush saved `ino` since `unsaved` was taken.
+fn saved_since(unsaved: &HashSet<u64>, bufs: &Mutex<HashMap<String, WriteBuf>>, ino: u64) -> bool {
+    unsaved.contains(&ino) && !unsaved_inos(bufs).contains(&ino)
+}
+
+/// LOOKUP and GETATTR run beside a FLUSH. If one saves the file meanwhile, the entry
+/// may be from before it, and the buffer no longer tells the size: ask again.
+async fn handle_attr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    loop {
+        let unsaved = unsaved_inos(&st.bufs);
+        let answer = if req.op == OP_LOOKUP {
+            handle_lookup(st, req, path).await
+        } else {
+            handle_getattr(st, req, path).await
+        };
+        if !saved_since(&unsaved, &st.bufs, answer.0.attr.ino) {
+            return answer;
+        }
+    }
+}
+
 async fn handle_lookup(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     let (dir, name) = split_path(path);
     match st.client.lookup_entry(dir, name).await {
@@ -2205,8 +2231,7 @@ async fn dispatch(
     data: &[u8],
 ) -> (SwvfsReply, Vec<u8>) {
     match req.op {
-        OP_LOOKUP => handle_lookup(st, req, path1).await,
-        OP_GETATTR => handle_getattr(st, req, path1).await,
+        OP_LOOKUP | OP_GETATTR => handle_attr(st, req, path1).await,
         OP_READDIR => handle_readdir(st, req, path1).await,
         OP_READ => handle_read(st, req, path1).await,
         OP_CREATE => handle_create(st, req, path1, false).await,
@@ -2851,6 +2876,28 @@ mod sched_tests {
         req.valid = valid;
         req.mode = mode;
         req
+    }
+
+    #[test]
+    fn a_flush_during_a_lookup_is_noticed() {
+        let buf = |ino| {
+            let mut b = WriteBuf::from_entry(ino, &Entry::default(), 1024);
+            b.dirty = true;
+            b
+        };
+        let bufs = Mutex::new(HashMap::from([
+            ("/a".to_string(), buf(7)),
+            ("/link".to_string(), buf(7)),
+            ("/b".to_string(), buf(8)),
+        ]));
+        let unsaved = unsaved_inos(&bufs);
+        assert!(!saved_since(&unsaved, &bufs, 7), "nothing was saved");
+        bufs.lock().unwrap().get_mut("/a").unwrap().dirty = false;
+        assert!(!saved_since(&unsaved, &bufs, 7), "the link is unsaved");
+        bufs.lock().unwrap().remove("/link"); // as RELEASE does
+        assert!(saved_since(&unsaved, &bufs, 7));
+        assert!(!saved_since(&unsaved, &bufs, 8), "another file");
+        assert!(!saved_since(&unsaved_inos(&bufs), &bufs, 7), "saved before");
     }
 
     #[test]
