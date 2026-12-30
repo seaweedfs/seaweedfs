@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Two sw-fuse mounts of one filer: the POSIX smoke test, large directories,
-# random reads, and the inode numbers and hard links that both show.
+# random reads, attribute changes against writes, and the inode numbers and hard
+# links that both show.
 # With "secure", the same of a cluster with mutual TLS for gRPC, HTTPS, and signed
 # reads and writes. With "signed", the same without TLS for gRPC, where the filer
 # wants signed metadata subscriptions.
@@ -60,7 +61,7 @@ secure() {
 } 2>openssl.log
 
 TESTS_TO_RUN=("posix_itest.sh $WORK/a" "shared_inodes.sh $WORK/a $WORK/b"
-    "large_dir.sh $WORK/a" "random_read.sh $WORK/b 16 100")
+    "concurrent_attrs.sh $WORK/a $WORK/b" "large_dir.sh $WORK/a" "random_read.sh $WORK/b 16 100")
 MOUNT_ARGS=()
 MODE="${1:-}"
 [[ "$WEED_BIN" != */* ]] || WEED_BIN="$(realpath "$WEED_BIN")"

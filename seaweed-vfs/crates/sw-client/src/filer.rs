@@ -383,6 +383,26 @@ pub enum PatchRefused {
     Xattr,
 }
 
+/// What became of [`FilerClient::change_entry`].
+#[derive(Debug)]
+pub enum EntryChange<R> {
+    /// The entry as it is stored now.
+    Stored(Entry, LogPos),
+    /// The change gave this up; nothing was stored.
+    Refused(R),
+    /// The path names nothing.
+    Missing,
+    /// Other clients changed the entry each time before the change was stored.
+    Contended,
+}
+
+/// How often [`FilerClient::change_entry`] sends a change, as `weed mount` does.
+const MAX_ENTRY_CHANGES: u32 = 30;
+
+/// The step by which the wait for a filer that answers with a refused entry
+/// grows.
+const STALE_LOOKUP_WAIT: Duration = Duration::from_millis(5);
+
 fn condition(clause: write_condition::Clause) -> Option<WriteCondition> {
     Some(WriteCondition {
         clauses: vec![clause],
@@ -890,28 +910,88 @@ impl FilerClient {
         signature: i32,
         expected_inode: u64,
     ) -> Result<LogPos> {
-        let req = UpdateEntryRequest {
-            directory: directory.to_string(),
-            entry: Some(entry),
-            signatures: vec![signature],
-            condition: (expected_inode != 0)
-                .then(|| same_inode(expected_inode))
-                .flatten(),
-            ..Default::default()
-        };
-        match self.inner.update_entry(req).await {
-            Ok(resp) => {
-                let resp = resp.into_inner();
-                Ok(LogPos {
-                    ts_ns: resp.log_ts_ns,
-                    signature: resp.log_signature,
-                })
-            }
+        let condition = (expected_inode != 0)
+            .then(|| same_inode(expected_inode))
+            .flatten();
+        match self
+            .send_update(directory, entry, signature, condition)
+            .await
+        {
+            Ok(pos) => Ok(pos),
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
                 bail!("stale inode: {}", status.message())
             }
             Err(status) => Err(status).context("UpdateEntry RPC failed"),
         }
+    }
+
+    async fn send_update(
+        &mut self,
+        directory: &str,
+        entry: Entry,
+        signature: i32,
+        condition: Option<WriteCondition>,
+    ) -> std::result::Result<LogPos, tonic::Status> {
+        let req = UpdateEntryRequest {
+            directory: directory.to_string(),
+            entry: Some(entry),
+            signatures: vec![signature],
+            condition,
+            ..Default::default()
+        };
+        let resp = self.inner.update_entry(req).await?.into_inner();
+        Ok(LogPos {
+            ts_ns: resp.log_ts_ns,
+            signature: resp.log_signature,
+        })
+    }
+
+    /// Apply `change` to the entry `name` and store it if nobody changed the
+    /// entry since it was read. Otherwise read it again and apply `change` to
+    /// what it is now, so that nothing another client wrote is undone. `change`
+    /// has to check on each call that the entry is still the object it is for.
+    pub async fn change_entry<R>(
+        &mut self,
+        directory: &str,
+        name: &str,
+        signature: i32,
+        mut change: impl FnMut(&mut Entry) -> std::result::Result<(), R>,
+    ) -> Result<EntryChange<R>> {
+        let mut refused = None;
+        for attempt in 0..MAX_ENTRY_CHANGES {
+            let mut found = self.lookup_entry(directory, name).await?;
+            if found.is_some() && found == refused {
+                // The filer that checks the condition can be ahead of this one.
+                tokio::time::sleep(STALE_LOOKUP_WAIT * attempt).await;
+                found = self.lookup_entry(directory, name).await?;
+            }
+            let Some(read) = found else {
+                return Ok(EntryChange::Missing);
+            };
+            let mut entry = read.clone();
+            if let Err(why) = change(&mut entry) {
+                return Ok(EntryChange::Refused(why));
+            }
+            let unchanged = condition(write_condition::Clause {
+                kind: write_condition::Kind::IfEntryEqual as i32,
+                expected_entry: Some(read.clone()),
+                ..Default::default()
+            });
+            match self
+                .send_update(directory, entry.clone(), signature, unchanged)
+                .await
+            {
+                Ok(pos) => return Ok(EntryChange::Stored(entry, pos)),
+                Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+                    refused = Some(read);
+                }
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    return Ok(EntryChange::Missing);
+                }
+                Err(status) => return Err(status).context("UpdateEntry RPC failed"),
+            }
+        }
+        Ok(EntryChange::Contended)
     }
 
     /// Set or, without a `value`, remove one extended attribute, atomically
