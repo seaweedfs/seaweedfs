@@ -96,11 +96,12 @@ func TestALocalWriteThatWaitsEndsAtTheFence(t *testing.T) {
 	})
 }
 
-// A command that waited all the time that another replica was the primary
-// writes nothing when this store numbers entries again: its guest may have
-// written the block to the other primary since. The next command is admitted.
+// A write that waited all the time that another replica was the primary writes
+// nothing when this store numbers entries again: its guest may have written the
+// block to the other primary since. So does the first write of a command that
+// arrived before the fence. The next one is admitted.
 func TestACommandFromBeforeTheFenceWritesNothingAfterIt(t *testing.T) {
-	for _, tc := range localWrites[:2] { // a rewrite is no command of a guest
+	for _, tc := range localWrites {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := waits.Deadline(t, t.Context(), 20*time.Second)
 			defer cancel()
@@ -110,10 +111,11 @@ func TestACommandFromBeforeTheFenceWritesNothingAfterIt(t *testing.T) {
 			s.testAfterAdmit = gate.Arrive
 			next := s.NextLSN()
 			ended := make(chan error, 1)
-			go func() { ended <- tc.write(WithWALWriteArrival(ctx, s, time.Time{}), s) }()
+			go func() { ended <- tc.write(ctx, s) }()
 			if err := gate.Arrived(ctx, "the write is admitted"); err != nil {
 				t.Fatal(err)
 			}
+			command := WithWALWriteArrival(ctx, s, time.Time{})
 			s.FenceLocalWrites()
 			s.AdmitLocalWrites()
 			gate.Release()
@@ -121,8 +123,11 @@ func TestACommandFromBeforeTheFenceWritesNothingAfterIt(t *testing.T) {
 				t.Fatalf("the write ended with %v (%v), next LSN %d; want %v and %d", err, rerr, s.NextLSN(), ErrLocalWritesFenced, next)
 			}
 			s.testAfterAdmit = nil
-			if err := tc.write(WithWALWriteArrival(ctx, s, time.Time{}), s); err != nil {
-				t.Fatalf("the next command: %v", err)
+			if err := tc.write(command, s); !errors.Is(err, ErrLocalWritesFenced) || s.NextLSN() != next {
+				t.Fatalf("the first write of a command from before the fence: %v, next LSN %d; want %v and %d", err, s.NextLSN(), ErrLocalWritesFenced, next)
+			}
+			if err := tc.write(ctx, s); err != nil {
+				t.Fatalf("the next write: %v", err)
 			}
 		})
 	}

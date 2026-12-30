@@ -516,6 +516,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	if v := s.v3; v != nil && v.layoutFresh.Load() {
 		return 0, ErrLayoutFresh
 	}
+	ctx = WithWALWriteArrival(ctx, s, time.Time{})
 	deadline := s.writeAdmissionDeadline(ctx)
 	if err := s.acquireWriteLock(ctx, deadline, s.captureMu.TryRLock, s.captureMu.RLock); err != nil {
 		return 0, err
@@ -537,6 +538,7 @@ func (s *WALStore) RewriteBlock(ctx context.Context, lba uint32, expect uint64) 
 	if v := s.v3; v != nil && v.layoutFresh.Load() {
 		return 0, nil, ErrLayoutFresh
 	}
+	ctx = WithWALWriteArrival(ctx, s, time.Time{})
 	deadline := s.writeAdmissionDeadline(ctx)
 	if err := s.lockCaptureExclusive(ctx, deadline); err != nil {
 		return 0, nil, err
@@ -698,6 +700,7 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	if v := s.v3; v != nil && v.layoutFresh.Load() {
 		return nil, ErrLayoutFresh
 	}
+	ctx = WithWALWriteArrival(ctx, s, time.Time{})
 	deadline := s.writeAdmissionDeadline(ctx)
 	if err := s.acquireWriteLock(ctx, deadline, s.captureMu.TryRLock, s.captureMu.RLock); err != nil {
 		return nil, err
