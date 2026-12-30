@@ -110,6 +110,33 @@ func TestReplayOfDeleteOlderThanTheFoldersDelete(t *testing.T) {
 	}
 }
 
+// The first copy of a peer's tree can hold what another peer has deleted since.
+func TestTraversedEntryOlderThanPeersDelete(t *testing.T) {
+	base := time.Now().Add(-time.Minute).UnixNano()
+	f := newReplayTestFiler(newStubFilerStore())
+	if err := f.Replay(replayEvent("/", "d", "", true, base+2)); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	for _, tt := range []struct {
+		path        util.FullPath
+		stampTsNs   int64
+		wantMissing bool
+	}{
+		{"/d", base + 1, true},
+		{"/d/old", base + 1, true},
+		{"/d/new", base + 3, false},
+		{"/d/unstamped", 0, false},
+	} {
+		entry := &Entry{FullPath: tt.path, Attr: Attr{Mtime: time.Unix(0, base)}, CommitTsNs: tt.stampTsNs}
+		if err := f.applyTraversedEntry(context.Background(), entry, max(tt.stampTsNs, base)); err != nil {
+			t.Fatalf("applyTraversedEntry %s: %v", tt.path, err)
+		}
+		if _, err := f.Store.FindEntry(context.Background(), tt.path); errors.Is(err, filer_pb.ErrNotFound) != tt.wantMissing {
+			t.Errorf("%s: %v, want missing %v", tt.path, err, tt.wantMissing)
+		}
+	}
+}
+
 func TestReplayedDeletesAreBounded(t *testing.T) {
 	var d replayedDeletes
 	base := time.Now().UnixNano()

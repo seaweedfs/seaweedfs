@@ -1446,6 +1446,11 @@ func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs 
 	}
 	unlock := f.lockReplayPaths(entry.FullPath, "")
 	defer unlock()
+	// Without a stamp, only its mtime is known, which can be from before the delete
+	// although the entry was made after it.
+	if entry.CommitTsNs != 0 && f.replayedDeletes.after(entry.FullPath, entry.CommitTsNs) {
+		return nil
+	}
 	localTsNs, err := f.localCommitTsNs(ctx, entry.FullPath)
 	if err != nil {
 		return fmt.Errorf("check local state for %s: %w", entry.FullPath, err)
