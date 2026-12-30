@@ -128,6 +128,8 @@ impl UnsavedWrites<'_> {
         entry.chunks = compact_shadowed(before.iter().chain(&new).cloned().collect());
         let covered = unpublished_covered(&new, &before, &entry.chunks);
         entry.chunks.extend(covered);
+        // In order, they need no overlap resolution to be read.
+        entry.chunks.sort_by_key(|c| c.offset);
         Ok(())
     }
 }

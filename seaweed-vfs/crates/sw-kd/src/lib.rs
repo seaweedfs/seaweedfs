@@ -3882,7 +3882,7 @@ mod setattr_tests {
         let (filer, mut st, file) = unsaved(write, append_and_chmod_once).await;
         assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, 0);
         let stored = filer.entry().unwrap();
-        assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10), ("3,c", 1)]);
+        assert_eq!(chunks(&stored), [("1,a", 10), ("3,c", 1), ("2,b", 10)]);
         let a = stored.attributes.as_ref().unwrap();
         assert_eq!((a.file_size, a.file_mode), (20, 0o700));
         let bufs = st.bufs.lock().unwrap();
@@ -4017,7 +4017,7 @@ mod setattr_tests {
         assert!(failures > 0);
         let stored = filer.entry().unwrap();
         assert_eq!(stored.chunks.len(), 32);
-        assert_eq!(chunks(&stored).last(), Some(&("3,c", 1)));
+        assert!(chunks(&stored).contains(&("3,c", 1)));
     }
 
     #[tokio::test]
