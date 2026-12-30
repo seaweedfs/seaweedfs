@@ -42,7 +42,6 @@ func TestExecutor_FeedLiveWrite_LogsNoWrite(t *testing.T) {
 
 	starting, cut := newRecordingSessionSink(), newRecordingSessionSink()
 	release := make(chan struct{})
-	defer close(release)
 	starting.startBlocksUntil = release
 	cut.notifyErr = ErrSinkBarrierSealed
 	for _, c := range []struct {
@@ -68,6 +67,9 @@ func TestExecutor_FeedLiveWrite_LogsNoWrite(t *testing.T) {
 			}
 			exec := NewBlockExecutorWithDualLane(storage.NewBlockStore(8, 4096), "127.0.0.1:1", "127.0.0.1:2", recovery.NewPeerShipCoordinator(), "r1")
 			t.Cleanup(exec.Stop)
+			if c.sink == starting {
+				t.Cleanup(func() { close(release) }) // Stop waits for the session's sender
+			}
 			lineage := shipTestLineage()
 			session, err := exec.registerSession(lineage)
 			if err != nil {

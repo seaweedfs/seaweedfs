@@ -117,8 +117,13 @@ func TestReplicationVolume_ReplicatedWritesAndSyncsDoNotLogEach(t *testing.T) {
 		if got := logged("info"); got != "" {
 			t.Fatalf("%s: %d writes and a sync logged %d lines; first: %q", state, writes, strings.Count(got, "\n"), firstLine(got))
 		}
-		if got := strings.Count(logged("debug"), "\n"); got < writes {
-			t.Fatalf("%s: %d writes and a sync logged %d lines at debug", state, writes, got)
+		got := logged("debug")
+		if n := strings.Count(got, "replication: ship "); n != writes {
+			t.Fatalf("%s: %d writes logged %d lines at debug", state, writes, n)
+		}
+		// The barrier's request and its answer. A degraded peer gets none.
+		if n := strings.Count(got, "replication: barrier "); state == "healthy" && n != 2 {
+			t.Fatalf("a sync logged %d lines at debug; want 2:\n%s", n, got)
 		}
 	}
 }
