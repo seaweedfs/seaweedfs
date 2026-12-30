@@ -100,12 +100,16 @@ func (d *DiskReads) wait() error {
 func (d *DiskReads) giveUp() error {
 	for {
 		n := d.running.Load()
-		if n <= MaxDiskReads {
-			<-d.ended
-			return nil
+		if n > MaxDiskReads {
+			if d.running.CompareAndSwap(n, n-1) {
+				return ErrDiskHangs
+			}
+			continue
 		}
-		if d.running.CompareAndSwap(n, n-1) {
-			return ErrDiskHangs
+		select {
+		case <-d.ended:
+			return nil
+		case <-time.After(time.Millisecond): // a read that came later may have taken it
 		}
 	}
 }

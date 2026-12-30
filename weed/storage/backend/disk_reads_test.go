@@ -103,6 +103,23 @@ func TestReadsKeepTheirPlaces(t *testing.T) {
 	require.Empty(t, reads.ended)
 }
 
+// One read has ended for another that gives up, but a third takes its place first.
+func TestReadThatLostItsPlaceIsRefused(t *testing.T) {
+	reads := DiskReadsOf(t.TempDir())
+	reads.running.Store(MaxDiskReads)
+	refused := make(chan error, 1)
+	go func() { refused <- reads.giveUp() }()
+	time.Sleep(20 * time.Millisecond)
+	reads.running.Add(1)
+	select {
+	case err := <-refused:
+		require.ErrorIs(t, err, ErrDiskHangs)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read waits for as long as the disk hangs")
+	}
+	require.EqualValues(t, MaxDiskReads, reads.running.Load())
+}
+
 // Parallel reads of cached data, which wait for nothing but the count of the reads.
 func BenchmarkDiskFileReadAt(b *testing.B) {
 	name := filepath.Join(b.TempDir(), "1.dat")
