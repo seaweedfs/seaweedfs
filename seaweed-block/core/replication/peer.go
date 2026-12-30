@@ -160,6 +160,13 @@ type ReplicaPeer struct {
 	// reconcile and marks the peer Healthy only if it has not moved since
 	// (HealIfInSync), so a heal never overwrites a fact it did not see.
 	degrades uint64
+	// live: the reconcile of a heal put the live lane right behind the peer's
+	// end (resumeLive); degrades was liveAt when that heal began. Writes then
+	// ship although the peer is not Healthy yet, or those between the heal's
+	// verdict and its commit would be missing from a Healthy peer. Any degrade
+	// ends it.
+	live   bool
+	liveAt uint64
 	// beforeHealCommit, nil in production, runs in HealIfInSync between the
 	// heal's verdict and its commit: tests land a newer fact there.
 	beforeHealCommit func()
@@ -179,7 +186,7 @@ type ReplicaPeer struct {
 	// reconcile, installed by the owning ReplicationVolume, compares the
 	// peer's (last data epoch, end) with the primary's epoch table in a
 	// barrier of this session. nil = no table (length only).
-	reconcile func(ctx context.Context) (inSync, diverged bool, reason string)
+	reconcile func(ctx context.Context, seen uint64) (inSync, diverged bool, reason string)
 
 	// Probe cooldown / in-flight state. All fields read+written
 	// under p.mu only.
@@ -668,7 +675,7 @@ func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryL
 	peerLineage := p.lineage
 	targetID := p.target.ReplicaID
 	executor := p.executor
-	allowSteady := p.state == ReplicaHealthy
+	allowSteady := p.state == ReplicaHealthy || (p.live && p.liveAt == p.degrades)
 	p.mu.Unlock()
 
 	disposition, err := executor.FeedLiveWrite(targetID, peerLineage, allowSteady, lba, lsn, data)
@@ -768,6 +775,49 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 	p.storeID = ack.StoreID
 	p.mu.Unlock()
 	return ack, nil
+}
+
+// resumeLive sends the peer, on its live session, the entries above endLSN,
+// the end it has just reported in a barrier, through head, and lets the writes
+// after them follow (see live; seen is its degrades when the heal began).
+// Worker-only, like barrier.
+func (p *ReplicaPeer) resumeLive(endLSN, head, seen uint64) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return fmt.Errorf("replication: resume live: peer %s closed", p.target.ReplicaID)
+	}
+	lineage := p.lineage
+	p.mu.Unlock()
+	if err := p.executor.ResumeLive(p.target.ReplicaID, lineage, endLSN, head); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if seen == p.degrades { // else a newer heal may have opened the lane
+		p.live, p.liveAt = true, seen
+	}
+	p.mu.Unlock()
+	log.Printf("replication: peer %s live lane resumed from lsn=%d", p.target.ReplicaID, endLSN+1)
+	return nil
+}
+
+// laneEnd returns the last entry that the live lane has sent to a Healthy peer;
+// ok is false for any other one, which may lack earlier entries. Worker-only,
+// like barrier.
+func (p *ReplicaPeer) laneEnd() (lsn uint64, ok bool) {
+	if p.State() != ReplicaHealthy {
+		return 0, false
+	}
+	return p.executor.WalShipperFor(p.target.ReplicaID).Cursor(), true
+}
+
+// liveLaneOn reports whether the live lane writes to the connection that a
+// barrier asks on. Worker-only, like barrier.
+func (p *ReplicaPeer) liveLaneOn() bool {
+	p.mu.Lock()
+	lineage := p.lineage
+	p.mu.Unlock()
+	return p.executor.LiveLaneOn(p.target.ReplicaID, lineage)
 }
 
 // learnStore asks the peer for its store with a barrier at LSN 0 and
@@ -974,7 +1024,7 @@ func (p *ReplicaPeer) setBeforeHealCommit(fn func()) {
 	p.mu.Unlock()
 }
 
-func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context) (inSync, diverged bool, reason string)) {
+func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context, seen uint64) (inSync, diverged bool, reason string)) {
 	p.mu.Lock()
 	p.reconcile = fn
 	p.mu.Unlock()
@@ -999,7 +1049,7 @@ func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 		}
 		return p.setState(ReplicaHealthy, &seen)
 	}
-	inSync, diverged, reason := fn(ctx)
+	inSync, diverged, reason := fn(ctx, seen)
 	switch {
 	case inSync:
 		if beforeCommit != nil {
