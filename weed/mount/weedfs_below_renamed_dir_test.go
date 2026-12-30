@@ -318,8 +318,8 @@ func TestDirectoryFoundWhileTheOneAboveIsRenamedGoesAlong(t *testing.T) {
 	}
 }
 
-// A rename from before a directory was at its name does not move it: such as
-// one entered by its handle.
+// A rename from before a directory was at its name does not move it: neither one
+// entered by its handle, nor one whose name passes to another inode of it.
 func TestEarlierRenameOfTheNameAboveMovesNothing(t *testing.T) {
 	const sub = oldDirName + "/sub"
 	table := func(t *testing.T) *WFS {
@@ -342,6 +342,19 @@ func TestEarlierRenameOfTheNameAboveMovesNothing(t *testing.T) {
 			t.Fatal("the handle is refused")
 		}
 		check(t, wfs, dirNumber+2)
+	})
+	t.Run("its name passed on", func(t *testing.T) {
+		wfs := table(t)
+		const before, joined = util.FullPath("/run/before"), util.FullPath("/run/joined")
+		earlier := wfs.inodeToPath.Lookup(before, 1, true, false, dirNumber+2, true)
+		later := wfs.inodeToPath.Lookup(joined, 1, true, false, dirNumber+2, true)
+		peerRenamesNumberedDir(wfs, before, joined, dirNumber+2)
+		peerRenamesDir(wfs, oldDirName, newDirName)
+		wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber+1, true)
+		peerRenamesNumberedDir(wfs, joined, sub, dirNumber+2)
+		check(t, wfs, earlier)
+		wfs.inodeToPath.Forget(later, 1, nil, nil)
+		check(t, wfs, earlier)
 	})
 }
 
