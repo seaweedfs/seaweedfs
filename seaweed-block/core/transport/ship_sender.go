@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/recovery"
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 type LiveWriteDisposition int
@@ -93,20 +94,18 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 			// Emitted only if this push wrote it; the answer comes back
 			// from the same call through bridge, sender and sink.
 			if !wrote {
-				entry := e.walShipperEntryFor(replicaID)
-				log.Printf("transport: live write not emitted replica=%s lsn=%d route=recovery shipper=%p mode=%s cursor=%d",
-					replicaID, lsn, entry.shipper, entry.shipper.Mode(), entry.shipper.Cursor())
+				logging.Debugf("transport: live write not emitted replica=%s lsn=%d route=recovery", replicaID, lsn)
 				return LiveWriteNotEmitted, nil
 			}
 			return LiveWriteEmitted, nil
 		}
 		if errors.Is(err, recovery.ErrSessionNotLiveReady) {
-			log.Printf("transport: live write retained replica=%s lsn=%d (recovery session registered but not live-ready)",
+			logging.Debugf("transport: live write retained replica=%s lsn=%d (recovery session registered but not live-ready)",
 				replicaID, lsn)
 			return LiveWriteRetained, nil
 		}
 		if errors.Is(err, ErrSinkBarrierSealed) {
-			log.Printf("transport: live write retained replica=%s lsn=%d (recovery barrier cut established)",
+			logging.Debugf("transport: live write retained replica=%s lsn=%d (recovery barrier cut established)",
 				replicaID, lsn)
 			return LiveWriteRetained, nil
 		}
@@ -124,7 +123,7 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 		// claimed this live write.
 	}
 	if !allowSteady {
-		log.Printf("transport: live write retained replica=%s lsn=%d (steady disallowed; recovery will replay)",
+		logging.Debugf("transport: live write retained replica=%s lsn=%d (steady disallowed; recovery will replay)",
 			replicaID, lsn)
 		return LiveWriteRetained, nil
 	}
@@ -214,9 +213,7 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 			replicaID, lsn, err)
 	}
 	if !wrote {
-		s := entry.shipper
-		log.Printf("transport: live write not emitted replica=%s lsn=%d route=steady shipper=%p current=%p mode=%s cursor=%d",
-			replicaID, lsn, s, e.WalShipperFor(replicaID), s.Mode(), s.Cursor())
+		logging.Debugf("transport: live write not emitted replica=%s lsn=%d route=steady", replicaID, lsn)
 		return LiveWriteNotEmitted, nil
 	}
 	return LiveWriteEmitted, nil
