@@ -483,6 +483,28 @@ func TestCatchUpRefused(t *testing.T) {
 	expectError("closed", c.has)
 }
 
+// A delete that the other replica took before our write does not undo it when our
+// record cannot be read just now.
+func TestCatchUpWhileTheDiskHangs(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "old", c.ours, c.theirs)
+	c.write(2, "old", c.ours, c.theirs)
+	c.delete(1, c.theirs)
+	c.ours.lastAppendAtNs = uint64(time.Now().Add(time.Hour).UnixNano())
+	c.write(1, "new", c.ours)
+	c.write(2, "new", c.ours)
+	dat := c.begin()
+	t.Run("hangs", func(t *testing.T) {
+		hangDisk(t, c.ours.dir)
+		if err := c.apply(dat); !errors.Is(err, backend.ErrDiskHangs) {
+			t.Error(err)
+		}
+	})
+	c.expect(1, "new")
+	c.expect(2, "new")
+	c.expectDone(0, 0, 0)
+}
+
 func TestForEachRecord(t *testing.T) {
 	c := newCatchUpTest(t, NeedleMapInMemory, "")
 	c.write(1, "a", c.theirs)

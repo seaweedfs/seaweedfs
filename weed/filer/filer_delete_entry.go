@@ -68,6 +68,25 @@ func IsMetadataOnlyDelete(oldEntry *filer_pb.Entry) bool {
 	return marked
 }
 
+// ExtReplacedByRenameKey marks the entry in the delete event of a file that a
+// rename replaced. The event of the rename follows and brings the new file, so a
+// filer that applies both to its own store leaves the old one there until then.
+// It is set on the event only, like ExtKeepRemoteObjectKey.
+const ExtReplacedByRenameKey = "Seaweed-X-Replaced-By-Rename"
+
+// IsReplacedByRename reports a delete event's entry marked with
+// ExtReplacedByRenameKey.
+func IsReplacedByRename(oldEntry *filer_pb.Entry) bool {
+	_, marked := oldEntry.GetExtended()[ExtReplacedByRenameKey]
+	return marked
+}
+
+// dropEventMarks takes what is set on events only off an entry to store.
+func dropEventMarks(entry *Entry) {
+	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	delete(entry.Extended, ExtReplacedByRenameKey)
+}
+
 type keepRemoteObjectKey struct{}
 
 // WithKeepRemoteObject marks a delete as metadata-only: neither the filer nor
@@ -107,12 +126,17 @@ func deleteEventEntry(ctx context.Context, entry *Entry) *Entry {
 	if !keepsRemoteObject(ctx) {
 		return entry
 	}
+	return MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+}
+
+// MarkedForEvent returns a copy of entry with key set, for an event.
+func MarkedForEvent(entry *Entry, key string) *Entry {
 	marked := entry.ShallowClone()
 	marked.Extended = maps.Clone(entry.Extended)
 	if marked.Extended == nil {
 		marked.Extended = map[string][]byte{}
 	}
-	marked.Extended[ExtKeepRemoteObjectKey] = []byte("true")
+	marked.Extended[key] = []byte("true")
 	return marked
 }
 
@@ -467,7 +491,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 				// still-existing remote children
 				f.unnoteRemoteDeletion(entry.FullPath, dirTombstoneTs)
 				glog.ErrorfCtx(ctx, "list folder %s: %v", entry.FullPath, err)
-				return fmt.Errorf("list folder %s: %v", entry.FullPath, err)
+				return fmt.Errorf("list folder %s: %w", entry.FullPath, err)
 			}
 			if lastFileName == "" && !isRecursive && len(entries) > 0 {
 				// only for first iteration in the loop
@@ -509,7 +533,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 							continue
 						}
 					}
-					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
+					if len(sub.HardLinkId) == 0 {
+						f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
+					}
 					subRule := f.FilerConf.MatchStorageRule(string(sub.FullPath))
 					subChunksToDelete := &chunksToDelete
 					if shouldDeleteChunks && subRule.GetFsync() {
@@ -518,7 +544,11 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if len(sub.HardLinkId) != 0 {
 						// it goes now, the way a single delete takes it;
 						// DeleteFolderChildren below takes the other children
-						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks)
+						if err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks, isFromOtherCluster); err != nil && ignoreRecursiveError {
+							// it goes with the others after all; without the count,
+							// a mount takes the file for gone and drops its writes
+							f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
+						}
 					} else {
 						noteIndexed(sub)
 						if shouldDeleteChunks && !subRule.DisableChunkDeletion {
@@ -763,7 +793,10 @@ func (f *Filer) hardLinkIsOrphaned(ctx context.Context, entry *Entry) bool {
 // that was the file's last link (lastLinkDropped). Left to DeleteFolderChildren,
 // the name would go without its link dropped, and a store that deletes in
 // batches and fails part way would leave the names it did delete counted.
-func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteChunks bool) error {
+//
+// It announces the name with the count of now: another name in the folder can
+// have gone since the listing.
+func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteChunks, isFromOtherCluster bool) error {
 	// the count listed with sub may be a page old
 	entry, err := f.Store.FindEntry(ctx, sub.FullPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
@@ -775,6 +808,7 @@ func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteCh
 	if err := f.deleteStoredEntry(ctx, entry); err != nil {
 		return err
 	}
+	f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, nil)
 	if shouldDeleteChunks && (len(entry.HardLinkId) == 0 || f.lastLinkDropped(ctx, entry)) {
 		// now, not with the folder's other chunks: the name and the record
 		// are gone, so nothing would find these chunks again if the rest

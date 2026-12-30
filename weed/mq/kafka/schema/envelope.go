@@ -3,6 +3,7 @@ package schema
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
@@ -110,20 +111,50 @@ func ParseConfluentProtobufEnvelopeWithIndexCount(data []byte, expectedIndexCoun
 		OriginalBytes: data,
 	}
 
-	// Parse the expected number of indexes
-	offset := 5
-	for i := 0; i < expectedIndexCount && offset < len(data); i++ {
-		index, bytesRead := readVarint(data[offset:])
-		if bytesRead == 0 {
-			// Invalid varint, stop parsing
-			break
+	if expectedIndexCount > 0 {
+		indexes, n := readMessageIndexes(data[5:])
+		if len(indexes) != expectedIndexCount {
+			return nil, false
 		}
-		envelope.Indexes = append(envelope.Indexes, int(index))
-		offset += bytesRead
+		envelope.Indexes, envelope.Payload = indexes, data[5+n:]
 	}
-
-	envelope.Payload = data[offset:]
 	return envelope, true
+}
+
+// appendMessageIndexes appends the list Confluent's Protobuf serializers write between the schema ID
+// and the message: how deep the message is and its index at each level, as zigzag varints, or a single
+// 0 for the first message
+func appendMessageIndexes(b []byte, indexes []int) []byte {
+	if len(indexes) == 1 && indexes[0] == 0 {
+		return append(b, 0)
+	}
+	b = binary.AppendVarint(b, int64(len(indexes)))
+	for _, index := range indexes {
+		b = binary.AppendVarint(b, int64(index))
+	}
+	return b
+}
+
+// readMessageIndexes reads such a list at the start of data, returning its indexes and its length,
+// which is 0 when data does not start with one
+func readMessageIndexes(data []byte) (indexes []int, n int) {
+	count, n := binary.Varint(data)
+	// each index takes a byte or more
+	if n <= 0 || count < 0 || count > int64(len(data)-n) {
+		return nil, 0
+	}
+	if count == 0 {
+		return []int{0}, n
+	}
+	for range count {
+		index, m := binary.Varint(data[n:])
+		if m <= 0 || index < 0 || index > math.MaxInt {
+			return nil, 0
+		}
+		indexes = append(indexes, int(index))
+		n += m
+	}
+	return indexes, n
 }
 
 // IsSchematized checks if the given bytes represent a Confluent-framed message
@@ -156,12 +187,9 @@ func CreateConfluentEnvelope(format Format, schemaID uint32, indexes []int, payl
 	result[0] = 0x00 // Magic byte
 	binary.BigEndian.PutUint32(result[1:5], schemaID)
 
-	// For Protobuf, add indexes as varints
+	// For Protobuf, the message-index list; without one the message follows the schema ID
 	if format == FormatProtobuf && len(indexes) > 0 {
-		for _, index := range indexes {
-			varintBytes := encodeVarint(uint64(index))
-			result = append(result, varintBytes...)
-		}
+		result = appendMessageIndexes(result, indexes)
 	}
 
 	// Append the actual payload

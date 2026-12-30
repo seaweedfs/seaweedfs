@@ -58,6 +58,14 @@ With the packages installed, `mount -t seaweedvfs localhost:18888 /mnt/seaweed`
 does all three steps of the kernel mount, also from `/etc/fstab`. See
 [`packaging/README.md`](packaging/README.md).
 
+## Security
+
+Both mounts read `security.toml` where `weed` looks for it: the working
+directory, `~/.seaweedfs`, `/usr/local/etc/seaweedfs` and `/etc/seaweedfs`, with
+`WEED_*` variables over it. They use `[grpc.client]`, `[https.client]`,
+`[jwt.signing.read]`, and `[jwt.filer_signing]` where the filers ask for it on
+metadata subscriptions. A file that cannot be read stops the mount.
+
 ## Locks
 
 `flock` and `fcntl` locks work within one machine. To have them honoured by
@@ -78,6 +86,7 @@ renames and a restart of the daemon; see
 cargo test
 tests/posix_itest.sh <mountpoint>                      # either mount
 tests/shared_inodes.sh <mountpoint> <other mountpoint> # two mounts of one filer
+tests/concurrent_attrs.sh <mountpoint> <other mountpoint> # writes and attribute changes of two mounts
 tests/pjdfstest/run.sh                                 # sw-fuse, starts its own cluster
 sudo tests/nfs_export.sh                               # kernel mount over NFS
 ```

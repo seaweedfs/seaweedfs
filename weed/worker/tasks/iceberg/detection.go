@@ -456,7 +456,7 @@ func (h *Handler) tableNeedsMaintenance(
 		}
 		computedPlanningIndexes[op] = index
 		if index != nil {
-			if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, index); err != nil {
+			if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, index); err != nil {
 				glog.V(2).Infof("iceberg maintenance: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
 			}
 		}
@@ -590,7 +590,7 @@ func countDataManifestsInScope(
 	limit int64,
 ) (int64, error) {
 	specsByID := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
 	var count int64
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
@@ -692,7 +692,10 @@ func compactionEligibility(
 	}
 
 	specsByID := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
+	if checkManifestSpecs(manifests, specsByID, schema) != nil {
+		return false, time.Time{}, nil // compaction would skip the table
+	}
 
 	var allEntries []iceberg.ManifestEntry
 	var dvs *deletionVectorSet
@@ -708,9 +711,12 @@ func compactionEligibility(
 		allEntries = append(allEntries, entries...)
 	}
 
-	// Deletion vectors exist only from format version 3.
-	if hasRowLineage(meta.FormatVersion()) {
-		var deleteEntries []iceberg.ManifestEntry
+	// Deletion vectors exist only from format version 3. The partitions of
+	// equality deletes matter once a partition column was dropped.
+	current := meta.CurrentSchema()
+	columnDropped := config.ApplyDeletes && !schema.Equals(current)
+	var deleteEntries []iceberg.ManifestEntry
+	if hasRowLineage(meta.FormatVersion()) || columnDropped {
 		for _, mf := range manifests {
 			if mf.ManifestContent() != iceberg.ManifestContentDeletes {
 				continue
@@ -725,6 +731,8 @@ func compactionEligibility(
 			}
 			deleteEntries = append(deleteEntries, entries...)
 		}
+	}
+	if hasRowLineage(meta.FormatVersion()) {
 		if dvs, err = indexDeletionVectors(deleteEntries, bucketName, dataPath); err != nil {
 			return false, time.Time{}, err
 		}
@@ -768,6 +776,15 @@ func compactionEligibility(
 	}
 	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
+	if columnDropped {
+		groups, err := equalityDeleteScopes(deleteEntries, predicate, specsByID, current, schema)
+		if err != nil {
+			return false, time.Time{}, err
+		}
+		bins = slices.DeleteFunc(bins, func(bin compactionBin) bool {
+			return !bin.DropOnly && checkNullPartitions(groups, bin, specsByID, current, schema) != nil
+		})
+	}
 	bins, release := holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
 	return len(bins) > 0, release, nil
 }

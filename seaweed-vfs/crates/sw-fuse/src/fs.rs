@@ -19,8 +19,9 @@ use sw_client::filer_pb;
 use sw_client::mode;
 use sw_client::{
     compact_shadowed, in_different_buckets, new_inode, now_ns, now_unix, read_file, seek_page,
-    shown_inode, unpublished_covered, upload_pieces, FilerClient, FilerConfig, LiveLock,
-    LockClient, LogPos, SealPiece, Seek, StreamingWriteBuffer, VolumeReader, Writer, LIVE_LOCK_TTL,
+    shown_inode, unpublished_covered, upload_pieces, EntryChange, FilerClient, FilerConfig,
+    LiveLock, LockClient, LogPos, SealPiece, Security, Seek, StreamingWriteBuffer, VolumeReader,
+    Writer, LIVE_LOCK_TTL,
 };
 use tokio::runtime::Runtime;
 
@@ -574,18 +575,21 @@ impl SeaweedFs {
         inodes: Arc<Mutex<InodeMap>>,
         file_handles: FileHandles,
         dlm_writes: bool,
-    ) -> Self {
+        security: &Security,
+    ) -> anyhow::Result<Self> {
         let chunk_size = (config.max_mb.max(1) as usize) * 1024 * 1024;
-        let lock_client = LockClient::new(client.addr().to_string(), rt.handle().clone());
+        let lock_client = LockClient::new(client.clone(), rt.handle().clone());
         let lock_owner = format!("mount-{signature}");
-        Self {
+        let transport = Arc::new(security.transport()?);
+        Ok(Self {
             rt,
             client,
             config,
             signature,
             inodes,
-            volumes: VolumeReader::new(),
-            writer: Writer::new(),
+            volumes: VolumeReader::with_transport(transport.clone())
+                .with_read_key(security.read_key.clone()),
+            writer: Writer::with_transport(transport),
             chunk_size,
             dir_handles: HashMap::new(),
             file_handles,
@@ -595,7 +599,7 @@ impl SeaweedFs {
             inode_locks: HashMap::new(),
             dlm_writes,
             removed_dirs: HashMap::new(),
-        }
+        })
     }
 
     /// Full path for an inode (locks the shared map briefly).
@@ -979,20 +983,11 @@ impl SeaweedFs {
             return; // the mount root has no parent entry to update
         }
         let (parent, name) = split_path(dir);
-        let mut entry = match self.rt.block_on(self.client.lookup_entry(parent, name)) {
-            Ok(Some(e)) => e,
-            _ => return,
-        };
-        let (sec, nsec) = now_unix();
-        if let Some(a) = entry.attributes.as_mut() {
-            a.mtime = sec;
-            a.mtime_ns = nsec;
-            a.ctime = sec;
-            a.ctime_ns = nsec;
-        }
-        let _ = self
-            .rt
-            .block_on(self.client.update_entry(parent, entry, self.signature));
+        let _ =
+            self.rt.block_on(
+                self.client
+                    .change_entry(parent, name, self.signature, touch_times()),
+            );
     }
 
     /// Attributes for an inode served from an open handle when the path is gone
@@ -1039,12 +1034,13 @@ impl SeaweedFs {
     }
 
     /// Load `ino`'s entry, mutate it via `f` (which returns an errno to fail
-    /// with, or `0` to proceed), and persist it. Used by the xattr writers.
+    /// with, or `0` to proceed), and persist it. `f` runs again on the entry as
+    /// it is then when another client changed it. Used by the xattr writers.
     fn mutate_entry(
         &mut self,
         ino: u64,
         op: &str,
-        f: impl FnOnce(&mut filer_pb::Entry) -> i32,
+        f: &dyn Fn(&mut filer_pb::Entry) -> i32,
         reply: ReplyEmpty,
     ) {
         let Some(path) = self.ino_path(ino) else {
@@ -1081,39 +1077,34 @@ impl SeaweedFs {
             return;
         };
         let (dir, name) = split_path(&path);
-        let mut entry = match self.rt.block_on(self.client.lookup_entry(dir, name)) {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-            Err(e) => {
-                log::error!("{op} lookup {path}: {e:#}");
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-        let errno = f(&mut entry);
-        if errno != 0 {
-            reply.error(errno);
-            return;
-        }
-        let updated = entry.clone();
-        match self
+        let mut client = self.client.clone();
+        let changed = self
             .rt
-            .block_on(self.client.update_entry(dir, entry, self.signature))
-        {
-            Ok(pos) => {
+            .block_on(client.change_entry(dir, name, self.signature, |entry| {
+                if self.lost_name(ino, &path, entry) {
+                    return Err(None);
+                }
+                match f(entry) {
+                    0 => Ok(()),
+                    errno => Err(Some(errno)),
+                }
+            }));
+        match changed {
+            Ok(EntryChange::Stored(entry, pos)) => {
                 // Refresh any open handle's cached entry so a later flush doesn't
                 // write back the pre-mutation copy and revert the change.
                 for h in self.file_handles.lock().unwrap().values_mut() {
                     if child_path(&h.dir, &h.entry.name) == path {
-                        h.entry = updated.clone();
+                        h.entry = entry.clone();
                         h.stamp(pos);
                     }
                 }
                 reply.ok();
             }
+            Ok(EntryChange::Refused(None)) => self.mutate_entry(ino, op, f, reply),
+            Ok(EntryChange::Refused(Some(errno))) => reply.error(errno),
+            Ok(EntryChange::Missing) => reply.error(libc::ENOENT),
+            Ok(EntryChange::Contended) => reply.error(libc::EAGAIN),
             Err(e) => {
                 log::error!("{op} {path}: {e:#}");
                 reply.error(libc::EIO);
@@ -1653,43 +1644,19 @@ impl Filesystem for SeaweedFs {
             return;
         };
         let (dir, name) = split_path(&path);
-        let mut entry = match self.rt.block_on(self.client.lookup_entry(dir, name)) {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-            Err(e) => {
-                log::error!("setattr lookup {path}: {e:#}");
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-        if self.lost_name(ino, &path, &entry) {
-            self.setattr(
-                req, ino, mode, uid, gid, size, atime, mtime, ctime, fh, crtime, chgtime, bkuptime,
-                flags, reply,
-            );
-            return;
-        }
-
-        apply_setattr(
-            &mut entry,
-            req.uid(),
-            mode,
-            uid,
-            gid,
-            size,
-            atime,
-            mtime,
-            ctime,
-        );
-
-        match self
+        let mut client = self.client.clone();
+        let changed = self
             .rt
-            .block_on(self.client.update_entry(dir, entry.clone(), self.signature))
-        {
-            Ok(pos) => {
+            .block_on(client.change_entry(dir, name, self.signature, |entry| {
+                if self.lost_name(ino, &path, entry) {
+                    return Err(());
+                }
+                apply_setattr(entry, req.uid(), mode, uid, gid, size, atime, mtime, ctime);
+                Ok(())
+            }));
+
+        match changed {
+            Ok(EntryChange::Stored(entry, pos)) => {
                 // Refresh any open handles for this path so the change isn't
                 // reverted: a not-yet-written handle would otherwise seed its
                 // write buffer from the stale entry (resurrecting truncated
@@ -1710,6 +1677,12 @@ impl Filesystem for SeaweedFs {
                 }
                 reply.attr(&TTL, &self.inflight_attr(ino, &entry))
             }
+            Ok(EntryChange::Refused(())) => self.setattr(
+                req, ino, mode, uid, gid, size, atime, mtime, ctime, fh, crtime, chgtime, bkuptime,
+                flags, reply,
+            ),
+            Ok(EntryChange::Missing) => reply.error(libc::ENOENT),
+            Ok(EntryChange::Contended) => reply.error(libc::EAGAIN),
             Err(e) => {
                 log::error!("setattr {path}: {e:#}");
                 reply.error(libc::EIO);
@@ -2017,11 +1990,10 @@ impl Filesystem for SeaweedFs {
             return;
         };
         let key = format!("{XATTR_PREFIX}{name}");
-        let value = value.to_vec();
         self.mutate_entry(
             ino,
             "setxattr",
-            move |entry| {
+            &|entry| {
                 let exists = entry.extended.contains_key(&key);
                 if flags == libc::XATTR_CREATE && exists {
                     return libc::EEXIST;
@@ -2029,7 +2001,7 @@ impl Filesystem for SeaweedFs {
                 if flags == libc::XATTR_REPLACE && !exists {
                     return libc::ENODATA;
                 }
-                entry.extended.insert(key, value);
+                entry.extended.insert(key.clone(), value.to_vec());
                 0
             },
             reply,
@@ -2045,7 +2017,7 @@ impl Filesystem for SeaweedFs {
         self.mutate_entry(
             ino,
             "removexattr",
-            move |entry| {
+            &|entry| {
                 if entry.extended.remove(&key).is_none() {
                     libc::ENODATA
                 } else {
@@ -2783,6 +2755,28 @@ impl Filesystem for SeaweedFs {
     }
 }
 
+/// Sets the mtime and ctime of an entry to now. Called again, because another
+/// client changed the entry meanwhile, it refuses if that already moved both
+/// times past the first call: there is nothing left to store.
+fn touch_times() -> impl FnMut(&mut filer_pb::Entry) -> Result<(), ()> {
+    let start = now_unix();
+    let mut again = false;
+    move |entry| {
+        let retry = std::mem::replace(&mut again, true);
+        let (sec, nsec) = now_unix();
+        if let Some(a) = entry.attributes.as_mut() {
+            if retry && (a.mtime, a.mtime_ns).min((a.ctime, a.ctime_ns)) >= start {
+                return Err(());
+            }
+            a.mtime = sec;
+            a.mtime_ns = nsec;
+            a.ctime = sec;
+            a.ctime_ns = nsec;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3323,6 +3317,33 @@ mod tests {
         let mut h = handle(dir, name, size);
         h.writable = true;
         h
+    }
+
+    #[test]
+    fn a_touch_is_done_once_another_client_moved_both_times() {
+        let times = |mtime, ctime| filer_pb::Entry {
+            attributes: Some(filer_pb::FuseAttributes {
+                mtime,
+                ctime,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let later = now_unix().0 + 100;
+        // The first call stores, whatever the entry has.
+        let mut touch = touch_times();
+        let mut dir = times(later, later);
+        assert_eq!(touch(&mut dir), Ok(()));
+        assert!(dir.attributes.unwrap().mtime < later);
+        // After that only an entry with an older mtime or ctime is stored.
+        for (mtime, ctime) in [(1, 1), (later, 1), (1, later)] {
+            let mut dir = times(mtime, ctime);
+            assert_eq!(touch(&mut dir), Ok(()));
+            let a = dir.attributes.unwrap();
+            assert!(a.mtime > 1 && a.mtime < later);
+            assert_eq!((a.mtime, a.mtime_ns), (a.ctime, a.ctime_ns));
+        }
+        assert_eq!(touch(&mut times(later, later)), Err(()));
     }
 
     #[test]

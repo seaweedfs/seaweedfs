@@ -199,16 +199,32 @@ func TestRenameOfADirectoryWhoseAnswerWasLostLeavesTheOneMadeSince(t *testing.T)
 	store := newLostRenameStore()
 	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
 	fake.lose.Store(1)
-	fake.onLost = func() { putRenameEntry(store, otherRenameEntry("tmp", true)) }
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
 	wfs.streamMutate = newStreamMutateMux(wfs)
 	t.Cleanup(wfs.streamMutate.Close)
+	fake.onLost = func() {
+		other := otherRenameEntry("tmp", true)
+		putRenameEntry(store, other)
+		if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+			Directory:         "/",
+			TsNs:              5000,
+			EventNotification: &filer_pb.EventNotification{NewEntry: other, NewParentPath: "/"},
+		}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Errorf("apply the other client's mkdir: %v", err)
+		}
+	}
 
-	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.EIO {
-		t.Errorf("rename = %v, want EIO: nothing tells here what became of it", code)
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK || fake.renames.Load() != 1 {
+		t.Errorf("rename = %v, sent %d times, want OK after the first, which moved it", code, fake.renames.Load())
 	}
 	wantStoredInode(t, store, "/final", lostRenameInode)
 	wantStoredInode(t, store, "/tmp", otherRenameInode)
+	for name, want := range map[string]uint64{"final": lostRenameInode, "tmp": otherRenameInode} {
+		out := &fuse.EntryOut{}
+		if code := wfs.Lookup(make(chan struct{}), &fuse.InHeader{NodeId: 1}, name, out); code != fuse.OK || out.Attr.Ino != want {
+			t.Errorf("a lookup of %s: %v, inode %d, want %d", name, code, out.Attr.Ino, want)
+		}
+	}
 }
 
 // An older filer refuses the second send for a concurrent write, which has the

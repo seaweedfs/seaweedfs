@@ -249,14 +249,19 @@ impl Store {
     /// connection misses the writes that landed while no master heard from
     /// this server, and a new leader checks the file ids of a server's first
     /// report against what other masters recorded. Called when a heartbeat
-    /// stream starts. Mirrors Go's Store.ResetVolumeReporting.
-    pub fn reset_volume_reporting(&self) {
+    /// stream starts. Returns the volumes, to wait for their status without
+    /// the store. Mirrors Go's Store.ResetVolumeReporting.
+    pub fn reset_volume_reporting(&self) -> Vec<Arc<Volume>> {
         self.volume_report.reset();
-        for loc in &self.locations {
-            for (_, v) in loc.iter_volumes() {
-                v.forget_status();
-            }
+        let volumes: Vec<Arc<Volume>> = self
+            .locations
+            .iter()
+            .flat_map(|loc| loc.iter_volumes().map(|(_, v)| v.clone()))
+            .collect();
+        for v in &volumes {
+            v.forget_status();
         }
+        volumes
     }
 
     // ---- Volume lookup ----
@@ -307,7 +312,8 @@ impl Store {
     /// they do not share one disk's write bandwidth, then the most free slots
     /// (load-balance) of the given disk type. Matches Go's FindFreeLocation:
     /// accounts for EC shards when computing free slots. A disk where a volume
-    /// is still being created comes after the others: it may hang.
+    /// is still being created comes after the others: it may hang. A stalled disk
+    /// is the last choice.
     fn find_free_location(
         &self,
         disk_type: &DiskType,
@@ -317,7 +323,7 @@ impl Store {
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
 
         let volume_size_limit = self.volume_size_limit.load(Ordering::Relaxed);
-        let mut best: Option<(usize, (usize, usize), i64)> = None; // (index, load, effective_free)
+        let mut best: Option<(usize, (bool, usize, usize), i64)> = None; // (index, load, effective_free)
         for (i, loc) in self.locations.iter().enumerate() {
             if &loc.disk_type != disk_type {
                 continue;
@@ -336,7 +342,7 @@ impl Store {
             if effective_free <= 0 {
                 continue;
             }
-            if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.read_only_mount {
+            if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.is_read_only() {
                 continue;
             }
             if !has_room_for_new_volume(
@@ -348,6 +354,7 @@ impl Store {
                 continue;
             }
             let load = (
+                loc.write_stalled.load(Ordering::Relaxed),
                 loc.volumes_in_creation(),
                 loc.writable_collection_volumes_len(collection, volume_size_limit),
             );
@@ -377,7 +384,7 @@ impl Store {
 
         let mut best: Option<(usize, i64)> = None;
         for (i, loc) in self.locations.iter().enumerate() {
-            if !pred(loc) || loc.is_disk_space_low.load(Ordering::Relaxed) || loc.read_only_mount {
+            if !pred(loc) || loc.is_disk_space_low.load(Ordering::Relaxed) || loc.is_read_only() {
                 continue;
             }
 
@@ -460,7 +467,7 @@ impl Store {
     ) -> Option<usize> {
         let loc_idx = self.locations.iter().position(|loc| {
             loc.disk_type == *disk_type
-                && !loc.read_only_mount
+                && !loc.is_read_only()
                 && loc.find_volume(vid).is_some()
                 && (self.disk_stats_of)(&loc.directory).1 > VOLUME_CREATE_VIF_BYTES
                 && (self.disk_stats_of)(&loc.idx_directory).1
@@ -554,7 +561,7 @@ impl Store {
         let mut best: Option<(usize, u8, usize, i64)> = None;
         for (i, loc) in self.locations.iter().enumerate() {
             let owned = owned_ec_shard_count(loc, vid, shard_ids);
-            if loc.read_only_mount || required.as_ref().is_some_and(|t| loc.disk_type != *t) {
+            if loc.is_read_only() || required.as_ref().is_some_and(|t| loc.disk_type != *t) {
                 // An owner that cannot take the copy still owns the shard:
                 // placing another copy on a sibling would register it on two disks.
                 // A typed copy also yields to an unmounted file of the shard there,
@@ -3398,7 +3405,7 @@ mod tests {
         };
         let (_, v) = store.find_volume(VolumeId(1)).unwrap();
         write(&store, 1);
-        assert_eq!(v.collect_status().file_count, 1);
+        assert_eq!(v.collect_status().unwrap().file_count, 1);
         write(&store, 2);
 
         store.reset_volume_reporting();
@@ -3406,7 +3413,7 @@ mod tests {
         let (reported, read) = std::sync::mpsc::channel();
         let held = v.clone();
         std::thread::spawn(move || {
-            let _ = reported.send(held.collect_status());
+            let _ = reported.send(held.collect_status().unwrap());
         });
         let waited = read.recv_timeout(Duration::from_millis(100)).is_err();
         drop(io);
@@ -4289,17 +4296,17 @@ mod tests {
         let store =
             store_ready_to_commit(tmp.path().to_str().unwrap(), vid, NeedleMapKind::InMemory);
         let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
-        let before = vol.collect_status();
+        let before = vol.collect_status().unwrap();
         assert_eq!(before.file_count, 1);
-        let footprint = vol.disk_footprint();
+        let footprint = vol.disk_footprint().unwrap();
         let (_hook, in_window, release) = hold_commit_in_swap_window(vid);
         let commit = commit_like_the_rpc(store.clone(), vid);
         in_window
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the commit never reached its swap window");
 
-        let during = vol.collect_status();
-        let footprint_during = vol.disk_footprint();
+        let during = vol.collect_status().unwrap();
+        let footprint_during = vol.disk_footprint().unwrap();
         let size_during = vol.dat_file_size_if_known();
         release.send(()).unwrap();
         commit
@@ -4309,7 +4316,7 @@ mod tests {
         assert_eq!(during, before);
         assert_eq!(footprint_during, footprint);
         assert_eq!(size_during, Some(before.dat_file_size));
-        let after = vol.collect_status();
+        let after = vol.collect_status().unwrap();
         assert_eq!(after.file_count, 1);
         assert!(after.dat_file_size > 0);
     }

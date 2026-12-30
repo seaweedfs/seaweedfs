@@ -62,6 +62,8 @@ kubectl exec seaweed-consumer -- ls -la /data
   to finish, and what is left then is lost: raise it if a node can hold more
   unsynced data than it uploads in that time. Full teardown leaves the mount;
   set `UNMOUNT_ON_EXIT=1` (env) to unmount on stop.
+- **TLS and JWT**: for a cluster with a `security.toml`, mount the file and the
+  certificates it names into the pod, the file at `/etc/seaweedfs/security.toml`.
 - **Ordering**: app pods should wait for the mount (the example uses an
   initContainer) since the node agent may mount slightly after node boot.
 - **Not a CSI driver.** This exposes one shared node mount via hostPath. Dynamic

@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
@@ -269,4 +270,96 @@ func TestChangeAfterAFasterFilersThatIsBehindIsTheNewerOne(t *testing.T) {
 		// The file came after the claim, which by the next round is out of date.
 		claimed = claimed || err == nil
 	}
+}
+
+// localStubStore is a store that only this filer can use.
+type localStubStore struct{ *stubFilerStore }
+
+func (localStubStore) GetName() string { return "leveldb2" }
+
+// The clock cannot be set back here. Instead the first run reports through a time
+// that is still to come, so the clock is behind that when the next run starts.
+func TestFilerThatStartsWithItsClockBehindStampsAboveWhatItReported(t *testing.T) {
+	var store FilerStore = newStubFilerStore()
+	start := func(host pb.ServerAddress) *Filer {
+		f := NewFiler(pb.ServerDiscovery{}, nil, host, "", "", "", "", 255, nil)
+		f.SetStore(store)
+		followSelf(f, host)
+		return f
+	}
+	stop := func(f *Filer) {
+		f.flushCancel() // there is no master to flush the log to
+		f.Shutdown()
+	}
+	wantJustAbove := func(when string, stamp, reached int64) {
+		t.Helper()
+		if ahead := time.Duration(stamp - reached); ahead <= 0 || ahead > time.Second {
+			t.Fatalf("%s: the stamp is %v above what was reported", when, ahead)
+		}
+	}
+
+	first := start("10.0.0.1:8888")
+	// what a filer stamps right after it got its store is covered already
+	if _, err := store.KvGet(context.Background(), []byte(first.metaLogClockKey())); err != nil {
+		t.Fatalf("nothing is saved yet when the store is set: %v", err)
+	}
+	reported := first.LocalDeliveredThroughTsNs(time.Now().Add(5 * time.Minute).UnixNano())
+	stop(first)
+
+	second := start("10.0.0.2:8888") // a pod has another address
+	stamp := second.LogFenceTsNs()
+	wantJustAbove("restarted", stamp, reported)
+	if second.startedTsNs <= reported {
+		t.Fatal("log files of the first run count as written since the start of the second")
+	}
+	stop(second)
+
+	third := start("10.0.0.3:8888")
+	t.Cleanup(func() { close(third.deletionQuit) })
+	saved := third.LogFenceTsNs()
+	wantJustAbove("restarted again", saved, stamp)
+	third.keepMetaLogClock(LogFlushInterval)
+	third.LogFenceTsNs() // is lost with the crash that follows
+
+	fourth := start("10.0.0.4:8888")
+	wantJustAbove("restarted after a crash", fourth.LogFenceTsNs(), saved+int64(time.Second))
+	fourth.keepMetaLogClock(LogFlushInterval)
+	t.Cleanup(func() { close(fourth.deletionQuit) })
+	fifth := start("10.0.0.5:8888")
+	wantJustAbove("restarted after another crash", fifth.LogFenceTsNs(), saved+int64(2*time.Second))
+	stop(fifth)
+	kept, _ := store.KvGet(context.Background(), []byte(fifth.metaLogClockKey()))
+	fifth.keepMetaLogClock(LogFlushInterval) // the loop can still be at it
+	if late, _ := store.KvGet(context.Background(), []byte(fifth.metaLogClockKey())); !bytes.Equal(late, kept) {
+		t.Fatal("a save after the last one of a run replaces it")
+	}
+
+	// A local store is this filer's whatever its host is called now, here as the
+	// port is part of that. In another store it can be another filer's.
+	for _, c := range []struct {
+		store FilerStore
+		own   bool
+	}{{localStubStore{newStubFilerStore()}, true}, {newStubFilerStore(), false}} {
+		store = c.store
+		before := start("10.0.0.7:8888")
+		reported := before.LocalDeliveredThroughTsNs(time.Now().Add(5 * time.Minute).UnixNano())
+		stop(before)
+		renamed := start("10.0.0.7:8889")
+		if above := renamed.LogFenceTsNs() > reported; above != c.own {
+			t.Fatalf("a filer with another name in store %s goes on after what the last one reported: %v", store.GetName(), above)
+		}
+		stop(renamed)
+	}
+
+	// with the right clock a crash does not put the stamps ahead of it
+	store = newStubFilerStore()
+	sixth := start("10.0.0.6:8888")
+	t.Cleanup(func() { close(sixth.deletionQuit) })
+	sixth.LogFenceTsNs()
+	sixth.keepMetaLogClock(LogFlushInterval)
+	seventh := start("10.0.0.8:8888")
+	if ahead := time.Duration(seventh.LogFenceTsNs() - time.Now().UnixNano()); ahead > 0 {
+		t.Fatalf("the stamps start %v ahead of a clock that is right", ahead)
+	}
+	stop(seventh)
 }

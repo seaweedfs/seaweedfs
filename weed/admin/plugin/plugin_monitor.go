@@ -1126,6 +1126,7 @@ func (r *Plugin) markJobCanceled(job *plugin_pb.JobSpec, reason string) {
 	}
 
 	r.jobsMu.Lock()
+	delete(r.dispatchingJobs, job.JobId)
 	tracked := r.jobs[job.JobId]
 	if tracked == nil {
 		tracked = &TrackedJob{
@@ -1446,6 +1447,9 @@ func (r *Plugin) pruneTrackedJobsLocked() {
 	}
 	terminalJobs := make([]sortableJob, 0)
 	for jobID, job := range r.jobs {
+		if r.isDispatchingLocked(jobID) {
+			continue
+		}
 		if job.State == StateSucceeded ||
 			job.State == StateFailed ||
 			job.State == StateCanceled {

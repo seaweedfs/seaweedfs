@@ -86,6 +86,9 @@ message DiskTag {
   // capacity of the filesystem holding this disk, in bytes (0 if unknown)
   uint64 total_bytes = 6;
   uint64 free_bytes = 7;
+  // a write to this disk has been running for several seconds: assign volumes
+  // on other disks while there are any
+  bool write_stalled = 8;
 }
 
 message Heartbeat {

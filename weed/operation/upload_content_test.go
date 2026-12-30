@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	crand "crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type scriptedHTTPResponse struct {
@@ -82,6 +85,10 @@ func TestShouldReassignUpload(t *testing.T) {
 		{name: "400 bad request", err: &uploadStatusError{StatusCode: 400, err: fmt.Errorf("bad needle")}, want: false},
 		{name: "401 unauthorized", err: &uploadStatusError{StatusCode: 401, err: fmt.Errorf("wrong jwt")}, want: false},
 		{name: "assign rpc transport", err: fmt.Errorf("assign volume: transport is closing"), want: true},
+		{name: "assign on a connection another caller closed", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "grpc: the client connection is closing")), want: true},
+		{name: "assign whose filer went away", err: fmt.Errorf("assign volume: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), want: true},
+		{name: "assign its caller gave up", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "context canceled")), want: false},
+		{name: "assign refused, path mentions unavailable", err: fmt.Errorf("assign volume /buckets/b/unavailable: %w", status.Error(codes.PermissionDenied, "not allowed: /buckets/b/unavailable")), want: false},
 		{name: "other permanent", err: fmt.Errorf("mismatching cookie"), want: false},
 		// A read-only path is the filer's verdict for any volume, unlike a read-only volume above.
 		{
@@ -1194,6 +1201,62 @@ func TestIsUploadOverloaded(t *testing.T) {
 	}
 }
 
+func TestUploadRefusals(t *testing.T) {
+	const size = 1000
+	testCases := []struct {
+		name        string
+		status      int
+		answer      string
+		rejected    bool
+		interrupted bool
+	}{
+		{"over the size limit", 400, "file over the limited 999 bytes", true, false},
+		{"413", 413, "too large", true, false},
+		{"Go idle timeout", 400, "read tcp 127.0.0.1:8080->127.0.0.1:48518: i/o timeout", false, true},
+		{"Go cut connection", 400, "multipart: NextPart: unexpected EOF", false, true},
+		{"Rust body error", 400, "read body: error reading a body from connection", false, true},
+		{"Rust body error with a size limit", 400, "file over the limited 1000 bytes", false, true},
+		{"checksum mismatch", 400, "Content-MD5 did not match md5 of file data", false, false},
+		{"401", 401, "wrong jwt", false, false},
+		{"403", 403, "denied", false, false},
+		{"404", 404, "not found", false, false},
+		{"408", 408, "timeout", false, false},
+		{"409", 409, "read only", false, false},
+		{"429", 429, "upload limit", false, false},
+		{"500", 500, "write to replica: i/o timeout", false, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string]string{"error": tc.answer})
+			}))
+			defer server.Close()
+			_, err := NewUploaderWithHttpClient(server.Client()).UploadData(context.Background(), make([]byte, size), &UploadOption{
+				UploadUrl:         server.URL + "/unavailable/3,01637037d6",
+				IsInputCompressed: true,
+				MaxAttempts:       1,
+			})
+			if err == nil {
+				t.Fatal("the upload succeeded")
+			}
+			err = fmt.Errorf("upload data: %w", err)
+			if got := IsUploadRejected(err); got != tc.rejected {
+				t.Errorf("IsUploadRejected(%v) = %v, want %v", err, got, tc.rejected)
+			}
+			if got := IsUploadBodyInterrupted(err); got != tc.interrupted {
+				t.Errorf("IsUploadBodyInterrupted(%v) = %v, want %v", err, got, tc.interrupted)
+			}
+		})
+	}
+	for _, err := range []error{nil, errors.New("400 file over the limited 1 bytes")} {
+		if IsUploadRejected(err) || IsUploadBodyInterrupted(err) {
+			t.Errorf("%v is no answer of a volume server", err)
+		}
+	}
+}
+
 // Only a request the stall watchdog cancelled before any response arrived is
 // a stall; a dial failure has the same status 0 and is not.
 func TestUploadStalledMatchesErrUploadStalled(t *testing.T) {
@@ -1951,6 +2014,40 @@ func TestUploadWithRetryReturnsProofOfFinalAssignment(t *testing.T) {
 				t.Fatalf("assignment proof = %q, want %q", result.AssignAuth, tc.secondProof)
 			}
 		})
+	}
+}
+
+// failFirstAssign fails the first call with err, as before it reached a filer.
+type failFirstAssign struct {
+	assignSequenceClient
+	err error
+}
+
+func (c *failFirstAssign) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if err := c.err; err != nil {
+		c.err = nil
+		return err
+	}
+	return c.assignSequenceClient.WithFilerClient(streamingMode, fn)
+}
+
+// Callers share a connection to the filer, and one that finds the filer gone
+// closes it for all. An upload whose assign was cut short by that asks again, as
+// the caller that closed it does.
+func TestUploadWithRetryAsksAgainOnAClosedConnection(t *testing.T) {
+	httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
+		"http://volume-a/1,first": {{status: http.StatusCreated, body: `{"size":3}`}},
+	}}
+	client := &failFirstAssign{
+		err: status.Error(codes.Canceled, "grpc: the client connection is closing"),
+		assignSequenceClient: assignSequenceClient{responses: []*filer_pb.AssignVolumeResponse{
+			{FileId: "1,first", Count: 1, Location: &filer_pb.Location{Url: "volume-a"}},
+		}},
+	}
+	fileID, _, err, _ := newUploader(httpClient).UploadWithRetry(client,
+		&filer_pb.AssignVolumeRequest{Count: 1, Path: "/dir/file"}, &UploadOption{}, strings.NewReader("abc"))
+	if err != nil || fileID != "1,first" {
+		t.Fatalf("file id %q, error %v, want 1,first", fileID, err)
 	}
 }
 
