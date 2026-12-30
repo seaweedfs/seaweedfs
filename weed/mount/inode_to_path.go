@@ -447,7 +447,7 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	defer i.Unlock()
 	if ie, known := i.inode2path[inode]; known {
 		ie.nlookup++
-		if isDirectory {
+		if isDirectory && i.path2inode[path] == inode { // else it was removed or renamed here since
 			i.directoryFound(path, inode, inode)
 		}
 		return true

@@ -418,6 +418,22 @@ func TestStatOfAnOpenDirectorySeesItsRemovalHere(t *testing.T) {
 	<-done
 }
 
+// A lookup by the handle of a directory can be answered before this mount removes
+// the directory, and enter the table after that.
+func TestDirectoryLookedUpByItsHandleAsItIsRemovedHere(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	if code := r.wfs.Rmdir(nil, &fuse.InHeader{NodeId: 1}, "sub"); code != fuse.OK {
+		t.Fatalf("rmdir: %v", code)
+	}
+	if !r.wfs.inodeToPath.LookupHandle("/sub", r.sub, true) {
+		t.Fatal("the lookup by handle was refused")
+	}
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 5 {
+		t.Errorf("stat: %v, %d links, mtime %d", code, attr.Nlink, attr.Mtime)
+	}
+}
+
 // The name can also be gone because another client renamed the directory. The
 // program goes on in it as soon as the event says so.
 func TestStatOfAnOpenDirectoryFollowsItsRename(t *testing.T) {
