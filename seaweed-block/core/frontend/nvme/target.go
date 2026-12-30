@@ -513,10 +513,11 @@ func (t *Target) handleConn(conn net.Conn, login *openLogin) {
 			case <-ctx.Done():
 				return
 			}
-			// Open can still be waiting for provider readiness before a session
-			// starts. Closing the socket alone cannot wake that wait.
-			cancel()
+			// The socket first: a write that cancel stops would else be answered
+			// as failed for good. Open can still be waiting for provider readiness
+			// before a session starts, and closing the socket cannot wake that wait.
 			_ = conn.Close()
+			cancel()
 			return
 		}
 	}()
