@@ -530,6 +530,8 @@ func TestFsckRestorePutsBackTheMarkThatWasThere(t *testing.T) {
 		{"a mark in the .vif, and low disk space", true, &restoreVolumeServer{canDeleteMark: true, diskLow: true, info: inVif}, "", []string{"writable", "read-only, persist true, can delete true"}},
 		{"a mark that refuses deletes, and low disk space", false, &restoreVolumeServer{strictMark: true, diskLow: true}, "", []string{"writable", "read-only, persist false, can delete false"}},
 		{"a mark that refuses deletes in the .vif", false, &restoreVolumeServer{strictMark: true, info: &volume_server_pb.VolumeInfo{ReadOnly: true}}, "", []string{"writable", "read-only, persist true, can delete false"}},
+		{"a mark in the .vif that refuses deletes now", true, &restoreVolumeServer{strictMark: true, info: &volume_server_pb.VolumeInfo{ReadOnly: true}}, "", []string{"writable", "read-only, persist true, can delete false"}},
+		{"a mark in the .vif that takes deletes now", false, &restoreVolumeServer{canDeleteMark: true, info: inVif}, "", []string{"writable", "read-only, persist true, can delete true"}},
 		{"a mark that refused deletes until now", false, &restoreVolumeServer{}, "", nil},
 		{"a mark that refused deletes until now, and low disk space", false, &restoreVolumeServer{diskLow: true}, errDiskSpaceLow.Error(), nil},
 		{"a mark that takes deletes now", false, &restoreVolumeServer{canDeleteMark: true}, "", []string{"writable", "read-only, persist false, can delete true"}},

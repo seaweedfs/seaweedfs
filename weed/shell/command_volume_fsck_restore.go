@@ -325,6 +325,7 @@ func (s volumeServerNeedles) makeWritable(rep *restoreReplica, volumeId uint32) 
 		}
 		persisted = status.GetVolumeInfo().GetReadOnly()
 		if persisted {
+			canDelete = status.VolumeInfo.ReadOnlyCanDelete
 			return nil
 		}
 		// Low disk space makes a volume read-only without a mark: one that is
