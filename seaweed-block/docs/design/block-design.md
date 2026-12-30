@@ -247,7 +247,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 **Replica fencing.** The replica listener persists its epoch floor before acting on a higher epoch (`core/transport/replica.go` `raiseFloor`; `floor.go`). It refuses frames below the floor, frames that arrive while it is primary, and frames before its role is known (`acceptMutationLineage`, `EnterDualLane`). A failed `ApplyEntry` closes the connection, so no barrier can acknowledge past the gap. Replication listeners open only when the assignment has replica slots (`cmd/blockvolume/replication_ingress.go`).
 
 **Catch-up and rebuild.** The engine decides per peer (`core/engine/state.go` `RecoveryDecision`):
-- **catch-up** when the gap is still in the primary's WAL: replay WAL entries;
+- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
 - **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
 
 **Promotion.** A replica is promotion-ready only if it is a member, reachable, caught up, has completed its fence at the current epoch, and has delivered the post-rebuild durable acknowledgement (`core/engine/promotion_ready.go` `BuildPromotionReadyFact`).
@@ -270,7 +270,7 @@ stateDiagram-v2
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
   Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
-  CatchingUp --> NeedsRebuild: WAL recycled
+  CatchingUp --> NeedsRebuild: WAL recycled, or the replica's history is not the primary's
   NeedsRebuild --> [*]: terminal for this peer
 ```
 
