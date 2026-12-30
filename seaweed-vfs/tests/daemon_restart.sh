@@ -248,6 +248,23 @@ for transport in "" "--io-uring"; do
     does ok fsync "$M2/${t}gone-a"
     does ok close "$M2/${t}gone-a"
     file close "${t}gone-a"
+    # The same if the flush is of the new file, which can then be written.
+    does ok open "${t}gone-f"
+    ln "$M/${t}gone-f" "$M/${t}gone-g"
+    does ok open "${t}gone-g"
+    does ok write "${t}gone-f" 100
+    elsewhere DELETE "${t}gone-f"
+    elsewhere PUT "${t}gone-f"
+    does ok open "$M2/${t}gone-f"
+    does ok fsync "$M2/${t}gone-f"
+    does ok write "$M2/${t}gone-f" 100
+    does ok close "$M2/${t}gone-f"
+    content "../mnt2/${t}gone-f" 100
+    does ESTALE fsync "${t}gone-g"
+    does EIO fsync "${t}gone-f"
+    does ok fsync "${t}gone-f"
+    file close "${t}gone-f"
+    file close "${t}gone-g"
     # Truncated after the close, and then the release fails: nobody was told, so
     # who opens the file next is.
     does ok open "${t}gone-b"

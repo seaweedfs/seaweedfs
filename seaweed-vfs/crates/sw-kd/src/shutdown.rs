@@ -46,7 +46,7 @@ async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
     }
     let mut files = paths.into_iter();
     let mut flushes = JoinSet::new();
-    let mut saved_all = true;
+    let mut saved_all = st.lost.lock().unwrap().is_empty();
     loop {
         while flushes.len() < MUTATION_CONCURRENCY {
             let Some((ino, paths)) = files.next() else {
@@ -56,7 +56,7 @@ async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
             flushes.spawn(async move {
                 let mut saved = true;
                 for path in paths {
-                    saved &= flush_path(&mut st, 0, &path).await.0.error == 0;
+                    saved &= flush_path(&mut st, 0, &path, ino).await.0.error == 0;
                 }
                 (ino, saved)
             });

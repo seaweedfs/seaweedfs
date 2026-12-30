@@ -314,15 +314,30 @@ struct State {
     /// Orders what the kernel module is told of unsaved changes. Starts at the
     /// time, to be above what the last daemon told. Moved under the `bufs` lock.
     save_count: Arc<AtomicU64>,
+    /// Inodes whose changes were dropped by a request for the file that replaced
+    /// them. Their next FLUSH or RELEASE fails. Changed under the `bufs` lock.
+    lost: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl State {
+    /// Drop the write buffer of a file that was replaced, in a request for `ino`.
+    fn drop_replaced(&self, path: &str, ino: u64) {
+        let mut bufs = self.bufs.lock().unwrap();
+        if let Some(b) = bufs.remove(path) {
+            if ino > 1 && b.ino != ino {
+                self.lost.lock().unwrap().insert(b.ino);
+            }
+        }
+    }
+
     /// Say in `reply` whether `ino` has changes left to save. It can have buffers
     /// under several paths.
     fn tell_saved(&self, reply: SwvfsReply, path: &str, ino: u64) -> SwvfsReply {
         let bufs = self.bufs.lock().unwrap();
         let unsaved = |b: &WriteBuf| b.dirty && b.ino == ino;
-        let saved = !(bufs.get(path).is_some_and(unsaved) || bufs.values().any(unsaved));
+        let saved = !(bufs.get(path).is_some_and(unsaved)
+            || bufs.values().any(unsaved)
+            || self.lost.lock().unwrap().contains(&ino));
         let count = self.save_count.fetch_add(1, Ordering::Relaxed) + 1;
         reply.saved(saved, count)
     }
@@ -1438,7 +1453,28 @@ async fn handle_write(
     (SwvfsReply::ok(req.tag), Vec::new())
 }
 
-async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8>) {
+/// FLUSH and RELEASE. The buffer under `path` can be that of a file which had the
+/// path before or has it now: how saving that goes is for its own writers.
+async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    let ino = req.expected_ino;
+    let of_other = |b: &WriteBuf| ino > 1 && b.ino != ino;
+    let other = st.bufs.lock().unwrap().get(path).is_some_and(of_other);
+    let (mut reply, data) = flush_path(st, req.tag, path, ino).await;
+    if other {
+        reply.error = 0;
+    }
+    let mut bufs = st.bufs.lock().unwrap();
+    if req.op == OP_RELEASE && !bufs.get(path).is_some_and(|b| of_other(b) && b.dirty) {
+        bufs.remove(path);
+    }
+    if st.lost.lock().unwrap().remove(&ino) {
+        reply.error = -libc::ESTALE;
+    }
+    drop(bufs);
+    (reply, data)
+}
+
+async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
     if let Some(reason) = fatal_write_reason(st, path) {
         log::error!("flush blocked after fatal write state {path}: {reason}");
@@ -1494,7 +1530,7 @@ async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8
                 log::warn!(
                     "flush {path}: object replaced under the write session; dropping buffer"
                 );
-                st.bufs.lock().unwrap().remove(path);
+                st.drop_replaced(path, ino);
                 return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
         }
@@ -1566,7 +1602,7 @@ async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8
             let msg = format!("{e:#}");
             if msg.contains("stale inode") {
                 log::warn!("flush {path}: object replaced under the write session");
-                st.bufs.lock().unwrap().remove(path);
+                st.drop_replaced(path, ino);
                 return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
             log::error!("flush {path}: {msg}");
@@ -2317,12 +2353,7 @@ async fn serve(
         OP_RMDIR => handle_remove(st, req, path1, true).await,
         OP_SETATTR => handle_setattr(st, req, path1).await,
         OP_WRITE => handle_write(st, req, path1, data).await,
-        OP_FLUSH => flush_path(st, req.tag, path1).await,
-        OP_RELEASE => {
-            let r = flush_path(st, req.tag, path1).await;
-            st.bufs.lock().unwrap().remove(path1);
-            r
-        }
+        OP_FLUSH | OP_RELEASE => handle_flush(st, req, path1).await,
         OP_RENAME => handle_rename(st, req, path1, path2).await,
         OP_SYMLINK => handle_symlink(st, req, path1, path2).await,
         OP_READLINK => handle_readlink(st, req, path1).await,
@@ -2453,6 +2484,7 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
         seal_notify: Arc::new(tokio::sync::Notify::new()),
         serving: Arc::new(tokio::sync::RwLock::new(())),
         save_count: Arc::new(AtomicU64::new(now_ns() as u64)),
+        lost: Arc::new(Mutex::new(HashSet::new())),
     };
     shutdown::spawn(
         rt.handle(),
