@@ -133,8 +133,7 @@ func TestAnUnknownPrimaryThatStillReportsIsKept(t *testing.T) {
 }
 
 // A loss recorded at epoch 1 never acts on the line published at epoch 2:
-// the new primary, which reports, is kept. A report that returns after the
-// loss was recorded does not clear it within its epoch.
+// the new primary, which reports, is kept.
 func TestARecordedLossActsOnlyOnItsOwnEpoch(t *testing.T) {
 	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	p := &fenceProbe{plain: lossPlain, fenced: lossFenced}
@@ -144,11 +143,6 @@ func TestARecordedLossActsOnlyOnItsOwnEpoch(t *testing.T) {
 	h.notePrimaryLosses(rx(last, t0.Add(2*time.Second)), ptr(silentPrimary()))
 	if !h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("no loss recorded for r1 at epoch 1")
-	}
-	last["r1"] = t0.Add(2500 * time.Millisecond) // r1 comes back
-	h.notePrimaryLosses(rx(last, t0.Add(2500*time.Millisecond)), ptr(silentPrimary()))
-	if !h.primaryLostAt("vol-rf3", "r1", 1) {
-		t.Fatal("a returning report cleared the loss within its epoch")
 	}
 	next := silentPrimary()
 	next.Volumes[0].Authority = authority.AuthorityBasis{Assigned: true, ReplicaID: "r2", Epoch: 2, EndpointVersion: 1, DataAddr: "d-r2", CtrlAddr: "c-r2"}
@@ -220,6 +214,36 @@ func TestALostPrimaryWithNoReadySurvivorEndsTooFew(t *testing.T) {
 	tick(h, notReady(), last, t0.Add(2*time.Second))
 	if l := gateLine(t, buf.String(), "vol-rf3"); !strings.HasSuffix(l, " primary_lost=true decision=replace(no_candidate_to_fence)") || len(p.survivors) != 0 {
 		t.Fatalf("%q, fenced %v; want the too-few verdict and no round", l, p.survivors)
+	}
+}
+
+// The primary's reports do not reach the master for the freshness window
+// while no other replica is ready, so it is lost and not replaced. It
+// reports again, and later the others get ready: the primary, which is well,
+// is kept. Twin: one that stayed silent is replaced then.
+func TestAPrimaryThatReportsAgainIsNotReplacedLater(t *testing.T) {
+	for _, back := range []bool{true, false} {
+		t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+		p := &fenceProbe{plain: lossPlain, fenced: lossFenced}
+		h, buf := lossMaster(t, p)
+		last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
+		gate := func(after time.Duration, ready bool) string {
+			snap := silentPrimary()
+			p.plain.Candidates = []PromotionCandidateEvidence{{ReplicaID: "r2", Ready: ready, DurableLSN: 10}, {ReplicaID: "r3", Ready: ready, DurableLSN: 10}}
+			snap.Volumes[0].Slots[1].ReadyForPrimary, snap.Volumes[0].Slots[2].ReadyForPrimary = ready, ready
+			tick(h, snap, last, t0.Add(after))
+			return gateLine(t, buf.String(), "vol-rf3")
+		}
+		h.notePrimaryLosses(rx(last, t0), ptr(silentPrimary())) // the master sees the line
+		if l := gate(2*time.Second, false); !strings.HasSuffix(l, " primary_lost=true decision=replace(no_candidate_to_fence)") {
+			t.Fatalf("back=%t: silent for the window, no other replica ready: %q; want lost, and none to replace it", back, l)
+		}
+		if back {
+			last["r1"] = t0.Add(2500 * time.Millisecond)
+		}
+		if l := gate(3*time.Second, true); back != strings.Contains(l, " primary_lost=false decision=keep_current(") || back != (len(p.survivors) == 0) {
+			t.Fatalf("back=%t: the others are ready: %q, fenced %v; want the primary replaced only if it stayed silent", back, l, p.survivors)
+		}
 	}
 }
 

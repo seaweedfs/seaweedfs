@@ -138,7 +138,7 @@ Key values: `blockNodes[]`; `ports.iscsiBase`, `ports.nvmeBase`, `ports.statusBa
 
 **Detection.**
 - blockvolume heartbeats every 2 s (`--heartbeat-interval`; `core/host/volume/host.go` `buildReport`). Each slot carries reachable, `ready_for_primary`, eligible, withdrawn, incarnation, `unhealthy_reason` and its frontends.
-- blockmaster expires an observation after `--freshness-window` (30 s).
+- blockmaster expires an observation after `--freshness-window` (30 s). A primary that is not heard for that long is lost, and is replaced once enough other replicas are ready; one that reports again before that stays the primary (`core/host/master/primary_loss.go`).
 - The volume reports `recovery_stalled` after `--recover-timeout` (30 s) without completed recovery work and `wal_corrupt`, `io_error` or `role_admission_failed` at once (`core/host/volume/recovery_watchdog.go`; [core §1.7](block-design.md#17-recovery-and-typed-fail-closed-reasons)).
 - A restarted primary keeps its authority for one boot-grace period per incarnation (and one more from the end of its volume's creation, if it does not report ready yet), but not after 3 restarts in 10 minutes or an explicit unhealthy report (`core/authority/primary_boot_grace.go`; `topology.go` `PrimaryBootFlapRestarts`, `PrimaryBootFlapWindow`).
 
