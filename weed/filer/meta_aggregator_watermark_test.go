@@ -21,6 +21,7 @@ func newTestAggregator() *MetaAggregator {
 		peerRemovedAtNs:     make(map[pb.ServerAddress]int64),
 		peerResumeTsNs:      make(map[pb.ServerAddress]int64),
 		peerReplayedTsNs:    make(map[pb.ServerAddress]int64),
+		peerEnded:           make(map[pb.ServerAddress]chan struct{}),
 		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),

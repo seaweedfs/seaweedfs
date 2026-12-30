@@ -114,6 +114,9 @@ type MetaAggregator struct {
 	superseded         map[pb.ServerAddress]supersededEvents
 	peerWatermarksLock sync.Mutex
 	peerWg             sync.WaitGroup
+	// peerEnded is closed when the last subscription to a peer has ended.
+	// Guarded by peerChansLock.
+	peerEnded map[pb.ServerAddress]chan struct{}
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe
 	// start without a live peer.
 	peerSubscribeLoop func(f *Filer, self, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{})
@@ -158,6 +161,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
+		peerEnded:              make(map[pb.ServerAddress]chan struct{}),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
 		peerCapabilities:       make(map[pb.ServerAddress][]string),
 		leftSharedStore:        make(map[pb.ServerAddress]int64),
@@ -203,9 +207,24 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		// on reconnect.
 		ma.initPeerWatermark(address)
 		startFrom = ma.peerResumeStartFrom(address, startFrom)
+		// A subscription that was stopped still saves its position. It must not
+		// do so over what the next one saves and claims.
+		before, ended := ma.peerEnded[address], make(chan struct{})
+		ma.peerEnded[address] = ended
 		ma.peerWg.Add(1)
 		go func() {
 			defer ma.peerWg.Done()
+			defer func() {
+				ma.peerChansLock.Lock()
+				if ma.peerEnded[address] == ended {
+					delete(ma.peerEnded, address)
+				}
+				ma.peerChansLock.Unlock()
+				close(ended)
+			}()
+			if before != nil {
+				<-before
+			}
 			ma.peerSubscribeLoop(ma.filer, ma.self, address, startFrom, stopChan)
 		}()
 	} else {
@@ -692,13 +711,7 @@ func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
 }
 
 // notePeerReplayed records that peer brings no change stamped up to tsNs any more.
-// A subscription that was replaced meanwhile must not record it for the new one.
-func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, stopChan <-chan struct{}, tsNs int64) {
-	ma.peerChansLock.Lock()
-	defer ma.peerChansLock.Unlock()
-	if ma.peerChans[peer] != stopChan {
-		return
-	}
+func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, tsNs int64) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	if _, found := ma.peerWatermarks[peer]; found {
@@ -1065,12 +1078,12 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 
 	if peerSignature == f.Signature {
-		ma.notePeerReplayed(peer, stopChan, math.MaxInt64)
+		ma.notePeerReplayed(peer, math.MaxInt64)
 	}
 
 	// when filer store is not shared by multiple filers
 	if peerSignature != f.Signature {
-		ma.notePeerReplayed(peer, stopChan, 0)
+		ma.notePeerReplayed(peer, 0)
 		if prevTsNs, err := ma.readOffset(f, peer, peerSignature); err == nil {
 			lastTsNs = prevTsNs
 		} else if errors.Is(err, ErrKvNotFound) {
@@ -1125,7 +1138,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			}
 			// Behind a replay floor, the peer sends again what it has claimed.
 			if claimTsNs > 0 && savedTsNs == lastTsNs {
-				ma.notePeerReplayed(peer, stopChan, claimTsNs)
+				ma.notePeerReplayed(peer, claimTsNs)
 			}
 		}
 
