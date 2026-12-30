@@ -446,9 +446,10 @@ func (s3a *S3ApiServer) listInsideArchive(r *http.Request, req listObjectsReques
 	found, err = s3a.probeChildren(r.Context(), req.bucket, archiveKey)
 	if err == nil && found {
 		// What only has a delete marker left is not an object.
-		err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			found = !s3a.dirHoldsOnlyHiddenEntries(r.Context(), client, req.bucket, s3a.bucketDir(req.bucket)+"/"+archiveKey, &ListingCursor{hideDeletedPrefixes: true})
-			return nil
+		err = s3a.withFilerClient(r.Context(), false, func(client filer_pb.SeaweedFilerClient) error {
+			hidden, scanErr := s3a.dirHoldsOnlyHiddenEntries(r.Context(), client, req.bucket, s3a.bucketDir(req.bucket)+"/"+archiveKey, &ListingCursor{hideDeletedPrefixes: true})
+			found = !hidden
+			return scanErr
 		})
 	}
 	if err != nil || found {

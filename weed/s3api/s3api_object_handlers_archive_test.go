@@ -375,6 +375,29 @@ func TestListInsideArchiveReportsFailedLookup(t *testing.T) {
 	}
 }
 
+// unscannableArchiveFiler answers the look for one child and fails longer listings.
+type unscannableArchiveFiler struct{ *ambiguousPutFiler }
+
+func (f unscannableArchiveFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if req.Limit == hiddenProbePageSize {
+		return status.Error(codes.Unavailable, "filer restarting")
+	}
+	return f.ambiguousPutFiler.ListEntries(req, stream)
+}
+
+func TestListInsideArchiveReportsFailedScan(t *testing.T) {
+	s3a, f := newArchiveTestServer(t, map[string][]byte{"a.zip": makeZipArchive(t, map[string]string{"x": "1"}), "a.zip/z": []byte("stored")})
+	s3a.filerClient = newPutTestServer(t, startFakeFiler(t, unscannableArchiveFiler{f})).filerClient
+	if found, err := s3a.probeChildren(t.Context(), "b", "a.zip"); err != nil || !found {
+		t.Fatalf("probe = %v, %v", found, err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/b", nil)
+	got, err := s3a.listInsideArchive(r, listObjectsRequest{bucket: "b", prefix: "a.zip/", maxKeys: 10}, ListBucketResult{})
+	if err == nil {
+		t.Fatalf("no error, %d keys", len(got.Contents))
+	}
+}
+
 // signedArchiveServer has a caller whose own policies are the statements.
 func signedArchiveServer(t *testing.T, statements string) (*S3ApiServer, *ambiguousPutFiler) {
 	t.Helper()
