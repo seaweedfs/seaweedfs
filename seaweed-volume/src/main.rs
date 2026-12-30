@@ -107,7 +107,9 @@ fn main() {
     metrics::register_metrics();
 
     // Build the tokio runtime and run the async entry point
+    let disks = config.folders.len() + usize::from(!config.idx_folder.is_empty());
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(seaweed_volume::storage::disk_queue::blocking_threads(disks))
         .enable_all()
         .build()
         .expect("Failed to build tokio runtime");

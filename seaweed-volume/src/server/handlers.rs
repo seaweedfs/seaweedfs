@@ -28,6 +28,7 @@ use crate::config::ReadMode;
 use crate::memory_pressure;
 use crate::metrics;
 use crate::pb::{master_pb, volume_server_pb};
+use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::needle::CRC;
 use crate::storage::needle::needle::Needle;
 use crate::storage::types::*;
@@ -393,6 +394,13 @@ fn read_needle_for_get(
     Ok(Some((n, None)))
 }
 
+type PendingChunk = std::pin::Pin<
+    Box<
+        dyn Future<Output = std::io::Result<(bytes::BytesMut, std::io::Result<bytes::Bytes>)>>
+            + Send,
+    >,
+>;
+
 /// A body that streams needle data from the dat file in chunks using pread,
 /// avoiding loading the entire payload into memory at once.
 struct StreamingBody {
@@ -411,7 +419,8 @@ struct StreamingBody {
     /// the stream clears it — Go readNeedleDataInto parity.
     io_errors: Arc<crate::storage::io_error::IoErrorTracker>,
     /// Pending chunk read; it hands `buf` back with the result.
-    pending: Option<tokio::task::JoinHandle<(bytes::BytesMut, std::io::Result<bytes::Bytes>)>>,
+    pending: Option<PendingChunk>,
+    disk: Option<Arc<DiskQueue>>,
     /// Chunk buffer, reclaimed once the previous frame has been written out.
     buf: bytes::BytesMut,
     /// For download throttling — released on drop.
@@ -435,7 +444,7 @@ impl http_body::Body for StreamingBody {
         loop {
             // If we have a pending read, poll it
             if let Some(ref mut handle) = self.pending {
-                match std::pin::Pin::new(handle).poll(cx) {
+                match handle.as_mut().poll(cx) {
                     std::task::Poll::Pending => return std::task::Poll::Pending,
                     std::task::Poll::Ready(result) => {
                         self.pending = None;
@@ -505,7 +514,7 @@ impl http_body::Body for StreamingBody {
             let io_unavailable = self.io_unavailable.clone();
             let mut buf = std::mem::take(&mut self.buf);
 
-            let handle = tokio::task::spawn_blocking(move || {
+            let read = disk_io::run(self.disk.clone(), move || {
                 let _lease = if hold_read_lock_for_stream {
                     None
                 } else {
@@ -522,7 +531,7 @@ impl http_body::Body for StreamingBody {
                 (buf, read)
             });
 
-            self.pending = Some(handle);
+            self.pending = Some(Box::pin(read));
             // Loop back to poll the newly created future
         }
     }
@@ -2374,7 +2383,7 @@ async fn download_size_to_reserve(
     let (_, volume) = state.store.read().unwrap().find_volume(vid)?;
     // The lookup takes the data file's read lock, so like the read itself it
     // runs off the async workers.
-    let size = tokio::task::spawn_blocking(move || volume.lookup_needle(needle_id))
+    let size = disk_io::run(volume.disk(), move || volume.lookup_needle(needle_id))
         .await
         .ok()?
         .ok()??;
@@ -2469,8 +2478,10 @@ async fn read_cookie_matches(state: &Arc<VolumeServerState>, uri: &axum::http::U
         .and_then(|q| q.read_deleted)
         .as_deref()
         == Some("true");
-    match tokio::task::spawn_blocking(move || volume.read_needle_header(needle_id, read_deleted))
-        .await
+    match disk_io::run(volume.disk(), move || {
+        volume.read_needle_header(needle_id, read_deleted)
+    })
+    .await
     {
         Ok(Ok(n)) => n.cookie == cookie,
         Ok(Err(
@@ -2553,7 +2564,9 @@ async fn read_volume_needle(
 
     let read_state = state.clone();
     let held = reservation.take();
-    let read = tokio::task::spawn_blocking(move || {
+    let volume = state.store.read().unwrap().find_volume(vid);
+    let disk = volume.and_then(|(_, volume)| volume.disk());
+    let read = disk_io::run(disk, move || {
         let read = read_needle_for_get(
             &read_state,
             vid,
@@ -2932,6 +2945,7 @@ fn stream_response(
         io_unavailable: info.io_unavailable,
         io_errors: info.io_errors,
         pending: None,
+        disk: info.disk,
         buf: bytes::BytesMut::new(),
         state: tracking_state,
         tracked_bytes,
@@ -2970,7 +2984,7 @@ async fn range_from_source_response(
     let range_str = range_str.to_string();
     let tracking = track_download.then(|| state.clone());
     let chunk_size = streaming_chunk_size(state.read_buffer_size_bytes, info.data_size as usize);
-    tokio::task::spawn_blocking(move || {
+    disk_io::run(info.disk.clone(), move || {
         handle_range_request_from_source(&range_str, info, response_headers, tracking, chunk_size)
     })
     .await
@@ -5287,6 +5301,7 @@ async fn write_upload_needle(
     tokio::spawn(async move {
         let _charge = charge;
         pending.wait_for_earlier_writes().await;
+        let disk = vol.disk();
         let write = move || {
             // compared before the locks
             vol.check_rewrite(&n, &mut pending);
@@ -5300,14 +5315,17 @@ async fn write_upload_needle(
             }
         };
         if fsync {
-            disk_io::run(write).await
+            disk_io::run(disk, write).await
         } else {
-            disk_io::append(write).await
+            disk_io::append(disk, write).await
         }
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     .unwrap_or_else(|e| {
+        if disk_queue::is_refused(&e) {
+            return Ok(Err(e.into()));
+        }
         Err(crate::storage::volume::VolumeError::Io(
             std::io::Error::other(format!("upload write task failed: {e}")),
         ))
@@ -5346,7 +5364,7 @@ pub(crate) async fn read_for_delete(
         .ok_or(crate::storage::volume::VolumeError::NotFound)?
         .clone();
     let mut read = n.clone();
-    let (found, read) = disk_io::run(move || {
+    let (found, read) = disk_io::run(vol.disk(), move || {
         let found = vol.read_needle_with_option(&mut read, &mut delete_read_option());
         (found.map(|_| ()), read)
     })
@@ -5361,11 +5379,12 @@ pub(crate) async fn delete_needle(
     mut n: Needle,
     fsync: bool,
 ) -> Result<Size, crate::storage::volume::VolumeError> {
+    let disk = vol.disk();
     let delete = move || vol.delete_needle(&mut n, fsync);
     if fsync {
-        disk_io::run(delete).await?
+        disk_io::run(disk, delete).await?
     } else {
-        disk_io::append(delete).await?
+        disk_io::append(disk, delete).await?
     }
 }
 
@@ -8836,6 +8855,7 @@ pub(crate) mod tests {
             io_unavailable: Arc::default(),
             io_errors: Arc::default(),
             pending: None,
+            disk: None,
             buf: bytes::BytesMut::new(),
             state: None,
             tracked_bytes: 0,
@@ -9543,6 +9563,121 @@ pub(crate) mod tests {
             .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
             .unwrap();
         test_state_with_store(store)
+    }
+
+    /// State whose store holds volume 1 in one directory and volume 2 in another,
+    /// with needle 1 in each, and the directory of volume 1.
+    fn two_disk_test_state(tmp: &tempfile::TempDir) -> (Arc<VolumeServerState>, String) {
+        use crate::storage::volume::VolumeSpec;
+        let state = streaming_test_state();
+        let mut store = state.store.write().unwrap();
+        for vid in [1, 2] {
+            let dir = tmp.path().join(vid.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let dir = dir.to_str().unwrap();
+            let free = crate::config::MinFreeSpace::Percent(1.0);
+            store
+                .add_location(dir, dir, 1, DiskType::HardDrive, free, Vec::new())
+                .unwrap();
+            store
+                .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(TEST_COOKIE),
+                data: b"on a disk".to_vec(),
+                data_size: 9,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(vid), &mut n, false)
+                .unwrap();
+        }
+        drop(store);
+        let dir = tmp.path().join("1").to_str().unwrap().to_string();
+        (state, dir)
+    }
+
+    fn request_of(method: Method, vid: u32, query: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(format!("/{vid},01{TEST_COOKIE:08x}{query}"))
+            .body(Body::from("on a disk"))
+            .unwrap()
+    }
+
+    #[test]
+    fn reads_of_a_disk_that_hangs_leave_threads_to_the_other_disks() {
+        let threads = disk_queue::blocking_threads(2);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, _) = two_disk_test_state(&tmp);
+        let (_, volume) = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap();
+        let disk_hangs = volume.io_write_for_test();
+        let read = |vid| {
+            let request = request_of(Method::GET, vid, "");
+            runtime.spawn(get_or_head_handler_from_request(
+                State(state.clone()),
+                request,
+            ))
+        };
+        let hanging: Vec<_> = (0..threads + 100).map(|_| read(1)).collect();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let other = read(2);
+        let other = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), other).await
+        });
+        drop(disk_hangs);
+        let other = other.expect("the other disk waits as well").unwrap();
+        assert_eq!(other.status(), StatusCode::OK);
+        for read in hanging {
+            let read = runtime.block_on(read).unwrap();
+            assert_eq!(read.status(), StatusCode::OK, "the disk goes on");
+        }
+    }
+
+    /// A refused request must not pass for a missing needle or a finished write.
+    #[tokio::test(start_paused = true)]
+    async fn requests_of_a_disk_that_hangs_are_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, dir) = two_disk_test_state(&tmp);
+        let places = DiskQueue::of(&dir).hang_for_test();
+        let get = |vid| {
+            let request = request_of(Method::GET, vid, "");
+            get_or_head_handler_from_request(State(state.clone()), request)
+        };
+        let refused = async |resp: Response| {
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert!(body.contains("the disk does not answer"), "{body}");
+        };
+        refused(get(1).await).await;
+        assert_eq!(get(2).await.status(), StatusCode::OK);
+        let delete = request_of(Method::DELETE, 1, "");
+        refused(delete_handler(State(state.clone()), delete).await).await;
+        let write = request_of(Method::POST, 1, "?fsync=true");
+        refused(post_handler(State(state.clone()), write).await).await;
+
+        drop(places);
+        assert_eq!(get(1).await.status(), StatusCode::OK);
+        let (_, volume) = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap();
+        assert_eq!(volume.file_count(), 1);
     }
 
     /// An upload that finds no budget within the wait answers 503 with
@@ -13013,6 +13148,7 @@ pub(crate) mod tests {
             needle_id: NeedleId(1),
             checksum: CRC::new(&data).0,
             append_at_ns: 0,
+            disk: None,
             load_generation: u64::MAX,
         };
         // The checksum pass leaves the streak to the range read.

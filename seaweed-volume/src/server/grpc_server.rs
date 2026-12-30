@@ -3275,7 +3275,7 @@ impl VolumeServer for VolumeGrpcService {
             ))));
         }
 
-        let read = disk_io::run(move || vol.read_needle_blob(offset, size)).await;
+        let read = disk_io::run(vol.disk(), move || vol.read_needle_blob(offset, size)).await;
         let blob = read.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
             failed_read(Status::internal(format!(
                 "read needle blob offset {} size {}: {}",
@@ -3311,7 +3311,9 @@ impl VolumeServer for VolumeGrpcService {
             flags: 0x08,
             ..Needle::default()
         };
-        let read = disk_io::run(move || vol.read_needle_meta_at(&mut n, offset, size).map(|_| n));
+        let read = disk_io::run(vol.disk(), move || {
+            vol.read_needle_meta_at(&mut n, offset, size).map(|_| n)
+        });
         let n = read
             .await
             .unwrap_or_else(|e| Err(e.into()))
@@ -3348,8 +3350,9 @@ impl VolumeServer for VolumeGrpcService {
             vol
         };
 
+        let disk = vol.disk();
         let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
-        let written = disk_io::append(write).await;
+        let written = disk_io::append(disk, write).await;
         written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
             failed_write(Status::internal(format!(
                 "write blob needle {} size {}: {}",
@@ -5860,12 +5863,19 @@ impl VolumeServer for VolumeGrpcService {
         let mut n_clone = n.clone();
         let needle_id = req.needle_id;
         let size = req.size;
-        let local_handle = tokio::task::spawn_blocking(move || {
-            let vol = {
-                let store = state_clone.store.read().unwrap();
-                store.writable_volume(vid)
-            };
-            vol.and_then(|vol| vol.write_needle(&mut n_clone, true, false))
+        let volume = self.store_read().find_volume(vid);
+        let disk = volume.and_then(|(_, volume)| volume.disk());
+        let local_handle = tokio::spawn(async move {
+            let written = disk_io::run(disk, move || {
+                let vol = {
+                    let store = state_clone.store.read().unwrap();
+                    store.writable_volume(vid)
+                };
+                vol.and_then(|vol| vol.write_needle(&mut n_clone, true, false))
+            });
+            written
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
                 .map(|_| ())
                 .map_err(|e| format!("local write needle {} size {}: {}", needle_id, size, e))
         });

@@ -22,6 +22,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
 use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
+use crate::storage::disk_queue::DiskQueue;
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
 use crate::storage::io_error::{IoErrorTracker, StreakMark};
@@ -1239,6 +1240,7 @@ pub(crate) struct NeedleReadPlan {
     data_file_access_control: Arc<DataFileAccessControl>,
     io_errors: Arc<IoErrorTracker>,
     io_unavailable: Arc<IoUnavailable>,
+    disk: Option<Arc<DiskQueue>>,
     load_generation: u64,
 }
 
@@ -1324,6 +1326,7 @@ impl NeedleReadPlan {
             data_file_access_control: self.data_file_access_control,
             io_unavailable: self.io_unavailable,
             io_errors: self.io_errors,
+            disk: self.disk,
             needle_id: self.needle_id,
             checksum: n.checksum.0,
             append_at_ns: n.append_at_ns,
@@ -1741,6 +1744,8 @@ pub struct NeedleStreamInfo {
     /// Streamed chunks report read failures here and clear the streak when
     /// the whole body has been emitted, mirroring readNeedleDataInto.
     pub(crate) io_errors: Arc<IoErrorTracker>,
+    /// `Volume::disk`
+    pub(crate) disk: Option<Arc<DiskQueue>>,
     pub needle_id: NeedleId,
     /// Checksum stored in the needle tail, verified once the last chunk has
     /// been read — before that frame is emitted.
@@ -3958,6 +3963,7 @@ impl Volume {
             data_file_access_control: self.data_file_access_control.clone(),
             io_errors: self.io_errors.clone(),
             io_unavailable: self.io_unavailable.clone(),
+            disk: self.disk(),
             load_generation: self.load_generation.load(Ordering::Relaxed),
         })
     }
@@ -6206,6 +6212,11 @@ impl Volume {
     /// disagree with the reference list it describes.
     pub fn has_remote_file(&self) -> bool {
         !self.volume_info.read().unwrap().files.is_empty()
+    }
+
+    /// What the requests of this volume wait in, `None` when its data is remote.
+    pub fn disk(&self) -> Option<Arc<DiskQueue>> {
+        (!self.has_remote_file()).then(|| DiskQueue::of(&self.dir))
     }
 
     /// Edit the remote reference list and recompute everything derived from it.
