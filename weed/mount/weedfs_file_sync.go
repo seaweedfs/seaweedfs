@@ -572,12 +572,14 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 
 	if entry.Attributes != nil {
 		entry.Attributes.Mime = fh.contentType
+		entry.Lock()
 		if entry.Attributes.Uid == 0 && uid != unknownCallerId {
 			entry.Attributes.Uid = uid
 		}
 		if entry.Attributes.Gid == 0 && gid != unknownCallerId {
 			entry.Attributes.Gid = gid
 		}
+		entry.Unlock()
 		// Do not stamp mtime/ctime here. Write/SetAttr already maintain
 		// them on the entry; overwriting at flush time clobbered user-set
 		// mtime (utimes/touch -m -d) once the deferred flush ran.

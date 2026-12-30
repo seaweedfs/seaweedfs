@@ -381,6 +381,60 @@ func checkWhileChangingPermissions(t *testing.T, wfs *WFS, inode uint64, check f
 	wg.Wait()
 }
 
+// A write holds the handle lock while it downloads a remote object, which can
+// take minutes.
+func TestAccessDoesNotWaitForAWrite(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	lock := wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+
+	done := make(chan fuse.Status, 1)
+	go func() {
+		in := fuse.AccessIn{InHeader: callerHeader(inode, 1, 2), Mask: fuse.R_OK}
+		done <- wfs.Access(nil, &in)
+	}()
+	select {
+	case code := <-done:
+		if code != fuse.OK {
+			t.Fatalf("Access: %v, want OK", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Access waited for the write")
+	}
+}
+
+// Writes by a caller other than root clear the set-id bits.
+func TestAccessDuringWritesThatClearSetId(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			fh.entry.Lock()
+			fh.entry.Attributes.FileMode = 0o6644
+			fh.entry.Unlock()
+			in := fuse.WriteIn{InHeader: callerHeader(inode, 1, 2), Fh: uint64(fh.fh), Size: 1}
+			if _, code := wfs.Write(nil, &in, []byte("x")); code != fuse.OK {
+				t.Errorf("Write: %v", code)
+				return
+			}
+			if mode := fh.entry.Attributes.FileMode; mode != 0o644 {
+				t.Errorf("mode after a write: %o, want 644", mode)
+				return
+			}
+		}
+	})
+	for range 200 {
+		in := fuse.AccessIn{InHeader: callerHeader(inode, 1, 2), Mask: fuse.R_OK}
+		if code := wfs.Access(nil, &in); code != fuse.OK {
+			t.Errorf("Access: %v, want OK", code)
+			break
+		}
+	}
+	wg.Wait()
+}
+
 func TestAccessChecksPermissions(t *testing.T) {
 	wfs := newCopyRangeTestWFS()
 	oldLookupSupplementaryGroupIDs := lookupSupplementaryGroupIDs
