@@ -2873,6 +2873,23 @@ func (s3a *S3ApiServer) lookupEntryOnOwner(owner pb.ServerAddress, dir, name str
 	return s3a.lookupEntryOnFiler(ctx, owner, dir, name)
 }
 
+// nullVersionOnOwner reads the null version on the write owner alone, asking it
+// even while reads skip it as unreachable.
+func (s3a *S3ApiServer) nullVersionOnOwner(owner pb.ServerAddress, bucket, object string) (*filer_pb.Entry, error) {
+	normalizedObject := s3_constants.NormalizeObjectKey(object)
+	dir, name := util.NewFullPath(s3a.bucketDir(bucket), normalizedObject).DirAndName()
+	ctx, cancel := s3a.routedProbeContext(owner)
+	defer cancel()
+	entry, err := s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+	if err != nil {
+		return nil, err
+	}
+	if !isNullVersionObject(entry, normalizedObject) {
+		return nil, filer_pb.ErrNotFound
+	}
+	return entry, nil
+}
+
 // latestVersionOnOwner asks the write owner alone for the current version of an
 // object without a usable latest pointer: the null object, unless nullCounts is
 // false, or else the newest version file. versionFile is empty for the null

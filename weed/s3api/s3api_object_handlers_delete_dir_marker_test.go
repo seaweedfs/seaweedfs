@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -19,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // The ways an unversioned bucket deletes the key "p": DeleteObject under the
@@ -394,5 +397,54 @@ func TestDeleteNullVersionLeavesTheOtherKeysEntry(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// While reads skip the key's owner, a filer behind it answers them. What is
+// deleted is still decided by the owner's entry.
+func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
+	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	unavailable := status.Error(codes.Unavailable, "filer down")
+	for _, tc := range []struct {
+		name, key            string
+		atOwner              *filer_pb.Entry
+		defaultErr, ownerErr error
+		wantCode             int
+		wantDeleted          bool
+	}{
+		{name: "object", key: "k", atOwner: file, wantCode: http.StatusNoContent, wantDeleted: true},
+		{name: "marker", key: "k/", atOwner: marker, wantCode: http.StatusNoContent, wantDeleted: true},
+		{name: "object by the slash key", key: "k/", atOwner: file, wantCode: http.StatusNoContent},
+		{name: "marker by the bare key", key: "k", atOwner: marker, wantCode: http.StatusNoContent},
+		{name: "no filer can be read", key: "k/", atOwner: file, defaultErr: unavailable, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			s3a.iam = &IdentityAccessManagement{}
+			atOwner.entries["/buckets/b/k"] = proto.Clone(tc.atOwner).(*filer_pb.Entry)
+			atOwner.lookupErr, atOwner.lookupFailKey = tc.ownerErr, "/buckets/b/k"
+			delete(atDefault.entries, "/buckets/b/k")
+			atDefault.lookupErr, atDefault.lookupFailKey = tc.defaultErr, "/buckets/b/k"
+			// A filer forwards a routed transaction to the key's owner.
+			atDefault.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				atDefault.txnResp, _ = atOwner.ObjectTransaction(context.Background(), req)
+			}
+			s3a.option.UnreachableOwnerTTL = time.Minute
+			s3a.markOwnerUnreachable(s3a.objectWriteOwner("b", "k"))
+
+			r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+			require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+
+			atOwner.mu.Lock()
+			defer atOwner.mu.Unlock()
+			if tc.wantDeleted {
+				require.NotContains(t, atOwner.entries, "/buckets/b/k")
+			} else {
+				require.Contains(t, atOwner.entries, "/buckets/b/k")
+			}
+		})
 	}
 }

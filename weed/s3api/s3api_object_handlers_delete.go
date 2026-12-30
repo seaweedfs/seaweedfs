@@ -383,6 +383,10 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			if owner := s3a.objectWriteOwner(bucket, object); owner != "" {
 				deleteResult.versionId = versionId
 				ve, vErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+				if versionId == "null" && vErr != nil {
+					// A filer behind the owner may have answered.
+					ve, vErr = s3a.nullVersionOnOwner(owner, bucket, object)
+				}
 				if vErr == nil && ve != nil && ve.Extended != nil {
 					if dm, ok := ve.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(dm) == "true" {
 						deleteResult.deleteMarker = true
@@ -408,6 +412,11 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 							deleteCode = s3err.ErrPreconditionFailed
 						} else {
 							s3a.repointAfterNullVersionDelete(bucket, object)
+						}
+					case vErr != nil:
+						glog.Warningf("DeleteObjectHandler: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, vErr)
+						if ifMatch != nil {
+							deleteCode, deleteHandled = s3err.ErrInternalError, true
 						}
 					default:
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
