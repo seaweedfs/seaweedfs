@@ -57,6 +57,11 @@ func TestBlock12Save_TheDiskOfAWakeIsTheDiskOfTheSave(t *testing.T) {
 	p.mustShow(t, a, h.Right, "saved")
 	for i := range 3 {
 		if i == 1 {
+			// A "now" in the second of a snapshot that is there makes no new one.
+			poll(t, 10*time.Second, "the clock did not leave the first scheduled snapshot's second", func() bool {
+				_, taken := before["sched-"+time.Now().UTC().Format("20060102T150405Z")]
+				return !taken
+			})
 			if r := p.callRoute(t, http.MethodPost, a.status, "/chunk/schedule/now", p.target(t, map[string]any{})); r.status != http.StatusOK {
 				t.Fatalf("the snapshot schedule was not asked: %d %s", r.status, r.body)
 			}

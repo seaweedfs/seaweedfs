@@ -98,6 +98,7 @@ func runRandomSteps(t *testing.T, seed int64, did map[string]int) {
 	}
 	v.move()
 	v.readAll()
+	v.noFindings("after the last cut")
 	assertNoRemoteMisuse(t, v.f)
 }
 
@@ -303,7 +304,7 @@ func (v *randomVolume) found(msg string) {
 func (v *randomVolume) judged(cut func() (chunkCutResult, error)) (chunkCutResult, error) {
 	v.t.Helper()
 	open := v.notKept()
-	v.findings, v.named = nil, nil
+	v.noFindings("before the cut")
 	v.l.testShadowCheck = func(miss, extra []uint64) {
 		v.mu.Lock()
 		defer v.mu.Unlock()
@@ -321,7 +322,19 @@ func (v *randomVolume) judged(cut func() (chunkCutResult, error)) (chunkCutResul
 		}
 		v.did["kept-entry"]++
 	}
+	v.findings, v.named = nil, nil // judged
 	return r, err
+}
+
+// noFindings fails for what the cross-checks found since the last cut was
+// judged: only a cut's findings can be no loss.
+func (v *randomVolume) noFindings(when string) {
+	v.t.Helper()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if len(v.findings) > 0 {
+		v.t.Errorf("CROSS-CHECK %s: %s", when, strings.Join(v.findings, "; "))
+	}
 }
 
 // notKept says for each chunk what it has that HEAD lacks ("" = nothing): a

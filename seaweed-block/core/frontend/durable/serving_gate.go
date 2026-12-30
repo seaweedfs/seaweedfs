@@ -24,9 +24,10 @@ func (p *DurableProvider) ServingGate(volumeID string) *ServingGate {
 // proved that the detach did not happen and the I/O goes on, and after a fence.
 func (g *ServingGate) Serves() bool {
 	g.p.mu.Lock()
-	defer g.p.mu.Unlock()
 	h := g.p.volumes[g.volumeID]
-	return !g.Fault.Closed() && !g.p.closed && h != nil && h.backend.operational.Load() && !h.fenced()
+	serves := !g.p.closed && h != nil && !h.fenced()
+	g.p.mu.Unlock()
+	return serves && !g.Fault.Closed() && h.backend.AdmitsIO() == nil
 }
 
 // Faulted: the volume's local store has stopped after an I/O error. It does not

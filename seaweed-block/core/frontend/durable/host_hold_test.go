@@ -328,3 +328,79 @@ func TestHostHoldTheLimitWaitsForNoDisk(t *testing.T) {
 		t.Errorf("after the call: clean %t, the guard remains %t; want clean, and gone", clean, remains)
 	}
 }
+
+// The disk is full, so the checkpoint of the close gets no room in the map's
+// file. No write was lost and no sync failed: the next start is let in and has
+// what the guest wrote. After any other error, and after a sync that failed too,
+// the guard stays.
+func TestHostHoldTheGuardGoesAfterACloseWithoutRoom(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		err      error
+		sync     error
+		stay, ok bool
+	}{
+		{"there is room", nil, nil, false, true},
+		{"no room", syscall.ENOSPC, nil, false, false},
+		{"the quota is used up", syscall.EDQUOT, nil, false, false},
+		{"another error", syscall.EIO, nil, true, false},
+		{"no room, and a sync fails", syscall.ENOSPC, syscall.EIO, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			locks, root, guard := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "guard")
+			f := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
+			start := func(first bool) (*durable.HostHold, *sbVolume, error) {
+				hold := new(durable.HostHold)
+				if err := hold.Take(locks, "v1"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(hold.End)
+				if err := hold.Guard(guard, first); err != nil {
+					return hold, nil, err
+				}
+				return hold, sbOpenWith(t, f, root, v1View(), pcBlocks, pcChunkBlocks, func(cfg *durable.ProviderConfig) {
+					cfg.HostVolumeLock, cfg.VolumeLockDirTestOnly, cfg.HostHold = true, locks, hold
+				}), nil
+			}
+			hold, v, err := start(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.mustWrite(0, bytes.Repeat([]byte{0x5A}, pcChunkBlocks*4096))
+			v.mustFlush()
+			v.checkpoint()
+			s := durable.StoreForTest(v.p, "v1")
+			if c.err != nil {
+				s.FailMapWritesForTest(c.err)
+			}
+			v.mustWrite(0, bytes.Repeat([]byte{0x5B}, 4096))
+			v.mustFlush()
+			if c.sync != nil {
+				s.WrapSyncForTest(func(func() error) error { return c.sync })
+				v.mustWrite(1, bytes.Repeat([]byte{0x5C}, 4096))
+				if _, err := s.Sync(); err == nil {
+					t.Fatal("setup: the sync did not fail")
+				}
+			}
+			if err := v.p.Close(); (err == nil) != c.ok {
+				t.Fatalf("the close: %v; want an error: %t", err, !c.ok)
+			}
+			hold.End()
+			_, v, err = start(false)
+			if c.stay {
+				if !errors.Is(err, durable.ErrUncleanEnd) {
+					t.Errorf("the next start: %v; want %v", err, durable.ErrUncleanEnd)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("the next start: %v", err)
+			}
+			v.mustBe("the last write", 0, 1, 0x5B)
+			v.mustBe("behind it", 1, pcChunkBlocks-1, 0x5A)
+			if err := v.p.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

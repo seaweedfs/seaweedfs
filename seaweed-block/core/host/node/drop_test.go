@@ -231,10 +231,15 @@ func TestACopyIsRemoved(t *testing.T) {
 				t.Fatalf("the detached copy stays: %+v", why)
 			}
 			name := removalPrefix + dropped + "-" + thisCopy
-			for file, b := range o.files(t) {
-				if rest, ok := strings.CutPrefix(file, "/"+name); !ok || was["/"+dropped+rest] != b {
-					t.Errorf("%s is there after the removal", file)
+			want := map[string]string{} // the whole copy under the other name: nothing is deleted before that name is safe
+			for file, b := range was {
+				if rest, ok := strings.CutPrefix(file, "/"+dropped); ok {
+					file = "/" + name + rest
 				}
+				want[file] = b
+			}
+			if now := o.files(t); !maps.Equal(now, want) {
+				t.Errorf("after the removal there is %q; want %q", slices.Sorted(maps.Keys(now)), slices.Sorted(maps.Keys(want)))
 			}
 			if h, err := hold.Look(holdPlace, dropped); err != nil || (h != nil) != (held == "d2") {
 				t.Errorf("the hold is %+v, %v", h, err)

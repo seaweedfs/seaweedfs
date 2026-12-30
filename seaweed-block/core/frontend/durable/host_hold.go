@@ -123,7 +123,7 @@ func (h *HostHold) storeOpening() {
 }
 
 // storeClosed: this process closed the store, and none of its writes and syncs
-// had failed.
+// had failed, but for want of room.
 func (h *HostHold) storeClosed() {
 	if h != nil {
 		h.mu.Lock()

@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -132,8 +134,21 @@ func Release(dir, volume, mark string, lock func(name string) (unlock func(), er
 	return *now, done()
 }
 
+const maxRecord = 64 << 10 // more than any hold has
+
 func read(path, volume string) (*Record, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // a pipe would hold up the opening
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return nil, errors.Join(err, fmt.Errorf("the hold %s is not a plain file", path))
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxRecord+1))
+	if err == nil && len(b) > maxRecord {
+		err = fmt.Errorf("the hold %s is too long", path)
+	}
 	if err != nil {
 		return nil, err
 	}

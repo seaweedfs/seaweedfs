@@ -116,6 +116,9 @@ type holderExitRecord struct {
 }
 
 func lastExitPath(f flags) string {
+	if byHand, _ := f.byHand(); byHand {
+		return "" // the record there is of a run that `sw-block host` started
+	}
 	if f.disk != nil {
 		f.durableRoot = f.disk.exitDir()
 	}

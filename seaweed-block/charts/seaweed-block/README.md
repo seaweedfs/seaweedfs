@@ -269,8 +269,8 @@ replaced. It survives a container restart within the same Pod.
   65532:65532. While that runs, nobody else may move, replace, remove or mount
   anything at the state path, above it or on the way to the directory. What
   lies above the state path is yours and trusted: a link there is followed, a
-  link at the state path or below it is refused. The command does not
-  change what lies in the directory. Files of another owner there (a volume that
+  link at the state path or on the way from it to the directory is refused. The
+  command does not look at or change what lies in the directory. Files of another owner there (a volume that
   ran over NVMe/RDMA runs as root; so does a copy made by hand) end the start
   with their path. Then stop the volume, check that nothing is mounted below its
   directory and that no file in it has a second name elsewhere, and give the

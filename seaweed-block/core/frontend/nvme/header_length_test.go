@@ -223,6 +223,24 @@ func TestNVMeRefusedHeaderEndsOnlyItsSession(t *testing.T) {
 	closedByPeer(t, fresh.io, "the I/O connection after a refused header on its admin connection")
 }
 
+// The admin Disconnect is answered, and it ends the I/O connection too.
+func TestNVMeAdminDisconnectIsAnswered(t *testing.T) {
+	addr := newHeaderTarget(t, testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}))
+	for range 20 {
+		c := dialAndConnect(t, addr)
+		_ = c.admin.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if err := c.adminW.SendHeaderOnly(0x4, &nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x08, CID: 77}, 64); err != nil {
+			t.Fatal(err)
+		}
+		if r := recvCapsuleResp(t, c.adminR); r.CID != 77 || r.Status != 0 {
+			t.Fatalf("Disconnect: %+v; want success for CID 77", r)
+		}
+		closedByPeer(t, c.io, "the I/O connection after the admin Disconnect")
+		closedByPeer(t, c.admin, "the admin connection after its Disconnect")
+		c.close()
+	}
+}
+
 // panicProvider is an internal fault on the connection's own goroutine
 // (where the header is read): its Open panics for a reason that is not
 // peer input.

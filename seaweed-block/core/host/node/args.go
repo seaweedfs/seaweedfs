@@ -92,8 +92,12 @@ func (n *Node) allArgs(disk diskFile, holder, name string, size uint64, addresse
 	for i, a := range addresses {
 		args = append(args, portArgs[i], a)
 	}
+	listen := n.setup.Listen
+	if len(addresses) > 0 { // a volume keeps its own when the set-up changes
+		listen, _, _ = net.SplitHostPort(addresses[0])
+	}
 	// With a login the process takes a network address, and refuses this beside it.
-	if !net.ParseIP(n.setup.Listen).IsLoopback() && !(wish{Args: theirs}).on("--nvme-login") {
+	if !net.ParseIP(listen).IsLoopback() && !(wish{Args: theirs}).on("--nvme-login") {
 		args = append(args, "--allow-external-nvme-bind")
 	}
 	if (wish{Args: theirs}).hasRights() {
@@ -112,13 +116,12 @@ func (w wish) addresses() (list []string) {
 
 func (w wish) address() string { return w.arg(portArgs[0]) }
 
-func portFree(address string) bool {
+func portFree(address string) error {
 	ln, err := net.Listen("tcp", address)
 	if err != nil {
-		return false
+		return err
 	}
-	_ = ln.Close()
-	return true
+	return ln.Close()
 }
 
 // admit gives a new volume its room on one disk and the lowest free ports. Both are
@@ -165,7 +168,7 @@ func (n *Node) newAddresses(id string, disks []string) ([]string, *no) {
 		if len(list) > 0 && !net.ParseIP(host).IsLoopback() {
 			host = "127.0.0.1" // only the volume itself is for other machines
 		}
-		if a := net.JoinHostPort(host, strconv.Itoa(port)); !used[port] && n.given[port] == "" && portFree(a) {
+		if a := net.JoinHostPort(host, strconv.Itoa(port)); !used[port] && n.given[port] == "" && portFree(a) == nil {
 			list, ports = append(list, a), append(ports, port)
 		}
 	}

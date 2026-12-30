@@ -408,6 +408,7 @@ func TestRecoverPlanStepsKeepTheirOrder(t *testing.T) {
 	volumes := filepath.Join(filepath.Dir(p.file), "volumes.json")
 	refused("both steps at once", "--checked-off", "--volumes", volumes, "--chunk-filer", "filer:18888", "--holder", lostDisk, "--to-disk", targetDisk, "--out", p.file+"2", "--checked-off")
 	refused("no holder", "--holder", "--volumes", volumes, "--chunk-filer", "filer:18888", "--to-disk", targetDisk, "--target-list", p.target(), "--out", p.file+"3")
+	refused("a plan's file with the name from", "--holder is needed", "--volumes", volumes, "--chunk-filer", "filer:18888", "--to-disk", targetDisk, "--target-list", p.target(), "--out", "from")
 	refused("no arguments", "--volumes", "--chunk-filer", "filer:18888", "--holder", lostDisk, "--to-disk", targetDisk, "--target-list", p.target(), "--out", p.file+"4")
 	refused("no list of the target", "--target-list", "--volumes", volumes, "--chunk-filer", "filer:18888", "--holder", lostDisk, "--to-disk", targetDisk, "--out", p.file+"5")
 	refused("a file that is there", "exists", "--volumes", volumes, "--chunk-filer", "filer:18888", "--holder", lostDisk, "--to-disk", targetDisk, "--target-list", p.target(), "--out", p.file)
