@@ -574,12 +574,15 @@ func TestChunkReplayCheckpointSurvivesReconnect(t *testing.T) {
 	client := &recordingFilerClient{
 		onSubscribe: func(req *filer_pb.SubscribeMetadataRequest) {
 			sinceNs = append(sinceNs, req.SinceNs)
+			if !req.ClientSupportsMetadataChunks {
+				t.Error("the filer was asked to decode the log, though no chunk was missing")
+			}
 		},
 		stream: &fakeSubscribeStream{responses: []*filer_pb.SubscribeMetadataResponse{refsResp, markerResp}},
 	}
 
 	count := 0
-	wantErr := fmt.Errorf("apply boom")
+	wantErr := fmt.Errorf("apply boom: directory not found")
 	err := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
 		count++
 		if count == 3 {
@@ -607,13 +610,21 @@ func TestChunkReplayCheckpointSurvivesReconnect(t *testing.T) {
 	}
 }
 
-// A direct read that could not settle a log file's volume lookup must not skip
-// the file. Through a filer, a volume the master no longer knows gets the same
-// unanswered lookup, so retries reading directly would never get past a file
-// that is gone: the filer, which asks the master itself, decodes the range
-// until a subscription gets past what the log file the read failed on can
-// hold: its minute plus a flush interval.
-func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
+// A direct read that misses a chunk of a log file must not skip the file, nor
+// can it tell whether the chunk is gone, so retries reading directly would never
+// get past one that is: the filer, which gives a missing chunk up after a while,
+// decodes the range until a subscription gets past what the log file the read
+// failed on can hold: its minute plus a flush interval.
+func TestMissingLogChunkHandsTheReplayToTheFiler(t *testing.T) {
+	for name, missing := range map[string]error{
+		"no answer to the lookup": fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered),
+		"not found":               errors.New("http://volume:8080/7,01: 404 Not Found: not found"),
+	} {
+		t.Run(name, func(t *testing.T) { missingLogChunkHandsTheReplayToTheFiler(t, missing) })
+	}
+}
+
+func missingLogChunkHandsTheReplayToTheFiler(t *testing.T, missing error) {
 	const fileTsNs = int64(1000)
 	pastTheMinute := fileTsNs + int64(time.Minute) + 1
 	pastTheFile := fileTsNs + int64(logFileSpan) + 1
@@ -628,13 +639,12 @@ func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
 		EventNotification: &filer_pb.EventNotification{},
 		TsNs:              200,
 	}
-	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered)
 	option := &MetadataFollowOption{
 		ClientName: "mount",
 		StartTsNs:  100,
 		PathPrefix: "/",
 		LogFileReaderFn: func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
-			return io.NopCloser(iotest.ErrReader(lookupErr)), nil
+			return io.NopCloser(iotest.ErrReader(missing)), nil
 		},
 	}
 	var chunksMode []bool
@@ -648,7 +658,7 @@ func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
 		return nil
 	})
 
-	if err := follow(client); !errors.Is(err, ErrLookupUnanswered) {
+	if err := follow(client); !errors.Is(err, ErrLogFileMissing) {
 		t.Fatalf("the log file was skipped, err=%v", err)
 	}
 	if option.StartTsNs != 100 {

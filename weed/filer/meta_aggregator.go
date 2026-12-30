@@ -1255,8 +1255,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	// buffer is (still) complete for this peer up to that point.
 	ma.advancePeerWatermark(peer, lastTsNs)
 
-	glog.V(0).Infof("subscribing remote %s meta change: %v, clientId:%d", peer, time.Unix(0, lastTsNs), ma.filer.UniqueFilerId)
-	err = pb.WithFilerClient(true, 0, peer, ma.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	directRead := true
+	subscribe := func(client filer_pb.SeaweedFilerClient) error {
+		glog.V(0).Infof("subscribing remote %s meta change: %v, clientId:%d", peer, time.Unix(0, lastTsNs), ma.filer.UniqueFilerId)
 		// ctx is cancelled on stopChan by the watch above; the blocking Recv
 		// below stops promptly on removal or shutdown.
 		atomic.AddInt32(&ma.filer.UniqueFilerEpoch, 1)
@@ -1274,7 +1275,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			ClientId:                     ma.filer.UniqueFilerId,
 			ClientEpoch:                  int64(atomic.LoadInt32(&ma.filer.UniqueFilerEpoch)),
 			ClientSupportsBatching:       true,
-			ClientSupportsMetadataChunks: true,
+			ClientSupportsMetadataChunks: directRead,
 			// Idle heartbeats keep a quiet peer from freezing the low-watermark.
 			ClientSupportsIdleHeartbeat: true,
 		})
@@ -1391,7 +1392,16 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				saveOffset(claimTsNs)
 			}
 		}
-	})
+	}
+	err = pb.WithFilerClient(true, 0, peer, ma.grpcDialOption, subscribe)
+	if errors.Is(err, pb.ErrLogFileMissing) {
+		// The volume may be one the master has not heard from yet. The peer
+		// skips a chunk only once it has stayed missing for a while, so have it
+		// decode its log itself.
+		glog.V(0).Infof("remote %s is to decode its log itself: %v", peer, err)
+		directRead = false
+		err = pb.WithFilerClient(true, 0, peer, ma.grpcDialOption, subscribe)
+	}
 	return persistableTsNs(lastTsNs), err
 }
 
