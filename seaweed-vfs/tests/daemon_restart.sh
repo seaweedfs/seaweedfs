@@ -149,6 +149,19 @@ for transport in "" "--io-uring"; do
     does ok write "${t}stop-c" 5000
     does ok fsync "${t}stop-c"
     does ok truncate "${t}stop-c" 3000
+    # Another name of the file, last written when the file was smaller.
+    does ok open "${t}stop-d"
+    ln "$M/${t}stop-d" "$M/${t}stop-e"
+    does ok open "${t}stop-e"
+    does ok write "${t}stop-e" 1000
+    does ok write "${t}stop-d" 100000
+    does ok fsync "${t}stop-d"
+    # Cut and grown again: the old bytes do not come back.
+    does ok open "${t}stop-f"
+    does ok write "${t}stop-f" 100000
+    does ok fsync "${t}stop-f"
+    does ok truncate "${t}stop-f" 10
+    does ok truncate "${t}stop-f" 100000
     kill "$swkd"
     wait "$swkd"
     check "sw-kd saved all" $? 0
@@ -156,10 +169,14 @@ for transport in "" "--io-uring"; do
     content "${t}stop-a" 100000
     content "${t}stop-b" 20000000
     content "${t}stop-c" 3000
+    check "${t}stop-d has what was written to both names" "$(cmp "$M/${t}stop-d" \
+        <(head -c 1000 /dev/zero | tr '\0' e; head -c 99000 /dev/zero | tr '\0' d) 2>&1)" ""
+    check "${t}stop-f has zeros after the cut" "$(cmp "$M/${t}stop-f" \
+        <(head -c 10 /dev/zero | tr '\0' f; head -c 99990 /dev/zero) 2>&1)" ""
     does ok write "${t}stop-a" 100000
     does ok fsync "${t}stop-a"
     content "${t}stop-a" 200000
-    for f in a b c; do
+    for f in a b c d e f; do
         does ok fsync "${t}stop-$f"
         does ok close "${t}stop-$f"
     done

@@ -196,6 +196,10 @@ struct WriteBuf {
     base: Vec<FileChunk>,
     /// Session has changes not yet persisted via UpdateEntry.
     dirty: bool,
+    /// The smallest size the file was truncated to since the last flush. Only
+    /// then does the flush cut the stored file: it can have grown through
+    /// another name.
+    truncated: Option<u64>,
     /// The mtime set since the last write, which the flush keeps.
     mtime: Option<(i64, i32)>,
     /// Chunk indices whose bytes are uploading in a background seal. They stay in
@@ -222,6 +226,7 @@ impl WriteBuf {
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
             dirty: false,
+            truncated: None,
             mtime: None,
             sealing: HashSet::new(),
             inflight_bytes: 0,
@@ -250,6 +255,7 @@ impl WriteBuf {
     /// hole if the file is later grown or sparse-written.
     fn truncate(&mut self, new_size: u64) {
         self.stager.truncate(new_size);
+        self.truncated = Some(self.truncated.map_or(new_size, |t| t.min(new_size)));
         trim_chunks(&mut self.base, new_size);
         trim_chunks(&mut self.uploaded, new_size);
     }
@@ -1471,13 +1477,18 @@ async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8
     }
     // Append this session's overlay chunks, drop fully-shadowed ones (a full
     // rewrite leaves the old chunks reclaimable), then trim to the logical size.
-    let (session_chunks, size, mtime) = {
+    let (session_chunks, size, truncated, mtime) = {
         let bufs = st.bufs.lock().unwrap();
         let b = bufs.get(path).unwrap();
-        (b.uploaded.clone(), b.stager.size(), b.mtime)
+        let size = b.stager.size();
+        (b.uploaded.clone(), size, b.truncated, b.mtime)
     };
-    let stored_chunks = std::mem::take(&mut entry.chunks);
-    let mut chunks = stored_chunks.clone();
+    let stored_chunks = entry.chunks.clone();
+    if let Some(cut) = truncated {
+        truncate_entry(&mut entry, cut);
+    }
+    let size = size.max(entry.attributes.as_ref().map_or(0, |a| a.file_size));
+    let mut chunks = std::mem::take(&mut entry.chunks);
     chunks.extend(session_chunks.iter().cloned());
     entry.chunks = compact_shadowed(chunks);
     entry.chunks.sort_by(|a, b| {
@@ -1514,6 +1525,8 @@ async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8
             if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
                 b.base = entry.chunks.clone();
                 b.uploaded.clear();
+                b.stager.truncate(size);
+                b.truncated = None;
                 b.dirty = false;
             }
             (SwvfsReply::ok(tag), Vec::new())
