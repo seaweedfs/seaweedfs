@@ -190,7 +190,7 @@ func TestAbortRevokedRequests(t *testing.T) {
 }
 
 // A session token sent with a configured key does not keep the request from
-// being checked again: SigV4 ignores it for such a key, SigV2 never reads one.
+// being checked again: it is ignored for such a key.
 func TestAbortRevokedRequestsCarryingSessionToken(t *testing.T) {
 	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read:bkt"))
 	started := make(chan struct{}, 2)

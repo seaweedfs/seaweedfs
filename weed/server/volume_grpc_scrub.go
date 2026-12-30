@@ -50,6 +50,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 	var details []string
 	var totalVolumes, totalFiles uint64
 	var brokenVolumes []*storage.Volume
+	var generations []uint64 // of the broken volumes
 	var brokenVolumeIds []uint32
 	for _, vid := range vids {
 		v := vs.store.GetVolume(vid)
@@ -63,6 +64,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 
 		var files int64
 		var serrs []error
+		generation := v.LoadGeneration()
 		switch m := req.GetMode(); m {
 		case volume_server_pb.VolumeScrubMode_INDEX:
 			files, serrs = v.ScrubIndex()
@@ -76,10 +78,16 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			return nil, fmt.Errorf("unsupported volume scrub mode %d", m)
 		}
 
+		if len(serrs) != 0 && !vs.hasFilesOf(v, generation) {
+			// what was found is not of the files that are here now
+			details = append(details, fmt.Sprintf("volume %d was vacuumed, unmounted or replaced during the scrub; skipped", vid))
+			continue
+		}
 		totalVolumes += 1
 		totalFiles += uint64(files)
 		if len(serrs) != 0 {
 			brokenVolumes = append(brokenVolumes, v)
+			generations = append(generations, generation)
 			brokenVolumeIds = append(brokenVolumeIds, uint32(v.Id))
 			for _, err := range serrs {
 				details = append(details, err.Error())
@@ -89,7 +97,12 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 
 	errs := []error{}
 	if req.GetMarkBrokenVolumesReadonly() {
-		for _, v := range brokenVolumes {
+		for i, v := range brokenVolumes {
+			// the scrub of the volumes after it can have taken hours
+			if !vs.hasFilesOf(v, generations[i]) {
+				details = append(details, fmt.Sprintf("volume %d was vacuumed, unmounted or replaced after its scrub; not marked read-only", v.Id))
+				continue
+			}
 			if err := vs.makeVolumeReadonly(ctx, v, false, true); err != nil {
 				errs = append(errs, err)
 				details = append(details, err.Error())
@@ -114,6 +127,12 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 		Details:         details,
 	}
 	return res, nil
+}
+
+// hasFilesOf reports whether the volume is still mounted with the files that it had
+// at that load generation.
+func (vs *VolumeServer) hasFilesOf(v *storage.Volume, generation uint64) bool {
+	return vs.store.GetVolume(v.Id) == v && v.LoadGeneration() == generation
 }
 
 func (vs *VolumeServer) ScrubEcVolume(ctx context.Context, req *volume_server_pb.ScrubEcVolumeRequest) (*volume_server_pb.ScrubEcVolumeResponse, error) {

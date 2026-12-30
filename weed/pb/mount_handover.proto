@@ -54,6 +54,9 @@ message Identity {
     bool routed_locks = 7;
     // the owner its nfs export registrations are stored under (-nfsExport)
     uint32 nfs_owner = 8;
+    // meta_resume_ts_ns is where the stream would resume. Unset by older builds,
+    // some of which hand over the last event under mount_root instead.
+    bool meta_resume_is_stream_position = 9;
 }
 
 message Inode {

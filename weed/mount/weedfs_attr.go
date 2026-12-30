@@ -84,6 +84,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 // setAttr returns nameLost, with nothing changed, when the size is to be set
 // only while the file has name and it lost it to another client.
 func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut, name util.FullPath) (code fuse.Status) {
+	began := time.Now()
 	sseResized := false
 	if wfs.option.SSES3CSIWrite {
 		if size, ok := input.GetSize(); ok {
@@ -357,6 +358,10 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// charge nothing; the growth is counted here or the quota never
 		// sees it. Matches Write and Fallocate.
 		wfs.AddUncommittedBytes(int64(grown))
+		if fh != nil {
+			cut.former = fh.former.Swap(nil)
+			fh.changedHere()
+		}
 	}
 
 	modeBefore := entry.GetAttributes().GetFileMode()
@@ -378,7 +383,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if includeSize {
 		// The flush or the save of the new size comes after the handle's
 		// locks: an open meanwhile serves it, and the kernel has the old one.
-		wfs.distrustKernelAttr(input.NodeId)
+		wfs.distrustKernelReply(input.NodeId, began)
 		resized = true
 	}
 

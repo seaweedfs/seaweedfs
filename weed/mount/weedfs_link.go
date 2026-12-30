@@ -410,6 +410,12 @@ func (wfs *WFS) linkEntry(path, newPath util.FullPath, source *filer_pb.Entry) (
 			}
 			return nil, 0, 0, err
 		}
+		// Without its link id here, an unlink of the source leaves the count of the new name.
+		if linkedSource, version, sourceErr := wfs.lookupOwnerEntry(context.Background(), path); sourceErr == nil && bytes.Equal(linkedSource.HardLinkId, stored.HardLinkId) {
+			wfs.applyLinkSourceUpdate(dir, linkedSource, &filer_pb.UpdateEntryResponse{LogTsNs: version.tsNs, LogSignature: version.signature})
+		} else {
+			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		}
 		event, err = metadataCreateEvent(newDir, stored), nil
 		event.TsNs = tsNs
 		versionTsNs, signature = tsNs, storedSignature

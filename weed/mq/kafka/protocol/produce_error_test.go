@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -90,6 +92,122 @@ func TestProduceKeepsPlainValuesUnderFramedKeys(t *testing.T) {
 				t.Errorf("%s: fetched %q=%q (null: %v), produced %q=%q", tc.name, key, value, value == nil, tc.key, tc.value)
 			}
 		}
+	}
+}
+
+// A Protobuf value comes back framed as its producer framed it: with the Confluent index list naming
+// its message (the first, a second top-level one or a nested one), or without one. A gateway that has
+// seen no produce writes [0], a key with a list keeps its bytes, and an empty message, which would be
+// stored as no value, is refused.
+func TestProtobufMessageIndexes(t *testing.T) {
+	const proto = `syntax = "proto3"; message First { string name = 1; } message Second { int32 count = 1; message Inner { string tag = 1; } }`
+	const deep = `syntax = "proto2"; message Numbers { repeated int32 n = 1; message A {} message B {} message C {} message D {} message E { message F {
+		message G {} message H {} message I {} message J {} message K { optional string tag = 1; } } } }`
+	const imports = `syntax = "proto3"; import "google/protobuf/timestamp.proto"; message Event { google.protobuf.Timestamp at = 1; }`
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subjects":
+			w.Write([]byte("[]"))
+		case "/schemas/ids/3":
+			json.NewEncoder(w).Encode(map[string]string{"schema": imports, "schemaType": "PROTOBUF"})
+		case "/schemas/ids/1":
+			json.NewEncoder(w).Encode(map[string]string{"schema": proto, "schemaType": "PROTOBUF"})
+		case "/schemas/ids/2":
+			json.NewEncoder(w).Encode(map[string]string{"schema": deep, "schemaType": "PROTOBUF"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	stored := &storingHandler{}
+	h := NewTestHandlerWithMock(stored)
+	if err := h.EnableSchemaManagement(schema.ManagerConfig{RegistryURL: registry.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	produce := func(topic string, key, value []byte) error {
+		_, err := h.produceToSeaweedMQ(context.Background(), topic, 0, []struct{ Key, Value []byte }{{key, value}})
+		return err
+	}
+	fetchValue := func(topic string) []byte {
+		return h.decodeRecordValueToKafkaMessage(topic, stored.value, false, func() bool { return h.hasValueSchema(topic) })
+	}
+
+	// magic byte, schema ID, message-index list (a count and the indexes, zigzag; 0 alone for [0])
+	frame := func(indexes, message []byte) []byte { return slices.Concat([]byte{0, 0, 0, 0, 1}, indexes, message) }
+	first := []byte{0x0a, 1, 'x'} // First{name: "x"}: without a list its first byte reads as a count of 5
+	second := []byte{0x08, 7}     // Second{count: 7}
+	inner := []byte{0x0a, 1, 'y'} // Second.Inner{tag: "y"}
+	for _, tc := range []struct {
+		topic          string
+		produced, want []byte
+	}{
+		{"first", frame([]byte{0}, first), frame([]byte{0}, first)},
+		{"second", frame([]byte{2, 2}, second), frame([]byte{2, 2}, second)},
+		{"nested", frame([]byte{4, 2, 0}, inner), frame([]byte{4, 2, 0}, inner)},
+		{"listed-in-full", frame([]byte{2, 0}, first), frame([]byte{0}, first)},
+		{"without-a-list", frame(nil, first), frame(nil, first)},
+		// a count of 5 and five indexes, which name no message
+		{"like-a-list", frame(nil, []byte("\x0a\x0abbbbbbbbbb")), frame(nil, []byte("\x0a\x0abbbbbbbbbb"))},
+		// Numbers{n: 0, 0, 1}, which starts with the list of K, but the rest is no message
+		{"like-the-list-of-a-message", []byte{0, 0, 0, 0, 2, 8, 0, 8, 0, 8, 1}, []byte{0, 0, 0, 0, 2, 8, 0, 8, 0, 8, 1}},
+		// Event{at: {seconds: 7}}, of a schema with an import
+		{"imports", []byte{0, 0, 0, 0, 3, 0, 0x0a, 2, 8, 7}, []byte{0, 0, 0, 0, 3, 0, 0x0a, 2, 8, 7}},
+		// the topic's producer stops sending a list
+		{"second", frame(nil, first), frame(nil, first)},
+	} {
+		if err := produce(tc.topic, nil, tc.produced); err != nil {
+			t.Errorf("%s: %v", tc.topic, err)
+			continue
+		}
+		h.isSchematizedTopic(tc.topic) // as Fetch does first
+		if got := fetchValue(tc.topic); !bytes.Equal(got, tc.want) {
+			t.Errorf("%s: fetched % x, want % x", tc.topic, got, tc.want)
+		}
+	}
+	// as a restarted gateway knows the topic's schema but has seen no produce
+	h.topicSchemaConfigs["unseen"] = &TopicSchemaConfig{ValueSchemaID: 1, ValueSchemaFormat: schema.FormatProtobuf, valueFromRegistry: true}
+	if got := fetchValue("unseen"); !bytes.Equal(got, frame([]byte{0}, first)) {
+		t.Errorf("with no produce seen: fetched % x, want % x", got, frame([]byte{0}, first))
+	}
+	if err := produce("unseen", nil, frame(nil, first)); err != nil {
+		t.Fatalf("first produce without a list: %v", err)
+	}
+	if got := fetchValue("unseen"); !bytes.Equal(got, frame(nil, first)) {
+		t.Errorf("first produce without a list: fetched % x, want % x", got, frame(nil, first))
+	}
+	// a framed key, also one with no field set, under a value and under a tombstone
+	for _, key := range [][]byte{frame([]byte{2, 2}, second), frame([]byte{2, 2}, nil)} {
+		for _, value := range [][]byte{frame([]byte{0}, first), nil} {
+			if err := produce("keyed", key, value); err != nil {
+				t.Fatalf("framed key: %v", err)
+			}
+			if got := h.decodeRecordValueToKafkaMessage("keyed", stored.key, true, func() bool { return h.hasKeySchema("keyed") }); !bytes.Equal(got, key) {
+				t.Errorf("framed key: fetched % x, want % x", got, key)
+			}
+			if got := fetchValue("keyed"); !bytes.Equal(got, value) {
+				t.Errorf("value under a framed key: fetched % x, want % x", got, value)
+			}
+		}
+	}
+	if err := produce("empty", nil, frame([]byte{0}, nil)); err == nil {
+		t.Error("an empty message was stored, as no value")
+	}
+}
+
+// The messages of one schema can differ in the type of a field alone. Each is registered with the
+// brokers, once.
+func TestRecordTypesAreRegisteredByTheirWholeType(t *testing.T) {
+	typeOf := func(scalar schema_pb.ScalarType) *schema_pb.RecordType {
+		return &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "value", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: scalar}}}}}
+	}
+	h := &Handler{}
+	number := h.getRecordTypeHash(typeOf(schema_pb.ScalarType_INT32))
+	if number == h.getRecordTypeHash(typeOf(schema_pb.ScalarType_STRING)) {
+		t.Error("a number and a string of the same name are taken for one type")
+	}
+	if number != h.getRecordTypeHash(typeOf(schema_pb.ScalarType_INT32)) {
+		t.Error("the same type is not recognized")
 	}
 }
 

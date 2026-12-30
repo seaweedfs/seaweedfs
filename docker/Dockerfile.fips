@@ -13,7 +13,7 @@ RUN cd /go/src/github.com/seaweedfs/seaweedfs && \
 ARG TAGS
 RUN cd /go/src/github.com/seaweedfs/seaweedfs/weed \
   && export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD)" \
-  && CGO_ENABLED=0 GOFIPS140=v1.0.0 go build -tags "$TAGS" -ldflags "-extldflags -static ${LDFLAGS}" -o /go/bin/weed . \
+  && CGO_ENABLED=0 GOFIPS140=v1.0.0 go build -trimpath -tags "$TAGS" -ldflags "-extldflags -static ${LDFLAGS}" -o /go/bin/weed . \
   && go version -m /go/bin/weed | grep -q 'GOFIPS140=v1.0.0' \
   && git rev-parse --short HEAD > /commit
 

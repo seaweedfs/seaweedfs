@@ -2,6 +2,7 @@ package erasure_coding
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"os"
@@ -81,7 +82,7 @@ func testEcRead(t *testing.T, large, small, datSize int64) {
 	ctx := NewDefaultECContext("", 0)
 
 	// 2. EC encode with test block sizes
-	_, err = generateEcFiles(baseFileName, int(small), large, small, ctx)
+	_, err = generateEcFiles(context.Background(), baseFileName, int(small), large, small, ctx)
 	require.NoError(t, err, "EC encoding")
 
 	// 3. Open EC shard files for reading
@@ -213,7 +214,7 @@ func TestEcOffByOneBug_Issue8947(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := NewDefaultECContext("", 0)
-	_, err = generateEcFiles(baseFileName, int(small), large, small, ctx)
+	_, err = generateEcFiles(context.Background(), baseFileName, int(small), large, small, ctx)
 	require.NoError(t, err, "EC encoding")
 
 	ecFiles, err := openEcFiles(baseFileName, true, ctx)
@@ -316,7 +317,7 @@ func testDecodeDat(t *testing.T, datSize int64) {
 	ctx := NewDefaultECContext("", 0)
 
 	// 2. EC encode with PRODUCTION block sizes
-	_, err = generateEcFiles(baseFileName, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx)
+	_, err = generateEcFiles(context.Background(), baseFileName, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx)
 	require.NoError(t, err, "EC encoding")
 
 	// 3. Decode via WriteDatFile
@@ -415,7 +416,7 @@ func TestWriteDatFileAfterTailDeletion(t *testing.T) {
 	require.NoError(t, os.WriteFile(baseFileName+".dat", originalData, 0644))
 
 	ctx := NewDefaultECContext("", 0)
-	_, err = generateEcFiles(baseFileName, 50, large, small, ctx)
+	_, err = generateEcFiles(context.Background(), baseFileName, 50, large, small, ctx)
 	require.NoError(t, err, "EC encoding")
 
 	shardFileNames := make([]string, DataShardsCount)
@@ -475,7 +476,7 @@ func TestWriteDatFileFallbackLayout(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(baseFileName+".dat", originalData, 0644))
 		ctx := NewDefaultECContext("", 0)
-		_, err = generateEcFiles(baseFileName, 50, large, small, ctx)
+		_, err = generateEcFiles(context.Background(), baseFileName, 50, large, small, ctx)
 		require.NoError(t, err, "EC encoding")
 		shardFileNames := make([]string, DataShardsCount)
 		for i := 0; i < DataShardsCount; i++ {

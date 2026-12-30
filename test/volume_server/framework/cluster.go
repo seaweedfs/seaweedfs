@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +44,26 @@ var (
 	weedBinaryPath string
 	weedBinaryErr  error
 )
+
+// repoRoot is found at start: some suites change the working directory later.
+var repoRoot = findRepoRoot()
+
+func findRepoRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		if isFile(filepath.Join(dir, "go.mod")) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
 
 // Cluster is a lightweight SeaweedFS master + one volume server test harness.
 type Cluster struct {
@@ -461,10 +480,6 @@ func FindOrBuildWeedBinary() (string, error) {
 	}
 
 	weedBinaryOnce.Do(func() {
-		repoRoot := ""
-		if _, file, _, ok := runtime.Caller(0); ok {
-			repoRoot = filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
-		}
 		if repoRoot == "" {
 			weedBinaryErr = errors.New("unable to detect repository root")
 			return

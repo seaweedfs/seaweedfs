@@ -1,0 +1,3 @@
+# Placeholder so packaging/k8s/baked/ exists in the build context. The release CI
+# drops a vermagic-matching seaweedvfs.ko here to bake a `:<tag>-k<kver>` node
+# image. Empty otherwise.

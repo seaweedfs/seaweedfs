@@ -26,6 +26,9 @@ import (
 // filer without the check stored nothing, and the record is given up as before.
 // When no attempt gets an answer the flush fails and the handle keeps the
 // record: its next flush sends it again.
+//
+// A filer that says it got no lock stored nothing: what follows such an answer
+// alone is not a resend but the first send again, over the file as it is then.
 
 const appendResendAttempts = 8
 
@@ -52,7 +55,7 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 	fh.appendKept = nil
 	cause := err
 	defer func() {
-		if kept {
+		if kept && resend {
 			fh.appendKept = &keptAppend{base: base, first: first, err: cause}
 		}
 	}()
@@ -76,16 +79,19 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 			case codes.OK, codes.Unimplemented, codes.NotFound, codes.FailedPrecondition:
 				return resp, false, err
 			}
-			cause = err
-			if base.GetAttributes().GetInode() == 0 {
-				// A file created at the name since cannot be told from this one.
-				return nil, false, cause
-			}
-			capCtx, end := commit.begin(ctx)
-			canResend, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendResend)
-			end()
-			if capErr != nil || !canResend {
-				return nil, false, cause
+			if !filer_pb.IsLockUnsettled(err) {
+				cause = err
+				if base.GetAttributes().GetInode() == 0 {
+					// A file created at the name since cannot be told from this one.
+					return nil, false, cause
+				}
+				capCtx, end := commit.begin(ctx)
+				canResend, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendResend)
+				end()
+				if capErr != nil || !canResend {
+					return nil, false, cause
+				}
+				resend = true
 			}
 		} else {
 			switch {
@@ -117,6 +123,5 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 		if pause *= 2; pause > 20*appendResendPause {
 			pause = 20 * appendResendPause
 		}
-		resend = true
 	}
 }

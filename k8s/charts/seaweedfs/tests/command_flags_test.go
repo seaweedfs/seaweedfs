@@ -63,3 +63,25 @@ func TestAllInOneRackAndDataCenter(t *testing.T) {
 		})
 	}
 }
+
+// weed s3 serves the Iceberg catalog on its own default port unless the flag says otherwise.
+func TestS3IcebergPortFlag(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		settings []string
+		want     string
+	}{
+		{"default", nil, "-port.iceberg=0"},
+		{"null", []string{"s3.icebergPort=null"}, "-port.iceberg=0"},
+		{"zero", []string{"s3.icebergPort=0"}, "-port.iceberg=0"},
+		{"set", []string{"s3.icebergPort=8181"}, "-port.iceberg=8181"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, documents := render(t, append([]string{"s3.enabled=true"}, c.settings...)...)
+			flags := commandFlags(t, documents, "Deployment", "vector-test-seaweedfs-s3")
+			if !slices.Contains(flags, c.want) {
+				t.Errorf("no %s in %q", c.want, flags)
+			}
+		})
+	}
+}

@@ -122,6 +122,9 @@ type Plugin struct {
 
 	jobsMu sync.RWMutex
 	jobs   map[string]*TrackedJob
+	// dispatchingJobs holds the ids of the jobs that a call of
+	// dispatchScheduledProposals has not finished, with the context of that call.
+	dispatchingJobs map[string]context.Context
 	// serialize stale job cleanup to avoid duplicate expirations
 	staleJobsMu sync.Mutex
 
@@ -235,6 +238,7 @@ func New(options Options) (*Plugin, error) {
 		schedulerRun:              make(map[string]*schedulerRunInfo),
 		recentDedupeByType:        make(map[string]map[string]time.Time),
 		jobs:                      make(map[string]*TrackedJob),
+		dispatchingJobs:           make(map[string]context.Context),
 		activities:                make([]JobActivity, 0, 256),
 		persistTicker:             time.NewTicker(2 * time.Second),
 		schedulerWakeCh:           make(chan struct{}, 1),

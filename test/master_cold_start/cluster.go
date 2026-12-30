@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -262,14 +261,6 @@ func findOrBuildWeedBinary() (string, error) {
 		return "", fmt.Errorf("WEED_BINARY not executable: %s", fromEnv)
 	}
 
-	repoRoot := ""
-	if _, file, _, ok := runtime.Caller(0); ok {
-		repoRoot = filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
-	}
-	if repoRoot == "" {
-		return "", fmt.Errorf("unable to detect repository root")
-	}
-
 	binDir := filepath.Join(os.TempDir(), "seaweedfs_master_cold_start_it_bin")
 	os.MkdirAll(binDir, 0o755)
 	binPath := filepath.Join(binDir, "weed")
@@ -278,7 +269,7 @@ func findOrBuildWeedBinary() (string, error) {
 	}
 
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
-	cmd.Dir = filepath.Join(repoRoot, "weed")
+	cmd.Dir = filepath.Join("..", "..", "weed")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

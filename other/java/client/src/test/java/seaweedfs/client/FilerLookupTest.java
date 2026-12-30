@@ -45,10 +45,12 @@ public class FilerLookupTest {
             @Override
             public void lookupDirectoryEntry(FilerProto.LookupDirectoryEntryRequest request,
                     StreamObserver<FilerProto.LookupDirectoryEntryResponse> observer) {
-                observer.onError(lookupStatus.asRuntimeException());
+                // the next lookup can come in as soon as this one is answered
+                Status status = lookupStatus;
                 if (failOnlyFirst) {
                     lookupStatus = Status.NOT_FOUND;
                 }
+                observer.onError(status.asRuntimeException());
             }
 
             @Override
