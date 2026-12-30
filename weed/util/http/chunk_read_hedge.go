@@ -346,6 +346,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			var url string
 			unasked := next < len(urls)
 			if unasked {
+				// other reads may have found out since which servers do not answer
+				urls = append(urls[:next:next], ReachableFirst(urls[next:])...)
 				url = urls[next]
 			} else if stuck := stuckAnswered(); stuck != nil {
 				url = stuck.url

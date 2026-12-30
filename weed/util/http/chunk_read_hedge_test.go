@@ -454,6 +454,36 @@ func TestChunkReadsAllLeaveAServerThatHangs(t *testing.T) {
 	}
 }
 
+// TestChunkReadSkipsAnotherServerThatHangs: a read waits for the first of two
+// servers that hang when other reads find out about both. It moves on to the
+// third, though the second comes before it and there is no budget.
+func TestChunkReadSkipsAnotherServerThatHangs(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	chunkReadHedges.tokens.Store(0)
+	var first, second *chunkServer
+	first = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { first.wait(r) })
+	second = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { second.wait(r) })
+	live := newChunkServer(t, answers(payload, false))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer time.AfterFunc(2*chunkReadAnswerDelay, func() {
+		recordUnreachable(hostOf(first.url()), errNoAnswer)
+		recordUnreachable(hostOf(second.url()), errNoAnswer)
+	}).Stop()
+
+	urls := []string{first.url(), second.url(), live.url()}
+	got, _, err := fetch(ctx, readPath{name: "direct", body: payload, isFullChunk: true}, len(payload), urls, nil)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("got %d bytes, %v; want the chunk from the third location", len(got), err)
+	}
+	if n := second.requests.Load(); n != 0 {
+		t.Fatalf("second location, known not to answer, asked %d times; want never", n)
+	}
+	assertOrder(t, urls, first.url(), second.url(), live.url())
+}
+
 // TestChunkReadStaysWhenNoServerAnswers: when the next location has not answered
 // lately either, there is nothing better about it, and only the budget lets a
 // read ask it.
