@@ -1114,11 +1114,12 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
 	SWVFS_INODE_SET_MTIME(inode, a->mtime_sec, a->mtime_nsec);
 	inode_set_ctime(inode, a->ctime_sec, a->ctime_nsec);
 	SWVFS_INODE_SET_ATIME(inode, a->atime_sec, a->atime_nsec);
-	/* A regular file with no set-id bits has nothing for the write path to
-	 * strip, so mark it S_NOSEC: file_remove_privs() then short-circuits
-	 * instead of issuing a GETXATTR (security.capability) upcall on every
-	 * write. Cleared again if the mode later gains a set-id bit. */
-	if (S_ISREG(inode->i_mode) && !(inode->i_mode & (S_ISUID | S_ISGID)))
+	/* A regular file with no set-id bits and no capabilities has nothing for
+	 * the write path to strip. Marked S_NOSEC, file_remove_privs() does not
+	 * ask the daemon for security.capability. Without the mark it asks at the
+	 * first write after this, and sets it if there are none. */
+	if (S_ISREG(inode->i_mode) && (a->mode & SWVFS_MODE_NO_CAPS) &&
+	    !(inode->i_mode & (S_ISUID | S_ISGID)))
 		inode_set_flags(inode, S_NOSEC, S_NOSEC);
 	else
 		inode_set_flags(inode, 0, S_NOSEC);

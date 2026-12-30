@@ -36,6 +36,8 @@ pub const RESOLVE_DIR: u32 = 2; /* the stored inode of a directory */
 
 /// Bit of `SwvfsAttr::mode` of a directory: `ino` is the stored number.
 pub const MODE_STORED_INO: u32 = 1 << 31;
+/// Bit of `SwvfsAttr::mode` of a file: it has no `security.capability`.
+pub const MODE_NO_CAPS: u32 = 1 << 30;
 /// The feature of the module that lets `MODE_STORED_INO` be sent.
 pub const FEATURE_STORED_DIR_INO: &str = "stored-dir-ino";
 
