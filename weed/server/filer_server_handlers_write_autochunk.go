@@ -771,10 +771,16 @@ func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path uti
 func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOption) filer.SaveDataAsChunkFunctionType {
 
 	return func(reader io.Reader, name string, offset int64, tsNs int64, expectedDataSize uint64) (*filer_pb.FileChunk, error) {
+		// A retry sends the data again, and the reader can be read only once.
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, fmt.Errorf("read input: %w", err)
+		}
+
 		var fileId string
 		var uploadResult *operation.UploadResult
 
-		err := util.Retry("saveAsChunk", func() error {
+		err = util.Retry("saveAsChunk", func() error {
 			// assign one file id for one chunk
 			assignedFileId, urlLocation, auth, assignErr := fs.assignNewFileInfo(ctx, so, expectedDataSize)
 			if assignErr != nil {
@@ -801,7 +807,7 @@ func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOpt
 
 			var uploadErr error
 			uploadCtx := context.WithoutCancel(ctx)
-			uploadResult, uploadErr, _ = uploader.Upload(uploadCtx, reader, uploadOption)
+			uploadResult, uploadErr = uploader.UploadData(uploadCtx, data, uploadOption)
 			if uploadErr != nil {
 				return uploadErr
 			}
