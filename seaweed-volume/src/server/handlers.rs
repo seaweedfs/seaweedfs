@@ -5273,9 +5273,7 @@ async fn write_upload_needle(
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
         return match wq.submit(vid, n, fsync, Some(pending), charge).await {
-            Err(crate::storage::volume::VolumeError::Io(e)) if disk_queue::is_refused(&e) => {
-                Ok(Err(e.into()))
-            }
+            Err(e) if e.is_refused() => Ok(Err(e)),
             written => written.map(Ok),
         };
     }
@@ -5685,7 +5683,7 @@ async fn delete_needle_and_replicas(
             .as_ref()
             .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
         let mut found = read_for_delete(vol.as_ref(), &mut n).await;
-        if found.is_err()
+        if matches!(&found, Err(e) if !e.is_refused())
             && (is_replicate || replicated)
             && let Some(vol) = &vol
         {
@@ -9671,14 +9669,35 @@ pub(crate) mod tests {
         let write = request_of(Method::POST, 1, "?fsync=true");
         refused(post_handler(State(state.clone()), write).await).await;
 
-        drop(places);
-        assert_eq!(get(1).await.status(), StatusCode::OK);
         let (_, volume) = state
             .store
             .read()
             .unwrap()
             .find_volume(VolumeId(1))
             .unwrap();
+        let upload = volume.track_pending_write(&Needle {
+            id: NeedleId(1),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        });
+        let delete = request_of(Method::DELETE, 1, "?type=replicate");
+        refused(delete_handler(State(state.clone()), delete).await).await;
+        let service = crate::server::grpc_server::VolumeGrpcService {
+            state: state.clone(),
+        };
+        let delete = volume_server_pb::BatchDeleteRequest {
+            file_ids: vec![format!("1,01{TEST_COOKIE:08x}")],
+            ..Default::default()
+        };
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        let deleted = service.batch_delete(tonic::Request::new(delete)).await;
+        let results = deleted.unwrap().into_inner().results;
+        assert!(results[0].error.contains("try again"), "{results:?}");
+        assert!(!upload.is_cancelled(), "a refused delete cancels an upload");
+        drop(upload);
+
+        drop(places);
+        assert_eq!(get(1).await.status(), StatusCode::OK);
         assert_eq!(volume.file_count(), 1);
     }
 

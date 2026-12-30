@@ -1311,7 +1311,9 @@ impl VolumeGrpcService {
                         store.find_volume(file_id.volume_id).map(|(_, v)| v)
                     };
                     let mut found = read_for_delete(vol.as_ref(), &mut n).await;
-                    if (found.is_err() || n.cookie != original_cookie)
+                    let refused = matches!(&found, Err(e) if e.is_refused());
+                    if !refused
+                        && (found.is_err() || n.cookie != original_cookie)
                         && let Some(vol) = &vol
                     {
                         // a refused delete must not cancel a write that can still land

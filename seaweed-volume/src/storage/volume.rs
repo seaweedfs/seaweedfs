@@ -22,7 +22,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
 use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
-use crate::storage::disk_queue::DiskQueue;
+use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
 use crate::storage::io_error::{IoErrorTracker, StreakMark};
@@ -104,6 +104,13 @@ pub enum VolumeError {
 
     #[error(transparent)]
     Tier(#[from] crate::remote_storage::s3_tier::TierError),
+}
+
+impl VolumeError {
+    /// Whether the disk hangs and was not asked.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(self, VolumeError::Io(e) if disk_queue::is_refused(e))
+    }
 }
 
 /// Returns true when a needle read failed because the on-disk bytes are
