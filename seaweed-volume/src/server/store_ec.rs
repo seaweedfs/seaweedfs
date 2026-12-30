@@ -892,6 +892,10 @@ fn local_shard_ids(ecv: &EcVolume) -> HashSet<ShardId> {
         .collect()
 }
 
+/// How long a scrub waits before it repeats a read that a disk that hangs refused,
+/// which says nothing of the shard.
+const SCRUB_RETRY_TIME: Duration = Duration::from_secs(1);
+
 /// FULL EC scrub: verify every needle's bytes across local AND remote shards,
 /// without decoding (so genuine shard faults are reported rather than healed).
 /// Mirrors Go's `Store.ScrubEcVolume`. Returns (rows walked, broken shards,
@@ -1177,7 +1181,15 @@ pub async fn scrub_ec_volume_distributed(
                         size: *ssize,
                         expected_encode_ts_ns: snapshot.encode_ts_ns,
                     };
-                    match read_remote_ec_shard_interval(state, sources, iv).await {
+                    let read = loop {
+                        match read_remote_ec_shard_interval(state, sources, iv).await {
+                            Err(e) if disk_queue::is_refused(&e) => {
+                                tokio::time::sleep(SCRUB_RETRY_TIME).await
+                            }
+                            read => break read,
+                        }
+                    };
+                    match read {
                         // A deleted shard yields no bytes; zero-fill the interval so
                         // the assembled needle reaches read_bytes -> SizeMismatch{0}
                         // -> the delete-state suppression (mirrors Go's pre-zeroed buffer).
@@ -1203,18 +1215,23 @@ pub async fn scrub_ec_volume_distributed(
                                 ));
                                 break;
                             }
-                            match recover_one_remote_ec_shard_interval(
-                                state,
-                                iv,
-                                EcShardMap {
-                                    locations: &locations,
-                                    data_shards,
-                                    parity_shards: total_shards - data_shards,
-                                },
-                                &HashSet::from([iv.shard_id]),
-                            )
-                            .await
-                            {
+                            let map = EcShardMap {
+                                locations: &locations,
+                                data_shards,
+                                parity_shards: total_shards - data_shards,
+                            };
+                            let exclude = HashSet::from([iv.shard_id]);
+                            let recovered = loop {
+                                match recover_one_remote_ec_shard_interval(state, iv, map, &exclude)
+                                    .await
+                                {
+                                    Err(e) if disk_queue::is_refused(&e) => {
+                                        tokio::time::sleep(SCRUB_RETRY_TIME).await
+                                    }
+                                    recovered => break recovered,
+                                }
+                            };
+                            match recovered {
                                 // Same as the direct read above: a holder reporting the
                                 // needle deleted is authoritative and answers with no
                                 // bytes, so zero-fill and let the delete-state
@@ -1924,6 +1941,8 @@ async fn read_remote_ec_shard_interval(
     for src in sources {
         match do_read_remote_ec_shard_interval(state, src, iv).await {
             Ok(res) => return Ok(res),
+            // the other sources do not tell what the one that refused has
+            Err(_) if last_err.as_ref().is_some_and(disk_queue::is_refused) => {}
             Err(e) => last_err = Some(e),
         }
     }
@@ -1980,7 +1999,7 @@ async fn do_read_remote_ec_shard_interval(
         .volume_ec_shard_read(Request::new(req))
         .await
         .map_err(|e| {
-            io::Error::other(format!(
+            disk_queue::peer_error(format!(
                 "volume_ec_shard_read {}.{} from {}: {}",
                 vid.0, shard_id, source, e
             ))
@@ -2007,7 +2026,7 @@ async fn collect_ec_shard_read(
     while let Some(msg) = stream
         .message()
         .await
-        .map_err(|e| io::Error::other(format!("recv: {}", e)))?
+        .map_err(|e| disk_queue::peer_error(format!("recv: {}", e)))?
     {
         // Validate the served shard's identity client-side, so the guard holds even
         // against a pre-upgrade server that ignored the request field (returns 0).
@@ -2051,7 +2070,8 @@ async fn collect_ec_shard_read(
 
 /// Gather `iv`'s interval from every shard outside `exclude`, returning one
 /// buffer per shard and `None` where the shard could not be read, plus whether
-/// any holder reported the needle deleted. Stops once `want` buffers are in
+/// any holder reported the needle deleted and the refusal of a disk that hangs, if
+/// any. Stops once `want` buffers are in
 /// hand: reconstruction consumes no more than `data_shards`, so callers pass
 /// that unless a retry needs the wider set.
 /// Mirrors Go's `gatherEcShardIntervals`.
@@ -2062,7 +2082,7 @@ async fn gather_ec_shard_intervals(
     exclude: &HashSet<ShardId>,
     want: usize,
     permit: &RecoverPermit,
-) -> (Vec<Option<Vec<u8>>>, bool) {
+) -> (Vec<Option<Vec<u8>>>, bool, Option<io::Error>) {
     let EcInterval {
         vid,
         needle_id,
@@ -2085,6 +2105,7 @@ async fn gather_ec_shard_intervals(
     // shard_locations cache or a failed master lookup, local
     // survivors still contribute.
     let mut available = 0usize;
+    let mut refused = None;
     let mut quarantined = Vec::new();
     let mut local = Vec::new();
     {
@@ -2133,7 +2154,11 @@ async fn gather_ec_shard_intervals(
             });
             Ok(shards.take(missing).collect::<Vec<_>>())
         });
-        for (sid, buf) in reads.await.unwrap_or_default() {
+        let read = reads.await.unwrap_or_else(|e| {
+            refused = Some(e).filter(disk_queue::is_refused);
+            Vec::new()
+        });
+        for (sid, buf) in read {
             bufs[sid as usize] = Some(buf);
             available += 1;
         }
@@ -2198,6 +2223,9 @@ async fn gather_ec_shard_intervals(
                         e
                     );
                     mark_shard_locations_stale(state, vid);
+                    if disk_queue::is_refused(&e) {
+                        refused = Some(e);
+                    }
                 }
             }
         }
@@ -2235,7 +2263,7 @@ async fn gather_ec_shard_intervals(
         }
     }
 
-    (bufs, any_deleted)
+    (bufs, any_deleted, refused)
 }
 
 /// Rebuild `iv.shard_id`'s interval from the shards outside `exclude`, which
@@ -2277,7 +2305,7 @@ async fn recover_one_remote_ec_shard_interval(
             ))
         })?;
 
-    let (mut bufs, any_deleted) =
+    let (mut bufs, any_deleted, refused) =
         gather_ec_shard_intervals(state, iv, map, exclude, data_shards, &permit).await;
     let available = bufs.iter().filter(|b| b.is_some()).count();
 
@@ -2287,6 +2315,9 @@ async fn recover_one_remote_ec_shard_interval(
         // failure to gather shards of a needle that is gone.
         if any_deleted {
             return Ok((Vec::new(), true));
+        }
+        if let Some(refused) = refused {
+            return Err(refused);
         }
         return Err(io::Error::other(format!(
             "cannot recover ec shard {}.{}: only {} shards available, need at least {}",
@@ -2552,7 +2583,7 @@ async fn rebuild_ec_needle_from_dropped_inputs(
     let mut gathers: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(metas.len());
     let mut picked: HashSet<ShardId> = HashSet::new();
     for iv in metas {
-        let (bufs, is_deleted) =
+        let (bufs, is_deleted, _) =
             gather_ec_shard_intervals(state, *iv, map, suspects, total_shards, &permit).await;
         if is_deleted {
             return (None, true);
@@ -2679,7 +2710,7 @@ async fn rebuild_ec_needle_from_corrupt_sets(
     let mut gathers: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(metas.len());
     for iv in metas {
         let exclude = HashSet::from([iv.shard_id]);
-        let (bufs, is_deleted) =
+        let (bufs, is_deleted, _) =
             gather_ec_shard_intervals(state, *iv, map, &exclude, total_shards, &permit).await;
         if is_deleted {
             return (None, true);

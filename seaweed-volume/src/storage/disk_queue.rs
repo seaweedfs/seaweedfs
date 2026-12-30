@@ -52,8 +52,8 @@ pub struct DiskQueue {
     dir: PathBuf,
     places: Arc<Semaphore>,
     created: Instant,
-    /// When a request found all places taken, in milliseconds since `created`,
-    /// and 0 once one of them is free.
+    /// When a request found all places taken, in milliseconds since DISK_HANG_TIME
+    /// before `created`, and 0 once one of them is free.
     full_since: AtomicU64,
     warned: AtomicU64, // the full_since that the log has
 }
@@ -114,7 +114,7 @@ impl DiskQueue {
         }
         let mut permit = pin!(self.places.clone().acquire_owned());
         loop {
-            let now = (self.created.elapsed().as_millis() as u64).max(1);
+            let now = (DISK_HANG_TIME + self.created.elapsed()).as_millis() as u64;
             let since =
                 match self
                     .full_since
@@ -150,6 +150,14 @@ impl DiskQueue {
         std::iter::from_fn(|| self.places.clone().try_acquire_owned().ok())
             .map(|permit| self.place(permit))
             .collect()
+    }
+
+    /// Like `hang_for_test`, for long enough to refuse the next request.
+    #[cfg(test)]
+    pub(crate) fn refuse_for_test(self: &Arc<Self>) -> Vec<Place> {
+        let places = self.hang_for_test();
+        self.full_since.store(1, Ordering::Relaxed);
+        places
     }
 }
 

@@ -18492,6 +18492,46 @@ mod tests {
         (peer_tmp, shutdown)
     }
 
+    /// A peer whose disk hangs for a while has not lost the shard, and the shards it
+    /// refuses can still rebuild another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_scrub_waits_for_a_peer_whose_disk_hangs() {
+        use crate::storage::disk_queue::DiskQueue;
+        for (mode, on_the_peer, broken) in [(2, vec![0], vec![]), (5, (5..14).collect(), vec![0])] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            let here = (1..14).filter(|id| !on_the_peer.contains(id)).collect();
+            generate_and_mount_ec_1(&service, here).await;
+            let (peer, peer_tmp, _shutdown) =
+                serve_ec_1_shards_from_a_peer(&tmp, on_the_peer.clone(), false).await;
+            {
+                service
+                    .state
+                    .store
+                    .write()
+                    .unwrap()
+                    .unmount_volume(VolumeId(1))
+                    .unwrap();
+                let store = service.state.store.read().unwrap();
+                let holder = |id| match on_the_peer.contains(&(id as u32)) {
+                    true => vec![peer.clone()],
+                    false => vec!["127.0.0.1:255.1".to_string()],
+                };
+                let locations = (0u8..14).map(|id| (id, holder(id))).collect();
+                let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+                volume.merge_shard_locations(locations);
+            }
+            let hangs = DiskQueue::of(peer_tmp.path().to_str().unwrap()).refuse_for_test();
+            let (scrub, ()) = tokio::join!(scrub_ec_volume_1(&service, mode), async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                drop(hangs);
+            });
+            let shards = scrub.broken_shard_infos.iter().map(|s| s.shard_id);
+            assert_eq!(shards.collect::<Vec<_>>(), broken, "{:?}", scrub.details);
+            assert!(scrub.details.is_empty(), "{:?}", scrub.details);
+            assert_eq!(scrub.total_files, 1);
+        }
+    }
+
     /// fs.verify asks every EC shard holder, so a node that does not hold the
     /// shard with the needle's bytes must fetch them from a peer, as Go does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
