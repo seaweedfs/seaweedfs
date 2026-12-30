@@ -57,18 +57,33 @@ type verifiedNeedle struct {
 	checksum       needle.CRC
 }
 
-// lookup is v.nm.Get for a read. A read-only volume has its index on the disk, so
-// the lookup is one of the disk's reads and refused while that hangs.
+// lookup is v.nm.Get with the error of an index that could not be read, which does
+// not tell that the needle is gone.
 func (v *Volume) lookup(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
-	if m, onDisk := v.nm.(*SortedFileNeedleMap); onDisk {
-		reads := backend.DiskReadsOf(filepath.Dir(m.dbFileName))
+	if nv, ok, err = v.searchIndex(id); err != nil {
+		v.checkReadWriteError(err)
+	}
+	return nv, ok, err
+}
+
+// searchIndex is lookup for a caller that counts the error itself.
+func (v *Volume) searchIndex(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
+	switch nm := v.nm.(type) {
+	case *SortedFileNeedleMap:
+		// The index of a read-only volume is a file: the lookup is one of the reads
+		// of its disk, and refused while that hangs.
+		reads := backend.DiskReadsOf(filepath.Dir(nm.dbFileName))
 		if err = reads.Begin(); err != nil {
 			return nil, false, err
 		}
-		defer reads.End()
+		nv, ok, err = nm.lookup(id)
+		reads.End()
+	case *LevelDbNeedleMap:
+		nv, ok, err = nm.lookup(id)
+	default:
+		nv, ok = v.nm.Get(id)
 	}
-	nv, ok = v.nm.Get(id)
-	return nv, ok, nil
+	return nv, ok, err
 }
 
 // read fills in Needle content by looking up n.Id from NeedleMapper

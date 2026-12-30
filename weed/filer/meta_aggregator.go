@@ -896,14 +896,35 @@ func (ma *MetaAggregator) peerWatermarkLocked(peer pb.ServerAddress) (tsNs int64
 	return 0, false
 }
 
+// HasRemotePeers reports whether there is another filer, or was one less than
+// peerResumeRetention ago that has reported: when it died, its last changes may be
+// in the aggregated log only, and clients that come over from it lack them.
 func (ma *MetaAggregator) HasRemotePeers() bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	return ma.hasRemotePeersLocked()
 }
 
+func (ma *MetaAggregator) remotePeers() (peers []pb.ServerAddress) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer := range ma.peerChans {
+		if peer != ma.self {
+			peers = append(peers, peer)
+		}
+	}
+	return peers
+}
+
 func (ma *MetaAggregator) hasRemotePeersLocked() bool {
 	for address := range ma.peerChans {
+		if address != ma.self {
+			return true
+		}
+	}
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	for address := range ma.peerResumeTsNs {
 		if address != ma.self {
 			return true
 		}
@@ -1114,7 +1135,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// Replay does upserts. We use wall-clock time (same domain as the
 			// metadata stream TsNs) rather than entry Mtime which is a
 			// different concept and can be set to arbitrary values.
-			preTraverseTime := time.Now()
+			preTraverseTime := f.Now()
 			glog.V(0).Infof("no previous offset for peer %s, starting full metadata sync", peer)
 			if traverseErr := ma.traversePeerMetadata(ctx, f, peer); traverseErr != nil {
 				return lastTsNs, fmt.Errorf("initial metadata sync from %s: %v", peer, traverseErr)
@@ -1296,7 +1317,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			f.onMetadataChangeEvent(event)
 			lastTsNs = peerTsNs
 			ma.advancePeerWatermark(peer, peerTsNs)
-			clock.event(time.Now())
+			clock.event(f.Now())
 			return nil
 		}
 
@@ -1354,7 +1375,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				if batchedEvent.EventNotification == nil {
 					if batchedEvent.TsNs > 0 {
 						ma.advancePeerWatermark(peer, batchedEvent.TsNs)
-						clock.claim(batchedEvent.TsNs, time.Now())
+						clock.claim(batchedEvent.TsNs, f.Now())
 						claimTsNs = batchedEvent.TsNs
 					}
 					continue
@@ -1369,7 +1390,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// last real event.
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
-				clock.claim(resp.TsNs, time.Now())
+				clock.claim(resp.TsNs, f.Now())
 				claimTsNs = resp.TsNs
 			}
 			if resp.FlushedTsNs > 0 {

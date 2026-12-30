@@ -45,12 +45,13 @@ invalid_name invalid_policy layout_busy layout_refused lsn_behind method_not_all
 not_chunk_volume not_found not_primary operation_capacity operation_conflict operation_handle_mismatch
 operation_incomplete operation_intent_conflict operation_not_found operation_retired outcome_unknown
 plain_detach_busy plain_detach_unsupported precopy_not_converged precopy_unknown queue_full reconciling
-remote_full remote_unavailable store_not_synced schedule_not_running snapshot_delete_requires_operation snapshot_deleting
+remote_full remote_unavailable store_not_synced store_sync_unknown schedule_not_running snapshot_delete_requires_operation snapshot_deleting
 snapshot_exists snapshot_generation_mismatch snapshot_generation_unavailable snapshot_has_dependents
 snapshot_limit snapshot_name_taken snapshot_not_found snapshot_operations_unsupported target_exists
 unknown_cut_id volume_not_served volume_not_found restore_source_not_own not_admitted target_live
 identity_mismatch volume_deleting conflict unsupported_api_version unsupported_error_code named_volume_unsupported
-named_request_unchecked named_incarnation_mismatch not_holder`) {
+named_request_unchecked named_incarnation_mismatch not_holder
+right_mismatch attach_busy attach_record_uncertain volume_faulted not_saved right_not_alive not_in_store stopping`) {
 			registry[key{phase, Kind{Name: "server_domain", ServerCode: code}}] = Policy{Retry: Never}
 		}
 		registry[key{phase, LeaseBarrier("")}] = Policy{"not_admitted", true, Recover, "", 0}

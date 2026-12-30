@@ -34,6 +34,39 @@ func TestPolicyDocumentKeepsItsId(t *testing.T) {
 	}
 }
 
+// Without its misspelt Condition a statement would allow everybody what its
+// author wants to allow some.
+func TestSubmittedPolicyRefusesUnknownElements(t *testing.T) {
+	const statement = `{"Sid":"s","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*",
+		"Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}`
+	for _, statements := range []string{statement, "[" + statement + "]", "[" + statement + "," + statement + "]"} {
+		for _, name := range []string{"Condition", "condition"} { // both end up in the policy
+			var doc SubmittedPolicy
+			require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Id":"i","Statement":`+strings.ReplaceAll(statements, "Condition", name)+`}`), &doc))
+			require.NotEmpty(t, doc.Statement)
+			assert.Equal(t, "i", doc.Id)
+			for _, s := range doc.Statement {
+				assert.Equal(t, "s", s.Sid)
+				assert.Len(t, s.Condition, 1)
+			}
+		}
+	}
+
+	misspelt := strings.ReplaceAll(statement, "Condition", "Conditions")
+	for _, tc := range []struct{ policy, want string }{
+		{`{"Version":"2012-10-17","Statement":` + misspelt + `}`, "Conditions"},
+		{`{"Version":"2012-10-17","Statement":[` + statement + `,` + misspelt + `]}`, "statement 1"},
+		{`{"Version":"2012-10-17","Statement":` + strings.ReplaceAll(statement, `"Sid"`, `"NotAction"`) + `}`, "NotAction"},
+		{`{"Version":"2012-10-17","Comment":"c","Statement":` + statement + `}`, "Comment"},
+		{`{"Version":"2012-10-17","Statement":` + statement + `} {}`, ""},
+		{`{"Version":"2012-10-17","Statement":"all"}`, ""},
+		{`null`, ""},
+	} {
+		var doc SubmittedPolicy
+		assert.ErrorContains(t, json.Unmarshal([]byte(tc.policy), &doc), tc.want, tc.policy)
+	}
+}
+
 func TestPolicyDocumentRejectsNull(t *testing.T) {
 	var document PolicyDocument
 	assert.Error(t, json.Unmarshal([]byte("null"), &document))

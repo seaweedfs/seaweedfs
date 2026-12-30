@@ -49,5 +49,4 @@ jobs:
         run: |
           bash .github/scripts/known-bugs.sh <<'LIST'
           #186 ./cmd/blockmaster/ TestChartOptInLoopbackFlagIsAcceptedByBlockmaster
-          #187 ./cmd/blockmaster/ TestChartDefaultAuthorityStateSurvivesPodReplacement
           LIST

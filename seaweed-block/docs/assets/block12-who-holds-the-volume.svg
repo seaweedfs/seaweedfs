@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
-  <title>The states of a Seaweed Block 1.2 volume's record in the store: created and detached with no holder; live on a host at a generation; detached again by a sealing checkpoint; live on another host after a claim; live elsewhere after an operator's restore; a published image, which is permanent and from which new volumes start; deleted. Each change of a record is decided by conditional writes on it (a delete marks twice), a start from an image creates a new record, a stale holder's write is refused, and a restore also rests on the operator's statement that the old host is fenced</title>
+  <title>The states of a Seaweed Block volume's record in the store: created and detached with no holder; live on a host at a generation; detached again by a sealing checkpoint; live on another host after a claim; live elsewhere after an operator's restore; a published image, which is permanent and from which new volumes start; deleted. Each change of a record is decided by conditional writes on it (a delete marks twice), a start from an image creates a new record, a stale holder's write is refused, and a restore also rests on the operator's statement that the old host is fenced</title>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
     <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>
@@ -28,7 +28,7 @@
   <rect x="590" y="380" width="170" height="80" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
   <text x="675.0" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#134e4a">published image</text>
   <text x="675.0" y="420" font-size="12" text-anchor="middle" fill="#134e4a">read-only,</text>
-  <text x="675.0" y="436" font-size="12" text-anchor="middle" fill="#134e4a">permanent in 1.2</text>
+  <text x="675.0" y="436" font-size="12" text-anchor="middle" fill="#134e4a">permanent</text>
   <rect x="850" y="380" width="180" height="80" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="940.0" y="402" font-size="14" font-weight="600" text-anchor="middle" fill="#334155">deleted</text>
   <text x="940.0" y="420" font-size="12" text-anchor="middle" fill="#334155">the name</text>

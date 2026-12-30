@@ -1,6 +1,7 @@
 //! A filer with one entry, which another client can change right before an
 //! update is checked. sw-kd's tests use it too.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::{ready, Future, Ready};
 use std::pin::Pin;
@@ -26,6 +27,8 @@ type Interfere = Box<dyn FnMut(&mut Option<Entry>) + Send>;
 #[derive(Default)]
 struct Stored {
     entry: Option<Entry>,
+    /// What these paths have instead of `entry`.
+    others: HashMap<String, Option<Entry>>,
     interfere: Option<Interfere>,
     /// Answers of lookups to come, of a filer that is behind.
     stale: Vec<Entry>,
@@ -67,6 +70,17 @@ impl FakeFiler {
         self.0.lock().unwrap().entry.clone()
     }
 
+    #[allow(dead_code)]
+    pub fn put(&self, path: &str, entry: Option<Entry>) {
+        let mut stored = self.0.lock().unwrap();
+        stored.others.insert(path.to_string(), entry);
+    }
+
+    #[allow(dead_code)]
+    pub fn get(&self, path: &str) -> Option<Entry> {
+        self.0.lock().unwrap().others[path].clone()
+    }
+
     /// The updates received, refused ones too.
     #[allow(dead_code)]
     pub fn updates(&self) -> usize {
@@ -98,11 +112,17 @@ impl FakeFiler {
         (has_read, answer)
     }
 
-    fn lookup(&self) -> Result<LookupDirectoryEntryResponse, Status> {
+    fn lookup(
+        &self,
+        req: LookupDirectoryEntryRequest,
+    ) -> Result<LookupDirectoryEntryResponse, Status> {
         let mut stored = self.0.lock().unwrap();
         let entry = match stored.stale.pop() {
             Some(stale) => Some(stale),
-            None => stored.entry.clone(),
+            None => match stored.others.get(&path_of(&req.directory, &req.name)) {
+                Some(other) => other.clone(),
+                None => stored.entry.clone(),
+            },
         };
         if entry.is_none() {
             return Err(Status::not_found("no entry"));
@@ -119,7 +139,12 @@ impl FakeFiler {
         if let Some(interfere) = stored.interfere.as_mut() {
             interfere(&mut stored.entry);
         }
-        let Some(current) = stored.entry.as_ref() else {
+        let name = req.entry.as_ref().map_or("", |e| &e.name);
+        let entry = match stored.others.get_mut(&path_of(&req.directory, name)) {
+            Some(other) => other,
+            None => &mut stored.entry,
+        };
+        let Some(current) = entry.as_ref() else {
             return Err(Status::not_found("no entry"));
         };
         let holds = req.condition.iter().flat_map(|c| &c.clauses).all(|c| {
@@ -132,13 +157,17 @@ impl FakeFiler {
         if !holds {
             return Err(Status::failed_precondition("precondition failed"));
         }
-        stored.entry = req.entry;
+        *entry = req.entry;
         if stored.unanswered > 0 {
             stored.unanswered -= 1;
             return Err(Status::unavailable("connection lost"));
         }
         Ok(UpdateEntryResponse::default())
     }
+}
+
+fn path_of(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
 fn inode_of(entry: &Entry) -> u64 {
@@ -185,8 +214,8 @@ struct Lookup(FakeFiler);
 impl UnaryService<LookupDirectoryEntryRequest> for Lookup {
     type Response = LookupDirectoryEntryResponse;
     type Future = Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
-    fn call(&mut self, _: Request<LookupDirectoryEntryRequest>) -> Self::Future {
-        let found = self.0.lookup();
+    fn call(&mut self, req: Request<LookupDirectoryEntryRequest>) -> Self::Future {
+        let found = self.0.lookup(req.into_inner());
         let held = self.0 .0.lock().unwrap().held.take();
         Box::pin(async move {
             if let Some((read, may_answer)) = held {

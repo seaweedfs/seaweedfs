@@ -97,6 +97,9 @@ func startLayoutAt(ctx context.Context, ws *storage.WALStore, st layout.StartSto
 	}
 	geo := layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}
 	claimed, _ := ws.ChunkStateMarker() // marked at a landed claim's attach
+	if err := h.making.end(); err != nil {
+		return layout.Head{}, err
+	}
 	hd, err := layout.StartAt(ctx, st, holder, endpoint, layout.LocalRoot{Geometry: geo, ClaimID: id, Fresh: fresh, Claimed: claimed, Position: position}, at)
 	if err != nil && (errors.Is(err, layout.ErrWriteUnknown) || errors.Is(err, layout.ErrPrecondition)) {
 		return layout.Head{}, fmt.Errorf("%w: %w", ErrOpeningStopped, err)
@@ -290,7 +293,7 @@ func namedRefusal(ctx context.Context, st layout.StartStore, host, copyID string
 		// machine, or the host renamed): a host mismatch alone shows no loss.
 		cure = fmt.Sprintf("this root IS the copy the record names (copy id %s, history %d); the record names host %q and this process runs as host %q: start the volume by name as host %q with this root", rec.ClaimID, rec.History(), rec.Holder, host, rec.Holder)
 	case read && rec.State == layout.StateLive && rec.ClaimID != copyID:
-		cure = fmt.Sprintf("the record names host %q, copy id %s, at history %d: this local copy is not that copy. If that host is this one, look for the record's copy first: %s. THE OPERATOR RULE: do not start the volume from this root again, on any host; keep the root (1.2 has no command that removes it safely) and use a fresh --durable-root: by name once the volume is paused, or by the operator's recovery (a restore) only when the holder the record names is gone and fenced: another holder alone never justifies one. The product refuses a copy it can tell has served, not every old copy, so the rule is the operator's. Any writes that only this copy holds are given up", rec.Holder, rec.ClaimID, rec.History(), layout.WhereACopyMayBe)
+		cure = fmt.Sprintf("the record names host %q, copy id %s, at history %d: this local copy is not that copy. If that host is this one, look for the record's copy first: %s. THE OPERATOR RULE: do not start the volume from this root again, on any host; keep the root and do not delete it by hand (only sw-block host removes an old copy safely, on a disk that was given to it) and use a fresh --durable-root: by name once the volume is paused, or by the operator's recovery (a restore) only when the holder the record names is gone and fenced: another holder alone never justifies one. The product refuses a copy it can tell has served, not every old copy, so the rule is the operator's. Any writes that only this copy holds are given up", rec.Holder, rec.ClaimID, rec.History(), layout.WhereACopyMayBe)
 	case read && rec.State == layout.StateDetached && at != nil && !layout.AtMatches(rec, *at):
 		cure = "the record is past the version this start names: start it again only with the record's current version"
 	}

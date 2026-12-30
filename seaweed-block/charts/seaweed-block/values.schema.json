@@ -40,16 +40,7 @@
         "durableWALMultiBlockRecords": { "type": "boolean" },
         "durableWALRecoveryTestDisableFlusher": { "type": "boolean" },
         "stateHostPath": { "type": "string" },
-        "stateHostPathType": { "type": "string" },
-        "statePermissionsImage": {
-          "type": "object",
-          "properties": {
-            "repository": { "type": "string", "minLength": 1 },
-            "tag": { "type": "string" },
-            "digest": { "type": "string" },
-            "pullPolicy": { "type": "string" }
-          }
-        }
+        "stateHostPathType": { "type": "string" }
       }
     },
     "restartPersistence": {

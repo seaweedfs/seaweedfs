@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -69,6 +70,10 @@ func TestIntegrationInvocationGuardReachesLateFlagChecks(t *testing.T) {
 		{[]string{"ops", "chunk", "restore", "--source", "v1", "--snapshot", "s1", "--target", "v2", "--chunk-filer", "127.0.0.1:1"}, guardRefused},
 		{[]string{"ops", "chunk", "snapshots", "--master", "127.0.0.1:1", "--volume", "v1", "--chunk-filer", "127.0.0.1:1"}, guardPast},
 		{[]string{"ops", "chunk", "restore", "--master", "127.0.0.1:1", "--source", "v1", "--snapshot", "s1", "--target", "v2", "--chunk-filer", "127.0.0.1:1"}, guardPast},
+		{[]string{"ops", "chunk", "recover-plan", "--chunk-filer", "127.0.0.1:1", "--holder", "d1:0", "--volumes", "x1", "--out", "x2"}, guardRefused},
+		{[]string{"ops", "chunk", "recover-plan", "--chunk-filer", "127.0.0.1:1", "--holder", "d1:0", "--volumes", "x1", "--out", "x2", "--to-disk", "d2", "--target-list", "x3"}, guardPast},
+		{[]string{"ops", "chunk", "recover-plan", "--from", "x1"}, guardRefused},
+		{[]string{"ops", "chunk", "recover-plan", "--from", "x1", "--checked-off"}, guardPast},
 	} {
 		if verdict, out := guardInvocation(t, c.args); verdict != c.want {
 			t.Errorf("sw-block %s: %s, want %s: %s", strings.Join(c.args, " "), verdict, c.want, out)
@@ -85,6 +90,9 @@ const (
 
 // errGuardPast is what the child's filer dial and restore RPC answer.
 var errGuardPast = errors.New("invocation guard: past its arguments")
+
+// placeholderFile: the call asked for the file that a placeholder names.
+var placeholderFile = regexp.MustCompile(`open x[0-9]+: `)
 
 const guardArgsEnv = "SWB_INVOCATION_GUARD_ARGS"
 
@@ -109,6 +117,8 @@ func guardInvocation(t *testing.T, args []string) (string, string) {
 		return guardTimeout, out
 	case strings.Contains(out, errGuardPast.Error()):
 		return guardPast, firstLine(out, errGuardPast.Error())
+	case placeholderFile.MatchString(out):
+		return guardPast, "the placeholder file is not there" // a file is opened after the flags are checked
 	}
 	for _, refusal := range []string{`"code":"bad_request"`, "unknown subcommand", "unknown command", "flag provided but not defined", "invalid value", "is required"} {
 		if strings.Contains(out, refusal) {

@@ -887,20 +887,20 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
-			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped", "removedNames": "dropped", "onDirectoryFound": "rebuilt",
+			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped", "removedNames": "dropped", "onDirectoryFound": "rebuilt", "dirMoves": "dropped", "dirMoved": "dropped",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
 			"lostNames": "crosses", "lostNamesSwept": "dropped", "lostNamesKept": "dropped",
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
 		"dirState": {
-			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
+			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "moves": "dropped", "storedNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
 			"lastAccess": "dropped", "lastRefresh": "dropped", "lastRebuildAttempt": "dropped",
 			"lastSectionAttempts": "dropped", "subdirCount": "crosses", "sameAs": "dropped", "heldAs": "dropped",
 		},
 		"DirectoryHandle": {
 			"inode": "crosses", "Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
-			"lastListedName": "crosses", "snapshotTsNs": "crosses",
+			"lastListedName": "crosses", "snapshotTsNs": "crosses", "left": "dropped",
 		},
 		"inodeLocks": {"mu": "rebuilt", "locks": "crosses", "waiters": "empty", "wakeRefs": "empty", "dead": "rebuilt"},
 		"lockRange":  {"Start": "crosses", "End": "crosses", "Typ": "crosses", "Owner": "crosses", "Pid": "crosses", "IsFlock": "crosses"},

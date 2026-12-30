@@ -496,11 +496,16 @@ func (s *WALStore) markBaseCompleteV3(id [16]byte) error {
 	if d.BaseState != BaseInstalling || d.BaseInstallID != id {
 		return ErrInstallSuperseded
 	}
+	// The rebuild takes the primary's writes to its end, and the flusher
+	// checkpoints them. One published from here on would supersede the
+	// candidate below and fail the whole rebuild at its last step. Other holds
+	// are a primary's, and a store that is installing is no primary's.
+	cp := s.HoldCheckpointBelow(1)
+	defer s.CancelCheckpointHold(1)
 	// Step 2.
 	if err := s.syncFile(nil, s.fd.Sync); err != nil {
 		return err
 	}
-	cp := d.CheckpointLSN // the checkpoint does not move here
 	if s.metadata != nil {
 		if err := s.metadata.BeforeCheckpointAdvance(cp); err != nil {
 			return err

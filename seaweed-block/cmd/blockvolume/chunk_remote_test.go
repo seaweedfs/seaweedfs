@@ -55,17 +55,26 @@ func TestWALStoreChunkFlags(t *testing.T) {
 	if _, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore")); err != nil {
 		t.Fatalf("walstore with the chunk defaults untouched: %v", err)
 	}
+	limit, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--unsaved-limit=1h"))
+	if err != nil || limit.chunk.unsavedLimit != time.Hour {
+		t.Fatalf("a limit of an hour: %+v %v", limit.chunk, err)
+	}
 	refused := map[string][]string{
-		"no filer":                base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease"),
-		"no durable root":         base("--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=127.0.0.1:18888"),
-		"relative path":           base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-path=swblock"),
-		"root path":               base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-path=/"),
-		"below OSS capture floor": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=4m59s"),
-		"60 s in an OSS build":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=60s"),
-		"negative maintenance":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-maintenance-interval=-1s"),
-		"negative interval":       base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=-1s"),
-		"chunk flag on walstore":  base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-filer=x:1"),
-		"chunk path on walstore":  base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-path=/other"),
+		"unsaved limit of 0":             base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--unsaved-limit=0"),
+		"unsaved limit under 10 minutes": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--unsaved-limit=9m59s"),
+		"unsaved limit and interval":     base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--unsaved-limit=1h", "--chunk-capture-interval=5m"),
+		"unsaved limit and no timer":     base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--unsaved-limit=1h", "--chunk-capture-interval=0"),
+		"unsaved limit on walstore":      base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--unsaved-limit=1h"),
+		"no filer":                       base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease"),
+		"no durable root":                base("--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=127.0.0.1:18888"),
+		"relative path":                  base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-path=swblock"),
+		"root path":                      base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-path=/"),
+		"below OSS capture floor":        base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=4m59s"),
+		"60 s in an OSS build":           base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=60s"),
+		"negative maintenance":           base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-maintenance-interval=-1s"),
+		"negative interval":              base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=-1s"),
+		"chunk flag on walstore":         base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-filer=x:1"),
+		"chunk path on walstore":         base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-path=/other"),
 		"control endpoint on walstore": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--status-addr=127.0.0.1:0",
 			"--chunk-control-endpoint"),
 		"control endpoint without a status listener": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease",

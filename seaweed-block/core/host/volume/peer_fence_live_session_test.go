@@ -26,10 +26,12 @@ import (
 // new connection forwards the primary's frames to the replica (which
 // admits and applies them) but discards the replica's replies: the
 // primary's exchange times out although the replica acted on every frame.
+// The first `answers` replies of the connection still pass.
 type replyDropProxy struct {
 	ln       net.Listener
 	upstream string
 	drop     atomic.Bool
+	answers  atomic.Int64
 	mu       sync.Mutex
 	conns    []net.Conn
 	wg       sync.WaitGroup
@@ -66,6 +68,11 @@ func startReplyDropProxy(t *testing.T, addr, upstream string) *replyDropProxy {
 				if dropping {
 					// The replica acts on every frame; its replies are
 					// discarded, so the sender times out waiting for them.
+					for i := p.answers.Load(); i > 0; i-- {
+						if typ, payload, err := transport.ReadMsg(u); err == nil {
+							_ = transport.WriteMsg(c, typ, payload)
+						}
+					}
 					_, _ = io.Copy(io.Discard, u)
 				} else {
 					_, _ = io.Copy(c, u)
@@ -314,6 +321,7 @@ func TestAnAdmittedSessionWhoseReplyIsLostStillMovesTheLiveSession(t *testing.T)
 	t.Run("recovery session", func(t *testing.T) {
 		r := newFenceRig(t, 2, true)
 		r.proxy.drop.Store(true)
+		r.proxy.answers.Store(1) // about its history, before the session starts
 		if res := r.catchUp(t); res.Success {
 			t.Fatal("fixture: the catch-up closed successfully; its replies were to be lost")
 		}
@@ -418,6 +426,7 @@ func TestEverySessionDrawIsFollowedByALiveRedraw(t *testing.T) {
 		"prepareQueuedCommands/StartRecovery": 1, // recovery session: afterSessionClose re-draws
 		"prepareQueuedCommands/FenceAtEpoch":  1, // fence: afterFence re-draws
 		"prepareQueuedCommands/ProbeReplica":  1, // non-moving: the replica validates a probe without taking its lineage
+		"OnSessionClose":                      1, // non-moving: the primary only compares it (ClosedAt), no session carries it
 	}
 	fset := token.NewFileSet()
 	pkgs, err := parser.ParseDir(fset, filepath.Join("..", "..", "adapter"), func(fi fs.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)

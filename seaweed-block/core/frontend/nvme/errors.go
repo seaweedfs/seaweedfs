@@ -40,12 +40,14 @@ const (
 // not fit: a SubNQN the target does not host, a controller ID
 // that is not there or belongs to another host. Its result
 // names the field (refuseConnect). Invalid Host (0x84) is for
-// a host that is not allowed; nothing sends it. 0x80 is
+// a host without the right to the volume (hostRights). 0x80 is
 // Incompatible Format and must not be sent for either.
 const (
 	SCConnectControllerBusy    uint8 = 0x81
 	SCConnectInvalidParameters uint8 = 0x82
 	SCConnectInvalidHost       uint8 = 0x84
+	// Only before a login is through: Linux answers it with a new login.
+	SCAuthenticationRequired uint8 = 0x91
 
 	// AsyncEventRequestLimitExceeded is returned when the host
 	// sends more AERs than the controller advertised via

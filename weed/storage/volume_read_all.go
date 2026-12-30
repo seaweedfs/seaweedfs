@@ -24,9 +24,9 @@ func (scanner *VolumeFileScanner4ReadAll) VisitNeedle(n *needle.Needle, offset i
 	if err := scanner.V.UnavailableError(); err != nil {
 		return err
 	}
-	nv, ok := scanner.V.nm.Get(n.Id)
-	if !ok || nv.Size.IsDeleted() {
-		return nil
+	nv, ok, err := scanner.V.lookup(n.Id)
+	if err != nil || !ok || nv.Size.IsDeleted() {
+		return err
 	}
 	if nv.Offset.ToActualOffset() != offset {
 		return nil

@@ -44,6 +44,9 @@ func TestAboveTheFirstFormatsSizeOnlyTheSeedOfAnEmptyStoreIsACheckpoint(t *testi
 	}
 	t.Run("a checkpoint that is not a seed", func(t *testing.T) {
 		s, _ := newMappedCheckpointStoreV3(t)
+		if err := s.SetLayoutIdentity("copy-1", false); err != nil {
+			t.Fatal(err)
+		}
 		writeSynced(t, s, 1, 2)
 		s.sb.VolumeSize = size
 		refused(t, s, "the flusher's checkpoint", ErrChunkCoverageUnavailable, func() error {

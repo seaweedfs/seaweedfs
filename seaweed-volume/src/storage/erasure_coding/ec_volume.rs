@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::pb::master_pb;
+use crate::storage::disk_queue::DiskQueue;
 use crate::storage::erasure_coding::ec_locate;
 use crate::storage::erasure_coding::ec_shard::*;
 use crate::storage::erasure_coding::ecj_registry::EcjHold;
@@ -2005,6 +2006,7 @@ impl EcVolume {
             ecx_file_size: self.ecx_file_size,
             deleted_needles: self.deleted_needles.clone(),
             io_errors: self.io_errors.clone(),
+            disk: DiskQueue::of(&self.ecx_actual_dir),
         }
     }
 
@@ -2025,6 +2027,7 @@ impl EcVolume {
         Some(EcShardFile {
             file: shard.shared_file()?,
             io_errors: self.io_errors.clone(),
+            disk: DiskQueue::of(&shard.dir),
         })
     }
 
@@ -2755,14 +2758,26 @@ impl EcVolume {
 /// The index of an EC volume for one lookup or walk. That waits for the disk, so it
 /// runs without the store lock, and the volume can be unmounted meanwhile: the file
 /// stays open until the read is over.
+#[derive(Clone)]
 pub struct EcIndex {
     ecx_file: Option<Arc<File>>,
     ecx_file_size: i64,
     deleted_needles: Arc<RwLock<HashSet<NeedleId>>>,
     io_errors: Arc<IoErrorTracker>,
+    disk: Arc<DiskQueue>,
 }
 
 impl EcIndex {
+    /// The disk with the `.ecx` and the `.ecj`.
+    pub(crate) fn disk(&self) -> Arc<DiskQueue> {
+        self.disk.clone()
+    }
+
+    /// Whether a delete since the volume was mounted is known without a read.
+    pub(crate) fn has_deleted(&self, needle_id: NeedleId) -> bool {
+        contains_needle(&self.deleted_needles, needle_id)
+    }
+
     /// Find a needle's offset and size in the sorted .ecx index via binary search.
     pub fn find(&self, needle_id: NeedleId) -> io::Result<Option<(Offset, Size)>> {
         let ecx_file = self
@@ -2855,9 +2870,14 @@ impl EcIndex {
 pub struct EcShardFile {
     file: Arc<File>,
     io_errors: Arc<IoErrorTracker>,
+    disk: Arc<DiskQueue>,
 }
 
 impl EcShardFile {
+    pub(crate) fn disk(&self) -> Arc<DiskQueue> {
+        self.disk.clone()
+    }
+
     /// Fills `buf` unless the shard ends first. Errors count for the volume.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         let read = read_full_at(&self.file, buf, offset);

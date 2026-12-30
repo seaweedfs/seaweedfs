@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -77,6 +78,7 @@ func (s *Store) scrubEcVolumeWalk(ecv *erasure_coding.EcVolume, mode volume_serv
 	var count int64
 	// reads for EC chunks can hit the same shard multiple times, so dedupe upon read errors
 	brokenShardsMap := map[erasure_coding.ShardId]*volume_server_pb.EcShardInfo{}
+	refusedShards := map[erasure_coding.ShardId]bool{}
 
 	err := ecv.WalkIndex(func(id types.NeedleId, offset types.Offset, size types.Size) error {
 		count++
@@ -100,7 +102,8 @@ func (s *Store) scrubEcVolumeWalk(ecv *erasure_coding.EcVolume, mode volume_serv
 			shardId, offset := ecv.IntervalToShardIdAndOffset(iv)
 
 			// try a local shard read first...
-			if err := s.readLocalEcShardInterval(ecv, shardId, chunk, offset, true); err == nil {
+			localErr := s.readLocalEcShardInterval(ecv, shardId, chunk, offset, true)
+			if localErr == nil {
 				data = append(data, chunk...)
 				continue
 			}
@@ -118,12 +121,19 @@ func (s *Store) scrubEcVolumeWalk(ecv *erasure_coding.EcVolume, mode volume_serv
 				}
 			}
 
-			// the shard is broken whether or not the needle survives it, so report it either way
-			brokenShardsMap[shardId] = &volume_server_pb.EcShardInfo{
-				ShardId:    uint32(shardId),
-				Size:       int64(iv.Size),
-				Collection: ecv.Collection,
-				VolumeId:   uint32(ecv.VolumeId),
+			// a refused read says nothing about the shard
+			readErr = keepRefusal(localErr, readErr)
+			if !errors.Is(readErr, backend.ErrDiskHangs) {
+				// the shard is broken whether or not the needle survives it, so report it either way
+				brokenShardsMap[shardId] = &volume_server_pb.EcShardInfo{
+					ShardId:    uint32(shardId),
+					Size:       int64(iv.Size),
+					Collection: ecv.Collection,
+					VolumeId:   uint32(ecv.VolumeId),
+				}
+			} else if recoverUnreadable && !refusedShards[shardId] {
+				refusedShards[shardId] = true
+				errs = append(errs, fmt.Errorf("EC shard %d on volume %d is not verified: %w", shardId, ecv.VolumeId, readErr))
 			}
 
 			if !recoverUnreadable {

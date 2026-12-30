@@ -264,6 +264,7 @@ type heldStopRemote struct {
 	settles   atomic.Int32  // settlement calls that reached the held store
 	detached  atomic.Int32
 	headReads atomic.Int32
+	sent      waits.Event // the store has seen the commit that gets no answer
 }
 
 func (r *heldStopRemote) held() bool {
@@ -281,6 +282,7 @@ func (r *heldStopRemote) commit(next storage.ChunkHead, do func() (uint64, error
 	}
 	if r.held() {
 		r.lost.Store(true)
+		defer r.sent.Mark()
 	}
 	if r.held() && !r.applied {
 		return 0, errors.New("fixture: the detaching commit got no answer")
@@ -403,7 +405,25 @@ func TestASecondPlainDetachDuringTheFirstOnesSettlement(t *testing.T) {
 			defer ctl.closeSnapshotOperations(ctx)
 			defer answerAgain()
 
-			first := endedPlainDetach(t, ctl, "the first detach", 300*time.Millisecond)
+			// The first detach's time ends once the store has seen its commit,
+			// however slow this machine is.
+			ctl.opMu.Lock()
+			root := ctl.opCtx
+			firstCtx, endFirst := context.WithCancel(root)
+			ctl.opCtx = firstCtx
+			ctl.opMu.Unlock()
+			defer endFirst()
+			go func() {
+				select {
+				case <-remote.sent.Done():
+				case <-firstCtx.Done():
+				}
+				endFirst()
+			}()
+			first := endedPlainDetach(t, ctl, "the first detach", time.Minute)
+			ctl.opMu.Lock()
+			ctl.opCtx = root
+			ctl.opMu.Unlock()
 			if _, code, _ := chunkErrorCode(first.err); code != chunkstore.CodeOutcomeUnknown {
 				t.Fatalf("setup: the first detach ended %v (code %q), want %s", first.err, code, chunkstore.CodeOutcomeUnknown)
 			}

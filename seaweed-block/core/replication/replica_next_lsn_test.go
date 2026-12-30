@@ -65,6 +65,7 @@ func (s *nextLSNStore) waitApplied(t *testing.T, n int) {
 type nextLSNReplica struct {
 	listener *transport.ReplicaListener
 	store    *nextLSNStore
+	gate     *ReplicaApplyGate // nil without one
 	epochs   *transport.EpochTable
 }
 
@@ -89,8 +90,10 @@ func newNextLSNReplica(t *testing.T, kind string, gate bool) *nextLSNReplica {
 	}
 	store := &nextLSNStore{LogicalStorage: base, changed: make(chan struct{}, 1)}
 	var hook transport.ApplyHook
+	var applyGate *ReplicaApplyGate
 	if gate {
-		hook = NewReplicaApplyGate(store)
+		applyGate = NewReplicaApplyGate(store)
+		hook = applyGate
 	}
 	floor := filepath.Join(dir, "v1.floor")
 	if err := transport.InitReplicaFloor(floor, "v1"); err != nil { // written at the volume's creation
@@ -113,7 +116,7 @@ func newNextLSNReplica(t *testing.T, kind string, gate bool) *nextLSNReplica {
 	}
 	listener.Serve()
 	t.Cleanup(listener.Stop)
-	return &nextLSNReplica{listener: listener, store: store, epochs: epochs}
+	return &nextLSNReplica{listener: listener, store: store, gate: applyGate, epochs: epochs}
 }
 
 var nextLSNLive = transport.RecoveryLineage{SessionID: 1, Epoch: 1, EndpointVersion: 1, TargetLSN: 1}
@@ -267,12 +270,44 @@ func TestReplicaAppliesNoLiveEntryWhileARecoveryOwnsTheStore(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 
+			ship(t, lane, recovery, 3)
+			r.store.waitApplied(t, 3)
+
 			live := r.dial(t)
-			ship(t, live, recovery, 3)
+			ship(t, live, recovery, 4)
 			expectClosed(t, live)
-			if attempted, _ := r.store.snapshot(); !equalLSNs(attempted, 1, 2) {
-				t.Fatalf("the store was asked to apply %v while a recovery owned it; want 1, 2", attempted)
+			if attempted, _ := r.store.snapshot(); !equalLSNs(attempted, 1, 2, 3) {
+				t.Fatalf("the store was asked to apply %v while a recovery owned it; want 1, 2, 3", attempted)
+			}
+			if held := r.gate.CertifiedPrefix(); held != 2 {
+				t.Fatalf("the refused entry told the gate that the store holds everything through %d; want 2, as before the recovery", held)
 			}
 		})
+	}
+}
+
+// A healthy replica keeps no version for a block the primary writes, however
+// many it writes. A store that holds entries the gate has not seen, as after a
+// restart, is covered by the first live entry.
+func TestReplicaKeepsNoVersionForALiveEntry(t *testing.T) {
+	r := newNextLSNReplica(t, "walstore", true)
+	for lsn := uint64(1); lsn <= 3; lsn++ {
+		if err := r.store.LogicalStorage.ApplyEntry(uint32(lsn), make([]byte, blockSize), lsn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := uint64(3)
+	for session := uint64(1); session <= 2; session++ { // the second connects again
+		live := nextLSNLive
+		live.SessionID = session
+		c := r.dial(t)
+		for range 20 {
+			held++
+			ship(t, c, live, held)
+			r.store.waitApplied(t, int(held)-3)
+			if tracked, _, _ := r.gate.SessionState(session); tracked != 0 || r.gate.CertifiedPrefix() != held {
+				t.Fatalf("session %d, after LSN %d: %d versions, floor %d; want none and %d", session, held, tracked, r.gate.CertifiedPrefix(), held)
+			}
+		}
 	}
 }

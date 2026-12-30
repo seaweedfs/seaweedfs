@@ -83,6 +83,9 @@ func TestOpenNamedVolumeRefusalsAreFinalAndCreateNothing(t *testing.T) {
 		"a geometry flag that differs from the birth": {func(_ context.Context, _ *chunkstore.BCatalog, _ chunkstore.NamedCreateResult, f *flags) {
 			f.durableGeometryGiven, f.durableBlocks = true, 512
 		}, "birth", layout.ErrGeometryMismatch},
+		"another size than the one counted for it": {func(_ context.Context, _ *chunkstore.BCatalog, _ chunkstore.NamedCreateResult, f *flags) {
+			f.expectSize = namedOpenTestGeo.SizeBytes - 1
+		}, "expects", layout.ErrGeometryMismatch},
 		"a Live record and no local copy here": {func(ctx context.Context, cat *chunkstore.BCatalog, res chunkstore.NamedCreateResult, _ *flags) {
 			s, err := cat.Store(res.Ref)
 			if err != nil {
@@ -151,6 +154,7 @@ func TestOpenNamedVolumeNamesTheUnmountedDiskBeforeARestore(t *testing.T) {
 func TestOpenNamedVolumeAcceptsAnEqualGeometryFlagAndARestart(t *testing.T) {
 	ctx, cat, res, f := namedOpenFixture(t)
 	f.durableGeometryGiven, f.durableBlocks, f.durableBlockSize = true, 3072, 4096
+	f.expectSize = namedOpenTestGeo.SizeBytes
 	if _, err := openNamedVolume(ctx, cat, f); err != nil {
 		t.Fatalf("geometry flags equal to the birth: %v", err)
 	}

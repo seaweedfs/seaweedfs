@@ -18,6 +18,8 @@ import (
 
 	"github.com/schollz/progressbar/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -145,6 +147,26 @@ func (g *lastingErrorGate) isLasting(err error) bool {
 		g.since = time.Now()
 	}
 	return time.Since(g.since) >= sourceRecoveryGrace
+}
+
+// ErrGaveUp marks an entry that no later attempt is expected to copy. Only a
+// sink whose caller disabled the retries returns it.
+var ErrGaveUp = errors.New("gave up")
+
+// IsNameTooLong reports that the target refuses a name for its length. A rename
+// tells it only in the message.
+func IsNameTooLong(err error) bool {
+	return errors.Is(err, filer_pb.ErrEntryNameTooLong) ||
+		status.Code(err) == codes.InvalidArgument && strings.HasSuffix(err.Error(), ": "+filer_pb.ErrEntryNameTooLong.Error())
+}
+
+// gaveUp marks the error that ended the retries, unless it is a missing source
+// chunk: that can be an outage of the source.
+func (fs *FilerSink) gaveUp(err error) error {
+	if err == nil || !fs.disableErrorRetry || isSourceChunkMissing(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrGaveUp, err)
 }
 
 // topLevelId anchors nested chunks to the entry-level chunk that contains them:
@@ -279,7 +301,7 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 		return nil
 	}, fs.manifestResolveRetryGate(path, replayed, topLevelId, missingGate))
 	if err != nil {
-		return nil, fmt.Errorf("resolve manifest %s: %w", sourceChunk.GetFileIdString(), missingGate.wrap(err))
+		return nil, fmt.Errorf("resolve manifest %s: %w", sourceChunk.GetFileIdString(), fs.gaveUp(missingGate.wrap(err)))
 	}
 	fs.sourceServed(sourceChunk.GetFileIdString())
 
@@ -458,7 +480,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, fs.gaveUp(err)
 	}
 
 	return stored, nil
@@ -647,7 +669,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 		return true
 	})
 	if err != nil {
-		return nil, missingGate.wrap(err)
+		return nil, fs.gaveUp(missingGate.wrap(err))
 	}
 
 	return stored, nil
@@ -682,12 +704,14 @@ func isEofError(err error) bool {
 // isRetryableNetworkError reports whether err is a transient network failure worth
 // a backoff-and-retry. A bare io.EOF counts here but not in util.IsTransientError:
 // mid-transfer it means the chunk read was truncated, not that a stream ended
-// cleanly.
+// cleanly. So does an expired deadline: a copy has none of its own, so it is the
+// timeout of one connect, request or call.
 func isRetryableNetworkError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return isEofError(err) || util.IsTransientError(err)
+	return isEofError(err) || errors.Is(err, context.DeadlineExceeded) ||
+		status.Code(err) == codes.DeadlineExceeded || util.IsTransientError(err)
 }
 
 // isRetryableUploadError reports whether a target upload failure is a transient

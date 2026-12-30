@@ -17,6 +17,11 @@ import (
 const (
 	storageClassProtocolParameter      = "sw-block.seaweedfs.com/protocol"
 	storageClassNVMeTransportParameter = "sw-block.seaweedfs.com/nvme-transport"
+	storageClassMkfsOptionsParameter   = "sw-block.seaweedfs.com/mkfs-options"
+
+	// mkfsOptionsContextKey carries the mkfs options of the StorageClass in the
+	// volume context, from CreateVolume to the stage that formats the volume.
+	mkfsOptionsContextKey = "mkfsOptions"
 )
 
 type ControllerServer struct {
@@ -86,6 +91,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csipb.CreateVo
 	}
 	if iscsiMultipathFromContext(req.GetParameters()) {
 		volumeContext["stage2_multipath"] = "true"
+	}
+	if options := req.GetParameters()[storageClassMkfsOptionsParameter]; options != "" {
+		volumeContext[mkfsOptionsContextKey] = options
 	}
 	return &csipb.CreateVolumeResponse{
 		Volume: &csipb.Volume{

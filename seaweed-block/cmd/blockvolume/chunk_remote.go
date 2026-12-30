@@ -44,8 +44,10 @@ type chunkFlags struct {
 	replication         string
 	tls                 link.TLSFiles // the SeaweedFS cluster's gRPC TLS; zero: plaintext
 	captureInterval     time.Duration
-	captureIntervalSet  bool // --chunk-capture-interval was given (0 included)
-	cowBytesSet         bool // --host-limit-cow-bytes was given
+	captureIntervalSet  bool          // --chunk-capture-interval was given (0 included)
+	unsavedLimit        time.Duration // --unsaved-limit; 0: not given
+	unsavedLimitSet     bool          // --unsaved-limit was given
+	cowBytesSet         bool          // --host-limit-cow-bytes was given
 	cutDistanceBytes    int64
 	maintenanceInterval time.Duration
 	snapshotSchedule    snapshotSchedule
@@ -73,7 +75,7 @@ func validateChunkFlags(f flags) error {
 	}
 	if f.durableImpl != "walstore-chunk" {
 		if c.filer != "" || c.collection != "" || c.replication != "" || c.path != defaultChunkPath || c.tls.Enabled() ||
-			c.captureInterval != defaultChunkCaptureInterval || c.cutDistanceBytes != 0 || c.maintenanceInterval != defaultChunkMaintenanceInterval || c.snapshotSchedule != defaultSnapshotSchedule || c.automaticGC != defaultChunkMaintenanceGC ||
+			c.captureInterval != defaultChunkCaptureInterval || c.unsavedLimitSet || c.cutDistanceBytes != 0 || c.maintenanceInterval != defaultChunkMaintenanceInterval || c.snapshotSchedule != defaultSnapshotSchedule || c.automaticGC != defaultChunkMaintenanceGC ||
 			c.uploadConcurrency != 8 || c.hydrationWorkers != 2 || c.hydrationQueueDepth != 64 || c.controlEndpoint || c.detachPrecopy || c.hostLimit.Directory != "" {
 			return errors.New("--chunk-* flags require --durable-impl=walstore-chunk")
 		}
@@ -102,6 +104,12 @@ func validateChunkFlags(f flags) error {
 	}
 	if c.captureInterval > 0 && c.captureInterval < durable.MinCaptureInterval {
 		return fmt.Errorf("--chunk-capture-interval must be 0 or at least %s", durable.MinCaptureInterval)
+	}
+	if c.unsavedLimitSet && c.unsavedLimit < durable.MinUnsavedLimit {
+		return fmt.Errorf("--unsaved-limit must be at least %s", durable.MinUnsavedLimit)
+	}
+	if c.unsavedLimitSet && c.captureIntervalSet {
+		return errors.New("--unsaved-limit and --chunk-capture-interval exclude each other: the interval follows from the limit")
 	}
 	if c.cutDistanceBytes < 0 {
 		return fmt.Errorf("--chunk-cut-distance-bytes=%d must not be negative", c.cutDistanceBytes)

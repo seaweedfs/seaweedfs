@@ -79,7 +79,7 @@ func TestBlock12AfterARestoreTheMarkedOldCopyNeverClaimsAgain(t *testing.T) {
 	before = sentCount(f)
 	px, err = openedAt(t, ctx, rootX, cat, ref, "srv-t", d, nil)
 	if errors.Is(err, ErrNamedOpeningRefused) && sentCount(f) == before {
-		if !strings.Contains(err.Error(), "do not reuse it); start the claim with a fresh --durable-root; keep this root, 1.2 has no command that removes it safely") {
+		if !strings.Contains(err.Error(), "do not reuse it); start the claim with a fresh --durable-root; keep this root and do not delete it by hand; only sw-block host removes an old copy safely, on a disk that was given to it") {
 			t.Fatalf("the refusal %v does not state the operator rule", err)
 		}
 		return

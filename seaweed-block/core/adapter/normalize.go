@@ -101,6 +101,12 @@ type ProbeResult struct {
 	ReplicaFlushedLSN uint64 // R
 	PrimaryTailLSN    uint64 // S
 	PrimaryHeadLSN    uint64 // H
+
+	// Diverged: the primary has found, in a barrier, that the replica holds
+	// entries that it never had. The boundaries do not show that.
+	Diverged bool
+	// ObservedAt is a session id drawn before Diverged was read.
+	ObservedAt uint64
 }
 
 // ProgressFact converts a successful probe into the canonical engine
@@ -199,6 +205,7 @@ func NormalizeProbe(p ProbeResult) []engine.Event {
 			EndpointVersion: p.EndpointVersion,
 			TransportEpoch:  p.TransportEpoch,
 			R:               p.ReplicaFlushedLSN, S: p.PrimaryTailLSN, H: p.PrimaryHeadLSN,
+			Diverged: p.Diverged, ObservedAt: p.ObservedAt,
 		},
 		engine.ProbeSucceeded{
 			ReplicaID:       p.ReplicaID,

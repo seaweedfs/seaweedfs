@@ -36,7 +36,8 @@ const maxHedgesPerRead = 2
 var errNoAnswer = errors.New("no response headers before another location delivered the chunk")
 
 // Hedging is budgeted so that a cluster that is slow everywhere is not asked
-// for every chunk twice: hedges stay below a tenth of the chunk reads.
+// for every chunk twice: hedges stay below a tenth of the chunk reads. Reads
+// that leave a server known not to answer do not count, see leavesUnanswering.
 var chunkReadHedges = NewHedgeBudget()
 
 // chunkProgress is what a chunk read reports while it runs: when something
@@ -169,8 +170,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		attempts   []*hedgedAttempt
 		owner      *hedgedAttempt // the request reading into buffer
 		running    int
-		next       int  // the next location not asked yet
-		hedgeOff   bool // no budget or memory left for a hedge in this pass
+		next       int       // the next location not asked yet
+		noHedgeTil time.Time // no budget or memory was left for a hedge, look again then
 		stopAsking bool
 		finalErr   error
 		throttled  error // a hedge's server was too busy to serve it
@@ -297,6 +298,23 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		return pick
 	}
 
+	// leavesUnanswering reports whether the read has only asked servers that did
+	// not answer other reads either, unlike the one at url. A read that starts now
+	// asks url first (see ReachableFirst), so this one may as well, on no budget:
+	// all the reads that wait for a server when it hangs are more than a budget
+	// holds, and no other reads fill it once every reader waits.
+	leavesUnanswering := func(url string) bool {
+		if isUnanswering(hostOf(url)) {
+			return false
+		}
+		for _, a := range attempts {
+			if !a.finished && !isUnanswering(hostOf(a.url)) {
+				return false
+			}
+		}
+		return true
+	}
+
 	askNext()
 
 	timer := time.NewTimer(chunkReadAnswerDelay)
@@ -304,14 +322,14 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 
 	for running > 0 {
 		var hedge <-chan time.Time
-		if !stopAsking && !hedgeOff && hedging.sent < maxHedgesPerRead {
+		if !stopAsking && hedging.sent < maxHedgesPerRead {
 			// A request that answers meanwhile may be quiet only for the
 			// shorter chunkReadStallDelay from then on: look again by then.
 			wait := chunkReadStallDelay
 			if next < len(urls) || stuckAnswered() != nil {
 				wait = min(time.Until(hedgeAt()), wait)
 			}
-			timer.Reset(max(wait, time.Millisecond))
+			timer.Reset(max(wait, time.Until(noHedgeTil), time.Millisecond))
 			hedge = timer.C
 		}
 
@@ -328,6 +346,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			var url string
 			unasked := next < len(urls)
 			if unasked {
+				// other reads may have found out since which servers do not answer
+				urls = append(urls[:next:next], ReachableFirst(urls[next:])...)
 				url = urls[next]
 			} else if stuck := stuckAnswered(); stuck != nil {
 				url = stuck.url
@@ -336,14 +356,17 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			// The token comes first: room for a buffer may evict cached
 			// chunks, which is only worth it for a hedge that is sent.
-			if !chunkReadHedges.Spend() {
-				hedgeOff = true
+			free := unasked && leavesUnanswering(url)
+			if !free && !chunkReadHedges.Spend() {
+				noHedgeTil = time.Now().Add(chunkReadAnswerDelay)
 				continue
 			}
 			dst, scratch, ok := destination()
 			if !ok {
-				chunkReadHedges.Refund()
-				hedgeOff = true // no room for another buffer
+				if !free {
+					chunkReadHedges.Refund()
+				}
+				noHedgeTil = time.Now().Add(chunkReadAnswerDelay) // no room for another buffer
 				continue
 			}
 			if unasked {

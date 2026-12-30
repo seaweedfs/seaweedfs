@@ -60,9 +60,14 @@ var newNamedID = layout.NewVolumeID
 // equal is NamedExists, anything else NamedConflict with ErrNamedConflict, the
 // result carrying the existing geometry. A rerun no longer knows the id its
 // first run drew, so it answers NamedExists for it and never claims the volume.
+// The store is asked first whether it syncs the record: without a clear yes
+// no answer is given, NamedExists neither (RecordSync).
 func (c *BCatalog) CreateNamed(ctx context.Context, name string, g layout.Geometry) (NamedCreateResult, error) {
 	entry, err := layout.NamedRecordEntry(name)
 	if err != nil {
+		return NamedCreateResult{}, err
+	}
+	if err := c.newRecordSyncs(ctx, entry); err != nil {
 		return NamedCreateResult{}, err
 	}
 	id, err := newNamedID()
@@ -74,6 +79,12 @@ func (c *BCatalog) CreateNamed(ctx context.Context, name string, g layout.Geomet
 		return NamedCreateResult{}, err
 	}
 	return c.createNamedRecord(ctx, name, entry, h, VolumeRef{Name: name, ID: id, named: true, geo: g})
+}
+
+// newRecordSyncs asks the store whether it syncs the record that a create or a
+// start from an image is about to make at names/<entry>.
+func (c *BCatalog) newRecordSyncs(ctx context.Context, entry string) error {
+	return recordSync(ctx, c.f, path.Join(c.base, layout.NamedRecordDir, entry))
 }
 
 // createNamedRecord is THE exclusive create of a named volume's first record
@@ -109,9 +120,11 @@ func (c *BCatalog) createNamedRecord(ctx context.Context, name, entry string, h 
 		return NamedCreateResult{}, err
 	}
 	// THIS CALL's CREATE WAS SENT: a record read back that carries the id
-	// this call drew is its own create (the reply was lost). Said here only,
-	// after the send; a record found BEFORE any send is never one's own.
-	if ref.ID == id {
+	// this call DREW is its own create (the reply was lost). Said here only,
+	// after the send; a record found BEFORE any send is never one's own. A
+	// start from an image computes its id: another try has the same one, so
+	// for it the record answers like any other's.
+	if base.IsZero() && ref.ID == id {
 		return NamedCreateResult{Outcome: NamedCreated, Ref: ref, State: got.State, Geometry: ref.geo, Gen: got.Gen}, nil
 	}
 	return namedRecordAnswer(name, g, base, ref, got)

@@ -106,7 +106,7 @@ func TestDetectionIgnoresMixedSpecAnswerFromOlderVersion(t *testing.T) {
 // job, which commits nothing, would be proposed until the next write.
 func TestDetectionIgnoresEligibleAnswerFromOlderVersion(t *testing.T) {
 	for _, op := range []string{"compact", "rewrite_manifests"} {
-		for _, version := range []int{0, planningIndexVersion} {
+		for _, version := range []int{0, planningIndexVersion - 1, planningIndexVersion} {
 			t.Run(fmt.Sprintf("%s/%d", op, version), func(t *testing.T) {
 				fs, client := startFakeFiler(t)
 				meta := populateWholePassTable(t, fs, []wholePassFile{ // one file: nothing to do

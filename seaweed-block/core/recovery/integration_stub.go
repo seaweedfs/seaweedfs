@@ -233,6 +233,7 @@ func (b *PrimaryBridge) startRebuildSessionLocked(ctx context.Context, conn net.
 	}
 	sender.epoch = epoch
 	sender.epochRows = b.epochRows
+	sender.holdFloor = true // released once onClose returned, below
 	sender.SetOnDurableAck(func(rid ReplicaID, sid, acknowledgedLSN, primaryS, primaryH uint64) {
 		b.mu.Lock()
 		cb := b.onAck
@@ -287,17 +288,16 @@ func (b *PrimaryBridge) startRebuildSessionLocked(ctx context.Context, conn net.
 		if b.stopped {
 			onClose = nil
 		}
-		if onClose != nil {
-			b.callbackWG.Add(1)
-		}
+		b.callbackWG.Add(1)
 		b.mu.Unlock()
 		cancel()
 		b.wg.Done()
-		if onClose != nil {
-			b.runCallback(func() {
+		b.runCallback(func() {
+			defer b.coord.ReleaseFloor(replicaID, sessionID)
+			if onClose != nil {
 				onClose(replicaID, sessionID, achieved, runErr)
-			})
-		}
+			}
+		})
 	}()
 
 	if onStart != nil {

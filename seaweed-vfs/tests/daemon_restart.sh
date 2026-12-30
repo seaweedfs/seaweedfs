@@ -60,10 +60,21 @@ daemon() {
     until_true "$swkd" "sw-kd ended" grep -q '^daemon: connected' "$STATUS"
 }
 
-elsewhere() { # method, name: another client deletes the file or makes a new one
+request() { # method, name
     python3 -I -c 'import sys, urllib.request as u
 u.urlopen(u.Request(sys.argv[2], data=b"new" if sys.argv[1] == "PUT" else None, method=sys.argv[1]))' \
-        "$1" "http://127.0.0.1:$FILER_PORT/$2" || die "$1 $2"
+        "$1" "http://127.0.0.1:$FILER_PORT/$2"
+}
+elsewhere() { # method, name: another client deletes the file or makes a new one
+    request "$@" || die "$1 $2"
+}
+refuses() { # name
+    ! request PUT "$1"
+}
+
+saved() { # name: what the filer has, with 0 for a zero byte
+    python3 -I -c 'import sys, urllib.request as u
+print(u.urlopen(sys.argv[1]).read().decode().replace("\0", "0"))' "http://127.0.0.1:$FILER_PORT/$1" || die "GET $1"
 }
 
 weed_shell() { # command
@@ -282,6 +293,7 @@ for transport in "" "--io-uring"; do
     b="$M/buckets/${t}orig"
     mkdir -p "$b"
     printf 'old' >"$b/f"
+    printf 'old' >"$b/g"
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
@@ -300,6 +312,76 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok close "$M2/buckets/${t}copy/f"
     check "each has what was written to it" \
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
+    # So does a directory copied within the bucket.
+    mkdir "$b/dir-a"
+    for f in f g h; do printf 'old' >"$b/dir-a/$f"; done
+    weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
+    python3 -c 'import sys
+data = open(sys.argv[1], "rb").read()
+open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
+    weed_shell "fs.meta.load $W/${t}meta"
+    a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
+    for f in f g; do
+        does ok open "$a/$f"
+        does ok open "$c/$f"
+        does ok write "$a/$f" 5
+        check "a write to $f does not show in the copy in its bucket" "$(cat "$c/$f")" old
+        [ $f = g ] && does ok truncate "$c/$f" 1
+        does ok write "$c/$f" 2
+        check "nor one to the copy in $f" "$(cat "$M/$a/$f")" $f$f$f$f$f
+        does ok close "$c/$f"
+        does ok fsync "$a/$f"
+        does ok close "$a/$f"
+    done
+    check "each has what was written to it" "$(saved "$a/f") $(saved "$a/g")" "fffff ggggg"
+    check "and so has the copy" \
+        "$(saved "buckets/${t}orig/dir-b/f") $(saved "buckets/${t}orig/dir-b/g")" "ffd gg"
+    # What is written to a file goes along when the other mount renames it.
+    does ok open "$a/h"
+    does ok write "$a/h" 5
+    mv "$M2/$a/h" "$M2/$a/was"
+    does ok write "$a/h" 2
+    does ok fsync "$a/h"
+    does ok open "$c/h"
+    does ok write "$c/h" 1
+    does ok close "$a/h"
+    does ok close "$c/h"
+    check "a renamed file and its copy have their writes" \
+        "$(saved "$a/was") $(saved "buckets/${t}orig/dir-b/h")" "hhhhhhh hld"
+    # A release that finds its file replaced tells the others that have it open,
+    # also if there are unsaved changes in the copy.
+    does ok open "buckets/${t}orig/f"
+    does ok map "buckets/${t}orig/f"
+    does ok close "buckets/${t}orig/f"
+    does ok open "$b/f"
+    does ok open "$M2/buckets/${t}copy/f"
+    does ok write "$b/f" 5
+    does ok write "$M2/buckets/${t}copy/f" 4
+    elsewhere DELETE "buckets/${t}orig/f"
+    elsewhere PUT "buckets/${t}orig/f"
+    does ok unmap "buckets/${t}orig/f"
+    does EIO fsync "$b/f"
+    file close "$b/f"
+    file close "$M2/buckets/${t}copy/f"
+    # What a release could not save is kept while the copy is open, and then goes:
+    # who opens the file next is told.
+    does ok open "buckets/${t}orig/g"
+    does ok write "buckets/${t}orig/g" 5
+    does ok map "buckets/${t}orig/g"
+    ln "$b/g" "$b/h"
+    does ok open-to-read "buckets/${t}orig/h"
+    does ok open "$M2/buckets/${t}copy/g"
+    check "g has one number in both" "$(stat -c %i "$b/h")" "$(stat -c %i "$M2/buckets/${t}copy/g")"
+    does ok close "buckets/${t}orig/g"
+    does ok truncate-path "buckets/${t}orig/g" 1
+    elsewhere DELETE "buckets/${t}orig/g"
+    does ok unmap "buckets/${t}orig/g"
+    does ok close "$M2/buckets/${t}copy/g"
+    does ok close "buckets/${t}orig/h"
+    does ok open "buckets/${t}orig/h"
+    does EIO fsync "buckets/${t}orig/h"
+    does ok fsync "buckets/${t}orig/h"
+    does ok close "buckets/${t}orig/h"
 
     # A file that is open and saved shows what another client then writes. The
     # changes are told in their order.
@@ -329,6 +411,24 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     until_true $$ "" grep -q new "$M/${t}saved-b"
     does ok close "${t}saved-b"
     check "a saved file shows both writes" "$(cat "$M/${t}saved-b")" "$(printf '%0100d' 0 | tr 0 b)new"
+
+    # A close that cannot save leaves that to who still has the file open, by any
+    # name and in any mount.
+    does ok open "${t}keep-a"
+    ln "$M/${t}keep-a" "$M/${t}keep-b"
+    does ok open "${t}keep-b"
+    does ok open "$M2/${t}keep-a"
+    does ok write "${t}keep-a" 100
+    weed_shell "fs.configure -locationPrefix=/${t}keep- -readOnly=true -apply"
+    until_true $$ "" refuses "${t}keep-c"
+    does EIO close "${t}keep-b"
+    does EIO close "$M2/${t}keep-a"
+    does EIO fsync "${t}keep-a"
+    weed_shell "fs.configure -locationPrefix=/${t}keep- -readOnly=false -apply"
+    until_true $$ "" request PUT "${t}keep-c"
+    does ok fsync "${t}keep-a"
+    does ok close "${t}keep-a"
+    content "${t}keep-a" 100
 
     # A flush that finds the file replaced drops what all have written.
     does ok open "${t}gone-a"

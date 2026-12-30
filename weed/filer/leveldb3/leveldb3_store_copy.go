@@ -50,6 +50,11 @@ func (store *LevelDB3Store) SetBucketLogs(logs map[string]uint64, onRecord func(
 	}
 }
 
+// SetBucketLogClock sets the clock that the positions in the logs are on.
+func (store *LevelDB3Store) SetBucketLogClock(now func() time.Time) {
+	store.logClock.Store(&now)
+}
+
 func (store *LevelDB3Store) setLog(bucket string, db *leveldb_handle.DB) {
 	switch term, isLogged := store.bucketLogs[bucket]; {
 	case !isLogged:

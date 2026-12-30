@@ -54,6 +54,7 @@ type MetaCache struct {
 	uncacheFn            func(dir util.FullPath) // drops it as if it had never been cached; see PublishNewDirectory. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
 	removedDirFn         func(dir util.FullPath, entry *filer_pb.Entry, tsNs int64)
+	dirLeftFn            func(ctx context.Context, dir util.FullPath) bool // see SetDirLeftFn
 	applyCh              chan metadataApplyRequest
 	applyDone            chan struct{}
 	applyStateMu         sync.Mutex
@@ -1571,6 +1572,14 @@ func (mc *MetaCache) SetUncacheFn(fn func(dir util.FullPath)) {
 	mc.uncacheFn = fn
 }
 
+// SetDirLeftFn installs what tells whether the filer no longer has the directory
+// this mount knows at a path there. Another client renames it with all that is in
+// it, and the event comes later: a listing that the filer gives in between ends
+// early, and is not to be cached as the directory's.
+func (mc *MetaCache) SetDirLeftFn(fn func(ctx context.Context, dir util.FullPath) bool) {
+	mc.dirLeftFn = fn
+}
+
 // SetRemovedDirFn installs what is told of each directory the filer reports as
 // removed, with the entry it had, before the cache stops having it. It runs in
 // the apply loop.
@@ -1937,6 +1946,9 @@ type EntryInvalidation struct {
 	// RenamedTo is the destination when a rename vacated this path: the file
 	// lives on there, so an open handle follows it rather than being orphaned.
 	RenamedTo util.FullPath
+	// RenamedNs is the commit stamp of the entry at RenamedTo, 0 from a filer that
+	// stamps none.
+	RenamedNs int64
 	// RenamedFrom is the source when a rename brought Entry to this path:
 	// whatever file had the name before is not the one that has it now.
 	RenamedFrom util.FullPath
@@ -2795,7 +2807,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			if left.GetAttributes() == nil {
 				left = message.NewEntry
 			}
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
+			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, RenamedNs: message.NewEntry.CommitTsNs, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
 			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
 			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, Replaced: message.OldEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)

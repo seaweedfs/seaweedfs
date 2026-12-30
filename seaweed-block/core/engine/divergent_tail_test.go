@@ -69,3 +69,78 @@ func TestDivergentTailNeedsAStartPosition(t *testing.T) {
 	assertHasCommand(t, r, "FenceAtEpoch")
 	assertNoCommand(t, r, "StartRebuild")
 }
+
+// The primary compared the histories in a barrier and found another one. R does
+// not show it, so whatever R says, the replica gets a rebuild and nothing else:
+// no catch-up, no fence, no healthy verdict. One rebuild ends it.
+func TestAReplicaReportedDivergedIsRebuiltOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		r    uint64
+	}{{"behind, within the WAL", 80}, {"caught up by length", 95}} {
+		t.Run(c.name, func(t *testing.T) {
+			st := &ReplicaState{}
+			Apply(st, AssignmentObserved{VolumeID: "vol1", ReplicaID: "r1", Epoch: 2, EndpointVersion: 1, DataAddr: "a", CtrlAddr: "b", PrimaryStartLSN: 95})
+			Apply(st, RecoveryFactsObserved{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2, R: c.r, S: 10, H: 95, Diverged: true})
+			r := Apply(st, ProbeSucceeded{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2})
+			assertHasCommand(t, r, "StartRebuild")
+			for _, other := range []string{"StartCatchUp", "FenceAtEpoch", "PublishHealthy"} {
+				assertNoCommand(t, r, other)
+			}
+			if st.Recovery.DecisionReason != "divergent_tail" || !st.Recovery.RebuildPinned {
+				t.Fatalf("reason %q, pinned %t; want divergent_tail, pinned", st.Recovery.DecisionReason, st.Recovery.RebuildPinned)
+			}
+
+			Apply(st, SessionPrepared{ReplicaID: "r1", SessionID: 1, Kind: SessionRebuild, FrontierHint: 95})
+			Apply(st, SessionStarted{ReplicaID: "r1", SessionID: 1})
+			r = Apply(st, SessionClosedCompleted{ReplicaID: "r1", SessionID: 1, AchievedLSN: 95})
+			assertNoCommand(t, r, "StartRebuild")
+			if st.Recovery.Decision != DecisionNone {
+				t.Fatalf("decision %s after the rebuild; want none", st.Recovery.Decision)
+			}
+		})
+	}
+}
+
+// One session at a time: a catch-up that runs already when the word comes is
+// not joined by a rebuild. It fails, as diverged, and then the rebuild starts.
+func TestAReplicaReportedDivergedInACatchUpIsRebuiltAfterIt(t *testing.T) {
+	st := &ReplicaState{}
+	Apply(st, AssignmentObserved{VolumeID: "vol1", ReplicaID: "r1", Epoch: 2, EndpointVersion: 1, DataAddr: "a", CtrlAddr: "b", PrimaryStartLSN: 95})
+	Apply(st, ProbeSucceeded{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2})
+	r := Apply(st, RecoveryFactsObserved{ReplicaID: "r1", R: 80, S: 10, H: 95})
+	assertHasCommand(t, r, "StartCatchUp")
+	Apply(st, SessionPrepared{ReplicaID: "r1", SessionID: 1, Kind: SessionCatchUp, FrontierHint: 95})
+	Apply(st, SessionStarted{ReplicaID: "r1", SessionID: 1})
+
+	r = Apply(st, RecoveryFactsObserved{ReplicaID: "r1", R: 80, S: 10, H: 95, Diverged: true})
+	assertNoCommand(t, r, "StartRebuild")
+
+	r = Apply(st, SessionClosedFailed{ReplicaID: "r1", SessionID: 1, FailureKind: RecoveryFailureDiverged, Reason: "another history"})
+	assertHasCommand(t, r, "StartRebuild")
+}
+
+// Two probes can read the same divergence. The one that arrives after the
+// rebuild speaks of the history that the rebuild replaced. A report read after
+// the rebuild is a new one.
+func TestADivergedReportFromBeforeTheRebuildStartsNoSecondOne(t *testing.T) {
+	st := &ReplicaState{}
+	Apply(st, AssignmentObserved{VolumeID: "vol1", ReplicaID: "r1", Epoch: 2, EndpointVersion: 1, DataAddr: "a", CtrlAddr: "b", PrimaryStartLSN: 95})
+	Apply(st, ProbeSucceeded{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2})
+	report := RecoveryFactsObserved{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2, R: 95, S: 10, H: 95, Diverged: true, ObservedAt: 1}
+	assertHasCommand(t, Apply(st, report), "StartRebuild")
+	Apply(st, SessionPrepared{ReplicaID: "r1", SessionID: 3, Kind: SessionRebuild, FrontierHint: 95})
+	Apply(st, SessionStarted{ReplicaID: "r1", SessionID: 3})
+	Apply(st, SessionClosedCompleted{ReplicaID: "r1", SessionID: 3, AchievedLSN: 95, ClosedAt: 5})
+
+	for _, at := range []uint64{2, 4} { // read before the rebuild was prepared, and after
+		report.ObservedAt = at
+		assertNoCommand(t, Apply(st, report), "StartRebuild")
+	}
+	if st.Recovery.RebuildPinned {
+		t.Fatal("a rebuild is pinned after the late reports")
+	}
+
+	report.ObservedAt = 6
+	assertHasCommand(t, Apply(st, report), "StartRebuild")
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -270,6 +271,8 @@ type ambiguousPutFiler struct {
 	stores       int
 	conds        []*filer_pb.WriteCondition
 	updateConds  []*filer_pb.WriteCondition
+	// listsShuffled lists a directory in no order, as Elasticsearch does.
+	listsShuffled bool
 }
 
 func (f *ambiguousPutFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -682,9 +685,18 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for fullPath, entry := range f.entries {
+	sent := uint32(0)
+	paths := slices.Sorted(maps.Keys(f.entries))
+	if f.listsShuffled {
+		rand.Shuffle(len(paths), func(i, j int) { paths[i], paths[j] = paths[j], paths[i] })
+	}
+	for _, fullPath := range paths {
+		entry := f.entries[fullPath]
 		if path.Dir(fullPath) != req.Directory {
 			continue
+		}
+		if req.Limit > 0 && sent == req.Limit {
+			return nil
 		}
 		if req.Prefix != "" && !strings.HasPrefix(entry.Name, req.Prefix) {
 			continue
@@ -696,6 +708,7 @@ func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}); err != nil {
 			return err
 		}
+		sent++
 	}
 	return nil
 }

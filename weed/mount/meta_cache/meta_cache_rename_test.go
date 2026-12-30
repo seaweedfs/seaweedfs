@@ -236,3 +236,40 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		}
 	}
 }
+
+// RenamedDir tells where the last rename put a directory, whether another client made
+// it or this mount, and in however many events the filer tells of it.
+func TestRenamedDir(t *testing.T) {
+	mc, file := &MetaCache{renameHalves: newRenameHalves()}, &filer_pb.FuseAttributes{Inode: 9}
+	folder := func(name string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: inode}}
+	}
+	for _, step := range []struct {
+		name      string
+		tsNs      int64
+		old, made *filer_pb.Entry
+		own       bool
+		want      util.FullPath
+	}{
+		{"it is made", 1, nil, folder("a", 7), false, ""},
+		{"it is renamed", 5, folder("a", 7), folder("b", 7), false, "/dir/b"},
+		{"it is changed in place", 5, folder("a", 7), folder("a", 7), false, "/dir/b"},
+		{"this mount renames it", 6, &filer_pb.Entry{Name: "b"}, folder("c", 7), true, "/dir/c"},
+		{"an older rename is told late", 4, folder("0", 7), folder("a", 7), false, "/dir/c"},
+		{"it is made at another name", 7, nil, folder("d", 7), false, "/dir/c"},
+		{"and removed from the old one", 7, folder("c", 7), nil, false, "/dir/d"},
+		{"another one gets the old name", 8, folder("e", 8), folder("c", 8), false, "/dir/d"},
+		{"a file is renamed", 8, &filer_pb.Entry{Attributes: file}, &filer_pb.Entry{Name: "f", Attributes: file}, false, "/dir/d"},
+		{"a filer whose clock is behind renames it", 3, folder("d", 7), folder("g", 7), false, "/dir/g"},
+		{"a rename comes with no stamp", 0, folder("h", 7), folder("i", 7), false, "/dir/i"},
+	} {
+		mc.renameHalves.movedTo(&filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: step.tsNs,
+			EventNotification: &filer_pb.EventNotification{OldEntry: step.old, NewEntry: step.made, NewParentPath: "/dir"}}, step.own)
+		if got, found := mc.RenamedDir(7); got != step.want || found != (step.want != "") {
+			t.Errorf("%s: the last rename put it at %q, %v; want %q", step.name, got, found, step.want)
+		}
+	}
+	if path, found := mc.RenamedDir(file.Inode); found {
+		t.Errorf("the file is noted at %q, and takes the place of a directory", path)
+	}
+}

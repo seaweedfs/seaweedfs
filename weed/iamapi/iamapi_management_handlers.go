@@ -374,14 +374,14 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 }
 
 func GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
-	var policyDocument policy_engine.PolicyDocument
-	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
+	var submitted policy_engine.SubmittedPolicy
+	if err := json.Unmarshal([]byte(*policy), &submitted); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+	if err := policy_engine.ValidatePolicy(&submitted.PolicyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	return policyDocument, nil
+	return submitted.PolicyDocument, nil
 }
 
 func (iama *IamApiServer) CreatePolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreatePolicyResponse, iamError *IamError) {

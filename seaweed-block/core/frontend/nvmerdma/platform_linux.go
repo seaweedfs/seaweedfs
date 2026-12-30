@@ -7,12 +7,11 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/kmod"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nbd"
 )
 
@@ -49,8 +48,8 @@ func startPlatformTarget(cfg TargetConfig, backend nbd.Backend) (platformTarget,
 	if cfg.NSID == 0 {
 		return nil, "", errors.New("nvmerdma: NSID must be non-zero")
 	}
-	if err := modprobe("nvmet-rdma"); err != nil {
-		return nil, "", err
+	if err := kmod.Load("nvmet-rdma"); err != nil {
+		return nil, "", fmt.Errorf("nvmerdma: %w", err)
 	}
 	if _, err := os.Stat(defaultConfigFSRoot); err != nil {
 		return nil, "", fmt.Errorf("nvmerdma: configfs target unavailable: %w", err)
@@ -90,14 +89,6 @@ func (t *linuxTarget) Close() error {
 		}
 	})
 	return t.closeErr
-}
-
-func modprobe(module string) error {
-	out, err := exec.Command("modprobe", module).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("nvmerdma: modprobe %s: %w: %s", module, err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 type configFSTarget struct {

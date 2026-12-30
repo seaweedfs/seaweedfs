@@ -58,7 +58,7 @@ func (wfs *WFS) resolvedLostDir(header *fuse.InHeader, name string) bool {
 // losingName returns the inodes another client takes a name from with the
 // change invalidation tells of: of what it renames or removes, had being the
 // inode at that path, and of what had the new name before, unless that came to
-// it since.
+// it since or is the renamed directory, found there already.
 func (wfs *WFS) losingName(invalidation meta_cache.EntryInvalidation, had uint64) (inodes []uint64) {
 	if wfs.ownEvent(invalidation) || invalidation.RenamedTo == "" && !invalidation.Deleted {
 		return nil
@@ -72,7 +72,8 @@ func (wfs *WFS) losingName(invalidation meta_cache.EntryInvalidation, had uint64
 			inodes = append(inodes, had)
 		}
 	}
-	if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found && !wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation) {
+	if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found &&
+		!wfs.inodeToPath.IsDirectoryOf(inode, invalidation.Inode) && !wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation) {
 		inodes = append(inodes, inode)
 	}
 	return inodes
@@ -89,6 +90,21 @@ func (wfs *WFS) awaitLostName(header *fuse.InHeader, name util.FullPath, since t
 	// The thread is told here, not at its next open.
 	wfs.resolvedLostName(header)
 	return fuse.Status(syscall.ESTALE)
+}
+
+// awaitMove waits while the event is still to come that moves a file along with a
+// directory above it (see MoveToCome), for at most lostNameWait. By its old path, an
+// open could still find the file in the cached listing of a directory below, and
+// what is written would be refused. Not for a request the kernel sends with a
+// directory locked, which an event may be waiting for.
+func (wfs *WFS) awaitMove(cancel <-chan struct{}, inode uint64) {
+	for start := time.Now(); wfs.inodeToPath.MoveToCome(inode) && time.Since(start) < lostNameWait; {
+		select {
+		case <-cancel:
+			return
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // awaitTakenName reports whether the event comes, within lostNameWait, of

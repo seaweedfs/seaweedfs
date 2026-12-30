@@ -155,8 +155,8 @@ func (v *Volume) dropCancelledWrite(n *needle.Needle, offset uint64) error {
 	if cancelled == nil {
 		return nil
 	}
-	if nv, ok := v.nm.Get(n.Id); !ok || nv.Size.IsDeleted() || nv.Offset != ToOffset(int64(offset)) {
-		return nil
+	if nv, ok, err := v.lookup(n.Id); err != nil || !ok || nv.Size.IsDeleted() || nv.Offset != ToOffset(int64(offset)) {
+		return err
 	}
 	tombstone := &needle.Needle{Id: n.Id, Cookie: n.Cookie, LastModified: uint64(time.Now().Unix())}
 	if _, err := v.doDeleteRequest(tombstone); err != nil {

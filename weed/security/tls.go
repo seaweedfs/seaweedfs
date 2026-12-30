@@ -327,23 +327,6 @@ func LoadHTTPClientFromFile(configFile string) (*util_http_client.HTTPClient, er
 	)
 }
 
-func LoadClientTLSHTTP(clientCertFile string) *tls.Config {
-	clientCerts, err := os.ReadFile(clientCertFile)
-	if err != nil {
-		glog.Fatal(err)
-	}
-	certPool := x509.NewCertPool()
-	ok := certPool.AppendCertsFromPEM(clientCerts)
-	if !ok {
-		glog.Fatalf("Error processing client certificate in %s\n", clientCertFile)
-	}
-
-	return &tls.Config{
-		ClientCAs:  certPool,
-		ClientAuth: tls.RequireAndVerifyClientCert,
-	}
-}
-
 // checkTLSFiles validates configured TLS material up front: the providers
 // read lazily, so without this a typo'd or unparseable file would
 // only surface at handshake time instead of at startup.

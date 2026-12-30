@@ -87,7 +87,7 @@ func TestApplyGate_AlreadyAdmittedWireSessionNeverRegressesBytes(t *testing.T) {
 	want := bytes.Repeat([]byte{0xBB}, blockSize)
 	send(c2, transport.MsgShipEntry, transport.EncodeShipEntry(transport.ShipEntry{Lineage: newer, LBA: 5, Data: want, LSN: 120}))
 	barrier(c2, newer)
-	if _, _, _, found := h.SessionState(old.SessionID); !found {
+	if _, _, found := h.SessionState(old.SessionID); !found {
 		t.Fatal("admitted old frame lost coverage before settlement")
 	}
 	release()
@@ -107,7 +107,7 @@ func TestApplyGate_AlreadyAdmittedWireSessionNeverRegressesBytes(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("settled admitted old session was not retired")
 	}
-	if _, _, _, found := h.SessionState(old.SessionID); found {
+	if _, _, found := h.SessionState(old.SessionID); found {
 		t.Fatal("settled old coverage survived retirement")
 	}
 	got, err := store.Read(5)

@@ -648,7 +648,7 @@ func (fo *FilerOptions) startFiler() {
 	// caught up with the peers found at startup, so the filer does not take
 	// lock-ring ownership while a peer's older events can still land on top
 	// of its fresh writes. A cap bounds the wait.
-	go fs.AnnounceOnceCaughtUp(announce, time.Now())
+	go fs.AnnounceOnceCaughtUp(announce)
 
 	// Helper to gracefully stop the gRPC server, waiting for active RPCs.
 	gracefulTimeout := fo.gracefulStopTimeout
@@ -683,15 +683,6 @@ func (fo *FilerOptions) startFiler() {
 		}
 		defer certProvider.Close()
 
-		caCertPool := x509.NewCertPool()
-		if caCertFile != "" {
-			caCertFile, err := os.ReadFile(caCertFile)
-			if err != nil {
-				glog.Fatalf("error reading CA certificate: %v", err)
-			}
-			caCertPool.AppendCertsFromPEM(caCertFile)
-		}
-
 		clientAuth := tls.NoClientCert
 		if !disbaleTlsVerifyClientCert {
 			clientAuth = tls.RequireAndVerifyClientCert
@@ -700,7 +691,14 @@ func (fo *FilerOptions) startFiler() {
 		tlsConfig := &tls.Config{
 			GetCertificate: getCert,
 			ClientAuth:     clientAuth,
-			ClientCAs:      caCertPool,
+			ClientCAs:      x509.NewCertPool(),
+		}
+		if caCertFile != "" {
+			caProvider, err := security.AttachReloadingClientCAs(tlsConfig, caCertFile)
+			if err != nil {
+				glog.Fatalf("error loading CA certificate %s: %v", caCertFile, err)
+			}
+			defer caProvider.Close()
 		}
 
 		err = security.FixTlsConfig(util.GetViper(), tlsConfig)

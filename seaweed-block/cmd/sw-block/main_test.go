@@ -2663,7 +2663,7 @@ func TestOpsGenerateHelmValuesMultiNodeExternalISCSI(t *testing.T) {
 		"dataPort: 19105",
 		"controlPort: 19106",
 		"launcherDurableImplFlag: false",
-		"launcherReplicationAckFlag: false",
+		"launcherReplicationAckFlag: true",
 	} {
 		if !strings.Contains(string(values), want) {
 			t.Fatalf("values missing %q:\n%s", want, values)

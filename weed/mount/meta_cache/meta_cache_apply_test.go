@@ -418,6 +418,7 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 	newEntry := &filer_pb.Entry{
 		Name:       "file.txt",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 42},
+		CommitTsNs: 76,
 	}
 
 	update := &filer_pb.SubscribeMetadataResponse{
@@ -450,6 +451,9 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 	}
 	if got[0].RenamedFrom != "" || got[1].RenamedFrom != "/src/file.tmp" {
 		t.Fatalf("rename invalidations name sources %q and %q, want only the destination to name /src/file.tmp", got[0].RenamedFrom, got[1].RenamedFrom)
+	}
+	if got[0].RenamedNs != 76 {
+		t.Fatalf("the vacated name has %d as the stamp of the renamed entry, want 76", got[0].RenamedNs)
 	}
 
 	create := &filer_pb.SubscribeMetadataResponse{

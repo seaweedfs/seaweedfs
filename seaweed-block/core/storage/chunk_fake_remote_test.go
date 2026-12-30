@@ -734,9 +734,9 @@ func crashableStore(t *testing.T) (*WALStore, string, func()) {
 }
 
 // reopen opens and recovers a crashed store; it may be crashed again.
-func reopen(t *testing.T, path string) (*WALStore, func()) {
+func reopen(t *testing.T, path string, opts ...WALStoreOptions) (*WALStore, func()) {
 	t.Helper()
-	s, err := OpenWALStore(path)
+	s, err := OpenWALStoreWithOptions(path, append(opts, WALStoreOptions{})[0])
 	if err != nil {
 		t.Fatal(err)
 	}

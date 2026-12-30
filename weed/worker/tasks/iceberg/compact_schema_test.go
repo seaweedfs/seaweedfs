@@ -3,6 +3,7 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -676,5 +677,289 @@ func TestMergeParquetFilesEqualityDeleteAfterList(t *testing.T) {
 				t.Errorf("merged rows = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+type swappedNamesRow struct { // extra now called name, name called title; written in the new order
+	Title string `parquet:"title,id(2),optional"`
+	ID    int64  `parquet:"id,id(1)"`
+	Name  string `parquet:"name,id(3),optional"`
+}
+
+// newRenamedColumnsSchema is the table once its columns id=2 and id=3 were renamed name -> title and extra -> name.
+func newRenamedColumnsSchema(third iceberg.NestedField) *iceberg.Schema {
+	return iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Type: iceberg.PrimitiveTypes.Int64, Name: "id", Required: true},
+		iceberg.NestedField{ID: 2, Type: iceberg.PrimitiveTypes.String, Name: "title"},
+		third,
+	)
+}
+
+// A bin whose files name the table's columns differently merges by field id under the table's current names: a value
+// never moves to the column that took its column's name. Every shape in bin-pack and sorted merges, v2 and v3.
+func TestMergeParquetFilesByFieldID(t *testing.T) {
+	name3 := iceberg.NestedField{ID: 3, Type: iceberg.PrimitiveTypes.String, Name: "name"}
+	var eqGroups []equalityDeleteGroup
+	merge := func(t *testing.T, schema *iceberg.Schema, lineage, sorted bool, write func(fs *fakeFilerServer), identity ...int) ([]byte, error) {
+		t.Helper()
+		fs, client := startFakeFiler(t)
+		write(fs)
+		entries := []iceberg.ManifestEntry{schemaFileEntry(t, "data/a.parquet", 1), schemaFileEntry(t, "data/b.parquet", 1)}
+		if !sorted {
+			data, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", entries, nil, nil, eqGroups, schema, 0, lineage, identity...)
+			return data, err
+		}
+		data, _, err := mergeParquetFilesSorted(context.Background(), client, "test-bucket", "ns/tbl", entries, nil, nil, eqGroups, schema,
+			&compactionRewritePlan{strategy: "sort", sortFields: []compactionSortField{{path: "id"}}, spillDir: t.TempDir()}, 0, lineage, identity...)
+		return data, err
+	}
+	for _, mode := range []struct {
+		name            string
+		lineage, sorted bool
+	}{{"v2", false, false}, {"v3", true, false}, {"v2 sorted", false, true}, {"v3 sorted", true, true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			check := func(t *testing.T, data []byte, err error, names []string, want [][]any) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				schema, got := mergedValues(t, data)
+				for i, name := range names {
+					if f := schema.Fields()[i]; f.Name() != name {
+						t.Fatalf("column %d is %q, want %q", i, f.Name(), name)
+					}
+				}
+				if len(got) != len(want) {
+					t.Fatalf("rows = %v, want %v", got, want)
+				}
+				for i := range want {
+					for j := range want[i] {
+						if got[i][j] != want[i][j] {
+							t.Fatalf("row %d = %v, want %v", i, got[i], want[i])
+						}
+					}
+				}
+			}
+			t.Run("renamed over another column's old name", func(t *testing.T) {
+				data, err := merge(t, newRenamedColumnsSchema(name3), mode.lineage, mode.sorted, func(fs *fakeFilerServer) {
+					putDataFileRows(t, fs, "a.parquet", []wideSchemaRow{{1, "two", "three"}})
+					putDataFileRows(t, fs, "b.parquet", []swappedNamesRow{{"TWO", 2, "THREE"}})
+				})
+				check(t, data, err, []string{"id", "title", "name"}, [][]any{{int64(1), "two", "three"}, {int64(2), "TWO", "THREE"}})
+			})
+			t.Run("dropped and added again", func(t *testing.T) {
+				schema := iceberg.NewSchema(2, iceberg.NestedField{ID: 1, Type: iceberg.PrimitiveTypes.Int64, Name: "id"}, name3)
+				data, err := merge(t, schema, mode.lineage, mode.sorted, func(fs *fakeFilerServer) {
+					putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "old"}})
+					putDataFileRows(t, fs, "b.parquet", []readdedNameSchemaRow{{2, "new"}})
+				})
+				check(t, data, err, []string{"id", "name"}, [][]any{{int64(1), nil}, {int64(2), "new"}})
+			})
+			t.Run("a list column, and one added since", func(t *testing.T) {
+				type before struct {
+					ID   int64    `parquet:"id,id(1)"`
+					Tags []string `parquet:"tags,id(4),list"`
+				}
+				type after struct {
+					ID   int64    `parquet:"id,id(1)"`
+					Name string   `parquet:"name,id(3),optional"`
+					Tags []string `parquet:"tags,id(4),list"`
+				}
+				schema := iceberg.NewSchema(2, iceberg.NestedField{ID: 1, Type: iceberg.PrimitiveTypes.Int64, Name: "id"},
+					iceberg.NestedField{ID: 4, Name: "labels", Type: &iceberg.ListType{ElementID: 5, Element: iceberg.PrimitiveTypes.String}}, name3)
+				data, err := merge(t, schema, mode.lineage, mode.sorted, func(fs *fakeFilerServer) {
+					putDataFileRows(t, fs, "a.parquet", []before{{1, []string{"p", "q"}}})
+					putDataFileRows(t, fs, "b.parquet", []after{{2, "n", nil}})
+				})
+				check(t, data, err, []string{"id", "labels", "name"}, [][]any{{int64(1), "p", "q", nil}, {int64(2), nil, "n"}})
+			})
+			t.Run("equality deletes on a renamed column", func(t *testing.T) {
+				// the key column is the second leaf of one file and the first of the other
+				key := buildEqualityKey(parquet.Row{parquet.ValueOf("gone")}, []int{0}, []iceberg.Type{iceberg.PrimitiveTypes.String})
+				eqGroups = []equalityDeleteGroup{{FieldIDs: []int{2}, Keys: map[string]int64{key: 2}, Scope: deleteScope{global: true}}}
+				defer func() { eqGroups = nil }()
+				data, err := merge(t, newRenamedColumnsSchema(name3), mode.lineage, mode.sorted, func(fs *fakeFilerServer) {
+					putDataFileRows(t, fs, "a.parquet", []wideSchemaRow{{1, "gone", "x"}, {2, "x", "gone"}})
+					putDataFileRows(t, fs, "b.parquet", []swappedNamesRow{{"gone", 3, "x"}, {"x", 4, "gone"}})
+				})
+				check(t, data, err, []string{"id", "title", "name"}, [][]any{{int64(2), "x", "gone"}, {int64(4), "x", "gone"}})
+			})
+			// a null must not stand in for a value the file leaves to its reader
+			lacks := func(fs *fakeFilerServer) {
+				putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "a"}})
+				putDataFileRows(t, fs, "b.parquet", []swappedNamesRow{{"b", 2, "x"}})
+			}
+			defaulted := name3
+			defaulted.InitialDefault = "d"
+			// left out of the merged file as every file leaves it out, its value is still the reader's to give
+			none := func(fs *fakeFilerServer) {
+				type titleRow struct {
+					Title string `parquet:"title,id(2),optional"`
+					ID    int64  `parquet:"id,id(1)"`
+				}
+				putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "a"}})
+				putDataFileRows(t, fs, "b.parquet", []titleRow{{"b", 2}})
+			}
+			for what, third := range map[string]iceberg.NestedField{"default": defaulted, "partition": name3} {
+				data, err := merge(t, newRenamedColumnsSchema(third), mode.lineage, mode.sorted, none, 3)
+				check(t, data, err, []string{"id", "title"}, [][]any{{int64(1), "a"}, {int64(2), "b"}})
+				if schema, _ := mergedValues(t, data); len(schema.Fields()) > 2 && schema.Fields()[2].ID() == 3 {
+					t.Errorf("%s: the merged file has the column no input has", what)
+				}
+			}
+			if _, err := merge(t, newRenamedColumnsSchema(defaulted), mode.lineage, mode.sorted, lacks); err == nil ||
+				!strings.Contains(err.Error(), "initial default") {
+				t.Errorf("a column with an initial default: %v, want a refusal", err)
+			}
+			if _, err := merge(t, newRenamedColumnsSchema(name3), mode.lineage, mode.sorted, lacks, 3); err == nil ||
+				!strings.Contains(err.Error(), "in its partition") {
+				t.Errorf("an identity partition column left out: %v, want a refusal", err)
+			}
+			data, err := merge(t, newRenamedColumnsSchema(name3), mode.lineage, mode.sorted, lacks)
+			check(t, data, err, []string{"id", "title", "name"}, [][]any{{int64(1), "a", nil}, {int64(2), "b", "x"}})
+		})
+	}
+	// the union of files that agree on their names has the same rule
+	if _, err := merge(t, newAddedColumnSchema(), false, false, func(fs *fakeFilerServer) {
+		putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "a"}})
+		putDataFileRows(t, fs, "b.parquet", []wideSchemaRow{{2, "b", "x"}})
+	}, 3); err == nil || !strings.Contains(err.Error(), "in its partition") {
+		t.Errorf("union with an identity partition column left out: %v, want a refusal", err)
+	}
+}
+
+// An equality delete on a column the file lacks compares null only when null is what a reader sees there. An initial
+// default or a partition value may be the deleted key, so such a file is not merged.
+func TestEqualityDeleteOnColumnLeftToTheReader(t *testing.T) {
+	name3 := iceberg.NestedField{ID: 3, Type: iceberg.PrimitiveTypes.String, Name: "name"}
+	defaulted := name3
+	defaulted.InitialDefault = "d"
+	byName := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "name", Transform: iceberg.IdentityTransform{}})
+	for _, tc := range []struct {
+		name    string
+		third   iceberg.NestedField
+		spec    iceberg.PartitionSpec
+		refused bool
+	}{
+		{"null", name3, *iceberg.UnpartitionedSpec, false},
+		{"initial default", defaulted, *iceberg.UnpartitionedSpec, true},
+		{"identity partition", name3, byName, true},
+	} {
+		schema := newRenamedColumnsSchema(tc.third)
+		groups, err := eqDeleteGroupsForBin([]equalityDeleteGroup{{FieldIDs: []int{3}, Keys: map[string]int64{}, Scope: deleteScope{global: true}}},
+			compactionBin{SpecID: int32(tc.spec.ID()), Partition: map[int]any{1000: "d"}}, map[int]iceberg.PartitionSpec{tc.spec.ID(): tc.spec}, schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = resolveEqualityDeleteGroupsForSchema(parquet.SchemaOf(new(narrowSchemaRow)), groups, schema)
+		if refused := err != nil; refused != tc.refused {
+			t.Errorf("%s: err = %v, want refused = %v", tc.name, err, tc.refused)
+		}
+	}
+}
+
+// Nested fields are matched by their ids too, and an id only some files have is not lost: a reader could not find the
+// field any more. Nor does a file without ids join two that a drop and an add of the field set apart.
+func TestMergeParquetFilesNestedFieldIDs(t *testing.T) {
+	type inner struct {
+		X int64 `parquet:"x"`
+	}
+	type inner10 struct {
+		X int64 `parquet:"x,id(10)"`
+	}
+	type inner11 struct {
+		X int64 `parquet:"x,id(11)"`
+	}
+	type oldKey struct {
+		K int64 `parquet:"k,id(1)"`
+		S inner `parquet:"s,id(2)"`
+	}
+	type oldKey11 struct {
+		K int64   `parquet:"k,id(1)"`
+		S inner11 `parquet:"s,id(2)"`
+	}
+	type key10 struct {
+		Key int64   `parquet:"key,id(1)"`
+		S   inner10 `parquet:"s,id(2)"`
+	}
+	type key11 struct {
+		Key int64   `parquet:"key,id(1)"`
+		S   inner11 `parquet:"s,id(2)"`
+	}
+	type withoutS struct {
+		Key int64 `parquet:"key,id(1)"`
+	}
+	type optionalS struct {
+		K int64    `parquet:"k,id(1)"`
+		S *inner11 `parquet:"s,id(2),optional"`
+	}
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "key", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "s", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{{ID: 11, Name: "x", Type: iceberg.PrimitiveTypes.Int64}}}})
+	for _, tc := range []struct {
+		name     string
+		write    func(fs *fakeFilerServer)
+		identity []int
+		refused  bool
+	}{
+		{"the same ids", func(fs *fakeFilerServer) {
+			putDataFileRows(t, fs, "a.parquet", []oldKey11{{1, inner11{100}}})
+			putDataFileRows(t, fs, "b.parquet", []key11{{2, inner11{200}}})
+		}, nil, false},
+		{"one file without them", func(fs *fakeFilerServer) {
+			putDataFileRows(t, fs, "a.parquet", []oldKey{{1, inner{100}}})
+			putDataFileRows(t, fs, "b.parquet", []key11{{2, inner11{200}}})
+		}, nil, true},
+		{"dropped and added again", func(fs *fakeFilerServer) {
+			putDataFileRows(t, fs, "a.parquet", []oldKey11{{1, inner11{100}}})
+			putDataFileRows(t, fs, "b.parquet", []key10{{2, inner10{200}}})
+		}, nil, true},
+		{"a struct left out", func(fs *fakeFilerServer) {
+			putDataFileRows(t, fs, "a.parquet", []optionalS{{1, &inner11{100}}})
+			putDataFileRows(t, fs, "b.parquet", []withoutS{{2}})
+		}, nil, false},
+		{"a struct with a partition's source left out", func(fs *fakeFilerServer) {
+			putDataFileRows(t, fs, "a.parquet", []optionalS{{1, &inner11{100}}})
+			putDataFileRows(t, fs, "b.parquet", []withoutS{{2}})
+		}, []int{11}, true},
+	} {
+		for _, lineage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/lineage=%v", tc.name, lineage), func(t *testing.T) {
+				fs, client := startFakeFiler(t)
+				tc.write(fs)
+				entries := []iceberg.ManifestEntry{schemaFileEntry(t, "data/a.parquet", 1), schemaFileEntry(t, "data/b.parquet", 1)}
+				data, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", entries, nil, nil, nil, schema, 0, lineage, tc.identity...)
+				if (err != nil) != tc.refused {
+					t.Fatalf("err = %v, want refused = %v", err, tc.refused)
+				}
+				if err != nil {
+					return
+				}
+				merged, _ := mergedValues(t, data)
+				if x := merged.Fields()[1].Fields()[0]; x.ID() != 11 {
+					t.Errorf("the merged file has s.x under field id %d, want 11", x.ID())
+				}
+			})
+		}
+	}
+}
+
+// A sorted merge whose first file has the sorting column under its old name.
+func TestMergeParquetFilesSortedByARenamedColumn(t *testing.T) {
+	schema := newRenamedColumnsSchema(iceberg.NestedField{ID: 3, Type: iceberg.PrimitiveTypes.String, Name: "name"})
+	for _, lineage := range []bool{false, true} {
+		fs, client := startFakeFiler(t)
+		putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "c"}, {2, "a"}})
+		putDataFileRows(t, fs, "b.parquet", []swappedNamesRow{{"b", 3, "x"}})
+		data, _, err := mergeParquetFilesSorted(context.Background(), client, "test-bucket", "ns/tbl",
+			[]iceberg.ManifestEntry{schemaFileEntry(t, "data/a.parquet", 2), schemaFileEntry(t, "data/b.parquet", 1)}, nil, nil, nil, schema,
+			&compactionRewritePlan{strategy: "sort", sortFields: []compactionSortField{{path: "title"}}, spillDir: t.TempDir()}, 0, lineage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rows := mergedValues(t, data)
+		if len(rows) != 3 || rows[0][1] != "a" || rows[1][1] != "b" || rows[2][1] != "c" {
+			t.Errorf("lineage %v: rows %v, want them by title", lineage, rows)
+		}
 	}
 }

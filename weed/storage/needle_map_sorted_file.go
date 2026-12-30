@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -93,16 +94,29 @@ func isSortedFileFresh(dbFileName string, indexFile *os.File) bool {
 }
 
 func (m *SortedFileNeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
+	element, ok, err := m.lookup(key)
+	if err != nil {
+		glog.Warning(err)
+	}
+	return element, ok
+}
+
+// lookup is Get with the error of an index that could not be read.
+func (m *SortedFileNeedleMap) lookup(key NeedleId) (element *needle_map.NeedleValue, ok bool, err error) {
+	element = &needle_map.NeedleValue{Key: key}
 	f, err := pooledIndexFiles.borrow(m.dbFileName, false)
 	if err != nil {
-		glog.Warningf("open %s: %v", m.dbFileName, err)
-		return &needle_map.NeedleValue{Key: key}, false
+		return element, false, fmt.Errorf("open %s: %w", m.dbFileName, err)
 	}
-	offset, size, err := erasure_coding.SearchNeedleFromSortedIndex(f.file, m.dbFileSize, key, nil)
+	element.Offset, element.Size, err = erasure_coding.SearchNeedleFromSortedIndex(f.file, m.dbFileSize, key, nil)
 	pooledIndexFiles.release(f)
-	ok = err == nil
-	return &needle_map.NeedleValue{Key: key, Offset: offset, Size: size}, ok
-
+	if errors.Is(err, erasure_coding.NotFoundError) {
+		return element, false, nil
+	}
+	if err != nil {
+		return element, false, fmt.Errorf("look up needle %s in %s: %w", key, m.dbFileName, err)
+	}
+	return element, true, nil
 }
 
 func (m *SortedFileNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
