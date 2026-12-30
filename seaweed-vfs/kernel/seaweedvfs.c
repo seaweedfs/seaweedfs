@@ -2436,6 +2436,7 @@ static void swvfs_refresh_links(struct dentry *dentry)
 		return;
 	a = &r->reply.attr;
 	if (swvfs_send(r) == 0 && a->ino == inode->i_ino && a->nlink) {
+		swvfs_outdate_replies(inode);
 		spin_lock(&inode->i_lock);
 		if (!SWVFS_I(inode)->link_id ||
 		    SWVFS_I(inode)->link_id == swvfs_link_id(a)) {
