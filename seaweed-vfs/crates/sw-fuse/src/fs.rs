@@ -930,6 +930,14 @@ impl SeaweedFs {
         };
         entry.chunks = compact_shadowed(entry.chunks);
         let mut handles = self.file_handles.lock().unwrap();
+        // The mount skips its own events, so a handle that has not written yet
+        // would begin its session from the entry before this save.
+        for (_, h) in handles.iter_mut().filter(|(other, _)| **other != fh) {
+            if h.write.is_none() && !h.orphaned && h.dir == dir && h.entry.name == name {
+                h.entry = entry.clone();
+                h.stamp(pos);
+            }
+        }
         if let Some(h) = handles.get_mut(&fh) {
             // The session goes on from the entry just stored.
             let write = StreamWrite::from_entry(&entry, self.chunk_size);
@@ -2878,6 +2886,35 @@ mod tests {
         assert!(fs.flush_handle(1).is_err());
         assert_eq!(filer.entry(), Some(file("f", 10, &["2,b"])));
         assert!(fs.file_handles.lock().unwrap()[&1].dirty);
+    }
+
+    #[test]
+    fn a_handle_that_writes_after_the_save_of_another_begins_from_it() {
+        let mut inline = file("f", 9, &[]);
+        inline.content = b"abc".to_vec();
+        inline.attributes.as_mut().unwrap().file_size = 3;
+        let (filer, mut fs) = mount_with_unsaved(inline.clone(), vec![overwrite("3,c", 7)], |_| {});
+        let mut second = handle("/d", "f", 0);
+        second.entry = inline;
+        fs.file_handles.lock().unwrap().insert(2, second);
+        // The upload stands for the staged inline content.
+        fs.file_handles.lock().unwrap().get_mut(&1).unwrap().write = Some(StreamWrite {
+            uploaded: vec![overwrite("3,c", 7)],
+            inline: b"abc".to_vec(),
+            ..StreamWrite::empty(1024)
+        });
+        fs.flush_handle(1).unwrap();
+        {
+            let mut handles = fs.file_handles.lock().unwrap();
+            let h = handles.get_mut(&2).unwrap();
+            assert_eq!(h.entry, filer.entry().unwrap());
+            let mut write = StreamWrite::from_entry(&h.entry, 1024);
+            write.uploaded = vec![overwrite("3,d", 8)];
+            h.write = Some(write);
+            h.dirty = true;
+        }
+        fs.flush_handle(2).unwrap();
+        assert_eq!(chunks(&filer.entry().unwrap()), [("3,d", 1)]);
     }
 
     #[test]
