@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // loggedPeer is a filer on the same store with one event, in a log file on disk.
@@ -19,10 +20,13 @@ type loggedPeer struct {
 	event     *filer_pb.SubscribeMetadataResponse
 	lookupErr error
 	asked     []*filer_pb.SubscribeMetadataRequest
+
+	signature int32 // of its store, if that is one of its own
+	earlier   []*filer_pb.SubscribeMetadataResponse
 }
 
 func (p *loggedPeer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{}, nil
+	return &filer_pb.GetFilerConfigurationResponse{Signature: p.signature}, nil
 }
 
 func (p *loggedPeer) LookupVolume(context.Context, *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -40,6 +44,13 @@ func (p *loggedPeer) SubscribeLocalMetadata(req *filer_pb.SubscribeMetadataReque
 				Chunks:   []*filer_pb.FileChunk{{FileId: "7,01637037d6", Size: 8}},
 			}}},
 			{EventNotification: &filer_pb.EventNotification{}, TsNs: p.event.TsNs},
+		}
+	}
+	for _, event := range p.earlier {
+		if event.TsNs > req.SinceNs {
+			if err := stream.Send(event); err != nil {
+				return err
+			}
 		}
 	}
 	for _, resp := range backlog {
@@ -87,5 +98,35 @@ func TestPeerDecodesItsLogWhenAChunkIsMissing(t *testing.T) {
 			}
 			expectAppended(t, ma, "after the peer decoded its log", since+1)
 		})
+	}
+}
+
+// An event that could not be applied is sent again with the next subscription,
+// and the one that has the peer decode its log is the next.
+func TestPeerDecodesItsLogFromAnEventThatFailed(t *testing.T) {
+	since := time.Now().Add(-time.Minute).UnixNano()
+	peer := &loggedPeer{
+		signature: 7,
+		earlier:   []*filer_pb.SubscribeMetadataResponse{createEvent("/dir", "failed", since+1), createEvent("/dir", "applied", since+2)},
+		event:     createEvent("/dir", "logged", since+3),
+		lookupErr: errors.New("volume 7 not found"),
+	}
+	address := serveTestPeer(t, peer)
+	ma := newOrderTestAggregator(t, address)
+	ma.filer = newReplayTestFiler(&flakyReplayStore{stubFilerStore: newStubFilerStore(), failUntil: 1, err: errors.New("store refuses")})
+	if err := ma.updateOffset(ma.filer, address, peer.signature, since); err != nil {
+		t.Fatalf("save the offset: %v", err)
+	}
+
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", address, since, make(chan struct{})); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	for _, name := range []string{"failed", "applied", "logged"} {
+		if _, err := ma.filer.Store.FindEntry(context.Background(), util.NewFullPath("/dir", name)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if savedTsNs, err := ma.readOffset(ma.filer, address, peer.signature); err != nil || savedTsNs < peer.event.TsNs {
+		t.Errorf("the saved offset is %d, %v, want it past the event that failed at first", savedTsNs-since, err)
 	}
 }

@@ -1400,6 +1400,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		// decode its log itself.
 		glog.V(0).Infof("remote %s is to decode its log itself: %v", peer, err)
 		directRead = false
+		// This resumes like a reconnect, from before an event that failed.
+		lastTsNs, replayFloorTsNs = persistableTsNs(lastTsNs), 0
 		err = pb.WithFilerClient(true, 0, peer, ma.grpcDialOption, subscribe)
 	}
 	return persistableTsNs(lastTsNs), err
