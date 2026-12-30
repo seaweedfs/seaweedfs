@@ -61,8 +61,8 @@ func OpenChunk(ctx context.Context, urls []string, open func(ctx context.Context
 	case len(urls) == 0:
 		err = errors.New("no location to read the chunk from")
 	}
-	if len(errs) == 0 {
-		return nil, "", err
+	if len(errs) == 0 || ctx.Err() != nil {
+		errs = append(errs, err)
 	}
 	return nil, "", errors.Join(errs...)
 }

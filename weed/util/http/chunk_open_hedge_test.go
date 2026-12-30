@@ -40,8 +40,11 @@ func TestOpenChunkPassesALocationThatDoesNotAnswer(t *testing.T) {
 		sendHeaders(w, payload, false)
 		w.Write(payload[:len(payload)/2])
 		flush(w)
-		<-rest
-		w.Write(payload[len(payload)/2:])
+		select {
+		case <-rest:
+			w.Write(payload[len(payload)/2:])
+		case <-r.Context().Done():
+		}
 	})
 
 	start := time.Now()
@@ -138,4 +141,17 @@ func TestOpenChunkEndsWithItsContext(t *testing.T) {
 		t.Fatalf("error %v, want that of the context", err)
 	}
 	waitFor(t, "both requests to be given up", func() bool { return silent[0].abandoned.Load()+silent[1].abandoned.Load() == 2 })
+
+	// also when a location has failed before
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	broken := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { http.Error(w, "disk error", 500) })
+	last := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	_, _, err := openFrom(ctx, broken.url(), last.url())
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("error %v, want that of the context and of the location that failed", err)
+	}
 }
