@@ -401,15 +401,15 @@ func resolveAggReadHoldTsNs(peerLowWatermarkTsNs, nowTsNs int64, settledHorizon 
 	return horizonTsNs
 }
 
-// lastKnownHold asks for the hold only for an entry past the last answer. What
-// the log was complete through then, it still is. Asking takes the lock that the
-// peers' streams need for every event they bring, so a hundred subscribers must
-// not do it for every entry each of them gets.
-func lastKnownHold(ask func() int64) func(entryTsNs int64) int64 {
-	var holdTsNs int64
+// lastKnownHold asks for the hold only for an entry past the last answer, or
+// after a peer joined, which may still bring earlier entries. Asking takes the
+// lock that the peers' streams need for every event they bring, so a hundred
+// subscribers must not do it for every entry each of them gets.
+func lastKnownHold(ask, peerJoins func() int64) func(entryTsNs int64) int64 {
+	var holdTsNs, askedAtJoins int64
 	return func(entryTsNs int64) int64 {
-		if entryTsNs > holdTsNs {
-			holdTsNs = ask()
+		if joins := peerJoins(); entryTsNs > holdTsNs || joins != askedAtJoins {
+			holdTsNs, askedAtJoins = ask(), joins
 		}
 		return holdTsNs
 	}
@@ -840,15 +840,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// Each read path holds at its own watermark: persisted logs are complete
 	// only up to every peer's flush watermark, the ring only up to every
 	// peer's delivery watermark.
-	askMemHold := func() int64 {
+	holdMemTsNs := lastKnownHold(func() int64 {
 		return resolveAggReadHoldTsNs(fs.filer.MetaAggregator.PeerLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)
-	}
-	holdMemTsNs := lastKnownHold(askMemHold)
-	if req.UntilNs != 0 {
-		// The end of such a read says that it had all events until then, so it
-		// waits for what a peer that comes back meanwhile still brings.
-		holdMemTsNs = func(int64) int64 { return askMemHold() }
-	}
+	}, fs.filer.MetaAggregator.PeerJoins)
 	// deliveredUpToTsNs tracks the newest position actually handed to the
 	// sender (or intentionally skipped by the gap machinery), so a held read
 	// can rewind to a position that skips nothing.
