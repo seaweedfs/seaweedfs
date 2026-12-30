@@ -41,6 +41,16 @@ type compactionBin struct {
 	DropOnly bool
 }
 
+// full reports whether a bin is as good as full: one more file like its own would not fit targetSize, and no file of it
+// is most of it, so merging it copies no large file for the sake of a few small ones.
+func (b compactionBin) full(targetSize int64) bool {
+	n, largest := int64(len(b.Entries)), int64(0)
+	for _, entry := range b.Entries {
+		largest = max(largest, entry.DataFile().FileSizeBytes())
+	}
+	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/2 >= largest
+}
+
 // compactDataFiles reads manifests to find small Parquet data files, groups
 // them by partition, reads and merges them using parquet-go, and commits new
 // manifest entries.
@@ -718,6 +728,10 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		minFiles = 2
 	}
 
+	worth := func(bin compactionBin) bool {
+		return len(bin.Entries) >= minFiles || plan != nil && plan.fullBins && bin.full(targetSize)
+	}
+
 	// Group entries by spec ID + partition key so that files from different
 	// partition specs are never mixed in the same compaction bin.
 	groups := make(map[string]*compactionBin)
@@ -752,7 +766,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	// format) cannot veto ordering for the ones that can.
 	var result []compactionBin
 	for groupKey, bin := range groups {
-		if len(bin.Entries) < minFiles {
+		if len(bin.Entries) < minFiles && (plan == nil || !plan.fullBins || bin.TotalSize <= targetSize && !worth(*bin)) {
 			continue
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
@@ -761,17 +775,17 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		if bin.TotalSize <= targetSize && len(cuts) == 0 {
 			result = append(result, *bin)
 		} else if order != nil {
-			runs, leftover := splitOrderedBin(*bin, targetSize, minFiles, cuts)
+			runs, leftover := splitOrderedBin(*bin, targetSize, worth, cuts)
 			result = append(result, runs...)
 			if order.bestEffort && len(leftover) > 0 {
 				runtBin := compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID, Entries: leftover}
-				packed := splitOversizedBin(runtBin, targetSize, minFiles)
+				packed := packOversizedBin(runtBin, targetSize, worth)
 				if len(packed) == 0 {
 					// Stragglers cannot merge even with each other; repacking
 					// the whole bin lets them pair across the ordered runs.
 					// Only replace the runs when the repack yields bins —
 					// otherwise the runs stay valid compaction work.
-					if full := splitOversizedBin(*bin, targetSize, minFiles); len(full) > 0 {
+					if full := packOversizedBin(*bin, targetSize, worth); len(full) > 0 {
 						result = result[:len(result)-len(runs)]
 						packed = full
 					}
@@ -779,7 +793,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 				result = append(result, packed...)
 			}
 		} else {
-			result = append(result, splitOversizedBin(*bin, targetSize, minFiles)...)
+			result = append(result, packOversizedBin(*bin, targetSize, worth)...)
 		}
 	}
 
@@ -799,6 +813,12 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 // without violating targetSize are left uncompacted rather than merged into
 // oversized bins.
 func splitOversizedBin(bin compactionBin, targetSize int64, minFiles int) []compactionBin {
+	return packOversizedBin(bin, targetSize, func(b compactionBin) bool { return len(b.Entries) >= minFiles })
+}
+
+// packOversizedBin is splitOversizedBin with the caller's word on which bins
+// are worth a merge.
+func packOversizedBin(bin compactionBin, targetSize int64, worth func(compactionBin) bool) []compactionBin {
 	// Sort largest-first for better packing.
 	sorted := make([]iceberg.ManifestEntry, len(bin.Entries))
 	copy(sorted, bin.Entries)
@@ -831,7 +851,7 @@ func splitOversizedBin(bin compactionBin, targetSize int64, minFiles int) []comp
 	var valid []compactionBin
 	var pending []compactionBin
 	for _, candidate := range bins {
-		if len(candidate.Entries) >= minFiles {
+		if worth(candidate) {
 			valid = append(valid, candidate)
 			continue
 		}
