@@ -237,16 +237,23 @@ func TestDeleteTargetIsNoDeleteMarker(t *testing.T) {
 // The body of a "dir/" key is in the entry of the directory, without a size.
 func TestDeleteChecksTheSizeOfADirectoryKey(t *testing.T) {
 	for _, versioning := range versioningKept {
-		for _, batch := range []bool{false, true} {
-			f, s3a, _ := newDeleteTargetServer(t, versioning)
-			f.mu.Lock()
-			f.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Content: []byte("5byte"),
-				Attributes: &filer_pb.FuseAttributes{Mtime: targetTime.Unix(), Mime: "application/x-directory"}}
-			f.mu.Unlock()
-			require.Equal(t, "PreconditionFailed", deleteOf{key: "dir/", size: "0"}.send(t, s3a, batch))
-			require.False(t, deletedK(f, "/buckets/b/dir"))
-			require.Empty(t, deleteOf{key: "dir/", size: "5", lastModified: targetTime.Format(http.TimeFormat)}.send(t, s3a, batch))
-			require.True(t, deletedK(f, "/buckets/b/dir"))
+		for _, versionId := range []string{"", "null"} {
+			for _, batch := range []bool{false, true} {
+				f, s3a, _ := newDeleteTargetServer(t, versioning)
+				f.mu.Lock()
+				f.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Content: []byte("5byte"),
+					Attributes: &filer_pb.FuseAttributes{Mtime: targetTime.Unix(), Mime: "application/x-directory"},
+					Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("abc123")}}
+				f.mu.Unlock()
+				if versionId != "" && versioning != "" {
+					// "dir" has no null version, whatever "dir/" has
+					require.Equal(t, "PreconditionFailed", deleteOf{key: "dir", versionId: versionId, ifMatch: `"abc123"`}.send(t, s3a, batch), "%s, batch %v", versioning, batch)
+				}
+				require.Equal(t, "PreconditionFailed", deleteOf{key: "dir/", versionId: versionId, size: "0"}.send(t, s3a, batch), "%s, batch %v, version %q", versioning, batch, versionId)
+				require.False(t, deletedK(f, "/buckets/b/dir"))
+				require.Empty(t, deleteOf{key: "dir/", versionId: versionId, size: "5", lastModified: targetTime.Format(http.TimeFormat)}.send(t, s3a, batch), "%s, batch %v, version %q", versioning, batch, versionId)
+				require.True(t, deletedK(f, "/buckets/b/dir"), "%s, batch %v, version %q", versioning, batch, versionId)
+			}
 		}
 	}
 }
