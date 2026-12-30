@@ -554,8 +554,10 @@ fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
     let mut attr = attr_from_entry(ino, entry);
     // Each name it was written through has a buffer, which stays when it is saved.
     let bufs = st.bufs.lock().unwrap();
-    let unsaved = bufs.values().filter(|b| b.dirty && b.ino == ino);
-    if let Some(size) = unsaved.map(|b| b.stager.size()).max() {
+    let unsaved = |b: &&WriteBuf| b.dirty && b.ino == ino;
+    let others = || bufs.values().filter(unsaved).map(|b| b.stager.size()).max();
+    let own = bufs.get(path).filter(unsaved).map(|b| b.stager.size());
+    if let Some(size) = own.or_else(others) {
         attr.size = size;
     }
     attr
@@ -1171,6 +1173,9 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         Ok(_) => {
             let mut reply = SwvfsReply::ok(req.tag);
             reply.attr = unflushed_attr(st, path, &entry);
+            if req.valid & SET_SIZE != 0 {
+                reply.attr.size = req.size;
+            }
             (reply, Vec::new())
         }
         Err(e) => {
