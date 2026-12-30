@@ -222,6 +222,44 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 	return LiveWriteEmitted, nil
 }
 
+// ResumeLive makes the live lane to replicaID continue from endLSN, the end
+// the replica has just reported in a barrier on lineage's session: it installs
+// that session's connection as the shipper's and sends the entries above endLSN
+// through head (see WalShipper.resumeSteady). Every later write then follows in
+// order, whoever sends it: FeedLiveWrite or the shipper's timer.
+//
+// The entries go out under lineage's epoch, so the caller has made sure that
+// they are of it.
+//
+// Called by: ReplicaPeer.resumeLive, on the peer's one worker, right after the
+// barrier.
+func (e *BlockExecutor) ResumeLive(replicaID string, lineage RecoveryLineage, endLSN, head uint64) error {
+	if e.dualLane != nil && e.dualLane.Bridge.HasRegisteredSession(recovery.ReplicaID(replicaID)) {
+		return fmt.Errorf("transport: resume live: replica=%s has a recovery session", replicaID)
+	}
+	e.mu.Lock()
+	var conn net.Conn
+	if session := e.sessions[lineage.SessionID]; session != nil && session.lineage.Epoch == lineage.Epoch {
+		conn = session.conn
+	}
+	e.mu.Unlock()
+	if conn == nil {
+		return fmt.Errorf("transport: resume live: replica=%s sessionID=%d has no connection", replicaID, lineage.SessionID)
+	}
+	entry := e.walShipperEntryFor(replicaID)
+	err := entry.shipper.resumeSteady(endLSN, head, func() bool {
+		entry.emitCtxMu.Lock()
+		replaced := entry.emitConn != conn
+		entry.emitCtxMu.Unlock()
+		e.updateWalShipperEmitContext(replicaID, conn, lineage, EmitProfileSteadyMsgShip)
+		return replaced
+	})
+	if err != nil {
+		return fmt.Errorf("transport: resume live: replica=%s from lsn=%d: %w", replicaID, endLSN+1, err)
+	}
+	return nil
+}
+
 // HasSession reports whether a session with the given SessionID is
 // currently registered on the executor. Diagnostic / test accessor —
 // used by core/replication tests to assert session lifecycle (e.g.,
