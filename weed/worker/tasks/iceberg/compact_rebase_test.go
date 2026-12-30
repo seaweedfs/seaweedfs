@@ -9,9 +9,11 @@ import (
 	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/parquet-go/parquet-go"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -256,6 +258,140 @@ func TestCompactCommitsOverAnAppendWithEqualityDeletes(t *testing.T) {
 	if parent := currentTableMetadata(t, client, setup).CurrentSnapshot().ParentSnapshotID; parent == nil || *parent != 9001 {
 		t.Errorf("the merge's parent is %v, want 9001", parent)
 	}
+}
+
+// rowIDsAsRead is each live row's _row_id as a reader sees it, "null" without one.
+func rowIDsAsRead(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) map[int64]string {
+	t.Helper()
+	out := map[int64]string{}
+	for _, e := range currentDataEntries(t, client, setup) {
+		raw, err := loadFileByIcebergPath(context.Background(), client, setup.BucketName, setup.dataPath(), e.DataFile().FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := parquet.Read[lineageRow](bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, r := range rows {
+			s := "null"
+			if r.RowID != nil {
+				s = fmt.Sprint(*r.RowID)
+			} else if f := e.DataFile().FirstRowID(); f != nil {
+				s = fmt.Sprint(*f + int64(i))
+			}
+			out[r.ID] = s
+		}
+	}
+	return out
+}
+
+// The first commit after an upgrade to v3 gives the rows of the older files their ids. A merge that read the files before
+// it has none to write, so it is refused: the rows would get other ids.
+func TestCompactIsRefusedWhenItsFilesGotRowIDs(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := populateTwoSmallFiles(t, fs)
+	upgradeTable(t, client, setup, 3)
+	var during map[int64]string
+	_, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), twoSmallFilesConfig, func(int, int) {
+		commitGeoChange(t, fs, client, setup, nil, nil, false)
+		during = rowIDsAsRead(t, client, setup)
+	})
+	if !errors.Is(err, errStalePlan) {
+		t.Errorf("err = %v, want errStalePlan", err)
+	}
+	if after := rowIDsAsRead(t, client, setup); fmt.Sprint(after) != fmt.Sprint(during) {
+		t.Errorf("the rows have the ids %v, want %v", after, during)
+	}
+	// planned again, the merge keeps them
+	if err := compactTwoSmallFiles(client, setup); err != nil {
+		t.Fatal(err)
+	}
+	if after := rowIDsAsRead(t, client, setup); fmt.Sprint(after) != fmt.Sprint(during) {
+		t.Errorf("after the next run the rows have the ids %v, want %v", after, during)
+	}
+}
+
+// A file removed and added again under its path is a new file: the deletes that were applied to it in the merge are older
+// than it now, and its rows are live.
+func TestCompactIsRefusedWhenAMergedFileWasAddedAgain(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	fs, client := startFakeFiler(t)
+	setup := wholePassSetup
+	planned := populateWholePassTable(t, fs, wholePassFiles(), table.UnsortedSortOrder)
+	before := readWholePassTable(t, client)
+	var during wholePassTableState
+	_, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), wholePassConfig(""), func(int, int) {
+		if during.rows == nil {
+			addFileAgain(t, fs, client, setup, planned, "pa1.parquet")
+			during = readWholePassTable(t, client)
+		}
+	})
+	if len(during.rows) <= len(before.rows) {
+		t.Fatalf("precondition: the file added again brings no row back: %v, before %v", during.rows, before.rows)
+	}
+	if !errors.Is(err, errStalePlan) {
+		t.Errorf("err = %v, want errStalePlan", err)
+	}
+	if after := readWholePassTable(t, client); !slices.Equal(after.rows, during.rows) {
+		t.Errorf("the table reads %v, want %v", after.rows, during.rows)
+	}
+}
+
+// addFileAgain commits a snapshot in which the data file is new, under the path it had.
+func addFileAgain(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, setup tableSetup, meta table.Metadata, name string) {
+	t.Helper()
+	ctx := context.Background()
+	manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, setup.dataPath(), meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, seq, parent := int64(9001), nextSequenceNumber(meta), meta.CurrentSnapshot().SnapshotID
+	put := func(name string, data []byte) {
+		fs.putEntry(path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata"), name,
+			&filer_pb.Entry{Name: name, Content: data, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(data))}})
+	}
+	for i, mf := range manifests {
+		data, err := loadFileByIcebergPath(ctx, client, setup.BucketName, setup.dataPath(), mf.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := s3tables.ReadManifest(mf, data, true, specByID(meta), manifestSchema(meta))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for j, e := range entries {
+			if path.Base(e.DataFile().FilePath()) == name {
+				found = true
+				entries[j] = iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &id, nil, nil, e.DataFile())
+				continue
+			}
+			snapshotID := e.SnapshotID()
+			entries[j] = iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &snapshotID, manifestEntrySeqNum(e), manifestEntryFileSeqNum(e), e.DataFile())
+		}
+		if !found {
+			continue
+		}
+		var buf bytes.Buffer
+		if manifests[i], err = iceberg.WriteManifest(setup.fileRef("metadata", "again.avro"), &buf, meta.FormatVersion(),
+			specByID(meta)[int(mf.PartitionSpecID())], manifestSchema(meta), id, entries); err != nil {
+			t.Fatal(err)
+		}
+		put("again.avro", buf.Bytes())
+	}
+	var list bytes.Buffer
+	if err := iceberg.WriteManifestList(meta.FormatVersion(), &list, id, &parent, &seq, 0, manifests); err != nil {
+		t.Fatal(err)
+	}
+	put("again-list.avro", list.Bytes())
+	changeTable(t, client, setup, func(_ table.Metadata, b *table.MetadataBuilder) error {
+		if err := b.AddSnapshot(&table.Snapshot{SnapshotID: id, ParentSnapshotID: &parent, SequenceNumber: seq, TimestampMs: time.Now().UnixMilli(),
+			ManifestList: setup.fileRef("metadata", "again-list.avro"), Summary: &table.Summary{Operation: table.OpOverwrite}}); err != nil {
+			return err
+		}
+		return b.SetSnapshotRef(table.MainBranch, id, table.BranchRef)
+	})
 }
 
 func sorted(m map[int64]int64) (out [][2]int64) {

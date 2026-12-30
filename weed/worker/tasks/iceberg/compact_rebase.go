@@ -26,9 +26,9 @@ type compactionBase struct {
 // rebaseCompaction is the current head as the base of a compaction planned on
 // an earlier one, or errStalePlan when the merge no longer holds there. A merge
 // replaces files by one with the same live rows, so it stays right as long as
-// every file it replaces is still in the table and no delete file was added,
-// removed or rewritten since. What else changed is files the merge did not
-// touch, which the new manifests carry on. The schema, the partition spec and
+// every file it replaces is still in the table as it was and no delete file was
+// added, removed or rewritten since. What else changed is files the merge did
+// not touch, which the new manifests carry on. The schema, the partition spec and
 // the format version must not have moved either: the merged files are written
 // for them.
 func rebaseCompaction(
@@ -94,6 +94,12 @@ func rebaseCompaction(
 		return nil, fmt.Errorf("%w: delete files changed", errStalePlan)
 	}
 
+	merged := make(map[string]iceberg.ManifestEntry, len(replaced))
+	for _, entry := range planned.entries {
+		if _, ok := replaced[entry.DataFile().FilePath()]; ok {
+			merged[entry.DataFile().FilePath()] = entry
+		}
+	}
 	live := 0
 	for _, mf := range dataManifests {
 		data, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
@@ -105,7 +111,13 @@ func rebaseCompaction(
 			return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
 		for _, entry := range entries {
-			if _, ok := replaced[entry.DataFile().FilePath()]; ok {
+			if was, ok := merged[entry.DataFile().FilePath()]; ok {
+				// A file added again has a later sequence number: deletes the merge
+				// applied to it do not apply any more. And the first commit after an
+				// upgrade to v3 gives the rows ids the merged file does not have.
+				if entry.DataSequenceNumber() != was.DataSequenceNumber() || !equalInt64(entry.DataFile().FirstRowID(), was.DataFile().FirstRowID()) {
+					return nil, fmt.Errorf("%w: %s was added again or got row ids", errStalePlan, entry.DataFile().FilePath())
+				}
 				live++
 			}
 		}
@@ -115,4 +127,8 @@ func rebaseCompaction(
 		return nil, fmt.Errorf("%w: %d of the %d merged files are in the table", errStalePlan, live, len(replaced))
 	}
 	return base, nil
+}
+
+func equalInt64(a, b *int64) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
