@@ -88,6 +88,7 @@ type SSEResponseMetadata struct {
 	// Checksum fields for S3 additional checksum support
 	ChecksumHeaderName string // e.g. "X-Amz-Checksum-Sha256"
 	ChecksumValue      string // base64-encoded checksum value
+	ChecksumType       string // empty for a part, which AWS does not answer with one
 }
 
 func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request) {
@@ -754,6 +755,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	sseRespMetadata := SSEResponseMetadata{SSEType: sseResult.SSEType}
 	if checksumValue != "" {
 		sseRespMetadata.ChecksumHeaderName, sseRespMetadata.ChecksumValue = checksumHeaderName, checksumValue
+		sseRespMetadata.ChecksumType = s3_constants.ChecksumTypeFullObject
 	}
 	if sseResult.SSEKMSKey != nil {
 		sseRespMetadata.KMSKeyID = sseResult.SSEKMSKey.KeyID
@@ -1553,6 +1555,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if echoChecksum {
 		responseMetadata.ChecksumHeaderName = checksumHeaderName
 		responseMetadata.ChecksumValue = checksumBase64
+		if ranges == nil && !isMultipartPartRequest(r) {
+			responseMetadata.ChecksumType = s3_constants.ChecksumTypeFullObject
+		}
 	}
 
 	// For SSE-KMS, include key ID and bucket-key-enabled flag from stored metadata
@@ -2202,6 +2207,9 @@ func (s3a *S3ApiServer) setSSEResponseHeaders(w http.ResponseWriter, r *http.Req
 	// Set checksum response header if a checksum was computed
 	if sseMetadata.ChecksumHeaderName != "" && sseMetadata.ChecksumValue != "" {
 		w.Header().Set(sseMetadata.ChecksumHeaderName, sseMetadata.ChecksumValue)
+		if sseMetadata.ChecksumType != "" {
+			w.Header().Set(s3_constants.AmzChecksumType, sseMetadata.ChecksumType)
+		}
 	}
 }
 
