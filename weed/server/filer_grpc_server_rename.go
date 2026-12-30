@@ -1147,8 +1147,10 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	// else keeps delete-then-create: any other store, among them those with
 	// transactions, which hide the gap and fail cleanly if the target went
 	// meanwhile; a target in a path-specific store; directories; and entries
-	// with a remote object.
+	// with a remote object. So does another name of the same file, which is one
+	// name less afterwards.
 	inPlace := existingTarget != nil && !entry.IsDirectory() && !existingTarget.IsDirectory() &&
+		(len(entry.HardLinkId) == 0 || !bytes.Equal(entry.HardLinkId, existingTarget.HardLinkId)) &&
 		entry.Remote == nil && existingTarget.Remote == nil && fs.filer.OverwritesAtOnce(newPath)
 
 	// Each event is queued once the store has the change: a move that fails on

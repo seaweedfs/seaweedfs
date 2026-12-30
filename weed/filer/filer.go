@@ -1269,6 +1269,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 			entry.Remote = proto.Clone(entry.Remote).(*filer_pb.RemoteEntry)
 			entry.Remote.LastLocalSyncTsNs = 0
 		}
+		ctx = withLinkCountRead(ctx, oldEntry, entry)
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
