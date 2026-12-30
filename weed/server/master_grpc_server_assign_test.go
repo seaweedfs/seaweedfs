@@ -653,6 +653,32 @@ func TestAssignIsNotFullWhileAVolumeCanGrowWithFewerCopies(t *testing.T) {
 	require.NoError(t, c.ms.fullDespiteFreeSlots(vl, option))
 }
 
+// Bound to a data center, an assign waits for a volume that grows with fewer
+// copies as well, however long the volume servers take to make it.
+func TestAssignBoundToALocationWaitsForAVolumeWithFewerCopies(t *testing.T) {
+	c := newFullSlotCluster(t, &master_pb.VolumeInformationMessage{Id: 1, Size: assignTestVolumeSizeLimit})
+	for _, node := range c.nodes {
+		node.AdjustMaxVolumeCounts(map[string]uint32{"": 10})
+	}
+	placement := &super_block.ReplicaPlacement{DiffRackCount: 2}
+	vl := c.ms.Topo.GetVolumeLayout("c", placement, needle.EMPTY_TTL, types.ToDiskType(""))
+	go func() {
+		for range c.ms.volumeGrowthRequestChan {
+			time.Sleep(600 * time.Millisecond)
+			vl.DoneGrowRequest()
+		}
+	}()
+	t.Cleanup(func() { close(c.ms.volumeGrowthRequestChan) })
+
+	start := time.Now()
+	_, err := c.ms.Assign(context.Background(), &master_pb.AssignRequest{
+		Count: 1, Collection: "c", Replication: "020", DataCenter: "dc1",
+	})
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), err)
+	assert.ErrorContains(t, err, "volume growth in progress")
+	assert.GreaterOrEqual(t, time.Since(start), 600*time.Millisecond)
+}
+
 // A filer's default data center comes with a fallback request without it,
 // and both share one retry budget. While another data center can take the
 // write, the volumes waiting for a copy in the preferred one must not turn
