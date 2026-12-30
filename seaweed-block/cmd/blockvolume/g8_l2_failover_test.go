@@ -62,6 +62,15 @@ func waitG8Primary(t *testing.T, status, replica string, epoch float64, also fun
 	}
 }
 
+// waitG8Replica waits until the replica at status can acknowledge writes.
+func waitG8Replica(t *testing.T, status string) {
+	t.Helper()
+	ready := func(b map[string]any) bool { return b["ReplicationRole"] == "replica_ready" }
+	if b := pollStatus(t, status, 30*time.Second, ready); !ready(b) {
+		t.Fatalf("the replica of v1 is not ready; status=%v", b)
+	}
+}
+
 // logged reports whether p has logged s.
 func (p *proc) logged(s string) bool {
 	b, _ := os.ReadFile(p.logPath)

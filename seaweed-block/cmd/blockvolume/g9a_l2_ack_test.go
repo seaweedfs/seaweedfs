@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/iscsi"
 )
@@ -45,15 +44,8 @@ func TestG9A_L2SyncQuorumWriteFailsWhenReplicaDown(t *testing.T) {
 		logTag:      "g9a-sync-r2", replicationAck: "sync-quorum",
 	})
 
-	pollStatus(t, r1Status, 10*time.Second, func(b map[string]any) bool {
-		h, _ := b["Healthy"].(bool)
-		rid, _ := b["ReplicaID"].(string)
-		return h && rid == "r1"
-	})
-	pollStatus(t, r2Status, 10*time.Second, func(b map[string]any) bool {
-		_, ok := b["Healthy"]
-		return ok
-	})
+	waitG8Primary(t, r1Status, "r1", 1, nil)
+	waitG8Replica(t, r2Status)
 
 	const durableBlockSize = 4096
 	payload := bytes.Repeat([]byte{0x9a}, durableBlockSize)
@@ -104,15 +96,8 @@ func TestG9A_L2BestEffortWriteSucceedsWhenReplicaDown(t *testing.T) {
 		logTag:      "g9a-best-effort-r2",
 	})
 
-	pollStatus(t, r1Status, 10*time.Second, func(b map[string]any) bool {
-		h, _ := b["Healthy"].(bool)
-		rid, _ := b["ReplicaID"].(string)
-		return h && rid == "r1"
-	})
-	pollStatus(t, r2Status, 10*time.Second, func(b map[string]any) bool {
-		_, ok := b["Healthy"]
-		return ok
-	})
+	waitG8Primary(t, r1Status, "r1", 1, nil)
+	waitG8Replica(t, r2Status)
 
 	const durableBlockSize = 4096
 	payload := bytes.Repeat([]byte{0xbe}, durableBlockSize)
