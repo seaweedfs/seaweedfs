@@ -429,6 +429,18 @@ impl State {
         }
     }
 
+    /// As `buffered`, but with the inode of the entry if the kernel did not send `ino`,
+    /// to find a file written through another name.
+    async fn buffered_by_inode(&self, path: &str, mut ino: u64) -> Result<Vec<FileKey>> {
+        if ino <= 1 {
+            let (dir, name) = split_path(path);
+            if let Some(entry) = self.client.clone().lookup_entry(dir, name).await? {
+                ino = ino_for_entry(path, &entry);
+            }
+        }
+        self.buffered(path, ino).await
+    }
+
     /// The entry at `path` if it has the inode `ino`.
     async fn lookup_inode(&self, path: &str, ino: u64) -> Result<Option<Entry>> {
         let (dir, name) = split_path(path);
@@ -1315,13 +1327,14 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             wait_sealed(st, file).await;
         }
     }
-    let file = match st.buffered(path, req.expected_ino).await {
+    let file = match st.buffered_by_inode(path, req.expected_ino).await {
         Ok(files) => files.first().copied(),
         Err(e) => {
             log::error!("setattr lookup {path}: {e:#}");
             return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
         }
     };
+    let file_of = |entry: &Entry| file.filter(|f| f.ino == ino_for_entry(path, entry));
     // The filer's stored inode of the object first read. Distinct from
     // `ino_for_entry` (which is a path hash for directories).
     let mut stored_inode = None;
@@ -1339,12 +1352,13 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             {
                 return Err(SwvfsReply::err(req.tag, -libc::ESTALE));
             }
-            let file = file.filter(|f| f.ino == ino_for_entry(path, entry));
+            let file = file_of(entry);
             apply_setattr(st, req, path, entry, file)
         })
         .await;
     let reply = match changed {
         Ok(EntryChange::Stored(entry, _)) => {
+            let file = file_of(&entry);
             if req.valid & SET_MTIME != 0 {
                 let mut bufs = st.bufs.lock().unwrap();
                 if let Some(b) = file.and_then(|f| bufs.get_mut(&f)) {
@@ -3772,6 +3786,14 @@ mod setattr_tests {
         dispatch(st, &req, path, "", &[]).await.0
     }
 
+    /// The state with 5 bytes written through `/a`, a hard link of any other name.
+    async fn written_to_a() -> (FakeFiler, State) {
+        let (filer, client) = FakeFiler::serve(linked("f", "id"), |_| ()).await;
+        let mut st = state(client);
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"AAAAA").await.error, 0);
+        (filer, st)
+    }
+
     /// The names in each write buffer.
     fn names(st: &State) -> Vec<Vec<String>> {
         let bufs = st.bufs.lock().unwrap();
@@ -3873,6 +3895,25 @@ mod setattr_tests {
         assert_eq!(cut.cuts.as_ref().unwrap().get("1,a"), Some(&4));
         assert!(cut.names.contains("/f"), "to save it if /link is gone");
         assert_eq!(bufs[&other].stager.size(), 10);
+    }
+
+    /// An old module sends no inode.
+    #[tokio::test]
+    async fn a_truncate_without_an_inode_finds_the_file_of_the_entry() {
+        let (filer, mut st) = written_to_a().await;
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.valid, req.size) = (OP_SETATTR, SET_SIZE, 2);
+        let reply = dispatch(&mut st, &req, "/b", "", &[]).await.0;
+        assert_eq!((reply.error, reply.attr.size), (0, 2));
+        assert_eq!(names(&st), [["/a", "/b"]]);
+
+        // Another client puts a new file there: the unsaved one is not touched.
+        filer.put("/a", Some(file("a", 10, &["3,c"])));
+        (req.valid, req.mtime_sec) = (SET_MTIME, 7);
+        let reply = dispatch(&mut st, &req, "/a", "", &[]).await.0;
+        assert_eq!((reply.error, reply.attr.size), (0, 10));
+        let bufs = st.bufs.lock().unwrap();
+        assert!(bufs.values().all(|b| b.mtime.is_none()));
     }
 
     #[tokio::test]
