@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -270,6 +271,8 @@ type ambiguousPutFiler struct {
 	stores       int
 	conds        []*filer_pb.WriteCondition
 	updateConds  []*filer_pb.WriteCondition
+	// listsShuffled lists a directory in no order, as Elasticsearch does.
+	listsShuffled bool
 }
 
 func (f *ambiguousPutFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -683,7 +686,11 @@ func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	sent := uint32(0)
-	for _, fullPath := range slices.Sorted(maps.Keys(f.entries)) {
+	paths := slices.Sorted(maps.Keys(f.entries))
+	if f.listsShuffled {
+		rand.Shuffle(len(paths), func(i, j int) { paths[i], paths[j] = paths[j], paths[i] })
+	}
+	for _, fullPath := range paths {
 		entry := f.entries[fullPath]
 		if path.Dir(fullPath) != req.Directory {
 			continue
