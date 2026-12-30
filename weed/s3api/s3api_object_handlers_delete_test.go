@@ -204,7 +204,7 @@ func TestVersionedConditionalDeleteRechecksUnderLock(t *testing.T) {
 				s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
 					if raced && !locked {
 						other := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-						if _, code := s3a.deleteVersionedObject(other, bucket, object, "", state, ""); code != s3err.ErrNone {
+						if _, code := s3a.deleteVersionedObject(other, bucket, object, "", state, nil); code != s3err.ErrNone {
 							t.Fatalf("competing delete: %v", code)
 						}
 					}
@@ -1034,7 +1034,7 @@ func suspendedDeleteServer(t *testing.T) (s3a *S3ApiServer, atOwner, atDefault *
 func TestSuspendedDeleteCommitsOnTheWriteOwner(t *testing.T) {
 	s3a, atOwner, atDefault := suspendedDeleteServer(t)
 	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, nil)
 	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
 		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
 	}
@@ -1061,7 +1061,7 @@ func TestSuspendedDeleteIsNotRepeatedOnTheWriteOwner(t *testing.T) {
 	atOwner.supersede, atOwner.txnErr = later, errors.New("the answer is lost")
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, "")
+	result, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, nil)
 	if code != s3err.ErrNone || !result.deleteMarker || result.versionId != "null" {
 		t.Fatalf("delete = %+v, %v, want the null delete marker", result, code)
 	}
@@ -1086,7 +1086,7 @@ func TestSuspendedDeleteFailsOnceTheNullVersionIsGone(t *testing.T) {
 	atOwner.txnResp = &filer_pb.ObjectTransactionResponse{Error: "mutation 1: store unavailable", FailedMutation: &failed}
 
 	r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, ""); code != s3err.ErrInternalError {
+	if _, code := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningSuspended, nil); code != s3err.ErrInternalError {
 		t.Errorf("delete = %v, want InternalError", code)
 	}
 	if atDefault.entries["/buckets/b/k"] == nil {

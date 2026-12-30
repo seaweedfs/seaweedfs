@@ -111,7 +111,9 @@ func TestDeleteChecksSizeAndTimeOfItsObject(t *testing.T) {
 	}{
 		{deleteOf{size: "5"}, ""},
 		{deleteOf{lastModified: date}, ""},
+		{deleteOf{lastModified: "2026-05-04T03:02:01.000Z"}, ""},
 		{deleteOf{size: "5", lastModified: date, ifMatch: `"abc123"`}, ""},
+		{deleteOf{size: "5", ifMatch: `"def456", "abc123"`}, ""},
 		{deleteOf{size: "5", ifMatch: "*"}, ""},
 		{deleteOf{size: "6"}, "PreconditionFailed"},
 		{deleteOf{size: "0"}, "PreconditionFailed"},
@@ -148,8 +150,8 @@ func TestDeleteChecksSizeAndTimeOfItsObject(t *testing.T) {
 }
 
 // A missing object has no size to compare. As there is nothing to delete, the
-// delete of an unversioned key is done then: what is stored under the key at the
-// same time is not what the caller meant.
+// delete is done then: what is stored under the key at the same time is not what
+// the caller meant. Only a versioned bucket gets its delete marker.
 func TestDeleteOfAMissingTarget(t *testing.T) {
 	for _, versioning := range versioningKept {
 		for _, batch := range []bool{false, true} {
@@ -158,9 +160,17 @@ func TestDeleteOfAMissingTarget(t *testing.T) {
 			f.mu.Lock()
 			f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { writes++ }
 			f.mu.Unlock()
-			require.Empty(t, deleteOf{key: "none", size: "5"}.send(t, s3a, batch), "%s, batch %v", versioning, batch)
-			if versioning == "" {
-				require.Zero(t, writes)
+			missing := []deleteOf{{key: "none", size: "5"}, {key: "none/", size: "5"}}
+			if versioning != "" {
+				missing = []deleteOf{{key: "none/", size: "5"}, {key: "k", size: "5", versionId: generateVersionId(true)}}
+			}
+			for _, d := range missing {
+				require.Empty(t, d.send(t, s3a, batch), "%s, batch %v, %+v", versioning, batch, d)
+				require.Zero(t, writes, "%s, batch %v, %+v", versioning, batch, d)
+			}
+			if versioning != "" {
+				require.Empty(t, deleteOf{key: "none", size: "5"}.send(t, s3a, batch))
+				require.NotZero(t, writes)
 			}
 			want := "PreconditionFailed"
 			if batch {
@@ -171,24 +181,90 @@ func TestDeleteOfAMissingTarget(t *testing.T) {
 	}
 }
 
-// An object whose current version is a delete marker has neither the size nor the
-// time that the caller expects.
+// A delete marker has neither a size nor a time, as the current version and as
+// the version that the request names.
 func TestDeleteTargetIsNoDeleteMarker(t *testing.T) {
-	_, s3a, _ := newDeleteTargetServer(t, s3_constants.VersioningEnabled)
-	require.Empty(t, deleteOf{key: "k", size: "5"}.send(t, s3a, false))
-	require.Equal(t, "PreconditionFailed", deleteOf{key: "k", size: "5"}.send(t, s3a, false))
+	for _, versioning := range versioningKept[1:] {
+		for _, batch := range []bool{false, true} {
+			f, s3a, _ := newDeleteTargetServer(t, versioning)
+			require.Empty(t, deleteOf{key: "k"}.send(t, s3a, batch))
+			f.mu.Lock()
+			marker := strings.TrimPrefix(string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]), "v_")
+			f.mu.Unlock()
+			for _, versionId := range []string{"", marker} {
+				for _, size := range []string{"5", "0"} {
+					require.Equal(t, "PreconditionFailed", deleteOf{key: "k", versionId: versionId, size: size}.send(t, s3a, batch), "%s, batch %v, version %q", versioning, batch, versionId)
+				}
+			}
+			require.Empty(t, deleteOf{key: "k", versionId: marker}.send(t, s3a, batch))
+			f.mu.Lock()
+			require.Nil(t, f.entries["/buckets/b/k.versions/v_"+marker])
+			f.mu.Unlock()
+		}
+	}
 }
 
-// The object is overwritten between the check and the delete.
-func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
-	for _, versioning := range []string{"", s3_constants.VersioningSuspended} {
+// The body of a "dir/" key is in the entry of the directory, without a size.
+func TestDeleteChecksTheSizeOfADirectoryKey(t *testing.T) {
+	for _, versioning := range versioningKept {
 		for _, batch := range []bool{false, true} {
-			f, s3a, path := newDeleteTargetServer(t, versioning)
+			f, s3a, _ := newDeleteTargetServer(t, versioning)
 			f.mu.Lock()
-			f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { f.entries[path] = targetEntry("k", "def456") }
+			f.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Content: []byte("5byte"),
+				Attributes: &filer_pb.FuseAttributes{Mtime: targetTime.Unix(), Mime: "application/x-directory"}}
 			f.mu.Unlock()
-			require.Equal(t, "PreconditionFailed", deleteOf{key: "k", size: "5"}.send(t, s3a, batch), "%s, batch %v", versioning, batch)
-			require.False(t, deletedK(f, path))
+			require.Equal(t, "PreconditionFailed", deleteOf{key: "dir/", size: "0"}.send(t, s3a, batch))
+			require.False(t, deletedK(f, "/buckets/b/dir"))
+			require.Empty(t, deleteOf{key: "dir/", size: "5", lastModified: targetTime.Format(http.TimeFormat)}.send(t, s3a, batch))
+			require.True(t, deletedK(f, "/buckets/b/dir"))
+		}
+	}
+}
+
+// Something else is stored under the key between the check and the delete.
+func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
+	date := targetTime.Format(http.TimeFormat)
+	for _, tc := range []struct {
+		deleteOf
+		etag string
+		want string
+	}{
+		{deleteOf{size: "5"}, "def456", "PreconditionFailed"},
+		{deleteOf{size: "5", ifMatch: `"abc123", "def456"`}, "def456", "PreconditionFailed"},
+		{deleteOf{lastModified: date}, "abc123", "PreconditionFailed"}, // the same content, later
+		{deleteOf{size: "5"}, "abc123", ""},
+	} {
+		for _, versioning := range versioningKept {
+			for _, batch := range []bool{false, true} {
+				f, s3a, path := newDeleteTargetServer(t, versioning)
+				replaced := false
+				f.mu.Lock()
+				f.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+					if replaced {
+						return
+					}
+					replaced = true
+					entry := targetEntry("k", tc.etag)
+					entry.Attributes.Mtime++
+					if versioning == s3_constants.VersioningEnabled {
+						id := generateVersionId(true)
+						entry.Name, entry.Extended[s3_constants.ExtVersionIdKey] = "v_"+id, []byte(id)
+						path = "/buckets/b/k.versions/v_" + id
+						pointer := f.entries["/buckets/b/k.versions"].Extended
+						pointer[s3_constants.ExtLatestVersionIdKey], pointer[s3_constants.ExtLatestVersionFileNameKey] = []byte(id), []byte("v_"+id)
+					}
+					f.entries[path] = entry
+				}
+				f.mu.Unlock()
+				d := tc.deleteOf
+				d.key = "k"
+				require.Equal(t, tc.want, d.send(t, s3a, batch), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
+				require.True(t, replaced)
+				if tc.want == "" && versioning == s3_constants.VersioningEnabled {
+					continue // the version is newer than the delete marker, and stays current
+				}
+				require.Equal(t, tc.want == "", deletedK(f, path), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
+			}
 		}
 	}
 }
