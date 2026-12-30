@@ -46,8 +46,9 @@ func inReservedDirectory(key string) bool {
 
 // directoryMarkerSource presents the marker of a "dir/" key as the object a
 // copy reads: its bytes and metadata, without the directory. It is nil when the
-// key has no marker.
-func (s3a *S3ApiServer) directoryMarkerSource(bucket, object string) (*filer_pb.Entry, error) {
+// key has no marker, and when versionId does not ask for the marker, the null
+// version, while the key holds another one.
+func (s3a *S3ApiServer) directoryMarkerSource(bucket, object, versionId string) (*filer_pb.Entry, error) {
 	if !strings.HasSuffix(object, "/") || inReservedDirectory(strings.Trim(object, "/")) {
 		return nil, nil
 	}
@@ -56,6 +57,9 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object string) (*filer_pb.
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if holdsVersion, err := s3a.directoryKeyReadsVersion(bucket, object, versionId, entry); err != nil || holdsVersion {
 		return nil, err
 	}
 	marker := cloneProtoEntry(entry)

@@ -780,6 +780,17 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return true // Request was handled (with error)
 	} else if dirEntry != nil {
+		// A body too large for a marker is a version of the key, which reads like
+		// any other object's.
+		holdsVersion, err := s3a.directoryKeyReadsVersion(bucket, object, r.URL.Query().Get("versionId"), dirEntry)
+		if err != nil {
+			glog.Errorf("%s: error checking the versions of %s/%s: %v", handlerName, bucket, object, err)
+			s3err.WriteErrorResponse(w, r, failedLookupCode(err))
+			return true // Request was handled (with error)
+		}
+		if holdsVersion {
+			return false
+		}
 		if !isDirectoryMarkerEntry(dirEntry) {
 			// The entry holds the object "dir" (a prefix object, a promoted file
 			// or data kept remotely); "dir/" is the directory its other keys

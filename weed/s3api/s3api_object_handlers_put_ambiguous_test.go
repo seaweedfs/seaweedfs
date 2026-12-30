@@ -682,9 +682,14 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for fullPath, entry := range f.entries {
+	sent := uint32(0)
+	for _, fullPath := range slices.Sorted(maps.Keys(f.entries)) {
+		entry := f.entries[fullPath]
 		if path.Dir(fullPath) != req.Directory {
 			continue
+		}
+		if req.Limit > 0 && sent == req.Limit {
+			return nil
 		}
 		if req.Prefix != "" && !strings.HasPrefix(entry.Name, req.Prefix) {
 			continue
@@ -696,6 +701,7 @@ func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}); err != nil {
 			return err
 		}
+		sent++
 	}
 	return nil
 }
