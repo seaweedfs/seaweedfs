@@ -980,20 +980,11 @@ impl SeaweedFs {
             return; // the mount root has no parent entry to update
         }
         let (parent, name) = split_path(dir);
-        let touch = |entry: &mut filer_pb::Entry| {
-            let (sec, nsec) = now_unix();
-            if let Some(a) = entry.attributes.as_mut() {
-                a.mtime = sec;
-                a.mtime_ns = nsec;
-                a.ctime = sec;
-                a.ctime_ns = nsec;
-            }
-            Ok::<(), ()>(())
-        };
-        let _ = self.rt.block_on(
-            self.client
-                .change_entry(parent, name, self.signature, touch),
-        );
+        let _ =
+            self.rt.block_on(
+                self.client
+                    .change_entry(parent, name, self.signature, touch_times()),
+            );
     }
 
     /// Attributes for an inode served from an open handle when the path is gone
@@ -2761,6 +2752,28 @@ impl Filesystem for SeaweedFs {
     }
 }
 
+/// Sets the mtime and ctime of an entry to now. Called again, because another
+/// client changed the entry meanwhile, it refuses if that already moved both
+/// times past the first call: there is nothing left to store.
+fn touch_times() -> impl FnMut(&mut filer_pb::Entry) -> Result<(), ()> {
+    let start = now_unix();
+    let mut again = false;
+    move |entry| {
+        let retry = std::mem::replace(&mut again, true);
+        let (sec, nsec) = now_unix();
+        if let Some(a) = entry.attributes.as_mut() {
+            if retry && (a.mtime, a.mtime_ns).min((a.ctime, a.ctime_ns)) >= start {
+                return Err(());
+            }
+            a.mtime = sec;
+            a.mtime_ns = nsec;
+            a.ctime = sec;
+            a.ctime_ns = nsec;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3301,6 +3314,33 @@ mod tests {
         let mut h = handle(dir, name, size);
         h.writable = true;
         h
+    }
+
+    #[test]
+    fn a_touch_is_done_once_another_client_moved_both_times() {
+        let times = |mtime, ctime| filer_pb::Entry {
+            attributes: Some(filer_pb::FuseAttributes {
+                mtime,
+                ctime,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let later = now_unix().0 + 100;
+        // The first call stores, whatever the entry has.
+        let mut touch = touch_times();
+        let mut dir = times(later, later);
+        assert_eq!(touch(&mut dir), Ok(()));
+        assert!(dir.attributes.unwrap().mtime < later);
+        // After that only an entry with an older mtime or ctime is stored.
+        for (mtime, ctime) in [(1, 1), (later, 1), (1, later)] {
+            let mut dir = times(mtime, ctime);
+            assert_eq!(touch(&mut dir), Ok(()));
+            let a = dir.attributes.unwrap();
+            assert!(a.mtime > 1 && a.mtime < later);
+            assert_eq!((a.mtime, a.mtime_ns), (a.ctime, a.ctime_ns));
+        }
+        assert_eq!(touch(&mut times(later, later)), Err(()));
     }
 
     #[test]
