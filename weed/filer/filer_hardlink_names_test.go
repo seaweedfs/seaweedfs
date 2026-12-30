@@ -295,3 +295,21 @@ func TestLinkedNameRefreshedBeforeItsExpiryDelete(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkedNameRefreshedBeforeItsConditionalDelete(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	f.Store = countingWrapper(store)
+	other := countingWrapper(store)
+	id := linkedFile(t, store, "/d/x", "/d/y")
+	cutoff := time.Now().Add(-time.Minute)
+	fresh := linkName(id, "/d/x", 2)
+	fresh.Mtime = time.Now()
+	waited := refreshedWhileLocked(t, f, other, fresh)
+
+	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), "/d/x", false, false, true, false, nil, cutoff))
+	require.True(t, *waited)
+	checkNames(t, other, 2, "/d/x", "/d/y")
+
+	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), "/d/x", false, false, true, false, nil, time.Time{}))
+	checkNames(t, other, 1, "/d/y")
+}

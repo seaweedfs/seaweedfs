@@ -547,6 +547,56 @@ func TestNameTakenOffWhileAnotherFilerStoresIt(t *testing.T) {
 	}
 }
 
+// A delete that waits for the filer writing the name goes by the attributes
+// written, not by those it found before.
+func TestConditionalDeleteWaitsForAWriteOfALinkedName(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	x := r.nameOwnedBy("a", h.addrA)
+	if err := r.link(h.addrA, "x", x); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := r.lookup(h.addrB, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Extended = map[string][]byte{"version": []byte("2")}
+	pause := newPausePoint("", r.linkId)
+	h.storeB.gate.Store(pause)
+	stored, deleted := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := h.fsB.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry})
+		stored <- err
+	}()
+	select {
+	case <-pause.reached:
+	case err := <-stored:
+		t.Fatalf("ended without a write of %s: %v", x, err)
+	}
+	go func() {
+		deleted <- r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			_, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
+				Directory: r.dir, Name: x, IsDeleteData: true, ExpectedExtended: map[string][]byte{"version": nil},
+			})
+			return err
+		})
+	}()
+	time.Sleep(200 * time.Millisecond) // it waits for the other filer
+	close(pause.resume)
+	if err := <-stored; err != nil {
+		t.Error(err)
+	}
+	if err := <-deleted; status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("delete: %v", err)
+	}
+	if _, err := r.lookup(h.addrA, x); err != nil {
+		t.Errorf("%s: %v", x, err)
+	}
+	if count := r.recordedCount(); count != 3 {
+		t.Errorf("the file has 3 names, its record counts %d", count)
+	}
+}
+
 // A linked name in a folder that is renamed is replaced after it was listed: the
 // file that replaced it is moved, not the link.
 func TestLinkedNameReplacedInAFolderBeingRenamed(t *testing.T) {

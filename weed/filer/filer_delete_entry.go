@@ -211,6 +211,14 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if findErr != nil {
 		return findErr
 	}
+	ctx, entry, release, err := f.HoldLinkOfName(ctx, p, entry)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if entry == nil {
+		return filer_pb.ErrNotFound
+	}
 	if !isFromOtherCluster {
 		if err := CheckLockMark(ctx, entry, nil); err != nil {
 			return err
