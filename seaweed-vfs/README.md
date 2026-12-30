@@ -76,6 +76,7 @@ renames and a restart of the daemon; see
 cargo test
 tests/posix_itest.sh <mountpoint>                      # either mount
 tests/shared_inodes.sh <mountpoint> <other mountpoint> # two mounts of one filer
+tests/concurrent_attrs.sh <mountpoint> <other mountpoint> # writes and attribute changes of two mounts
 tests/pjdfstest/run.sh                                 # sw-fuse, starts its own cluster
 sudo tests/nfs_export.sh                               # kernel mount over NFS
 ```

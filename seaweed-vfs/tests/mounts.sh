@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Two sw-fuse mounts of one filer: the POSIX smoke test, large directories,
-# random reads, and the inode numbers and hard links that both show.
+# random reads, attribute changes against writes, and the inode numbers and hard
+# links that both show.
 #
 # Needs weed in $PATH (or WEED_BIN), a built sw-fuse and fusermount3.
 set -uo pipefail
@@ -49,7 +50,7 @@ done
 
 rc=0
 for test in "posix_itest.sh $WORK/a" "shared_inodes.sh $WORK/a $WORK/b" \
-    "large_dir.sh $WORK/a" "random_read.sh $WORK/b 16 100"; do
+    "concurrent_attrs.sh $WORK/a $WORK/b" "large_dir.sh $WORK/a" "random_read.sh $WORK/b 16 100"; do
     echo "==> $test"
     # shellcheck disable=SC2086
     bash "$TESTS"/$test || rc=1
