@@ -91,6 +91,9 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 // stored and not counted. A caller that has read the path itself hands the
 // entry it found down, and the write keeps to that one read.
 func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool, write func(context.Context, *Entry) error) error {
+	if err := CheckFirstLinksHeld(ctx); err != nil {
+		return err
+	}
 	var old *Entry
 	var replaced HardLinkId
 	// A name in a path-specific store is outside the record's transaction: a
@@ -101,7 +104,12 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 	// and the file's record and chunks outlive its last name.
 	together := fsw.getActualStore(entry.FullPath) == fsw.defaultStore
 	var names *linkNames
-	storeName := func(ctx context.Context) error { return write(ctx, entry) }
+	storeName := func(ctx context.Context) error {
+		if err := CheckFirstLinksHeld(ctx); err != nil {
+			return err
+		}
+		return write(ctx, entry)
+	}
 	var store func(context.Context) error
 	if !together {
 		store = func(ctx context.Context) error {

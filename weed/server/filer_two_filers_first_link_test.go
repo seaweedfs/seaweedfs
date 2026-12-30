@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,6 +205,154 @@ func TestFirstLinksAndRenamesAtOnceThroughTwoFilers(t *testing.T) {
 		}
 		r.checkNamesKeepData(paths...)
 	}
+}
+
+// losableLocks has fs lose the locks of files by path when lose is called, as
+// when it cannot renew them: another filer can take them from then on.
+func losableLocks(fs *FilerServer) (lose func()) {
+	var mu sync.Mutex
+	var locks []func()
+	fs.filer.SetLinkLock(func(ctx context.Context, id filer.HardLinkId) (func(), func() bool, error) {
+		release, held, err := fs.lockLinkOnRing(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		var lost atomic.Bool
+		release = sync.OnceFunc(release)
+		if filer.IsHardLinkId(id) {
+			return release, held, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		locks = append(locks, func() { lost.Store(true); release() })
+		return release, func() bool { return !lost.Load() && held() }, nil
+	})
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, loseLock := range locks {
+			loseLock()
+		}
+	}
+}
+
+// A rename loses its locks after it has read a file, and the file gets its
+// first hard link: the rename must not store the file as it read it.
+func TestRenameThatLostItsLocksStoresNoFile(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inFolder bool // the folder of the file is renamed, and another file in it is moved first
+	}{
+		{name: "over a file"},
+		{name: "folder", inFolder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			lose := losableLocks(h.fsB)
+			f := r.nameOwnedBy("f", h.addrA)
+			linkDir, from, to := r.dir, f, r.nameOwnedBy("z", h.addrB)
+			pausedAt := util.NewFullPath(r.dir, to) // as the target is deleted
+			moved := pausedAt
+			if tc.inFolder {
+				linkDir, from, to = r.dir+"/d", "d", "e"
+				f = (&linkedRound{h: h, dir: linkDir}).nameOwnedBy("f", h.addrA)
+				r.newFile(linkDir, "a", 0x13)
+				pausedAt = util.NewFullPath(r.dir+"/e", "a")
+				moved = util.NewFullPath(r.dir+"/e", f)
+			} else {
+				r.newFile(r.dir, to, 0x12)
+			}
+			r.newFile(linkDir, f, 0x11)
+
+			pause := newPausePoint(pausedAt, nil)
+			renamed := make(chan error, 1)
+			go func() {
+				_, err := h.fsB.AtomicRenameEntry(context.WithValue(context.Background(), pauseKey{}, pause), &filer_pb.AtomicRenameEntryRequest{
+					OldDirectory: r.dir, OldName: from, NewDirectory: r.dir, NewName: to,
+				})
+				renamed <- err
+			}()
+			select {
+			case <-pause.reached:
+			case err := <-renamed:
+				t.Fatalf("the rename ended before %s: %v", pausedAt, err)
+			}
+			lose()
+			linkErr := r.linkFrom(h.addrA, linkDir, f, "w")
+			close(pause.resume)
+			if err := <-renamed; err == nil {
+				t.Error("the rename went on without its locks")
+			}
+			if linkErr != nil {
+				t.Fatal(linkErr)
+			}
+			if entry, err := h.shared.FindEntry(context.Background(), moved); err == nil {
+				t.Errorf("%s was stored: %v", moved, entry)
+			}
+			r.checkNamesKeepData(util.NewFullPath(linkDir, f), util.NewFullPath(r.dir, "w"), moved)
+		})
+	}
+}
+
+// Without its locks, a rename leaves the file that has the new name.
+func TestRenameThatLostItsLocksKeepsTheTarget(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	h.fsB.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return func() {}, func() bool { return false }, nil
+	})
+	r.newFile(r.dir, "f", 0x11)
+	r.newFile(r.dir, "z", 0x12)
+	if _, err := h.fsB.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: r.dir, OldName: "f", NewDirectory: r.dir, NewName: "z",
+	}); err == nil {
+		t.Error("the rename went on without its locks")
+	}
+	for name, fileId := range map[string]string{"f": "5,1100000001", "z": "5,1200000001"} {
+		if entry, err := h.shared.FindEntry(context.Background(), util.NewFullPath(r.dir, name)); err != nil || !readsChunk(entry, fileId) {
+			t.Errorf("%s: %v, %v", name, entry, err)
+		}
+	}
+}
+
+// The first link of a file loses its locks, and a rename moves the file: the
+// link must not bring the old name back.
+func TestFirstLinkThatLostItsLocks(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	lose := losableLocks(h.fsA)
+	f := r.nameOwnedBy("f", h.addrA)
+	r.newFile(r.dir, f, 0x11)
+	linked, err := r.lookup(h.addrA, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 1
+
+	pause := newPausePoint("", linked.HardLinkId)
+	updated := make(chan error, 1)
+	go func() {
+		_, err := h.fsA.UpdateEntry(context.WithValue(context.Background(), pauseKey{}, pause), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: linked})
+		updated <- err
+	}()
+	select {
+	case <-pause.reached:
+	case err := <-updated:
+		t.Fatalf("the update stored no record: %v", err)
+	}
+	lose()
+	_, renameErr := h.fsB.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: r.dir, OldName: f, NewDirectory: r.dir, NewName: "z",
+	})
+	close(pause.resume)
+	if err := <-updated; err == nil {
+		t.Error("the first link was stored without its locks")
+	}
+	if renameErr != nil {
+		t.Fatal(renameErr)
+	}
+	r.checkNamesKeepData(util.NewFullPath(r.dir, "z"), util.NewFullPath(r.dir, f))
 }
 
 // failingRead has the store fail the read of path after the first `after` ones.

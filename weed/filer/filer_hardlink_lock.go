@@ -56,6 +56,19 @@ func CheckLinkHeld(ctx context.Context, hardLinkId HardLinkId) error {
 	return nil
 }
 
+// CheckFirstLinksHeld is CheckLinkHeld for the locks of files by path
+// (FirstLinkLock, FirstLinksLock): a file may have got its first hard link, or
+// have been renamed, since it was read.
+func CheckFirstLinksHeld(ctx context.Context) error {
+	links, _ := ctx.Value(heldLinksKey{}).([]heldLink)
+	for _, link := range links {
+		if !IsHardLinkId([]byte(link.id)) && !link.held() {
+			return fmt.Errorf("the lock of %s was lost", link.id)
+		}
+	}
+	return nil
+}
+
 // FirstLinkLock is what HoldLink takes for the file at p that has no hard link:
 // its first one, and a rename that moves or replaces the file, keep each other
 // out. A rename would store the file without the link, next to a name that has it.

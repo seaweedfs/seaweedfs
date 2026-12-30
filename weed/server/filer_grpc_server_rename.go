@@ -1236,6 +1236,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 		// without the locks the store refuses the new name, and the target's count
 		// is left as it is, after the target is gone
+		if err := filer.CheckFirstLinksHeld(ctx); err != nil {
+			return err
+		}
 		for _, id := range []filer.HardLinkId{entry.HardLinkId, existingTarget.HardLinkId} {
 			if err := filer.CheckLinkHeld(ctx, id); err != nil {
 				return err
