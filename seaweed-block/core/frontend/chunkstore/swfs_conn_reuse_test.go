@@ -175,7 +175,7 @@ func TestSequentialBlobFetchesAnswered404ReuseOneConnection(t *testing.T) {
 	c := testSWFS(t)
 	host := strings.TrimPrefix(srv.URL, "http://")
 	for i := 0; i < 50; i++ {
-		_, err := c.getFrom(context.Background(), host, fmt.Sprintf("3,%06x", i))
+		_, err := c.getFrom(context.Background(), host, fmt.Sprintf("3,%06x", i), time.NewTimer(0))
 		var se *blobStatusError
 		if !errors.As(err, &se) || se.code != http.StatusNotFound {
 			t.Fatalf("fetch %d: %v; want the 404 answer", i, err)

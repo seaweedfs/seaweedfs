@@ -7,7 +7,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
-	"net/http/httptrace"
 	"slices"
 	"strings"
 	"sync"
@@ -387,7 +386,8 @@ const blobAnswerWait = 2 * time.Second
 // getFromAll asks the locations in turn, the next one when one has failed or
 // has not started to answer within blobAnswerWait. A location that is late
 // stays asked, and the first needle to arrive is the answer. On failure lastErr
-// is the last answer's error and allNotFound whether every location answered 404.
+// is the last answer's error, or a timeout if there was one, and allNotFound
+// whether every location answered 404.
 func (c *SWFS) getFromAll(ctx context.Context, urls []string, fid string) (b []byte, allNotFound bool, lastErr error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // ends what is still asked
@@ -404,8 +404,7 @@ func (c *SWFS) getFromAll(ctx context.Context, urls []string, fid string) (b []b
 			late <- struct{}{}
 		})
 		defer wait.Stop()
-		started := &httptrace.ClientTrace{GotFirstResponseByte: func() { wait.Stop() }}
-		b, err := c.getFrom(httptrace.WithClientTrace(ctx, started), host, fid)
+		b, err := c.getFrom(ctx, host, fid, wait)
 		replies <- reply{b, err}
 	}
 	urls = c.lateLast(urls)
@@ -422,7 +421,9 @@ func (c *SWFS) getFromAll(ctx context.Context, urls []string, fid string) (b []b
 				return r.b, false, nil
 			}
 			replied++
-			lastErr = r.err
+			if !errors.Is(lastErr, context.DeadlineExceeded) { // maintenanceCall reads again after a timeout
+				lastErr = r.err
+			}
 			var se *blobStatusError
 			if !errors.As(r.err, &se) || se.code != http.StatusNotFound {
 				allNotFound = false
@@ -457,7 +458,9 @@ func (e *blobNotFoundError) Error() string        { return e.err.Error() }
 func (e *blobNotFoundError) Unwrap() error        { return e.err }
 func (e *blobNotFoundError) Is(target error) bool { return target == ErrBlobNotFound }
 
-func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
+// getFrom reads a needle from host. It stops wait when the answer starts; a
+// redirect is not one yet: the server that it names can hang.
+func (c *SWFS) getFrom(ctx context.Context, host, fid string, wait *time.Timer) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/"+fid, nil)
 	if err != nil {
 		return nil, err
@@ -466,6 +469,7 @@ func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	wait.Stop()
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		// Drain before close so the connection is reused: a 404 is an

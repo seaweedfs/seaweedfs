@@ -37,7 +37,7 @@ func (l volumeLookup) LookupVolume(_ context.Context, r *filerpb.LookupVolumeReq
 // it stays asked while the next one is, and a started answer is waited for.
 // Runs the HTTP client on in-memory connections and a fake clock.
 func TestSWFS_GetPastALocationThatHangs(t *testing.T) {
-	const wait = blobAnswerWait
+	const wait, timeout = blobAnswerWait, 4 * blobAnswerWait
 	needle := strings.Repeat("0123456789abcdef", 1024)
 	after := func(d time.Duration, r *http.Request, f func()) {
 		select {
@@ -49,6 +49,7 @@ func TestSWFS_GetPastALocationThatHangs(t *testing.T) {
 	answers := func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(needle)) }
 	hangs := func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	lost := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }
+	lostLate := func(w http.ResponseWriter, r *http.Request) { after(3*wait+1, r, func() { lost(w, r) }) }
 	fails := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
 	startsLate := func(w http.ResponseWriter, r *http.Request) {
 		after(wait+wait/2, r, func() { answers(w, r) })
@@ -57,6 +58,9 @@ func TestSWFS_GetPastALocationThatHangs(t *testing.T) {
 		_, _ = w.Write([]byte(needle[:100]))
 		w.(http.Flusher).Flush()
 		after(3*wait, r, func() { _, _ = w.Write([]byte(needle[100:])) })
+	}
+	redirects := func(w http.ResponseWriter, r *http.Request) { // to the third location
+		http.Redirect(w, r, "http://c:80"+r.URL.Path, http.StatusMovedPermanently)
 	}
 	absent := func(err error) bool { return errors.Is(err, ErrBlobNotFound) }
 	notAbsent := func(err error) bool { return err != nil && !absent(err) }
@@ -99,6 +103,17 @@ func TestSWFS_GetPastALocationThatHangs(t *testing.T) {
 		{"the first ends late", []read{
 			{fid, time.Minute, []http.HandlerFunc{endsLate, answers}, []int64{1, 0}, 3 * wait, nil},
 		}},
+		{"one times out and the other lost the needle", []read{
+			{fid, time.Minute, []http.HandlerFunc{hangs, lostLate}, []int64{1, 1}, timeout + 1, tooLate},
+			{fid, time.Minute, []http.HandlerFunc{lost, hangs}, []int64{1, 1}, timeout, tooLate},
+		}},
+		{"the first redirects to one that hangs", []read{
+			{fid, time.Minute, []http.HandlerFunc{redirects, answers, hangs}, []int64{1, 1, 1}, wait, nil},
+			{fid, time.Minute, []http.HandlerFunc{redirects, answers, hangs}, []int64{0, 1, 0}, 0, nil},
+		}},
+		{"the first redirects to one that ends late", []read{
+			{fid, time.Minute, []http.HandlerFunc{redirects, answers, endsLate}, []int64{1, 0, 1}, 3 * wait, nil},
+		}},
 		{"the only one starts late", []read{
 			{fid, time.Minute, []http.HandlerFunc{startsLate}, []int64{1}, wait + wait/2, nil},
 		}},
@@ -132,7 +147,7 @@ func TestSWFS_GetPastALocationThatHangs(t *testing.T) {
 				}
 				tr := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return dial[addr](ctx) }}
 				t.Cleanup(tr.CloseIdleConnections)
-				c := &SWFS{fc: volumeLookup{urls: urls}, http: &http.Client{Transport: tr}, vidCache: map[string][]string{}, late: map[string]time.Time{}}
+				c := &SWFS{fc: volumeLookup{urls: urls}, http: &http.Client{Transport: tr, Timeout: timeout}, vidCache: map[string][]string{}, late: map[string]time.Time{}}
 				for n := range tc.reads {
 					now = &tc.reads[n]
 					ctx, cancel := context.WithTimeout(t.Context(), now.budget)
