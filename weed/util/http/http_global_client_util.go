@@ -736,6 +736,16 @@ func readUnwantedBody(resp *http.Response, read func()) bool {
 	}
 }
 
+// ReadErrorBody returns up to limit bytes of a failed answer's body, or nothing
+// when it does not end within unwantedBodyTimeout.
+func ReadErrorBody(resp *http.Response, limit int64) []byte {
+	var body []byte
+	if !readUnwantedBody(resp, func() { body, _ = io.ReadAll(io.LimitReader(resp.Body, limit)) }) {
+		return nil
+	}
+	return body
+}
+
 // CloseResponse reads what is left of the body, so that the connection can be
 // reused, and closes it. It gives up on a body that does not end within
 // unwantedBodyTimeout: the connection is then closed instead of reused.
