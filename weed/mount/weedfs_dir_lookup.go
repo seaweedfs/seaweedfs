@@ -99,10 +99,10 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	fh, open := wfs.fhMap.FindFileHandle(inode)
 	if open {
 		fh.entryLock.RLock()
-		if entry := fh.GetEntry().GetEntry(); entry != nil {
-			glog.V(4).Infof("lookup opened file %s size %d", fullFilePath, filer.FileSize(entry))
-			dir, _ := fullFilePath.DirAndName()
-			localEntry = filer.FromPbEntry(dir, entry)
+		dir, _ := fullFilePath.DirAndName()
+		if entry := fh.GetEntry().filerEntry(dir); entry != nil {
+			glog.V(4).Infof("lookup opened file %s size %d", fullFilePath, entry.FileSize)
+			localEntry = entry
 		}
 		fh.entryLock.RUnlock()
 	}
