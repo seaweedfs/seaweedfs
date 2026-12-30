@@ -245,7 +245,8 @@ func TestDirectoryMadeAgainUnderTheOldNameStaysThere(t *testing.T) {
 }
 
 // overtakenFiler has the event of a rename come in while its answer to a request in
-// the renamed directory, from before the rename, is on the way.
+// the renamed directory, from before the rename, is on the way. The log position of
+// a create is past the rename's: events that are appended late are given later ones.
 type overtakenFiler struct {
 	tellingFiler
 	rename func()
@@ -262,6 +263,9 @@ func (s overtakenFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 func (s overtakenFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	resp, err := s.tellingFiler.CreateEntry(ctx, r)
 	s.rename()
+	if event := resp.GetMetadataEvent(); event != nil {
+		event.TsNs = time.Now().UnixNano()
+	}
 	return resp, err
 }
 
