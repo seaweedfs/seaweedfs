@@ -451,7 +451,14 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 			return fresh
 		}
 	}
-	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, selectJwt, cipherKey, isGzipped, true, 0, 0, refresh); err == nil {
+	fetch := func(urls []string, refresh util_http.RefreshUrlsFunc) error {
+		return retryChunkPasses(ctx, urls, refresh, func(urls []string) (failed, retryable bool, err error) {
+			data, failed, retryable, err := util_http.ReadWholeChunk(ctx, urls, selectJwt(), cipherKey, isGzipped)
+			bytesBuffer.Write(data)
+			return failed, retryable, err
+		})
+	}
+	if err = fetch(urlStrings, refresh); err == nil {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -460,10 +467,7 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		return ctxErr
 	}
 	return retryFetchWithFreshLocations(ctx, invalidator, lookupFileIdFn, fileId, urlStrings, err, func(newUrls []string) error {
-		// the failed attempt may have streamed a partial prefix into the buffer
-		bytesBuffer.Reset()
-		_, retryErr := retriedStreamFetchChunkData(ctx, bytesBuffer, newUrls, selectJwt, cipherKey, isGzipped, true, 0, 0, nil)
-		return retryErr
+		return fetch(newUrls, nil)
 	})
 }
 
@@ -475,17 +479,27 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, selectJwt func() string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
 
 	var totalWritten int
+	err = retryChunkPasses(ctx, urlStrings, refreshUrls, func(urls []string) (failed, retryable bool, err error) {
+		totalWritten, failed, retryable, err = util_http.StreamChunk(ctx, urls, selectJwt, cipherKey, isGzipped, isFullChunk, offset, size, totalWritten, writer.Write)
+		return failed, retryable, err
+	})
+	return int64(totalWritten), err
+}
+
+// retryChunkPasses runs pass, which asks each location once, until it succeeds
+// or is not worth another try.
+func retryChunkPasses(ctx context.Context, urlStrings []string, refreshUrls util_http.RefreshUrlsFunc, pass func(urls []string) (failed, retryable bool, err error)) (err error) {
 
 	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		// Check for context cancellation before starting retry loop
 		select {
 		case <-ctx.Done():
-			return int64(totalWritten), ctx.Err()
+			return ctx.Err()
 		default:
 		}
 
 		var failed, shouldRetry bool
-		totalWritten, failed, shouldRetry, err = util_http.StreamChunk(ctx, util_http.ReachableFirst(urlStrings), selectJwt, cipherKey, isGzipped, isFullChunk, offset, size, totalWritten, writer.Write)
+		failed, shouldRetry, err = pass(util_http.ReachableFirst(urlStrings))
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}
@@ -515,7 +529,7 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return int64(totalWritten), ctx.Err()
+				return ctx.Err()
 			case <-timer.C:
 				// Continue with retry
 			}
@@ -524,7 +538,7 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 		}
 	}
 
-	return int64(totalWritten), err
+	return err
 
 }
 
