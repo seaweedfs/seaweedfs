@@ -422,6 +422,15 @@ efault:
 	return -EFAULT;
 }
 
+static void swvfs_drop_cached(struct inode *inode)
+{
+	atomic_inc(&SWVFS_I(inode)->cache_gen);
+	inode->i_private = NULL; /* next getattr re-fetches */
+	/* another client may have set capabilities, which a write has to remove */
+	inode_set_flags(inode, 0, S_NOSEC);
+	invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
+}
+
 /* Daemon-pushed cache invalidation (a write whose tag is 0, which is never a
  * request tag): the inode named by hdr.attr.ino changed on another client.
  *
@@ -448,15 +457,6 @@ efault:
  * Every mounted sb is visited (inode numbers are shared across mounts).
  * swvfs_sb_sem is held for read across the whole walk so kill_sb (which takes it
  * for write) can't free a sb while we still reference one of its inodes. */
-static void swvfs_drop_cached(struct inode *inode)
-{
-	atomic_inc(&SWVFS_I(inode)->cache_gen);
-	inode->i_private = NULL; /* next getattr re-fetches */
-	/* another client may have set capabilities, which a write has to remove */
-	inode_set_flags(inode, 0, S_NOSEC);
-	invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
-}
-
 static void swvfs_invalidate(u64 ino)
 {
 	struct swvfs_mount *m;
