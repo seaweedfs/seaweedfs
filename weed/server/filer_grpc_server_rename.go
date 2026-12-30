@@ -1160,10 +1160,6 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	inPlace := existingTarget != nil && !entry.IsDirectory() && !existingTarget.IsDirectory() &&
 		entry.Remote == nil && existingTarget.Remote == nil && fs.filer.OverwritesAtOnce(newPath)
 
-	// Written over another name of the same file, the file still counts both
-	// names: the old one is counted off as it is deleted.
-	dropsLink := inPlace && len(entry.HardLinkId) > 0 && bytes.Equal(entry.HardLinkId, existingTarget.HardLinkId)
-
 	// Each event is queued once the store has the change: a move that fails on
 	// the way leaves those of what it has done (endFailedRename).
 	targetGone := func() {
@@ -1254,10 +1250,15 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		delete(newEntry.Extended, filer.ExtRemoteRenameSourceKey)
 	}
 	var writeErr error
+	dropsLink := false
 	if inPlace {
 		var createdParents []*filer.Entry
+		var replaced *filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		writeErr = fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, maxNameLength)
+		replaced, writeErr = fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx, oldPath), &createdParents), newEntry, maxNameLength)
+		// Written over another name of the same file, the file still counts both
+		// names: the old one is counted off as it is deleted.
+		dropsLink = len(entry.HardLinkId) > 0 && replaced != nil && bytes.Equal(entry.HardLinkId, replaced.HardLinkId)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
