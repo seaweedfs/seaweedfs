@@ -428,6 +428,7 @@ pub async fn read_ec_shard_needle_or_miss(
         // A shard that served an interval can be silently corrupt: rebuild the
         // suspect ranges from the surviving shards and let a successful parse
         // arbitrate which copy was wrong. Mirrors Go's rebuildEcShardNeedle.
+        let mut refused = None;
         let (rebuilt, is_deleted) = rebuild_ec_shard_needle(
             state,
             &snapshot.metas,
@@ -441,6 +442,7 @@ pub async fn read_ec_shard_needle_or_miss(
             snapshot.size_for_parse,
             snapshot.version,
             needle_id,
+            &mut refused,
         )
         .await;
         // A holder reporting the needle deleted is authoritative -- deletes are
@@ -449,7 +451,8 @@ pub async fn read_ec_shard_needle_or_miss(
             return Ok(Err(EcMiss::Deleted));
         }
         let Some(rebuilt) = rebuilt else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}", e)));
+            let corrupt = || io::Error::new(io::ErrorKind::InvalidData, format!("{}", e));
+            return Err(refused.unwrap_or_else(corrupt));
         };
         let mut n = Needle {
             id: needle_id,
@@ -2441,16 +2444,22 @@ async fn try_ec_shard_needle_candidate(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let mut candidate = vec![0u8; corrupted.len()];
     let mut pos = 0usize;
     for iv in metas {
         let end = pos + iv.size;
         if exclude.contains(&iv.shard_id) {
-            let Ok((buf, is_deleted)) =
-                recover_one_remote_ec_shard_interval(state, *iv, map, exclude).await
-            else {
-                return (None, false);
+            let recovered = recover_one_remote_ec_shard_interval(state, *iv, map, exclude).await;
+            let (buf, is_deleted) = match recovered {
+                Ok(recovered) => recovered,
+                Err(e) => {
+                    if disk_queue::is_refused(&e) {
+                        *refused = Some(e);
+                    }
+                    return (None, false);
+                }
             };
             if is_deleted {
                 return (None, true);
@@ -2490,7 +2499,7 @@ async fn try_ec_shard_needle_candidate(
 /// the sets of shards that may be corrupt, then rebuild one suspect at a time,
 /// and let a successful parse arbitrate which copy was corrupt. A holder's
 /// deleted report stops the search: the needle is gone whatever the local index
-/// says.
+/// says. `refused` is set when a disk that hangs can have what the search lacked.
 async fn rebuild_ec_shard_needle(
     state: &Arc<VolumeServerState>,
     metas: &[EcInterval],
@@ -2500,11 +2509,12 @@ async fn rebuild_ec_shard_needle(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let suspects: HashSet<ShardId> = metas.iter().map(|iv| iv.shard_id).collect();
     if suspects.len() <= map.parity_shards {
         let (candidate, is_deleted) = try_ec_shard_needle_candidate(
-            state, metas, map, corrupted, &suspects, offset, size, version, needle_id,
+            state, metas, map, corrupted, &suspects, offset, size, version, needle_id, refused,
         )
         .await;
         if is_deleted {
@@ -2518,7 +2528,7 @@ async fn rebuild_ec_shard_needle(
         // budget, retry while dropping one gathered input at a time.
         if suspects.len() < map.parity_shards {
             let (candidate, is_deleted) = rebuild_ec_needle_from_dropped_inputs(
-                state, metas, map, corrupted, &suspects, offset, size, version, needle_id,
+                state, metas, map, corrupted, &suspects, offset, size, version, needle_id, refused,
             )
             .await;
             if is_deleted {
@@ -2530,7 +2540,7 @@ async fn rebuild_ec_shard_needle(
         }
     }
     let (candidate, is_deleted) = rebuild_ec_needle_from_corrupt_sets(
-        state, metas, map, corrupted, &suspects, offset, size, version, needle_id,
+        state, metas, map, corrupted, &suspects, offset, size, version, needle_id, refused,
     )
     .await;
     if is_deleted {
@@ -2553,6 +2563,7 @@ async fn rebuild_ec_shard_needle(
             size,
             version,
             needle_id,
+            refused,
         )
         .await;
         if is_deleted {
@@ -2583,6 +2594,7 @@ async fn rebuild_ec_needle_from_dropped_inputs(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let EcShardMap {
         data_shards,
@@ -2602,11 +2614,12 @@ async fn rebuild_ec_needle_from_dropped_inputs(
     let mut gathers: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(metas.len());
     let mut picked: HashSet<ShardId> = HashSet::new();
     for iv in metas {
-        let (bufs, is_deleted, _) =
+        let (bufs, is_deleted, e) =
             gather_ec_shard_intervals(state, *iv, map, suspects, total_shards, &permit).await;
         if is_deleted {
             return (None, true);
         }
+        *refused = e.or(refused.take());
         let mut taken = 0;
         for (sid, slot) in bufs.iter().enumerate() {
             if taken >= data_shards {
@@ -2707,6 +2720,7 @@ async fn rebuild_ec_needle_from_corrupt_sets(
     size: Size,
     version: Version,
     needle_id: NeedleId,
+    refused: &mut Option<io::Error>,
 ) -> (Option<Vec<u8>>, bool) {
     let EcShardMap {
         data_shards,
@@ -2729,11 +2743,12 @@ async fn rebuild_ec_needle_from_corrupt_sets(
     let mut gathers: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(metas.len());
     for iv in metas {
         let exclude = HashSet::from([iv.shard_id]);
-        let (bufs, is_deleted, _) =
+        let (bufs, is_deleted, e) =
             gather_ec_shard_intervals(state, *iv, map, &exclude, total_shards, &permit).await;
         if is_deleted {
             return (None, true);
         }
+        *refused = e.or(refused.take());
         gathers.push(bufs);
     }
 

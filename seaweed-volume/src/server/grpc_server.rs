@@ -18963,6 +18963,51 @@ mod tests {
         (service, tmp, dirs)
     }
 
+    /// Flips a byte of needle 2 in each of these files, or of its parity.
+    fn corrupt_needle_2(shard_0: &str, files: &[String]) {
+        let shard = std::fs::read(shard_0).unwrap();
+        let data = b"test data for needle 2";
+        let at = shard.windows(data.len()).position(|w| w == data).unwrap();
+        for file in files {
+            let mut shard = std::fs::read(file).unwrap();
+            shard[at] ^= 0xff;
+            std::fs::write(file, shard).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ec_read_of_corrupt_bytes_while_a_disk_hangs() {
+        use crate::server::store_ec::read_ec_shard_needle_or_miss;
+        use crate::storage::disk_queue::{DiskQueue, is_refused};
+        // The needle is on shard 0. Without the disk that hangs, the first case has
+        // too few shards to rebuild it, and the second too few that are not corrupt.
+        for (hanging, corrupt) in [(1, vec![0]), (0, vec![3, 4])] {
+            let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+            let files: Vec<_> = corrupt
+                .iter()
+                .map(|id| format!("{}/1.ec{id:02}", dirs[1 - hanging]))
+                .collect();
+            corrupt_needle_2(&format!("{}/1.ec00", dirs[0]), &files);
+            for volume in service
+                .state
+                .store
+                .read()
+                .unwrap()
+                .find_all_ec_volumes(VolumeId(1))
+            {
+                let nobody = |id| (id, vec!["127.0.0.1:255.1".to_string()]);
+                volume.merge_shard_locations((0u8..14).map(nobody).collect());
+            }
+            let read = || read_ec_shard_needle_or_miss(&service.state, VolumeId(1), NeedleId(2));
+            let hangs = DiskQueue::of(&dirs[hanging]).refuse_for_test();
+            let e = read().await.unwrap_err();
+            assert!(is_refused(&e), "with {corrupt:?} corrupt: {e}");
+            drop(hangs);
+            let needle = read().await.unwrap().unwrap();
+            assert!(needle.data.starts_with(b"test data for needle 2"));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_ec_requests_while_a_disk_hangs() {
         use crate::server::store_ec::{EcMiss, journal_delete_local, read_ec_shard_needle_or_miss};
