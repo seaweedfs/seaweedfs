@@ -156,6 +156,44 @@ func TestPutBucketRequestPaymentRequesterRejected(t *testing.T) {
 	}
 }
 
+// A client that asks for BucketOwnerEnforced wants no ACLs in its bucket. Dropped,
+// the header would leave a bucket in which a public-read upload is public.
+func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		ownership, acl string
+		status         int
+		code           string
+	}{
+		{ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusOK},
+		{ownership: s3_constants.OwnershipBucketOwnerEnforced, acl: "private", status: http.StatusOK},
+		{ownership: s3_constants.OwnershipBucketOwnerEnforced, acl: "public-read", status: http.StatusBadRequest, code: "InvalidBucketAclWithObjectOwnership"},
+		{ownership: s3_constants.OwnershipBucketOwnerPreferred, status: http.StatusOK},
+		{ownership: s3_constants.OwnershipObjectWriter, status: http.StatusOK},
+		{ownership: "Bogus", status: http.StatusBadRequest, code: "InvalidArgument"},
+		{ownership: "", status: http.StatusOK},
+	} {
+		f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+		s3a := newPutTestServer(t, startFakeFiler(t, f))
+		s3a.iam = &IdentityAccessManagement{}
+		s3a.bucketRegistry = NewBucketRegistry(s3a)
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/new-bucket", nil), map[string]string{"bucket": "new-bucket"})
+		for name, value := range map[string]string{s3_constants.AmzObjectOwnership: tc.ownership, s3_constants.AmzCannedAcl: tc.acl} {
+			if value != "" {
+				r.Header.Set(name, value)
+			}
+		}
+		w := httptest.NewRecorder()
+		s3a.PutBucketHandler(w, r)
+		require.Equal(t, tc.status, w.Code, "%+v: %s", tc, w.Body)
+		require.Contains(t, w.Body.String(), tc.code)
+		entry := f.entries["/buckets/new-bucket"]
+		require.Equal(t, tc.status == http.StatusOK, entry != nil, "%+v", tc)
+		if entry != nil {
+			require.Equal(t, tc.ownership, string(entry.Extended[s3_constants.ExtOwnershipKey]))
+		}
+	}
+}
+
 func TestPutBucketOwnershipControlsRejectsRuleWithoutObjectOwnership(t *testing.T) {
 	ownerID := AccountAdmin.Id
 	s3a := &S3ApiServer{

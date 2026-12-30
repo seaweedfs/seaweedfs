@@ -260,6 +260,18 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// can be validated, persisted on creation, and factored into the already-exists
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
 	requestHasACL := hasExplicitBucketACL(r)
+
+	// Whether ACLs count in the bucket, and who owns what others upload.
+	ownership := r.Header.Get(s3_constants.AmzObjectOwnership)
+	if ownership != "" && !s3_constants.ValidateOwnership(ownership) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidArgument)
+		return
+	}
+	if ownership == s3_constants.OwnershipBucketOwnerEnforced && requestHasACL {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
+		return
+	}
+
 	var aclGrantsBytes []byte
 	if requestHasACL {
 		accountId := s3a.ownerAccountId(r)
@@ -354,6 +366,13 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				entry.Extended = make(map[string][]byte)
 			}
 			entry.Extended[s3_constants.ExtAmzAclKey] = aclGrantsBytes
+		}
+
+		if ownership != "" {
+			if entry.Extended == nil {
+				entry.Extended = make(map[string][]byte)
+			}
+			entry.Extended[s3_constants.ExtOwnershipKey] = []byte(ownership)
 		}
 
 		// Set Object Lock configuration atomically during bucket creation
