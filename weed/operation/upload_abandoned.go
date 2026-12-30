@@ -16,6 +16,9 @@ func (uploader *Uploader) DeleteAbandonedChunks(ctx context.Context, chunkUrls [
 	var group errgroup.Group
 	group.SetLimit(abandonedChunkDeleteConcurrency)
 	for _, chunkUrl := range chunkUrls {
+		if ctx.Err() != nil {
+			break
+		}
 		group.Go(func() error {
 			if ctx.Err() == nil {
 				uploader.deleteAbandonedChunk(ctx, chunkUrl, jwt())
