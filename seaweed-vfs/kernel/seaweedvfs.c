@@ -1843,28 +1843,61 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 	return NULL;
 }
 
-/* By inode number: from the search for a cached inode until the dentry has it. */
-static struct mutex swvfs_splice_locks[64];
+/* The numbers being looked up: from the search for a cached inode until the dentry
+ * has it. Another lookup of the number in this mount waits. */
+struct swvfs_splicing {
+	struct list_head node;
+	struct super_block *sb;
+	u64 ino;
+};
+static LIST_HEAD(swvfs_splicing);
+static DEFINE_SPINLOCK(swvfs_splicing_lock);
+static DECLARE_WAIT_QUEUE_HEAD(swvfs_spliced);
+
+static bool swvfs_splice_begin(struct swvfs_splicing *mine)
+{
+	struct swvfs_splicing *s;
+	bool busy = false;
+
+	spin_lock(&swvfs_splicing_lock);
+	list_for_each_entry(s, &swvfs_splicing, node)
+		busy |= s->sb == mine->sb && s->ino == mine->ino;
+	if (!busy)
+		list_add(&mine->node, &swvfs_splicing);
+	spin_unlock(&swvfs_splicing_lock);
+	return !busy;
+}
+
+static void swvfs_splice_end(struct swvfs_splicing *mine)
+{
+	spin_lock(&swvfs_splicing_lock);
+	list_del(&mine->node);
+	spin_unlock(&swvfs_splicing_lock);
+	wake_up_all(&swvfs_spliced);
+}
 
 /* Give the dentry the inode for what the daemon found under its name. */
 static struct dentry *swvfs_splice(struct inode *dir, struct dentry *dentry,
 				   const struct swvfs_attr *a, bool ask)
 {
-	struct mutex *lock =
-		&swvfs_splice_locks[a->ino % ARRAY_SIZE(swvfs_splice_locks)];
+	struct swvfs_splicing mine = { .sb = dir->i_sb, .ino = a->ino };
 	struct inode *inode = NULL;
 	struct dentry *res;
 	u64 copy = 0;
 
-	if (mutex_lock_killable(lock))
-		return ERR_PTR(-EINTR);
+	if (!swvfs_splice_begin(&mine)) {
+		if (!ask)
+			return ERR_PTR(-EAGAIN);
+		if (wait_event_killable(swvfs_spliced, swvfs_splice_begin(&mine)))
+			return ERR_PTR(-EINTR);
+	}
 	if (!S_ISDIR(a->mode) || (a->mode & SWVFS_MODE_STORED_INO))
 		inode = swvfs_cached_inode(dir, &dentry->d_name, a, ask, &copy);
 	if (!inode)
 		inode = swvfs_iget(dir->i_sb, a, dir, &dentry->d_name, copy,
 				   false);
 	res = d_splice_alias(inode, dentry);
-	mutex_unlock(lock);
+	swvfs_splice_end(&mine);
 	return res;
 }
 
@@ -3775,10 +3808,8 @@ static struct file_system_type seaweedvfs_fs_type = {
 
 static int __init seaweedvfs_init(void)
 {
-	int err, i;
+	int err;
 
-	for (i = 0; i < ARRAY_SIZE(swvfs_splice_locks); i++)
-		mutex_init(&swvfs_splice_locks[i]);
 	swvfs_inode_cachep = kmem_cache_create(
 		"seaweedvfs_inode", sizeof(struct swvfs_inode), 0,
 		SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT, swvfs_inode_init_once);
