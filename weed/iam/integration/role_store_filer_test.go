@@ -172,6 +172,24 @@ func TestFilerRoleLookupStaysInTheRoleDirectory(t *testing.T) {
 	assert.Equal(t, "team/app", role.RoleName)
 }
 
+func TestFilerRoleWritesStayInTheRoleDirectory(t *testing.T) {
+	ctx := context.Background()
+	store, filer := newTestFilerRoleStore(t)
+	remove := func(*RoleDefinition) (*RoleDefinition, error) { return nil, nil }
+
+	for _, name := range []string{"../../../buckets/b/x", "team/app"} {
+		assert.Error(t, store.StoreRole(ctx, "", name, &RoleDefinition{RoleName: name}), name)
+		assert.Error(t, store.UpdateRole(ctx, "", name, createRole("AROA1")), name)
+		assert.Empty(t, filer.entries, name)
+
+		filer.entries[name+".json"] = &filer_pb.Entry{Name: "x.json", Content: []byte(`{"roleName":"x"}`)}
+		assert.ErrorIs(t, store.UpdateRole(ctx, "", name, remove), ErrRoleNotFound, name)
+		assert.NoError(t, store.DeleteRole(ctx, "", name), name)
+		assert.Contains(t, filer.entries, name+".json", "the entry is not a role")
+		delete(filer.entries, name+".json")
+	}
+}
+
 func attachPolicy(policyName string) RoleUpdate {
 	return func(current *RoleDefinition) (*RoleDefinition, error) {
 		if current == nil {
