@@ -133,6 +133,53 @@ func TestGaveUpMarksOnlyWhatIsNotRetried(t *testing.T) {
 	require.NotErrorIs(t, replaying.gaveUp(refused), ErrGaveUp)
 }
 
+func TestUpdateEntryWithCorruptManifest(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("not a manifest"))
+	}))
+	defer volume.Close()
+
+	entry := func(mtime int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 20}, Chunks: chunks}
+	}
+	manifest := func(fileId string) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: fileId, Size: 20, IsChunkManifest: true}
+	}
+	rewritten := entry(200)
+	rewritten.Content, rewritten.Attributes.FileSize = []byte("rewritten"), 9
+
+	for _, tc := range []struct {
+		name              string
+		after             *filer_pb.Entry
+		disableErrorRetry bool
+		copied, gaveUp    bool
+	}{
+		{"old one", rewritten, false, true, false},
+		{"incoming one, caller moves on", entry(200, manifest("5,05637037d6")), true, false, true},
+		{"incoming one, caller replays", entry(200, manifest("5,05637037d6")), false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copied := manifest("7,04637037d6")
+			copied.SourceFileId = "5,03637037d6"
+			dst, dstAddr := startRecordingFiler(t, entry(100, copied))
+			fs := &FilerSink{
+				filerSource:       startSourceFilerServer(t, &sourceFilerServer{entry: tc.after, volumeUrl: strings.TrimPrefix(volume.URL, "http://"), resolvable: []string{"5"}}),
+				dir:               "/dst",
+				grpcAddress:       dstAddr,
+				grpcDialOption:    grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:          util.NewLimitedConcurrentExecutor(1),
+				disableErrorRetry: tc.disableErrorRetry,
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			_, err := fs.UpdateEntry("/dst/x.bin", entry(100, manifest("5,03637037d6")), "", tc.after, true, nil)
+			require.Equal(t, tc.copied, err == nil, "%v", err)
+			require.Equal(t, tc.gaveUp, errors.Is(err, ErrGaveUp), "%v", err)
+			require.Equal(t, tc.copied, dst.lastUpdate.Load() != nil)
+		})
+	}
+}
+
 func TestLastingErrorGateWaitsOutNetworkErrors(t *testing.T) {
 	prevGrace := sourceRecoveryGrace
 	sourceRecoveryGrace = time.Minute

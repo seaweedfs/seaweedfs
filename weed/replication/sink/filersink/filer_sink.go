@@ -826,10 +826,10 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	if action == updateNormal {
 		// source-side chunks resolve via source filer; sink volume IDs may collide.
 		deletedChunks, newChunks, err = fs.compareChunks(util_http.WithHttpClient(context.Background(), fs.filerSource.HttpClient()), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
-		if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
+		if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, errOldManifestVolumeNotFound) || err != nil && !isTransientResolveError(err) {
 			// The incoming entry can be copied without resolving old manifests
 			// that are only needed to compute the diff.
-			glog.Warningf("%s: a manifest to compare with is unavailable on the source: %v", key, err)
+			glog.Warningf("%s: a manifest to compare with cannot be read on the source: %v", key, err)
 			action = updateRepair
 		} else if err != nil {
 			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
