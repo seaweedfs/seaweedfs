@@ -571,6 +571,31 @@ func TestCompactionLeavesPartitionsThatWereLostAlone(t *testing.T) {
 	}
 }
 
+// A where filter on such a partition field does not hide the delete whose
+// partition was lost: the files it was for are still left alone.
+func TestCompactionWithAWhereFilterLeavesPartitionsThatWereLostAlone(t *testing.T) {
+	skipIfEqualityDeleteAvroUnsupported(t)
+	fs, client := startFakeFiler(t)
+	files := slices.DeleteFunc(wholePassFiles(), func(f wholePassFile) bool { return f.SpecID != 2 })
+	for i := range files {
+		if files[i].Content == iceberg.EntryContentEqDeletes {
+			files[i].Partition = map[int]any{wholePassNameField: nil}
+		}
+	}
+	populateWholePassTable(t, fs, files, table.UnsortedSortOrder,
+		iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}))
+	before := readWholePassTable(t, client)
+	config := wholePassConfig("binpack")
+	config.Where = "name_again = 'a'"
+	result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := readWholePassTable(t, client); after.snapshotID != before.snapshotID || len(after.liveEqDel) != 1 {
+		t.Errorf("%q: %d live data files and deletes %v, want the table as it was", result, after.liveData, after.liveEqDel)
+	}
+}
+
 // A v1 table keeps a removed partition field as void, and its value is null by
 // definition: no partition was lost there, so the bin compacts. The same null
 // under an identity field may be a lost value.

@@ -122,22 +122,28 @@ func checkNullPartitions(groups []equalityDeleteGroup, bin compactionBin, specs 
 	if err != nil {
 		return err
 	}
-	spec := specs[int(bin.SpecID)]
+	for _, key := range append(keys, binKey) {
+		if lost := lostPartitionFields(specs[int(bin.SpecID)], key, current); len(lost) > 0 {
+			return fmt.Errorf("partition field %q of spec %d is null, its column was dropped, and equality deletes of the spec exist", lost[0], bin.SpecID)
+		}
+	}
+	return nil
+}
+
+// lostPartitionFields names the fields of a partition key whose null may be a
+// lost value: the current schema lacks their column.
+func lostPartitionFields(spec iceberg.PartitionSpec, partKey string, current *iceberg.Schema) []string {
+	var lost []string
+	parts := strings.Split(partKey, "\x00")
 	for i, field := range spec.PartitionType(current).FieldList {
 		if _, void := spec.Field(i).Transform.(iceberg.VoidTransform); void {
 			continue // null by definition: a v1 table's removed field
 		}
-		if _, dropped := field.Type.(iceberg.UnknownType); !dropped {
-			continue
-		}
-		null := strconv.Itoa(field.ID) + "=null"
-		for _, key := range append(keys, binKey) {
-			if slices.Contains(strings.Split(key, "\x00"), null) {
-				return fmt.Errorf("partition field %q of spec %d is null, its column was dropped, and equality deletes of the spec exist", field.Name, bin.SpecID)
-			}
+		if _, dropped := field.Type.(iceberg.UnknownType); dropped && slices.Contains(parts, strconv.Itoa(field.ID)+"=null") {
+			lost = append(lost, field.Name)
 		}
 	}
-	return nil
+	return lost
 }
 
 // typedPartitionKey encodes a partition map field by field in the spec's order, each value converted through the

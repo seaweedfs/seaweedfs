@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -156,7 +157,7 @@ func (h *Handler) compactDataFiles(
 			if isPuffin(entry.DataFile()) {
 				continue
 			}
-			inScope, err := deleteInPredicateScope(entry, predicate, specsByID, manifestsSchema)
+			inScope, err := deleteInPredicateScope(entry, predicate, specsByID, schema, manifestsSchema)
 			if err != nil {
 				return "", nil, err
 			}
@@ -1016,8 +1017,9 @@ type equalityDeleteGroup struct {
 // where filter keeps: an unpartitioned one always (it has no field a clause
 // could match, and applies to every partition), one whose scope cannot be
 // decided always (collectEqualityDeletes then refuses it rather than drop it),
-// a partitioned one when its partition matches.
-func deleteInPredicateScope(entry iceberg.ManifestEntry, predicate *partitionPredicate, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) (bool, error) {
+// a partitioned one when its partition matches, or when a clause names a field
+// whose value may be lost (checkNullPartitions then leaves its bins alone).
+func deleteInPredicateScope(entry iceberg.ManifestEntry, predicate *partitionPredicate, specs map[int]iceberg.PartitionSpec, current, schema *iceberg.Schema) (bool, error) {
 	if predicate == nil {
 		return true, nil
 	}
@@ -1028,7 +1030,12 @@ func deleteInPredicateScope(entry iceberg.ManifestEntry, predicate *partitionPre
 	if scope.global {
 		return true, nil
 	}
-	return predicate.Matches(specs[int(entry.DataFile().SpecID())], entry.DataFile().Partition())
+	spec := specs[int(entry.DataFile().SpecID())]
+	lost := lostPartitionFields(spec, scope.partKey, current)
+	if slices.ContainsFunc(predicate.Clauses, func(c whereClause) bool { return slices.Contains(lost, c.Field) }) {
+		return true, nil
+	}
+	return predicate.Matches(spec, entry.DataFile().Partition())
 }
 
 // collectEqualityDeletes reads equality delete Parquet files and returns groups
