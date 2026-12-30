@@ -433,12 +433,11 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", fileId, err)
 		return err
 	}
-	proxy := filerJwtFn != nil && len(urlStrings) > 0 && util_http.IsProxyChunkUrl(urlStrings[0])
-	selectJwt := func() string {
-		if proxy {
+	selectJwt := func(urls []string) string {
+		if filerJwtFn != nil && len(urls) > 0 && util_http.IsProxyChunkUrl(urls[0]) {
 			return string(filerJwtFn(false))
 		}
-		return ChunkReadJwt(urlStrings, fileId)
+		return ChunkReadJwt(urls, fileId)
 	}
 	refresh := refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)
 	if lookup := refresh; lookup != nil {
@@ -453,7 +452,7 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 	}
 	fetch := func(urls []string, refresh util_http.RefreshUrlsFunc) error {
 		return retryChunkPasses(ctx, urls, refresh, func(urls []string) (failed, retryable bool, err error) {
-			data, failed, retryable, err := util_http.ReadWholeChunk(ctx, urls, selectJwt(), cipherKey, isGzipped)
+			data, failed, retryable, err := util_http.ReadWholeChunk(ctx, urls, func() string { return selectJwt(urls) }, cipherKey, isGzipped)
 			bytesBuffer.Write(data)
 			return failed, retryable, err
 		})

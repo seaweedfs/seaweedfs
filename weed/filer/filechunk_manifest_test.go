@@ -710,6 +710,39 @@ func TestFetchWholeChunkDropsWhatADamagedReplicaSent(t *testing.T) {
 	}
 }
 
+// A token may expire while a replica sends or hangs, so the next one is asked
+// with a token of its own.
+func TestFetchWholeChunkSelectsATokenForEachReplica(t *testing.T) {
+	data := []byte("good")
+	auths := make(chan string, 2)
+	replica := func(handler http.HandlerFunc) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auths <- r.Header.Get("Authorization")
+			handler(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL + "/?" + util_http.ProxyChunkIdParam + "=5,abc"
+	}
+	damaged := replica(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Write(data[:2])
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	live := replica(func(w http.ResponseWriter, r *http.Request) { w.Write(data) })
+	lookup := func(context.Context, string) ([]string, error) { return []string{damaged, live}, nil }
+	var issued atomic.Int32
+	jwtFn := func(bool) security.EncodedJwt {
+		return security.EncodedJwt(fmt.Sprintf("token-%d", issued.Add(1)))
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, jwtFn))
+	assert.Equal(t, data, bytesBuffer.Bytes())
+	assert.Equal(t, security.BearerPrefix+"token-1", <-auths)
+	assert.Equal(t, security.BearerPrefix+"token-2", <-auths)
+}
+
 // A chunk without a location was not read: it must not pass for an empty one.
 func TestFetchWholeChunkWithoutLocationsFails(t *testing.T) {
 	lookup := func(context.Context, string) ([]string, error) { return nil, nil }
