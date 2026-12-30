@@ -155,6 +155,10 @@ EXTERNAL_ISCSI="false"
 EXTERNAL_STATUS="false"
 REJECT_LOOPBACK="false"
 CHAP_ENABLED="false"
+LAUNCHER_ACK_FLAG="false"
+if [[ "$ACK_PROFILE" != "best-effort" ]]; then
+  LAUNCHER_ACK_FLAG="true" # without it the chart refuses the profile
+fi
 
 if [[ "$NODE_COUNT" -gt 1 ]]; then
   NETWORK_MODE="external-iscsi"
@@ -202,7 +206,7 @@ mkdir -p "$(dirname "$OUT")"
   echo "  rejectLoopbackPublishTargets: $REJECT_LOOPBACK"
   echo "compat:"
   echo "  launcherDurableImplFlag: false"
-  echo "  launcherReplicationAckFlag: false"
+  echo "  launcherReplicationAckFlag: $LAUNCHER_ACK_FLAG"
   echo "  launcherRejectLoopbackFlag: false"
   echo "chap:"
   echo "  enabled: $CHAP_ENABLED"

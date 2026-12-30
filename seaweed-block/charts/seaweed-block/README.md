@@ -142,11 +142,12 @@ such as the generated host-path one, which pins blockmaster to a node; on their
 own they do not render. `replication.ackProfile` reaches the
 volumes only when `compat.launcherReplicationAckFlag` is true: without it the
 chart omits `--launcher-replication-ack` and blockmaster starts every holder
-`best-effort`, whatever `ackProfile` says. Set the gate only with an image of
-the same release as the chart. `sw-block ops
-generate-helm-values --ack-profile sync-quorum` also leaves the gate off: set
-it in the generated file. Replace the CHAP secret placeholder with a real
-secret.
+`best-effort`, so the chart refuses to render any other `ackProfile` without it.
+Set the gate only with an image of the same release as the chart. `sw-block ops
+generate-helm-values --ack-profile sync-quorum` sets it. An upgrade of a release
+that named `sync-quorum` without the gate is refused too: its volumes run
+`best-effort`. Set the gate to get the profile, or `ackProfile: best-effort` to
+keep them as they are. Replace the CHAP secret placeholder with a real secret.
 
 ```yaml
 storageClass:

@@ -1947,6 +1947,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 			RejectLoopbackPublishTargets: multiNode || nvmeTransport == "rdma",
 		},
 		Compat: helmValuesCompat{
+			LauncherReplicationAckFlag: ackProfile != "best-effort", // without it the chart refuses the profile
 			LauncherRejectLoopbackFlag: false,
 		},
 		CHAP: helmValuesCHAP{
