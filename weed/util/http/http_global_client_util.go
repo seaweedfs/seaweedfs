@@ -886,6 +886,10 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 						m += copy(dst[m:], data)
 					}
 				}, progress)
+				if readErr == nil && !isFullChunk && m < len(dst) {
+					// as in readUrlDirectToBuffer: another location may hold the rest
+					return m, true, io.ErrUnexpectedEOF
+				}
 				return m, retryable, readErr
 			})
 		if err == nil && failed && refreshUrls != nil {
