@@ -32,6 +32,7 @@ mod fwd;
 mod index;
 mod invalidate;
 mod proto;
+mod shutdown;
 use proto::{
     ino_for, SwvfsAttr, SwvfsDirent, SwvfsReply, SwvfsReq, SwvfsStatfs, SwvfsUringCmd, CREATE_EXCL,
     EXPECT_DIR, FEATURE_STORED_DIR_INO, GETATTR_DIR, HDR_LEN, LOCK_FLOCK, LOCK_GETLK, LOCK_UNLOCK,
@@ -297,6 +298,9 @@ struct State {
     /// backpressure or a sealing chunk — and flush/truncate waiting for all seals
     /// to land — can re-check its condition.
     seal_notify: Arc<tokio::sync::Notify>,
+    /// Held shared by each request that runs. The shutdown takes it for good, so
+    /// what arrives later goes unanswered and fails when the device closes.
+    serving: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// A directory listing in progress: the one page of entries currently in hand,
@@ -1389,15 +1393,15 @@ async fn handle_write(
     (SwvfsReply::ok(req.tag), Vec::new())
 }
 
-async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
     if let Some(reason) = fatal_write_reason(st, path) {
         log::error!("flush blocked after fatal write state {path}: {reason}");
-        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
     }
     match st.bufs.lock().unwrap().get(path) {
         Some(b) if b.dirty => {}
-        _ => return (SwvfsReply::ok(req.tag), Vec::new()),
+        _ => return (SwvfsReply::ok(tag), Vec::new()),
     }
     // Let background seals land so their chunks are in `uploaded` (and durable on
     // the volumes) before we commit the chunk list; a seal that poisoned the path
@@ -1405,7 +1409,7 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
     wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
     if let Some(reason) = fatal_write_reason(st, path) {
         log::error!("flush blocked after fatal write state {path}: {reason}");
-        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
     }
     // Seal the partial tail (and anything still staged) so the whole file is on
     // the volumes before we persist the chunk list.
@@ -1420,18 +1424,18 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
         if is_commit_unknown_error(&e) {
             remember_fatal_write(st, path, &e);
             log::error!("flush seal {path}: {e:#} (fatal; no retry)");
-            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
         }
         log::error!("flush seal {path}: {e:#}");
-        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
     }
     let (dir, name) = split_path(path);
     let mut entry = match st.client.lookup_entry(dir, name).await {
         Ok(Some(e)) => e,
-        Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+        Ok(None) => return (SwvfsReply::err(tag, -libc::ENOENT), Vec::new()),
         Err(e) => {
             log::error!("flush lookup {path}: {e:#}");
-            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+            return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
         }
     };
     // Identity gate: if the path now names a DIFFERENT object than the one this
@@ -1446,7 +1450,7 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
                     "flush {path}: object replaced under the write session; dropping buffer"
                 );
                 st.bufs.lock().unwrap().remove(path);
-                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+                return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
         }
     }
@@ -1497,17 +1501,17 @@ async fn flush_path(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, 
                 b.uploaded.clear();
                 b.dirty = false;
             }
-            (SwvfsReply::ok(req.tag), Vec::new())
+            (SwvfsReply::ok(tag), Vec::new())
         }
         Err(e) => {
             let msg = format!("{e:#}");
             if msg.contains("stale inode") {
                 log::warn!("flush {path}: object replaced under the write session");
                 st.bufs.lock().unwrap().remove(path);
-                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+                return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
             }
             log::error!("flush {path}: {msg}");
-            (SwvfsReply::err(req.tag, -libc::EIO), Vec::new())
+            (SwvfsReply::err(tag, -libc::EIO), Vec::new())
         }
     }
 }
@@ -2198,6 +2202,8 @@ async fn dispatch(
     path2: &str,
     data: &[u8],
 ) -> (SwvfsReply, Vec<u8>) {
+    let serving = st.serving.clone();
+    let _serving = serving.read().await;
     match req.op {
         OP_LOOKUP => handle_lookup(st, req, path1).await,
         OP_GETATTR => handle_getattr(st, req, path1).await,
@@ -2209,9 +2215,9 @@ async fn dispatch(
         OP_RMDIR => handle_remove(st, req, path1, true).await,
         OP_SETATTR => handle_setattr(st, req, path1).await,
         OP_WRITE => handle_write(st, req, path1, data).await,
-        OP_FLUSH => flush_path(st, req, path1).await,
+        OP_FLUSH => flush_path(st, req.tag, path1).await,
         OP_RELEASE => {
-            let r = flush_path(st, req, path1).await;
+            let r = flush_path(st, req.tag, path1).await;
             st.bufs.lock().unwrap().remove(path1);
             r
         }
@@ -2343,7 +2349,13 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
         signature,
         locks: locks.clone(),
         seal_notify: Arc::new(tokio::sync::Notify::new()),
+        serving: Arc::new(tokio::sync::RwLock::new(())),
     };
+    shutdown::spawn(
+        rt.handle(),
+        st.clone(),
+        dev.try_clone().context("dup device fd for the shutdown")?,
+    )?;
 
     // Renew held lock leases well within the filer's session TTL (~15s).
     if let Some(mut kc) = keepalive_client {

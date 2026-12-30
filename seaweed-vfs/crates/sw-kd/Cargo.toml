@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 sw-client = { path = "../sw-client" }
 # "fs" for tokio::fs::File: device-write invalidations off the runtime thread.
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "signal"] }
 clap.workspace = true
 log.workspace = true
 env_logger.workspace = true

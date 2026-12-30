@@ -54,6 +54,9 @@ pub const XATTR_REMOVE: u32 = 1; /* req.valid bit for removexattr */
 /// req.valid bit on SETXATTR: `expected_ino` is a directory generation, not a
 /// file inode (req.mode is taken by the xattr flags, so the type rides here).
 pub const EXPECT_DIR: u32 = 2;
+/// nentries of a tag-0 push: every change given for attr.ino is saved, not that
+/// its caches are stale.
+pub const PUSH_SAVED: u32 = 1;
 pub const CREATE_EXCL: u32 = 1; /* req.valid bit on CREATE: fail if present */
 
 pub const SET_MODE: u32 = 1 << 0;
