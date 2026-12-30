@@ -39,6 +39,7 @@ type fakeEcTeardownServer struct {
 	generation int64
 	ratio      [2]uint32 // data and parity shards; not reported if unset
 	infoErr    error
+	onDelete   func()
 }
 
 func (f *fakeEcTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
@@ -85,6 +86,9 @@ func (f *fakeEcTeardownServer) VolumeEcShardsDelete(_ context.Context, req *volu
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, req.VolumeId)
 	f.shards = nil
+	if f.onDelete != nil {
+		f.onDelete()
+	}
 	return &volume_server_pb.VolumeEcShardsDeleteResponse{FullTeardownDone: true}, nil
 }
 

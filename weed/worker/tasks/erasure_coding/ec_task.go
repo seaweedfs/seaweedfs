@@ -1439,7 +1439,9 @@ func (t *ErasureCodingTask) hasNoEcShards(err error) bool {
 // Nothing is cleared either while lookupErr leaves other holders unknown, or a node
 // does not say which shards it has, because it does not answer, cannot read their
 // index, or has those of several encodes and reports the ratio of only one.
-func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string, lookupErr error) error {
+//
+// It returns what each node serves, for the caller to see what changed since.
+func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string, lookupErr error) (map[string]erasure_coding.ServerShardInventory, error) {
 	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, nodes, t.grpcDialOption)
 	gap := lookupErr
 	// Shards of different encodes do not add up to a copy, and each encode has its
@@ -1459,7 +1461,7 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 	hint := fmt.Sprintf(`. If no other EC job of the volume is running, "ec.encode -volumeId=%d" in weed shell replaces them`, t.volumeID)
 	for node, inventory := range perServer {
 		if inventory.EncodeTsNs == erasure_coding.MixedEncodeRuns {
-			return fmt.Errorf("%s has EC shards of volume %d from more than one encode; refusing to clear them%s", node, t.volumeID, hint)
+			return nil, fmt.Errorf("%s has EC shards of volume %d from more than one encode; refusing to clear them%s", node, t.volumeID, hint)
 		}
 		id := inventory.EncodeTsNs
 		encodes[id] = merge(encodes[id], encode{inventory.Bits, inventory.DataShards, inventory.TotalShards})
@@ -1468,7 +1470,7 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 		}
 	}
 	if gap != nil {
-		return fmt.Errorf("volume %d has %d EC shards mounted, maybe more; refusing to clear them: %w", t.volumeID, union.Count(), gap)
+		return nil, fmt.Errorf("volume %d has %d EC shards mounted, maybe more; refusing to clear them: %w", t.volumeID, union.Count(), gap)
 	}
 	for _, e := range encodes {
 		e = merge(e, encodes[0]) // those may belong to any encode
@@ -1485,10 +1487,10 @@ func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string
 		if count >= e.total {
 			hint = ""
 		}
-		return fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
+		return nil, fmt.Errorf("%d of %d EC shards of volume %d are already mounted (%s); refusing to clear them%s",
 			count, e.total, t.volumeID, erasure_coding.SummarizeShardInventory(perServer), hint)
 	}
-	return nil
+	return perServer, nil
 }
 
 // cleanupStaleEcShards unmounts and deletes any EC shards for this volume on
@@ -1556,8 +1558,10 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 	}
 
 	touched := slices.Collect(maps.Keys(nodes))
+	var checked map[string]erasure_coding.ServerShardInventory
 	if fenceTsNs == 0 {
-		if err := t.checkSafeToClear(ctx, touched, lookupErr); err != nil {
+		var err error
+		if checked, err = t.checkSafeToClear(ctx, touched, lookupErr); err != nil {
 			return touched, err
 		}
 	}
@@ -1575,6 +1579,13 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 				glog.Warningf("EC shard cleanup: %s serves shards of volume %d from encode %d, not from %d; keeping them",
 					node, t.volumeID, generation, t.rollbackGeneration())
 				continue
+			}
+		} else {
+			// Clearing the nodes before this one took time, in which another job
+			// can have mounted its shards.
+			_, current := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, []string{node}, t.grpcDialOption)
+			if was, now := checked[node], current[node]; now.Bits != was.Bits || now.EncodeTsNs != was.EncodeTsNs {
+				return touched, fmt.Errorf("EC shards of volume %d on %s changed during the clean-up; refusing to clear them", t.volumeID, node)
 			}
 		}
 		t.GetLogger().WithFields(map[string]interface{}{

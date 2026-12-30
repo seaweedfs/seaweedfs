@@ -3,6 +3,7 @@ package erasure_coding
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -138,6 +139,34 @@ func TestEnsureCleanEcStartKeepsEcCopy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Another job mounts its shards while the preflight clears the first server.
+func TestEnsureCleanEcStartKeepsShardsMountedMeanwhile(t *testing.T) {
+	holders := []*fakeEcTeardownServer{{}, {}, {}}
+	task := startEcHolders(t, holders...)
+	var once sync.Once
+	for i, holder := range holders {
+		holder.onDelete = func() {
+			once.Do(func() {
+				for j, other := range holders {
+					if j != i {
+						other.mu.Lock()
+						other.shards, other.generation = shardRange(j*5, min(j*5+5, 14)), otherEncode
+						other.mu.Unlock()
+					}
+				}
+			})
+		}
+	}
+	require.ErrorContains(t, task.ensureCleanEcStart(context.Background()), "changed during the clean-up")
+	cleared := 0
+	for _, holder := range holders {
+		if wasCleared(holder) {
+			cleared++
+		}
+	}
+	require.Equal(t, 1, cleared, "only the server cleared before the shards were mounted")
 }
 
 // A rollback clears this attempt's shards and leaves those of another encode,
