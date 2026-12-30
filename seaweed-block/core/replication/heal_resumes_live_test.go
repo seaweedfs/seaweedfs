@@ -26,6 +26,7 @@ type healRig struct {
 	peer     *ReplicaPeer
 	primary  *logStore
 	replica  *storage.WALStore
+	asked    *atomic.Pointer[func()] // see askedStore
 	theirs   *transport.EpochTable
 	ours     *transport.EpochTable
 	sessions uint64
@@ -63,6 +64,20 @@ func (s *logStore) ScanLBAs(from uint64, fn func(storage.RecoveryEntry) error) e
 	return s.WALStore.ScanLBAs(from, fn)
 }
 
+// askedStore is a replica's store. asked, if set, runs once, while the replica
+// answers a barrier.
+type askedStore struct {
+	*storage.WALStore
+	asked atomic.Pointer[func()]
+}
+
+func (s *askedStore) Sync() (uint64, error) {
+	if fn := s.asked.Swap(nil); fn != nil {
+		(*fn)()
+	}
+	return s.WALStore.Sync()
+}
+
 func newHealRig(t *testing.T) *healRig {
 	t.Helper()
 	dir := t.TempDir()
@@ -71,10 +86,15 @@ func newHealRig(t *testing.T) *healRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = primary.Close() })
-	replica := newReplica(t, dir, "r2", walstoreFactory, 64, healBlockSize)
+	asked := &askedStore{}
+	replica := newReplica(t, dir, "r2", func(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func()) {
+		store, cleanup := walstoreFactory(t, dir, label, blocks, blockSize)
+		asked.WALStore = store.(*storage.WALStore)
+		return asked, cleanup
+	}, 64, healBlockSize)
 	t.Cleanup(replica.cleanup)
 	r := &healRig{t: t, sessions: 100, primary: &logStore{WALStore: primary},
-		replica: replica.store.(*storage.WALStore), addr: replica.addr}
+		replica: asked.WALStore, asked: &asked.asked, addr: replica.addr}
 	for lba := uint32(1); lba <= 3; lba++ {
 		lsn := r.store(lba)
 		if err := r.replica.ApplyEntry(lba, healBlock(lsn), lsn); err != nil {
@@ -411,20 +431,27 @@ func TestAHealRebuildsAReplicaThatEndsAboveThePrimary(t *testing.T) {
 // The guest writes on while the heal asks: its writes take the LSNs of the tail
 // that the primary never had, and are no reason to take that for its own.
 func TestAHealRebuildsAReplicaThatEndedAboveThePrimaryWhenItWasAsked(t *testing.T) {
-	r := newHealRig(t)
-	r.recovering()
-	for lsn := uint64(4); lsn <= 5; lsn++ {
-		if err := r.replica.ApplyEntry(uint32(lsn), healBlock(lsn+100), lsn); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write := func() { r.store(4); r.store(5) }
-	r.primary.afterEnd.Store(&write)
-	if r.recovered(3) || r.peer.State() != ReplicaNeedsRebuild {
-		t.Fatalf("the heal left the peer %s; want needs_rebuild", r.peer.State())
-	}
-	if r.primary.afterEnd.Load() != nil {
-		t.Fatal("the guest wrote nothing during the heal")
+	for name, when := range map[string]func(r *healRig) *atomic.Pointer[func()]{
+		"before the barrier is sent":   func(r *healRig) *atomic.Pointer[func()] { return &r.primary.afterEnd },
+		"while the replica answers it": func(r *healRig) *atomic.Pointer[func()] { return r.asked },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newHealRig(t)
+			r.recovering()
+			for lsn := uint64(4); lsn <= 5; lsn++ {
+				if err := r.replica.ApplyEntry(uint32(lsn), healBlock(lsn+100), lsn); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func() { r.store(4); r.store(5) }
+			when(r).Store(&write)
+			if r.recovered(3) || r.peer.State() != ReplicaNeedsRebuild {
+				t.Fatalf("the heal left the peer %s; want needs_rebuild", r.peer.State())
+			}
+			if when(r).Load() != nil {
+				t.Fatal("the guest wrote nothing during the heal")
+			}
+		})
 	}
 }
 
