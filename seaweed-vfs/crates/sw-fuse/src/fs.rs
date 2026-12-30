@@ -933,7 +933,12 @@ impl SeaweedFs {
         // The mount skips its own events, so a handle that has not written yet
         // would begin its session from the entry before this save.
         for (_, h) in handles.iter_mut().filter(|(other, _)| **other != fh) {
-            if h.write.is_none() && !h.orphaned && h.dir == dir && h.entry.name == name {
+            if h.write.is_none()
+                && !h.orphaned
+                && h.dir == dir
+                && h.entry.name == name
+                && identity_allows(h, entry_identity(&entry))
+            {
                 h.entry = entry.clone();
                 h.stamp(pos);
             }
@@ -2897,6 +2902,10 @@ mod tests {
         let mut second = handle("/d", "f", 0);
         second.entry = inline;
         fs.file_handles.lock().unwrap().insert(2, second);
+        // of a file that had the name before
+        let mut third = handle("/d", "f", 0);
+        third.entry = file("f", 8, &["9,z"]);
+        fs.file_handles.lock().unwrap().insert(3, third);
         // The upload stands for the staged inline content.
         fs.file_handles.lock().unwrap().get_mut(&1).unwrap().write = Some(StreamWrite {
             uploaded: vec![overwrite("3,c", 7)],
@@ -2914,6 +2923,10 @@ mod tests {
             h.dirty = true;
         }
         fs.flush_handle(2).unwrap();
+        assert_eq!(
+            fs.file_handles.lock().unwrap()[&3].entry,
+            file("f", 8, &["9,z"])
+        );
         assert_eq!(chunks(&filer.entry().unwrap()), [("3,d", 1)]);
     }
 
