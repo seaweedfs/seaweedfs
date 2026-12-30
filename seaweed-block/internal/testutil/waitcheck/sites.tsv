@@ -38,7 +38,6 @@ cmd/blockvolume/exit_projection_test.go	TestHolderExitArbitrationDoesNotReadHeld
 cmd/blockvolume/fence_heal_integration_test.go	fencingRoundHeal	sleep	1
 cmd/blockvolume/fence_heal_integration_test.go	waitPeersHealthy	sleep	1
 cmd/blockvolume/fence_heal_integration_test.go	waitRejoinConverged	sleep	1
-cmd/blockvolume/g5_4_l2_replication_test.go	pickAddr	addr0	1
 cmd/blockvolume/g5_4_l2_replication_test.go	pollMasterStatus	sleep	1
 cmd/blockvolume/g5_4_l2_replication_test.go	pollStatus	sleep	2
 cmd/blockvolume/g5_4_l2_replication_test.go	startG54Master	addr0	1
