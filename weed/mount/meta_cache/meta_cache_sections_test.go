@@ -1,6 +1,7 @@
 package meta_cache
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -252,6 +253,7 @@ type sectionFilerServer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	mu       sync.Mutex
 	names    []string // sorted; all under one directory
+	made     int64    // when they were, one second after the epoch if zero
 	snapshot int64
 	// snapshots are what the listings in turn claim, before snapshot
 	snapshots []int64
@@ -261,7 +263,7 @@ type sectionFilerServer struct {
 func (s *sectionFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	s.mu.Lock()
 	s.requests = append(s.requests, req)
-	names := s.names
+	names, made := s.names, cmp.Or(s.made, 1)
 	snapshot := s.snapshot
 	if n := len(s.requests); n <= len(s.snapshots) {
 		snapshot = s.snapshots[n-1]
@@ -276,7 +278,7 @@ func (s *sectionFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, strea
 		}
 		resp := &filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{
 			Name:       name,
-			Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileMode: 0100644, FileSize: 1},
+			Attributes: &filer_pb.FuseAttributes{Crtime: made, Mtime: made, FileMode: 0100644, FileSize: 1},
 		}}
 		if first {
 			resp.SnapshotTsNs = snapshot
@@ -344,6 +346,9 @@ func TestEnsureListingFreshRefreshesFromFiler(t *testing.T) {
 	server.names = append(server.names, "m", "z-1")
 	client := startSectionFilerServer(t, server)
 
+	askedIfLeft := 0
+	mc.SetDirLeftFn(func(context.Context, util.FullPath) bool { askedIfLeft++; return false })
+
 	buildSectionedDir(t, mc, util.FullPath("/dir"), 1000, []string{"m"})
 	applyChurn(t, mc, "/dir", "a-", sectionHotThreshold, 2000, SubscriberMetadataResponseApplyOptions)
 	if mc.IsNameFresh(util.FullPath("/dir/a-000")) {
@@ -378,6 +383,9 @@ func TestEnsureListingFreshRefreshesFromFiler(t *testing.T) {
 	if requests[0].SnapshotTsNs != 0 || requests[1].SnapshotTsNs != 5000 {
 		t.Fatalf("snapshot not pinned across pages: %d then %d", requests[0].SnapshotTsNs, requests[1].SnapshotTsNs)
 	}
+	if askedIfLeft != 1 {
+		t.Errorf("asked %d times if the directory has left, want once, after the full page", askedIfLeft)
+	}
 
 	// a fresh section costs no filer calls
 	if err := EnsureListingFresh(context.Background(), mc, client, util.FullPath("/dir"), ""); err != nil {
@@ -385,6 +393,67 @@ func TestEnsureListingFreshRefreshesFromFiler(t *testing.T) {
 	}
 	if got := len(server.listRequests()); got != len(requests) {
 		t.Fatalf("fresh section still listed the filer: %d requests, was %d", got, len(requests))
+	}
+}
+
+// listedOfADirectoryThatLeft is what the filer lists at the path of a directory that
+// another client has just renamed: nothing, or what is in a new one at that name.
+func listedOfADirectoryThatLeft() map[string][]string {
+	return map[string][]string{"nothing is there": nil, "a new directory is there": {"b"}}
+}
+
+// Until the event of the rename tells, that is not to replace the cached listing.
+func TestRefreshOfADirectoryThatLeftKeepsItsEntries(t *testing.T) {
+	for name, names := range listedOfADirectoryThatLeft() {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{
+				"/":    true,
+				"/dir": true,
+			})
+			defer mc.Shutdown()
+			left := true
+			mc.SetDirLeftFn(func(_ context.Context, dir util.FullPath) bool { return left && dir == "/dir" })
+			server := &sectionFilerServer{names: names, made: time.Now().Unix(), snapshot: 5000}
+			client := startSectionFilerServer(t, server)
+			buildSectionedDir(t, mc, util.FullPath("/dir"), 1000, []string{"m"})
+			applyChurn(t, mc, "/dir", "a-", sectionHotThreshold, 2000, SubscriberMetadataResponseApplyOptions)
+
+			if err := EnsureListingFresh(context.Background(), mc, client, util.FullPath("/dir"), ""); !errors.Is(err, ErrDirectoryLeft) {
+				t.Errorf("refresh: %v, want %v", err, ErrDirectoryLeft)
+			}
+			if entry, _, err := mc.FindEntry(context.Background(), util.FullPath("/dir/a-000")); err != nil || entry == nil || mc.IsNameFresh(util.FullPath("/dir/a-000")) {
+				t.Errorf("a-000 is cached: %v, %v; or its section is fresh", entry != nil, err)
+			}
+
+			server.mu.Lock()
+			left, server.names = false, []string{"b"} // it is there after all, without a-000
+			server.mu.Unlock()
+			if err := EnsureListingFresh(context.Background(), mc, client, util.FullPath("/dir"), ""); err != nil {
+				t.Errorf("refresh: %v", err)
+			}
+			if _, _, err := mc.FindEntry(context.Background(), util.FullPath("/dir/a-000")); err != filer_pb.ErrNotFound {
+				t.Errorf("a-000 error = %v, want not found", err)
+			}
+		})
+	}
+}
+
+// Nor is it cached as what the directory has, if that was not cached before.
+func TestVisitOfADirectoryThatLeftCachesNothing(t *testing.T) {
+	for name, names := range listedOfADirectoryThatLeft() {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+			defer mc.Shutdown()
+			mc.SetDirLeftFn(func(_ context.Context, dir util.FullPath) bool { return dir == "/dir" })
+			client := startSectionFilerServer(t, &sectionFilerServer{names: names, made: time.Now().Unix(), snapshot: 5000})
+
+			if err := EnsureVisited(context.Background(), mc, client, util.FullPath("/dir"), 0); !errors.Is(err, ErrDirectoryLeft) {
+				t.Errorf("visit: %v, want %v", err, ErrDirectoryLeft)
+			}
+			if mc.isCachedFn(util.FullPath("/dir")) || mc.isBuildingDir(util.FullPath("/dir")) {
+				t.Error("the directory is cached, or its build goes on")
+			}
+		})
 	}
 }
 

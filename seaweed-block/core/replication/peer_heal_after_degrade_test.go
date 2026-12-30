@@ -28,7 +28,7 @@ func TestHealIfInSync_DroppedWhenTheReconcileIsStale(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPeerForProbeTest(t, "r2", ReplicaDegraded, time.Millisecond, time.Millisecond)
-			p.setReconcile(func(context.Context) (bool, bool, string) {
+			p.setReconcile(func(context.Context, uint64) (bool, bool, string) {
 				tc.during(p)
 				return true, false, ""
 			})
@@ -65,7 +65,7 @@ func TestHealIfInSync_ReportsItsOwnCommit(t *testing.T) {
 	for _, withReconcile := range []bool{true, false} {
 		p := newPeerForProbeTest(t, "r2", ReplicaDegraded, time.Millisecond, time.Millisecond)
 		if withReconcile {
-			p.setReconcile(func(context.Context) (bool, bool, string) { return true, false, "" })
+			p.setReconcile(func(context.Context, uint64) (bool, bool, string) { return true, false, "" })
 		}
 		landed := false
 		p.setBeforeHealCommit(func() {

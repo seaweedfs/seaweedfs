@@ -320,14 +320,14 @@ func (mc *MetaCache) listFilerRange(ctx context.Context, client filer_pb.FilerCl
 	startFrom, includeStart := lo, lo != ""
 	for firstPage := true; ; firstPage = false {
 		var page []*filer.Entry
-		var pageCount int
+		var listed Listed
 		var last string
 		done := false
 		err = client.WithFilerClient(false, func(sc filer_pb.SeaweedFilerClient) error {
 			// reset in case a failover retry re-runs a partly streamed page
-			page, pageCount, last, done = nil, 0, "", false
+			page, listed, last, done = nil, Listed{}, "", false
 			ts, listErr := filer_pb.DoSeaweedListWithSnapshot(ctx, sc, dirPath, "", func(pbEntry *filer_pb.Entry, isLast bool) error {
-				pageCount++
+				listed.Note(pbEntry)
 				last = pbEntry.Name
 				if hi != "" && pbEntry.Name >= hi {
 					done = true
@@ -353,11 +353,14 @@ func (mc *MetaCache) listFilerRange(ctx context.Context, client filer_pb.FilerCl
 		if err != nil {
 			return nil, 0, err
 		}
+		if listed.MayHaveLeft() && mc.dirLeftFn != nil && mc.dirLeftFn(ctx, dirPath) {
+			return nil, 0, ErrDirectoryLeft
+		}
 		entries = append(entries, page...)
 		if len(entries) > sectionRefreshMaxEntries {
 			return nil, 0, ErrRefreshRangeTooLarge
 		}
-		if done || pageCount < dirSectionSize {
+		if done || listed.Count < dirSectionSize {
 			return entries, snapshotTsNs, nil
 		}
 		startFrom, includeStart = last, false

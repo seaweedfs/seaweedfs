@@ -896,6 +896,9 @@ func (ma *MetaAggregator) peerWatermarkLocked(peer pb.ServerAddress) (tsNs int64
 	return 0, false
 }
 
+// HasRemotePeers reports whether there is another filer, or was one less than
+// peerResumeRetention ago that has reported: when it died, its last changes may be
+// in the aggregated log only, and clients that come over from it lack them.
 func (ma *MetaAggregator) HasRemotePeers() bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
@@ -904,6 +907,13 @@ func (ma *MetaAggregator) HasRemotePeers() bool {
 
 func (ma *MetaAggregator) hasRemotePeersLocked() bool {
 	for address := range ma.peerChans {
+		if address != ma.self {
+			return true
+		}
+	}
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	for address := range ma.peerResumeTsNs {
 		if address != ma.self {
 			return true
 		}

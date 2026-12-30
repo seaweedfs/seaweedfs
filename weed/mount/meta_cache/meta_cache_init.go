@@ -41,6 +41,37 @@ func (e *LocalStoreError) Unwrap() error {
 	return e.Err
 }
 
+// ErrDirectoryLeft ends a listing of a directory that the filer no longer has at
+// the path; see SetDirLeftFn.
+var ErrDirectoryLeft = errors.New("the directory is not there any more")
+
+// Listed is how many entries the filer sent for a listing, and since when the
+// oldest of them has been in the directory.
+type Listed struct {
+	Count int
+	since int64 // unix seconds
+}
+
+func (l *Listed) Note(entry *filer_pb.Entry) {
+	// a move into the directory leaves the time it was created
+	since := max(entry.GetAttributes().GetCrtime(), entry.CommitTsNs/int64(time.Second))
+	if l.Count == 0 || since < l.since {
+		l.since = since
+	}
+	l.Count++
+}
+
+// renameToldWithin is how long the event of a rename can take to come here.
+const renameToldWithin = time.Minute
+
+// MayHaveLeft reports whether another client can have renamed the directory before
+// the listing ended, with the event still to come. The filer reads a directory in
+// pages, each at one moment: after the rename the next one is empty, or has what is
+// in a new directory at the name, all of it younger than the rename.
+func (l Listed) MayHaveLeft() bool {
+	return l.Count == 0 || l.Count >= filer.PaginationSize || time.Since(time.Unix(l.since, 0)) < renameToldWithin
+}
+
 // storeRefusalBackoff is how long directories read through after the store
 // refused a build before a build is tried again. A build on a full disk lists
 // the directory from the filer only to fail at its first write.
@@ -202,9 +233,9 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 		}()
 
 		// reloadFromFiler wipes the cached children and reloads them from the filer.
-		reloadFromFiler := func() (entryCount int, snapshotTsNs int64, sections sectionBoundsCollector, err error) {
+		reloadFromFiler := func() (listed Listed, snapshotTsNs int64, sections sectionBoundsCollector, err error) {
 			err = util.Retry("ReadDirAllEntries", func() error {
-				entryCount = 0
+				listed = Listed{}
 				sections = sectionBoundsCollector{}
 				var batch []*filer.Entry // reset on retry, allow GC of previous entries
 				if err := mc.deleteFolderChildrenForRebuild(buildCtx, path); err != nil {
@@ -217,12 +248,12 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 						return nil
 					}
 
-					if maxCacheableEntries > 0 && entryCount >= maxCacheableEntries {
+					if maxCacheableEntries > 0 && listed.Count >= maxCacheableEntries {
 						return &DirectoryTooLargeError{Path: path}
 					}
 					sections.note(entry.Name())
 					batch = append(batch, entry)
-					entryCount++
+					listed.Note(pbEntry)
 
 					// flush by size, not isLast: hidden entries can return early
 					if len(batch) >= batchInsertSize {
@@ -243,7 +274,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 				}
 				return nil
 			})
-			return entryCount, snapshotTsNs, sections, err
+			return listed, snapshotTsNs, sections, err
 		}
 
 		// noteIfRefused starts the store backoff when a build failed on the
@@ -255,7 +286,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 			}
 		}
 
-		entryCount, snapshotTsNs, sections, fetchErr := reloadFromFiler()
+		listed, snapshotTsNs, sections, fetchErr := reloadFromFiler()
 		if fetchErr != nil {
 			noteIfRefused(fetchErr)
 			var tooLarge *DirectoryTooLargeError
@@ -275,7 +306,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 		// an empty store; re-read to confirm before trusting it. First re-read is
 		// immediate (a clean-EOF stream glitch clears at once), later ones space out.
 		// On cancellation the deferred cleanup aborts the build.
-		for attempt := 0; entryCount == 0 && attempt < emptyRebuildConfirmations; attempt++ {
+		for attempt := 0; listed.Count == 0 && attempt < emptyRebuildConfirmations; attempt++ {
 			if buildCtx.Err() != nil {
 				return nil, buildCtx.Err()
 			}
@@ -286,14 +317,19 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 					return nil, buildCtx.Err()
 				}
 			}
-			if entryCount, snapshotTsNs, sections, fetchErr = reloadFromFiler(); fetchErr != nil {
+			if listed, snapshotTsNs, sections, fetchErr = reloadFromFiler(); fetchErr != nil {
 				noteIfRefused(fetchErr)
 				cleanupBuild("failed")
 				return nil, fmt.Errorf("confirm empty list %s: %w", path, fetchErr)
 			}
-			if entryCount > 0 {
-				glog.Warningf("rebuild of %s saw a transient empty listing, recovered %d entries on confirmation", path, entryCount)
+			if listed.Count > 0 {
+				glog.Warningf("rebuild of %s saw a transient empty listing, recovered %d entries on confirmation", path, listed.Count)
 			}
+		}
+
+		if listed.MayHaveLeft() && mc.dirLeftFn != nil && mc.dirLeftFn(buildCtx, path) {
+			cleanupBuild("left")
+			return nil, fmt.Errorf("list %s: %w", path, ErrDirectoryLeft)
 		}
 
 		if err := mc.CompleteDirectoryBuild(context.Background(), path, snapshotTsNs, sections.bounds); err != nil {

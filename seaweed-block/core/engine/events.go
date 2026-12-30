@@ -204,6 +204,12 @@ const (
 	// Rebuild); PinUnderRetention is a mid-session violation
 	// (terminal for current lineage, no auto-escalation).
 	RecoveryFailurePinUnderRetention
+
+	// RecoveryFailureDiverged — the replica holds entries that this
+	// primary's history does not have: a catch-up would leave them there
+	// under a history that is not theirs. Only a rebuild replaces them, so
+	// the engine escalates at once, as for WALRecycled.
+	RecoveryFailureDiverged
 )
 
 // String returns the human-readable kind name for diagnostics. NOT
@@ -224,6 +230,8 @@ func (k RecoveryFailureKind) String() string {
 		return "SessionInvalidated"
 	case RecoveryFailurePinUnderRetention:
 		return "PinUnderRetention"
+	case RecoveryFailureDiverged:
+		return "Diverged"
 	default:
 		return "Unknown"
 	}

@@ -137,6 +137,8 @@ type RecoveryTruth struct {
 	//   - WALRecycled escalation (catch-up failed because primary
 	//     truncated the requested LSN range — gap is unrecoverable
 	//     via WAL replay)
+	//   - SessionClosedFailed.FailureKind == Diverged (the replica holds
+	//     entries that the primary never had)
 	//   - catch-up retry-budget exhaustion (round-47:
 	//     INV-REPL-CATCHUP-EXHAUSTION-ESCALATES-TO-REBUILD)
 	// Cleared by:

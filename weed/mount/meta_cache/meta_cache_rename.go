@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -140,6 +141,9 @@ type renameHalves struct {
 	names *simplelru.LRU[util.FullPath, heldBy]
 	// movedDirs has the stamp of the rename that moved each directory away.
 	movedDirs *simplelru.LRU[util.FullPath, int64]
+	// renamedDirs has, by number, where the last rename put each directory. Others
+	// than the apply loop read it (see RenamedDir).
+	renamedDirs *lru.Cache[uint64, putAt]
 }
 
 // putAt is where an event put a file, at the event's commit stamp.
@@ -159,7 +163,8 @@ func newRenameHalves() renameHalves {
 	put, _ := simplelru.NewLRU[uint64, putAt](recentEventDedupWindow, nil)
 	names, _ := simplelru.NewLRU[util.FullPath, heldBy](recentEventDedupWindow, nil)
 	dirs, _ := simplelru.NewLRU[util.FullPath, int64](recentEventDedupWindow, nil)
-	return renameHalves{put, names, dirs}
+	renamed, _ := lru.New[uint64, putAt](recentEventDedupWindow)
+	return renameHalves{put, names, dirs, renamed}
 }
 
 // notePut notes which file an event put at name, by number: none for one told
@@ -229,7 +234,7 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 			}
 		}
 		if old != nil && from != to && entry.IsDirectory {
-			r.movedAway(from, tsNs)
+			r.renamedDir(inode, from, to, tsNs)
 		}
 		return ""
 	}
@@ -238,11 +243,20 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		r.Remove(inode)
 	case !own && !event.DeleteChunks && r.holds(last.path, inode):
 		if entry.IsDirectory {
-			r.movedAway(from, tsNs)
+			r.renamedDir(inode, from, last.path, tsNs)
 		}
 		return last.path // unless another file has had the name since
 	}
 	return ""
+}
+
+// renamedDir notes that a rename at tsNs has moved the directory inode. An older one
+// that the subscription brings late does not undo a later one; see movedTo.
+func (r renameHalves) renamedDir(inode uint64, from, to util.FullPath, tsNs int64) {
+	r.movedAway(from, tsNs)
+	if last, found := r.renamedDirs.Peek(inode); !found || tsNs == 0 || last.tsNs <= tsNs || last.path == from {
+		r.renamedDirs.Add(inode, putAt{to, tsNs})
+	}
 }
 
 // movedAway notes that a rename at tsNs has moved the directory dir away, with
@@ -273,4 +287,12 @@ func (r renameHalves) forgetBelow(dir util.FullPath, tsNs int64) {
 			r.Remove(inode)
 		}
 	}
+}
+
+// RenamedDir returns the path that the last rename of the directory stored with the
+// number inode gave it, if that is not long ago. It is known here as soon as the
+// event is, whose invalidation can have to wait for the kernel.
+func (mc *MetaCache) RenamedDir(inode uint64) (path util.FullPath, found bool) {
+	last, found := mc.renameHalves.renamedDirs.Get(inode)
+	return last.path, found
 }

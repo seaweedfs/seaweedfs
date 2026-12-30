@@ -1044,6 +1044,10 @@ func (s *s3RemoteStorageClient) CreateBucket(name string) (err error) {
 		ObjectLockEnabledForBucket: nil,
 	})
 	if err != nil {
+		var aerr awserr.Error
+		if errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeBucketAlreadyOwnedByYou {
+			return nil
+		}
 		return fmt.Errorf("%s create bucket %s: %v", s.conf.Name, name, err)
 	}
 	return

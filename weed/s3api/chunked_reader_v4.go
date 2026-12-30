@@ -188,6 +188,7 @@ type s3ChunkedReader struct {
 	err               error
 	iam               *IdentityAccessManagement
 	hasTrailer        bool
+	signingKey        []byte // Set on first use, the same for each chunk.
 }
 
 // Read chunk reads the chunk token signature portion.
@@ -447,11 +448,8 @@ func (cr *s3ChunkedReader) getChunkSignature(hashedChunk string) string {
 		emptySHA256 + "\n" +
 		hashedChunk
 
-	// Get hmac signing key.
-	signingKey := getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
-
 	// Calculate and return signature.
-	return getSignature(signingKey, stringToSign)
+	return getSignature(cr.getSigningKey(), stringToSign)
 }
 
 func (cr *s3ChunkedReader) getTrailerSignature(signedTrailer []byte) string {
@@ -461,8 +459,15 @@ func (cr *s3ChunkedReader) getTrailerSignature(signedTrailer []byte) string {
 		cr.seedSignature + "\n" +
 		getSHA256Hash(signedTrailer)
 
-	signingKey := getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
-	return getSignature(signingKey, stringToSign)
+	return getSignature(cr.getSigningKey(), stringToSign)
+}
+
+// getSigningKey returns the signing key of the chunks and the trailer.
+func (cr *s3ChunkedReader) getSigningKey() []byte {
+	if cr.signingKey == nil {
+		cr.signingKey = getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
+	}
+	return cr.signingKey
 }
 
 func readCRLF(reader *bufio.Reader) error {

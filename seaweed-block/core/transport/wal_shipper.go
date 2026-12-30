@@ -8,7 +8,8 @@ package transport
 //   - INV-SINGLE: at most one execution context emits for a given peer
 //     at a time; serialized by `shipMu`.
 //   - INV-MONOTONIC-CURSOR: `cursor` is monotonically non-decreasing
-//     except for the single rewind at session entry (StartSession).
+//     except for the single rewind at session entry (StartSession) and
+//     the one to the replica's own end on a new connection (resumeSteady).
 //   - INV-SUBSET: emitted set is exactly `(fromLSN, cursor]` of the
 //     substrate's WAL when in Realtime; or `(fromLSN, cursor]` of the
 //     scan range when in Backlog.
@@ -713,6 +714,34 @@ func (s *WalShipper) AdvanceRecoveredCursor(achievedLSN uint64) {
 	if !s.sessionActive {
 		s.mode = ModeRealtime
 	}
+}
+
+// resumeSteady puts the steady lane behind a replica that has just answered
+// that it ends at endLSN, and sends it the entries above that through head.
+// install sets the emit context to the replica's connection and reports
+// whether it replaced another one. What the replaced one carried above endLSN
+// may be lost, so the cursor goes back to endLSN; on the same connection those
+// entries are still on their way, and the cursor only moves forward: a replica
+// closes a connection that repeats an entry. It fails if a recovery session
+// owns the shipper, or if an entry could not be sent (the write failed, or the
+// log no longer holds it).
+func (s *WalShipper) resumeSteady(endLSN, head uint64, install func() (replaced bool)) error {
+	s.shipMu.Lock()
+	defer s.shipMu.Unlock()
+	if s.sessionActive {
+		return errors.New("walshipper: a recovery session owns the shipper")
+	}
+	if replaced := install(); replaced || s.cursor < endLSN {
+		s.cursor = endLSN
+	}
+	s.mode = ModeRealtime
+	if _, err := s.driveCaseADebtFillLocked(head); err != nil {
+		return err
+	}
+	if s.cursor < head {
+		return fmt.Errorf("walshipper: lsn %d of %d was not sent (recycled, or no connection)", s.cursor+1, head)
+	}
+	return nil
 }
 
 // StartSession transitions WalShipper into Backlog mode for a recovery

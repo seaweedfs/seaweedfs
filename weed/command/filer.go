@@ -683,15 +683,6 @@ func (fo *FilerOptions) startFiler() {
 		}
 		defer certProvider.Close()
 
-		caCertPool := x509.NewCertPool()
-		if caCertFile != "" {
-			caCertFile, err := os.ReadFile(caCertFile)
-			if err != nil {
-				glog.Fatalf("error reading CA certificate: %v", err)
-			}
-			caCertPool.AppendCertsFromPEM(caCertFile)
-		}
-
 		clientAuth := tls.NoClientCert
 		if !disbaleTlsVerifyClientCert {
 			clientAuth = tls.RequireAndVerifyClientCert
@@ -700,7 +691,14 @@ func (fo *FilerOptions) startFiler() {
 		tlsConfig := &tls.Config{
 			GetCertificate: getCert,
 			ClientAuth:     clientAuth,
-			ClientCAs:      caCertPool,
+			ClientCAs:      x509.NewCertPool(),
+		}
+		if caCertFile != "" {
+			caProvider, err := security.AttachReloadingClientCAs(tlsConfig, caCertFile)
+			if err != nil {
+				glog.Fatalf("error loading CA certificate %s: %v", caCertFile, err)
+			}
+			defer caProvider.Close()
 		}
 
 		err = security.FixTlsConfig(util.GetViper(), tlsConfig)

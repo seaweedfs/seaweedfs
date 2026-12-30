@@ -23,7 +23,8 @@ that runs it.
 `info`). For the CLI, put the global flag before the subcommand:
 `sw-block --log-level debug ops workspace show ...`. This configures the DEBUG
 filter. HEAD writes and failed or working cut attempts remain INFO at both settings;
-successful cut no-ops without pending recovery or candidate/upload work appear only at DEBUG.
+successful cut no-ops without pending recovery or candidate/upload work, and each write and sync that goes to a
+replica or that it misses, appear only at DEBUG.
 An unsupported level is refused before the command runs.
 
 Standard log timestamps are UTC with six fractional digits, for example
