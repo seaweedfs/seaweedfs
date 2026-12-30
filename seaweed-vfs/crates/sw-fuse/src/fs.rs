@@ -19,8 +19,9 @@ use sw_client::filer_pb;
 use sw_client::mode;
 use sw_client::{
     compact_shadowed, in_different_buckets, new_inode, now_ns, now_unix, read_file, seek_page,
-    shown_inode, unpublished_covered, upload_pieces, FilerClient, FilerConfig, LiveLock,
-    LockClient, LogPos, SealPiece, Seek, StreamingWriteBuffer, VolumeReader, Writer, LIVE_LOCK_TTL,
+    shown_inode, unpublished_covered, upload_pieces, EntryChange, FilerClient, FilerConfig,
+    LiveLock, LockClient, LogPos, SealPiece, Seek, StreamingWriteBuffer, VolumeReader, Writer,
+    LIVE_LOCK_TTL,
 };
 use tokio::runtime::Runtime;
 
@@ -1039,12 +1040,13 @@ impl SeaweedFs {
     }
 
     /// Load `ino`'s entry, mutate it via `f` (which returns an errno to fail
-    /// with, or `0` to proceed), and persist it. Used by the xattr writers.
+    /// with, or `0` to proceed), and persist it. `f` runs again on the entry as
+    /// it is then when another client changed it. Used by the xattr writers.
     fn mutate_entry(
         &mut self,
         ino: u64,
         op: &str,
-        f: impl FnOnce(&mut filer_pb::Entry) -> i32,
+        f: &dyn Fn(&mut filer_pb::Entry) -> i32,
         reply: ReplyEmpty,
     ) {
         let Some(path) = self.ino_path(ino) else {
@@ -1081,39 +1083,34 @@ impl SeaweedFs {
             return;
         };
         let (dir, name) = split_path(&path);
-        let mut entry = match self.rt.block_on(self.client.lookup_entry(dir, name)) {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-            Err(e) => {
-                log::error!("{op} lookup {path}: {e:#}");
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-        let errno = f(&mut entry);
-        if errno != 0 {
-            reply.error(errno);
-            return;
-        }
-        let updated = entry.clone();
-        match self
+        let mut client = self.client.clone();
+        let changed = self
             .rt
-            .block_on(self.client.update_entry(dir, entry, self.signature))
-        {
-            Ok(pos) => {
+            .block_on(client.change_entry(dir, name, self.signature, |entry| {
+                if self.lost_name(ino, &path, entry) {
+                    return Err(None);
+                }
+                match f(entry) {
+                    0 => Ok(()),
+                    errno => Err(Some(errno)),
+                }
+            }));
+        match changed {
+            Ok(EntryChange::Stored(entry, pos)) => {
                 // Refresh any open handle's cached entry so a later flush doesn't
                 // write back the pre-mutation copy and revert the change.
                 for h in self.file_handles.lock().unwrap().values_mut() {
                     if child_path(&h.dir, &h.entry.name) == path {
-                        h.entry = updated.clone();
+                        h.entry = entry.clone();
                         h.stamp(pos);
                     }
                 }
                 reply.ok();
             }
+            Ok(EntryChange::Refused(None)) => self.mutate_entry(ino, op, f, reply),
+            Ok(EntryChange::Refused(Some(errno))) => reply.error(errno),
+            Ok(EntryChange::Missing) => reply.error(libc::ENOENT),
+            Ok(EntryChange::Contended) => reply.error(libc::EAGAIN),
             Err(e) => {
                 log::error!("{op} {path}: {e:#}");
                 reply.error(libc::EIO);
@@ -1653,43 +1650,19 @@ impl Filesystem for SeaweedFs {
             return;
         };
         let (dir, name) = split_path(&path);
-        let mut entry = match self.rt.block_on(self.client.lookup_entry(dir, name)) {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-            Err(e) => {
-                log::error!("setattr lookup {path}: {e:#}");
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-        if self.lost_name(ino, &path, &entry) {
-            self.setattr(
-                req, ino, mode, uid, gid, size, atime, mtime, ctime, fh, crtime, chgtime, bkuptime,
-                flags, reply,
-            );
-            return;
-        }
-
-        apply_setattr(
-            &mut entry,
-            req.uid(),
-            mode,
-            uid,
-            gid,
-            size,
-            atime,
-            mtime,
-            ctime,
-        );
-
-        match self
+        let mut client = self.client.clone();
+        let changed = self
             .rt
-            .block_on(self.client.update_entry(dir, entry.clone(), self.signature))
-        {
-            Ok(pos) => {
+            .block_on(client.change_entry(dir, name, self.signature, |entry| {
+                if self.lost_name(ino, &path, entry) {
+                    return Err(());
+                }
+                apply_setattr(entry, req.uid(), mode, uid, gid, size, atime, mtime, ctime);
+                Ok(())
+            }));
+
+        match changed {
+            Ok(EntryChange::Stored(entry, pos)) => {
                 // Refresh any open handles for this path so the change isn't
                 // reverted: a not-yet-written handle would otherwise seed its
                 // write buffer from the stale entry (resurrecting truncated
@@ -1710,6 +1683,12 @@ impl Filesystem for SeaweedFs {
                 }
                 reply.attr(&TTL, &self.inflight_attr(ino, &entry))
             }
+            Ok(EntryChange::Refused(())) => self.setattr(
+                req, ino, mode, uid, gid, size, atime, mtime, ctime, fh, crtime, chgtime, bkuptime,
+                flags, reply,
+            ),
+            Ok(EntryChange::Missing) => reply.error(libc::ENOENT),
+            Ok(EntryChange::Contended) => reply.error(libc::EAGAIN),
             Err(e) => {
                 log::error!("setattr {path}: {e:#}");
                 reply.error(libc::EIO);
@@ -2017,11 +1996,10 @@ impl Filesystem for SeaweedFs {
             return;
         };
         let key = format!("{XATTR_PREFIX}{name}");
-        let value = value.to_vec();
         self.mutate_entry(
             ino,
             "setxattr",
-            move |entry| {
+            &|entry| {
                 let exists = entry.extended.contains_key(&key);
                 if flags == libc::XATTR_CREATE && exists {
                     return libc::EEXIST;
@@ -2029,7 +2007,7 @@ impl Filesystem for SeaweedFs {
                 if flags == libc::XATTR_REPLACE && !exists {
                     return libc::ENODATA;
                 }
-                entry.extended.insert(key, value);
+                entry.extended.insert(key.clone(), value.to_vec());
                 0
             },
             reply,
@@ -2045,7 +2023,7 @@ impl Filesystem for SeaweedFs {
         self.mutate_entry(
             ino,
             "removexattr",
-            move |entry| {
+            &|entry| {
                 if entry.extended.remove(&key).is_none() {
                     libc::ENODATA
                 } else {
