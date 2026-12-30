@@ -30,6 +30,11 @@ type tableFiler struct {
 	full   bool // takes no writes
 	lost   bool // takes writes, but the answers are lost
 	onFull func()
+	ahead  time.Duration // of the clock here
+}
+
+func (f *tableFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	return &filer_pb.PingResponse{StartTimeNs: time.Now().Add(f.ahead).UnixNano()}, nil
 }
 
 func (f *tableFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -107,6 +112,7 @@ func newTableGateway(t *testing.T, mounts map[string]*remote_pb.RemoteStorageLoc
 		mappings:    &remote_pb.RemoteStorageMapping{PrimaryBucketStorageName: tableStorage, Mappings: mounts},
 		remoteConfs: map[string]*remote_pb.RemoteConf{tableStorage: {Name: tableStorage, Type: tableStorage}},
 	}
+	require.NoError(t, option.noteStart())
 	process, err := option.makeBucketedEventProcessor(nil)
 	require.NoError(t, err)
 	return option, fake, process
@@ -390,6 +396,23 @@ func TestReplayOfATableBetweenACreationAndItsMount(t *testing.T) {
 	require.NoError(t, process(tableChange(nil, fake.table, 40)))
 	require.NoError(t, process(tableChange(fake.table, nil, 50)))
 	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// The clock of the filer tells whether a table is from before the start: here it
+// is an hour ahead.
+func TestReplayOfATableStampedByAFilerWhoseClockIsAhead(t *testing.T) {
+	option, fake, _ := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/", MountedAtNs: 30},
+	})
+	fake.ahead = time.Hour
+	require.NoError(t, option.noteStart())
+	process, err := option.makeBucketedEventProcessor(nil)
+	require.NoError(t, err)
+	now := time.Now().Add(fake.ahead)
+	require.NoError(t, process(tableChange(nil, nil, now.Add(-time.Minute).UnixNano())))
+	require.Equal(t, "gold-1", option.mountOf("/buckets/gold").GetBucket(), "a table from before the start")
+	require.NoError(t, process(tableChange(nil, nil, now.Add(time.Minute).UnixNano())))
+	require.Nil(t, option.mountOf("/buckets/gold"), "a table from after it")
 }
 
 // A creation that is tried again is one mount, which one table brings.

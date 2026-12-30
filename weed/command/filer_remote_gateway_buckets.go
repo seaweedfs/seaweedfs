@@ -29,6 +29,10 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 		return fmt.Errorf("read mount info: %w", detectErr)
 	}
 
+	if err := option.noteStart(); err != nil {
+		return err
+	}
+
 	eachEntryFunc, err := option.makeBucketedEventProcessor(filerSource)
 	if err != nil {
 		return err
@@ -80,6 +84,20 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 	return err
 }
 
+// noteStart notes the time by the clock of the filer, which stamps the changes
+// that are followed from here.
+func (option *RemoteGatewayOptions) noteStart() error {
+	if err := option.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		pong, err := client.Ping(context.Background(), &filer_pb.PingRequest{})
+		// A change is stamped up to half a second ahead of the clock.
+		option.startedAtNs = pong.GetStartTimeNs() + int64(time.Second)
+		return err
+	}); err != nil {
+		return fmt.Errorf("ask the filer for its time: %w", err)
+	}
+	return nil
+}
+
 // makeBucketedEventProcessor is the gateway half of the sync protocol
 // documented atop filer_remote_sync_dir.go: the same source-of-truth rules
 // applied per bucket, with each entry's object resolved through its own
@@ -92,8 +110,6 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 	option.mountsLock.RLock()
 	later := maps.Clone(option.mappings.GetMappings())
 	option.mountsLock.RUnlock()
-	// A filer stamps changes up to half a second ahead of its clock.
-	startedAtNs := time.Now().Add(time.Second).UnixNano()
 
 	// keepLaterMounts puts them into a table of the log that took the place of
 	// replaced. A table that had the mount or has it is where the replay comes to
@@ -103,7 +119,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 	keepLaterMounts := func(resp *filer_pb.SubscribeMetadataResponse, replaced, mappings *remote_pb.RemoteStorageMapping) {
 		for bucket, mount := range later {
 			had, has := replaced.Mappings[bucket], mappings.Mappings[bucket]
-			if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || eventTimeNs(resp) >= max(startedAtNs, mount.MountedAtNs) {
+			if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || eventTimeNs(resp) >= max(option.startedAtNs, mount.MountedAtNs) {
 				delete(later, bucket)
 			} else {
 				// Also in place of an earlier mount of the bucket.
