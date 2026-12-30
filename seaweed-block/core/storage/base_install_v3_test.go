@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -156,6 +157,68 @@ func TestBaseInstallV3CompleteServesTheImageAcrossACrash(t *testing.T) {
 		if got := readV3(t, r, lba); !bytes.Equal(got, blk(want)) {
 			t.Fatalf("after reopen LBA %d = %x..., want %x", lba, got[0], want)
 		}
+	}
+}
+
+// A rebuild takes the primary's writes to its end, so a checkpoint can be due
+// while the completion syncs the image, whether or not one was published during
+// the install before: it waits for the completion. Mutant: completing without
+// the checkpoint hold fails here (candidate_superseded); keeping the hold
+// afterwards leaves the checkpoint below the last entry.
+func TestBaseInstallV3ACheckpointDuringTheCompletionDoesNotFailIt(t *testing.T) {
+	for _, last := range []uint32{5, 6} { // 6: a checkpoint at 5 comes before it
+		t.Run(fmt.Sprintf("last entry %d", last), func(t *testing.T) {
+			s, err := createMappedWALStoreV3ForTest(filepath.Join(t.TempDir(), "mapped.v3"), 64, v3TestBlock, v3TestWAL, WModeLagged, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { crashRecoveryHardeningStore(t, s) })
+			s.DisableAutoFlushForRecoveryTest()
+			h := beginV3(t, s, 4, idA)
+			if err := h.WriteBase(4, blk(4)); err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := func(want uint32) {
+				t.Helper()
+				if err := s.flusher.flushOnceInternal(false); err != nil {
+					t.Fatal(err)
+				}
+				if d := s.v3.pub.current(); d.CheckpointLSN != uint64(want) {
+					t.Fatalf("checkpoint %d, want %d", d.CheckpointLSN, want)
+				}
+			}
+			for lsn := uint32(5); lsn <= last; lsn++ {
+				if lsn > 5 {
+					checkpoint(lsn - 1)
+				}
+				if err := h.ApplyInstallEntry(lsn, blk(byte(lsn)), uint64(lsn)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.SyncInstallLog(idA); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cycles := 0
+			s.metadata = &checkpointOrderMetadataV3{before: func(uint64) error {
+				if cycles++; cycles > 1 {
+					return nil // the flusher's own checkpoint
+				}
+				return s.flusher.flushOnceInternal(false)
+			}}
+			if err := h.MarkBaseComplete(); err != nil {
+				t.Fatalf("complete with a checkpoint due: %v", err)
+			}
+			if d := s.v3.pub.current(); d.BaseState != BaseInstalled || cycles != 1 {
+				t.Fatalf("state %d after the completion, %d checkpoints during it; want installed, none", d.BaseState, cycles-1)
+			}
+			checkpoint(last)
+			readAllV3(t, s, 4, last)
+			// A completion that is refused leaves a primary's hold alone.
+			s.HoldCheckpointBelow(1)
+			if err := h.MarkBaseComplete(); !errors.Is(err, ErrInstallSuperseded) || !s.CancelCheckpointHold(1) {
+				t.Fatalf("a second completion: %v; want it refused, and the hold still there", err)
+			}
+		})
 	}
 }
 
