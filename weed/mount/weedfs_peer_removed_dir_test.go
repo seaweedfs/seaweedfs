@@ -331,6 +331,15 @@ func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
 			r.tell(removal)
 			return find(r)
 		}},
+		{"listed after the event", func(r *removedDirTest) uint64 {
+			r.tell(removal)
+			later := removedDirEntryOf(9)
+			later.Attributes.Inode = 77
+			r.srv.mu.Lock()
+			r.srv.records["sub"] = later
+			r.srv.mu.Unlock()
+			return r.wfs.inodeToPath.LookupListed("/sub", 9, true, false, 77)
+		}},
 		{"found before the event", func(r *removedDirTest) uint64 {
 			inode := find(r)
 			r.tell(removal)

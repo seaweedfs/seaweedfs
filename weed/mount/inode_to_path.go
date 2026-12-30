@@ -327,11 +327,19 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
 // out entries it read earlier, maybe from before the name was linked here, so
-// the name stays with the inode that has it.
+// the name stays with the inode that has it. Once the directory there is noted as
+// removed, a listing that has another one is from after the removal.
 func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
-	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+	if d := i.dirStates[inode]; d != nil && possibleInode != 0 {
+		removed, noted := i.removedNames.Peek(path)
+		if was := removed.GetAttributes().GetInode(); noted && was != possibleInode && (d.fileInode == was || d.fileInode == 0) {
+			d.fileInode, d.fileInodeNs = possibleInode, time.Now().UnixNano()
+		}
+	}
+	return inode
 }
 
 // lookup requires the table lock.
@@ -1044,6 +1052,15 @@ func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64) *filer_pb.En
 		return nil
 	}
 	return entry
+}
+
+// IsOtherDirectory reports whether the directory last seen by inode is not the
+// one stored with the number fileInode.
+func (i *InodeToPath) IsOtherDirectory(inode, fileInode uint64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStates[inode]
+	return d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode
 }
 
 // laterDirectoryAt reports whether a lookup found another directory at path than

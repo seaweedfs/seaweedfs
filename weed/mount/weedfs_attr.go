@@ -995,6 +995,9 @@ func (wfs *WFS) openRemovedDir(ctx context.Context, inode uint64, path util.Full
 // removedDirAt returns the entry of the directory inode if it was removed from path.
 func (wfs *WFS) removedDirAt(inode uint64, path util.FullPath) *filer_pb.Entry {
 	if entry := wfs.removedDirEntry(inode); entry != nil {
+		if wfs.inodeToPath.IsOtherDirectory(inode, entry.GetAttributes().GetInode()) {
+			return nil
+		}
 		return entry
 	}
 	if entry := wfs.inodeToPath.RemovedFrom(path, inode); entry != nil {
