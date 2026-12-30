@@ -8,7 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"slices"
+	"strings"
 	"time"
 )
 
@@ -64,12 +64,33 @@ func parseWish(b []byte) (wish, error) {
 	return w, nil
 }
 
-// arg is the value of an argument that this program wrote itself.
+// arg is the value of an argument, "" without it.
 func (w wish) arg(name string) string {
-	if i := slices.Index(w.Args, name); i >= 0 && i+1 < len(w.Args) {
-		return w.Args[i+1]
+	value, _ := w.last(name)
+	return value
+}
+
+// last goes by the place of each word, since a value can look like an argument.
+// Of an argument that is there more than once the last one counts, as for the process.
+func (w wish) last(name string) (value string, there bool) {
+	for i := 0; i < len(w.Args); i++ {
+		word, v, _ := strings.Cut(w.Args[i], "=")
+		if !isSwitch(word) {
+			if i++; i == len(w.Args) {
+				break
+			}
+			v = w.Args[i]
+		}
+		if word == name {
+			value, there = v, true
+		}
 	}
-	return ""
+	return value, there
+}
+
+func isSwitch(word string) bool {
+	check, known := callArgs[strings.TrimPrefix(word, "--")]
+	return known && check == nil || word == "--allow-external-nvme-bind" || word == "--restart-note"
 }
 
 // aWish is a wish as it was read from its disk.

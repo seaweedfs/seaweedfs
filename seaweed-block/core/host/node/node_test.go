@@ -377,6 +377,22 @@ func TestParseWish(t *testing.T) {
 	}
 }
 
+// A value that looks like an argument is none, and the last of two counts, as
+// for the volume's process.
+func TestTheArgumentsOfAWish(t *testing.T) {
+	w := wish{Args: []string{"--named-volume", "--status-addr", "--server-id", "--nvme-login", "--status-addr", "127.0.0.1:1",
+		"--restart-note", "--attach-rights", "--chunk-capture-interval", "0", "--chunk-capture-interval", "5m", "--unsaved-limit"}}
+	for name, want := range map[string]string{"--named-volume": "--status-addr", "--status-addr": "127.0.0.1:1",
+		"--chunk-capture-interval": "5m", "--unsaved-limit": "", "--nvme-listen": ""} {
+		if got := w.arg(name); got != want {
+			t.Errorf("%s is %q, want %q", name, got, want)
+		}
+	}
+	if w.on("--nvme-login") || !w.on("--attach-rights") || w.on("--space-back") {
+		t.Errorf("login %t, rights %t, space back %t; want only the rights", w.on("--nvme-login"), w.on("--attach-rights"), w.on("--space-back"))
+	}
+}
+
 func TestPauseGrowsToAMinute(t *testing.T) {
 	var p pause
 	if !p.over() {
