@@ -62,10 +62,10 @@ func (p *PeerCommandExecutor) SessionIDs() *adapter.SessionIDs { return p.inner.
 // adapter's own bookkeeping still runs after.
 func (p *PeerCommandExecutor) SetOnSessionStart(fn adapter.OnSessionStart) {
 	p.inner.SetOnSessionStart(func(r adapter.SessionStartResult) {
-		// Best-effort transition: SetState rejects illegal transitions
-		// (e.g., NeedsRebuild → CatchingUp is not allowed; this is fine
-		// because the engine wouldn't emit StartCatchUp from that state
-		// anyway). A rejected transition logs but does not panic.
+		// Best-effort transition: SetState rejects illegal transitions.
+		// A rejected transition logs but does not panic. This is also how
+		// a peer leaves NeedsRebuild; a catch-up that starts there fails,
+		// because it compares the histories first.
 		p.peer.SetState(replication.ReplicaCatchingUp)
 		if fn != nil {
 			fn(r)
@@ -156,8 +156,13 @@ func (p *PeerCommandExecutor) afterFence(r adapter.FenceResult) adapter.FenceRes
 
 // --- Wire-level command delegation (verbatim to inner) ---
 
+// Probe adds what only this primary knows to the answer: its last barrier
+// found the peer's history to be another one.
 func (p *PeerCommandExecutor) Probe(replicaID, dataAddr, ctrlAddr string, sessionID, epoch, endpointVersion uint64) adapter.ProbeResult {
-	return p.inner.Probe(replicaID, dataAddr, ctrlAddr, sessionID, epoch, endpointVersion)
+	r := p.inner.Probe(replicaID, dataAddr, ctrlAddr, sessionID, epoch, endpointVersion)
+	r.ObservedAt = p.SessionIDs().Next()
+	r.Diverged = p.peer.State() == replication.ReplicaNeedsRebuild
+	return r
 }
 
 func (p *PeerCommandExecutor) StartCatchUp(replicaID string, sessionID, epoch, endpointVersion, fromLSN, frontierHint uint64) error {
