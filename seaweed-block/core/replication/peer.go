@@ -792,7 +792,9 @@ func (p *ReplicaPeer) resumeLive(endLSN, head, seen uint64) error {
 		return err
 	}
 	p.mu.Lock()
-	p.live, p.liveAt = true, seen
+	if seen == p.degrades { // else a newer heal may have opened the lane
+		p.live, p.liveAt = true, seen
+	}
 	p.mu.Unlock()
 	log.Printf("replication: peer %s live lane resumed from lsn=%d", p.target.ReplicaID, endLSN+1)
 	return nil

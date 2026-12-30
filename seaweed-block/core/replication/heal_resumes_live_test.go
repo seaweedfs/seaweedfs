@@ -240,6 +240,31 @@ func TestAWriteWhileAHealCommitsReachesThePeer(t *testing.T) {
 	}
 }
 
+// Two heals of a peer can overlap. When the older one gets its turn only after a
+// degrade and the newer one's turn, the lane that the newer one opened stays
+// open: the write before its commit would be missing from a healthy peer.
+func TestAnOlderHealDoesNotEndTheLaneOfANewerOne(t *testing.T) {
+	r := newHealRig(t)
+	r.recovering()
+	r.write(4)
+	r.peer.setBeforeHealCommit(func() {
+		r.peer.mu.Lock()
+		older := r.peer.degrades - 1
+		r.peer.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if inSync, _, reason := r.v.reconcilePeer(ctx, r.peer, older); !inSync {
+			t.Errorf("the older heal: %s", reason)
+		}
+		r.write(5)
+	})
+	if !r.recovered(3) {
+		t.Fatalf("the heal left the peer %s; want healthy", r.peer.State())
+	}
+	r.peer.setBeforeHealCommit(nil)
+	r.mustHoldAndAck(5)
+}
+
 // A healthy peer is reconciled again when the engine publishes it healthy. A
 // write the store holds and the volume has not handed to the peer yet is no
 // reason to degrade it, not even when the log has let go of it: nothing holds
