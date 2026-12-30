@@ -1411,7 +1411,7 @@ func mergeParquetFiles(
 	if !lineage {
 		target, err = binWriterSchema(ctx, filerClient, bucketName, dataPath, entries, identity)
 	}
-	if lineage || errors.Is(err, errDifferentSchemas) {
+	if errors.Is(err, errDifferentSchemas) {
 		evolved, err = evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
 	}
 	if err != nil {
@@ -1424,6 +1424,17 @@ func mergeParquetFiles(
 		if errors.As(err, &wider) && attempt < len(entries) {
 			target = wider.schema
 			continue
+		}
+		// a v3 merge learns that its files differ on the way, which spares the
+		// others a read of every file's schema
+		if errors.Is(err, errDifferentSchemas) && evolved == nil {
+			if evolved, err = evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity); err != nil {
+				return nil, 0, err
+			}
+			if evolved != nil {
+				continue
+			}
+			return nil, 0, errDifferentSchemas
 		}
 		return out, rows, err
 	}
@@ -1761,6 +1772,11 @@ func visitFilteredParquetRows(
 	}
 }
 
+// mergeParquetFilesSorted is mergeParquetFiles for a plan that sorts. Files
+// that spell the table's columns differently are matched by field id
+// (evolvedLayoutFor). That is found out when the merge of them as they are
+// fails: on a file that differs, or because the first one lacks the column
+// that sorts, or has it under another name.
 func mergeParquetFilesSorted(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
@@ -1774,6 +1790,40 @@ func mergeParquetFilesSorted(
 	rowGroupRows int64,
 	lineage bool,
 	identity ...int, // identitySources of the files' spec
+) ([]byte, int64, error) {
+	data, rows, err := mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
+		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, nil)
+	differ := errors.Is(err, errDifferentSchemas)
+	if !differ && !errors.Is(err, errSpatialOrderUnavailable) && !errors.Is(err, errNoSortingColumn) {
+		return data, rows, err
+	}
+	evolved, evolvedErr := evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
+	if evolvedErr != nil && differ {
+		return nil, 0, evolvedErr
+	}
+	if evolvedErr != nil || evolved == nil {
+		return nil, 0, err
+	}
+	return mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
+		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, evolved)
+}
+
+// errNoSortingColumn is a sort column the merged file would not have.
+var errNoSortingColumn = errors.New("resolve parquet sorting columns")
+
+func mergeParquetFilesSortedInto(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, dataPath string,
+	entries []iceberg.ManifestEntry,
+	positionDeletes map[string][]int64,
+	dvs *deletionVectorSet,
+	eqDeleteGroups []equalityDeleteGroup,
+	icebergSchema *iceberg.Schema,
+	rewritePlan *compactionRewritePlan,
+	rowGroupRows int64,
+	lineage bool,
+	evolved *lineageLayout,
 ) ([]byte, int64, error) {
 	if len(entries) == 0 {
 		return nil, 0, fmt.Errorf("no entries to merge")
@@ -1806,11 +1856,7 @@ func mergeParquetFilesSorted(
 	}
 
 	outputSchema := parquetSchema
-	layout, err := evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
-	if err != nil {
-		firstReader.Close()
-		return nil, 0, err
-	}
+	layout := evolved
 	if layout != nil {
 		outputSchema = layout.schema
 	} else if lineage {
@@ -1844,7 +1890,7 @@ func mergeParquetFilesSorted(
 		sortingColumns, err = rewritePlan.parquetSortingColumns(outputSchema)
 		if err != nil {
 			firstReader.Close()
-			return nil, 0, fmt.Errorf("resolve parquet sorting columns: %w", err)
+			return nil, 0, fmt.Errorf("%w: %w", errNoSortingColumn, err)
 		}
 	}
 
@@ -1953,7 +1999,7 @@ func mergeParquetFilesSorted(
 		}
 		if layout == nil && !schemasEqual(parquetSchema, reader.Schema()) {
 			reader.Close()
-			return nil, 0, fmt.Errorf("schema mismatch in %s: cannot merge files with different schemas", entry.DataFile().FilePath())
+			return nil, 0, fmt.Errorf("schema mismatch in %s: %w", entry.DataFile().FilePath(), errDifferentSchemas)
 		}
 
 		rowsWritten, err := writeRows(reader, entry)

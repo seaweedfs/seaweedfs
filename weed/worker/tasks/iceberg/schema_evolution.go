@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/apache/iceberg-go"
 	"github.com/parquet-go/parquet-go"
@@ -317,10 +318,8 @@ func newEvolvedLayout(schemas []*parquet.Schema, icebergSchema *iceberg.Schema, 
 			if column.InitialDefault != nil {
 				return nil, fmt.Errorf("a file lacks the column %q, which has an initial default", column.Name)
 			}
-			for _, id := range identity {
-				if id == column.ID {
-					return nil, fmt.Errorf("a file lacks the column %q, whose value is in its partition", column.Name)
-				}
+			if holdsAnyField(column, identity) {
+				return nil, fmt.Errorf("a file lacks the column %q, whose value is in its partition", column.Name)
 			}
 		}
 		if absent && !first.Leaf() && !first.Optional() {
@@ -345,9 +344,30 @@ func newEvolvedLayout(schemas []*parquet.Schema, icebergSchema *iceberg.Schema, 
 	return layout, nil
 }
 
-// sameNested: two spellings of a nested column whose values and levels mean the same.
+// sameNested: two spellings of a nested column whose values and levels mean the same. A field id only one of them has
+// is a difference: the merged file would lose it, or take in a field that was dropped and its name used again.
 func sameNested(a, b parquet.Field) bool {
-	return !a.Leaf() && !b.Leaf() && a.Optional() == b.Optional() && parquet.EqualNodes(a, b) && fieldIDsAgree(a, b)
+	return !a.Leaf() && !b.Leaf() && a.Optional() == b.Optional() && parquet.EqualNodes(a, b) && sameFieldIDs(a, b)
+}
+
+// sameFieldIDs: two nodes of one structure have the same field ids, and lack them at the same places.
+func sameFieldIDs(a, b parquet.Node) bool {
+	if max(a.ID(), 0) != max(b.ID(), 0) {
+		return false
+	}
+	if a.Leaf() || b.Leaf() {
+		return a.Leaf() == b.Leaf()
+	}
+	return slices.EqualFunc(a.Fields(), b.Fields(), func(x, y parquet.Field) bool { return x.Name() == y.Name() && sameFieldIDs(x, y) })
+}
+
+// holdsAnyField: the column is one of the fields ids name, or a struct that holds one.
+func holdsAnyField(column iceberg.NestedField, ids []int) bool {
+	if slices.Contains(ids, column.ID) {
+		return true
+	}
+	nested, ok := column.Type.(*iceberg.StructType)
+	return ok && slices.ContainsFunc(nested.FieldList, func(f iceberg.NestedField) bool { return holdsAnyField(f, ids) })
 }
 
 // evolvedField is a column under the table's current name.

@@ -257,7 +257,7 @@ func (l *lineageLayout) mapperFor(input *parquet.Schema, src lineageSource) (*li
 				to := l.baseFields[i]
 				if f.Leaf() != to.Leaf() || f.Repeated() || !f.Leaf() && !sameNested(f, to) ||
 					f.Leaf() && (!parquet.EqualTypes(f.Type(), to.Type()) || to.Required() && !f.Required()) {
-					return nil, fmt.Errorf("cannot merge files with different schemas")
+					return nil, errDifferentSchemas
 				}
 				for k := 0; k < n; k++ {
 					m.from[l.baseOffsets[i]+k] = next + k
@@ -272,7 +272,7 @@ func (l *lineageLayout) mapperFor(input *parquet.Schema, src lineageSource) (*li
 		}
 		if base >= len(l.baseFields) || f.Name() != l.baseFields[base].Name() || !parquet.EqualNodes(f, l.baseFields[base]) ||
 			!fieldIDsAgree(f, l.baseFields[base]) {
-			return nil, fmt.Errorf("cannot merge files with different schemas")
+			return nil, errDifferentSchemas
 		}
 		for i := 0; i < n; i++ {
 			m.leafMap = append(m.leafMap, l.baseOffsets[base]+i)
@@ -281,7 +281,7 @@ func (l *lineageLayout) mapperFor(input *parquet.Schema, src lineageSource) (*li
 		base++
 	}
 	if l.byID == nil && base != len(l.baseFields) {
-		return nil, fmt.Errorf("cannot merge files with different schemas")
+		return nil, errDifferentSchemas
 	}
 	return m, nil
 }
