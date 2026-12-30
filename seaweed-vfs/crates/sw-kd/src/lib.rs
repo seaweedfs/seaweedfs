@@ -552,10 +552,11 @@ fn errno_for(msg: &str) -> i32 {
 fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
     let ino = ino_for_entry(path, entry);
     let mut attr = attr_from_entry(ino, entry);
-    if let Some(b) = st.bufs.lock().unwrap().get(path) {
-        if b.ino == ino {
-            attr.size = b.stager.size();
-        }
+    // Each name it was written through has a buffer, which stays when it is saved.
+    let bufs = st.bufs.lock().unwrap();
+    let unsaved = bufs.values().filter(|b| b.dirty && b.ino == ino);
+    if let Some(size) = unsaved.map(|b| b.stager.size()).max() {
+        attr.size = size;
     }
     attr
 }
