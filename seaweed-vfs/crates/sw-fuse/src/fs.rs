@@ -311,6 +311,15 @@ impl FileHandle {
         self.entry_pos = pos;
     }
 
+    /// Take the entry of a save, unless an event has installed a later one.
+    fn install(&mut self, entry: &filer_pb::Entry, pos: LogPos) {
+        let same_clock = self.entry_pos.is_known() && self.entry_pos.signature == pos.signature;
+        if !(same_clock && self.entry_pos.ts_ns > pos.ts_ns) {
+            self.entry = entry.clone();
+            self.stamp(pos);
+        }
+    }
+
     /// Advance the fence after installing an event's entry. An event's
     /// timestamp belongs to whichever filer logged it, which the event does not
     /// name, so it is usable only when the filer that stamped the current fence
@@ -933,25 +942,25 @@ impl SeaweedFs {
         };
         entry.chunks = compact_shadowed(entry.chunks);
         let mut handles = self.file_handles.lock().unwrap();
+        let ino = handles.get(&fh).map(|h| h.ino);
         // The mount skips its own events, so a handle that has not written yet
         // would begin its session from the entry before this save.
         for (_, h) in handles.iter_mut().filter(|(other, _)| **other != fh) {
             if h.write.is_none()
                 && !h.orphaned
+                && Some(h.ino) == ino
                 && h.dir == dir
                 && h.entry.name == name
                 && identity_allows(h, entry_identity(&entry))
             {
-                h.entry = entry.clone();
-                h.stamp(pos);
+                h.install(&entry, pos);
             }
         }
         if let Some(h) = handles.get_mut(&fh) {
             // The session goes on from the entry just stored.
-            let write = StreamWrite::from_entry(&entry, self.chunk_size);
+            h.install(&entry, pos);
+            let write = StreamWrite::from_entry(&h.entry, self.chunk_size);
             h.write = Some(StreamWrite { mtime_set, ..write });
-            h.entry = entry;
-            h.stamp(pos);
             h.dirty = false;
         }
         Ok(())
@@ -2909,6 +2918,10 @@ mod tests {
         let mut third = handle("/d", "f", 0);
         third.entry = file("f", 8, &["9,z"]);
         fs.file_handles.lock().unwrap().insert(3, third);
+        // of one without a stored inode
+        let mut fourth = handle("/d", "f", 0);
+        (fourth.ino, fourth.entry) = (12, file("f", 0, &["9,y"]));
+        fs.file_handles.lock().unwrap().insert(4, fourth);
         // The upload stands for the staged inline content.
         fs.file_handles.lock().unwrap().get_mut(&1).unwrap().write = Some(StreamWrite {
             uploaded: vec![overwrite("3,c", 7)],
@@ -2930,7 +2943,21 @@ mod tests {
             fs.file_handles.lock().unwrap()[&3].entry,
             file("f", 8, &["9,z"])
         );
+        assert_eq!(
+            fs.file_handles.lock().unwrap()[&4].entry,
+            file("f", 0, &["9,y"])
+        );
         assert_eq!(chunks(&filer.entry().unwrap()), [("3,d", 1)]);
+    }
+
+    #[test]
+    fn a_save_does_not_replace_a_later_entry() {
+        let mut h = handle("/d", "f", 10);
+        h.stamp(pos(300));
+        h.install(&entry("f", 5), pos(200));
+        assert_eq!((size_of(&h), h.entry_pos.ts_ns), (10, 300));
+        h.install(&entry("f", 5), pos(400));
+        assert_eq!((size_of(&h), h.entry_pos.ts_ns), (5, 400));
     }
 
     #[test]
