@@ -370,6 +370,31 @@ func TestOldListingLeavesTheRemovedDirectory(t *testing.T) {
 	}
 }
 
+// A lookup can find a later directory while a listing still asks for the one it had.
+func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.remove()
+	last, another := r.wfs.inodeToPath.ListedAnother("/sub", 77)
+	if !another {
+		t.Fatal("the listed directory is not another one")
+	}
+	later := removedDirEntryOf(9)
+	later.Attributes.Inode = 88
+	r.srv.mu.Lock()
+	r.srv.records["sub"] = later
+	r.srv.mu.Unlock()
+	r.lookup("sub")
+	if r.wfs.inodeToPath.FoundDirectory("/sub", last, 77) {
+		t.Error("the listing replaced what the lookup found")
+	}
+	r.removeOnFiler()
+	r.tell(&filer_pb.EventNotification{OldEntry: later, DeleteChunks: true})
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
+		t.Errorf("stat of the removed directory: %v, %d links", code, attr.Nlink)
+	}
+}
+
 // What is remembered of a directory is not about a later one at its name: neither
 // when that one is found or made after the event, nor when it was found before.
 func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
