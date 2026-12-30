@@ -420,6 +420,10 @@ func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
 			if inode := tc.later(r); inode != r.sub {
 				t.Fatalf("the later directory has inode %d, not %d: the case is gone", inode, r.sub)
 			}
+			// A mount that takes over cannot tell the two directories apart.
+			if entry := r.wfs.removedDirEntry(r.sub); entry != nil {
+				t.Errorf("still remembered: %v", entry)
+			}
 
 			// Another client renames it. Until the event comes, only the filer says
 			// that the name is gone.

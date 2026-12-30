@@ -956,8 +956,8 @@ func (wfs *WFS) noteRemovedDir(dir util.FullPath, entry *filer_pb.Entry, tsNs in
 	wfs.inodeToPath.NoteRemoved(dir, entry, tsNs, func(inode uint64) { wfs.rememberRemovedDir(inode, entry) })
 }
 
-// foundDirAgain drops what noteRemovedDir remembered for an inode: a lookup or a
-// mkdir has a directory at its name now.
+// foundDirAgain drops what noteRemovedDir remembered for an inode: a lookup, a
+// listing or a mkdir has a directory at its name now.
 func (wfs *WFS) foundDirAgain(inode uint64) {
 	wfs.removedDirMu.Lock()
 	delete(wfs.removedDirs, inode)
