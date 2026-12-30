@@ -362,3 +362,20 @@ func TestAHealSendsNothingOfAnotherEpoch(t *testing.T) {
 		}
 	}
 }
+
+// A replica can end above the primary in the primary's own epoch: a primary that
+// crashed lost entries it had shipped and not synced. The next writes take those
+// LSNs. A lane that went on from the replica's end would skip them, and the
+// replica would acknowledge blocks that it does not hold.
+func TestAHealRebuildsAReplicaThatEndsAboveThePrimary(t *testing.T) {
+	r := newHealRig(t)
+	r.recovering()
+	for lsn := uint64(4); lsn <= 5; lsn++ {
+		if err := r.replica.ApplyEntry(uint32(lsn), healBlock(lsn+100), lsn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.recovered(3) || r.peer.State() != ReplicaNeedsRebuild {
+		t.Fatalf("the heal left the peer %s; want needs_rebuild", r.peer.State())
+	}
+}

@@ -607,6 +607,9 @@ func (v *ReplicationVolume) reconcilePeer(ctx context.Context, peer *ReplicaPeer
 	if err != nil && !errors.Is(err, ErrBarrierBelowTargetLSN) {
 		return false, false, fmt.Sprintf("barrier: %v", err)
 	}
+	if _, _, end := v.store.Boundaries(); ack.AchievedLSN > end {
+		return false, true, fmt.Sprintf("divergent tail (end %d above this store's %d)", ack.AchievedLSN, end)
+	}
 	if shared, ok := v.epochs.SharedEnd(ack.LastDataEpoch, ack.LastDataFirstLSN, ack.AchievedLSN); !ok {
 		return false, true, fmt.Sprintf("divergent (last data epoch %d, end %d; shared up to %d)", ack.LastDataEpoch, ack.AchievedLSN, shared)
 	}
@@ -620,13 +623,15 @@ func (v *ReplicationVolume) reconcilePeer(ctx context.Context, peer *ReplicaPeer
 // attached at epoch reports: its entries are this primary's, and those that it
 // lacks, up to head, are of that epoch. A live entry is stamped with the peer's
 // epoch: a peer that ends in an older one lacks entries that are not of it, and
-// only a recovery session carries those.
+// only a recovery session carries those. From an end above this store's own the
+// lane would skip the writes that take those LSNs next.
 func (v *ReplicationVolume) liveLaneMayFollow(ack transport.BarrierAck, head, epoch uint64) bool {
 	if v.epochs.LastEpoch() > epoch || (ack.AchievedLSN < head && ack.LastDataEpoch != epoch) {
 		return false
 	}
+	_, _, end := v.store.Boundaries()
 	_, shared := v.epochs.SharedEnd(ack.LastDataEpoch, ack.LastDataFirstLSN, ack.AchievedLSN)
-	return shared
+	return shared && ack.AchievedLSN <= end
 }
 
 // markDiverged takes a peer whose entries are not this primary's out of
